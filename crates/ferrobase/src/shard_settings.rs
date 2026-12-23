@@ -382,6 +382,9 @@ pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Opti
         max_connections_per_user: values.max_connections_per_user,
         max_closing_sockets: values.max_closing_sockets,
         max_calls_in_flight: values.max_calls_in_flight,
+        // The keys `channels.*` and `yjs.*` are keys of the org: the values of its own layers, not of the supervisor.
+        channels: values.channels,
+        yjs: values.yjs,
         allowed_origins: values.allowed_origins,
         ..base.sync.clone()
     };

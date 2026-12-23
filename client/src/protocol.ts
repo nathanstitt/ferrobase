@@ -25,7 +25,9 @@ import type { Condition } from './wire.ts'
  * build is not the one that it serves now.
  * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
  * `callResult` can have `seq`. Channels (2d-2): `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`;
- * `ready.limits` has `maxChannels` and `maxChannelBytes`.
+ * `ready.limits` has `maxChannels` and `maxChannelBytes`. Yjs documents (2d-3): `hello.share` (a `hello` has exactly one of
+ * `token` and `share`), and `ready.limits` has `maxDocuments`, `maxUpdateBytes`, `chunkBytes`, `chunkWindow`,
+ * `maxTransferBytes`, `yjsRatePerSecond` and `yjsRateBurst`.
  */
 export const PROTOCOL_VERSION = 8
 
@@ -138,12 +140,17 @@ export interface SearchSpec {
     snippets?: SnippetSpec[]
 }
 
+/** The credential of a `hello`: exactly one of a token and a share token (2d spec section 7.1). */
+export type HelloCredential =
+    /** An access token or an API token (1c spec section 9.2). */
+    | { token: string; share?: never }
+    /** The share token of one Yjs document (2d spec section 14.5): the connection has no user. */
+    | { share: string; token?: never }
+
 export type ClientMessage =
-    | {
+    | (HelloCredential & {
           t: 'hello'
           protocol: number
-          /** An access token or an API token (1c spec section 9.2). Required. */
-          token: string
           /** The schema version of the build (the define `__FERROBASE_SCHEMA_VERSION__`); null when the build has none. */
           schemaVersion: string | null
           /** The web build id (the meta tag `ferrobase-build`), or the native update id; null when none is known. */
@@ -152,7 +159,7 @@ export type ClientMessage =
           platform: ClientPlatform | null
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
           resume?: string
-      }
+      })
     /**
      * `orderBy` (1 to 3 terms) makes the sub ordered: its rows are a window. `limit` (1 to 1000) sets the
      * window's end to the first-term value of the limit-th row; `until` gives that end, after the
@@ -262,6 +269,20 @@ export interface WireLimits {
     maxChannels: number
     /** The largest message that a client can publish to a channel, in bytes. */
     maxChannelBytes: number
+    /** The most open Yjs documents of one connection (`yjs.maxDocumentsPerConnection`). */
+    maxDocuments: number
+    /** The largest Yjs update that the client sends whole after the first diff of a document, in bytes. */
+    maxUpdateBytes: number
+    /** The most data bytes of one chunk of a binary Yjs frame. */
+    chunkBytes: number
+    /** The chunks that a sender sends with no `chunk_ack`. */
+    chunkWindow: number
+    /** The largest chunked transfer, in bytes. */
+    maxTransferBytes: number
+    /** The binary frames per second that the connection may send in the long run. */
+    yjsRatePerSecond: number
+    /** The binary frames that the connection may send in a burst. */
+    yjsRateBurst: number
 }
 
 export type ServerMessage =
@@ -769,12 +790,37 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
     return { kind: value.kind, mfa: value.mfa, scopes }
 }
 
+/** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer. */
+type YjsWireLimits = Pick<WireLimits, 'maxDocuments' | 'maxUpdateBytes' | 'chunkBytes' | 'chunkWindow' | 'maxTransferBytes' | 'yjsRatePerSecond' | 'yjsRateBurst'>
+
+function parseYjsLimits(value: Obj): YjsWireLimits | null {
+    const { maxDocuments, maxUpdateBytes, chunkBytes, chunkWindow, maxTransferBytes, yjsRatePerSecond, yjsRateBurst } = value
+    if (
+        !isPositiveCount(maxDocuments) ||
+        !isPositiveCount(maxUpdateBytes) ||
+        !isPositiveCount(chunkBytes) ||
+        !isPositiveCount(chunkWindow) ||
+        !isPositiveCount(maxTransferBytes) ||
+        !isPositiveCount(yjsRatePerSecond) ||
+        !isPositiveCount(yjsRateBurst)
+    ) {
+        return null
+    }
+    return { maxDocuments, maxUpdateBytes, chunkBytes, chunkWindow, maxTransferBytes, yjsRatePerSecond, yjsRateBurst }
+}
+
+function isPositiveCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
 function parseLimits(value: unknown): WireLimits | null {
     if (!isObj(value)) {
         return null
     }
     const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst, callLimitMs, maxCallsInFlight, maxChannels, maxChannelBytes } = value
+    const yjs = parseYjsLimits(value)
     if (
+        yjs === null ||
         typeof maxFrameBytes !== 'number' ||
         typeof maxLimit !== 'number' ||
         typeof maxSnapshotRows !== 'number' ||
@@ -801,6 +847,7 @@ function parseLimits(value: unknown): WireLimits | null {
         maxCallsInFlight,
         maxChannels,
         maxChannelBytes,
+        ...yjs,
     }
     // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
     // constant). Unknown fields are left out too.

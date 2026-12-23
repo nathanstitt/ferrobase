@@ -851,7 +851,7 @@ pub(crate) fn open_backend(
 }
 
 /// The limits of the hub from the settings of the start: the connections, the calls, the times, the rows and the keys
-/// `channels.*`.
+/// `channels.*` and `yjs.*`.
 fn hub_limits(settings: &Settings) -> Limits {
     let Settings { sync, server_code, .. } = settings;
     Limits {
@@ -869,6 +869,7 @@ fn hub_limits(settings: &Settings) -> Limits {
         channel_message_bytes: sync.channels.max_message_bytes,
         channel_publish_per_second: sync.channels.publish_per_second,
         channel_queue: sync.channels.queue_messages,
+        yjs: sync.yjs.limits.clone(),
         ..Limits::default()
     }
 }

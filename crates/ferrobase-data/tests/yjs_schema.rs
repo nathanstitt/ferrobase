@@ -23,7 +23,7 @@ const SEARCH: &str = r#"{"fields": ["title", "body_text"], "analyzer": "words", 
 /// A compiled schema of `format` with the collection `docs`: these fields, indexes and search (the JSON after
 /// `"search":`, or none). Every user reads and writes every row.
 fn compiled(format: u32, fields: &str, indexes: &str, search: Option<&str>) -> String {
-    let search = search.map(|search| format!(r#", "search": {search}"#)).unwrap_or_default();
+    let search = search.map_or_default(|search| format!(r#", "search": {search}"#));
     format!(
         r#"{{"formatVersion": {format}, "collections": {{"docs": {{"fields": {{{fields}}}, "indexes": [{indexes}],
         "rules": {{"read": {{}}, "create": {{}}, "update": {{}}, "delete": {{}}}}{search}}}}}}}"#

@@ -281,6 +281,9 @@ enum Command {
         /// The convert service: the workers and their limits.
         #[command(flatten)]
         convert: ferrobase::convert_settings::ConvertGiven,
+        /// The limits of Yjs documents (`yjs.*`). Boxed, as the flags of server code: 22 options.
+        #[command(flatten)]
+        yjs: Box<ferrobase::yjs_settings::YjsFlags>,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -1966,6 +1969,7 @@ async fn run(
             rpc_max_in_flight,
             channels,
             convert,
+            yjs,
             server_code,
             listeners,
             log_format: _,
@@ -2011,6 +2015,7 @@ async fn run(
                 rpc_max_in_flight,
                 channels,
                 convert,
+                yjs: *yjs,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let defaults = ferrobase::SyncSettings::default();

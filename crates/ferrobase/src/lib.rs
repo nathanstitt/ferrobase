@@ -94,6 +94,7 @@ pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
 pub mod utc_zone;
+pub mod yjs_settings;
 
 use std::{
     collections::BTreeMap,
@@ -186,6 +187,8 @@ pub struct SyncSettings {
     /// The keys `channels.*`: the channel subscriptions of a connection, the size of a message, the publish rate and the
     /// queue of a connection.
     pub channels: channel_settings::ChannelSettings,
+    /// The keys `yjs.*`: the bounds of Yjs documents (`Limits::yjs`).
+    pub yjs: yjs_settings::YjsSettings,
     /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
@@ -211,6 +214,7 @@ impl Default for SyncSettings {
             max_closing_sockets: limits.max_closing_sockets,
             max_calls_in_flight: limits.max_calls_in_flight,
             channels: channel_settings::ChannelSettings::default(),
+            yjs: yjs_settings::YjsSettings::default(),
             allowed_origins: Vec::new(),
             local_origins: true,
             ping_interval: limits.ping_interval,

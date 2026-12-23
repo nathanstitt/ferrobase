@@ -118,7 +118,15 @@ describe('parseServerMessage', () => {
         maxCallsInFlight: 16,
         maxChannels: 64,
         maxChannelBytes: 16_384,
+        maxDocuments: 32,
+        maxUpdateBytes: 262_144,
+        chunkBytes: 262_144,
+        chunkWindow: 8,
+        maxTransferBytes: 67_108_864,
+        yjsRatePerSecond: 100,
+        yjsRateBurst: 400,
     }
+    const yjsLimitKeys = ['maxDocuments', 'maxUpdateBytes', 'chunkBytes', 'chunkWindow', 'maxTransferBytes', 'yjsRatePerSecond', 'yjsRateBurst']
     const user = { id: testId('alice'), role: 'member' }
     const auth = { kind: 'user', mfa: false, scopes: null }
     const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
@@ -179,6 +187,21 @@ describe('parseServerMessage', () => {
             expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
+    })
+
+    it('reads the seven Yjs limits of a ready, and refuses a ready that lacks one (plan 2d-3 Task 8, X12)', () => {
+        const parsed = parseServerMessage(JSON.stringify(fullReady))
+        const read = parsed?.t === 'ready' ? yjsLimitKeys.map((key) => (parsed.limits as unknown as Record<string, unknown>)[key]) : []
+        expect(read).toEqual([32, 262_144, 262_144, 8, 67_108_864, 100, 400])
+        for (const key of yjsLimitKeys) {
+            const { [key]: _removed, ...without } = limits as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
+            for (const bad of ['1', 0, -1, 2.5, null]) {
+                expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
+            }
+        }
+        const share: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, share: 's1', schemaVersion: null, build: null, platform: null }
+        expect(share.t).toBe('hello')
     })
 
     it('reads a callResult in both forms, and refuses one that lacks a field', () => {

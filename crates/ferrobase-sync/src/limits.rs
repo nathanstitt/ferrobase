@@ -97,6 +97,175 @@ pub const CHANNEL_QUEUE: usize = 256;
 /// The longest key of a channel subscription, in bytes: the text after the `:` of a `chsub`.
 pub const MAX_CHANNEL_KEY_BYTES: usize = 128;
 
+/// The bounds of Yjs documents (spec 2d section 19, the keys `yjs.*`). `YjsLimits::default()` has the defaults of the
+/// spec; the binary sets the keys over it (`ferrobase::yjs_settings`). `read_limits` is not a key (plan 2d-3 ruling 25):
+/// it is always [`ferrobase_yjs::PRODUCTION_READ_LIMITS`], and only `ferrobase test-server` lowers its `max_structs`.
+#[derive(Debug, Clone)]
+pub struct YjsLimits {
+    /// `yjs.maxDocumentsPerConnection`: the open documents of one connection (32). More is `too_many_documents`.
+    pub max_documents_per_connection: usize,
+    /// `yjs.maxOpenDocuments`: the rooms that the hub holds in memory (1,000).
+    pub max_open_documents: usize,
+    /// `yjs.maxUpdateBytes`: the largest client update that is not the first diff after a `state_reply` (256 KiB).
+    pub max_update_bytes: usize,
+    /// `yjs.chunkBytes`: the most data bytes of one chunk (256 KiB).
+    pub chunk_bytes: usize,
+    /// `yjs.chunkWindow`: the chunks that a sender sends with no `chunk_ack` (8).
+    pub chunk_window: usize,
+    /// `yjs.maxTransferBytes`: the largest reassembled transfer (64 MiB; at most 128 MiB, ruling 25).
+    pub max_transfer_bytes: u64,
+    /// `yjs.reassemblyBytes`: the bytes of all reassembly buffers of the hub (512 MiB).
+    pub reassembly_bytes: u64,
+    /// `yjs.transferIdleMs`: a transfer with no chunk for this long is dropped (`transfer_order`), and a connection that
+    /// sends no `chunk_ack` for this long leaves the room (`slow_client`) (30 s).
+    pub transfer_idle: Duration,
+    /// `yjs.maxStateBytes`: the largest encoded state of one document (128 MiB, also the largest value, ruling 25).
+    pub max_state_bytes: u64,
+    /// `yjs.awarenessBytes`: the largest awareness update (16 KiB).
+    pub awareness_bytes: usize,
+    /// `yjs.awarenessPerSecond`: the awareness frames of one connection for one document in each second (20).
+    pub awareness_per_second: u32,
+    /// `yjs.ratePerSecond`: the refill of the binary bucket of one connection (100 frames a second).
+    pub rate_per_second: u32,
+    /// `yjs.rateBurst`: the size of the binary bucket of one connection (400 frames).
+    pub rate_burst: u32,
+    /// `yjs.batchWindowMs`: the longest time that a batch of a room stays open (20 ms).
+    pub batch_window: Duration,
+    /// `yjs.batchMaxBytes`: a batch closes at this size (1 MiB).
+    pub batch_max_bytes: usize,
+    /// `yjs.compactLogBytes`: the log size below which a room does not compact (1 MiB).
+    pub compact_log_bytes: u64,
+    /// `yjs.compactRatio`: a room compacts when its log passes this part of its checkpoint (0.25; 0.01 to 1.0).
+    pub compact_ratio: f64,
+    /// `yjs.compactMaxRows`: a room compacts when its log has this many rows (2,000).
+    pub compact_max_rows: u64,
+    /// `yjs.parkAfterMs`: a room with no connection parks after this time (30 min).
+    pub park_after: Duration,
+    /// `yjs.appendDelayMs`: the default pause before an after-append job (30 s).
+    pub append_delay: Duration,
+    /// `yjs.textDelayMs`: the pause before a room extracts the text of a document (10 s).
+    pub text_delay: Duration,
+    /// `yjs.applyBudgetBytes`: the estimated memory of all applies that run at the same time in the hub (1 GiB; 512 MiB
+    /// to 64 GiB, ruling 32).
+    pub apply_budget_bytes: u64,
+    /// The decode limits of each update, checkpoint, log replay and version (ruling 25). Not a key and not a flag.
+    pub read_limits: ferrobase_yjs::ReadLimits,
+}
+
+/// The default of `yjs.maxDocumentsPerConnection`.
+pub const YJS_MAX_DOCUMENTS_PER_CONNECTION: usize = 32;
+/// The default of `yjs.maxOpenDocuments`.
+pub const YJS_MAX_OPEN_DOCUMENTS: usize = 1_000;
+/// The default of `yjs.maxUpdateBytes`: 256 KiB.
+pub const YJS_MAX_UPDATE_BYTES: usize = 262_144;
+/// The default of `yjs.chunkBytes`: 256 KiB.
+pub const YJS_CHUNK_BYTES: usize = 262_144;
+/// The default of `yjs.chunkWindow`.
+pub const YJS_CHUNK_WINDOW: usize = 8;
+/// The default of `yjs.maxTransferBytes`: 64 MiB.
+pub const YJS_MAX_TRANSFER_BYTES: u64 = 64 << 20;
+/// The default of `yjs.reassemblyBytes`: 512 MiB.
+pub const YJS_REASSEMBLY_BYTES: u64 = 512 << 20;
+/// The default of `yjs.transferIdleMs`.
+pub const YJS_TRANSFER_IDLE: Duration = Duration::from_secs(30);
+/// The default of `yjs.maxStateBytes`: 128 MiB.
+pub const YJS_MAX_STATE_BYTES: u64 = 128 << 20;
+/// The default of `yjs.awarenessBytes`: 16 KiB.
+pub const YJS_AWARENESS_BYTES: usize = 16_384;
+/// The default of `yjs.awarenessPerSecond`.
+pub const YJS_AWARENESS_PER_SECOND: u32 = 20;
+/// The default of `yjs.ratePerSecond`.
+pub const YJS_RATE_PER_SECOND: u32 = 100;
+/// The default of `yjs.rateBurst`.
+pub const YJS_RATE_BURST: u32 = 400;
+/// The default of `yjs.batchWindowMs`.
+pub const YJS_BATCH_WINDOW: Duration = Duration::from_millis(20);
+/// The default of `yjs.batchMaxBytes`: 1 MiB.
+pub const YJS_BATCH_MAX_BYTES: usize = 1 << 20;
+/// The default of `yjs.compactLogBytes`: 1 MiB.
+pub const YJS_COMPACT_LOG_BYTES: u64 = 1 << 20;
+/// The default of `yjs.compactRatio`.
+pub const YJS_COMPACT_RATIO: f64 = 0.25;
+/// The default of `yjs.compactMaxRows`.
+pub const YJS_COMPACT_MAX_ROWS: u64 = 2_000;
+/// The default of `yjs.parkAfterMs`: 30 minutes (owner decision 9).
+pub const YJS_PARK_AFTER: Duration = Duration::from_secs(30 * 60);
+/// The default of `yjs.appendDelayMs`.
+pub const YJS_APPEND_DELAY: Duration = Duration::from_secs(30);
+/// The default of `yjs.textDelayMs`.
+pub const YJS_TEXT_DELAY: Duration = Duration::from_secs(10);
+/// The default of `yjs.applyBudgetBytes`: 1 GiB.
+pub const YJS_APPLY_BUDGET_BYTES: u64 = 1 << 30;
+
+impl Default for YjsLimits {
+    fn default() -> Self {
+        YjsLimits {
+            max_documents_per_connection: YJS_MAX_DOCUMENTS_PER_CONNECTION,
+            max_open_documents: YJS_MAX_OPEN_DOCUMENTS,
+            max_update_bytes: YJS_MAX_UPDATE_BYTES,
+            chunk_bytes: YJS_CHUNK_BYTES,
+            chunk_window: YJS_CHUNK_WINDOW,
+            max_transfer_bytes: YJS_MAX_TRANSFER_BYTES,
+            reassembly_bytes: YJS_REASSEMBLY_BYTES,
+            transfer_idle: YJS_TRANSFER_IDLE,
+            max_state_bytes: YJS_MAX_STATE_BYTES,
+            awareness_bytes: YJS_AWARENESS_BYTES,
+            awareness_per_second: YJS_AWARENESS_PER_SECOND,
+            rate_per_second: YJS_RATE_PER_SECOND,
+            rate_burst: YJS_RATE_BURST,
+            batch_window: YJS_BATCH_WINDOW,
+            batch_max_bytes: YJS_BATCH_MAX_BYTES,
+            compact_log_bytes: YJS_COMPACT_LOG_BYTES,
+            compact_ratio: YJS_COMPACT_RATIO,
+            compact_max_rows: YJS_COMPACT_MAX_ROWS,
+            park_after: YJS_PARK_AFTER,
+            append_delay: YJS_APPEND_DELAY,
+            text_delay: YJS_TEXT_DELAY,
+            apply_budget_bytes: YJS_APPLY_BUDGET_BYTES,
+            read_limits: ferrobase_yjs::PRODUCTION_READ_LIMITS,
+        }
+    }
+}
+
+/// Field by field. `compact_ratio` compares by its bits, so the relation is an equivalence (`Eq`): a value is equal to
+/// itself also when it is not a number. `ReadLimits` (of the vendored engine) has no `PartialEq` of its own.
+impl PartialEq for YjsLimits {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.read_limits, &other.read_limits);
+        let same_read_limits = a.max_input_bytes == b.max_input_bytes
+            && a.max_structs == b.max_structs
+            && a.max_clients == b.max_clients
+            && a.max_collection_entries == b.max_collection_entries
+            && a.max_any_depth == b.max_any_depth
+            && a.max_content_bytes == b.max_content_bytes;
+        same_read_limits
+            && self.max_documents_per_connection == other.max_documents_per_connection
+            && self.max_open_documents == other.max_open_documents
+            && self.max_update_bytes == other.max_update_bytes
+            && self.chunk_bytes == other.chunk_bytes
+            && self.chunk_window == other.chunk_window
+            && self.max_transfer_bytes == other.max_transfer_bytes
+            && self.reassembly_bytes == other.reassembly_bytes
+            && self.transfer_idle == other.transfer_idle
+            && self.max_state_bytes == other.max_state_bytes
+            && self.awareness_bytes == other.awareness_bytes
+            && self.awareness_per_second == other.awareness_per_second
+            && self.rate_per_second == other.rate_per_second
+            && self.rate_burst == other.rate_burst
+            && self.batch_window == other.batch_window
+            && self.batch_max_bytes == other.batch_max_bytes
+            && self.compact_log_bytes == other.compact_log_bytes
+            && self.compact_ratio.to_bits() == other.compact_ratio.to_bits()
+            && self.compact_max_rows == other.compact_max_rows
+            && self.park_after == other.park_after
+            && self.append_delay == other.append_delay
+            && self.text_delay == other.text_delay
+            && self.apply_budget_bytes == other.apply_budget_bytes
+    }
+}
+
+impl Eq for YjsLimits {}
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -174,6 +343,8 @@ pub struct Limits {
     pub channel_publish_per_second: u32,
     /// The messages that the queue of one connection holds for its channels ([`CHANNEL_QUEUE`]).
     pub channel_queue: usize,
+    /// The bounds of Yjs documents (the keys `yjs.*`); `ready` tells a client seven of them.
+    pub yjs: YjsLimits,
 }
 
 impl Default for Limits {
@@ -209,6 +380,7 @@ impl Default for Limits {
             channel_message_bytes: CHANNEL_MESSAGE_BYTES,
             channel_publish_per_second: CHANNEL_PUBLISH_PER_SECOND,
             channel_queue: CHANNEL_QUEUE,
+            yjs: YjsLimits::default(),
         }
     }
 }

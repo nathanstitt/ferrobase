@@ -2031,6 +2031,7 @@ dependencies = [
  "ferrobase-testlog",
  "ferrobase-thumbs",
  "ferrobase-tls",
+ "ferrobase-yjs",
  "futures-util",
  "getrandom 0.3.4",
  "http-body",
@@ -2718,12 +2719,14 @@ name = "ferrobase-sync"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "bytes",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-migrate",
  "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
+ "ferrobase-yjs",
  "futures-util",
  "getrandom 0.3.4",
  "hyper",

@@ -127,6 +127,13 @@ struct HelloFields {
     platform: Option<ClientPlatform>,
 }
 
+/// The credential of a `hello` as its frame gives it: a `hello` has exactly one of the two (spec 2d section 7.1). Both
+/// or neither is `invalid_message`. The share token is never logged, as the token is not.
+struct HelloCredential {
+    token: Option<String>,
+    share: Option<String>,
+}
+
 /// The generation that a client must have: the schema version of the server and the client build id of its web files.
 #[derive(Clone, PartialEq, Eq)]
 struct Generation {
@@ -987,6 +994,13 @@ impl Hub {
             max_calls_in_flight: self.limits.max_calls_in_flight,
             max_channels: self.limits.max_channels,
             max_channel_bytes: self.limits.channel_message_bytes,
+            max_documents: self.limits.yjs.max_documents_per_connection,
+            max_update_bytes: self.limits.yjs.max_update_bytes,
+            chunk_bytes: self.limits.yjs.chunk_bytes,
+            chunk_window: self.limits.yjs.chunk_window,
+            max_transfer_bytes: self.limits.yjs.max_transfer_bytes,
+            yjs_rate_per_second: self.limits.yjs.rate_per_second,
+            yjs_rate_burst: self.limits.yjs.rate_burst,
         }
     }
 
@@ -2766,7 +2780,7 @@ impl Connection {
             return refusal;
         }
         match message {
-            ClientMessage::Hello { protocol, token, schema_version, build, platform, resume } => {
+            ClientMessage::Hello { protocol, token, share, schema_version, build, platform, resume } => {
                 let span = Span::current();
                 span.record("protocol", protocol);
                 // For the log only; a client's text is cut and cleaned, as a user id is.
@@ -2776,7 +2790,7 @@ impl Connection {
                 if let Some(schema_version) = &schema_version {
                     span.record("client.schema_version", shown(schema_version));
                 }
-                self.hello(protocol, token, resume, HelloFields { schema_version, build, platform }).await
+                self.hello(protocol, HelloCredential { token, share }, resume, HelloFields { schema_version, build, platform }).await
             }
             // The token is never logged.
             ClientMessage::Token { id } => self.token(id).instrument(tracing::debug_span!("token", code = Empty)).await,
@@ -3414,13 +3428,31 @@ impl Connection {
     /// The protocol version is checked first, before the user: a client that this server cannot serve
     /// learns that, and the server reads nothing for it. Then the authenticator checks the token (1c spec section 9.3);
     /// the socket closes after its refusal.
-    async fn hello(&mut self, protocol: u32, token: String, resume: Option<String>, fields: HelloFields) -> Vec<ServerMessage> {
+    async fn hello(
+        &mut self,
+        protocol: u32,
+        credential: HelloCredential,
+        resume: Option<String>,
+        fields: HelloFields,
+    ) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
             return self.refuse_protocol(format!("protocol {protocol}"));
         }
+        let token = match credential {
+            HelloCredential { token: Some(token), share: None } => token,
+            HelloCredential { token: None, share: Some(_) } => {
+                // A share connection opens one Yjs document with no user (spec 2d section 14.5): 2d-3 Task 13. Until
+                // then a share token opens nothing, and the socket closes as for a token that does not pass.
+                self.close_with = Some((CLOSE_AUTH, "not_allowed"));
+                return vec![error("not_allowed", "this server does not take a share token", None)];
+            }
+            HelloCredential { .. } => {
+                return vec![error("invalid_message", "a hello has exactly one of token and share", None)];
+            }
+        };
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![*message],

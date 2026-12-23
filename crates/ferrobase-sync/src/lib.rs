@@ -4,6 +4,7 @@ mod aggregates;
 pub mod auth;
 pub mod calls;
 pub mod channels;
+pub mod chunks;
 pub mod client_write;
 mod expand;
 pub mod head_timeout;
@@ -16,3 +17,4 @@ pub mod server;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod time;
+pub mod yjs_wire;

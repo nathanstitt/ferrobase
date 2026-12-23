@@ -137,6 +137,13 @@ export const LIMITS = {
     maxCallsInFlight: 16,
     maxChannels: 64,
     maxChannelBytes: 16_384,
+    maxDocuments: 32,
+    maxUpdateBytes: 262_144,
+    chunkBytes: 262_144,
+    chunkWindow: 8,
+    maxTransferBytes: 67_108_864,
+    yjsRatePerSecond: 100,
+    yjsRateBurst: 400,
 }
 
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */
