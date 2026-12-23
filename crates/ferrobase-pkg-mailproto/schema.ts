@@ -36,8 +36,9 @@ import {
 //   empty setting, no user is a manager.
 // - A field that only the server writes has the write rule `or()`, which no user passes. A collection with no write
 //   rule refuses each client write (only `system()` writes it).
-// - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses), and no row
-//   of a mailbox, also with a `members` row (spec 11.3).
+// - A user who is not signed in reads nothing. A guest or a deleted user reads no row of the shared lists (domains,
+//   domain groups, addresses), and no row of a mailbox, also with a `members` row (spec 11.3). A deleted user also
+//   reads and deletes no identity of its own.
 // - Each mailbox has shared state: one `states` row for each message, one `thread_states` row for each thread, and one
 //   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is shared in the same way:
 //   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
@@ -126,7 +127,7 @@ const domains = collection({
         outbound: bool({ required: true, default: true }),
     },
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         create: manager,
         update: manager,
         delete: manager,
@@ -148,7 +149,7 @@ const domain_groups = collection({
     },
     indexes: [{ fields: ['domain', 'group_id'], unique: true }, { fields: ['group_id'] }],
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         create: manager,
         update: manager,
         delete: manager,
@@ -228,7 +229,7 @@ const addresses = collection({
     },
     indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those
         // addresses get the mail of the domain or of another user.
         create: (row) => and(managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
@@ -286,10 +287,11 @@ const identities = collection({
     },
     indexes: [{ fields: ['user', 'address'], unique: true }],
     rules: {
-        read: (row) => eq(row.user, user.id),
+        // A deleted user keeps its row until the purge: `aMailUser` refuses its handle also if a session survives.
+        read: (row) => and(eq(row.user, user.id), aMailUser()),
         create: ownIdentity,
         update: ownIdentity,
-        delete: (row) => eq(row.user, user.id),
+        delete: (row) => and(eq(row.user, user.id), aMailUser()),
     },
 })
 

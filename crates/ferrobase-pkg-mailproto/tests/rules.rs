@@ -538,7 +538,8 @@ async fn rule_addresses_are_server_only() {
 }
 
 /// Task S5 (S2 report, concern 4): a guest with a `member` row of a mailbox makes no identity of it and changes no
-/// identity of it. The twins: bob, a member, makes one and changes it.
+/// identity of it. A guest is no user of mail, so it also reads no identity of its own (plan offboard, D6): a change
+/// finds no row. The twins: bob, a member, makes one and changes it.
 #[tokio::test]
 async fn a_guest_member_makes_no_identity() {
     let fx = fixture().await;
@@ -551,7 +552,8 @@ async fn a_guest_member_makes_no_identity() {
 
     let made = test_id("id-eve-made");
     fx.system().insert(IDENTITIES, identity(&made, &fx.eve)).expect("an identity of eve that the server wrote");
-    refused(eve.update(IDENTITIES, &made, row(&[("display_name", text("Eve"))]), None), "eve, a guest, changes the identity");
+    assert!(eve.get(IDENTITIES, &made).expect("a read").is_none(), "eve, a guest, reads no identity of her own");
+    not_found(eve.update(IDENTITIES, &made, row(&[("display_name", text("Eve"))]), None), "eve, a guest, changes the identity");
     passed(fx.user(&fx.bob).update(IDENTITIES, &test_id("id-bob"), row(&[("display_name", text("Bob"))]), None), "bob changes his");
 }
 
@@ -1021,6 +1023,87 @@ async fn a_deleted_member_reads_and_writes_no_draft() {
         not_found(data.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(true))]), None), &format!("deleted {name} changes it"));
     }
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "seen"), Some(Value::Bool(false)));
+}
+
+/// Writes, with `system()`, a `domain_groups` row of the domain and `team`, and gives its id.
+fn insert_domain_group(fx: &Fx) -> String {
+    let id = test_id("dg-team");
+    let fields = row(&[("id", text(&id)), ("domain", text(&fx.domain)), ("group_id", text(&fx.team))]);
+    fx.system().insert(DOMAIN_GROUPS, fields).expect("the domain group");
+    id
+}
+
+/// Writes, with `system()`, an identity of `user` that sends as `address` of `mailbox`, and gives its id.
+fn insert_identity(fx: &Fx, name: &str, user: &str, address: &str, mailbox: &str) -> String {
+    let id = test_id(name);
+    let fields = row(&[("id", text(&id)), ("user", text(user)), ("address", text(address)), ("mailbox", text(mailbox))]);
+    fx.system().insert(IDENTITIES, fields).expect("the identity");
+    id
+}
+
+/// The ids of all the rows of `collection`, as `system()` finds them.
+fn all_ids(fx: &Fx, collection: &str) -> BTreeSet<String> {
+    found_ids(&fx.system(), collection)
+}
+
+/// O7 (plan offboard, D6): a deleted user reads no identity, domain, domain group or address, and deletes no identity.
+/// Core ends the sessions of a deleted user; the rules must hold also for a handle that survives, so the test uses the
+/// identity of the stored user row ([`Fx::as_stored`]). The offboard step of the delete takes dan's identity; the test
+/// puts it back with `system()`, so that the rules alone refuse it. The twin: before the delete, dan reads each.
+#[tokio::test]
+async fn a_deleted_user_reads_no_identity_domain_group_or_address() {
+    let fx = fixture().await;
+    let group = insert_domain_group(&fx);
+    let identity = insert_identity(&fx, "i-dan", &fx.dan, &fx.address_support, &fx.support);
+    let before = fx.as_stored(&fx.dan);
+    assert_eq!(found_ids(&before, IDENTITIES), BTreeSet::from([identity.clone()]), "the twin: dan reads its identity");
+    assert_eq!(found_ids(&before, DOMAINS), BTreeSet::from([fx.domain.clone()]), "the twin: dan reads the domain");
+    assert_eq!(found_ids(&before, DOMAIN_GROUPS), BTreeSet::from([group.clone()]), "the twin: dan reads the domain group");
+    assert_eq!(found_ids(&before, ADDRESSES), all_ids(&fx, ADDRESSES), "the twin: dan reads each address");
+    drop(before);
+    fx.h.delete_user(&fx.dan).await;
+    assert!(fx.system().get(IDENTITIES, &identity).expect("a read").is_none(), "the offboard step takes the identity");
+    insert_identity(&fx, "i-dan", &fx.dan, &fx.address_support, &fx.support);
+    let data = fx.as_stored(&fx.dan);
+    for collection in [IDENTITIES, DOMAINS, DOMAIN_GROUPS, ADDRESSES] {
+        assert!(found_ids(&data, collection).is_empty(), "deleted dan finds no row of {collection}");
+    }
+    for (collection, id) in [(IDENTITIES, &identity), (DOMAINS, &fx.domain), (DOMAIN_GROUPS, &group), (ADDRESSES, &fx.address_support)] {
+        assert!(data.get(collection, id).expect("a read").is_none(), "deleted dan reads no row of {collection} by id");
+    }
+    not_found(data.delete(IDENTITIES, &identity, None), "deleted dan deletes no identity");
+    assert!(fx.system().get(IDENTITIES, &identity).expect("a read").is_some(), "the identity stays");
+}
+
+/// O7 (plan offboard, D6; no access change for live users): a member (`bob`) and a manager (`ann`) read the same sets
+/// of identities, domains, domain groups and addresses as before the rule terms: each identity of their own, and all
+/// rows of the shared lists. Each deletes its own identity.
+#[tokio::test]
+async fn a_live_user_reads_as_before() {
+    let fx = fixture().await;
+    insert_domain_group(&fx);
+    let ann_identity = insert_identity(&fx, "i-ann", &fx.ann, &fx.address_sales, &fx.sales);
+    let bob_identity = insert_identity(&fx, "i-bob", &fx.bob, &fx.address_sales, &fx.sales);
+    for (name, id, identity) in [("ann", &fx.ann, &ann_identity), ("bob", &fx.bob, &bob_identity)] {
+        let data = fx.user(id);
+        assert_eq!(found_ids(&data, IDENTITIES), BTreeSet::from([identity.clone()]), "{name} reads its own identity only");
+        for collection in [DOMAINS, DOMAIN_GROUPS, ADDRESSES] {
+            assert_eq!(found_ids(&data, collection), all_ids(&fx, collection), "{name} reads each row of {collection}");
+        }
+        passed(data.delete(IDENTITIES, identity, None), &format!("{name} deletes its identity"));
+        assert!(fx.system().get(IDENTITIES, identity).expect("a read").is_none(), "the identity of {name} goes");
+    }
+}
+
+/// O7 (spec 11.3): a guest still reads no domain, domain group or address. The twin: `dan` reads each.
+#[tokio::test]
+async fn a_guest_reads_no_domain_group_or_address() {
+    let fx = fixture().await;
+    insert_domain_group(&fx);
+    for collection in [DOMAINS, DOMAIN_GROUPS, ADDRESSES] {
+        assert!(found_ids(&fx.user(&fx.eve), collection).is_empty(), "eve finds no row of {collection}");
+        assert!(!found_ids(&fx.user(&fx.dan), collection).is_empty(), "the twin: dan finds rows of {collection}");
+    }
 }
 
 /// SS7 (A2): a shared row stays out of Drafts and in its mailbox: `bob` cannot move it to Drafts or to the Inbox of
