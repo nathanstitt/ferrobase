@@ -601,6 +601,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.runtimeMemoryMb" => plain(json!(code.runtime_memory_mb)),
         "serverCode.sharedCallMemoryMb" => plain(json!(code.shared_call_memory_mb)),
         "serverCode.sharedThreadMemoryMb" => plain(json!(code.shared_thread_memory_mb)),
+        // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
+        "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
         // A JS package with a `listen` grant raises the default (ruling 20 of plan 3c-2).
         "serverCode.sharedIdleRuntimes" => derived(json!(pool.idle_runtimes)),

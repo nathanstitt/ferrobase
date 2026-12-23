@@ -87,6 +87,7 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
         grants: Default::default(),
         build_id: "package-config".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

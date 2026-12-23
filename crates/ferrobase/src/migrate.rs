@@ -661,7 +661,7 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
-async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
+pub(crate) async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
     // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c); the npm ones
     // load from the tree of the lock, which `down` made before it opened the database.
     let operator = crate::operation::record::operator_rows(data)?;
@@ -672,6 +672,8 @@ async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<fe
     // The catalogue only: a data step loads against it; the settings of the packages are not needed. `migrate down` runs
     // with no server, so its pool has counts of its own.
     let settings = app.pool_settings(settings, Default::default(), &ferrobase_js::EngineCounts::new())?;
+    // The data steps run on the write runtimes, never as a route call: the pool has no route memory to cut.
+    let bundle = crate::backend::without_route_memory(bundle);
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 

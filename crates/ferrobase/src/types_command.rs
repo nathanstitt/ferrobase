@@ -1043,6 +1043,7 @@ mod tests {
             csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: PackageName::parse(name).unwrap(),

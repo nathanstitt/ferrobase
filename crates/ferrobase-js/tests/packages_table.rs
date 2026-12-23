@@ -46,6 +46,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
         grants: Default::default(),
         build_id: "table".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
