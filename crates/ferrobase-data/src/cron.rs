@@ -46,7 +46,8 @@ pub struct CronRow {
 #[derive(Debug, Clone)]
 pub(crate) enum CronOp {
     Sync { package: String, schedules: Vec<(CronRow, i64)> },
-    Fire { package: String, name: String, due: i64, next: i64, origin: Origin },
+    // Boxed: the origin is much larger than a sync.
+    Fire { package: String, name: String, due: i64, next: i64, origin: Box<Origin> },
 }
 
 /// The answer of a [`CronOp`].

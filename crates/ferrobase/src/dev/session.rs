@@ -814,6 +814,9 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// What the v1 data API of the backend that runs works on; `None` while no backend runs (the answer is 503). It
+    /// changes with the pool, at the same places.
+    data: Arc<RwLock<Option<crate::data_http::ApiBackend>>>,
     /// The routes of the Rust packages of the backend that runs: empty while no backend runs. A getter reads it at each
     /// request, as the pool, so that a restart of the backend does not leave the routers of the old database in service.
     /// It is a field of this session, not a static.
@@ -843,6 +846,13 @@ struct Shared {
     top_level: TopLevel,
 }
 
+/// What the v1 data API of `backend` works on: its database, its pool as the server code, and the call service of its
+/// hub.
+fn api_backend_of(backend: &Backend) -> crate::data_http::ApiBackend {
+    let code: Arc<dyn ferrobase_data::ServerCode> = backend.pool.clone();
+    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone() }
+}
+
 /// The routes of the Rust packages in `rust` at each call.
 fn routes_source(rust: &Arc<RwLock<RustRoutes>>) -> RoutesSource {
     let rust = rust.clone();
@@ -862,6 +872,16 @@ impl Shared {
 
     fn set_files(&self, files: Option<Arc<Files>>) {
         *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
+    }
+
+    fn set_data(&self, backend: Option<&Backend>) {
+        *self.data.write().unwrap_or_else(PoisonError::into_inner) = backend.map(api_backend_of);
+    }
+
+    /// The backend of the v1 data API now.
+    fn data_source(&self) -> crate::data_http::BackendSource {
+        let data = self.data.clone();
+        Arc::new(move || data.read().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     fn set_rust(&self, routes: RustRoutes) {
@@ -907,8 +927,12 @@ impl DevCallers {
 }
 
 impl routes_http::RouteCaller for DevCallers {
-    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
-        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    fn client_address(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> std::net::IpAddr {
+        self.current().map_or_else(|| peer.to_canonical(), |caller| caller.client_address(peer, forwarded_for))
+    }
+
+    fn admit(&self, client: std::net::IpAddr) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(client))
     }
 
     fn caller<'a>(
@@ -918,14 +942,31 @@ impl routes_http::RouteCaller for DevCallers {
         Box::pin(async move {
             match self.current() {
                 Some(caller) => caller.caller(token).await,
-                None => Err(routes_http::CallerRefusal {
-                    code: "server_busy",
-                    status: 503,
-                    message: "the server is busy; send the request again".to_string(),
-                    retry_after: Some(1),
-                }),
+                None => Err(no_backend()),
             }
         })
+    }
+
+    fn identity<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ferrobase_sync::auth::Identity, routes_http::CallerRefusal>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.current() {
+                Some(caller) => caller.identity(token).await,
+                None => Err(no_backend()),
+            }
+        })
+    }
+}
+
+/// The refusal of a bearer while no backend runs: the client sends the request again.
+fn no_backend() -> routes_http::CallerRefusal {
+    routes_http::CallerRefusal {
+        code: "server_busy",
+        status: 503,
+        message: "the server is busy; send the request again".to_string(),
+        retry_after: Some(1),
     }
 }
 
@@ -1633,6 +1674,7 @@ impl DevSession {
             hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            data: Arc::new(RwLock::new(Some(api_backend_of(&backend)))),
             rust,
             help_values: Arc::new(RwLock::new(help_values)),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
@@ -1872,7 +1914,8 @@ impl DevSession {
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
-        let file_routes = files_http::router(Arc::new(
+        // The v1 data API serves its two file paths with the same service.
+        let file_service = Arc::new(
             files_http::FileService::new(
                 Box::new({
                     let files = shared.files.clone();
@@ -1883,7 +1926,8 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone()),
-        ));
+        );
+        let file_routes = files_http::router(file_service.clone());
         // The push device routes: the rule of plain HTTP holds for them too. `dev` has no topic (it captures only).
         let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
             auth: Box::new({
@@ -1902,19 +1946,30 @@ impl DevSession {
             caller: shared.callers.clone(),
             plain_http: shared.plain_http.clone(),
         }));
+        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
+        let data_routes = crate::data_http::router(Arc::new(
+            crate::data_http::DataApi::new(
+                shared.data_source(),
+                shared.callers.clone(),
+                shared.plain_http.clone(),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_files(file_service),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
             .merge(push_routes)
             .merge(help_routes)
+            .merge(data_routes)
             .route(
                 "/ws",
                 any({
-                    let hub = shared.hub.clone();
+                    let (hub, callers) = (shared.hub.clone(), shared.callers.clone());
                     move |request: Request| {
-                        let hub = hub.clone();
-                        async move { sync_socket(&hub, request).await }
+                        let (hub, callers) = (hub.clone(), callers.clone());
+                        async move { sync_socket(&hub, callers.as_ref(), request).await }
                     }
                 }),
             )
@@ -2217,6 +2272,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Down);
         self.shared.set_pool(None);
         self.shared.set_files(None);
+        self.shared.set_data(None);
         self.shared.set_rust(RustRoutes::default());
         self.close_auth().await;
         let stopped = match self.backend.take() {
@@ -2420,6 +2476,8 @@ impl DevSession {
 
     /// One merged batch: steps 1 to 9 of the loop.
     async fn batch(&mut self, waiting: Waiting) {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::hold_batch_on_stdin();
         let started = Instant::now();
         // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
         // it, and the link itself is the change that the re-scan needs.
@@ -2771,6 +2829,7 @@ impl DevSession {
             self.shared.hub.set(HubState::Restarting);
             self.shared.set_pool(None);
             self.shared.set_files(None);
+            self.shared.set_data(None);
             self.shared.set_rust(RustRoutes::default());
             self.close_auth().await;
             self.hooks_after_batch();
@@ -2879,6 +2938,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Running(backend.hub.clone()));
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
+        self.shared.set_data(Some(&backend));
         self.shared.set_rust(backend.rust.as_ref().map_or_default(|running| running.routes.clone()));
         // Each good load of the backend reads the help topics and the settings again (ruling 36).
         self.shared.set_help_values(Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await));
@@ -3229,6 +3289,9 @@ impl DevSession {
         match event {
             // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
             ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                if let Some(native) = platform.native() {
+                    self.shared.native.stock.said_hello(native, &client);
+                }
                 self.native_client(client, platform, NativeState::Connected, fingerprint);
             }
             ClientEvent::Gone { client, platform, .. } if platform != ClientPlatform::Web => {
@@ -3424,10 +3487,15 @@ impl HubSlot {
     }
 }
 
-/// `/ws`: the sync socket of the backend that runs; 503 while none runs.
-async fn sync_socket(hub: &HubSlot, request: Request) -> Response {
+/// `/ws`: the sync socket of the backend that runs; 503 while none runs. The address of the client is computed one time
+/// here, with the rule of the routes (`callers`); a request with no peer address (no `ConnectInfo`) gives `None`.
+async fn sync_socket(hub: &HubSlot, callers: &DevCallers, request: Request) -> Response {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| routes_http::request_client(callers, request.headers(), peer.ip()));
     match hub.hub().await {
-        Some(hub) => upgrade_on(hub, request).await,
+        Some(hub) => upgrade_on(hub, client, request).await,
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

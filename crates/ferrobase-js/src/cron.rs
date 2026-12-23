@@ -259,7 +259,8 @@ impl Inner {
                 tracing::debug!(%error, "no random bytes for the request id of a scheduled run");
             }
         });
-        Origin { request_id, caller: None, depth: 0, chain: Vec::new(), mark: None }
+        // A scheduled run acts for no user: its writes are `job` in the audit log.
+        Origin { kind: ferrobase_data::ActorKind::Job, ..Origin::new(request_id, None) }
     }
 
     /// Fires each schedule that is due. Gives true when a write failed.

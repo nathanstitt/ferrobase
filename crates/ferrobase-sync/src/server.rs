@@ -33,6 +33,7 @@
 //! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    net::IpAddr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -49,8 +50,8 @@ use axum::{
 };
 use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, Clock, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits,
-    ExpandPlan, Expr, Extent, Json, KeyField, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume, ResumeRefusal, Row, RowId,
-    SearchError, SearchSpec, ServerCode, Snapshot, SystemClock, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey, Written,
+    ExpandPlan, Expr, Extent, Json, KeyField, NoServerCode, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId,
+    RowRule, SearchError, SearchSpec, ServerCode, Snapshot, SystemClock, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey,
     effective_filter, is_ulid, new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -447,6 +448,10 @@ const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, 
 /// is below the new horizon, so each subscription takes a snapshot.
 const RAISED: HubClose = HubClose { code: CLOSE_SERVICE_RESTART, reason: "data_changed" };
 
+/// The reason of the close of `Hub::on_rules` (code 1012): a read rule changed with no operation. The client connects
+/// again and takes snapshots.
+pub const RULES_CHANGED: &str = "rules_changed";
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -589,6 +594,8 @@ pub struct Hub {
     generation_closes: watch::Sender<u64>,
     /// One more at each `recheck_channel_defs`. Each connection task watches it.
     channel_defs: watch::Sender<u64>,
+    /// One more at each read rule change with no operation (`Hub::on_rules`). Each connection task watches it.
+    rule_changes: Arc<watch::Sender<u64>>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -674,6 +681,10 @@ pub(crate) struct Counters {
     latest_commit: AtomicU64,
     /// The reads of the prefetch of `change` frames (`FeedCounts::prefetch_queries`).
     prefetch_queries: AtomicU64,
+    /// The full change-feed queries (`FeedCounts::full_queries`).
+    full_queries: AtomicU64,
+    /// The id change-feed queries (`FeedCounts::id_queries`).
+    id_queries: AtomicU64,
     /// The commits that wait for a feed permit (`FeedCounts::waiting`).
     feed_waiting: AtomicUsize,
     sub_waiting: AtomicUsize,
@@ -755,6 +766,11 @@ pub struct FeedCounts {
     /// `Database::expand_rows` for each subscription and set of nodes that a commit gave an `expanded` to. A
     /// delete, and an update that changed no forward link field, read none.
     pub prefetch_queries: u64,
+    /// The full queries of the change feed: a queried subscription read whole again because a table that its rule
+    /// reads changed.
+    pub full_queries: u64,
+    /// The id queries of the change feed: the rows of a queried subscription that a commit changed, read again.
+    pub id_queries: u64,
     /// The commits that wait now for a permit of the change-feed queries, one at most for each connection.
     pub waiting: usize,
 }
@@ -821,6 +837,7 @@ impl Hub {
             build_check: RwLock::new(None),
             generation_closes: watch::Sender::new(0),
             channel_defs: watch::Sender::new(0),
+            rule_changes: Arc::new(watch::Sender::new(0)),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -1196,6 +1213,18 @@ impl Hub {
         })
     }
 
+    /// For `ferrobase_data::Options::on_rules`: a read rule changed with no operation (an install of a new audit set
+    /// changes the `_auditTarget` rule of `audit`). Each connection that holds a subscription, an aggregate or a pending
+    /// query on a collection whose read rule follows the audit set closes with 1012 `rules_changed`: its client connects
+    /// again and takes snapshots under the new rule (a dependent collection never takes a delta). A schema rule change of an
+    /// operation closes the sockets in the same way (`Hub::close_generation`). It runs on the writer thread and never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_rules(&self) -> Box<dyn Fn() + Send> {
+        let changes = self.rule_changes.clone();
+        // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
+        Box::new(move || changes.send_modify(|count| *count += 1))
+    }
+
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
     /// schema is read from the database. The caller computes `schema_version` after the migrations ran.
     ///
@@ -1360,6 +1389,8 @@ impl Hub {
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
             prefetch_queries: self.counters.prefetch_queries.load(Ordering::Relaxed),
+            full_queries: self.counters.full_queries.load(Ordering::Relaxed),
+            id_queries: self.counters.id_queries.load(Ordering::Relaxed),
             waiting: self.counters.feed_waiting.load(Ordering::Relaxed),
         }
     }
@@ -1620,14 +1651,19 @@ fn keep_socket(_socket: &mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpS
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
+///
+/// This endpoint has no address of the client: its calls get `None` (`ctx.client` is `null`).
 async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
-    upgrade_on(hub, request).await
+    upgrade_on(hub, None, request).await
 }
 
 /// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
 /// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
 /// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
-pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
+///
+/// `client` is the address of the client, which the caller computes one time from the peer and its trusted proxies. The
+/// hub keeps it for the life of the socket and gives it to each call; no later frame changes it.
+pub async fn upgrade_on(hub: Arc<Hub>, client: Option<IpAddr>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -1669,7 +1705,7 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-                    serve(socket, hub, id, slot, generation_closes).await;
+                    serve(socket, hub, id, slot, client, generation_closes).await;
                 }
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
@@ -2356,6 +2392,8 @@ pub(crate) struct Connection {
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
     began: std::time::Instant,
+    /// The address of the client from the upgrade (`upgrade_on`); each call gets it. No frame changes it.
+    client: Option<IpAddr>,
 }
 
 /// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
@@ -2430,109 +2468,6 @@ fn fallback_random(fallback: &AtomicU64) -> [u8; 10] {
     let mut random = [0u8; 10];
     random[2..].copy_from_slice(&fallback.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     random
-}
-
-/// The `(collection, id)` of each op of a batch, for the read of the `old` records of its guards. An insert gives the
-/// id of its row (or an empty id, which no stored row has).
-fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
-    ops.iter()
-        .map(|op| match op {
-            Op::Insert { collection, row } => {
-                let id = match row.get("id") {
-                    Some(Value::Text(id)) => id.clone(),
-                    _ => String::new(),
-                };
-                (collection.clone(), RowId::from(id))
-            }
-            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-        })
-        .collect()
-}
-
-/// A client batch under its write key, with the server code (spec section 8.4): the stored answer of a repeat first,
-/// then the session (it can wait for a write runtime), then, with a session, the `old` records and the guards, and last
-/// the write with the session. The lock order is a write runtime, then the writer: the session exists before the
-/// command goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
-///
-/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored. A
-/// refusal that is not stored is the answer only when the key still holds no answer (`Database::store_refusal_for`).
-///
-/// `mark` is the mark of a connection of an impersonation session (1c spec section 21): the commit writes it, so it
-/// marks the writes of the batch's hooks too.
-fn write_batch(
-    database: &Database,
-    code: &dyn ServerCode,
-    (user, mark): (&User, Option<CommitMark>),
-    key: &WriteKey,
-    ops: Vec<Op>,
-    request_id: String,
-) -> Result<Written, WriteError> {
-    // A repeat gets the stored answer, and takes no session and runs no guard and no hook: a full pool never refuses the
-    // resend of a committed write (final review of 3a, item 1). A replayed key has no records.
-    if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
-        return answer;
-    }
-    // The server code of this write is read one time: its session and its guards are of one generation, and the writer
-    // refuses the write when an operation installed another generation before the write reaches it (I1 of the review of
-    // Task 12 of plan 4c).
-    let pinned = code.pinned();
-    let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
-        Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
-        None => (code, None),
-    };
-    // A twin of the write can commit the key while this one waits for a write runtime.
-    let Ok(mut session) = code.session(&ops) else {
-        return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
-    };
-    if let Some(held) = session.as_mut() {
-        let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
-        // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
-        // read, gets `None` from `stored_rows`.
-        let old: Vec<Option<Row>> =
-            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = code.guard(held.as_mut(), user, &request_id, &ops, &old) {
-            drop(session);
-            return database.store_refusal_for(user, key, &ops, &refusal);
-        }
-    }
-    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
-    database.write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)
-}
-
-/// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for
-/// each code, so that no SQL text, file path or panic text reaches a client (spec 14.2).
-const STORAGE_MESSAGE: &str = "the server could not store this write";
-const SERVER_ERROR_MESSAGE: &str = "the server could not do this write";
-
-/// The error body of a failed write for the client. A `storage` or `server_error` failure gets the fixed message of its
-/// code, and its detail goes to the log as one `error` event with the code and the request id. The other codes are
-/// refusals whose messages are written for the client.
-fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
-    let message = match failure {
-        WriteError::Storage(detail) => Some((STORAGE_MESSAGE, detail.as_str())),
-        WriteError::ServerError(detail) => Some((SERVER_ERROR_MESSAGE, detail.as_str())),
-        _ => None,
-    };
-    let Some((message, detail)) = message else {
-        tracing::debug!(code = failure.code(), "refused");
-        return ErrorBody::of(failure);
-    };
-    tracing::error!(code = failure.code(), request_id, detail, "a write failed on the server");
-    ErrorBody {
-        code: failure.code().to_string(),
-        message: message.to_string(),
-        field: None,
-        reason: failure.reason().map(str::to_string),
-        seq: None,
-    }
-}
-
-/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
-fn read_failure(error: QueryError) -> WriteError {
-    match error {
-        QueryError::Stopped => WriteError::Busy,
-        other => WriteError::Storage(other.to_string()),
-    }
 }
 
 /// The longest part of a user id that an error message shows.
@@ -3276,6 +3211,29 @@ impl Connection {
         self.pending_channels.remove(id);
     }
 
+    /// `Hub::on_rules`: a read rule that follows the audit set changed. A connection that holds a subscription, an aggregate
+    /// or a pending `sub` or `agg` on such a collection closes after this turn with 1012 `rules_changed`, so that its client
+    /// takes snapshots under the new rule. Another connection stays.
+    fn rules_changed(&mut self) {
+        let (Some(session), Some(database)) = (self.session.as_ref(), self.hub.database.get()) else { return };
+        let schema = database.schema();
+        let follows = |collection: &CollectionName| {
+            schema.collections.get(collection).and_then(|c| c.rules.read.as_ref()).is_some_and(RowRule::holds_audit_target)
+        };
+        let pending = match &self.pending {
+            Some(PendingQuery::Sub(pending)) => Some(&pending.collection),
+            Some(PendingQuery::Agg(pending)) => Some(&pending.collection),
+            Some(PendingQuery::Keys(_)) | None => None,
+        };
+        let holds = session.subscriptions.values().any(|subscription| follows(&subscription.collection))
+            || session.aggregates.values().any(|aggregate| follows(aggregate.collection()))
+            || pending.is_some_and(follows);
+        if holds {
+            tracing::debug!("a read rule changed; a connection that reads its collection closes and takes snapshots");
+            self.close_with = Some((CLOSE_SERVICE_RESTART, RULES_CHANGED));
+        }
+    }
+
     /// `Hub::recheck_channel_defs` (plan 2d-2, ruling AF): each channel subscription whose channel the service no longer
     /// has, or has with another definition, ends with `chclosed` and `channel_changed`; each `chsub` that waits for its
     /// function rule under such a definition ends with an `error` of that code (the drop of its `RuleRun` cancels the run).
@@ -3362,6 +3320,7 @@ impl Connection {
             scopes: session.scopes,
             mark: session.mark.clone(),
             binding: session.binding.clone(),
+            client: self.client,
         };
         // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
@@ -3866,6 +3825,10 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        if let Some(message) = audit_collection_refusal(definition, filter.as_ref()) {
+            record_failure(AUDIT_COLLECTION_REQUIRED, message);
+            return vec![error(AUDIT_COLLECTION_REQUIRED, message, Some(id))];
+        }
         let ordered = match order.extent() {
             Ok(ordered) => ordered,
             Err(message) => {
@@ -4161,6 +4124,10 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        if let Some(message) = audit_collection_refusal(definition, filter.as_ref()) {
+            record_failure(AUDIT_COLLECTION_REQUIRED, message);
+            return vec![error(AUDIT_COLLECTION_REQUIRED, message, Some(id))];
+        }
         if let Err(failure) = definition.check_aggregate(&query) {
             let failure = QueryError::InvalidAggregate(failure);
             let message = failure.to_string();
@@ -4425,18 +4392,28 @@ impl Connection {
         let logged_id = request_id.clone();
         // A write of an impersonation session writes its mark in the commit's transaction (1c spec section 21), with
         // the writes of its hooks.
-        let result = blocking(move || write_batch(&database, &*code, (&user, mark), &key, ops, request_id)).await;
+        let result = blocking(move || {
+            crate::client_write::write_batch(&database, &*code, (&user, mark), crate::client_write::WriteMode::Keyed(&key), ops, request_id)
+        })
+        .await;
         let failure = match result {
-            Ok(Ok(written)) => {
+            Ok(Ok(crate::client_write::ClientWritten::Committed(written))) => {
                 Span::current().record("seq", written.seq);
                 return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
+            // A keyed write never answers as a dry run; the client gets `server_error`, not a number.
+            Ok(Ok(crate::client_write::ClientWritten::DryRun(_))) => WriteError::ServerError("a keyed write answered as a dry run".into()),
             Ok(Err(failure)) => failure,
             // A panic of the write's task: its text stays in the log.
             Err(failure) => WriteError::ServerError(format!("the task of the write failed: {failure}")),
         };
         Span::current().record("code", failure.code());
-        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(write_failure_body(&failure, &logged_id)) }]
+        vec![ServerMessage::WriteResult {
+            id,
+            ok: false,
+            seq: None,
+            error: Some(crate::client_write::write_failure_body(&failure, &logged_id)),
+        }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
@@ -4487,8 +4464,13 @@ impl Connection {
         if !session.subscriptions.values().any(|subscription| queried(&subscription)) {
             return false;
         }
-        let (touched, affected) = commit_scope(database, commit, true);
-        session.subscriptions.values().filter(queried).any(|subscription| requery_for(subscription, commit, &touched, &affected).is_some())
+        let schema = database.schema();
+        let (touched, affected) = commit_scope_in(&schema, commit);
+        session
+            .subscriptions
+            .values()
+            .filter(queried)
+            .any(|subscription| requery_for(&schema, subscription, commit, &touched, &affected).is_some())
     }
 
     async fn on_commit(&mut self, commit: &Commit, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
@@ -4545,7 +4527,7 @@ impl Connection {
                     }
                 }
                 Tracking::Queried { .. } => {
-                    let requery = requery_for(subscription, commit, &touched, &affected);
+                    let requery = requery_for(&schema, subscription, commit, &touched, &affected);
                     if requery.is_none() {
                         // Nothing that the rows read changed: they are those of this commit too.
                         subscription.synced_seq = commit.seq;
@@ -4745,20 +4727,77 @@ fn commit_scope_in<'c>(schema: &ferrobase_data::Schema, commit: &'c Commit) -> (
     (touched, affected)
 }
 
+/// The code of a `sub` or an `agg` on a collection whose read rule follows the audit set (`audit`) with no `collection`
+/// `_eq` a text in its `where` (design of the audit log, section 5.3).
+pub const AUDIT_COLLECTION_REQUIRED: &str = "audit_collection_required";
+
+/// The text of `AUDIT_COLLECTION_REQUIRED`.
+const AUDIT_COLLECTION_MESSAGE: &str = "a sub or an agg on audit needs \"collection\": {\"_eq\": \"<package>/<collection>\"} in its where";
+
+/// The refusal of a `sub` or an `agg` on `definition` with `filter`: `Some` when the read rule of the collection follows the
+/// audit set and the filter names no collection address ([`audit_target_of`]).
+fn audit_collection_refusal(definition: &ferrobase_data::Collection, filter: Option<&Expr>) -> Option<&'static str> {
+    let follows = definition.rules.read.as_ref().is_some_and(RowRule::holds_audit_target);
+    (follows && audit_target_of(filter).is_none()).then_some(AUDIT_COLLECTION_MESSAGE)
+}
+
+/// The value of a `collection` `_eq` a text that the filter requires: the filter itself, or a part of an `_and` of it (at
+/// any depth). Each row of the filter has this collection address.
+fn audit_target_of(filter: Option<&Expr>) -> Option<&str> {
+    match filter? {
+        Expr::Eq(field, value) => match (&**field, &**value) {
+            (Expr::Field(name), Expr::Value(ferrobase_data::Scalar::Text(target))) if name == "collection" => Some(target.as_str()),
+            _ => None,
+        },
+        Expr::And(parts) => parts.iter().find_map(|part| audit_target_of(Some(part))),
+        _ => None,
+    }
+}
+
 /// The feed query that `commit` needs for a queried subscription: a full query when a dependency of its
 /// rule changed, an id query when only rows of its collection changed, else none.
+///
+/// A subscription whose read rule follows the audit set (`audit`) has `collection` `_eq` a target in its filter
+/// (`subscribe` refuses it otherwise): only its rows of that collection can change. It gets a full query only when the
+/// commit touched [`ferrobase_data::Schema::audit_scope`] of the target, and an id query only for the changed rows of
+/// `audit` of that target: a commit of another registered collection, which writes its own `audit` rows, queries nothing.
 fn requery_for(
+    schema: &ferrobase_data::Schema,
     subscription: &Subscription,
     commit: &Commit,
     touched: &BTreeSet<&CollectionName>,
     affected: &BTreeSet<CollectionName>,
 ) -> Option<Requery> {
+    let follows =
+        schema.collections.get(&subscription.collection).and_then(|c| c.rules.read.as_ref()).is_some_and(RowRule::holds_audit_target);
+    if let Some(target) = audit_target_of(subscription.filter.as_ref()).filter(|_| follows) {
+        if schema.audit_scope(target).iter().any(|collection| touched.contains(collection)) {
+            return Some(Requery::Full);
+        }
+        let ids: BTreeSet<RowId> = commit
+            .changes
+            .iter()
+            .filter(|change| change.collection == subscription.collection && audit_row_of(change, target))
+            .map(change_id)
+            .collect();
+        return (!ids.is_empty()).then_some(Requery::Ids(ids));
+    }
     if affected.contains(&subscription.collection) {
         Some(Requery::Full)
     } else if touched.contains(&subscription.collection) {
         Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
     } else {
         None
+    }
+}
+
+/// True when the changed `audit` row can be a row of `target`: its old or its new row has that `collection`, or neither
+/// is known (a value that does not convert): then the id query looks.
+fn audit_row_of(change: &ferrobase_data::Change, target: &str) -> bool {
+    let of = |row: &Row| matches!(row.get("collection"), Some(Value::Text(collection)) if collection == target);
+    match (change.old.row(), change.new.as_ref()) {
+        (None, None) => true,
+        (old, new) => old.is_some_and(of) || new.is_some_and(of),
     }
 }
 
@@ -4990,8 +5029,14 @@ async fn follow(
     let keys = query.keys.map(|set| (set.key().clone(), set.values()));
     let (search, search_ops) = (query.search.cloned(), query.search_ops);
     let (kind, scope) = match requery {
-        Requery::Full => ("full", None),
-        Requery::Ids(ids) => ("ids", Some(ids)),
+        Requery::Full => {
+            query.counters.full_queries.fetch_add(1, Ordering::Relaxed);
+            ("full", None)
+        }
+        Requery::Ids(ids) => {
+            query.counters.id_queries.fetch_add(1, Ordering::Relaxed);
+            ("ids", Some(ids))
+        }
     };
     let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
     // The permit moves into the blocking task, so it is held exactly while the query runs, also when
@@ -5327,7 +5372,14 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut generation_closes: watch::Receiver<u64>) {
+async fn serve(
+    mut socket: Socket,
+    hub: Arc<Hub>,
+    id: u64,
+    slot: SocketSlot,
+    client: Option<IpAddr>,
+    mut generation_closes: watch::Receiver<u64>,
+) {
     #[cfg(feature = "test-support")]
     let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
@@ -5362,12 +5414,15 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         expiry: None,
         bucket,
         began,
+        client,
     };
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
     let mut stop = connection.hub.stop.subscribe();
     // `Hub::recheck_channel_defs`; a change before this point is not one for this connection (it has no subscription).
     let mut channel_defs = connection.hub.channel_defs.subscribe();
+    // `Hub::on_rules`; a change before this point is not one for this connection (it has no subscription).
+    let mut rule_changes = connection.hub.rule_changes.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -5455,6 +5510,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // `queued_frames` while the connection was busy is handled before the next turn.)
             Ok(()) = channel_defs.changed() => {
                 connection.recheck_channel_defs()
+            }
+            // Before the pending query: a `sub` whose query read the old rule must not become live after the change.
+            Ok(()) = rule_changes.changed() => {
+                connection.rules_changed();
+                Vec::new()
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
                 match (connection.pending.take(), result) {

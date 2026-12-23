@@ -30,6 +30,7 @@ After sub-project 4, no code of the server names the package `app`, and the core
 | A package registry of Ferrobase (a server that lists packages) | Not in the design. npm is the registry |
 | Client extension points other than routes, nav, settings screens and help (slots, sidebar parts, setup steps) | Later, each as an addition to the manifest |
 | Package terms that an owner accepts | Later. tinycld has them; Ferrobase has no need now |
+| A seat rule of a Rust package | Later (section 10.6). Only JS server code registers a seat rule |
 | Signed packages | Not in the design. Trust is the integrity value of the lockfile and the operator's grant (section 16) |
 
 ## 3. Terms
@@ -318,6 +319,15 @@ export default defineManifest({
 
 - `ferrobase types` writes `ferrobase-env.d.ts` and `ferrobase-fields.ts` in the `server/` directory of each package (they were in `<app>/server/`). The file of package A lists the schemas of A, of the core and of A's peers, and no others. So `tsc` refuses a reference to a collection that A cannot address.
 - A Rust package publishes its `schema.ts` in an npm package (`@ferrobase/<name>-schema`), so client code and dependants get its types. Section 12.3.
+
+### 10.6 The seat rule (plan 2026-12-22 seat-refusal, G62)
+
+- `hooks.beforeSeat(run)` registers a seat rule (registration kind `seat`, `RegistrationKind::Seat`). It names no collection. It runs before each insert or update of `users` that gives a row a seat, in the transaction of the write (auth spec 1c, section 6b).
+- Any package can register one. The seat rules of all packages run in registration order, in one list of the generation (`HookTable::seat`); the first refusal wins and the rest do not run.
+- The rule is pure: each request to the transaction is refused (`unavailable_here`), and so are `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers. `config` (`pkg.<package>.<key>`) and `log` work, so a cap comes from a setting of the package.
+- `throw reject(code, message)` gives `seat_refused` with the message; each other end gives `seat_check_failed` (fail closed).
+- A bundle with a seat rule gives its own session to each write with an insert or update of `users`, and a real lease to each `db.transaction`, so the rule runs on the session of the write. A write with no session takes a seat session from the code source of the database; the binary attaches the pool at each backend start and the live code of `serve`, both held weakly.
+- **Later (plan seat-refusal, L1 / R10).** A Rust package cannot register a seat rule. The data layer takes any `ServerCode`, so a later Rust registration (a `ServerCode`, or a hook of `RustPackage`) needs no change of the auth paths.
 
 ## 11. Directory layouts
 
@@ -993,7 +1003,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 - The snapshot key (rulings 14 and 41) also covers the schemas, the packages, the start of the clock, the environment, the seed assets and the hash of the executable. Settings and secrets are not in it.
 - The cache (rulings 15 and 41): a make takes an exclusive lock and a restore a shared lock of `<cache>/seed/lock`.
 - A snapshot is restored only into an empty database (rulings 16, 17 and 40). A database is empty when it has no file or no table `_meta`, or when `_meta.seq` is 0 and it has no user and no row in `_secrets`, `_kv`, `_oauth_providers`, `_tls_certs`, `_acme_accounts` and `_totp`. A restore replaces `files/` and `secret.key` of the data directory with those of the snapshot. A start that would restore into an empty database refuses a master key from the environment or the `.env` file (`seed_key_from_env`): the snapshot holds secrets that its own key wraps. A database that has data gets a run in place. `ferrobase seed` no longer refuses a database that is not empty (`database_not_empty` is gone). A dev mark `_meta('dev', 1)` decides `production_seed_needed`.
-- `ferrobase seed` (rulings 19, 29, 42, 43 and 47) runs in place on a database, through the control op `seed.run` when a server holds the directory (the nightly demo reset, the reset of a running `dev`), else it holds the lock itself. It uses no snapshot. `seed_migrations_pending`, `seed_reload_pending` and `seed_running` are its refusals.
+- `ferrobase seed` (rulings 19, 29, 42, 43 and 47) runs in place on a database, through the control op `seed.run` when a server holds the directory (the nightly demo reset, the reset of a running `dev`), else it holds the lock itself. It uses no snapshot. `seed_migrations_pending`, `seed_reload_pending` and `seed_running` are its refusals. The text of `seed_migrations_pending` names the exact command, with the given paths: `ferrobase dev --app <app> --data <data>` for a dev-marked database, else `ferrobase serve --app <app> --data <data>`.
 - `ferrobase dev --seed` (ruling 21) restores the snapshot into an empty dev database, and runs in place on a database that has data. A later restart of the backend does not seed again.
 - `test-server` (ruling 20) restores the snapshot of its environment when the app has a seed. `/_test/session` and `signInAs` give a session of a seeded user. A native e2e test signs in with the seed password through the sign-in screen (ruling 51).
 - `.ferrobase/` is in the `.gitignore` of the repository (ruling 58).

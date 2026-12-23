@@ -74,6 +74,11 @@ export const docsNav: DocSection[] = [
                 description: 'The core collections for groups of users.',
             },
             {
+                slug: 'the-audit-log',
+                label: 'The audit log',
+                description: 'Record who changed a record, what changed, and when.',
+            },
+            {
                 slug: 'seed-data',
                 label: 'Seed data',
                 description: 'Fill a database with data for development, tests and demos.',
@@ -142,6 +147,11 @@ export const docsNav: DocSection[] = [
                 slug: 'files',
                 label: 'Files',
                 description: 'Upload, attach and download files, on disk or in S3.',
+            },
+            {
+                slug: 'remote-command-line',
+                label: 'Remote command line',
+                description: 'Use the data of a running server from a script or an agent, and the v1 HTTP API.',
             },
             {
                 slug: 'email',

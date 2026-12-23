@@ -49,6 +49,9 @@ pub enum RegistrationKind {
     Before,
     /// `hooks.beforeCommit`.
     BeforeCommit,
+    /// `hooks.beforeSeat`: a seat rule of the app. The data layer calls it before a write of `users` that gives a row a
+    /// seat. It has no collection and no operation.
+    Seat,
     /// `hooks.after`.
     After,
     /// `jobs.define`.
@@ -91,6 +94,7 @@ impl RegistrationKind {
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
+            "seat" => Some(RegistrationKind::Seat),
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
@@ -110,6 +114,7 @@ impl RegistrationKind {
             RegistrationKind::Guard => "hooks.guard",
             RegistrationKind::Before => "hooks.before",
             RegistrationKind::BeforeCommit => "hooks.beforeCommit",
+            RegistrationKind::Seat => "hooks.beforeSeat",
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
@@ -357,6 +362,7 @@ impl Registrations {
             }
         }
         table.check_cron_jobs()?;
+        table.check_audit(schema)?;
         table.check_channel_rules()?;
         if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
             return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
@@ -384,6 +390,27 @@ impl Registrations {
                     &registration.position,
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// The entries of the registry `ferrobase.audit`, checked against `schema` (the merged schema of the bundle, with the
+    /// declared audit set of the Rust packages), in the order of the calls (design of the audit log, section 3.3). The
+    /// value check of the registry saw their shape only: it has no schema and no package.
+    fn check_audit(&self, schema: &Schema) -> Result<(), LoadError> {
+        let Some(entries) = self.registries.get(crate::audit::AUDIT_REGISTRY) else { return Ok(()) };
+        let mut set = schema.audit().declared();
+        for entry in entries {
+            let position = self.all.get(entry.index).map_or_default(|registration| registration.position.clone());
+            let refused = |reason: String| {
+                let message =
+                    format!("registries.provide: the entry of the registry `{}` is refused: {reason}", crate::audit::AUDIT_REGISTRY);
+                refuse_with(ferrobase_data::AUDIT_REGISTRATION, message, &position)
+            };
+            let Some(registration) = entry.value.as_ref().and_then(|value| crate::audit::registration_of(&entry.package, value)) else {
+                return Err(refused("the value is not an entry of the registry".to_string()));
+            };
+            set.add(schema, &registration, true).map_err(|error| refused(error.reason))?;
         }
         Ok(())
     }
@@ -463,6 +490,8 @@ impl Registrations {
                 self.hooks.after.entry((collection.clone(), operation)).or_default().push(index);
             }
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
+            // The seat rules run in the order of their registrations, and the first refusal wins.
+            (RegistrationKind::Seat, _, _, _) => self.hooks.seat.push(index),
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert((registration.package.clone(), job.clone()), index).is_some() {
                     return Err(refuse(
@@ -771,6 +800,12 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     if raw.kind == RegistrationKind::Seed {
         if !raw.function {
             return Err(refuse(format!("{function}: the seed is not a function"), &checked.position));
+        }
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Seat {
+        if !raw.function {
+            return Err(refuse(format!("{function}: the seat rule is not a function"), &checked.position));
         }
         return Ok(checked);
     }

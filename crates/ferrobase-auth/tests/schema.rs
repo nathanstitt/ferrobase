@@ -26,8 +26,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core tables (`users`, the two group tables, `app_passwords`) as the generator makes
-/// them; `install` is not run.
+/// The database in `dir` with the core tables (`users`, the two group tables, `app_passwords`, `audit`) as the
+/// generator makes them; `install` is not run.
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -38,8 +38,8 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    let tables =
-        ["users", "user_groups", "group_members", "app_passwords"].map(|table| (table, create_statements(&schema, table).expect("ddl")));
+    let tables = ["users", "user_groups", "group_members", "app_passwords", "audit"]
+        .map(|table| (table, create_statements(&schema, table).expect("ddl")));
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         for (table, statements) in tables {
             let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)", [table], |r| r.get(0))?;
@@ -214,6 +214,53 @@ fn install_repairs_its_objects() {
     assert!(!triggers(&db).contains("users_last_superuser_delete"));
     install(&db).expect("install");
     assert_eq!(texts(&db), wanted);
+}
+
+/// The plan of the read by managers, Task 1: an `_auth_events` of the older shape (no `subject_superuser`) stops
+/// `install` with `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs.
+#[test]
+fn an_older_events_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _auth_events stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no subject_superuser); start with a new data directory"),
+        "{error:?}"
+    );
+    let columns = columns(&db, "_auth_events");
+    assert!(!columns.iter().any(|(name, _, _)| name == "subject_superuser"), "no column is added: {columns:?}");
+    // The fix round of Task 2: a table with `subject_superuser` but no `impersonation` stops too, with its own message.
+    let marked = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(marked.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL, \
+         \"subject_superuser\" INTEGER NOT NULL CHECK (\"subject_superuser\" IN (0, 1))) STRICT"
+            .into(),
+    )
+    .expect("the table with no impersonation");
+    let error = install(&db).expect_err("an _auth_events with no impersonation stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no impersonation); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = crate::schema::columns(&db, "_auth_events");
+    assert!(!shape.iter().any(|(name, _, _)| name == "impersonation"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
 }
 
 /// Review 8, item 5: a trigger on a private table that `install` does not list (a migration made it before the guard,
@@ -472,7 +519,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     ),
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
-    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12"),
 ];
 
 /// The columns of a table: (name, declared type, not null).
