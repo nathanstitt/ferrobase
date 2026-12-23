@@ -13,7 +13,7 @@ use dev::{Harness, copy_app, copy_native_app, repo};
 use ferrobase::dev::{
     ca::DevCa,
     events::Event,
-    tls::{CA_PATH, TlsListener, prepare, server_config},
+    tls::{CA_PATH, TLS_PORT_PATH, TlsListener, prepare, server_config},
 };
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -400,12 +400,38 @@ async fn the_ca_path_gives_the_certificate_and_not_the_key() {
     h.stop().await;
 }
 
+/// nb-trust-ports: a native debug app reads the TLS port from the dev server of its bundle (the plain HTTP origin), so
+/// a server with `--tls-port 0` needs no port fixed in the bundle. The same answer on the HTTPS listener.
 #[tokio::test]
-async fn with_no_tls_the_ca_path_is_404() {
+async fn the_tls_port_path_gives_the_port_of_the_https_listener() {
+    let (h, ca) = start(false).await;
+    let tls_port = h.tls_port.unwrap();
+    for (status, text) in [
+        h.raw_text(&format!("GET {TLS_PORT_PATH} HTTP/1.1\r\nHost: localhost:{}", h.port)).await,
+        get(&trusting(&ca), tls_port, TLS_PORT_PATH).await,
+    ] {
+        assert_eq!(status, 200, "{text}");
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("content-type: application/json"), "{head}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::json!({ "port": tls_port }), "{body}");
+    }
+    // The guard covers the path as each other path: a Host with another port is refused.
+    let (status, text) = h.raw_text(&format!("GET {TLS_PORT_PATH} HTTP/1.1\r\nHost: localhost:{tls_port}")).await;
+    assert_eq!(status, 403, "{text}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_no_tls_the_ca_path_and_the_tls_port_path_are_404() {
     let (dir, app, data) = copy_app(&repo().join("e2e/fixture-dev"), &[]);
     let h = Harness::start_on(&app, &data, vec![dir], |_| {}).await;
-    let (status, text) = h.raw_text(&format!("GET {CA_PATH} HTTP/1.1\r\nHost: localhost:{}", h.port)).await;
-    assert_eq!(status, 404, "{text}");
+    for path in [CA_PATH, TLS_PORT_PATH] {
+        let (status, text) = h.raw_text(&format!("GET {path} HTTP/1.1\r\nHost: localhost:{}", h.port)).await;
+        assert_eq!(status, 404, "{path}: {text}");
+    }
     assert!(!h.ready.line().contains("\"tlsUrl\""), "{}", h.ready.line());
     h.stop().await;
 }

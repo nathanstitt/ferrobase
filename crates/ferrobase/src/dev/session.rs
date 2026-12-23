@@ -835,6 +835,8 @@ struct Shared {
     native: NativeRoutes,
     /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
     ca_pem: Option<Arc<str>>,
+    /// The port of the HTTPS listeners of `--tls`; `None`: [`super::tls::TLS_PORT_PATH`] is 404.
+    tls_port: Option<u16>,
     /// The top-level paths and the claimed paths of the Rust packages, one value for the session: each listener's router
     /// gets a clone, so the listeners share one claim cache and a refused claim is logged one time for each generation
     /// (plan dav-1c, rulings 7 and 8).
@@ -1633,6 +1635,7 @@ impl DevSession {
             lazy,
             native,
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
+            tls_port: tls.as_ref().map(|tls| tls.port),
             top_level,
         };
         let mut dev = DevSession {
@@ -1968,6 +1971,13 @@ impl DevSession {
                         let ca_pem = ca_pem.clone();
                         async move { ca_certificate(ca_pem.as_deref()) }
                     }
+                }),
+            )
+            .route(
+                super::tls::TLS_PORT_PATH,
+                get({
+                    let tls_port = shared.tls_port;
+                    move || async move { tls_port_answer(tls_port) }
                 }),
             )
             .route(
@@ -3438,6 +3448,22 @@ fn ca_certificate(ca_pem: Option<&str>) -> Response {
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             ],
             pem.to_string(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `GET /__ferrobase/dev/tls-port`: `{"port":<n>}` with `--tls`, else 404. A debug app reads the port from the dev server
+/// of its bundle, so a server with `--tls-port 0` needs no port fixed in the bundle.
+fn tls_port_answer(tls_port: Option<u16>) -> Response {
+    match tls_port {
+        Some(port) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            serde_json::json!({ "port": port }).to_string(),
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
