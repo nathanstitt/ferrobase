@@ -487,6 +487,8 @@ Referrer-Policy: no-referrer
 | `identity_not_linked` | 403 | The provider identity belongs to no user |
 | `not_found` | 404 | No such row for this caller; a route that is off (OTP, setup after the first superuser) |
 | `conflict` | 409 | The email, username or id is in use (admin routes only); `identity_in_use`, `already_enrolled`, `last_superuser` and `last_sign_in_method` are their own codes with 409 |
+| `demo_user_role` | 409 | The change would make a user with the demo marker a superuser, a manager or a user of the first role. Clear the marker first |
+| `demo_user_password` | 409 | A manager reset link, its use, or the CLI `set-password` for a user with the demo marker. Clear the marker first |
 | `seat_refused` | 402 | The seat rule of the app refused a write that gives a seat (section 6b). The message is the app's |
 | `too_large` | 413 | The body is larger than 64 KiB |
 | `unsupported_media_type` | 415 | Section 11.1 |
@@ -584,7 +586,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
-| R39 | GET `/admin/users?after=&limit=&deleted=` | manager; superuser for `deleted=true` | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active` or `disabled`. Deleted users are left out; `deleted=true` lists only them, with `state` `deleted` (section 6a) | `forbidden` | G |
+| R39 | GET `/admin/users?after=&limit=&deleted=` | manager; superuser for `deleted=true` | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active`, `disabled` or `package` (a demo user that a seed made with no password; it signs in only through the route of its package). Deleted users are left out; `deleted=true` lists only them, with `state` `deleted` (section 6a) | `forbidden` | G |
 | R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role`, `seat_refused`, `seat_check_failed` (section 6b, kind `invite`) | M |
 | R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends. It writes no `users` op and gives no seat, so the seat rule does not run (section 6b) | `forbidden`, `not_found`, `conflict` (the user is active) | M |
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |

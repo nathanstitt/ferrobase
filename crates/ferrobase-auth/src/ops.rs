@@ -221,8 +221,12 @@ pub(crate) fn checked(
     let refusal = Refusal::default();
     let (settings, actor, target, kept) = (auth.settings.clone(), actor.clone(), target.to_string(), refusal.clone());
     let timer = auth.timer.clone();
+    // A password that another person sets for a demo user is refused (the package-sessions design, R10).
+    let password = matches!(act, Act::ResetPassword);
     let first = move |tx: &Transaction<'_>| {
-        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms()).map_err(|error| kept.refuse(error))
+        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms())
+            .and_then(|()| if password { crate::package_sessions::demo_password_check_in(tx, &target) } else { Ok(()) })
+            .map_err(|error| kept.refuse(error))
     };
     (refusal, first)
 }
@@ -1042,10 +1046,11 @@ pub async fn seed_demo_user_create(auth: &Auth, package: &ferrobase_data::Packag
 
 /// `user.set_password`: the password rules, a new hash, the end of each session and pending step of the user, and the
 /// delete of each app password of the user, with the event `password.set`. Returns the count of the sessions that ended.
+/// A demo user is refused inside the write (R10).
 ///
 /// # Errors
 ///
-/// `not_found`, `weak_password`, `invalid_request`, `busy`, `storage`.
+/// `not_found`, `weak_password`, `invalid_request`, `demo_user_password` (409), `busy`, `storage`.
 pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password: &str) -> AuthResult<usize> {
     let id = auth.resolve_user(user)?;
     auth.permit(actor, &id, Act::ResetPassword)?;

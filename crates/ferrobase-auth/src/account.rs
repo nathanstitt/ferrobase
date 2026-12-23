@@ -666,7 +666,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409), `busy`,
+    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409),
+    /// `demo_user_password` (409: a link of R45 for a user that now has the demo marker; the token stays), `busy`,
     /// `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
@@ -698,6 +699,10 @@ impl Auth {
                         let by_request = used.created_by.as_deref() == Some("system");
                         if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
+                        }
+                        // A link of R45 that a manager made before the demo marker was set gives no password either.
+                        if !by_request {
+                            crate::package_sessions::demo_password_check_in(tx, &user).map_err(|error| kept.refuse(error))?;
                         }
                         set_password_in(tx, &kept, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
@@ -734,11 +739,11 @@ impl Auth {
     /// superuser target needs a superuser actor. The route requires step-up. With `send.send_mail` the mail goes to
     /// `send.send_to`, else to the user's address. The event `password.reset_link` records the actor and `sendTo`. The
     /// checks of the actor and the target run again inside the write (review 20, item 1). An invited user is refused
-    /// there too: only R20 makes an invited user active (the ruling after Task 22).
+    /// there too: only R20 makes an invited user active (the ruling after Task 22). A demo user is refused there too (R10).
     ///
     /// # Errors
     ///
-    /// `not_found`, `forbidden`, `conflict` (the user is invited), `invalid_email`, `session_ended`, `user_disabled`,
+    /// `not_found`, `forbidden`, `conflict` (the user is invited), `demo_user_password` (409), `invalid_email`, `session_ended`, `user_disabled`,
     /// `storage`.
     pub fn password_reset_link(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
         self.password_reset_link_from(actor, user, send, &Source::default())

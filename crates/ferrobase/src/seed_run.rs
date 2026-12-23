@@ -884,10 +884,13 @@ async fn create_user_of(
         }
     };
     // The demo marker of the seed's own package (R10): a user that has it already writes nothing more. A seed with no
-    // `demo` leaves a marker as it is.
+    // `demo` clears the marker of its own package and keeps the marker of another package.
+    let (target, marker) = (view.id.clone(), package.clone());
     if args.demo {
-        let (target, package) = (view.id.clone(), package.clone());
-        auth_blocking(auth, move |auth| auth.set_demo_package(&Actor::System, &target, Some(&package)).map_err(|error| refusal(&error)))
+        auth_blocking(auth, move |auth| auth.set_demo_package(&Actor::System, &target, Some(&marker)).map_err(|error| refusal(&error)))
+            .await?;
+    } else {
+        auth_blocking(auth, move |auth| auth.clear_own_demo_package(&Actor::System, &target, &marker).map_err(|error| refusal(&error)))
             .await?;
     }
     // Again: the mark of a user that existed gets the number of this run.

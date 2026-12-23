@@ -100,6 +100,24 @@ pub(crate) fn demo_role_check_in(
     if marker.flatten().is_some() { Err(demo_user_role()) } else { Ok(()) }
 }
 
+/// The check, inside its write, of a password that another person sets or lets set for `target` (a manager reset link,
+/// the CLI `set-password`): a user with the demo marker is `demo_user_password` (409). Clear the marker first. The seed
+/// of the package sets the password of its own demo user through [`crate::ops::seed_user_reset`], which has no such
+/// check.
+///
+/// # Errors
+///
+/// `demo_user_password`, `storage`.
+pub(crate) fn demo_password_check_in(tx: &Transaction<'_>, target: &str) -> AuthResult<()> {
+    let marker: Option<Option<String>> =
+        tx.query_row("SELECT demo_package FROM users WHERE id = ?1", [target], |row| row.get(0)).optional().map_err(storage)?;
+    if marker.flatten().is_some() {
+        Err(AuthError::new("demo_user_password", 409, "a demo user gets no password from another person; clear the demo marker first"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The values of a user that the demo marker reads.
 struct DemoTarget {
     role: String,
@@ -140,6 +158,16 @@ impl Auth {
         self.set_demo_package_from(actor, user, package, &Source::default()).map(|_| ())
     }
 
+    /// Clears the demo marker of `user` only when it is `package`: a seed of `package` that runs again with no `demo`
+    /// clears its own marker and keeps the marker of another package (R10). True when the marker changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Auth::set_demo_package`].
+    pub fn clear_own_demo_package(&self, actor: &Actor, user: &str, package: &PackageName) -> AuthResult<bool> {
+        self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str()))
+    }
+
     /// [`Auth::set_demo_package`] with the source of a request in the events; true when the marker changed.
     pub(crate) fn set_demo_package_from(
         &self,
@@ -147,6 +175,19 @@ impl Auth {
         user: &str,
         package: Option<&PackageName>,
         source: &Source,
+    ) -> AuthResult<bool> {
+        self.set_demo_marker(actor, user, package, source, None)
+    }
+
+    /// The write of the demo marker. With `only_from`, a marker that is not that package changes nothing; the check in
+    /// the write that the marker is unchanged keeps that true against a write between.
+    fn set_demo_marker(
+        &self,
+        actor: &Actor,
+        user: &str,
+        package: Option<&PackageName>,
+        source: &Source,
+        only_from: Option<&str>,
     ) -> AuthResult<bool> {
         match actor {
             Actor::User { superuser: true, .. } | Actor::Cli { .. } | Actor::System => {}
@@ -159,7 +200,7 @@ impl Auth {
             let id = user.to_string();
             self.db.auth_read(move |conn| Ok(demo_target_in(conn, &id))).map_err(storage)??
         };
-        if old.marker == wanted {
+        if old.marker == wanted || only_from.is_some_and(|from| old.marker.as_deref() != Some(from)) {
             return Ok(false);
         }
         if wanted.is_some() && above_demo(&self.settings, &old.role, old.superuser) {

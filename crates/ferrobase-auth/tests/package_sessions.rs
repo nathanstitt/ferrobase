@@ -388,3 +388,113 @@ async fn r43_demo_package_needs_a_superuser_and_step_up() {
     let bad = r43(&auth, &fresh, &member.id, &json!({"demoPackage": "Not A Package"})).await;
     assert_eq!((bad.status, code(&bad).as_str()), (400, "invalid_request"), "a package name: {bad:?}");
 }
+
+/// The control error code of `answer`.
+fn control_code(answer: &Value) -> String {
+    answer["error"]["code"].as_str().unwrap_or_default().to_string()
+}
+
+/// The stored password hash of the user `id`, and the count of the mail tokens of the user.
+fn password_and_tokens(auth: &TestAuth, id: &str) -> (Option<String>, i64) {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT (SELECT password FROM _credentials WHERE user = ?1), (SELECT count(*) FROM _auth_tokens WHERE user = ?1)",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .expect("the rows")
+}
+
+/// Fix round 1, item 2 (ruling): a password from another person for a marked user is `demo_user_password` (409),
+/// checked in the write: R45, the CLI `user.password_reset_link` and `user.set_password`, and the use (R14) of a link that
+/// was made before the marker was set (the token stays). The positive control: with the marker cleared, each passes.
+#[tokio::test]
+async fn a_marked_user_gets_no_password_from_another_person() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let root = auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    let early = auth.control(&json!({"v": 1, "op": "user.password_reset_link", "args": {"user": member.id}})).await;
+    let early = early["result"]["token"].as_str().expect("a link before the marker").to_string();
+    set_demo(&auth, &Actor::Cli { uid: 0 }, &member.id, Some("demo")).await.expect("the marker");
+    let before = password_and_tokens(&auth, &member.id);
+
+    let token = auth.sign_in(&root).await.access_token;
+    let reset = format!("/api/auth/admin/users/{}/password-reset", member.id);
+    let r45 = auth.http().with_bearer(&token).post(&reset, &json!({})).await;
+    assert_eq!((r45.status, code(&r45).as_str()), (409, "demo_user_password"), "R45: {r45:?}");
+    let link = auth.control(&json!({"v": 1, "op": "user.password_reset_link", "args": {"user": member.id}})).await;
+    assert_eq!(control_code(&link), "demo_user_password", "{link}");
+    let set = json!({"v": 1, "op": "user.set_password", "args": {"user": member.id, "password": "a long new password of ann"}});
+    assert_eq!(control_code(&auth.control(&set).await), "demo_user_password");
+    let confirm = json!({"token": early, "password": "a long new password of ann"});
+    let used = auth.http().post("/api/auth/password/reset/confirm", &confirm).await;
+    assert_eq!((used.status, code(&used).as_str()), (409, "demo_user_password"), "R14: {used:?}");
+    assert_eq!(password_and_tokens(&auth, &member.id), before, "no refusal writes");
+
+    set_demo(&auth, &Actor::Cli { uid: 0 }, &member.id, None).await.expect("the clear");
+    let used = auth.http().post("/api/auth/password/reset/confirm", &confirm).await;
+    assert_eq!(used.status, 204, "the token stayed: {used:?}");
+    let token = auth.sign_in(&root).await.access_token;
+    let r45 = auth.http().with_bearer(&token).post(&reset, &json!({})).await;
+    assert_eq!(r45.status, 200, "{r45:?}");
+    assert_eq!(control_code(&auth.control(&set).await), "", "the positive control of the CLI");
+}
+
+/// The values of a demo user that a seed of `demo` makes with no password.
+fn passwordless(id: &str, email: &str) -> ferrobase_auth::ops::SeedDemoUser {
+    ferrobase_auth::ops::SeedDemoUser {
+        id: ferrobase_data::test_id(id),
+        email: email.to_string(),
+        name: Some("Demo".to_string()),
+        username: None,
+        role: "guest".to_string(),
+    }
+}
+
+/// Fix round 1, item 3 (ruling): R39 gives a demo user with no password the state `package`, not `invited`; an
+/// invited user is still `invited`.
+#[tokio::test]
+async fn r39_shows_a_passwordless_demo_user_as_package() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let demo = PackageName::parse("demo").expect("a package name");
+    let made = ferrobase_auth::ops::seed_demo_user_create(auth.auth(), &demo, passwordless("demo seed", "demo@example.test"))
+        .await
+        .expect("a demo user");
+    let invited = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "invited@example.test", "role": "member", "invite": true}}))
+        .await;
+    let invited = invited["result"]["user"]["id"].as_str().expect("an invited user").to_string();
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let page = auth.http().with_bearer(&token).get("/api/auth/admin/users").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    let users = page.json()["users"].as_array().expect("users").clone();
+    let state = |id: &str| users.iter().find(|user| user["id"] == id).map(|user| user["state"].clone());
+    assert_eq!(state(&made.id), Some(json!("package")));
+    assert_eq!(state(&invited), Some(json!("invited")));
+    assert_eq!(state(&root.id), Some(json!("active")));
+}
+
+/// Fix round 1, item 5: a demo user whose email is the sign-in name of another `_credentials` row (data written outside
+/// the runtime) is `conflict`, and nothing is written.
+#[tokio::test]
+async fn a_demo_user_with_a_taken_sign_in_name_is_conflict() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let ghost = ferrobase_data::test_id("ghost");
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _credentials (user, email, password_at) VALUES (?1, 'taken@example.test', 1)", [&ghost])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a row written outside the runtime");
+    let demo = PackageName::parse("demo").expect("a package name");
+    let refused = ferrobase_auth::ops::seed_demo_user_create(auth.auth(), &demo, passwordless("demo seed", "taken@example.test"))
+        .await
+        .expect_err("a taken sign-in name");
+    assert_eq!((refused.code, refused.status), ("conflict", 409), "{}", refused.message);
+    assert!(auth.auth().user_view(&ferrobase_data::test_id("demo seed")).is_err(), "no user row");
+    assert!(demo_events(&auth).is_empty(), "no event");
+}
