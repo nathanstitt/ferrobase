@@ -268,8 +268,8 @@ fn read_hold_max_defaults_to_600000() {
 
 /// `--call-memory-max-mb` / `serverCode.callMemoryMaxMb` (plan user-sql-read, ruling 16): the most memory that a package
 /// can give the call of one of its routes (`routeMemoryMb`), 256 MiB by default. It reaches the pool in bytes. A value
-/// below `--shared-call-memory-mb` or above `--shared-thread-memory-mb` refuses the start with both names; the equal
-/// values pass.
+/// below `--shared-call-memory-mb`, or above the whole places of a thread (`floor(--shared-thread-memory-mb /
+/// --shared-call-memory-mb) * --shared-call-memory-mb`), refuses the start with the names; the equal values pass.
 #[test]
 fn call_memory_max_defaults_to_256_and_is_checked() {
     let default = settings_of(&[]);
@@ -293,7 +293,8 @@ fn call_memory_max_defaults_to_256_and_is_checked() {
     assert_eq!(high_end.call_memory_max_mb, 128);
     let error = parse(&["--call-memory-max-mb", "0"]).unwrap_err();
     assert!(error.to_string().contains("--call-memory-max-mb"), "{error}");
-    // The default follows the sizes that are given: it stays between the memory of a call and of a thread.
+    // The default follows the sizes that are given: it stays between the memory of a call and of the whole places of a
+    // thread.
     assert_eq!(settings_of(&["--shared-thread-memory-mb", "128"]).call_memory_max_mb, 128);
     assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
 }

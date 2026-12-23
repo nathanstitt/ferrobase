@@ -11,9 +11,10 @@
 //! process ends, so it must not slow the next rows. Four children run at one time. Each child has a watchdog: if a step
 //! never returns, the child exits with status 3, so that a failure is a failed test and not a run that hangs. The
 //! watchdog of a row is `HANG_GUARD` past the longest wait of the host for its load (`child_guard`), so it never ends a
-//! child before the bounded stop path of the load. The table
-//! test takes about one minute (each abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace of
-//! 2 s; a row that runs on the CPU ends at its CPU limit of 1 s).
+//! child before the bounded stop path of the load. The table test takes about two minutes (about 128 s in one run): a
+//! row that fills the memory has a limit of 30 s, so it costs the wall backstop of 60 s plus the grace of 2 s; each
+//! other abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace; a row that runs on the CPU ends
+//! at its CPU limit of 1 s.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

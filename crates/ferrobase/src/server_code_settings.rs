@@ -837,7 +837,8 @@ impl ServerCodeFlags {
             );
         }
         // A raised call takes places of its thread by its memory (ruling 16 of user-sql-read): below the memory of one
-        // call the maximum means nothing, and above the memory of a thread no thread could run the call.
+        // call the maximum means nothing, and above the memory of the whole places of a thread no thread could run the
+        // call (the check below).
         if settings.call_memory_max_mb < settings.shared_call_memory_mb {
             bail!(
                 "{} ({}) is below {} ({}): the most memory of a call cannot be below the memory of a call",
