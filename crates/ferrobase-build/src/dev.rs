@@ -76,6 +76,15 @@ pub struct FileChange {
     pub kind: ChangeKind,
 }
 
+/// Removes from `resolved` the imports of each deleted file of `changes` (its module id is its path). A deleted module is
+/// never transformed again, so nothing else removes them.
+pub(crate) fn forget_deleted(resolved: &Mutex<Resolutions>, changes: &[FileChange]) {
+    let mut resolved = lock(resolved);
+    for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
+        resolved.remove(change.path.to_string_lossy().as_ref());
+    }
+}
+
 /// The options of the dev build.
 #[derive(Debug, Clone, Default)]
 pub struct DevOptions {
@@ -773,6 +782,9 @@ impl Core {
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+        // A deleted module is never transformed again, so its old imports would stay in the map and the import chain of a
+        // later refusal could start at it.
+        forget_deleted(&self.state.resolved, changes);
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         if !deletes_a_module {

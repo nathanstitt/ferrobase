@@ -558,7 +558,11 @@ impl NativePlugin {
         let step = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).package_ids.step(importer, args.specifier)?;
         let name = crate::packages_module::importer_name(importer);
         Some(match step {
-            PackagesStep::Id(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
+            PackagesStep::Id(id) => {
+                // As on the web: the edge keeps the import chain of a package file that the module family loads.
+                self.record(importer, args.specifier, &id);
+                Ok(Some(HookResolveIdOutput::from_id(id)))
+            }
             // No plugin resolves it, so Rolldown reports an unresolved import.
             PackagesStep::Unknown => Ok(None),
             PackagesStep::Refused(reason) => {
@@ -597,7 +601,11 @@ impl NativePlugin {
             entry.package_ids.check(&self.app, &entry.owners, request, resolved.id.as_str())
         };
         match checked {
-            Ok(canonical) => Ok(Some(HookResolveIdOutput::from_id(canonical.to_string_lossy().into_owned()))),
+            Ok(canonical) => {
+                let id = canonical.to_string_lossy().into_owned();
+                self.record(importer, specifier, &id);
+                Ok(Some(HookResolveIdOutput::from_id(id)))
+            }
             Err(FileRefusal::Cross(error)) => Err(self.fail(key, error)),
             Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name.to_string(), specifier.to_string(), specifier, refusal)),
         }
@@ -1020,6 +1028,11 @@ impl Plugin for NativePlugin {
     /// the Flow strip, then the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
+        // As on the web: the module is read again, so its imports are resolved again after this hook, and the old ones may
+        // be gone. A dev session keeps its map for all its tasks, and the import chain must not name a removed import.
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.resolved.lock().unwrap_or_else(PoisonError::into_inner).remove(args.id);
+        }
         // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
         let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
         let source = rewritten.as_deref().unwrap_or(args.code);

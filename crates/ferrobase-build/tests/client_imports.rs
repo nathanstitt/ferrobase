@@ -921,6 +921,143 @@ async fn server_code_imported_names_the_import_chain() {
     }
 }
 
+/// Fix round 2 of Task 8b: the chain of a package file that `ferrobase:packages` loads (a settings screen) passes the
+/// steps of the module family, which are virtual and leave no name: from the route that imports `ferrobase:packages` to
+/// the screen, its helper and the server file.
+#[tokio::test]
+async fn the_chain_passes_the_packages_module() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(
+            root,
+            "app/index.tsx",
+            "import { packages } from 'ferrobase:packages'\nexport default function Page() { return packages.map((p) => p.settings.map((s) => s.load())) }\n",
+        );
+        write(root, "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+        write(root, "packages/notes/settings/general.tsx", "import h from '../lib/helper'\nexport default function General() { return h }\n");
+        write(root, "packages/notes/lib/helper.ts", "import x from '../server/x'\nexport default x\n");
+        write(root, "packages/notes/server/x.ts", "export default 'MARKER_SETTINGS_SERVER'\n");
+        let mut notes = package(root, "notes", false, &[]);
+        notes.settings =
+            vec![ferrobase_build::ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }];
+        let errors = if mode == Mode::DevWeb {
+            settings_errors_in_dev_web(root, notes).await
+        } else {
+            chain_errors(mode, root, vec![notes], PackageImports::default()).await
+        };
+        let chain = ["app/index.tsx", "packages/notes/settings/general.tsx", "packages/notes/lib/helper.ts", "packages/notes/server/x.ts"];
+        assert_chain(mode, &errors, &chain);
+    }
+}
+
+/// The diagnostics of a dev web session of `root` with `package`, where a page asks for the route `app/index.tsx` and
+/// then for each lazy part that its chunk names (a settings screen compiles only then).
+async fn settings_errors_in_dev_web(root: &Path, package: ClientPackage) -> Vec<Diagnostic> {
+    let watch = CompileWatch::default().with_client_packages(vec![package]);
+    let (dev, first) = DevWeb::start(root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    dev.register_client("c1").await;
+    let home = dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.unwrap_or_else(|error| panic!("{error:#?}"));
+    let mut found = None;
+    for (at, _) in home.code.match_indices("?rolldown-lazy=1\"") {
+        let start = home.code[..at].rfind('"').map_or(0, |quote| quote + 1);
+        let id = &home.code[start..at + "?rolldown-lazy=1".len()];
+        if let Err(LazyError::Failed(errors)) = dev.lazy(id, "c1").await {
+            found = Some(errors);
+            break;
+        }
+    }
+    dev.close().await.unwrap();
+    found.unwrap_or_else(|| panic!("no lazy part of the route failed: {}", home.code))
+}
+
+/// The diagnostics of the change task of a dev session (`mode` DevWeb or DevNative) of `root`: the first build (on the
+/// web, with the route `app/index.tsx` compiled) must pass; then `edit` changes the files and gives the changes.
+async fn dev_change_errors(mode: Mode, root: &Path, edit: impl FnOnce() -> Vec<FileChange>) -> Vec<Diagnostic> {
+    let result = if mode == Mode::DevWeb {
+        let (dev, first) = DevWeb::start(root, DevOptions::default()).await.unwrap();
+        first.build.unwrap_or_else(|errors| panic!("{mode:?}: the first build failed: {errors:#?}"));
+        dev.register_client("c1").await;
+        let id = dev.lazy_ids().into_iter().find(|id| id.contains("app/index")).expect("the lazy id of app/index.tsx");
+        let chunk = dev.lazy(&id, "c1").await.unwrap_or_else(|error| panic!("{mode:?}: {error:#?}"));
+        dev.delivered(&chunk.file).await;
+        let task = dev.change(&edit()).await;
+        dev.close().await.unwrap();
+        task.build.map(|_| ())
+    } else {
+        let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+        first.build.unwrap_or_else(|errors| panic!("{mode:?}: the first build failed: {errors:#?}"));
+        let task = dev.change(&edit()).await;
+        dev.close().await.unwrap();
+        task.build.map(|_| ())
+    };
+    result.err().unwrap_or_else(|| panic!("{mode:?}: the change built"))
+}
+
+/// Fix round 2 of Task 8b: the files of the chain tests of a dev session. `app/index.tsx` reaches `chain/h.ts` by
+/// `chain/short.ts` and by `chain/long1.ts` > `chain/long2.ts`.
+fn chain_files(root: &Path) {
+    write(
+        root,
+        "app/index.tsx",
+        "import s from '../chain/short'\nimport l from '../chain/long1'\nexport default function Page() { return s + l }\n",
+    );
+    write(root, "chain/short.ts", "import h from './h'\nexport default 'short' + h\n");
+    write(root, "chain/long1.ts", "import l from './long2'\nexport default l\n");
+    write(root, "chain/long2.ts", "import h from './h'\nexport default h\n");
+    write(root, "chain/h.ts", "export default 'h'\n");
+}
+
+/// The chain after `chain/h.ts` starts to import `ferrobase:server` and the short way is gone.
+const LONG_CHAIN: [&str; 5] = ["app/index.tsx", "chain/long1.ts", "chain/long2.ts", "chain/h.ts", "ferrobase:server"];
+
+const H_SERVER: &str = "import { db } from 'ferrobase:server'\nexport default String(db)\n";
+
+/// Fix round 2 of Task 8b: in a dev session, an edit that removes an import also removes its edge, so the chain of a
+/// later refusal does not pass through it.
+#[tokio::test]
+async fn a_dev_chain_forgets_a_removed_import() {
+    for mode in [Mode::DevWeb, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        chain_files(root);
+        let errors = dev_change_errors(mode, root, || {
+            write(root, "chain/short.ts", "export default 'short'\n");
+            write(root, "chain/h.ts", H_SERVER);
+            vec![
+                FileChange { path: root.join("chain/short.ts"), kind: ChangeKind::Update },
+                FileChange { path: root.join("chain/h.ts"), kind: ChangeKind::Update },
+            ]
+        })
+        .await;
+        assert_chain(mode, &errors, &LONG_CHAIN);
+    }
+}
+
+/// Fix round 2 of Task 8b: in a dev session, a deleted file loses its edges, so the chain of a later refusal does not
+/// start at it.
+#[tokio::test]
+async fn a_dev_chain_forgets_a_deleted_file() {
+    for mode in [Mode::DevWeb, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        chain_files(root);
+        let errors = dev_change_errors(mode, root, || {
+            write(root, "app/index.tsx", "import l from '../chain/long1'\nexport default function Page() { return l }\n");
+            std::fs::remove_file(root.join("chain/short.ts")).unwrap();
+            write(root, "chain/h.ts", H_SERVER);
+            vec![
+                FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+                FileChange { path: root.join("chain/short.ts"), kind: ChangeKind::Delete },
+                FileChange { path: root.join("chain/h.ts"), kind: ChangeKind::Update },
+            ]
+        })
+        .await;
+        assert_chain(mode, &errors, &LONG_CHAIN);
+    }
+}
+
 /// Item 2 of the brief of Task 2: a file of a package that the map does not know is never judged as the shell. Its
 /// import of a package of the map is refused; its import of any other name resolves as before.
 #[tokio::test]

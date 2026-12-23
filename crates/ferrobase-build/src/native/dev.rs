@@ -32,7 +32,7 @@ use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
-    joined, lock, page_change, sort_warning, with_delivery,
+    forget_deleted, joined, lock, page_change, sort_warning, with_delivery,
 };
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
@@ -591,6 +591,8 @@ impl Core {
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+        // As `DevWeb::change`: the old imports of a deleted module leave the map of the import chain.
+        forget_deleted(&self.findings.resolved, changes);
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
         if !deletes_a_module {

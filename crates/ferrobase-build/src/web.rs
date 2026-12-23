@@ -228,8 +228,9 @@ pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String,
 /// The module ids of the shortest import chain in `resolved` from a module that no recorded import reaches (a route
 /// file, or another module that the entry imports) to `importer`, both included. A module reaches the graph only by an
 /// import that resolved before it, so the chain is whole when a hook refuses an import of `importer`. Of two importers of
-/// one module the first in byte order is tried first, so the chain of one graph is always the same. Just `importer`
-/// when no recorded import reaches it, also in a cycle that no root reaches.
+/// one module the first in byte order is tried first, so the chain of one graph is always the same. A dev lazy proxy
+/// starts the chain only when nothing else can. Just `importer` when no recorded import reaches it, also in a cycle that
+/// no root reaches.
 pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String> {
     let mut importers: std::collections::HashMap<&str, BTreeSet<&str>> = std::collections::HashMap::new();
     for (from, imports) in resolved {
@@ -239,12 +240,20 @@ pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String
             }
         }
     }
-    // A walk back from `importer`, one level at a time: the first module with no importer ends the shortest chain.
+    // A walk back from `importer`, one level at a time: the first module with no importer ends the shortest chain. A dev
+    // lazy proxy (`<file>?rolldown-lazy=1`) has no recorded importer, because the engine makes it for a dynamic import; it
+    // ends the chain only when no other start is found, so a settings screen that `ferrobase:packages` loads lazily keeps
+    // its chain to the route.
     let mut next_of: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let mut queue = std::collections::VecDeque::from([importer]);
     let mut root = None;
+    let mut proxy_root = None;
     while let Some(module) = queue.pop_front() {
         let Some(from) = importers.get(module) else {
+            if module.ends_with(rolldown_common::LAZY_PROXY_QUERY) {
+                proxy_root.get_or_insert(module);
+                continue;
+            }
             root = Some(module);
             break;
         };
@@ -255,7 +264,7 @@ pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String
             }
         }
     }
-    let Some(mut module) = root else { return vec![importer.to_string()] };
+    let Some(mut module) = root.or(proxy_root) else { return vec![importer.to_string()] };
     let mut chain = vec![module.to_string()];
     while let Some(next) = next_of.get(module) {
         module = next;
@@ -306,6 +315,8 @@ impl OneEntryPlugin {
         let ids = import_chain(&self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner), importer);
         let mut chain: Vec<String> = ids.iter().filter(|id| !id.starts_with('\0')).map(|id| self.load_name(id)).collect();
         chain.push(target.map_or_else(|| specifier.to_string(), |file| self.load_name(file)));
+        // A dev lazy proxy has the name of its file: the two are one step.
+        chain.dedup();
         chain
     }
 
@@ -522,7 +533,11 @@ impl OneEntryPlugin {
     async fn packages_step(&self, ctx: &PluginContext, importer: &str, args: &HookResolveIdArgs<'_>) -> Option<HookResolveIdReturn> {
         let step = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).package_ids.step(importer, args.specifier)?;
         Some(match step {
-            PackagesStep::Id(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
+            PackagesStep::Id(id) => {
+                // The edge keeps the import chain of a package file that the module family loads whole (to the route).
+                self.record(importer, args.specifier, &id);
+                Ok(Some(HookResolveIdOutput::from_id(id)))
+            }
             // No plugin resolves it, so Rolldown reports an unresolved import.
             PackagesStep::Unknown => Ok(None),
             PackagesStep::Refused(reason) => {
@@ -611,7 +626,11 @@ impl OneEntryPlugin {
             routes.package_ids.check(&self.app, &routes.owners, request, resolved.id.as_str())
         };
         match checked {
-            Ok(canonical) => Ok(Some(with_facts(&resolved, canonical.to_string_lossy().into_owned()))),
+            Ok(canonical) => {
+                let id = canonical.to_string_lossy().into_owned();
+                self.record(importer, specifier, &id);
+                Ok(Some(with_facts(&resolved, id)))
+            }
             Err(FileRefusal::Cross(error)) => Err(self.record_error(format!("{name}\0{specifier}"), error)),
             Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name, specifier, refusal)),
         }
@@ -2200,6 +2219,9 @@ mod tests {
         assert_eq!(chain(&[("p", "q"), ("q", "p"), ("p", "x")]), ["x"]);
         assert_eq!(chain(&[("x", "x")]), ["x"]);
         assert_eq!(chain(&[]), ["x"]);
+        // A dev lazy proxy starts the chain only when no other start is found.
+        assert_eq!(chain(&[("x?rolldown-lazy=1", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
+        assert_eq!(chain(&[("x?rolldown-lazy=1", "x")]), ["x?rolldown-lazy=1", "x"]);
     }
 
     /// Final pass (Task 15): the lazy proxy of a route file maps to the file as the table imports it: a file of the
