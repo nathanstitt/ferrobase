@@ -880,9 +880,27 @@ declare module 'ferrobase:server' {
             readonly digits?: number
         }): Promise<{ id: string; code: string }>
         /**
+         * Makes an email-proof code and mails it: server code never sees the code. `subject` must be an email (else
+         * `invalid_email`); the server keeps its normal form. `ttl` is 1 second to 15 minutes. `mail.text`, and `mail.html`
+         * when it is given, hold `{code}` one time; the server puts the code there. `mail.subject` is one line of 1 to 512
+         * bytes. This works only in a route call (else `unavailable_here`). A redeem of the code in a route call proves
+         * the email for that call only (for `ctx.auth`). Each issue counts in class K: by the email (5 in 15 minutes by
+         * default) and by the client address; over the limit it is `rate_limited` and no mail goes. A value out of its
+         * limit is a `TypeError`.
+         */
+        issue(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly ttl: number
+            readonly digits?: number
+            readonly proof: 'email'
+            readonly mail: { readonly subject: string; readonly text: string; readonly html?: string }
+        }): Promise<{ id: string }>
+        /**
          * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for
          * each other case: no such `id`, another `purpose`, a wrong `code`, a used, ended or expired code, and a `code` that
-         * is not 6 to 10 digits.
+         * is not 6 to 10 digits. In a route call, each redeem checks class T of the client address first (`rate_limited`),
+         * and a wrong code of an email-proof code counts there.
          */
         redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
     }

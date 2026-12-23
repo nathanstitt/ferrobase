@@ -121,6 +121,10 @@ pub(crate) enum Grant {
     Impersonation,
     /// The route of a package starts a session of the kind `package` for a user with this proof (the package-sessions
     /// design). The session has a refresh token (R3) and no step-up proof (`proved_at` is 0).
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(dead_code, reason = "`ctx.auth.sessions.start` (Task 8 of the package-sessions plan) builds it in the binary")
+    )]
     PackageStart(package_sessions::Proof),
 }
 

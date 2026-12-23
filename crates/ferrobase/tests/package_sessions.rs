@@ -1,0 +1,300 @@
+//! The email-proof code with the binary's services (the package-sessions design, Task 6, a security task): a route of
+//! the fixture app `tests/fixtures/package_sessions` calls `codes.issue` with `proof: 'email'`, the server checks the
+//! email and mails the code through the app mail (the capture transport), and the answer has the id only. A redeem of
+//! the code in a route call fills the proof of that call with the normal form of the email, and of no other call. A
+//! wrong redeem of an email-proof code counts in class T of the client address.
+//!
+//! Test rules: no sleep, no bound on elapsed time. A request waits for its answer; `HANG_GUARD` is a failure path only.
+use crate::{log_lines, server_code};
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use ferrobase::mail_service::{AuthCredentials, MailService};
+use ferrobase::mail_settings::MailSettings;
+use ferrobase::package_sessions_service::PackageSessionsService;
+use ferrobase::routes_http::{AuthRouteCaller, MasterTokenKey, RouteService, RouteSettings, router};
+use ferrobase_auth::mail::AUTH_TEMPLATES;
+use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
+use ferrobase_data::{FrozenTimer, PackageName, Schema};
+use ferrobase_js::{Pool, PoolSettings};
+use ferrobase_mail::templates::Templates;
+use ferrobase_sync::test_support::{CORE_SCHEMA, HANG_GUARD};
+use serde_json::{Value, json};
+
+async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(HANG_GUARD, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("{what} did not end in {HANG_GUARD:?}"),
+    }
+}
+
+async fn compiled_schema(app: &std::path::Path) -> String {
+    let script = ferrobase_build::build_schema_bundle(app, "demo").await.unwrap_or_else(|error| panic!("{error}"));
+    ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"))
+}
+
+/// An auth server of 1c, and the route router of the fixture app over a pool with the binary's key of codes, app mail
+/// (the capture transport, into `data`) and sessions service.
+struct Scene {
+    auth: TestAuth,
+    router: Router,
+    _pool: Arc<Pool>,
+    data: tempfile::TempDir,
+    _app: tempfile::TempDir,
+}
+
+/// The options of an email-proof code for `email`, with 10 digits (a code that no other log text holds).
+fn proof_options(email: &str) -> Value {
+    json!({
+        "purpose": "signin",
+        "subject": email,
+        "ttl": 600_000,
+        "digits": 10,
+        "proof": "email",
+        "mail": { "subject": "Your code", "text": "Code: {code}", "html": "<b>{code}</b>" },
+    })
+}
+
+impl Scene {
+    async fn start() -> Scene {
+        let app = server_code::fixture_copy("package_sessions");
+        let bundle = server_code::built_bundle(app.path()).await;
+        let schema_json = compiled_schema(app.path()).await;
+        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json)).await;
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
+        let settings = PoolSettings {
+            write_runtimes: 2,
+            server_sessions: 1,
+            shared_threads: 2,
+            route_calls: 4,
+            after_calls: 4,
+            ..PoolSettings::default()
+        };
+        let (timer, schema) = (Arc::new(FrozenTimer::new()), Arc::new(schema));
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        pool.attach(auth.database().clone());
+        pool.hold_limits_for_tests();
+        pool.attach_token_key(Arc::new(MasterTokenKey::of(auth.auth())));
+        let data = ferrobase_testlog::private_tempdir();
+        let templates = Arc::new(Templates::load(None, AUTH_TEMPLATES).unwrap());
+        let clock = Arc::new(auth.clock().clone());
+        let mail =
+            MailService::open(&MailSettings::default(), data.path(), templates, "a.example", AuthCredentials::new("probe.secret"), clock)
+                .unwrap();
+        pool.attach_mail(mail.clone());
+        pool.attach_sessions(Arc::new(PackageSessionsService::of(auth.auth(), mail)));
+        let current = pool.clone();
+        let service = Arc::new(RouteService::new(
+            Box::new(move || Some(current.clone())),
+            Arc::new(AuthRouteCaller::of(auth.auth())),
+            RouteSettings::standard(Duration::from_secs(10)),
+            auth.auth().settings().public_origin(),
+            Arc::new(auth.clock().clone()),
+        ));
+        Scene { auth, router: router(service), _pool: pool, data, _app: app }
+    }
+
+    /// One request to a route of the app from a loopback peer with no bearer; the answer must be 200 (each route
+    /// catches each throw). The JSON body.
+    async fn call(&self, method: &str, path: &str, body: &Value) -> Value {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/demo{path}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+        let response = guard("a request", tower::ServiceExt::oneshot(self.router.clone(), request)).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("the body {text:?} is not JSON: {error}"))
+    }
+
+    async fn issue(&self, options: &Value) -> Value {
+        self.call("POST", "/issue", options).await
+    }
+
+    /// The id of an email-proof code for `email`.
+    async fn issue_proof(&self, email: &str) -> String {
+        let issued = self.issue(&proof_options(email)).await;
+        issued["ok"]["id"].as_str().unwrap_or_else(|| panic!("no id in {issued}")).to_string()
+    }
+
+    async fn redeem(&self, id: &str, code: &str) -> Value {
+        self.call("POST", "/redeem", &json!({ "id": id, "code": code })).await
+    }
+
+    /// The mails of the capture transport, in order.
+    fn mails(&self) -> Vec<Value> {
+        let Ok(text) = std::fs::read_to_string(self.data.path().join("captured-mail.jsonl")) else { return Vec::new() };
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    /// The code of the last mail: the digits of its text.
+    fn last_code(&self) -> String {
+        let mails = self.mails();
+        let last = mails.last().unwrap_or_else(|| panic!("no mail"));
+        last["text"].as_str().unwrap().chars().filter(char::is_ascii_digit).collect()
+    }
+}
+
+/// The rows of `_route_codes`: (subject, proof).
+fn code_rows(scene: &Scene) -> Vec<(String, Option<String>)> {
+    scene
+        .auth
+        .database()
+        .read_for_tests(|conn| {
+            let mut statement = conn.prepare("SELECT subject, proof FROM _route_codes ORDER BY id")?;
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        })
+        .unwrap()
+}
+
+/// An email-proof code is mailed by the server to the normal form of its email, with the code in the text and the HTML;
+/// the answer is the id only, the row has the proof `email`, and no log line holds the code. A redeem of the mailed code
+/// gives the subject. The twin: a code with no proof answers its code and mails nothing.
+#[tokio::test]
+async fn issue_mails_the_code_and_answers_only_the_id() {
+    let log = log_lines::test_log_all("package_sessions::issue_mails_the_code_and_answers_only_the_id");
+    let scene = Scene::start().await;
+    let issued = scene.issue(&proof_options("ann@EXAMPLE.com")).await;
+    let keys: Vec<&String> = issued["ok"].as_object().unwrap_or_else(|| panic!("no answer: {issued}")).keys().collect();
+    assert_eq!(keys, vec!["id"], "the answer has the id only: {issued}");
+    let mails = scene.mails();
+    assert_eq!(mails.len(), 1, "{mails:?}");
+    let code = scene.last_code();
+    assert_eq!(code.len(), 10);
+    assert_eq!((mails[0]["to"].as_str(), mails[0]["subject"].as_str()), (Some("ann@example.com"), Some("Your code")));
+    assert_eq!(mails[0]["text"], format!("Code: {code}"));
+    assert_eq!(mails[0]["html"], format!("<b>{code}</b>"));
+    assert_eq!(code_rows(&scene), vec![("ann@example.com".to_string(), Some("email".to_string()))]);
+
+    let id = issued["ok"]["id"].as_str().unwrap();
+    let redeemed = scene.redeem(id, &code).await;
+    assert_eq!(redeemed["ok"]["subject"], "ann@example.com", "{redeemed}");
+    assert!(!log.all_text().contains(&code), "no log line holds the code");
+
+    let plain = scene.issue(&json!({ "purpose": "signin", "subject": "ann@example.com", "ttl": 600_000 })).await;
+    assert!(plain["ok"]["code"].is_string() && plain["ok"]["id"].is_string(), "the twin: {plain}");
+    assert_eq!(scene.mails().len(), 1, "a code with no proof mails nothing");
+}
+
+/// Each bad option of an email-proof code is a `TypeError` before anything (no row, no mail): another proof, a mail
+/// with no proof, a proof with no mail, a ttl over 15 minutes, a text with no `{code}` or with two, an HTML with none, a
+/// subject of two lines or of 513 bytes, a mail that is not a plain object or that has another field. An email that
+/// auth refuses is
+/// `invalid_email`. The twin: a ttl of exactly 15 minutes is mailed.
+#[tokio::test]
+async fn issue_refuses_bad_proof_options() {
+    let scene = Scene::start().await;
+    let good = proof_options("ann@example.com");
+    let with = |change: Value| {
+        let mut options = good.clone();
+        for (key, value) in change.as_object().unwrap() {
+            options[key] = value.clone();
+        }
+        options
+    };
+    let mail = |subject: &str, text: &str, html: Option<&str>| match html {
+        Some(html) => json!({ "subject": subject, "text": text, "html": html }),
+        None => json!({ "subject": subject, "text": text }),
+    };
+    let cases = [
+        with(json!({ "proof": "phone" })),
+        json!({ "purpose": "signin", "subject": "ann@example.com", "ttl": 600_000, "mail": mail("s", "{code}", None) }),
+        with(json!({ "mail": null })),
+        with(json!({ "ttl": 900_001 })),
+        with(json!({ "mail": mail("s", "no place", None) })),
+        with(json!({ "mail": mail("s", "{code}{code}", None) })),
+        with(json!({ "mail": mail("s", "{code}", Some("none")) })),
+        with(json!({ "mail": mail("a\nb", "{code}", None) })),
+        with(json!({ "mail": mail(&"s".repeat(513), "{code}", None) })),
+        with(json!({ "mail": ["{code}"] })),
+        with(json!({ "mail": { "subject": "s", "text": "{code}", "extra": 1 } })),
+    ];
+    for options in &cases {
+        let refused = scene.issue(options).await;
+        // A TypeError has no code.
+        assert_eq!(refused.get("code"), None, "{options}: {refused}");
+        assert!(refused["message"].as_str().is_some_and(|message| message.starts_with("codes.issue: ")), "{options}: {refused}");
+    }
+    let bad_email = scene.issue(&with(json!({ "subject": "not an email" }))).await;
+    assert_eq!(bad_email["code"], "invalid_email", "{bad_email}");
+    assert!(code_rows(&scene).is_empty(), "no refused option stored a code");
+    assert!(scene.mails().is_empty(), "no refused option mailed a code");
+
+    let edge = scene.issue(&with(json!({ "ttl": 900_000, "mail": mail(&"s".repeat(512), "{code}", None) }))).await;
+    assert!(edge["ok"]["id"].is_string(), "the twin: 15 minutes and a 512-byte subject: {edge}");
+    assert_eq!(scene.mails().len(), 1);
+}
+
+/// The proof of a redeem is the normal form of the email (the NFKC lower case, and the domain in its ASCII form),
+/// with the package of the call. A code with no proof proves nothing.
+#[tokio::test]
+async fn a_proof_is_the_normal_form() {
+    let scene = Scene::start().await;
+    let id = scene.issue_proof("Ann@BÜCHER.de.").await;
+    let redeemed = scene.redeem(&id, &scene.last_code()).await;
+    let proof = json!({ "package": "demo", "email": "ann@xn--bcher-kva.de" });
+    assert_eq!(redeemed["ok"], json!({ "subject": "ann@xn--bcher-kva.de", "proof": proof }), "{redeemed}");
+    assert_eq!(scene.mails()[0]["to"], "ann@xn--bcher-kva.de");
+
+    let plain = scene.issue(&json!({ "purpose": "signin", "subject": "ann@example.com", "ttl": 600_000 })).await;
+    let (id, code) = (plain["ok"]["id"].as_str().unwrap(), plain["ok"]["code"].as_str().unwrap());
+    let redeemed = scene.redeem(id, code).await;
+    assert_eq!(redeemed["ok"], json!({ "subject": "ann@example.com", "proof": null }), "no proof: {redeemed}");
+}
+
+/// The proof does not cross: the next request of the same client sees none. The twin: the redeeming call sees it. (A
+/// `hooks.after` run and an rpc call are in `ferrobase-js`'s `tokens::the_proof_does_not_cross`: the database of
+/// `TestAuth` has no `after` listener.)
+#[tokio::test]
+async fn the_proof_does_not_cross() {
+    let scene = Scene::start().await;
+    let id = scene.issue_proof("ann@example.com").await;
+    let redeemed = scene.redeem(&id, &scene.last_code()).await;
+    assert_eq!(redeemed["ok"]["proof"], json!({ "package": "demo", "email": "ann@example.com" }), "{redeemed}");
+    let next = scene.call("GET", "/proof", &Value::Null).await;
+    assert_eq!(next, json!({ "ok": null }), "the next request sees no proof");
+}
+
+/// D9: in a route call, a wrong redeem of an email-proof code counts in class T of the client address (30 failures in
+/// 15 minutes), and then each redeem in a route call is `rate_limited`, the right code too. A wrong redeem of a code
+/// with no proof does not count.
+#[tokio::test]
+async fn a_failed_proof_redeem_counts_in_class_t() {
+    let scene = Scene::start().await;
+    let plain = scene.issue(&json!({ "purpose": "signin", "subject": "ann@example.com", "ttl": 600_000 })).await;
+    let plain_id = plain["ok"]["id"].as_str().unwrap().to_string();
+    // A wrong code of a code with no proof: 5 tries end the code, and none of them counts in class T.
+    for _ in 0..5 {
+        assert_eq!(scene.redeem(&plain_id, "0000000000").await["code"], "invalid_code");
+    }
+    // Each email-proof code has 5 tries; 6 codes (of 6 emails: class K counts 5 codes of one email) give 30 failures.
+    let mut ids = Vec::new();
+    for index in 0..7 {
+        ids.push((scene.issue_proof(&format!("user{index}@example.com")).await, scene.last_code()));
+    }
+    let wrong = |code: &str| if code == "0000000000" { "1111111111".to_string() } else { "0000000000".to_string() };
+    for (id, code) in &ids[..6] {
+        for _ in 0..5 {
+            assert_eq!(scene.redeem(id, &wrong(code)).await["code"], "invalid_code");
+        }
+    }
+    let (id, code) = &ids[6];
+    let limited = scene.redeem(id, code).await;
+    assert_eq!(limited["code"], "rate_limited", "the 31st redeem from the address: {limited}");
+}

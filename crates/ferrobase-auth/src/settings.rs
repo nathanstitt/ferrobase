@@ -151,6 +151,10 @@ pub struct AuthSettings {
     pub throttle_window_minutes: u32,
     /// `auth.throttle.mailsPerHour`.
     pub throttle_mails_per_hour: u32,
+    /// `auth.throttle.packageSessions`: class K by client address, in 15 minutes.
+    pub throttle_package_sessions: u32,
+    /// `auth.throttle.packageCodesPerEmail`: class K by normal-form email, in `auth.throttle.windowMinutes`.
+    pub throttle_package_codes_per_email: u32,
     /// `auth.resetMinutes`.
     pub reset_minutes: u32,
     /// `auth.verifyHours`.
@@ -239,7 +243,7 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 46 start-time keys of spec 24.3: the rows 1, 2, 4 to 45, 49 and 50, in row order.
+    /// The 48 start-time keys of spec 24.3: the rows 1, 2, 4 to 45, and 49 to 52, in row order.
     pub const KEYS: &'static [SettingKey] = &[
         SettingKey { key: "http.publicUrl", kind: SettingKind::PublicUrl, default: "", from_package_json: false },
         SettingKey { key: "http.trustedProxy", kind: SettingKind::Cidrs, default: "", from_package_json: false },
@@ -287,6 +291,8 @@ impl AuthSettings {
         key("http.csp", SettingKind::Csp, "{}"),
         key("auth.app.scheme", SettingKind::AppScheme, ""),
         key("auth.app.link", SettingKind::AppLink, ""),
+        int("auth.throttle.packageSessions", "30", 1, 100_000),
+        int("auth.throttle.packageCodesPerEmail", "5", 1, 1000),
     ];
 
     /// The env name of a key: `FERROBASE_`, then each part in capitals with `_` between, and `_` before each capital
@@ -455,6 +461,8 @@ impl AuthSettings {
             throttle_address_failures: int("auth.throttle.addressFailures"),
             throttle_window_minutes: int("auth.throttle.windowMinutes"),
             throttle_mails_per_hour: int("auth.throttle.mailsPerHour"),
+            throttle_package_sessions: int("auth.throttle.packageSessions"),
+            throttle_package_codes_per_email: int("auth.throttle.packageCodesPerEmail"),
             reset_minutes: int("auth.resetMinutes"),
             verify_hours: int("auth.verifyHours"),
             email_change_minutes: int("auth.emailChangeMinutes"),

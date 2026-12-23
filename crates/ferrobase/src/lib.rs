@@ -55,6 +55,7 @@ pub mod ota_command;
 mod outer_route;
 pub mod package_command;
 mod package_secrets;
+pub mod package_sessions_service;
 pub mod package_settings;
 mod prebuilt_inputs;
 mod private_temp;

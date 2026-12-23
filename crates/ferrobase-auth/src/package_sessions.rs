@@ -2,6 +2,8 @@
 //! The session has the kind `package`; in `/api/auth` it can only refresh (R3), sign out (R4), read itself (R6) and read
 //! its own row (R9). The demo marker `users.demo_package` (R10) names the one package that can start a session of the
 //! user with no proof.
+use std::net::IpAddr;
+
 use ferrobase_data::{Op, PackageName, Row, Value as DataValue};
 use rusqlite::{OptionalExtension as _, Transaction};
 use serde_json::json;
@@ -11,9 +13,11 @@ use crate::{
     events::Source,
     manage::{Refusal, actor_in},
     ops::{map_guard, not_found, note_from, users},
+    secrets::MacLabel,
     service::{Actor, Auth},
     sessions::storage,
     settings::AuthSettings,
+    throttle::{LimitClass, ThrottleKey},
 };
 
 /// What proved the user of a package session at its start. It is also the `method` of the session row (decision D1).
@@ -140,6 +144,20 @@ fn demo_target_in(conn: &rusqlite::Connection, id: &str) -> AuthResult<DemoTarge
 }
 
 impl Auth {
+    /// Class K of one proof-code mail (T5): each request counts by the client address `ip` (`auth.throttle.packageSessions`
+    /// in 15 minutes, with the starts and ensures of that address) and by the keyed hash of `email_norm`, the normal form
+    /// of the email (`auth.throttle.packageCodesPerEmail` in `auth.throttle.windowMinutes`). The caller checks before it
+    /// makes or mails the code.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429) with the wait.
+    pub fn package_code_check(&self, email_norm: &str, ip: IpAddr) -> AuthResult<()> {
+        self.throttle.check(LimitClass::K, &ThrottleKey::Address(crate::http::address::limit_key(ip)))?;
+        let key = self.master().mac_key(MacLabel::Throttle).mac(&[b"package_code", email_norm.as_bytes()]);
+        self.throttle.check(LimitClass::K, &ThrottleKey::Name(key))
+    }
+
     /// The check of a new demo user of `role`: `invalid_target` for a superuser, a manager role or `auth.firstRole`.
     ///
     /// # Errors

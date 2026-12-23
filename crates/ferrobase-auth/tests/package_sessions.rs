@@ -525,3 +525,29 @@ async fn a_demo_user_with_a_taken_sign_in_name_is_conflict() {
     assert!(auth.auth().user_view(&ferrobase_data::test_id("demo seed")).is_err(), "no user row");
     assert!(demo_events(&auth).is_empty(), "no event");
 }
+
+/// Class K of the proof-code mails (T5): 5 for one normal-form email (another case of it is the same email), and 30 for
+/// one client address, each request counted.
+#[tokio::test]
+async fn codes_per_email_and_address() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let address = |n: u8| std::net::IpAddr::from([192, 0, 2, n]);
+    let email = |text: &str| ferrobase_auth::names::email(text).expect("an email");
+    for n in 0..5u8 {
+        let text = if n % 2 == 0 { "A@x.example" } else { "a@X.example" };
+        auth.auth().package_code_check(&email(text), address(n)).unwrap_or_else(|error| panic!("check {n}: {error:?}"));
+    }
+    let refused = auth.auth().package_code_check(&email("a@x.example"), address(9)).expect_err("the 6th code of one email");
+    assert_eq!((refused.code, refused.status), ("rate_limited", 429));
+    assert!(refused.retry_after.is_some_and(|seconds| seconds > 0), "a wait");
+    // The twin: another email passes.
+    auth.auth().package_code_check(&email("b@x.example"), address(9)).expect("another email");
+    // By one address: 30 in sum (this address has 1 from above), each of another email.
+    let one = std::net::IpAddr::from([198, 51, 100, 1]);
+    for n in 0..30 {
+        auth.auth().package_code_check(&format!("user{n}@y.example"), one).unwrap_or_else(|error| panic!("address check {n}: {error:?}"));
+    }
+    let refused = auth.auth().package_code_check("other@y.example", one).expect_err("the 31st of one address");
+    assert_eq!(refused.code, "rate_limited");
+    auth.auth().package_code_check("other@y.example", std::net::IpAddr::from([198, 51, 100, 2])).expect("another address");
+}

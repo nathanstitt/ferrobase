@@ -808,6 +808,9 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // The checks and the mail of an email-proof code, and class T of a redeem in a route call (the package-sessions
+    // design). The code mail goes through the app mail, with its limits.
+    pool.attach_sessions(Arc::new(crate::package_sessions_service::PackageSessionsService::of(&services.auth, services.mail.clone())));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.

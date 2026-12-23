@@ -66,6 +66,7 @@ const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, 
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
 const StringSlice = uncurry(String.prototype.slice)
+const StringIndexOf = uncurry(String.prototype.indexOf)
 const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
@@ -1101,6 +1102,11 @@ const MAX_TOKEN_DATA_BYTES = 2048
 const MIN_TOKEN_TTL = 1000
 const MAX_TOKEN_TTL = 30 * 86_400_000
 const MAX_CODE_TTL = 3_600_000
+// An email-proof code (the package-sessions design, R7, R8): at most 15 minutes, and a mail that the server sends.
+const MAX_PROOF_CODE_TTL = 900_000
+const CODE_PLACE = '{code}'
+const MAX_MAIL_SUBJECT_BYTES = 512
+const MAX_MAIL_BODY_BYTES = 1024 * 1024
 const MIN_CODE_DIGITS = 6
 const MAX_CODE_DIGITS = 10
 const MAX_CODE_ID_BYTES = 64
@@ -1200,20 +1206,69 @@ async function tokenVerify(P, text, options) {
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
 
-/** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
+/** True when `text` holds `{code}` exactly one time. */
+function oneCodePlace(text) {
+    const first = StringIndexOf(text, CODE_PLACE)
+    return first !== -1 && StringIndexOf(text, CODE_PLACE, first + CODE_PLACE.length) === -1
+}
+
+/**
+ * The `mail` of an email-proof code: a plain object with `subject` (one line of 1 to 512 bytes), `text` (at most 1 MiB,
+ * with `{code}` one time) and an optional `html` (the same rule as `text`). Each other value is a `TypeError`.
+ */
+function proofMail(name, mail) {
+    if (!isPlainObject(mail)) throw typeError(name, 'the mail must be a plain object { subject, text, html? }')
+    const keys = ReflectOwnKeys(mail)
+    for (let i = 0; i < keys.length; i++) {
+        if (keys[i] !== 'subject' && keys[i] !== 'text' && keys[i] !== 'html') throw typeError(name, 'the mail has only subject, text and html')
+    }
+    const subject = ownOption(name, mail, 'subject')
+    const text = ownOption(name, mail, 'text')
+    const html = ownOption(name, mail, 'html')
+    if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_MAIL_SUBJECT_BYTES) || StringIndexOf(subject, '\n') !== -1 || StringIndexOf(subject, '\r') !== -1) {
+        throw typeError(name, `the mail subject must be one line of 1 to ${MAX_MAIL_SUBJECT_BYTES} bytes`)
+    }
+    if (typeof text !== 'string' || utf8Over(text, MAX_MAIL_BODY_BYTES) || !oneCodePlace(text)) {
+        throw typeError(name, 'the mail text must hold {code} one time, in at most 1 MiB')
+    }
+    // No prototype: a `toJSON` that app code put on `Object.prototype` cannot rewrite the request.
+    const fields = { __proto__: null, subject, text }
+    if (html !== undefined) {
+        if (typeof html !== 'string' || utf8Over(html, MAX_MAIL_BODY_BYTES) || !oneCodePlace(html)) {
+            throw typeError(name, 'the mail html must hold {code} one time, in at most 1 MiB')
+        }
+        defineValue(fields, 'html', html)
+    }
+    return fields
+}
+
+/**
+ * `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6).
+ * With `proof: 'email'` and `mail`, the server checks that `subject` is an email, keeps its normal form, and mails the
+ * code itself: the answer is `{ id }` only, and `ttl` is at most 15 minutes. `mail` without `proof` is a `TypeError`.
+ */
 async function codeIssue(P, options) {
     const name = 'codes.issue'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     const subject = secretSubject(name, options)
-    const ttl = secretTtl(name, options, MAX_CODE_TTL, '1 hour')
+    const proof = ownOption(name, options, 'proof')
+    const mail = ownOption(name, options, 'mail')
+    if (proof !== undefined && proof !== 'email') throw typeError(name, "the proof must be 'email'")
+    if (proof === undefined && mail !== undefined) throw typeError(name, "a mail needs proof: 'email'")
+    const ttl = proof === undefined ? secretTtl(name, options, MAX_CODE_TTL, '1 hour') : secretTtl(name, options, MAX_PROOF_CODE_TTL, '15 minutes')
     const given = ownOption(name, options, 'digits')
     const digits = given === undefined ? MIN_CODE_DIGITS : given
     if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
         throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
     }
-    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
-    return { id: answer.id, code: answer.code }
+    if (proof === undefined) {
+        const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+        return { id: answer.id, code: answer.code }
+    }
+    const fields = proofMail(name, mail)
+    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits, proof, mail: fields }))
+    return { id: answer.id }
 }
 
 /**
@@ -2472,6 +2527,10 @@ if (native.test !== undefined) {
         },
         // A stream that Rust backs (`Incoming`) with the given chunks: a number (that many bytes), a string, or
         // `{ error: 'cut' }`; `options` has `limit` (bytes) and `open` (the stream does not end after its chunks).
+        // proof(): the email proof of this attempt of the call (`{ package, email }`), or null.
+        async proof() {
+            return (await ask(sideRequest('test.proof', newSideHandle()))).proof
+        },
         async incoming(chunks, options) {
             const fields = { chunks }
             if (options !== undefined && options.limit !== undefined) fields.limit = options.limit

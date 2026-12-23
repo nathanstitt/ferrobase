@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::package_config::PackageSecretError;
+use crate::package_sessions::{AppSessions, CodeMail, EmailProof, MAX_PROOF_CODE_TTL_MS, MailCodeRequest, mail_problem};
 use crate::route_call::{CallerGone, RouteIdentity, RouteScope, RouteScopes, ScopeNeed};
 use crate::tokens::{self, SignRequest};
 use crate::{Lease, Pool, SessionFor};
@@ -223,8 +224,8 @@ enum Secret {
     Sign { purpose: String, subject: String, data: String, ttl_ms: i64 },
     /// `tokens.verify`.
     Verify { text: Zeroizing<String>, purpose: String },
-    /// `codes.issue`.
-    Issue { purpose: String, subject: String, ttl_ms: i64, digits: usize },
+    /// `codes.issue`; `proof` is the mail of an email-proof code (`proof: 'email'`), which the server sends.
+    Issue { purpose: String, subject: String, ttl_ms: i64, digits: usize, proof: Option<CodeMail> },
     /// `codes.redeem`.
     Redeem { id: String, code: Zeroizing<String>, purpose: String },
 }
@@ -818,6 +819,41 @@ fn take_text(message: &mut Map<String, Value>, key: &str, name: &str) -> Result<
     }
 }
 
+/// A refusal of an option of an email-proof code that the JS half checks too: `invalid_request` (the request came past
+/// the JS half).
+fn invalid_proof(name: &str, why: &str) -> DbError {
+    error("invalid_request", format!("{name}: {why}"))
+}
+
+/// The mail of an email-proof code of the request `{ …, proof: 'email', mail: { subject, text, html? } }`; `None` when
+/// the request has no `proof` (or `proof` is null) and no `mail`. Each other form is `invalid_request`.
+fn proof_mail_of(message: &Map<String, Value>, name: &str) -> Result<Option<CodeMail>, DbError> {
+    let proof = message.get("proof").filter(|value| !value.is_null());
+    let mail = message.get("mail").filter(|value| !value.is_null());
+    match (proof, mail) {
+        (None, None) => Ok(None),
+        (Some(Value::String(kind)), Some(Value::Object(mail))) if kind == "email" => {
+            let text = |key: &str| match mail.get(key) {
+                Some(Value::String(text)) => Ok(text.clone()),
+                _ => Err(invalid_proof(name, &format!("mail.{key} must be a text"))),
+            };
+            let html = match mail.get("html") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(html)) => Some(html.clone()),
+                Some(_) => return Err(invalid_proof(name, "mail.html must be a text")),
+            };
+            if let Some(key) = mail.keys().find(|key| !matches!(key.as_str(), "subject" | "text" | "html")) {
+                let cut: String = key.chars().take(64).collect();
+                return Err(invalid_proof(name, &format!("{cut} is not a field of mail")));
+            }
+            Ok(Some(CodeMail { subject: text("subject")?, text: text("text")?, html }))
+        }
+        (Some(Value::String(kind)), _) if kind == "email" => Err(invalid_proof(name, "a code with proof 'email' needs mail")),
+        (Some(_), _) => Err(invalid_proof(name, "proof must be 'email'")),
+        (None, Some(_)) => Err(invalid_proof(name, "mail needs proof 'email'")),
+    }
+}
+
 /// The request of `tokens.sign`, `tokens.verify`, `codes.issue` or `codes.redeem`:
 /// `{ op, name, view, as, purpose, … }` with `subject`, `data` (JSON text) and `ttl` for a sign, `text` for a verify,
 /// `subject`, `ttl` and `digits` for an issue, and `id` and `code` for a redeem.
@@ -837,6 +873,7 @@ fn secret_of(op: &str, message: &mut Map<String, Value>, name: &str) -> Result<S
                 subject: text_of(message, "subject", name)?.to_string(),
                 ttl_ms: ttl_ms()?,
                 digits: digits.ok_or_else(|| invalid(name, "digits is a whole number"))?,
+                proof: proof_mail_of(message, name)?,
                 purpose,
             })
         }
@@ -871,6 +908,33 @@ fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) 
     }
 }
 
+/// What an email-proof issue needs after its checks: the service, the normal form of the email, and the mail.
+struct ProofIssue {
+    sessions: Arc<dyn AppSessions>,
+    email: String,
+    mail: CodeMail,
+}
+
+/// The checks of an email-proof code before it is made, in order: the ttl and the mail again (`invalid_request`; the JS
+/// half checks them first), a sessions service and a route call (`unavailable_here`), then the service's checks (the
+/// normal form of `subject`, class K).
+fn proof_issue(outside: &Outside, name: &str, ttl_ms: i64, subject: &str, mail: CodeMail) -> Result<ProofIssue, DbError> {
+    if ttl_ms > MAX_PROOF_CODE_TTL_MS {
+        return Err(invalid_proof(name, "the ttl of an email-proof code is at most 15 minutes"));
+    }
+    if let Some(problem) = mail_problem(&mail) {
+        return Err(invalid_proof(name, problem));
+    }
+    let sessions = outside.pool.sessions().ok_or_else(|| unavailable(name, "an email-proof code needs a server"))?;
+    let http = outside
+        .route
+        .as_ref()
+        .and_then(|route| route.http.as_ref())
+        .ok_or_else(|| unavailable(name, "an email-proof code works only in a route call"))?;
+    let email = sessions.code_check(&outside.package, http.client().ip, subject).map_err(|refusal| error(refusal.code, refusal.message))?;
+    Ok(ProofIssue { sessions, email, mail })
+}
+
 /// `codes.issue` or `codes.redeem`, outside a transaction: the keyed hash goes to the writer in its own small write
 /// transaction, with the claim of the request (a code of a call that ended before the writer reached it is not stored, and
 /// a redeem of such a call does not use the code).
@@ -881,7 +945,7 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
     #[cfg(feature = "test-support")]
     let pool = outside.pool.clone();
     match secret {
-        Secret::Issue { purpose, subject, ttl_ms, digits } => {
+        Secret::Issue { purpose, subject, ttl_ms, digits, proof } => {
             let limits_ok = tokens::purpose_ok(&purpose)
                 && tokens::subject_ok(&subject)
                 && (tokens::MIN_TTL_MS..=tokens::MAX_CODE_TTL_MS).contains(&ttl_ms)
@@ -889,6 +953,13 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             if !limits_ok {
                 return Err(invalid(name, "a purpose, a subject, a ttl or the digits are out of their limit"));
             }
+            // An email-proof code: the checks and the class K count come before the code is made, so a refused issue makes
+            // no row and sends no mail.
+            let proof = match proof {
+                None => None,
+                Some(mail) => Some(proof_issue(outside, name, ttl_ms, &subject, mail)?),
+            };
+            let subject = proof.as_ref().map_or(subject, |proof| proof.email.clone());
             let no_bytes = |cause: &dyn std::fmt::Display| error("server_error", format!("{name}: no random bytes: {cause}"));
             // The digits and the id come from the operating system also in a seeded pool, by design: the streams of a seed
             // are public, and a code protects an account.
@@ -902,17 +973,32 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             let stored_id = id.clone();
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
+            let kind = proof.as_ref().map(|_| "email");
             let stored = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:code.issue");
-                database.code_issue(&package, &stored_id, &purpose, &subject, *mac, expires_at, Some(held))
+                database.code_issue(&package, &stored_id, &purpose, &subject, *mac, expires_at, kind, Some(held))
             })
             .await;
             drop(claim);
             stored?;
-            Ok(json!({ "id": id, "code": code.as_str() }))
+            let Some(ProofIssue { sessions, email, mail }) = proof else {
+                return Ok(json!({ "id": id, "code": code.as_str() }));
+            };
+            // The code goes only into the mail: the answer has the id alone. A mail that fails keeps the row, which
+            // expires; the caller gets the error of the mail.
+            let request = MailCodeRequest { package: outside.package.clone(), email, code, mail };
+            sessions.send_code(request).await.map_err(|refusal| error(refusal.code, refusal.message))?;
+            Ok(json!({ "id": id }))
         }
         Secret::Redeem { id, code, purpose } => {
+            // In a route call, class T of the client address comes first (decision D9): an address that failed too many
+            // email-proof redeems redeems no code now.
+            let http = outside.route.as_ref().and_then(|route| route.http.as_ref());
+            let guarded = http.and_then(|http| outside.pool.sessions().map(|sessions| (sessions, http.client().ip)));
+            if let Some((sessions, ip)) = &guarded {
+                sessions.proof_check(*ip).map_err(|refusal| error(refusal.code, refusal.message))?;
+            }
             // A text that is not a code of the right shape cannot match a row: no read, no try.
             if !ferrobase_data::is_ulid(&id) || !tokens::code_shape_ok(&code) || !tokens::purpose_ok(&purpose) {
                 return Err(tokens::invalid_code());
@@ -929,8 +1015,20 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             .await;
             drop(claim);
             match answer? {
-                ferrobase_data::Redeemed::Subject(subject) => Ok(json!({ "subject": subject })),
-                ferrobase_data::Redeemed::Invalid => Err(tokens::invalid_code()),
+                ferrobase_data::Redeemed::Subject { subject, proof } => {
+                    // The stored subject of an email-proof code is the normal form of the email already. Only a route
+                    // call keeps the proof, in the slot of this attempt (R7).
+                    if proof && let Some(route) = outside.route.as_ref().filter(|route| route.http.is_some()) {
+                        route.proof.set(EmailProof { package: outside.package.clone(), email: subject.clone() });
+                    }
+                    Ok(json!({ "subject": subject }))
+                }
+                ferrobase_data::Redeemed::Invalid { proof } => {
+                    if proof && let Some((sessions, ip)) = &guarded {
+                        sessions.failed_proof(*ip);
+                    }
+                    Err(tokens::invalid_code())
+                }
             }
         }
         Secret::Sign { .. } | Secret::Verify { .. } => Err(invalid(name, "this is not a request of a code")),

@@ -25,12 +25,13 @@ use axum::routing::any;
 use bytes::Bytes;
 use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::http::address::{client_address, limit_key};
-use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, USER_AGENT_CHARS, forwarded_for};
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName, SessionKindValue};
+use ferrobase_js::package_sessions::{RouteClient, RouteSessionSlot};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
@@ -103,6 +104,12 @@ pub trait RouteCaller: Send + Sync {
     /// `rate_limited` (429) with the wait.
     fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
         Ok(())
+    }
+
+    /// The client address of a request from `peer`: the address that a trusted proxy gives in `forwarded_for`, or the
+    /// peer. The default trusts no proxy: the peer.
+    fn client(&self, peer: IpAddr, _forwarded_for: Option<&str>) -> IpAddr {
+        peer
     }
 
     /// The caller of the bearer `token`.
@@ -212,13 +219,17 @@ fn storage_refusal() -> CallerRefusal {
 
 impl RouteCaller for AuthRouteCaller {
     fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
-        let client = client_address(peer, forwarded_for, &self.trusted_proxies);
+        let client = self.client(peer, forwarded_for);
         self.throttle.check(LimitClass::R, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
             code: error.code,
             status: error.status,
             message: error.message,
             retry_after: error.retry_after,
         })
+    }
+
+    fn client(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        client_address(peer, forwarded_for, &self.trusted_proxies)
     }
 
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
@@ -889,6 +900,22 @@ fn finish_unread_body(service: &Arc<RouteService>, body: Option<Body>, response:
     }
 }
 
+/// The client of a route request, as the auth routes read it: the client address of `client_address` (through the
+/// trusted proxies of `caller`), the user agent cut to [`USER_AGENT_CHARS`] characters with no control character, and
+/// whether the request has an `Origin`.
+fn route_client(caller: &dyn RouteCaller, headers: &HeaderMap, peer: IpAddr) -> RouteClient {
+    let user_agent = headers.get(axum::http::header::USER_AGENT).map_or_else(String::new, |value| {
+        String::from_utf8_lossy(value.as_bytes()).chars().filter(|c| !c.is_control()).take(USER_AGENT_CHARS).collect()
+    });
+    RouteClient {
+        ip: caller.client(peer, forwarded_for(headers).as_deref()),
+        user_agent,
+        browser: headers.contains_key(ORIGIN),
+        // Task 9 compares the `Origin` with the app's own.
+        origin_allowed: false,
+    }
+}
+
 async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
@@ -940,6 +967,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         caller,
         body: taken.body,
         request_id: service.request_id("route"),
+        session_slot: Some(RouteSessionSlot::new(route_client(service.caller.as_ref(), &parts.headers, peer))),
     };
     // The bytes of the body count against the cap until the call has its place.
     let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;

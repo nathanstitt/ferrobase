@@ -1,0 +1,366 @@
+//! Sessions from the route of a package (the package-sessions design, R7 to R18): the email proof of a route call, the
+//! slot of the session that a route call starts, and the service of the binary that checks, mails and starts.
+//!
+//! An email proof is a server record, not the word of the package. `codes.issue({ proof: 'email', mail })` makes the code
+//! in Rust, stores the normal form of the email with the code, and mails the code through the service: server code never
+//! sees it. A redeem of such a code in a route call puts `(package, email)` in the [`ProofSlot`] of that attempt of the
+//! call. The slot dies with the attempt: another request, an `after()` run, a job, a hook and a retry attempt each have
+//! their own empty slot, and only a route call has one that a redeem fills.
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::PackageName;
+use ferrobase_data::grants::SessionsGrant;
+use zeroize::Zeroizing;
+
+/// The client of a route request, as the HTTP side read it (Rust, never the text of a request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteClient {
+    /// The client address: the peer, or the address that a trusted proxy gives (`client_address`).
+    pub ip: IpAddr,
+    /// The user agent, cut as the auth routes cut it.
+    pub user_agent: String,
+    /// True when the request has an `Origin` (a browser).
+    pub browser: bool,
+    /// True when the `Origin` is the app's own (Task 9 fills it; false until then).
+    pub origin_allowed: bool,
+}
+
+/// A session that a route call started: its id, and the refresh cookie that Rust appends to the answer of a browser.
+pub struct StartedSession {
+    /// The id of the session row.
+    pub id: String,
+    /// The value of the `Set-Cookie` header of the refresh token, for a browser start.
+    pub cookie: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for StartedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The cookie holds a refresh token: it is never printed.
+        f.debug_struct("StartedSession").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// The state of the session slot of one route request.
+enum SlotState {
+    /// No start yet.
+    Empty,
+    /// A start is in flight.
+    Starting,
+    /// A start wrote its session.
+    Started(StartedSession),
+    /// The answer of the route went out: no start can come now.
+    Closed,
+}
+
+/// The session slot of one route request (R15): at most one start for each request, and the HTTP side takes the started
+/// session when the answer goes out. The HTTP side makes one for each route request; a call that is not a route call has
+/// none.
+pub struct RouteSessionSlot {
+    client: RouteClient,
+    state: Mutex<SlotState>,
+}
+
+impl std::fmt::Debug for RouteSessionSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteSessionSlot").field("client", &self.client).finish_non_exhaustive()
+    }
+}
+
+impl RouteSessionSlot {
+    /// An empty slot for a request of `client`.
+    #[must_use]
+    pub fn new(client: RouteClient) -> Arc<RouteSessionSlot> {
+        Arc::new(RouteSessionSlot { client, state: Mutex::new(SlotState::Empty) })
+    }
+
+    /// The client of the request.
+    #[must_use]
+    pub fn client(&self) -> &RouteClient {
+        &self.client
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the slot (the answer goes out) and gives the session that the call started, if any. A start that is still in
+    /// flight then finds the slot closed, and gets its session back to end it.
+    pub fn close(&self) -> Option<StartedSession> {
+        match std::mem::replace(&mut *self.state(), SlotState::Closed) {
+            SlotState::Started(started) => Some(started),
+            SlotState::Empty | SlotState::Starting | SlotState::Closed => None,
+        }
+    }
+
+    /// Marks a start in flight. `conflict` when the call started (or starts) a session already; `unavailable_here` when
+    /// the answer went out.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the start of Task 8 calls it"))]
+    pub(crate) fn begin(&self) -> Result<(), &'static str> {
+        let mut state = self.state();
+        match *state {
+            SlotState::Empty => {
+                *state = SlotState::Starting;
+                Ok(())
+            }
+            SlotState::Starting | SlotState::Started(_) => Err("conflict"),
+            SlotState::Closed => Err("unavailable_here"),
+        }
+    }
+
+    /// Keeps the session of the start in flight. When the slot was closed first, the session comes back, for its end.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the start of Task 8 calls it"))]
+    pub(crate) fn finish(&self, started: StartedSession) -> Result<(), StartedSession> {
+        let mut state = self.state();
+        match *state {
+            SlotState::Closed => Err(started),
+            SlotState::Empty | SlotState::Starting | SlotState::Started(_) => {
+                *state = SlotState::Started(started);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// An email that a code of the package proved in this route call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailProof {
+    /// The package whose code it was.
+    pub package: PackageName,
+    /// The normal form of the email (`ferrobase_auth::names::email`), as the code stored it.
+    pub email: String,
+}
+
+/// The email proof of one attempt of a call (R7): empty at the start of the attempt; a redeem of an email-proof code in
+/// a route call fills it. It is made in `Place::attempt`, once for each attempt, and no other call can reach it.
+#[derive(Debug, Default)]
+pub(crate) struct ProofSlot(Mutex<Option<EmailProof>>);
+
+impl ProofSlot {
+    /// Records `proof`; a later redeem replaces an earlier one.
+    pub(crate) fn set(&self, proof: EmailProof) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(proof);
+    }
+
+    /// The proof of the attempt, if any.
+    #[cfg_attr(not(any(test, feature = "test-support")), expect(dead_code, reason = "the side kinds of Tasks 7 and 8 read it"))]
+    pub(crate) fn get(&self) -> Option<EmailProof> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// A refusal of the service, as server code sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsRefusal {
+    /// The error code (`invalid_email`, `rate_limited`, `mail_failed`, `unavailable_here`, ...).
+    pub code: &'static str,
+    /// The HTTP status of the code.
+    pub status: u16,
+    /// The message that server code sees. It holds no code and no token.
+    pub message: String,
+}
+
+/// The work of one request of the service: its JSON answer, or a refusal.
+pub type SessionsFuture = Pin<Box<dyn Future<Output = Result<serde_json::Value, SessionsRefusal>> + Send + 'static>>;
+
+/// The mail of an email-proof code, as the package wrote it: `text` (and `html` when given) hold `{code}` one time.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodeMail {
+    /// The subject: one line of 1 to 512 bytes.
+    pub subject: String,
+    /// The text part, with `{code}` one time.
+    pub text: String,
+    /// The HTML part, with `{code}` one time.
+    pub html: Option<String>,
+}
+
+impl std::fmt::Debug for CodeMail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CodeMail")
+    }
+}
+
+/// The mail of one email-proof code. It has no `Debug` that prints the code.
+pub struct MailCodeRequest {
+    /// The package of the code.
+    pub package: PackageName,
+    /// The normal form of the email: the one address that gets the mail.
+    pub email: String,
+    /// The code.
+    pub code: Zeroizing<String>,
+    /// The texts of the package, with `{code}`.
+    pub mail: CodeMail,
+}
+
+impl std::fmt::Debug for MailCodeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailCodeRequest").field("package", &self.package).finish_non_exhaustive()
+    }
+}
+
+/// `ctx.auth.users.ensure` (Task 7).
+#[derive(Debug, Clone)]
+pub struct EnsureRequest {
+    /// The package of the call.
+    pub package: PackageName,
+    /// The client of the route request.
+    pub client: RouteClient,
+    /// The grant `sessions` of the package, from the generation of the call.
+    pub grant: Option<SessionsGrant>,
+    /// The email proof of the call.
+    pub proof: Option<EmailProof>,
+    /// The email of the user.
+    pub email: String,
+    /// The name of a new user.
+    pub name: Option<String>,
+}
+
+/// `ctx.auth.sessions.start` (Task 8).
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    /// The package of the call.
+    pub package: PackageName,
+    /// The client of the route request.
+    pub client: RouteClient,
+    /// The grant `sessions` of the package, from the generation of the call.
+    pub grant: Option<SessionsGrant>,
+    /// The email proof of the call.
+    pub proof: Option<EmailProof>,
+    /// The id of the user.
+    pub user: String,
+    /// The reason of the session.
+    pub reason: String,
+    /// The lifetime of the session, in milliseconds.
+    pub ttl_ms: Option<i64>,
+}
+
+/// The sessions service of server code; the binary gives it (`PackageSessionsService`).
+pub trait AppSessions: Send + Sync {
+    /// The checks of an email-proof code before it is made: the normal form of `email` (`invalid_email`), then class K by
+    /// the client address `ip` and by that email (`rate_limited`). The normal form.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a check.
+    fn code_check(&self, package: &PackageName, ip: IpAddr, email: &str) -> Result<String, SessionsRefusal>;
+
+    /// Mails the code of `request` (the code takes the place of `{code}`), with the limits of the app mail.
+    fn send_code(&self, request: MailCodeRequest) -> SessionsFuture;
+
+    /// `ctx.auth.users.ensure`.
+    fn ensure(&self, request: EnsureRequest) -> SessionsFuture;
+
+    /// `ctx.auth.sessions.start`.
+    fn start(&self, request: StartRequest) -> SessionsFuture;
+
+    /// Ends the session `session` that a route call started and that no answer carries (reason `route_failed`).
+    fn end_started(&self, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Counts a failed redeem of an email-proof code of the client address `ip` in class T.
+    fn failed_proof(&self, ip: IpAddr);
+
+    /// Class T of the client address `ip`, before a redeem in a route call (decision D9).
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited`.
+    fn proof_check(&self, ip: IpAddr) -> Result<(), SessionsRefusal>;
+}
+
+/// The place of the code in the texts of a code mail.
+pub const CODE_PLACE: &str = "{code}";
+
+/// The longest subject of a code mail, in bytes.
+pub const MAX_MAIL_SUBJECT_BYTES: usize = 512;
+
+/// The longest text or HTML part of a code mail, in bytes (as `mail.send`).
+pub const MAX_MAIL_BODY_BYTES: usize = 1024 * 1024;
+
+/// The longest ttl of an email-proof code: 15 minutes.
+pub const MAX_PROOF_CODE_TTL_MS: i64 = 900_000;
+
+/// True when `text` holds [`CODE_PLACE`] exactly one time.
+#[must_use]
+pub fn one_code_place(text: &str) -> bool {
+    text.matches(CODE_PLACE).count() == 1
+}
+
+/// The checks of a code mail of the JS half, again: the subject is one line of 1 to 512 bytes; the text and the HTML are
+/// at most 1 MiB and each holds `{code}` one time. The message of the first check that fails.
+pub(crate) fn mail_problem(mail: &CodeMail) -> Option<&'static str> {
+    let subject = &mail.subject;
+    if subject.is_empty() || subject.len() > MAX_MAIL_SUBJECT_BYTES || subject.contains(['\r', '\n']) {
+        return Some("the subject of the mail is not one line of 1 to 512 bytes");
+    }
+    if mail.text.len() > MAX_MAIL_BODY_BYTES || !one_code_place(&mail.text) {
+        return Some("the text of the mail must hold {code} one time, in at most 1 MiB");
+    }
+    if mail.html.as_ref().is_some_and(|html| html.len() > MAX_MAIL_BODY_BYTES || !one_code_place(html)) {
+        return Some("the html of the mail must hold {code} one time, in at most 1 MiB");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> RouteClient {
+        RouteClient { ip: IpAddr::from([127, 0, 0, 1]), user_agent: String::new(), browser: false, origin_allowed: false }
+    }
+
+    fn started(id: &str) -> StartedSession {
+        StartedSession { id: id.to_string(), cookie: None }
+    }
+
+    #[test]
+    fn a_slot_takes_one_start_and_gives_it_at_the_close() {
+        let slot = RouteSessionSlot::new(client());
+        assert_eq!(slot.begin(), Ok(()));
+        assert_eq!(slot.begin(), Err("conflict"), "a second start while the first is in flight");
+        assert!(slot.finish(started("s1")).is_ok());
+        assert_eq!(slot.begin(), Err("conflict"), "a second start after the first");
+        assert_eq!(slot.close().map(|session| session.id), Some("s1".to_string()));
+        assert_eq!(slot.begin(), Err("unavailable_here"), "the answer went out");
+        assert!(slot.close().is_none());
+    }
+
+    #[test]
+    fn a_start_that_ends_after_the_close_gets_its_session_back() {
+        let slot = RouteSessionSlot::new(client());
+        assert_eq!(slot.begin(), Ok(()));
+        assert!(slot.close().is_none(), "the start is still in flight");
+        let back = slot.finish(started("s2")).expect_err("the slot is closed");
+        assert_eq!(back.id, "s2");
+    }
+
+    #[test]
+    fn a_proof_slot_keeps_the_last_proof() {
+        let slot = ProofSlot::default();
+        assert_eq!(slot.get(), None);
+        let proof = |email: &str| EmailProof { package: PackageName::parse("demo").unwrap(), email: email.to_string() };
+        slot.set(proof("a@x.example"));
+        slot.set(proof("b@x.example"));
+        assert_eq!(slot.get(), Some(proof("b@x.example")));
+    }
+
+    #[test]
+    fn the_code_place_is_counted() {
+        assert!(one_code_place("Code: {code}"));
+        assert!(!one_code_place("Code"));
+        assert!(!one_code_place("{code} and {code}"));
+        let mail = |subject: &str, text: &str, html: Option<&str>| CodeMail {
+            subject: subject.to_string(),
+            text: text.to_string(),
+            html: html.map(str::to_string),
+        };
+        assert_eq!(mail_problem(&mail("Your code", "{code}", Some("<b>{code}</b>"))), None);
+        assert!(mail_problem(&mail("", "{code}", None)).is_some());
+        assert!(mail_problem(&mail("a\nb", "{code}", None)).is_some());
+        assert!(mail_problem(&mail(&"s".repeat(513), "{code}", None)).is_some());
+        assert!(mail_problem(&mail("s", "none", None)).is_some());
+        assert!(mail_problem(&mail("s", "{code}", Some("none"))).is_some());
+    }
+}

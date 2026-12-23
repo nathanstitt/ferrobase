@@ -183,6 +183,7 @@ impl Server {
             caller: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
         let Ok(answer) = tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await else {

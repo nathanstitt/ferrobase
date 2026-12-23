@@ -151,6 +151,7 @@ impl Server {
             caller,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let answer = tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits())).await.expect("the route answers");
         let RouteResponse::Head { status, body, .. } = answer else { panic!("an error answer for {path}") };

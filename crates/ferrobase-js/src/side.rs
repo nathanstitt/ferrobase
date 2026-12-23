@@ -83,6 +83,9 @@ pub(crate) enum SideKind {
     /// A request that the test server answers with a new `Outgoing` stream (`__test.outgoing`). Feature `test-support`.
     #[cfg(feature = "test-support")]
     TestOutgoing,
+    /// A request that `Side` answers with the email proof of the attempt (`__test.proof`). Feature `test-support`.
+    #[cfg(feature = "test-support")]
+    TestProof,
 }
 
 /// True when `text` is a side request: a JSON object whose `op` is `timer`, `fetch`, `body.read`, `body.write`,
@@ -128,6 +131,8 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "test.incoming" => Some(SideKind::TestIncoming),
         #[cfg(feature = "test-support")]
         "test.outgoing" => Some(SideKind::TestOutgoing),
+        #[cfg(feature = "test-support")]
+        "test.proof" => Some(SideKind::TestProof),
         _ => None,
     }
 }
@@ -168,6 +173,8 @@ impl SideKind {
             SideKind::TestIncoming => "test.incoming",
             #[cfg(feature = "test-support")]
             SideKind::TestOutgoing => "test.outgoing",
+            #[cfg(feature = "test-support")]
+            SideKind::TestProof => "test.proof",
         }
     }
 
@@ -250,7 +257,7 @@ impl SideKind {
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
             #[cfg(feature = "test-support")]
-            SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
+            SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing | SideKind::TestProof => false,
         }
     }
 }
@@ -554,6 +561,9 @@ pub(crate) struct SideContext {
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    /// The sessions service of `ctx.auth` (the package-sessions design); `None` when none is attached to the pool.
+    #[expect(dead_code, reason = "the side kinds of Tasks 7 and 8 read it")]
+    pub(crate) sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -680,6 +690,13 @@ impl Side {
             }
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
+            // The email proof of the attempt, as a test reads it: `{ "proof": null }` or `{ "proof": { package, email } }`.
+            #[cfg(feature = "test-support")]
+            Some(SideKind::TestProof) => {
+                let proof = context.route.as_ref().and_then(|route| route.proof.get());
+                let value = proof.map(|proof| serde_json::json!({ "package": proof.package.as_str(), "email": proof.email }));
+                self.answer_now(request, serde_json::json!({ "proof": value }).to_string());
+            }
             #[cfg(feature = "test-support")]
             Some(kind @ (SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing)) => {
                 self.answer_now(request, unavailable_here(format!("{} is not served by the side requests", kind.name())));
@@ -932,6 +949,7 @@ mod tests {
             route: None,
             seq: None,
             auth_events: None,
+            sessions: None,
         }
     }
 

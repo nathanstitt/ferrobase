@@ -1150,8 +1150,10 @@ An org setting is a row of `_settings`. It is not in the order above. A superuse
 | 48 | `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` | env or .env only | none: the stored secret | Section 20.1. A secret |
 | 49 | `auth.app.scheme` | start | none: no hand-off to the app | `[a-z][a-z0-9+.-]*`, 2 to 64 characters, lower-cased; not a web or system scheme (section 15.2). Set with row 50 or not at all |
 | 50 | `auth.app.link` | start | none | Section 15.2. `{page}` one time, `{server}` at most one time, no other brace, no `#`; the scheme of row 49 |
+| 51 | `auth.throttle.packageSessions` | start | 30 | Class K: package-session starts, ensures and proof-code mails, by client address, in 15 minutes. 1 to 100000 |
+| 52 | `auth.throttle.packageCodesPerEmail` | start | 5 | Class K: proof-code mails for one email, in `windowMinutes`. 1 to 1000 |
 
-There are 50 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
+There are 52 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
 
 ## 25. Client API changes
 

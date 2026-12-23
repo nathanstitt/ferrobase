@@ -44,6 +44,7 @@ pub mod listeners;
 pub mod mail;
 mod migration_step;
 mod package_config;
+pub mod package_sessions;
 mod pool;
 mod primitives;
 mod pure;

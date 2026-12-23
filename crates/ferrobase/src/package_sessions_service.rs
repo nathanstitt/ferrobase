@@ -1,0 +1,125 @@
+//! The sessions service of server code (the package-sessions design): the [`AppSessions`] of the binary, over the auth
+//! service and the app mail.
+//!
+//! An email-proof code gets the auth normal form of its email (`invalid_email` otherwise) and the class K counts of auth
+//! before the pool makes it; the pool then stores it and this service mails it with the app mail (`mail.sendsPerMinute`
+//! applies). A redeem in a route call checks class T of the client address first, and a wrong code of an email-proof code
+//! counts there. `ensure` and `start` come in later tasks; until then they are `unavailable_here`.
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+
+use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::sessions::Which;
+use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
+use ferrobase_auth::{Actor, Auth, AuthError};
+use ferrobase_data::PackageName;
+use ferrobase_js::mail::{AppMail, AppMailContent, AppMailRefusal, AppMailRequest};
+use ferrobase_js::package_sessions::{
+    AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, SessionsFuture, SessionsRefusal, StartRequest,
+};
+use serde_json::json;
+
+/// The sessions service of server code. It holds the auth service weakly: the pool holds this value, and the service must
+/// not live as long as the pool.
+pub struct PackageSessionsService {
+    auth: Weak<Auth>,
+    mail: Arc<dyn AppMail>,
+}
+
+impl PackageSessionsService {
+    /// The service over `auth`, which mails through `mail`.
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>, mail: Arc<dyn AppMail>) -> PackageSessionsService {
+        PackageSessionsService { auth: Arc::downgrade(auth), mail }
+    }
+
+    fn auth(&self) -> Result<Arc<Auth>, SessionsRefusal> {
+        self.auth.upgrade().ok_or_else(|| SessionsRefusal {
+            code: "server_busy",
+            status: 503,
+            message: "the server is stopping".to_string(),
+        })
+    }
+}
+
+/// The refusal of an auth error. A fault of the server (a status of 500 or more but `server_busy` and `read_only`) gets a
+/// fixed message, and its cause goes to the log only.
+fn refusal_of(error: AuthError) -> SessionsRefusal {
+    if error.status >= 500 && !matches!(error.code, "server_busy" | "read_only") {
+        tracing::error!(code = error.code, cause = %error.message, "a request of the sessions service of server code failed");
+        return SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() };
+    }
+    SessionsRefusal { code: error.code, status: error.status, message: error.message }
+}
+
+/// The refusal of a mail that the app mail did not send. Its message holds no address and no text.
+fn mail_refusal(refused: AppMailRefusal) -> SessionsRefusal {
+    let status = match refused.code {
+        "rate_limited" => 429,
+        "invalid_request" => 400,
+        "not_found" => 404,
+        _ => 502,
+    };
+    SessionsRefusal { code: refused.code, status, message: refused.message }
+}
+
+fn not_yet(what: &str) -> SessionsFuture {
+    let message = format!("{what} is not available on this server yet");
+    Box::pin(std::future::ready(Err(SessionsRefusal { code: "unavailable_here", status: 400, message })))
+}
+
+impl AppSessions for PackageSessionsService {
+    fn code_check(&self, _package: &PackageName, ip: IpAddr, email: &str) -> Result<String, SessionsRefusal> {
+        let auth = self.auth()?;
+        let normal = ferrobase_auth::names::email(email).map_err(refusal_of)?;
+        auth.package_code_check(&normal, ip).map_err(refusal_of)?;
+        Ok(normal)
+    }
+
+    fn send_code(&self, request: MailCodeRequest) -> SessionsFuture {
+        let MailCodeRequest { email, code, mail, .. } = request;
+        // The texts with the code go only to the mail service: no log line holds them.
+        let fill = |text: &str| text.replacen(CODE_PLACE, code.as_str(), 1);
+        let content = AppMailContent::Given { subject: mail.subject, text: fill(&mail.text), html: mail.html.as_deref().map(fill) };
+        let sent = self.mail.send(AppMailRequest { to: email, reply_to: None, content });
+        Box::pin(async move {
+            sent.await.map_err(mail_refusal)?;
+            Ok(json!({}))
+        })
+    }
+
+    fn ensure(&self, _request: EnsureRequest) -> SessionsFuture {
+        not_yet("ctx.auth.users.ensure")
+    }
+
+    fn start(&self, _request: StartRequest) -> SessionsFuture {
+        not_yet("ctx.auth.sessions.start")
+    }
+
+    fn end_started(&self, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let auth = self.auth.clone();
+        Box::pin(async move {
+            let Some(auth) = auth.upgrade() else { return };
+            let ended =
+                ferrobase_log::spawn_blocking(move || auth.end_sessions(Which::One(&session), "route_failed", &Actor::System, None)).await;
+            match ended {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::error!(code = error.code, cause = %error.message, "a session of a failed route did not end"),
+                Err(error) => tracing::error!(%error, "the end of a session of a failed route did not run"),
+            }
+        })
+    }
+
+    fn failed_proof(&self, ip: IpAddr) {
+        if let Some(auth) = self.auth.upgrade() {
+            auth.throttle().fail(LimitClass::T, &ThrottleKey::Address(limit_key(ip)));
+        }
+    }
+
+    fn proof_check(&self, ip: IpAddr) -> Result<(), SessionsRefusal> {
+        let auth = self.auth()?;
+        auth.throttle().check(LimitClass::T, &ThrottleKey::Address(limit_key(ip))).map_err(refusal_of)
+    }
+}

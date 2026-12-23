@@ -13,6 +13,7 @@ use ferrobase_data::{CommitMark, Origin, User};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::package_sessions::{ProofSlot, RouteSessionSlot};
 use crate::pool::Pool;
 use crate::shared::{CallError, Class, Place, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
@@ -157,6 +158,9 @@ pub struct RouteRequest {
     pub body: Option<RouteBody>,
     /// The id of the request.
     pub request_id: String,
+    /// The session slot of the request, with its client (`RouteSessionSlot::new`): the HTTP side makes one for each
+    /// route request. `None` (a test) leaves `codes.issue` with a proof and `ctx.auth` unavailable.
+    pub session_slot: Option<Arc<RouteSessionSlot>>,
 }
 
 /// The limits of a route call.
@@ -216,6 +220,10 @@ pub(crate) struct RouteScope {
     /// True when the call may use the view `admin` (full authority): a route and a function of `rpc.define`. A function
     /// rule of a channel acts only for its user (ruling 12 of plan 2d-2), so its call has false.
     pub(crate) admin: bool,
+    /// The email proof of this attempt of the call (R7): one for each attempt, made in `Place::attempt`.
+    pub(crate) proof: Arc<ProofSlot>,
+    /// The session slot of the route request: `Some` only in a route call (`RouteChannels::new`).
+    pub(crate) http: Option<Arc<RouteSessionSlot>>,
 }
 
 /// The head of a route answer, from the `respond` request.
@@ -273,6 +281,8 @@ impl HeadSlot {
 pub struct RouteChannels {
     caller: Option<RouteIdentity>,
     admin: bool,
+    /// The session slot of a route request; `None` for each other call.
+    http: Option<Arc<RouteSessionSlot>>,
     parts: Mutex<Option<(Option<RouteBody>, oneshot::Sender<RouteHead>)>>,
 }
 
@@ -283,32 +293,37 @@ impl std::fmt::Debug for RouteChannels {
 }
 
 impl RouteChannels {
-    fn new(caller: Option<RouteIdentity>, body: Option<RouteBody>, head: oneshot::Sender<RouteHead>) -> RouteChannels {
-        RouteChannels { caller, admin: true, parts: Mutex::new(Some((body, head))) }
+    fn new(
+        caller: Option<RouteIdentity>,
+        body: Option<RouteBody>,
+        head: oneshot::Sender<RouteHead>,
+        http: Option<Arc<RouteSessionSlot>>,
+    ) -> RouteChannels {
+        RouteChannels { caller, admin: true, http, parts: Mutex::new(Some((body, head))) }
     }
 
     /// The channels of a call of `rpc.define`: it has a caller and no body and no head. Its `respond` stays refused
     /// (`HeadState::NotRoute`), because `start` finds no head sender.
     pub(crate) fn for_caller(caller: RouteIdentity) -> RouteChannels {
-        RouteChannels { caller: Some(caller), admin: true, parts: Mutex::new(None) }
+        RouteChannels { caller: Some(caller), admin: true, http: None, parts: Mutex::new(None) }
     }
 
     /// The channels of a run of a function rule of a channel: as [`RouteChannels::for_caller`], with no view `admin`, so
     /// the rule reads and writes only with the rights of its user.
     pub(crate) fn for_rule(caller: RouteIdentity) -> RouteChannels {
-        RouteChannels { caller: Some(caller), admin: false, parts: Mutex::new(None) }
+        RouteChannels { caller: Some(caller), admin: false, http: None, parts: Mutex::new(None) }
     }
 
     /// The channels of a listener call (plan 3c-2): the identity of the connection at the start of the call, or none, and
     /// no body and no head. `ctx.db` acts for the identity, `ctx.admin.db` has full authority, and the global `db` is
     /// refused, as in a route.
     pub(crate) fn for_listener(caller: Option<RouteIdentity>) -> RouteChannels {
-        RouteChannels { caller, admin: true, parts: Mutex::new(None) }
+        RouteChannels { caller, admin: true, http: None, parts: Mutex::new(None) }
     }
 
-    /// The caller, for the primitives of the call.
-    pub(crate) fn scope(&self) -> RouteScope {
-        RouteScope { caller: self.caller.clone(), admin: self.admin }
+    /// The caller, for the primitives of the call, with the email proof `proof` of the attempt.
+    pub(crate) fn scope(&self, proof: Arc<ProofSlot>) -> RouteScope {
+        RouteScope { caller: self.caller.clone(), admin: self.admin, proof, http: self.http.clone() }
     }
 
     /// The first attempt that starts takes the body (it becomes the incoming stream 1 of the attempt) and the head
@@ -574,7 +589,7 @@ impl Pool {
     /// As [`Pool::route`]; `waiting` is dropped when the call has its place (or when the request is refused): the HTTP side
     /// keeps the bytes of the body that wait for a place in it.
     pub async fn route_holding(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits, waiting: impl Send) -> RouteResponse {
-        let RouteRequest { mut matched, method, url, headers, caller, body, request_id } = request;
+        let RouteRequest { mut matched, method, url, headers, caller, body, request_id, session_slot } = request;
         let generation = matched.generation;
         let hold = matched.hold.take();
         let entry = &matched.entry;
@@ -620,7 +635,7 @@ impl Pool {
             origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new(), mark },
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
-            route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
+            route: Some(Arc::new(RouteChannels::new(caller, body, sender, session_slot))),
             seq: None,
             listener: None,
         };

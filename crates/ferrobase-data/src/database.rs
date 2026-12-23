@@ -3993,7 +3993,9 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
-    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "answer"), ("_writes", "created")] {
+    for (table, column) in
+        [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "answer"), ("_writes", "created"), ("_route_codes", "proof")]
+    {
         let old: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)
@@ -6472,12 +6474,13 @@ impl Database {
     }
 
     /// Stores a one-time code (ruling 23): `mac` is the keyed hash of the code, never the code. Its own small write
-    /// transaction on `_route_codes` only, with no sequence number and no `Commit`, with the claim of its request.
+    /// transaction on `_route_codes` only, with no sequence number and no `Commit`, with the claim of its request. `proof`
+    /// is `None` or `Some("email")` (an email-proof code; the table refuses each other text).
     ///
     /// # Errors
     ///
     /// `server_error` when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of
-    /// SQLite (also an `id` that the package already has).
+    /// SQLite (also an `id` that the package already has, or a `proof` that is not `email`).
     #[expect(clippy::too_many_arguments, reason = "each argument is one field of the stored code, and the claim of its request")]
     pub fn code_issue(
         &self,
@@ -6487,6 +6490,7 @@ impl Database {
         subject: &str,
         mac: [u8; 32],
         expires_at: i64,
+        proof: Option<&str>,
         claim: Option<Arc<WriteClaim>>,
     ) -> Result<(), DbError> {
         let op = crate::route_codes::CodeOp::Issue {
@@ -6496,6 +6500,7 @@ impl Database {
             subject: subject.to_string(),
             mac: zeroize::Zeroizing::new(mac),
             expires_at,
+            proof: proof.map(str::to_string),
         };
         self.code_command(op, claim).map(|_| ())
     }
