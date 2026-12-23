@@ -26,8 +26,8 @@ pub(crate) fn extensions(platform: Platform) -> Vec<String> {
 /// `react-native` (metro-resolver 0.88.1 `src/utils/matchSubpathFromExportsLike.js:17-24`;
 /// `@react-native/metro-config` 0.88.1 `dist/index.js:49`; Expo's `unstable_conditionsByPlatform` gives
 /// `react-native` for ios and android, `ExpoMetroConfig.js:306-322`). Rolldown adds `default`, and `import` for
-/// an `import`, an `export … from` or an `import()`, or `require` for a `require()` (`rolldown_resolver` 1.3.2
-/// `resolver_config.rs:27-48`), so this list has only `react-native`.
+/// an `import`, an `export … from`, an `import()` or a hot accept, or `require` for a `require()`
+/// (`rolldown_resolver` 1.3.2 `resolver_config.rs:27-48`), so this list has only `react-native`.
 ///
 /// Unlike Metro, a package whose `exports` match none of these conditions is an error of the build, not a fall
 /// back to the main fields.
