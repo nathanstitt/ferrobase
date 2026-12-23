@@ -83,6 +83,11 @@ export const docsNav: DocSection[] = [
                 label: 'Seed data',
                 description: 'Fill a database with data for development, tests and demos.',
             },
+            {
+                slug: 'web-e2e-ferrobase-test-e2e',
+                label: 'Web e2e',
+                description: 'Run the Playwright tests of an app, with one test server for each worker.',
+            },
         ],
     },
     {
