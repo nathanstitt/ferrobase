@@ -448,7 +448,8 @@ async function fetchFrom(url: string, trustProxy: boolean, address: string, path
     if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
     if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
     const headers = new Headers(init?.headers)
-    for (const [name, value] of more ?? []) headers.set(name, value)
+    // `forEach`, not `for … of`: a project that has the DOM lib without `DOM.Iterable` (e2e/stock) type-checks this file too.
+    more?.forEach((value, name) => headers.set(name, value))
     headers.set('X-Forwarded-For', address)
     return fetch(new URL(path, url), { ...init, headers })
 }
