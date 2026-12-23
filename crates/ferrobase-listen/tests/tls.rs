@@ -652,6 +652,8 @@ async fn c30_front_started_tls_is_tls_for_the_handler() {
         watched,
     );
     let peer: SocketAddr = "203.0.113.7:50123".parse().unwrap();
+    // The case `(true, None)` cannot come from a shard (its `deliver` makes a `FrontTls` only for a name); it checks the
+    // layer for a front that sends no name.
     for (started, name) in [(true, Some("mail.example.test")), (false, Some("mail.example.test")), (true, None)] {
         let (mut client, server) = tokio::io::duplex(1024);
         let front_tls = Some(ferrobase_listen::FrontTls { server_name: name.map(str::to_owned), started });

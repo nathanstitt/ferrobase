@@ -20,6 +20,13 @@
 //! supervisor learns nothing about the orgs of the shard from it. A connection never reaches the listener of another
 //! org: the listener is found in the listeners of the org of the line only.
 //!
+//! The trust basis: the shard believes the line (the org, the peer address, and a name that makes a package treat a
+//! plain stream as TLS) because only the supervisor can write it. The socket directory belongs to the shard and has the
+//! mode 0700 and the socket 0600, or with a supervisor the directory 0710 and the socket 0660, both of the supervisor
+//! group (plan 9-1 ruling 5, plan 9-2 ruling 42). Then the accept checks the uid of the peer, as the config socket does: only the uid of the shard
+//! or the uid of the supervisor passes ([`supervisor_peer_ok`]); another peer, also one of the supervisor group, closes
+//! with no byte and one `warn` line.
+//!
 //! The accept loop and the read of the line are of the shard (detached tasks); once the org is known, the connection is
 //! of the org: its line goes in the `org` span, and the listener serves it on a task of the org. Each connection counts
 //! in `listenerConns` of its org while it is open, and each byte of the client moves `lastActivityMs` (ruling 21).
@@ -38,8 +45,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tracing::Instrument as _;
 
 use super::{
-    OrgApp, OrgName, Shard,
+    OrgApp, OrgName, Shard, Supervisor,
     protocol::{MAX_PREAMBLE_BYTES, PREAMBLE_LIMIT_MS, PREAMBLE_WORD},
+    supervisor_peer_ok,
 };
 
 /// The longest wait for the first line of a connection (ruling 19), on the timer of the shard.
@@ -51,13 +59,40 @@ const MAX_NAME: usize = 253;
 /// The most bytes of one label of a DNS name.
 const MAX_LABEL: usize = 63;
 
-/// Accepts on the listener socket `listener` until the task ends, and serves each connection on a detached task of its
-/// own.
-pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>) {
+/// Accepts on the listener socket `listener` of a shard that runs as the uid `own` with `supervisor` until the task
+/// ends, and serves each connection on a detached task of its own.
+/// A connection from a peer that [`supervisor_peer_ok`] refuses closes at once, with no byte read or written, and one
+/// `warn` line, as on the config socket.
+pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>, own: u32, supervisor: Option<Supervisor>) {
     super::accept_each("listen", listener, |stream| {
-        ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
+        if peer_ok(&stream, own, supervisor) {
+            ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
+        }
     })
     .await;
+}
+
+/// True when the peer of `stream` is the uid of the shard or of the supervisor; else one `warn` line.
+fn peer_ok(stream: &tokio::net::UnixStream, own: u32, supervisor: Option<Supervisor>) -> bool {
+    match stream.peer_cred() {
+        Ok(peer) if supervisor_peer_ok(peer.uid(), own, supervisor) => true,
+        Ok(peer) => {
+            tracing::warn!(
+                event = "listen_peer_refused",
+                uid = peer.uid(),
+                "a connection of the listener socket from another uid is closed"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "listen_peer_refused",
+                %error,
+                "the uid of a connection of the listener socket cannot be read; the connection is closed"
+            );
+            false
+        }
+    }
 }
 
 /// The first line of a connection, as the shard read it.

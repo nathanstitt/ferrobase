@@ -1129,7 +1129,7 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         ferrobase_tls::linger::lingering(config::router(shard.clone())).into_make_service_with_connect_info::<config::ConfigPeer>();
     let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config_router).into_future());
     let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
-    let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard)));
+    let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard), euid, args.supervisor));
     let ready = protocol::Ready {
         event: protocol::READY_EVENT.to_string(),
         config_socket: args.config_socket.clone(),

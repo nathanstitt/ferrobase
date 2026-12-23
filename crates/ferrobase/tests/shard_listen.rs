@@ -25,8 +25,8 @@ use common::{
     shard::{example_copy_with_no_js_listener, guarded, read_all, supervisor_dir, text_of},
 };
 use ferrobase::shard::{
-    EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, config_router,
-    protocol::preamble,
+    EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, Supervisor,
+    config_router, protocol::preamble,
 };
 use ferrobase_sync::test_support::TestClock;
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ struct Harness {
     shard: Arc<Shard>,
     clock: TestClock,
     socket: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     serving: tokio::task::JoinHandle<()>,
 }
 
@@ -114,8 +114,16 @@ impl Harness {
         let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("listen.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard)));
-        Harness { shard, clock, socket, _dir: dir, serving }
+        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard), own_uid(), None));
+        Harness { shard, clock, socket, dir, serving }
+    }
+
+    /// One more listener socket of the same shard, served as a shard that runs as the uid `own` with `supervisor`.
+    fn socket_as(&self, own: u32, supervisor: Option<Supervisor>) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let socket = self.dir.path().join(format!("listen-{own}-{}.sock", supervisor.map_or(0, |supervisor| supervisor.uid)));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&self.shard), own, supervisor));
+        (socket, serving)
     }
 
     /// Opens `org`, and gives its app.
@@ -136,6 +144,11 @@ impl Harness {
         guarded("the stop", self.shard.stop()).await.unwrap();
         self.serving.abort();
     }
+}
+
+/// The effective uid of the test process: the uid of each connection that a test makes.
+fn own_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
 }
 
 /// The first line of the listener `listener` of `org`, from [`CLIENT`], with the server name `name`.
@@ -282,6 +295,36 @@ async fn p23_none_listener_refuses_a_name() {
     // `greet` reads nothing: it gets no command, so that no byte waits unread when it closes.
     assert_eq!(answer_of(&harness, "fbtest.greet", Some("mail.example.test"), "").await, "");
     assert_eq!(answer_of(&harness, "fbtest.greet", None, "").await, "from-acme\r\n");
+    harness.stop().await;
+}
+
+/// P24 (plan 9-3, Task 3 fix I1) [Security]: the listener socket takes a connection only from the uid of the shard or
+/// the uid of the supervisor, as the config socket does (`supervisor_peer_ok`, plan 9-2 ruling 42). The non-root form:
+/// the test connects as its own uid to sockets of the same shard served as other uids. A shard of another uid with no
+/// supervisor, and one whose supervisor is a third uid, close a good line with no byte. The twins: a shard of another
+/// uid whose supervisor is the uid of the test serves the line, and so does a shard of the uid of the test (also each
+/// other test). Mutation: no check of the peer serves the two refused lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p24_listen_socket_takes_only_the_shard_or_the_supervisor_uid() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let (me, other, third) = (own_uid(), own_uid() + 1, own_uid() + 2);
+    let gid = nix::unistd::getegid().as_raw();
+    for (own, supervisor, expected) in [
+        (other, None, ""),
+        (other, Some(Supervisor { gid, uid: third }), ""),
+        (other, Some(Supervisor { gid, uid: me }), "from-acme\r\n"),
+        (me, None, "from-acme\r\n"),
+    ] {
+        let (socket, serving) = harness.socket_as(own, supervisor);
+        let mut stream = guarded("the connect", UnixStream::connect(&socket)).await.unwrap();
+        // A refused peer can be closed before the write: the write can fail with a broken pipe, and that is no fault.
+        let written = stream.write_all(line("acme", "fbtest.greet", None).as_bytes()).await;
+        assert!(expected.is_empty() || written.is_ok(), "own {own}: {written:?}");
+        assert_eq!(text_of(&mut stream).await, expected, "own {own}, supervisor {supervisor:?}");
+        serving.abort();
+    }
     harness.stop().await;
 }
 
