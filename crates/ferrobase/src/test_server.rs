@@ -116,6 +116,11 @@ pub trait Control: Send + Sync {
     fn browser_session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<BrowserSession, UserRefusal>> + Send>>;
     /// The captured mails that the server keeps (ruling 10), the oldest first, each as `/_test/mail` gives it.
     fn mails(&self) -> Vec<serde_json::Value>;
+    /// The mails that auth did not send and no error reports (plan test-e2e, Task 5c: a throttle, an address of no user),
+    /// the last [`MAIL_KEPT`], the oldest first, each as `{to, kind, reason}`.
+    fn dropped_mails(&self) -> Vec<serde_json::Value>;
+    /// The count of the mails of [`Control::dropped_mails`] since the open, also those that left the last [`MAIL_KEPT`].
+    fn dropped_count(&self) -> u64;
     /// Resolves when the mail queue of auth is empty and no mail job of it runs (`Auth::mails_settled`: a signal on each
     /// change of the counts, no poll). It waits only for jobs that are queued, so it ends when the queue drains.
     fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -1157,6 +1162,25 @@ impl Control for Running {
         kept.into_iter().map(mail_json).collect()
     }
 
+    fn dropped_mails(&self) -> Vec<serde_json::Value> {
+        let dropped = self.mail.upgrade().and_then(|mail| mail.kept_dropped()).unwrap_or_default();
+        dropped
+            .into_iter()
+            .filter_map(|mail| match serde_json::to_value(mail) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    // Not silent: the log says that `/_test/mail` left a dropped mail out, and why (no field of it).
+                    tracing::warn!(error = %error, "/_test/mail: a dropped mail does not serialize; it is left out of the answer");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.mail.upgrade().and_then(|mail| mail.dropped_count()).unwrap_or(0)
+    }
+
     fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let auth = self.auth.clone();
         Box::pin(async move { auth.mails_settled().await })
@@ -1382,8 +1406,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
-/// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...]}`, `/_test/push` `{}` answers `{"pushes": [...]}`,
-/// `/_test/stats` `{}` answers `{"openSockets": n}`, and `/_test/record` `{"op", "collection", "id"?, "data"?}` reads or
+/// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers
+/// `{"pushes": [...]}`, `/_test/stats` `{}` answers `{"openSockets": n, "droppedMails": n}`, and `/_test/record` `{"op", "collection", "id"?, "data"?}` reads or
 /// writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
 /// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on, and `token` the control
 /// token of the process, which each request sends in [`CONTROL_HEADER`].
@@ -1595,6 +1619,12 @@ struct MailBody {
 /// queue of auth is empty and no mail of it is in progress ([`Control::mails_settled`]; the queue drains, so the wait ends):
 /// a mail of auth that a request queued is then there. It does not wait for a mail that no request queued. A reset empties
 /// the mails.
+///
+/// `"dropped": [{to, kind, reason}]` (plan test-e2e, Task 5c) are the mails that auth did not send and that no error
+/// reports, the last [`MAIL_KEPT`], the oldest first, with the same filters: `reason` `throttled` (a limit of class M, only
+/// when the throttles count: `--set test.throttles=on` or a reset with `"throttles": true`) or `unknown_target` (R13 or
+/// R22 for an address that no user can take: the route sends no mail and its answer does not show it). `to` is the normal
+/// form of the address, or null when the request named no valid one. A reset empties them too.
 async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody>) -> Response {
     let MailBody { to, kind, settle } = body;
     if [&to, &kind].into_iter().flatten().any(|filter| filter.len() > MAIL_FILTER_MAX) {
@@ -1608,7 +1638,9 @@ async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody
     };
     let mails: Vec<serde_json::Value> =
         control.mails().into_iter().filter(|mail| matches(mail, "to", &to) && matches(mail, "kind", &kind)).collect();
-    Json(json!({ "mails": mails })).into_response()
+    let dropped: Vec<serde_json::Value> =
+        control.dropped_mails().into_iter().filter(|mail| matches(mail, "to", &to) && matches(mail, "kind", &kind)).collect();
+    Json(json!({ "mails": mails, "dropped": dropped })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1620,9 +1652,10 @@ async fn push(State(control): State<Arc<dyn Control>>, Body(EmptyBody {}): Body<
     Json(json!({ "pushes": control.pushes() })).into_response()
 }
 
-/// `{}`: `{"openSockets": n}`, the sync sockets that are open now (ruling 12).
+/// `{}`: `{"openSockets": n, "droppedMails": n}`, the sync sockets that are open now (ruling 12) and the mails that auth
+/// dropped since the open (Task 5c; also those that left the last [`MAIL_KEPT`] of `/_test/mail`).
 async fn stats(State(control): State<Arc<dyn Control>>, Body(EmptyBody {}): Body<EmptyBody>) -> Response {
-    Json(json!({ "openSockets": control.open_sockets() })).into_response()
+    Json(json!({ "openSockets": control.open_sockets(), "droppedMails": control.dropped_count() })).into_response()
 }
 
 #[derive(Deserialize)]

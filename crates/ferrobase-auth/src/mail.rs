@@ -279,6 +279,33 @@ pub trait Mailer: Send + Sync {
     fn transport(&self) -> &'static str {
         "capture"
     }
+
+    /// Notes a mail that auth did not send and that no error reports: a throttle stopped it, or the flow sends none by
+    /// design (plan test-e2e, Task 5c). It runs on the thread of the flow, before or after its answer, and never changes
+    /// that answer. Only the mail service of `ferrobase test-server` keeps a record; each other mailer ignores it.
+    fn dropped(&self, _mail: DroppedMail) {}
+}
+
+/// A mail that auth did not send, and no error reports it ([`Mailer::dropped`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedMail {
+    /// The address that the mail would have gone to, in its normal form; `None` when the request named no valid one.
+    pub to: Option<String>,
+    /// What the mail was for.
+    pub kind: MailKind,
+    /// Why it did not go.
+    pub reason: DropReason,
+}
+
+/// Why auth did not send a mail ([`DroppedMail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropReason {
+    /// A limit of class M (spec 14.2): the client address, or the target address in the last hour.
+    Throttled,
+    /// No user can take the mail at this address (none has it, or the user is disabled or has no way to sign in): R13 and
+    /// R22 then send none, and their answer does not show it (spec 14.1).
+    UnknownTarget,
 }
 
 /// The mailer of part 1c: it captures each mail and sends none.

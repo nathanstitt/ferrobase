@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use anyhow::{Context as _, anyhow};
 use ferrobase_auth::{
     Auth,
-    mail::{CaptureMailer, Mail, MailError, MailKind, Mailer},
+    mail::{CaptureMailer, DroppedMail, Mail, MailError, MailKind, Mailer},
 };
 use ferrobase_data::Clock;
 use ferrobase_js::mail::{AppMail, AppMailContent, AppMailFuture, AppMailRefusal, AppMailRequest, AppMailSent};
@@ -87,15 +87,48 @@ struct Captured {
     kept: Option<Kept>,
 }
 
-/// The last mails of a [`Captured`], the oldest first, at most `keep`.
+/// The last mails of a [`Captured`], the oldest first, at most `keep`, and the last mails that auth dropped (plan test-e2e,
+/// Task 5c), also at most `keep`, with the count of all of them.
 struct Kept {
     keep: usize,
     mails: Mutex<VecDeque<Mail>>,
+    dropped: Mutex<Dropped>,
+}
+
+/// The mails that auth did not send and that no error reports ([`Mailer::dropped`]).
+#[derive(Default)]
+struct Dropped {
+    /// The last ones, the oldest first.
+    last: VecDeque<DroppedMail>,
+    /// Each one since the open, also those that left `last`.
+    count: u64,
 }
 
 impl Captured {
     fn new(mailer: CaptureMailer, keep: Option<usize>) -> Captured {
-        Captured { mailer, kept: keep.map(|keep| Kept { keep, mails: Mutex::new(VecDeque::new()) }) }
+        let kept = keep.map(|keep| Kept { keep, mails: Mutex::new(VecDeque::new()), dropped: Mutex::default() });
+        Captured { mailer, kept }
+    }
+
+    /// Keeps `mail` with the dropped mails when the service keeps mails; the oldest goes when the memory holds `keep`.
+    fn dropped(&self, mail: DroppedMail) {
+        let Some(kept) = &self.kept else { return };
+        let mut dropped = kept.dropped.lock().unwrap_or_else(PoisonError::into_inner);
+        dropped.count = dropped.count.saturating_add(1);
+        while dropped.last.len() >= kept.keep && dropped.last.pop_front().is_some() {}
+        if kept.keep > 0 {
+            dropped.last.push_back(mail);
+        }
+    }
+
+    /// The kept dropped mails, the oldest first; `None` when the service keeps no mails.
+    fn kept_dropped(&self) -> Option<Vec<DroppedMail>> {
+        self.kept.as_ref().map(|kept| kept.dropped.lock().unwrap_or_else(PoisonError::into_inner).last.iter().cloned().collect())
+    }
+
+    /// The count of the dropped mails since the open; `None` when the service keeps no mails.
+    fn dropped_count(&self) -> Option<u64> {
+        self.kept.as_ref().map(|kept| kept.dropped.lock().unwrap_or_else(PoisonError::into_inner).count)
     }
 
     /// Writes the mail to the capture file and, when the service keeps mails, keeps a copy; the oldest copy goes when
@@ -212,6 +245,26 @@ impl MailService {
             Transport::Smtp(_) => None,
         }
     }
+
+    /// The mails that auth dropped (a throttle, an address of no user; plan test-e2e, Task 5c) that the service keeps,
+    /// the oldest first; `None` when it keeps no mails (as [`MailService::kept`]).
+    #[must_use]
+    pub fn kept_dropped(&self) -> Option<Vec<DroppedMail>> {
+        match &self.transport {
+            Transport::Capture(captured) => captured.kept_dropped(),
+            Transport::Smtp(_) => None,
+        }
+    }
+
+    /// The count of the mails that auth dropped since the open, also those that left [`MailService::kept_dropped`];
+    /// `None` when the service keeps no mails.
+    #[must_use]
+    pub fn dropped_count(&self) -> Option<u64> {
+        match &self.transport {
+            Transport::Capture(captured) => captured.dropped_count(),
+            Transport::Smtp(_) => None,
+        }
+    }
 }
 
 /// The error of a send: the fixed text of `SendError` or `MessageError`.
@@ -224,6 +277,13 @@ impl Mailer for MailService {
         match &self.transport {
             Transport::Capture(_) => "capture",
             Transport::Smtp(_) => "smtp",
+        }
+    }
+
+    /// Only a service that keeps mails (`ferrobase test-server`) keeps a record; `serve` and `dev` keep none.
+    fn dropped(&self, mail: DroppedMail) {
+        if let Transport::Capture(capture) = &self.transport {
+            capture.dropped(mail);
         }
     }
 
@@ -440,6 +500,28 @@ mod tests {
         assert!(none.kept().is_none());
         let file = std::fs::read_to_string(other.path().join(ferrobase_auth::mail::CAPTURE_FILE)).unwrap();
         assert_eq!(file.lines().count(), 1, "{file}");
+    }
+
+    /// Task 5c of plan test-e2e: with a `keep`, the capture keeps the last `keep` dropped mails, the oldest first, and counts
+    /// each one; with no `keep` (`serve`, `dev`) it keeps no record of them.
+    #[test]
+    fn the_capture_keeps_the_last_dropped_mails_only_with_a_keep() {
+        use ferrobase_auth::mail::{DropReason, DroppedMail};
+        let dropped = |to: &str| DroppedMail { to: Some(to.to_string()), kind: MailKind::Reset, reason: DropReason::Throttled };
+        let dir = ferrobase_testlog::private_tempdir();
+        let kept = Captured::new(CaptureMailer::new(dir.path()).unwrap(), Some(2));
+        assert_eq!((kept.kept_dropped(), kept.dropped_count()), (Some(Vec::new()), Some(0)));
+        for to in ["a@x.test", "b@x.test", "c@x.test"] {
+            kept.dropped(dropped(to));
+        }
+        assert_eq!(kept.kept_dropped(), Some(vec![dropped("b@x.test"), dropped("c@x.test")]));
+        assert_eq!(kept.dropped_count(), Some(3));
+        assert!(kept.kept().unwrap().is_empty(), "a dropped mail is no captured mail");
+
+        let other = ferrobase_testlog::private_tempdir();
+        let none = Captured::new(CaptureMailer::new(other.path()).unwrap(), None);
+        none.dropped(dropped("a@x.test"));
+        assert_eq!((none.kept_dropped(), none.dropped_count()), (None, None));
     }
 
     /// Each `mail_failed` that is no SMTP error is one warn line with the kind and a reason, and no value.

@@ -598,7 +598,7 @@ impl Auth {
     /// has accepted the invite. Any spelling of the address with the same normal form finds the user.
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
-        let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
+        let allowed = self.mail_limit(request.ip, normal.as_deref(), MailKind::Reset).is_ok();
         // A request that class M stops, or an address that is not valid, puts no job in the mail queue, so a flood
         // takes no place there (review 23, item 2). The answer does not wait in either case.
         let Some(email) = normal.filter(|_| allowed) else {
@@ -617,6 +617,7 @@ impl Auth {
 
     /// The lookup, the token and the mail of R13 for the normal form `email`.
     fn reset_for_address(&self, email: &str, source: &Source) -> AuthResult<()> {
+        let target = email.to_string();
         let (now, settings, email, source) = (self.timer.now_ms(), self.settings.clone(), email.to_string(), source.clone());
         let (_, found) = self
             .db
@@ -647,11 +648,15 @@ impl Auth {
                 Ok(Some((user, to, issued)))
             })
             .map_err(storage)?;
-        if let Some((user, to, issued)) = found {
-            let name = self.name_of(&user);
-            if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
-                self.deliver(mail);
+        match found {
+            Some((user, to, issued)) => {
+                let name = self.name_of(&user);
+                if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
+                    self.deliver(mail);
+                }
             }
+            // After the answer, so the note cannot change it (plan test-e2e, Task 5c).
+            None => self.drop_mail(Some(target), MailKind::Reset, crate::mail::DropReason::UnknownTarget),
         }
         Ok(())
     }

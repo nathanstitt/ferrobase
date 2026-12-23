@@ -165,7 +165,7 @@ impl Auth {
         let otp_id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
         let issued = OtpIssued { otp_id: otp_id.clone(), expires_at: now.saturating_add(i64::from(self.settings.otp_minutes) * 60_000) };
         let normal = names::email(email).ok();
-        let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
+        let allowed = self.mail_limit(request.ip, normal.as_deref(), crate::mail::MailKind::Otp).is_ok();
         let mail_to = normal.filter(|_| allowed);
         let crate::sessions::SignInName { form, name_hash: name_key, .. } = self.sign_in_name(email);
         let expires_at = issued.expires_at;
@@ -185,7 +185,8 @@ impl Auth {
         let mac = code_mac(self, row.otp_id, &code);
         let no_code = random::bytes::<32>()?;
         let by_email = self.settings.sign_in_with == SignInWith::Email;
-        let (mail_to, otp_id, form) = (mail_to.map(str::to_string), row.otp_id.to_string(), row.name_form.map(str::to_string));
+        let target = mail_to.map(str::to_string);
+        let (mail_to, otp_id, form) = (target.clone(), row.otp_id.to_string(), row.name_form.map(str::to_string));
         let (name_key, expires_at) = (row.name_key, row.expires_at);
         let (_, found) = self
             .db
@@ -232,15 +233,21 @@ impl Auth {
             })
             .map_err(storage)?;
         // Only a real send takes a place in the mail queue (the ruling after Task 28).
-        if let Some((to, name)) = found {
-            let values = MailValues {
-                code: Some(code),
-                minutes: Some(i64::from(self.settings.otp_minutes)),
-                user_name: Some(name),
-                ..MailValues::default()
-            };
-            self.send_mail(MailDraft { kind: MailKind::Otp, to, values, link: None });
-        }
+        let Some((to, name)) = found else {
+            // An address that class M allowed and no user can take: noted after the answer, so the note cannot change it
+            // (plan test-e2e, Task 5c).
+            if let Some(target) = target {
+                self.drop_mail(Some(target), crate::mail::MailKind::Otp, crate::mail::DropReason::UnknownTarget);
+            }
+            return Ok(());
+        };
+        let values = MailValues {
+            code: Some(code),
+            minutes: Some(i64::from(self.settings.otp_minutes)),
+            user_name: Some(name),
+            ..MailValues::default()
+        };
+        self.send_mail(MailDraft { kind: MailKind::Otp, to, values, link: None });
         Ok(())
     }
 

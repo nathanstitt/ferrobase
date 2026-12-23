@@ -641,6 +641,14 @@ impl Control for Stub {
         }
     }
 
+    fn dropped_mails(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn dropped_count(&self) -> u64 {
+        0
+    }
+
     fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let settled = self.settled_mails.clone();
         Box::pin(async move { settled.store(true, std::sync::atomic::Ordering::SeqCst) })
@@ -776,9 +784,13 @@ async fn the_mail_route_reads_after_the_settle_when_asked() {
     let control = control_router(Arc::new(Stub::default()), GUARD_PORT, token.clone());
     let right = right_headers(token.text());
     let (status, text) = through(&control, "127.0.0.1:4000", "/_test/mail", "{}", &right).await;
-    assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()), (200, json!({"mails": []})), "no settle: read at once");
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&text).unwrap()),
+        (200, json!({"mails": [], "dropped": []})),
+        "no settle: read at once"
+    );
     let (status, text) = through(&control, "127.0.0.1:4000", "/_test/mail", "{\"settle\":true}", &right).await;
-    let wanted = json!({"mails": [{"to": "a@example.test", "kind": "invite"}]});
+    let wanted = json!({"mails": [{"to": "a@example.test", "kind": "invite"}], "dropped": []});
     assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()), (200, wanted), "settle: read after the wait");
 }
 
@@ -1514,13 +1526,17 @@ fn the_push_route_gives_the_captured_pushes() {
 fn the_stats_route_counts_the_open_sockets() {
     let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
-    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 0})));
+    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 0, "droppedMails": 0})));
     let (_, member) = post_user(&server, "{\"role\":\"member\"}");
     let rt = runtime();
     let socket = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port_of(&server), member["token"].as_str().unwrap()));
-    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 1})));
+    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 1, "droppedMails": 0})));
     assert_eq!(reset_of(&server).0, 200);
-    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 0})), "the new instance has no socket");
+    assert_eq!(
+        control_of(&server, "/_test/stats", "{}"),
+        (200, json!({"openSockets": 0, "droppedMails": 0})),
+        "the new instance has no socket"
+    );
     drop(socket);
 }
 
@@ -1555,6 +1571,15 @@ fn reset_mails_by_to(server: &TestServer) -> std::collections::BTreeMap<String, 
     counts
 }
 
+/// The dropped mails of `/_test/mail` (after the settle) and the count `droppedMails` of `/_test/stats`.
+fn dropped_of(server: &TestServer) -> (Value, Value) {
+    let (status, answer) = control_of(server, "/_test/mail", "{\"settle\":true}");
+    assert_eq!(status, 200, "{answer}");
+    let (status, stats) = control_of(server, "/_test/stats", "{}");
+    assert_eq!(status, 200, "{stats}");
+    (answer["dropped"].clone(), stats["droppedMails"].clone())
+}
+
 /// Task 5c of plan test-e2e: test-server starts with the auth throttles held. 31 mail requests of one client address (one
 /// Playwright worker), 4 of them to one target, all send their mail: class M would stop the 31st (30 for each address in
 /// 15 minutes) and the 4th to one target (`auth.throttle.mailsPerHour`, 3).
@@ -1571,6 +1596,15 @@ fn with_the_throttles_held_by_default_31_mail_requests_of_one_address_all_send()
     }
     assert_eq!(expected[&emails[0]], 4, "4 requests to one target");
     assert_eq!(reset_mails_by_to(&server), expected, "each of the 31 requests sent its mail");
+    assert_eq!(dropped_of(&server), (json!([]), json!(0)), "no mail was dropped");
+
+    // A request for an address of no user sends no mail by design (spec 14.1: the answer hides which addresses exist). The
+    // route still answers 202; the test server shows the mail as dropped, so a test does not wait for it.
+    reset_request(&server, "Nobody@Example.test");
+    let dropped = json!([{"to": "nobody@example.test", "kind": "reset", "reason": "unknown_target"}]);
+    assert_eq!(dropped_of(&server), (dropped, json!(1)));
+    let (_, filtered) = control_of(&server, "/_test/mail", "{\"to\":\"other@example.test\"}");
+    assert_eq!(filtered, json!({"mails": [], "dropped": []}), "the filter of to applies to the dropped mails too");
 }
 
 /// Task 5c of plan test-e2e: `--set test.throttles=on` counts the throttles as `serve` does (spec 14.2). Of 4 requests
@@ -1594,6 +1628,12 @@ fn with_the_throttles_on_the_31st_mail_request_and_the_4th_mail_to_one_target_se
     assert_eq!(mails.get(&emails[0]), Some(&3), "the 4th mail to one target is not sent: {mails:?}");
     assert_eq!(mails.get(&emails[10]), None, "the 31st request of the address sends no mail: {mails:?}");
     assert_eq!(mails.values().sum::<usize>(), 29, "{mails:?}");
+    // Each mail that a throttle stopped is in `/_test/mail` as dropped, the oldest first, and counted in `/_test/stats`.
+    let dropped = json!([
+        {"to": emails[0], "kind": "reset", "reason": "throttled"},
+        {"to": emails[10], "kind": "reset", "reason": "throttled"},
+    ]);
+    assert_eq!(dropped_of(&server), (dropped, json!(2)));
 }
 
 /// `POST /_test/reset` with the body `body`: the status and the answer.
@@ -1618,9 +1658,11 @@ fn a_reset_with_throttles_counts_them_in_the_new_instance_and_a_reset_without_ho
         reset_request(&server, counted);
     }
     assert_eq!(reset_mails_by_to(&server).get(counted), Some(&3), "counted: the 4th mail to one target is not sent");
+    assert_eq!(dropped_of(&server).1, json!(1));
 
     let (status, answer) = reset_with(&server, "{}");
     assert_eq!(status, 200, "{answer}");
+    assert_eq!(dropped_of(&server), (json!([]), json!(0)), "a reset empties the dropped mails");
     let held = &member_emails(&server, 1)[0];
     for _ in 0..4 {
         reset_request(&server, held);
