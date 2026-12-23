@@ -170,6 +170,17 @@ where
     (Box::pin(std::future::IntoFuture::into_future(serve)), on_closed)
 }
 
+/// Ends each task of the list when it drops, so that no listener task of `ferrobase dev` lives after the command.
+struct EndAtDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for EndAtDrop {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// What `--tls` binds before the start: the HTTPS twin of the loopback listener, and of the LAN listener.
 struct TlsStart {
     config: Arc<rustls::ServerConfig>,
@@ -396,6 +407,10 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         }
     }
     drop(stop);
+    // G40: each listener runs in its own task, so a long turn of the loop (a synchronous step of a batch) does not stop
+    // new connections. The guard ends each task at the end of the command; the stop closed its socket before that.
+    let listeners: Vec<_> = served.into_iter().map(ferrobase_log::spawn).collect();
+    let _listeners_end = EndAtDrop(listeners.iter().map(tokio::task::JoinHandle::abort_handle).collect());
     let first_signal = {
         let mut interrupt = interrupt.clone();
         async move {
@@ -411,12 +426,13 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         tracing::info!("stopping: the listeners are closed");
     };
     tokio::select! {
-        (served, _, _) = futures_util::future::select_all(served) => {
+        (ended, _, _) = futures_util::future::select_all(listeners) => {
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
-            // serve loop has no exit today, so no test reaches this branch.)
+            // serve loop has no exit today, so only a panic of a listener task reaches this branch.)
             threads.end().await?;
-            served.context("the server stopped")?;
+            // A panic of a listener task comes here as a join error.
+            ended.context("a listener task of the server failed")?.context("the server stopped")?;
             bail!("the server stopped")
         }
         ran = session.run_until(first_signal, close_listener) => {

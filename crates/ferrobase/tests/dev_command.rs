@@ -528,6 +528,28 @@ fn a_second_signal_exits_at_once_and_the_stop_closes_the_listener_first() {
     assert!(stderr.iter().any(|line| line.contains("a second signal")), "{}", stderr.join("\n"));
 }
 
+/// G40 (ruling 6 of the plan dev-fixes): a long turn of the loop does not stop new connections. The hook
+/// `FERROBASE_TEST_DEV_HOLD_BATCH_ON_STDIN` holds the batch turn of a write on the thread of the loop with a blocking
+/// wait, as a long synchronous merge does. A GET on a new connection must get its answer while the turn is held. The
+/// release (a line on stdin, then the end of stdin, so that no later batch is held) gives the `built` event.
+#[test]
+fn the_server_answers_while_a_batch_turn_is_held() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_DEV_HOLD_BATCH_ON_STDIN", "1").stdin(Stdio::piped());
+    let mut server = start_dev_command(command);
+    let port = server.port();
+    std::fs::write(app.join("app/index.tsx"), CHANGED_INDEX).unwrap();
+    server.wait_stderr(|line| line.contains("test hook: the batch turn is held"));
+    assert_eq!(raw(port, &get_head(port, "/")).0, 200, "a GET while the batch turn is held");
+    let mut stdin = server.child.stdin.take().unwrap();
+    stdin.write_all(b"release\n").unwrap();
+    drop(stdin);
+    let built = server.next_event();
+    assert_eq!(built["event"], "built", "{built}");
+    assert_eq!(built["changed"], json!(["app/index.tsx"]), "{built}");
+}
+
 /// The plan's corrections after the review of Task 21: a stop of the backend that cannot end must not hold the exit of
 /// the process (the runtime's drop would wait for the blocking task that waits for the database). The proof is by
 /// events, with the test hook `FERROBASE_TEST_DEV_END_ON_STDIN` of the binary (feature `test-support`): at a line on

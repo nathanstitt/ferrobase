@@ -214,6 +214,9 @@ const DEV_END_ON_STDIN: &str = "FERROBASE_TEST_DEV_END_ON_STDIN";
 /// The variable of [`dev_hold_write_on_stdin`].
 const DEV_HOLD_WRITE_ON_STDIN: &str = "FERROBASE_TEST_DEV_HOLD_WRITE_ON_STDIN";
 
+/// The variable of [`hold_batch_on_stdin`].
+const DEV_HOLD_BATCH_ON_STDIN: &str = "FERROBASE_TEST_DEV_HOLD_BATCH_ON_STDIN";
+
 /// The text that a `schema.ts` holds to be held when the variable of [`hold_schema_evaluation`] is `marked`.
 const HOLD_MARK: &str = "ferrobase_test_hold";
 
@@ -292,6 +295,18 @@ pub(crate) fn dev_hold_write_on_stdin() -> Option<std::sync::mpsc::Sender<Backen
         }
     });
     Some(hooks_sender)
+}
+
+/// With the variable set: the batch turn of the loop of `ferrobase dev` waits for a line on stdin (or the end of stdin).
+/// The wait is a blocking read on the thread of the loop, as a long synchronous step of a turn is. The hook logs
+/// `test hook: the batch turn is held` first. After the end of stdin, no batch waits. Without the variable: nothing.
+pub(crate) fn hold_batch_on_stdin() {
+    if std::env::var_os(DEV_HOLD_BATCH_ON_STDIN).is_none() {
+        return;
+    }
+    tracing::info!("test hook: the batch turn is held");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
 }
 
 /// Holds the evaluation of a `schema.ts` on its blocking thread, after its bundle `bundle`, until the process ends. It

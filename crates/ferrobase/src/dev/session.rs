@@ -2420,6 +2420,8 @@ impl DevSession {
 
     /// One merged batch: steps 1 to 9 of the loop.
     async fn batch(&mut self, waiting: Waiting) {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::hold_batch_on_stdin();
         let started = Instant::now();
         // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
         // it, and the link itself is the change that the re-scan needs.
