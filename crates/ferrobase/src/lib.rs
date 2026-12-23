@@ -940,7 +940,9 @@ fn read_server_bundle(
     for step in &manifest.server.step_modules {
         step_modules.insert(step.key.clone(), read_server_file(dir, &step.file, &manifest.server.files)?);
     }
-    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules })
+    // `load_build` sets the route memory from the manifests of the app.
+    let route_memory = std::collections::BTreeMap::new();
+    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules, route_memory })
 }
 
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
@@ -952,13 +954,15 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     let grants = app.grants();
+    let route_memory = app.route_memory();
     ferrobase_log::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
+        let mut server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
+        server.route_memory = route_memory;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
     })
     .await

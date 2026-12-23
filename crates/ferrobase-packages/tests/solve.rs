@@ -65,6 +65,7 @@ fn manifest(package: &str, at: &str, spec: &Spec<'_>) -> CompiledManifest {
         capabilities: Capabilities::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
+        route_memory_mb: None,
     }
 }
 

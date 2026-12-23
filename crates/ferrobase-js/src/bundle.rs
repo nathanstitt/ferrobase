@@ -53,6 +53,10 @@ pub struct Bundle {
     /// ruling 32). A pool keeps them with the generation; the migration ledger stores them. The runtimes of the bundle do
     /// not load them.
     pub step_modules: BTreeMap<String, String>,
+    /// The memory limit in bytes of the call of each route of a package whose manifest gives `routeMemoryMb`. A package
+    /// that is not here has the memory of a call of a shared thread. The pool cuts each value to
+    /// `PoolSettings::call_memory_max_bytes` (ruling 16 of plan user-sql-read).
+    pub route_memory: BTreeMap<PackageName, usize>,
 }
 
 impl Bundle {
@@ -66,6 +70,7 @@ impl Bundle {
             grants: PackageGrants::default(),
             build_id: String::new(),
             step_modules: BTreeMap::new(),
+            route_memory: BTreeMap::new(),
         }
     }
 
@@ -81,6 +86,7 @@ impl Bundle {
             access: PackageAccess::single(package),
             build_id: build_id.into(),
             step_modules: BTreeMap::new(),
+            route_memory: BTreeMap::new(),
         }
     }
 
@@ -180,6 +186,7 @@ mod tests {
             grants: PackageGrants::default(),
             build_id: "b".to_string(),
             step_modules: Default::default(),
+            route_memory: Default::default(),
         }
     }
 

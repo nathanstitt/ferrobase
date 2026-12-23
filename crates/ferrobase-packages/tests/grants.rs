@@ -29,6 +29,7 @@ fn manifest(name: &str, version: &str, kind: PackageKind, capabilities: Capabili
         capabilities,
         client: ClientParts::default(),
         native_modules: Vec::new(),
+        route_memory_mb: None,
     }
 }
 

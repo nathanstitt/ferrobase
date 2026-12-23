@@ -28,6 +28,7 @@ fn manifest(name: &str, version: &str, peers: &[(&str, &str)], optional: &[&str]
         capabilities: Capabilities::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
+        route_memory_mb: None,
     }
 }
 

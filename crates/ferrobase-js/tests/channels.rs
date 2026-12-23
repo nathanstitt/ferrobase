@@ -967,6 +967,7 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
         grants: ferrobase_data::PackageGrants::app_code([notes(), crm]),
         build_id: "publish".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let server = server_on(bundle, shared_settings(1, 8));
     let recorder = Recorder::attach(&server);

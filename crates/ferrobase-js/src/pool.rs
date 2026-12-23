@@ -65,6 +65,10 @@ pub struct PoolSettings {
     pub shared_call_memory_bytes: usize,
     /// The total of the call runtimes of one shared thread: 2 GiB.
     pub shared_thread_memory_bytes: usize,
+    /// The most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest,
+    /// `--call-memory-max-mb`): 256 MiB. The pool cuts a larger value of the bundle to it, and to
+    /// `shared_thread_memory_bytes`, with an `error` log (ruling 16 of plan user-sql-read).
+    pub call_memory_max_bytes: usize,
     /// The longest time that the JS of one call on a shared thread runs with no wait: 1 s.
     pub turn_limit: Duration,
     /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
@@ -143,6 +147,7 @@ impl Default for PoolSettings {
             runtime: RuntimeSettings::default(),
             shared_call_memory_bytes: 16 * MIB,
             shared_thread_memory_bytes: 2048 * MIB,
+            call_memory_max_bytes: 256 * MIB,
             turn_limit: Duration::from_secs(1),
             idle_runtimes: 0,
             call_limit: Duration::from_secs(10),
@@ -571,8 +576,33 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
 
 /// Loads `bundle` into the write runtimes and the shared threads of `settings`, as the generation `number`, and checks
 /// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
+/// The most memory of the call of a route of `settings`: `call_memory_max_bytes`, at most the memory of a thread (a
+/// call must fit one thread) and at least the memory of a call.
+pub(crate) fn route_memory_ceiling(settings: &PoolSettings) -> usize {
+    settings.call_memory_max_bytes.min(settings.shared_thread_memory_bytes).max(settings.shared_call_memory_bytes)
+}
+
+/// Cuts each route memory of `bundle` above [`route_memory_ceiling`] to it, with one `error` line for each package (ruling
+/// 16 of plan user-sql-read: fail closed, and the server still starts after the operator lowers the maximum). A value
+/// below the memory of a call is raised to it: a route call never gets less than any other call.
+fn cut_route_memory(bundle: &mut Bundle, settings: &PoolSettings) {
+    let ceiling = route_memory_ceiling(settings);
+    for (package, memory) in &mut bundle.route_memory {
+        if *memory > ceiling {
+            tracing::error!(
+                package = %package,
+                asked_bytes = *memory,
+                given_bytes = ceiling,
+                "route_memory_cut: the package asks more memory for the calls of its routes than --call-memory-max-mb allows; its route calls get the maximum"
+            );
+            *memory = ceiling;
+        }
+        *memory = (*memory).max(settings.shared_call_memory_bytes);
+    }
+}
+
 fn load(
-    bundle: Bundle,
+    mut bundle: Bundle,
     (schema, names): (&Schema, &Arc<SchemaNames>),
     settings: &PoolSettings,
     timer: &Arc<dyn HookTimer>,
@@ -581,6 +611,7 @@ fn load(
 ) -> Result<Loaded, PoolError> {
     // A bundle that names a module twice or holds an entry that is no module is refused before a thread starts.
     bundle.check()?;
+    tracing::dispatcher::with_default(dispatch, || cut_route_memory(&mut bundle, settings));
     // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);

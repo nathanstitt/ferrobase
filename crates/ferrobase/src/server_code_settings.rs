@@ -1,4 +1,4 @@
-//! The settings of server code of `serve` (spec section 13): 28 flags, one for each line of the table, the 8
+//! The settings of server code of `serve` (spec section 13): 29 flags, one for each line of the table, the 8
 //! flags of routes and of `fetch` (`RouteFlags`, which `dev` and `test-server` have too), and the defaults that follow
 //! the flags that a command line gives. Each flag is a key too (`serverCode.*`, `routes.*`, `fetch.*`).
 //!
@@ -22,6 +22,8 @@ use crate::{
 /// One MiB.
 const MIB: usize = 1024 * 1024;
 
+/// The default of `--call-memory-max-mb` (design section 7 of user-sql-read).
+pub const DEFAULT_CALL_MEMORY_MAX_MB: usize = 256;
 /// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
 pub const MAX_WRITE_RUNTIMES: usize = 1024;
 /// The largest `--shared-threads`.
@@ -68,6 +70,9 @@ pub struct ServerCodeSettings {
     pub shared_call_memory_mb: usize,
     /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
     pub shared_thread_memory_mb: usize,
+    /// `--call-memory-max-mb`: the most memory that a package can give the call of one of its routes (`routeMemoryMb`),
+    /// 256; at least `--shared-call-memory-mb`, at most `--shared-thread-memory-mb`.
+    pub call_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
     pub shared_turn_limit: Duration,
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 0.
@@ -171,15 +176,17 @@ const fn size_key(key: &'static str) -> KeySpec {
 }
 
 impl ServerCodeSettings {
-    /// The 28 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
-    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
-    /// of the shard.
+    /// The 29 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool and the
+    /// largest memory of a call are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
         size_key("serverCode.sharedThreads"),
         size_key("serverCode.runtimeMemoryMb"),
         size_key("serverCode.sharedCallMemoryMb"),
         size_key("serverCode.sharedThreadMemoryMb"),
+        // A size of the shard too: an org cannot give its own routes more memory than the shard allows.
+        size_key("serverCode.callMemoryMaxMb"),
         code_key("serverCode.sharedTurnLimitMs"),
         code_key("serverCode.sharedIdleRuntimes"),
         code_key("serverCode.serverSessions"),
@@ -258,6 +265,7 @@ impl ServerCodeSettings {
             runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
             shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
             shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
+            call_memory_max_bytes: self.call_memory_max_mb.saturating_mul(MIB),
             turn_limit: self.shared_turn_limit,
             idle_runtimes: if listeners && !self.shared_idle_runtimes_given {
                 IDLE_RUNTIMES_WITH_LISTENERS
@@ -394,6 +402,11 @@ pub struct ServerCodeFlags {
     /// --shared-call-memory-mb, it gives the calls at one time on a thread; it cannot be below it.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub shared_thread_memory_mb: Option<usize>,
+    /// The most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest), in MiB
+    /// (default 256, or the nearest value from --shared-call-memory-mb to --shared-thread-memory-mb). A package
+    /// operation that asks for more is refused; at start, a stored package that asks for more gets this value.
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub call_memory_max_mb: Option<usize>,
     /// The longest time that the JS of one call on a shared thread runs with no wait, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub shared_turn_limit_ms: Option<u64>,
@@ -654,6 +667,7 @@ impl ServerCodeFlags {
             1,
             size
         );
+        fill!(this, layers, registry, filled, call_memory_max_mb, "serverCode.callMemoryMaxMb", "--call-memory-max-mb", 1, size);
         fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
         fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
         fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
@@ -750,6 +764,7 @@ impl ServerCodeFlags {
             (self.runtime_memory_mb.is_some(), "serverCode.runtimeMemoryMb"),
             (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
             (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
+            (self.call_memory_max_mb.is_some(), "serverCode.callMemoryMaxMb"),
             (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
             (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
             (self.server_sessions.is_some(), "serverCode.serverSessions"),
@@ -806,6 +821,26 @@ impl ServerCodeFlags {
                 settings.shared_thread_memory_mb,
                 filled.named("--shared-call-memory-mb"),
                 settings.shared_call_memory_mb
+            );
+        }
+        // A raised call takes places of its thread by its memory (ruling 16 of user-sql-read): below the memory of one
+        // call the maximum means nothing, and above the memory of a thread no thread could run the call.
+        if settings.call_memory_max_mb < settings.shared_call_memory_mb {
+            bail!(
+                "{} ({}) is below {} ({}): the most memory of a call cannot be below the memory of a call",
+                filled.named("--call-memory-max-mb"),
+                settings.call_memory_max_mb,
+                filled.named("--shared-call-memory-mb"),
+                settings.shared_call_memory_mb
+            );
+        }
+        if settings.call_memory_max_mb > settings.shared_thread_memory_mb {
+            bail!(
+                "{} ({}) is above {} ({}): a shared thread would have no place for a call with that memory",
+                filled.named("--call-memory-max-mb"),
+                settings.call_memory_max_mb,
+                filled.named("--shared-thread-memory-mb"),
+                settings.shared_thread_memory_mb
             );
         }
         if settings.job_retry_base > settings.job_retry_max {
@@ -894,6 +929,10 @@ impl ServerCodeFlags {
             runtime_memory_mb: self.runtime_memory_mb.unwrap_or(128),
             shared_call_memory_mb,
             shared_thread_memory_mb,
+            // The default stays between the memory of a call and of a thread; only a given value can be outside.
+            call_memory_max_mb: self
+                .call_memory_max_mb
+                .unwrap_or_else(|| DEFAULT_CALL_MEMORY_MAX_MB.min(shared_thread_memory_mb).max(shared_call_memory_mb)),
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
             shared_idle_runtimes_given: self.shared_idle_runtimes.is_some(),

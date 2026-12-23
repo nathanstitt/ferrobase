@@ -351,3 +351,32 @@ fn a_panic_that_unwinds_through_a_call_cuts_the_call() {
     assert_eq!(next, Ok(ferrobase_data::HookReply::Done), "the next lease of the slot did not get its runtime");
     assert_eq!(pool.counts().write_recreations, 1, "the cut call did not make its runtime again");
 }
+
+/// Ruling 16 of user-sql-read: the pool cuts a route memory of the bundle above `call_memory_max_bytes` to it, with one
+/// `error` line that names the package, at the start and at a swap; a value at the maximum stays, and the cut never
+/// stops the start. The bundle that the pool serves has the cut value.
+#[test]
+fn a_route_memory_above_the_maximum_is_cut_with_one_error() {
+    const MIB: usize = 1024 * 1024;
+    let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+    let raised = |memory: usize| {
+        let mut raised = support::bundle(&format!("{}{}", support::POOL_PRELUDE, "jobs.define('ok', () => 'ok')\n"));
+        raised.route_memory.insert(notes.clone(), memory);
+        raised
+    };
+    let settings = PoolSettings { call_memory_max_bytes: 256 * MIB, ..support::shared_settings(1, 128) };
+    // The pool logs to the dispatcher of its start, also at a swap.
+    let log = ferrobase_testlog::Capturing::start();
+    let pool = Pool::start_with_timer(raised(512 * MIB), Arc::new(pool_schema()), settings, support::TestTimer::held())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+    let cut = log.named("route_memory_cut");
+    assert_eq!(cut.len(), 1, "{:?}", log.all());
+    assert_eq!((cut[0].level, cut[0].field("package")), (tracing::Level::ERROR, Some("notes")), "{:?}", cut[0]);
+    pool.swap(raised(256 * MIB)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+    assert_eq!(log.named("route_memory_cut").len(), 1, "a value at the maximum is kept");
+    pool.swap(raised(1024 * MIB)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
+    assert_eq!(log.named("route_memory_cut").len(), 2, "a swap cuts too");
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+}

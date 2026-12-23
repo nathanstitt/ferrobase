@@ -502,6 +502,7 @@ mod tests {
             capabilities: Capabilities::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         }
     }
 

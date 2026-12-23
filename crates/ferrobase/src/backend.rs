@@ -348,6 +348,7 @@ impl BackendInputs {
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.route_memory == other.bundle.route_memory
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1612,7 +1613,15 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access: access_of(app)?,
+        grants: app.grants(),
+        build_id: build_id.to_string(),
+        step_modules,
+        route_memory: app.route_memory(),
+    })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -2287,6 +2296,7 @@ mod tests {
             capabilities,
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: ferrobase_data::PackageName::parse("crm").unwrap(),
