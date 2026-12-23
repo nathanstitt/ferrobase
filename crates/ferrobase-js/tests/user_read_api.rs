@@ -778,7 +778,7 @@ fn a_hold_out_of_range_is_invalid_request() {
 fn a_low_hold_maximum_is_the_default_hold() {
     let limits = HookLimits { read_hold_max: Duration::from_secs(60), ..HookLimits::default() };
     let mut settings = shared_settings(1, 8);
-    settings.guard_limits = limits.clone();
+    settings.guard_limits = limits;
     let server = server_with(
         "jobs.define('hold', async ({ payload }) => {
     const plain = await db.as(payload.alice).read(async () => 'read')

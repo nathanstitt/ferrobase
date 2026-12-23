@@ -1439,7 +1439,7 @@ mod tests {
     /// SQLite does after `SQLITE_FULL` or an I/O error) ends with `storage`.
     #[test]
     fn a_read_with_no_transaction_has_lost_its_snapshot() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch("BEGIN DEFERRED").unwrap();
         assert!(lost_snapshot(&conn).is_none(), "an open transaction");
         conn.execute_batch("ROLLBACK").unwrap();
