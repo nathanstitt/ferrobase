@@ -1524,6 +1524,140 @@ fn the_stats_route_counts_the_open_sockets() {
     drop(socket);
 }
 
+/// The emails of `count` new members of `server` (`/_test/user`: each one has a password, so R13 mails it).
+fn member_emails(server: &TestServer, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|_| {
+            let (status, member) = post_user(server, "{\"role\":\"member\"}");
+            assert_eq!(status, 200, "{member}");
+            format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// R13 (`POST /api/auth/password/reset/request`) for `email`: the status. The route answers 202 whatever happens to the
+/// mail (spec 14.1): a limited request and an address of no user answer the same.
+fn reset_request(server: &TestServer, email: &str) -> u16 {
+    let body = json!({ "email": email }).to_string();
+    let (status, answer) = answer_of(
+        ureq::post(&format!("{}/api/auth/password/reset/request", server.url)).set("Content-Type", "application/json").send_string(&body),
+    );
+    assert_eq!(status, 202, "{email}: {answer}");
+    status
+}
+
+/// The number of the captured reset mails of `server` to each address, after the settle of the mail queue.
+fn reset_mails_by_to(server: &TestServer) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for mail in mails_of(server, &json!({"kind": "reset", "settle": true})) {
+        *counts.entry(mail["to"].as_str().unwrap().to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Task 5c of plan test-e2e: test-server starts with the auth throttles held. 31 mail requests of one client address (one
+/// Playwright worker), 4 of them to one target, all send their mail: class M would stop the 31st (30 for each address in
+/// 15 minutes) and the 4th to one target (`auth.throttle.mailsPerHour`, 3).
+#[test]
+fn with_the_throttles_held_by_default_31_mail_requests_of_one_address_all_send() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let emails = member_emails(&server, 8);
+    let mut expected = std::collections::BTreeMap::new();
+    for index in 0..31 {
+        let email = &emails[(index / 4) % emails.len()];
+        reset_request(&server, email);
+        *expected.entry(email.clone()).or_insert(0) += 1;
+    }
+    assert_eq!(expected[&emails[0]], 4, "4 requests to one target");
+    assert_eq!(reset_mails_by_to(&server), expected, "each of the 31 requests sent its mail");
+}
+
+/// Task 5c of plan test-e2e: `--set test.throttles=on` counts the throttles as `serve` does (spec 14.2). Of 4 requests
+/// to one target the 4th sends no mail; the 31st request of the client address sends none (to a new target). R13 answers
+/// 202 each time: the route's answer for a limited request.
+#[test]
+fn with_the_throttles_on_the_31st_mail_request_and_the_4th_mail_to_one_target_send_no_mail() {
+    let (harness, tmp) = (harness(), ferrobase_testlog::private_tempdir());
+    let more = ["--set", "test.throttles=on"];
+    let server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &more, Stdio::inherit());
+    let emails = member_emails(&server, 11);
+    for _ in 0..4 {
+        reset_request(&server, &emails[0]);
+    }
+    // 26 more requests (3 to each of 8 targets, 2 to the 9th): 30 of the address in its window.
+    for index in 0..26 {
+        reset_request(&server, &emails[1 + index / 3]);
+    }
+    reset_request(&server, &emails[10]);
+    let mails = reset_mails_by_to(&server);
+    assert_eq!(mails.get(&emails[0]), Some(&3), "the 4th mail to one target is not sent: {mails:?}");
+    assert_eq!(mails.get(&emails[10]), None, "the 31st request of the address sends no mail: {mails:?}");
+    assert_eq!(mails.values().sum::<usize>(), 29, "{mails:?}");
+}
+
+/// `POST /_test/reset` with the body `body`: the status and the answer.
+fn reset_with(server: &TestServer, body: &str) -> (u16, Value) {
+    answer_of(server.control_post(RESET_PATH).send_string(body))
+}
+
+/// Task 5c of plan test-e2e: `/_test/reset {"throttles": true}` opens the new instance with the throttles counted; a later
+/// reset without the key opens it with the value of the start (held, the default). A body of another shape is 400.
+#[test]
+fn a_reset_with_throttles_counts_them_in_the_new_instance_and_a_reset_without_holds_them_again() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    for bad in ["{\"throttles\":\"yes\"}", "{\"throttles\":1}", "{\"other\":true}"] {
+        let (status, answer) = reset_with(&server, bad);
+        assert_eq!((status, &answer["error"]["code"]), (400, &json!("bad_request")), "{bad}: {answer}");
+    }
+    let (status, answer) = reset_with(&server, "{\"throttles\":true}");
+    assert_eq!(status, 200, "{answer}");
+    let counted = &member_emails(&server, 1)[0];
+    for _ in 0..4 {
+        reset_request(&server, counted);
+    }
+    assert_eq!(reset_mails_by_to(&server).get(counted), Some(&3), "counted: the 4th mail to one target is not sent");
+
+    let (status, answer) = reset_with(&server, "{}");
+    assert_eq!(status, 200, "{answer}");
+    let held = &member_emails(&server, 1)[0];
+    for _ in 0..4 {
+        reset_request(&server, held);
+    }
+    assert_eq!(reset_mails_by_to(&server).get(held), Some(&4), "held again: each mail is sent");
+}
+
+/// Task 5c of plan test-e2e: the switch of the throttles is a key of test-server only. A value that is not `on` or `off` stops
+/// the start with `invalid_config`; `serve` and `dev` refuse the key as they refuse each unknown key. That `serve` still
+/// counts its throttles is `dav_signin::the_throttle_and_the_password` (class A, 429 after `auth.throttle.accountFailures`).
+#[test]
+fn the_throttle_switch_is_a_key_of_test_server_only() {
+    let harness = harness();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = ferrobase(&["test-server", "--app", harness.app.to_str().unwrap(), "--prebuilt", harness.web.to_str().unwrap()]);
+    command.args(["--set", "test.throttles=maybe"]).env("TMPDIR", tmp.path()).stdin(Stdio::null());
+    let output = exit_output(&mut command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("invalid_config") && stderr.contains("test.throttles"), "{stderr}");
+    assert!(entries_of(tmp.path()).is_empty(), "a refused start leaves no data directory");
+
+    let data = ferrobase_testlog::private_tempdir();
+    let mut serve = common::serve_command(&harness.app, data.path());
+    serve.args(["--prebuilt", harness.web.to_str().unwrap(), "--set", "test.throttles=off"]).stdin(Stdio::null());
+    let output = exit_output(&mut serve);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("test.throttles"), "serve refuses the key: {stderr}");
+
+    let data = ferrobase_testlog::private_tempdir();
+    let mut dev = crate::dev_server::dev_command(&harness.app, data.path());
+    dev.args(["--set", "test.throttles=off"]).stdin(Stdio::null());
+    let output = exit_output(&mut dev);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("test.throttles"), "dev refuses the key: {stderr}");
+}
+
 /// `/_test/record` with `body`: the status and the answer.
 fn record_of(server: &TestServer, body: &Value) -> (u16, Value) {
     control_of(server, "/_test/record", &body.to_string())

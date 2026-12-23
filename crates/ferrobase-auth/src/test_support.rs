@@ -561,6 +561,7 @@ impl TestAuth {
             repeat_keys: patch.repeat_secret_keys.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
             package_wrapped: patch.package_wrapped.clone(),
+            throttles: crate::throttle::Throttles::Counted,
         });
         let auth = match opened {
             Ok(auth) => auth,

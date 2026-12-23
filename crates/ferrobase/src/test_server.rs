@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use ferrobase_auth::{Actor, Auth, AuthError, mail::Mail, ops, ops::UserCreate, random, service::SessionAnswer};
+use ferrobase_auth::{Actor, Auth, AuthError, mail::Mail, ops, ops::UserCreate, random, service::SessionAnswer, throttle::Throttles};
 use ferrobase_data::{Authority, CollectionName, Database, Op, Origin, Row, RowId, ShiftedClock};
 use ferrobase_js::{Cron, Jobs, Pool};
 use ferrobase_sync::server::Hub;
@@ -203,6 +203,9 @@ pub struct Harness {
     pub(crate) clock: Arc<ShiftedClock>,
     /// The control token of the process: each instance that a reset opens takes the same one.
     pub(crate) control: ControlToken,
+    /// Whether auth counts the limits of spec 14.2 (plan test-e2e, Task 5c): held unless `--set test.throttles=on`; a reset
+    /// with `"throttles"` sets it for its new instance.
+    pub(crate) throttles: Throttles,
 }
 
 impl Harness {
@@ -249,8 +252,31 @@ const ORIGIN_KEYS: [&str; 6] =
 /// The token of the origin of the test server in a link template of `--set`.
 const ORIGIN: &str = "{origin}";
 
+/// The key of the switch of the throttles (plan test-e2e, Task 5c): `--set test.throttles=on` counts the limits of spec 14.2
+/// as `serve` does, `off` (the default) holds them. A key of test-server only: it never reaches the layers, so `serve` and
+/// `dev` refuse it as each unknown key.
+pub const THROTTLES_KEY: &str = "test.throttles";
+
+/// The value of [`THROTTLES_KEY`] in `set` (the last one wins, as for each `--set`), and the other pairs.
+fn throttles_of(set: Vec<(String, String)>) -> anyhow::Result<(Throttles, Vec<(String, String)>)> {
+    let mut throttles = Throttles::Held;
+    let mut rest = Vec::with_capacity(set.len());
+    for (key, value) in set {
+        if key != THROTTLES_KEY {
+            rest.push((key, value));
+            continue;
+        }
+        throttles = match value.as_str() {
+            "on" => Throttles::Counted,
+            "off" => Throttles::Held,
+            _ => anyhow::bail!("invalid_config: --set {THROTTLES_KEY} takes on or off, not {value:?}"),
+        };
+    }
+    Ok((throttles, rest))
+}
+
 /// The `--set` pairs as the layers take them: a key that test-server owns is refused, and a leading [`ORIGIN`] in the value
-/// of a link template becomes `origin`.
+/// of a link template becomes `origin`. [`THROTTLES_KEY`] is taken out before ([`throttles_of`]).
 fn set_flags(set: Vec<(String, String)>, origin: &str) -> anyhow::Result<Vec<(String, String)>> {
     set.into_iter()
         .map(|(key, value)| {
@@ -328,7 +354,8 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
     flags.extend(args.listeners.flags());
     crate::serve_settings::refuse_doubled(&crate::serve_settings::ServeGiven::default(), &args.server_code, &args.set)?;
-    let set = set_flags(args.set, &origin)?;
+    let (throttles, set) = throttles_of(args.set)?;
+    let set = set_flags(set, &origin)?;
     let auth = crate::AuthStart { flags, set, no_config: true, ..crate::AuthStart::default() };
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
     // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.
@@ -344,7 +371,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
     let settings = Settings {
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
-        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control }),
+        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control, throttles }),
         js_listener_defaults: true,
         server_code,
         auth,
@@ -745,7 +772,10 @@ impl Slot {
         let outer = match &self.reopen {
             Some(reopen) => {
                 let state = GuardState { port: reopen.port, token: reopen.control.clone() };
-                Router::new().route(RESET_PATH, post(reset)).route_layer(middleware::from_fn_with_state(state, guard))
+                Router::new()
+                    .route(RESET_PATH, post(reset))
+                    .layer(DefaultBodyLimit::max(BODY_MAX))
+                    .route_layer(middleware::from_fn_with_state(state, guard))
             }
             None => Router::new(),
         };
@@ -807,14 +837,16 @@ impl Slot {
     /// that runs, so it waits for each such request to answer. A request that never answers holds the reset for ever.
     /// Server code that fetches the URL of its own test server while a reset waits deadlocks against it: the reset waits
     /// for the request that fetches, and the fetch waits behind the reset. This is so in test-server only.
-    async fn reset(self: Arc<Self>) -> Result<serde_json::Map<String, serde_json::Value>, ResetError> {
+    ///
+    /// `throttles` (plan test-e2e, Task 5c): `Some` sets the throttles of the new instance; `None` gives it those of the start.
+    async fn reset(self: Arc<Self>, throttles: Option<Throttles>) -> Result<serde_json::Map<String, serde_json::Value>, ResetError> {
         let Some(reopen) = &self.reopen else { return Err(ResetError::Stopped) };
         tracing::info!(event = "reset_waits", "a reset waits for the requests that run");
         let mut router = self.router.write().await;
         let mut held = self.instance.lock().await;
         let Some(old) = held.take() else { return Err(ResetError::Stopped) };
         tracing::info!(event = "reset_closes", "no request runs: the reset closes the old instance");
-        match reopen.open_again(old).await {
+        match reopen.open_again(old, throttles).await {
             Ok((instance, line)) => {
                 *router = Some(instance.router());
                 *held = Some(instance);
@@ -891,8 +923,9 @@ impl Reopen {
     /// Closes `old` and opens the new instance (ruling 2): the old data directory is removed once its instance has
     /// closed (no file of it is open then), and the new one is made and held before the open, so that `run` removes it
     /// whatever the open does. A close that fails keeps the old directory: its database could still commit, and `run`
-    /// removes it at the stop. The result has the ready value of the new instance.
-    async fn open_again(&self, old: crate::Instance) -> anyhow::Result<(crate::Instance, serde_json::Value)> {
+    /// removes it at the stop. The result has the ready value of the new instance. `throttles` replaces the throttles of the
+    /// start for this instance only: the next reset clones the settings of the start again.
+    async fn open_again(&self, old: crate::Instance, throttles: Option<Throttles>) -> anyhow::Result<(crate::Instance, serde_json::Value)> {
         old.close(ferrobase_sync::server::CLOSE_SERVICE_RESTART).await.context("the close of the old instance failed")?;
         if let Some(dir) = self.dirs.take() {
             dir.close().context("cannot remove the data directory of the old instance")?;
@@ -901,8 +934,12 @@ impl Reopen {
         private_database_files(data.path()).context("cannot make the database files of the test server private")?;
         let path = data.path().to_path_buf();
         self.dirs.put(data);
-        let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let auth = settings.harness.as_ref().context("a reset of test-server opens with the harness")?.auth();
+        let mut settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let harness = settings.harness.as_mut().context("a reset of test-server opens with the harness")?;
+        if let Some(throttles) = throttles {
+            harness.throttles = throttles;
+        }
+        let auth = harness.auth();
         let spec = crate::InstanceSpec {
             app_dir: &self.app,
             data: &path,
@@ -920,15 +957,21 @@ impl Reopen {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResetBody {}
+struct ResetBody {
+    /// `true`: the new instance counts the throttles; `false`: it holds them; absent: as the start (Task 5c).
+    throttles: Option<bool>,
+}
 
-/// `/_test/reset` with the body `{}`: the test server goes back to its start (the seed snapshot, or an empty database) under
-/// the same URL, and answers when the new instance serves, with the `seed` and the `setupToken` of the new instance as the
-/// ready line has them (ruling 4; `{}` when it has neither). The reset runs on a task of its own, so a client that goes
-/// away does not stop it half way. A reset that fails answers 500 `reset_failed` and stops the test server; a reset after
-/// the stop answers 503 `server_stopped`.
-async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Response {
-    let outcome = ferrobase_log::spawn(slot.clone().reset()).await;
+/// `/_test/reset` with the body `{"throttles"?: bool}`: the test server goes back to its start (the seed snapshot, or an
+/// empty database) under the same URL, and answers when the new instance serves, with the `seed` and the `setupToken` of the
+/// new instance as the ready line has them (ruling 4; `{}` when it has neither). `throttles` (plan test-e2e, Task 5c) sets
+/// whether the new instance counts the limits of spec 14.2; with no `throttles` it is as the start (`--set test.throttles`,
+/// held by default). A body that does not read is 400 `bad_request`. The reset runs on a task of its own, so a client
+/// that goes away does not stop it half way. A reset that fails answers 500 `reset_failed` and stops the test server; a
+/// reset after the stop answers 503 `server_stopped`.
+async fn reset(State(slot): State<Arc<Slot>>, Body(body): Body<ResetBody>) -> Response {
+    let throttles = body.throttles.map(|on| if on { Throttles::Counted } else { Throttles::Held });
+    let outcome = ferrobase_log::spawn(slot.clone().reset(throttles)).await;
     let failed = |message: String| {
         let mut end = message.len().min(RESET_MESSAGE_MAX);
         while !message.is_char_boundary(end) {
@@ -1679,6 +1722,21 @@ mod tests {
         }
     }
 
+    /// Task 5c of plan test-e2e: `test.throttles` is taken out of the `--set` pairs: absent or `off` holds the throttles,
+    /// `on` counts them, the last pair wins, and another value is `invalid_config`. The other pairs stay in their order.
+    #[test]
+    fn the_throttle_switch_is_taken_out_of_the_set_pairs() {
+        use ferrobase_auth::throttle::Throttles;
+        let (throttles, rest) = super::throttles_of(vec![pair("seed.clock", "fixed"), pair("auth.otp.enabled", "true")]).unwrap();
+        assert_eq!((throttles, rest), (Throttles::Held, vec![pair("seed.clock", "fixed"), pair("auth.otp.enabled", "true")]));
+        let (throttles, rest) = super::throttles_of(vec![pair("test.throttles", "on"), pair("seed.clock", "fixed")]).unwrap();
+        assert_eq!((throttles, rest), (Throttles::Counted, vec![pair("seed.clock", "fixed")]));
+        let (throttles, _) = super::throttles_of(vec![pair("test.throttles", "on"), pair("test.throttles", "off")]).unwrap();
+        assert_eq!(throttles, Throttles::Held);
+        let refused = super::throttles_of(vec![pair("test.throttles", "yes")]).unwrap_err().to_string();
+        assert!(refused.starts_with("invalid_config:") && refused.contains("test.throttles"), "{refused}");
+    }
+
     /// Owner answer 1 of plan test-e2e: only a start of the harness keeps captured mails in memory; a start of `serve` or
     /// `dev` (no harness: each calls `mail_kept`, `dev` in `backend::start_backend_with`) keeps none.
     #[test]
@@ -1689,6 +1747,7 @@ mod tests {
             harness: Some(super::Harness {
                 clock: std::sync::Arc::new(ferrobase_data::ShiftedClock::new()),
                 control: super::ControlToken::generate().unwrap(),
+                throttles: ferrobase_auth::throttle::Throttles::Held,
             }),
             ..crate::Settings::default()
         };

@@ -31,7 +31,7 @@ use crate::{
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
-    throttle::Throttle,
+    throttle::{Throttle, Throttles},
     trim::TimerReport,
 };
 
@@ -72,6 +72,9 @@ pub struct AuthParts {
     /// The wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): the key check of the open sees
     /// their sealed values, and a master key rotation seals them again.
     pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
+    /// Whether the limits of spec 14.2 count: [`Throttles::Held`] only for a start of `ferrobase test-server` that does not
+    /// turn them on (plan test-e2e, Task 5c).
+    pub throttles: Throttles,
 }
 
 /// Who does an operation (decision P5).
@@ -485,6 +488,7 @@ impl Auth {
             repeat_keys,
             env,
             package_wrapped,
+            throttles,
         } = parts;
         let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
@@ -497,7 +501,7 @@ impl Auth {
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;
-        let throttle = Arc::new(Throttle::new(&settings, timer.clone()));
+        let throttle = Arc::new(Throttle::with_throttles(&settings, timer.clone(), throttles));
         let audience =
             db.database_id().map_err(|error| AuthError::storage(format!("the database id cannot be read: {error}")))?.to_string();
         let issuer = settings.public_origin();

@@ -367,6 +367,7 @@ enum Command {
         /// package.json. In auth.urls.reset, verify, emailChange, invite, setup and oauthReturn a leading {origin} is
         /// http://127.0.0.1:<port> of this server, such as --set 'auth.urls.invite={origin}/invite#token={token}'.
         /// test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself: --set of one is refused.
+        /// The auth throttles (spec 14.2) are held by default; --set test.throttles=on counts them as serve does.
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
         set: Vec<(String, String)>,
     },

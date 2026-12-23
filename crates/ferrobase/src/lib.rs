@@ -1495,6 +1495,10 @@ async fn start(
     // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
     let package_layers = layers.clone();
     let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // Only the harness of `test-server` holds the throttles (plan test-e2e, Task 5c); `serve` and `dev` count them.
+    if let Some(harness) = &settings.harness {
+        auth_inputs.throttles = harness.throttles;
+    }
     // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
     // has no backup service.
     if settings.harness.is_none() {

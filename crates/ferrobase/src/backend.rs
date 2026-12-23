@@ -72,6 +72,9 @@ pub(crate) struct AuthInputs {
     /// auth service gets them.
     wrapped: Vec<PackageWrapped>,
     pub timer: Arc<dyn Timer>,
+    /// Whether the auth service of each backend counts the limits of spec 14.2. `Counted` from [`AuthInputs::new`]; only
+    /// the start of a harness (`ferrobase test-server`) sets the value of its harness (plan test-e2e, Task 5c).
+    pub throttles: ferrobase_auth::throttle::Throttles,
 }
 
 impl AuthInputs {
@@ -95,6 +98,7 @@ impl AuthInputs {
             first: std::sync::Mutex::new(Some(master)),
             wrapped,
             timer,
+            throttles: ferrobase_auth::throttle::Throttles::Counted,
         }
     }
 
@@ -1164,6 +1168,7 @@ fn open_auth(
         repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
         package_wrapped: inputs.wrapped.clone(),
+        throttles: inputs.throttles,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.

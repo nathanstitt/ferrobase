@@ -1002,6 +1002,8 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
         repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
         package_wrapped: wrapped,
+        // The direct path serves no request: its throttle counts as a server's does.
+        throttles: ferrobase_auth::throttle::Throttles::Counted,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
