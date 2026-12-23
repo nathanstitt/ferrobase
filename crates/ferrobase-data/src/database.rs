@@ -423,8 +423,16 @@ impl HookTimer for SystemTimer {
         Instant::now()
     }
 
+    /// `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`; `None` when the read fails or the OS has no such clock.
     fn thread_cpu(&self) -> Option<Duration> {
-        None
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd"))]
+        {
+            nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok().map(Duration::from)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd")))]
+        {
+            None
+        }
     }
 }
 
