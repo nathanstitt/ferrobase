@@ -456,8 +456,15 @@ pub fn type_entries(package: &ImportingPackage) -> Vec<(String, Vec<String>)> {
         .entries
         .iter()
         .map(|(key, targets)| {
-            // A `null` key keeps its exact path or its pattern: TypeScript then refuses what the build refuses.
-            let targets = if targets.is_empty() { vec![NOT_EXPORTED.to_string()] } else { targets.clone() };
+            // A key with no target keeps its `types` target, which a type-only import needs (the build erases that
+            // import). With none, a `null` key keeps its exact path or its pattern: TypeScript then refuses what the
+            // build refuses.
+            let types = package.exports.type_targets.iter().find(|(typed, _)| typed == key).map(|(_, types)| types.clone());
+            let targets = match types {
+                _ if !targets.is_empty() => targets.clone(),
+                Some(types) => types,
+                None => vec![NOT_EXPORTED.to_string()],
+            };
             (import(key), targets)
         })
         .collect();
@@ -542,14 +549,31 @@ mod tests {
         assert_eq!(entries(&root), owned(&[("@t/root", &["./main.ts", "./alt"]), ("@t/root/schema", &["./own-schema.ts"])]));
         // Fix round 1 of Task 8b: a `null` key maps to a file that never exists, so `tsc` refuses the private path (its
         // longest prefix wins over the wider pattern, as in the build).
-        let private =
-            package("private", json!({"./client/*": "./client/*", "./client/internal/*": null, "./client/secret": null}), &[], &[], &[]);
+        // Fix round 2: a key with only a `types` target keeps it (a type-only import is erased, so the build never sees
+        // it); a key with no target of any kind gets `NOT_EXPORTED`.
+        let private = package(
+            "private",
+            json!({
+                "./client/*": "./client/*",
+                "./client/internal/*": null,
+                "./client/secret": null,
+                "./n": {"require": "./n.cjs"},
+                "./t": {"types": "./t.d.ts"},
+                "./w/*": {"types": "./w/*.d.ts"},
+            }),
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(
             entries(&private),
             owned(&[
                 ("@t/private/client/*", &["./client/*"]),
                 ("@t/private/client/internal/*", &[NOT_EXPORTED]),
                 ("@t/private/client/secret", &[NOT_EXPORTED]),
+                ("@t/private/n", &[NOT_EXPORTED]),
+                ("@t/private/t", &["./t.d.ts"]),
+                ("@t/private/w/*", &["./w/*.d.ts"]),
             ])
         );
         let mut nameless = set[0].clone();

@@ -935,7 +935,11 @@ async fn the_chain_passes_the_packages_module() {
             "import { packages } from 'ferrobase:packages'\nexport default function Page() { return packages.map((p) => p.settings.map((s) => s.load())) }\n",
         );
         write(root, "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
-        write(root, "packages/notes/settings/general.tsx", "import h from '../lib/helper'\nexport default function General() { return h }\n");
+        write(
+            root,
+            "packages/notes/settings/general.tsx",
+            "import h from '../lib/helper'\nexport default function General() { return h }\n",
+        );
         write(root, "packages/notes/lib/helper.ts", "import x from '../server/x'\nexport default x\n");
         write(root, "packages/notes/server/x.ts", "export default 'MARKER_SETTINGS_SERVER'\n");
         let mut notes = package(root, "notes", false, &[]);

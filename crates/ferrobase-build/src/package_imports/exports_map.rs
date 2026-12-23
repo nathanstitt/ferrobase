@@ -20,6 +20,9 @@ const MAX_PATH: usize = 1024;
 pub struct PackageExports {
     /// Each key with its targets, in the order of the map.
     pub entries: Vec<(String, Vec<String>)>,
+    /// Each key that gives no target but has `types` targets, with them, in the order of the map. Only `ferrobase types`
+    /// reads them: a type-only import is erased before the build resolves it (spec 14.4.4), so it must still type-check.
+    pub type_targets: Vec<(String, Vec<String>)>,
 }
 
 /// Why an `exports` map is refused (the code `package_exports`).
@@ -79,6 +82,7 @@ pub fn parse_exports(value: &Value) -> Result<PackageExports, ExportsError> {
         return Err(whole(format!("has {} keys; at most {MAX_KEYS}", map.len())));
     }
     let mut entries = Vec::with_capacity(map.len());
+    let mut type_targets = Vec::new();
     for (key, value) in map {
         let refuse = |message: String| ExportsError { key: Some(key.to_string()), message };
         check_key(key).map_err(refuse)?;
@@ -89,9 +93,39 @@ pub fn parse_exports(value: &Value) -> Result<PackageExports, ExportsError> {
         }
         // A key with no target (`null`, or only ignored conditions) stays: it still wins the match, so it keeps its
         // subpaths from a shorter pattern (Node).
+        if targets.is_empty() {
+            let mut types = Vec::new();
+            collect_types(value, &mut types);
+            // A `types` target is no target of the build, so a bad one is left out, not refused: the key then has none.
+            types.retain(|target| check_text(target, "target").is_ok() && (key.contains('*') || !target.contains('*')));
+            if !types.is_empty() {
+                type_targets.push((key.to_string(), types));
+            }
+        }
         entries.push((key.to_string(), targets));
     }
-    Ok(PackageExports { entries })
+    Ok(PackageExports { entries, type_targets })
+}
+
+/// The `types` targets of a value that [`collect_targets`] has read (so its nesting is in bounds): each string of a
+/// `types` condition, also in an array, and in the conditions and arrays that `import` and `default` hold.
+fn collect_types(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| collect_types(item, out)),
+        Value::Object(conditions) => {
+            match conditions.get("types") {
+                Some(Value::String(target)) => out.push(target.clone()),
+                Some(Value::Array(items)) => out.extend(items.iter().take(MAX_ARRAY).filter_map(Value::as_str).map(str::to_string)),
+                _ => {}
+            }
+            for name in ["import", "default"] {
+                if let Some(value) = conditions.get(name) {
+                    collect_types(value, out);
+                }
+            }
+        }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// A key: `.` or `./…`, at most one `*`, no `/` at the end, and the text rules of [`check_text`].
@@ -266,8 +300,15 @@ mod tests {
         );
         assert_eq!(entries(&json!({"./x": {"default": "./b.ts", "import": "./a.ts"}})), [pair("./x", &["./a.ts", "./b.ts"])]);
         assert_eq!(entries(&json!({"./x": {"import": {"default": "./a.ts"}}})), [pair("./x", &["./a.ts"])]);
-        // A key with no target stays in the map: it publishes nothing and hides its subpaths from a shorter pattern.
-        assert_eq!(entries(&json!({"./t": {"types": "./t.d.ts"}})), [pair("./t", &[])]);
+        // A key with no target stays in the map: it publishes nothing and hides its subpaths from a shorter pattern. Its
+        // `types` target is kept for `ferrobase types` only (fix round 2 of Task 8b); a bad one is left out.
+        let types_only =
+            parse_exports(&json!({"./t": {"types": "./t.d.ts"}, "./b": {"types": "../b.d.ts"}, "./c": {"types": "./c/*.d.ts"}}))
+                .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(types_only.entries, [pair("./t", &[]), pair("./b", &[]), pair("./c", &[])]);
+        assert_eq!(types_only.type_targets, [pair("./t", &["./t.d.ts"])]);
+        let both = map(json!({"./x": {"types": "./x.d.ts", "import": "./x.ts"}}));
+        assert_eq!(both.type_targets, Vec::<(String, Vec<String>)>::new());
         assert_eq!(entries(&json!({"./old/*": "./legacy.ts"})), [pair("./old/*", &["./legacy.ts"])]);
         // Four levels are read; the positive control of the nesting refusal below.
         assert_eq!(entries(&json!({"./n": {"import": {"import": {"import": {"default": "./n.ts"}}}}})), [pair("./n", &["./n.ts"])]);
