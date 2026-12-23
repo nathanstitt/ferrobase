@@ -76,6 +76,8 @@ source "$HERE/lib/wait.sh"
 source "$HERE/lib/fixture.sh"
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
+# shellcheck source=lib/dev-port.sh
+source "$HERE/lib/dev-port.sh"
 
 # A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
 # this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
@@ -184,6 +186,7 @@ echo "== device"
 cleanup() {
     app_unwatch
     stream_server_stop
+    unreverse
     # A run that ended in the middle of a flow: the fixture's files go back.
     fixture_restore
     stream_close
@@ -199,16 +202,38 @@ mkdir -p "$RUN/copy"
 if [ "$PLATFORM" = ios ]; then
     cp -R "$DEBUG_BINARY" "$RUN/copy/Fixture.app"
     install_clean "$RUN/copy"
-    # The stock dev server address of a simulator, for the domain of the app only (never NSGlobalDomain, and never
-    # another simulator than the one that this run found).
-    xcrun simctl spawn "$DEVICE" defaults write "$APP_ID" RCT_jsLocation localhost:8081
 else
     # -g grants the runtime permissions at the install: on API 37 a connection to the dev server asks for
     # ACCESS_LOCAL_NETWORK, and the prompt pauses the app before its bundle request.
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
-    adb_device reverse tcp:8081 tcp:8081 > /dev/null
 fi
+
+# point_app <port>: at its next start, the stopped app asks the dev server on <port> of the host for its bundle. The
+# device side has the same port as the host side: the guard of the dev server accepts only a Host with the listener's
+# own port, and the app's sync URL is the origin of its bundle, so `adb reverse tcp:8081 tcp:<port>` cannot work.
+point_app() {
+    if [ "$PLATFORM" = ios ]; then
+        # For the domain of the app only (never NSGlobalDomain, and never another simulator than the one that this run
+        # found).
+        xcrun simctl spawn "$DEVICE" defaults write "$APP_ID" RCT_jsLocation "localhost:$1"
+        return
+    fi
+    adb_device reverse "tcp:$1" "tcp:$1" > /dev/null || return 1
+    REVERSED_PORT="$1"
+    # The preference `debug_http_host` of the debug app (with no preference the emulator asks 10.0.2.2:8081). Written
+    # while the app is stopped, so that the app does not write its own copy over it.
+    local prefs="shared_prefs/${APP_ID}_preferences.xml"
+    android_dev_host_prefs "localhost:$1" | adb_device shell "run-as $APP_ID sh -c 'mkdir -p shared_prefs && cat > $prefs'" \
+        || return 1
+    adb_device shell "run-as $APP_ID cat $prefs" | grep -q ">localhost:$1<"
+}
+# unreverse: removes the adb reverse of point_app.
+unreverse() {
+    [ -n "${REVERSED_PORT:-}" ] || return 0
+    adb_device reverse --remove "tcp:$REVERSED_PORT" > /dev/null 2>&1 || true
+    REVERSED_PORT=
+}
 
 app_start() {
     if [ "$PLATFORM" = ios ]; then
@@ -243,14 +268,16 @@ flow_begin() {
     CHANGED_FILES=()
     NONCE=$(uuidgen | tr '[:upper:]' '[:lower:]')
     stream_open "$D/stream"
-    printf '%s\n' "$USER_PASSWORD" | "$FB" auth create-user --data "$D/data" --app "$APPDIR" --public-url http://127.0.0.1:8081 \
+    # The direct path of create-user needs a public URL to load the settings, and stores no URL. The port of the dev
+    # server is not known before the server starts.
+    printf '%s\n' "$USER_PASSWORD" | "$FB" auth create-user --data "$D/data" --app "$APPDIR" --public-url http://127.0.0.1 \
         --id "$USER_ID" --email "$USER_EMAIL" --role member --name Alice --password-stdin > /dev/null 2> "$D/create-user.err" || {
         record FAIL "$FLOW: ferrobase auth create-user failed: $(cat "$D/create-user.err")"
         flow_end
         return 1
     }
     stream_server "$D/server.jsonl" env FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$APPDIR" --data "$D/data" \
-        --port 8081 --native "$PLATFORM"
+        --port 0 --native "$PLATFORM"
     if ! wait_event '.event == "ready"'; then
         record FAIL "$FLOW: the dev server did not start: $WAIT_FAILURE"
         flow_end
@@ -262,6 +289,17 @@ flow_begin() {
         flow_end
         return 1
     fi
+    if ! DEV_PORT=$(dev_ready_port "$D/server.jsonl"); then
+        record FAIL "$FLOW: the ready line gives no port: $(jq -c 'select(.event == "ready") | .url' "$D/server.jsonl" | head -1)"
+        flow_end
+        return 1
+    fi
+    if ! point_app "$DEV_PORT"; then
+        record FAIL "$FLOW: the app could not be pointed at the dev server on port $DEV_PORT"
+        flow_end
+        return 1
+    fi
+    echo "  $FLOW: the dev server listens on port $DEV_PORT"
     BEGIN_TIME=$(date '+%Y-%m-%d %H:%M:%S')
     marker begin
     app_start
@@ -412,6 +450,7 @@ flow_end() {
     app_unwatch
     app_stop
     stream_server_stop
+    unreverse
     stream_close
     fixture_restore
     if [ "$FLOW_PASSED" = "$want" ]; then

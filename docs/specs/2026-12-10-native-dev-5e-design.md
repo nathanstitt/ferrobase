@@ -252,7 +252,7 @@ On native, the stylesheet is a JavaScript module: uniwind's native style module 
 | iOS phone on USB | None | The LAN path |
 | A phone on the LAN | iOS: `RCT_jsLocation` or `ip.txt`. Android: "Change bundle location" in the dev menu | Stage 4 |
 
-- The port of `ferrobase dev` is `--port` (default 8080), with or without `--native`. A stock binary asks on 8081. The README names the three ways: start with `--port 8081`; build the binary for the port; or, on iOS, let `dev device` write `RCT_jsLocation`. The fixture's debug binaries keep the stock port, and their runner starts `ferrobase dev --port 8081`.
+- The port of `ferrobase dev` is `--port` (default 8080), with or without `--native`. A stock binary asks on 8081. The README names the three ways: start with `--port 8081`; build the binary for the port; or, on iOS, let `dev device` write `RCT_jsLocation`. The fixture's debug binaries keep the stock port. Their runner starts `ferrobase dev --port 0` (a free port from the OS, which the `ready` line gives), so another process on 8081 cannot stop a run. It points the app at that port before each start: on iOS `RCT_jsLocation` `localhost:<port>`, on Android the preference `debug_http_host` `localhost:<port>` and `adb reverse tcp:<port> tcp:<port>`, which it removes at the end of the flow. The device side has the host's port: the guard accepts only a `Host` with the listener's port.
 - No mDNS and no QR code.
 
 ### `ferrobase dev device`
@@ -599,7 +599,7 @@ Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot
 | R8 | The server serves no native map over HTTP | Ruling |
 | R9 | `/symbolicate` selects the bundle by the peer address | Ruling |
 | R10 | One lock for the machine, in a directory of the user, for each device runner; a held lock is a refusal, not a wait | Ruling |
-| R11 | The fixture's debug binaries keep the stock port 8081, and the runner uses it | Ruling |
+| R11 | The fixture's debug binaries keep the stock port 8081; the runner starts the dev server on a free port and points the app at it (section 12) | Ruling |
 | R12 | The iOS bundle id of `dev device` is a flag or a `package.json` key | Ruling |
 | R13 | `reload` goes to `/message` only when the platform has no dev socket | Ruling |
 | R14 | On Linux, `dev trust` prints the host commands and runs none | Ruling |
