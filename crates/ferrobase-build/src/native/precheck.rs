@@ -7,8 +7,8 @@
 //! declaration or other Flow syntax that is no JavaScript. Where SWC's Flow parse reads such text with another meaning
 //! (the forms A1-A9 of the plan), it finds only type arguments of a call, a `new`, an `async` call, a tagged template
 //! or an instantiation (A1-A4), which do not count as Flow, or a conditional (A9). A5 (`async <T>(x) => y`) is no
-//! plain JavaScript (an arrow is no operand of `>`), so Oxc does not clear it. The forms A6-A8, the `as` gap of
-//! `flow_finding`, the keywords of Flow's component, hook and match syntax and the name `type` in an import or export
+//! plain JavaScript (an arrow is no operand of `>`), so Oxc does not clear it. The forms A6-A8, a variable named `as`
+//! or `satisfies` (the `as` gap of `flow_finding`), the keywords of Flow's component, hook and match syntax and the name `type` in an import or export
 //! specifier are found here, and SWC decides them. A script that SWC cannot parse is no Flow to SWC either. Why the
 //! field result is the same: both predicates are [`super::swc::babel_removes_field`] on the same nodes of a
 //! JavaScript program.
@@ -17,12 +17,12 @@ use std::cell::OnceCell;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        BinaryExpression, BinaryOperator, CallExpression, ExportSpecifier, Expression, ExpressionStatement, ImportDefaultSpecifier,
-        ImportSpecifier, ModuleExportName, PropertyDefinition, PropertyDefinitionType, PropertyKey,
+        CallExpression, ExportSpecifier, Expression, ExpressionStatement, IdentifierReference, ImportDefaultSpecifier, ImportSpecifier,
+        ModuleExportName, PropertyDefinition, PropertyDefinitionType, PropertyKey,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
-    span::{GetSpan, SourceType},
+    span::SourceType,
 };
 
 use super::swc::babel_removes_field;
@@ -106,11 +106,6 @@ impl Found<'_> {
     }
 }
 
-/// Whether `text` starts with the word `word` (not a longer name).
-fn starts_with_word(text: &str, word: &str) -> bool {
-    text.strip_prefix(word).is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'))
-}
-
 /// Whether a name of an import or export specifier is `type`, which SWC's Flow parse may read as a type-only specifier.
 fn is_type_name(name: &ModuleExportName<'_>) -> bool {
     match name {
@@ -131,17 +126,11 @@ impl<'a> Visit<'a> for Found<'_> {
         walk::walk_expression_statement(self, it);
     }
 
-    // `x = a < b > as` then a line break: SWC reads an `as` cast of an instantiation (the known gap of `flow_finding`).
-    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
-        if it.operator == BinaryOperator::GreaterThan
-            && matches!(&it.left, Expression::BinaryExpression(left) if left.operator == BinaryOperator::LessThan)
-        {
-            let right = self.from(it.right.span().start);
-            if starts_with_word(right, "as") || starts_with_word(right, "satisfies") {
-                self.facts.may_be_flow = true;
-            }
-        }
-        walk::walk_binary_expression(self, it);
+    // `x = a < b > as` then a line break: SWC reads an `as` cast of an instantiation (the known gap of `flow_finding`),
+    // also for `a < b, c > as` and `a < b < c >> as`, which Oxc reads in other shapes. Any reference to a variable
+    // named `as` or `satisfies` goes to SWC: packages almost never use these names.
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        self.facts.may_be_flow |= it.name == "as" || it.name == "satisfies";
     }
 
     // A call of `match` before a block: SWC's Flow parse reads Flow's match syntax.
@@ -269,6 +258,25 @@ mod tests {
             assert_eq!(!script.clears_fields(), removed, "{code}");
             assert_eq!(has_untyped_field("a.js", code), removed, "{code}");
         }
+    }
+
+    /// The `as` gap in other shapes: SWC's Flow parse reads `a<b, c> as d` and `a<b<c>> as d` (a sequence and `>>`
+    /// to Oxc) as a cast of an instantiation, so it finds Flow; the pre-check does not clear a script that names `as`
+    /// or `satisfies`.
+    #[test]
+    fn a_script_that_names_as_or_satisfies_goes_to_swc() {
+        for code in [
+            "var a = 1, b = 2, c = 3, as = 4, d = 5, x;\nx = a < b, c > as\nd;\n",
+            "var a = 1, b = 2, c = 3, as = 4, d = 5, x;\nx = a < b < c >> as\nd;\n",
+            "var a = 1, b = 2, satisfies = 4, d = 5, x;\nx = a < b > satisfies\nd;\n",
+        ] {
+            assert_ne!(flow_finding("a.js", code), FlowFinding::None, "{code}");
+            assert!(!ScriptText::new(code).clears_flow(), "{code}");
+        }
+        // A plain use of the name: no Flow to SWC; the pre-check leaves it to SWC all the same.
+        let code = "var as = 3;\nmodule.exports = as;\n";
+        assert_eq!(flow_finding("a.js", code), FlowFinding::None);
+        assert!(!ScriptText::new(code).clears_flow());
     }
 
     /// With no pre-check, each question goes to SWC.
