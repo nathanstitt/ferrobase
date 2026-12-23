@@ -467,7 +467,8 @@ fn each_failure_of_the_hook_refuses_the_write() {
         ("rejected", refuse("the plan has 2 seats"), "seat_refused"),
         ("threw", HookError::Threw { message: "boom a@x.test".into(), stack: "at seat".into() }, "seat_check_failed"),
         ("failed", HookError::Failed("boom".into()), "seat_check_failed"),
-        ("timeout", HookError::Timeout, "seat_check_failed"),
+        ("timeout", HookError::Timeout(ferrobase_data::TimeoutKind::Wall), "seat_check_failed"),
+        ("cpu", HookError::Timeout(ferrobase_data::TimeoutKind::Cpu), "seat_check_failed"),
         ("out of memory", HookError::OutOfMemory, "seat_check_failed"),
         ("denied", HookError::Denied, "seat_check_failed"),
     ];

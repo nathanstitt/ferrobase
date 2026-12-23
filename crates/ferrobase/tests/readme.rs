@@ -577,9 +577,9 @@ fn server_code_part() -> String {
     part.split("\n## ").next().unwrap().to_string()
 }
 
-/// The 26 flags of the server code settings (spec section 13, task 6, and the data step of a migration), the 8 flags of
-/// routes and of `fetch` (ruling 33 of plan 3b), the flag of the log, and the flag of the WAL.
-const SERVER_CODE_FLAGS: [&str; 36] = [
+/// The 27 flags of the server code settings (spec section 13, task 6, the data step of a migration, and the wall limit
+/// for hooks), the 8 flags of routes and of `fetch` (ruling 33 of plan 3b), the flag of the log, and the flag of the WAL.
+const SERVER_CODE_FLAGS: [&str; 37] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -593,6 +593,7 @@ const SERVER_CODE_FLAGS: [&str; 36] = [
     "--hook-limit-ms",
     "--before-commit-limit-ms",
     "--transaction-hook-limit-ms",
+    "--hook-wall-limit-ms",
     "--guard-limit-ms",
     "--call-limit-ms",
     "--transaction-limit-ms",

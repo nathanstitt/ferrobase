@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, PackageName, Row, SeatActor, SeatInput,
-    SeatUser, TxServer, User, Value as RowValue,
+    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
+    SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -46,6 +46,9 @@ pub struct Lease {
     active: Vec<u64>,
     /// True when the thread of the slot ended: the slot becomes dead at the drop.
     gone: bool,
+    /// For each serve that runs, the outermost first: the CPU time that the serves nested in it charged so far. A serve
+    /// charges its own CPU time less that (ruling 2 of the plan of hook limits that count CPU time).
+    charges: Vec<Duration>,
 }
 
 impl Lease {
@@ -56,7 +59,7 @@ impl Lease {
         thread: Weak<Mutex<RuntimeThread>>,
         generation: Arc<Generation>,
     ) -> Lease {
-        Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false }
+        Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false, charges: Vec::new() }
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -120,7 +123,39 @@ impl Lease {
         }
     }
 
+    /// `serve`, the charge of the serve (ruling 2 of the plan of hook limits that count CPU time): the CPU time of the
+    /// serving thread in it, on the clock of the pool's timer, less what the serves nested in it charged; and the
+    /// charges that the serves nested in it sent (the requests of the nested calls). A failed read of the CPU clock
+    /// counts the wall time of the serve (fail closed).
+    fn serve_charged(
+        &mut self,
+        text: &str,
+        tx: &mut dyn TxServer,
+        scope: &CallScope,
+        package: &PackageName,
+    ) -> (String, Duration, Duration) {
+        let timer = self.shared.timer.clone();
+        let (wall, cpu) = (timer.now(), timer.thread_cpu());
+        self.charges.push(Duration::ZERO);
+        let reply = self.serve(text, tx, scope, package);
+        let nested = self.charges.pop().unwrap_or_default();
+        let total = cpu
+            .and_then(|start| timer.thread_cpu().map(|end| end.saturating_sub(start)))
+            .unwrap_or_else(|| timer.now().saturating_duration_since(wall));
+        let charge = total.saturating_sub(nested);
+        if let Some(outer) = self.charges.last_mut() {
+            *outer = outer.saturating_add(charge.saturating_add(nested));
+        }
+        (reply, charge, nested)
+    }
+
     /// Waits for the end of the call `id`, and serves its requests, until `deadline` on the real clock.
+    ///
+    /// The CPU time of an end is the runtime CPU time that the engine sent (`CallEvent::Used`) and the sum of the
+    /// charges that this wait sent for the call and its nested calls. The engine drops the answer of a request of a
+    /// call that ended (a `Floating` end: the call settled while a serve ran; an end at a limit during a serve) with its
+    /// charge, so its budget does not see that charge; the call has ended then. The sum here still counts it, so the
+    /// writer's CPU sums of the transaction miss no serve.
     fn run(
         &mut self,
         id: u64,
@@ -132,6 +167,7 @@ impl Lease {
         // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
         // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
+        let (mut used, mut sent) = (None, Duration::ZERO);
         loop {
             let event = if held {
                 events.recv_timeout(HELD_HANG_GUARD)
@@ -149,11 +185,13 @@ impl Lease {
                     // no more of its requests is served.
                 }
                 Ok(CallEvent::Request { request, text, package, .. }) => {
-                    let reply = self.serve(&text, tx, scope, package.as_ref().unwrap_or(call_package));
+                    let (reply, charge, nested) = self.serve_charged(&text, tx, scope, package.as_ref().unwrap_or(call_package));
+                    sent = sent.saturating_add(charge).saturating_add(nested);
                     // A thread that ended disconnects the events too: the next wait sees it.
-                    let _ = self.on_thread(|thread| thread.answer(id, request, reply));
+                    let _ = self.on_thread(|thread| thread.answer_with_charge(id, request, reply, charge));
                 }
-                Ok(CallEvent::Ended(end)) => return Waited::Ended(end),
+                Ok(CallEvent::Used { cpu }) => used = Some(cpu),
+                Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -163,7 +201,8 @@ impl Lease {
 
 /// How the wait for a call ended.
 enum Waited {
-    Ended(CallEnd),
+    /// The end, and the CPU time that the call used (`None` when the engine sent none).
+    Ended(CallEnd, Option<Duration>),
     Deadline,
     Gone,
 }
@@ -173,16 +212,23 @@ impl HookSession for Lease {
         &self.generation.registrations.hooks
     }
 
-    /// Runs one hook on the runtime of the lease. The deadline is on the real clock (the writer gives `Deadline::real`);
-    /// the call gets the same instant on the clock of the pool's timer. At the deadline the call is cut, and `call`
-    /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
+    /// Runs one hook on the runtime of the lease. The wall end is on the real clock (the writer gives `Deadline::real`);
+    /// the call gets the same instant on the clock of the pool's timer. With a held timer (`HookTimer::held`) the wall end
     /// is on the timer's clock, and the call gets it as it is.
-    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
+    ///
+    /// The engine ends the call at its CPU budget (`HookError::Timeout(Cpu)`) or at its wall end (`Timeout(Wall)`). The
+    /// wait of the lease ends at the wall end too: the call is then cut, and the reply is `Timeout(Wall)`, with no wait
+    /// for the JS to stop. The CPU time of the outcome is the runtime CPU time that the engine counted and the charges
+    /// that the lease sent (ruling 2, `Lease::run`); when the engine sent none (the call did not end in the engine), it
+    /// is the wall time of the call on the clock of the pool's timer (fail closed).
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome {
         let span = self.span_of(&call);
         let started = Instant::now();
-        let (result, outcome) = span.in_scope(|| self.call_in_span(call, tx, deadline));
+        let timer_started = self.shared.timer.now();
+        let (reply, outcome, used) = span.in_scope(|| self.call_in_span(call, tx, deadline));
         record_end(&span, started, outcome);
-        result
+        let cpu = used.unwrap_or_else(|| self.shared.timer.now().saturating_duration_since(timer_started));
+        HookOutcome { reply, cpu }
     }
 
     fn generation(&self) -> Option<u64> {
@@ -230,8 +276,13 @@ impl Lease {
 
     /// The body of `HookSession::call`, in the span of the call: the result and the outcome of the span. A rejection
     /// is a normal answer: a `debug` event (spec 12.2, item 5).
-    fn call_in_span(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Outcome) {
-        let (result, outcome) = self.call_now(call, tx, deadline);
+    fn call_in_span(
+        &mut self,
+        call: HookCall,
+        tx: &mut dyn TxServer,
+        deadline: HookDeadline,
+    ) -> (Result<HookReply, HookError>, Outcome, Option<Duration>) {
+        let (result, outcome, used) = self.call_now(call, tx, deadline);
         let outcome = match (&result, outcome) {
             (_, Some(outcome)) => outcome,
             (Ok(_), None) => Outcome::OK,
@@ -242,18 +293,24 @@ impl Lease {
             // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
             (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
-            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Timeout(TimeoutKind::Cpu)), None) => Outcome { outcome: "timeout", reason: Some("cpu") },
+            (Err(HookError::Timeout(TimeoutKind::Wall)), None) => Outcome { outcome: "timeout", reason: Some("call") },
             (Err(HookError::Failed(_) | HookError::Threw { .. }), None) => Outcome::ERROR,
         };
-        (result, outcome)
+        (result, outcome, used)
     }
 
-    /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
-    /// thread that ended).
-    fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
+    /// The call, the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
+    /// thread that ended), and its CPU time (`Lease::run`).
+    fn call_now(
+        &mut self,
+        call: HookCall,
+        tx: &mut dyn TxServer,
+        deadline: HookDeadline,
+    ) -> (Result<HookReply, HookError>, Option<Outcome>, Option<Duration>) {
         let input = match input_text(&call) {
             Ok(input) => input,
-            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
+            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None, None),
         };
         // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it. A seat
         // rule has no request at all.
@@ -263,15 +320,16 @@ impl Lease {
             _ => CallScope::Hook,
         };
         let target = CallTarget::Hook { kind: call.kind, index: call.index };
-        let (ended, outcome) = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
-        let result = ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
-        (result, outcome)
+        let drove = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
+        let result = drove.ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
+        (result, drove.outcome, drove.used)
     }
 
     /// One top-level call of `target` with the context `input` (JSON text), served by `tx` on the calling thread until its
-    /// end or `deadline`. The `deadline` is on the real clock; with a held timer (`HookTimer::held`) it is on the timer's
-    /// clock. It is the body of `HookSession::call` for each kind of target: the end of the call, and the outcome of its
-    /// span when the result alone does not give it.
+    /// end, its CPU budget `deadline.cpu` (the engine ends it there) or its wall end `deadline.wall`. That end is on the
+    /// real clock; with a held timer (`HookTimer::held`) it is on the timer's clock. It is the body of
+    /// `HookSession::call` for each kind of target. A zero CPU budget or a past wall end refuses the call before it
+    /// starts. The end of the lease's wait at the wall end is `Timeout(Wall)`.
     fn drive(
         &mut self,
         target: CallTarget,
@@ -279,17 +337,20 @@ impl Lease {
         origin: ferrobase_data::Origin,
         scope: &CallScope,
         tx: &mut dyn TxServer,
-        deadline: Instant,
-    ) -> (Result<CallEnd, HookError>, Option<Outcome>) {
+        HookDeadline { cpu, wall: deadline }: HookDeadline,
+    ) -> Drove {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
+        if cpu.is_some_and(|cpu| cpu.is_zero()) {
+            return Drove::refused(HookError::Timeout(TimeoutKind::Cpu), None);
+        }
         if now >= deadline {
-            return (Err(HookError::Timeout), None);
+            return Drove::refused(HookError::Timeout(TimeoutKind::Wall), None);
         }
         // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
         // global (the shared natives) has no package of its own, and is served for this one.
         let Some(package) = self.generation.package_of(target) else {
-            return (Err(HookError::Failed("the registration of the call has no package".to_string())), None);
+            return Drove::refused(HookError::Failed("the registration of the call has no package".to_string()), None);
         };
         let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
         let id = self.shared.call_id();
@@ -301,6 +362,8 @@ impl Lease {
             input,
             origin,
             deadline: call_deadline,
+            // A nested call gets the deadline of its outer call; the engine reads only the budget of the outermost call.
+            cpu,
             events: EventSink::Std(sender),
             trace: TraceContext::capture(),
             // A hook holds a write runtime: it has no timers.
@@ -310,9 +373,10 @@ impl Lease {
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {
-            return (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended);
+            return Drove::refused(HookError::Failed("the runtime thread of the session ended".to_string()), thread_ended);
         }
         self.active.push(id);
+        let charges = self.charges.len();
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
@@ -321,12 +385,14 @@ impl Lease {
         let waited = match waited {
             Ok(waited) => waited,
             Err(panic) => {
+                // The serves that the unwind left do not charge.
+                self.charges.truncate(charges);
                 let _ = self.on_thread(|thread| thread.cut(id));
                 std::panic::resume_unwind(panic);
             }
         };
         match waited {
-            Waited::Ended(end) => {
+            Waited::Ended(end, used) => {
                 let outcome = match end_of(&end) {
                     CallEnd::Recreated(reason) => {
                         self.gone = true;
@@ -335,17 +401,32 @@ impl Lease {
                     CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
                     _ => None,
                 };
-                (Ok(end), outcome)
+                Drove { ended: Ok(end), outcome, used }
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
-                (Err(HookError::Timeout), None)
+                Drove::refused(HookError::Timeout(TimeoutKind::Wall), None)
             }
             Waited::Gone => {
                 self.gone = true;
-                (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended)
+                Drove::refused(HookError::Failed("the runtime thread of the session ended".to_string()), thread_ended)
             }
         }
+    }
+}
+
+/// What `Lease::drive` gives: the end of the call, the outcome of its span when the result alone does not give it, and
+/// the CPU time of the call (`Lease::run`; `None` when the engine sent none).
+struct Drove {
+    ended: Result<CallEnd, HookError>,
+    outcome: Option<Outcome>,
+    used: Option<Duration>,
+}
+
+impl Drove {
+    /// A call that did not end in the engine.
+    fn refused(error: HookError, outcome: Option<Outcome>) -> Drove {
+        Drove { ended: Err(error), outcome, used: None }
     }
 }
 
@@ -359,7 +440,8 @@ impl Lease {
     /// # Errors
     ///
     /// `HookError::Threw` (with the stack mapped through the source map) or `HookError::Failed` for a throw,
-    /// `HookError::Timeout` at the deadline, `HookError::OutOfMemory`, and `HookError::Failed` for the other ends.
+    /// `HookError::Timeout` (of the kind `Wall`) at the deadline, `HookError::OutOfMemory`, and `HookError::Failed` for the
+    /// other ends.
     pub fn call_target(
         &mut self,
         target: CallTarget,
@@ -371,11 +453,12 @@ impl Lease {
         let started = Instant::now();
         let package = self.generation.package_of(target).map(|package| package.as_str().to_string());
         let span = tracing::debug_span!("ferrobase.migration_step", package, build_id = self.generation.build_id());
-        let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
+        let deadline = HookDeadline { cpu: None, wall: deadline };
+        let Drove { ended, outcome, .. } = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
         let outcome = match (&ended, outcome) {
             (_, Some(outcome)) => outcome,
             (Ok(_), None) => Outcome::OK,
-            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Timeout(_)), None) => Outcome { outcome: "timeout", reason: Some("call") },
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
             (Err(_), None) => Outcome::ERROR,
         };
@@ -412,6 +495,7 @@ fn end_of(end: &CallEnd) -> &CallEnd {
 pub(crate) fn timeout_reason(of: TimeoutOf) -> &'static str {
     match of {
         TimeoutOf::Call => "call",
+        TimeoutOf::Cpu => "cpu",
         TimeoutOf::Turn => "turn",
         TimeoutOf::Load => "load",
     }
@@ -445,13 +529,14 @@ impl HookSession for NoRuntime {
 
     /// Never reached: the session is made only for a table with no guard, no `before` hook and no `beforeCommit` hook
     /// (`Pool::no_hooks_session` asserts it), so the writer has no hook to call.
-    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        Err(HookError::Failed(NO_RUNTIME.to_string()))
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Err(HookError::Failed(NO_RUNTIME.to_string())), cpu: Duration::ZERO }
     }
 }
 
 /// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
-/// the source map of `shared`'s bundle (spec 12.3).
+/// the source map of `shared`'s bundle (spec 12.3). The end of the CPU budget is `Timeout(Cpu)`; each other time-out (the
+/// wall end of the call or of a parent, a cut, a load) is `Timeout(Wall)`.
 fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
@@ -473,7 +558,8 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
             _ => Err(HookError::Threw { message, stack: generation.map_stack(&stack) }),
         },
         CallEnd::OutOfMemory => Err(HookError::OutOfMemory),
-        CallEnd::Timeout(_) => Err(HookError::Timeout),
+        CallEnd::Timeout(TimeoutOf::Cpu) => Err(HookError::Timeout(TimeoutKind::Cpu)),
+        CallEnd::Timeout(TimeoutOf::Call | TimeoutOf::Turn | TimeoutOf::Load) => Err(HookError::Timeout(TimeoutKind::Wall)),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
         CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),

@@ -217,11 +217,12 @@ impl CallError {
         }
     }
 
-    /// The `reason` of the span: `call`, `turn` or `load` for a time-out; the text of `Recreated`; else `None`.
+    /// The `reason` of the span: `call`, `cpu`, `turn` or `load` for a time-out; the text of `Recreated`; else `None`.
     #[must_use]
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             CallError::Timeout(TimeoutOf::Call) => Some("call"),
+            CallError::Timeout(TimeoutOf::Cpu) => Some("cpu"),
             CallError::Timeout(TimeoutOf::Turn) => Some("turn"),
             CallError::Timeout(TimeoutOf::Load) => Some("load"),
             CallError::Recreated(reason) => Some(reason),
@@ -1462,6 +1463,8 @@ impl Place {
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline,
+            // A call of a shared thread has no CPU budget: its limits are wall time (the call limit and the turn limit).
+            cpu: None,
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
@@ -1608,6 +1611,8 @@ impl Place {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
                     self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
                 }
+                // Only a call with a CPU budget sends it, and this call has none.
+                Some(CallEvent::Used { .. }) => {}
                 Some(CallEvent::Ended(end)) => {
                     guard.armed = false;
                     if let CallEnd::Recreated(reason) = end {

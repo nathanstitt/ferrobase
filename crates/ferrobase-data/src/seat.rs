@@ -14,13 +14,13 @@
 //!
 //! A seat hook is pure. Its transaction server refuses each request (no read, no write, no SQL, no KV, no job), its
 //! answer is ignored (it cannot change the record), and each failure refuses the write (fail closed).
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use rusqlite::Connection;
 
 use crate::{
     authority::Authority,
-    database::{MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, Place, WriteError, Writing, capped, panic_message, seat_deadline},
+    database::{Deadline, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, Place, WriteError, Writing, capped, panic_message, seat_deadline},
     guard::USERS_TABLE,
     names::{CollectionName, PackageName, UserId},
     scalar::{Row, Value},
@@ -284,7 +284,8 @@ fn cause_of(error: &HookError) -> &'static str {
         HookError::Failed(_) => "the hook failed",
         HookError::Threw { .. } => "the hook threw",
         HookError::OutOfMemory => "the runtime reached its memory limit",
-        HookError::Timeout => "the seat hooks did not end in time",
+        HookError::Timeout(crate::session::TimeoutKind::Cpu) => "the seat hooks used up their CPU time",
+        HookError::Timeout(crate::session::TimeoutKind::Wall) => "the seat hooks did not end in time",
     }
 }
 
@@ -338,6 +339,9 @@ pub(crate) fn check_seat(
     };
     let mut outcome = Ok(());
     let mut calls = 0;
+    // The CPU time of the seat calls of this op so far: they share one budget (the record limit).
+    let mut cpu = Duration::ZERO;
+    let outermost = place.outer.is_none();
     for index in hooks {
         let call = HookCall {
             kind: HookKind::Seat,
@@ -347,13 +351,20 @@ pub(crate) fn check_seat(
             input: HookInput::Seat(Box::new(input.clone())),
             origin: place.origin.clone(),
         };
-        if timer.now() >= deadline.at {
+        // A nested write keeps the deadline of the hook that made it, as `op_deadline` gives it.
+        let deadline = if outermost { Deadline { cpu: deadline.cpu.map(|(budget, limit)| (budget.saturating_sub(cpu), limit)), ..deadline } } else { deadline };
+        let used_up = deadline.cpu.is_some_and(|(budget, _)| budget.is_zero()) || timer.now() >= deadline.at;
+        if used_up {
             outcome = Err(failed(kind, &id, "the time of the seat hooks was used up before a call"));
             break;
         }
         calls += 1;
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut RefuseAll, deadline.real)));
-        match result {
+        let call_started = timer.now();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut RefuseAll, deadline.hook())));
+        // A session that panicked reports no CPU time: its wall time counts instead (fail closed), as in `call_hook`.
+        let used = result.as_ref().map_or_else(|_| timer.now().saturating_duration_since(call_started), |outcome| outcome.cpu);
+        cpu = cpu.saturating_add(used);
+        match result.map(|outcome| outcome.reply) {
             Ok(Ok(_)) => {}
             Ok(Err(HookError::Rejected { reason, message, .. })) => {
                 tracing::info!(event = "seat_refused", kind = kind.as_str(), user = %id, reason = %capped(&reason, MAX_STORED_NAME), "the seat rule of the app refused the write");
@@ -370,8 +381,8 @@ pub(crate) fn check_seat(
             }
         }
     }
-    let spent = timer.now().saturating_duration_since(started);
-    w.batch.clock.count_seat(spent, calls, place.outer.is_none());
+    let wall = timer.now().saturating_duration_since(started);
+    w.batch.clock.count_seat(cpu, wall, calls, outermost);
     outcome
 }
 
@@ -498,16 +509,14 @@ impl HookSession for SeatScriptSession {
         &self.table
     }
 
-    fn call(
-        &mut self,
-        call: HookCall,
-        _tx: &mut dyn TxServer,
-        _deadline: std::time::Instant,
-    ) -> Result<crate::session::HookReply, HookError> {
-        let HookInput::Seat(input) = call.input else {
-            return Err(HookError::Failed(format!("a seat script got a {} call", call.kind.as_str())));
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: crate::session::HookDeadline) -> crate::session::HookOutcome {
+        let reply = match call.input {
+            HookInput::Seat(input) => {
+                self.inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((*input).clone());
+                (self.hook)(&input).map(|()| crate::session::HookReply::Done)
+            }
+            _ => Err(HookError::Failed(format!("a seat script got a {} call", call.kind.as_str()))),
         };
-        self.inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((*input).clone());
-        (self.hook)(&input).map(|()| crate::session::HookReply::Done)
+        crate::session::HookOutcome { reply, cpu: Duration::ZERO }
     }
 }
