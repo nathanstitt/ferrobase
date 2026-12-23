@@ -342,6 +342,16 @@ impl Database {
         Ok(found.map_err(storage)?.map(DocumentId::from))
     }
 
+    /// The row field that holds `document`: one read of its `_yjs_documents` row, with no checkpoint and no log. The
+    /// target of a document id does not change, so a later [`Database::yjs_load`] gives the same target.
+    ///
+    /// # Errors
+    ///
+    /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
+    pub fn yjs_target(&self, document: &DocumentId) -> Result<DocTarget, StoreError> {
+        self.with_reader(|conn| Ok(known(conn, document).and_then(|row| target_of(row.target)))).map_err(read_failure)?
+    }
+
     /// A document in one read transaction: its row, its checkpoint and the log after the checkpoint.
     ///
     /// # Errors

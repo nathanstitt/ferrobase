@@ -3654,16 +3654,7 @@ impl Connection {
                 return None;
             }
         };
-        let mark = self.session.as_ref()?.mark.clone()?;
-        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
-            return Some(vec![error("storage", "the server cannot check tokens", Some(id))]);
-        };
-        let refusal = match blocking(move || authenticator.check_actor(&mark)).await {
-            Ok(Ok(())) => return None,
-            Ok(Err(refusal)) => refusal,
-            Err(failure) => AuthRefusal::Storage(failure.to_string()),
-        };
-        let mut answer = self.refuse_auth(&refusal, Some(id.clone()));
+        let mut answer = self.actor_check(id.clone()).await?;
         let is_call = matches!(message, ClientMessage::Call { .. });
         for frame in &mut answer {
             match frame {
@@ -3677,6 +3668,24 @@ impl Connection {
             }
         }
         Some(answer)
+    }
+
+    /// The actor check of an impersonation connection (1c spec section 21; plan 2d-3 ruling 42), for a frame with the id
+    /// `id` of any kind: the JSON frames of [`Connection::actor_refusal`], and each binary Yjs frame that reads or writes a
+    /// document (a `state_request`; Task 10 adds `update`). The authenticator checks the session and the actor's row now.
+    /// A refusal is the `error` frame with `id` and the close of spec 9.3 (4003 for `session_ended`); `None` when the
+    /// connection is no impersonation connection, or when the actor may still act.
+    pub(crate) async fn actor_check(&mut self, id: String) -> Option<Vec<ServerMessage>> {
+        let mark = self.session.as_ref()?.mark.clone()?;
+        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
+            return Some(vec![error("storage", "the server cannot check tokens", Some(id))]);
+        };
+        let refusal = match blocking(move || authenticator.check_actor(&mark)).await {
+            Ok(Ok(())) => return None,
+            Ok(Err(refusal)) => refusal,
+            Err(failure) => AuthRefusal::Storage(failure.to_string()),
+        };
+        Some(self.refuse_auth(&refusal, Some(id)))
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
@@ -5554,7 +5563,7 @@ async fn serve(
         let outgoing = if let Some(outgoing) = queued_work {
             outgoing
         } else {
-            let yjs_due = connection.yjs.due_ms(limits.yjs.transfer_idle);
+            let yjs_due = connection.yjs.due_ms(connection.hub.rooms().limits().transfer_idle);
             let yjs_clock = connection.hub.rooms().clock();
             let yjs_wait = async move {
                 match yjs_due {
@@ -5627,6 +5636,11 @@ async fn serve(
             () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() => {
                 connection.start_rerun();
                 Vec::new()
+            }
+            // The end of a Yjs open (spec 12.3), before the socket: a stream of frames must not keep a `state_reply` from
+            // its client. The open is pending work of the connection: the other arms go on while it loads.
+            Some(done) = connection.yjs.opens.next(), if !connection.yjs.opens.is_empty() => {
+                connection.finish_open(done).await
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
@@ -5708,7 +5722,7 @@ async fn serve(
             // The frames that the rooms send to this connection. The receiver's sender lives in the connection, so the
             // channel never ends.
             Some(frame) = connection.yjs.out_rx.recv() => {
-                connection.yjs.pending.push(frame);
+                connection.yjs_room_frame(frame);
                 Vec::new()
             }
             // A stalled inbound transfer, or a chunked `state_reply` with no `chunk_ack` in time, on the hub's clock.

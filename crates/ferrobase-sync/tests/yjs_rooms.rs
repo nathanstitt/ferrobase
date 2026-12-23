@@ -7,7 +7,7 @@ use bytes::Bytes;
 use ferrobase_data::yjs::{AppendBatch, BatchSource, DocumentId};
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
-    rooms::RoomState,
+    rooms::{RoomState, Rooms},
     test_support::{
         Client, Frame, TEST_SCHEMA_VERSION, TestClock, TestServer, start, start_with_config, start_with_config_and_clock, test_id,
     },
@@ -203,6 +203,8 @@ async fn a_reader_without_the_read_rule_is_not_allowed() {
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let answer = open(&mut bob, &document_of("d1")).await;
     assert_eq!(code_of(&answer, FrameKind::Close), "not_allowed");
+    // The read rule comes before the load: a refused open makes no room and reads no document.
+    assert_eq!((server.hub.rooms().count(), server.hub.rooms().state(&DocumentId::from(document_of("d1")))), (0, None));
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     assert_eq!(open(&mut alice, &document_of("d1")).await.kind, FrameKind::StateReply);
     assert_eq!(server.hub.rooms().room(&DocumentId::from(document_of("d1"))).unwrap().connections(), 1, "bob is not in the room");
@@ -234,6 +236,9 @@ async fn the_33rd_document_is_too_many() {
     }
     let answer = open(&mut client, &document_of(names[32])).await;
     assert_eq!(code_of(&answer, FrameKind::Close), "too_many_documents");
+    // The count comes before the load: the refused open makes no room.
+    assert_eq!(server.hub.rooms().state(&DocumentId::from(document_of(names[32]))), None);
+    assert_eq!(server.hub.rooms().count(), 32);
     // The twin: after a close, the 33rd opens.
     client.send_yjs(&frame(FrameKind::Close, &document_of(names[0]), 0, Vec::new())).await;
     assert_eq!(open(&mut client, &document_of(names[32])).await.kind, FrameKind::StateReply);
@@ -633,4 +638,150 @@ async fn a_connection_with_no_chunk_ack_is_a_slow_client() {
     assert_eq!(code_of(&closed, FrameKind::Close), "slow_client");
     assert_eq!(server.hub.rooms().room(&document).unwrap().connections(), 0);
     probe(&mut client).await;
+}
+
+/// Reads the frames of a commit of a subscription up to its `commit` frame; a binary frame among them fails the test.
+async fn commit_frames(client: &mut Client) -> Vec<Value> {
+    let mut frames = Vec::new();
+    loop {
+        let Frame::Json(frame) = client.next_frame().await else { panic!("a binary frame came before the commit: {frames:?}") };
+        let done = frame["t"] == "commit";
+        frames.push(frame);
+        if done {
+            return frames;
+        }
+    }
+}
+
+/// I2 (spec 12.3): an open is pending work of the connection. While its load waits at a gate, `ping` is answered and a
+/// commit of a subscription arrives; after the release the `state_reply` comes.
+#[tokio::test]
+async fn a_load_does_not_hold_the_connection() {
+    let server = start(SCHEMA).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = DocumentId::from(document_of("d1"));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/shared", "where": null})).await;
+    assert!(matches!(client.next_frame().await, Frame::Json(_)), "the answer of the sub");
+    let gate = server.hub.rooms().hold_next_load();
+    client.send_yjs(&state_request(document.as_str())).await;
+    server.hub.rooms().until("the load waits at the gate", |rooms| rooms.state(&document) == Some(RoomState::Loading)).await;
+    probe(&mut client).await;
+    insert(&server, "shared", &["s1"], "alice");
+    let frames = commit_frames(&mut client).await;
+    assert!(frames.len() >= 2, "a change and its commit: {frames:?}");
+    assert_eq!(server.hub.rooms().state(&document), Some(RoomState::Loading), "the load still waits");
+    gate.release();
+    assert_eq!(client.next_binary().await.kind, FrameKind::StateReply);
+}
+
+/// I2: the frames of a document whose open runs wait, at most `RATE_BURST` (4 here); one more is `rate_limited`. The
+/// frames that waited run after the `state_reply`, in order.
+#[tokio::test]
+async fn the_frames_that_wait_for_an_open_are_bounded() {
+    let limits = Limits { rate_burst: 4, ..Limits::default() };
+    let server = start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = DocumentId::from(document_of("d1"));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let gate = server.hub.rooms().hold_next_load();
+    client.send_yjs(&state_request(document.as_str())).await;
+    server.hub.rooms().until("the load waits at the gate", |rooms| rooms.state(&document) == Some(RoomState::Loading)).await;
+    // Three awareness frames (dropped after the open: Task 11) and a `close`: four frames wait, none is refused.
+    for _ in 0..3 {
+        client.send_yjs(&frame(FrameKind::Awareness, document.as_str(), 0, vec![0])).await;
+    }
+    client.send_yjs(&frame(FrameKind::Close, document.as_str(), 0, Vec::new())).await;
+    probe(&mut client).await;
+    client.send_yjs(&frame(FrameKind::Awareness, document.as_str(), 9, vec![0])).await;
+    let refused = client.next_binary().await;
+    assert_eq!((code_of(&refused, FrameKind::Error), refused.seq), ("rate_limited".to_string(), 9));
+    gate.release();
+    assert_eq!(client.next_binary().await.kind, FrameKind::StateReply);
+    // The `close` that waited ran after the reply: the room is idle.
+    server.hub.rooms().until("the room is idle", |rooms| matches!(rooms.state(&document), Some(RoomState::Idle { .. }))).await;
+    probe(&mut client).await;
+}
+
+/// A connection that ends while its open waits for the load: the load goes on, and the loaded room, which no open holds
+/// any more, is idle (it parks in time and does not hold a place of `yjs.maxOpenDocuments` for ever).
+#[tokio::test]
+async fn a_room_whose_opens_went_away_during_the_load_is_idle() {
+    let server = start(SCHEMA).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = DocumentId::from(document_of("d1"));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let gate = server.hub.rooms().hold_next_load();
+    client.send_yjs(&state_request(document.as_str())).await;
+    server.hub.rooms().until("the load waits at the gate", |rooms| rooms.state(&document) == Some(RoomState::Loading)).await;
+    drop(client);
+    let gone = |rooms: &Rooms| rooms.room(&document).is_some_and(|room| room.openers() == 0);
+    server.hub.rooms().until("the open went away with its connection", gone).await;
+    gate.release();
+    server.hub.rooms().until("the loaded room is idle", |rooms| matches!(rooms.state(&document), Some(RoomState::Idle { .. }))).await;
+}
+
+/// I3 (ruling 42): a binary `state_request` of an impersonation connection runs the actor check first. An actor that may
+/// no longer act gets the refusal with the id `y:<ULID>` and the close 4003, and no room is made; the twin's actor
+/// opens.
+#[tokio::test]
+async fn an_impersonation_open_whose_actor_ended_is_refused() {
+    use ferrobase_sync::{auth::SessionKind, test_support::TestAuthenticator};
+    let server = start(SCHEMA).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let alice = test_id("alice");
+    let good = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, "good");
+    let gone = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, "gone");
+    server.authenticator.mark_session(&good);
+    server.authenticator.mark_session(&gone);
+    let (mut twin, _) = Client::connect_with_token(server.port, &good).await;
+    let (mut client, _) = Client::connect_with_token(server.port, &gone).await;
+    server.authenticator.end_actor(&gone);
+    let document = document_of("d1");
+    client.send_yjs(&state_request(&document)).await;
+    let Frame::Json(answer) = client.next_frame().await else { panic!("a JSON refusal") };
+    assert_eq!((answer["code"].as_str(), answer["id"].clone()), (Some("session_ended"), json!(format!("y:{document}"))), "{answer}");
+    assert_eq!(client.next_or_close().await.err(), Some(Some(4003)), "the connection closes");
+    assert_eq!(server.hub.rooms().count(), 0, "no room is made");
+    assert_eq!(open(&mut twin, &document).await.kind, FrameKind::StateReply);
+}
+
+/// M3 (spec 11.1): a document that is poisoned at an encode breaks its room: each connection in it gets `closed`
+/// `storage` and no longer has the document open; the next open loads again.
+#[tokio::test]
+async fn a_poisoned_room_closes_its_connections() {
+    let server = start(SCHEMA).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut first = Client::connect(server.port, &test_id("alice")).await;
+    let mut second = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(open(&mut first, &document).await.kind, FrameKind::StateReply);
+    server.hub.rooms().poison_next_encode();
+    assert_eq!(code_of(&open(&mut second, &document).await, FrameKind::Close), "storage");
+    assert_eq!(code_of(&first.next_binary().await, FrameKind::Close), "storage");
+    assert_eq!(server.hub.rooms().state(&DocumentId::from(document.as_str())), None);
+    // The first connection forgot the document: its `close` is for a document that it has not opened.
+    first.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+    let Frame::Json(answer) = first.next_frame().await else { panic!("a JSON error") };
+    assert_eq!(answer["code"], "invalid_message", "{answer}");
+    // The twin: the next open loads again.
+    assert_eq!(open(&mut first, &document).await.kind, FrameKind::StateReply);
+}
+
+/// M5 (ruling 9): a room takes the database id of its load. After a new id (the data-step path) while the hub runs, a
+/// room that loads now has the new server id, and a room that was loaded before keeps the old one.
+#[tokio::test]
+async fn a_room_keeps_the_server_id_of_its_load() {
+    let server = start(SCHEMA).await;
+    insert(&server, "docs", &["a", "b"], "alice");
+    let (a, b) = (DocumentId::from(document_of("a")), DocumentId::from(document_of("b")));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(open(&mut client, a.as_str()).await.kind, FrameKind::StateReply);
+    let old_id = server.database.database_id().unwrap();
+    server.database.with_writer(|conn| ferrobase_data::replace_database_id(conn).map(|_| ())).unwrap().unwrap();
+    let new_id = server.database.database_id().unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(open(&mut client, b.as_str()).await.kind, FrameKind::StateReply);
+    assert_eq!(server.hub.rooms().server_id(&b), Some(server_client_id(new_id)), "b loaded after the change");
+    assert_eq!(server.hub.rooms().server_id(&a), Some(server_client_id(old_id)), "a keeps the id of its load");
 }

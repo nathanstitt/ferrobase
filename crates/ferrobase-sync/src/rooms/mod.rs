@@ -103,6 +103,12 @@ pub struct Rooms {
     /// The loads that fail before they read (a test hook: `fail_next_loads`).
     #[cfg(feature = "test-support")]
     failing_loads: std::sync::atomic::AtomicUsize,
+    /// The gate that the next load waits at before it reads (a test hook: `hold_next_load`).
+    #[cfg(feature = "test-support")]
+    held_load: Mutex<Option<LoadGate>>,
+    /// The next encode of a `state_reply` acts as on a poisoned document (a test hook: `poison_next_encode`).
+    #[cfg(feature = "test-support")]
+    poisoned_encode: std::sync::atomic::AtomicBool,
     /// Woken at each change of the state of a room, for `until`.
     #[cfg(feature = "test-support")]
     changed: Arc<tokio::sync::Notify>,
@@ -130,6 +136,10 @@ impl Rooms {
             clock: RwLock::new(Arc::new(SystemClock)),
             #[cfg(feature = "test-support")]
             failing_loads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            held_load: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            poisoned_encode: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             changed: Arc::default(),
         }
@@ -283,6 +293,7 @@ impl Rooms {
             inner.openers = inner.openers.saturating_sub(1);
         }
         self.idle_if_unused(room);
+        self.notify_changed();
     }
 
     /// A room whose load failed leaves the table, so that the next open makes a new room and loads again.
@@ -293,6 +304,26 @@ impl Rooms {
         }
         drop(table);
         self.notify_changed();
+    }
+
+    /// A room whose document is poisoned (ruling 27) is never used again: it is `Broken` and leaves the table, and each
+    /// connection in it gets `closed` `storage` and no longer counts the document among its open documents (spec 11.1).
+    /// The next open makes a new room and loads again.
+    pub(crate) fn break_room(&self, room: &Arc<Room>) {
+        room.end_load(Err(OpenRefusal::Storage));
+        let conns: Vec<RoomConn> = room.lock().conns.drain().map(|(_, conn)| conn).collect();
+        for conn in &conns {
+            self.unreserve(conn.id, room.document());
+        }
+        self.drop_broken(room);
+        let Some(document) = crate::yjs_wire::ulid_bytes(room.document()) else { return };
+        let refusal = OpenRefusal::Storage;
+        let closed = socket::coded(crate::yjs_wire::FrameKind::Close, document, 0, refusal.code(), refusal.message());
+        for conn in conns {
+            // A full queue of the connection loses this frame (the queue holds `commitBuffer` frames, and a client that
+            // reads none of them is a slow client); the room no longer holds the connection either way.
+            let _ = conn.out.try_send(closed.clone());
+        }
     }
 
     /// Counts `document` among the open documents of `conn_id`: `true` when it is new, `false` when the connection had it
@@ -329,30 +360,19 @@ impl Rooms {
 
     /// A loaded room with no connection and no open in progress becomes idle, and its park task starts.
     fn idle_if_unused(&self, room: &Arc<Room>) {
-        let since = self.now();
-        let mut inner = room.lock();
-        if inner.state != RoomState::Open || !inner.conns.is_empty() || inner.openers > 0 {
-            return;
-        }
-        inner.state = RoomState::Idle { since };
-        if let Some(park) = inner.park.take() {
-            park.abort();
-        }
-        let at_ms = since.saturating_add(self.limits.park_after);
-        let at_ms = i64::try_from(at_ms.as_millis()).unwrap_or(i64::MAX);
-        let wait = self.clock().sleep_until(at_ms);
-        let (table, weak) = (Arc::downgrade(&self.table), Arc::downgrade(room));
-        #[cfg(feature = "test-support")]
-        let changed = self.changed.clone();
-        let task = ferrobase_spawn::spawn(async move {
-            wait.await;
-            park_if_idle(&table, &weak, since);
+        self.idler().idle_if_unused(room);
+    }
+
+    /// What a task needs to make a room idle without the rooms: the load task, whose opens can all go away while it
+    /// runs.
+    pub(crate) fn idler(&self) -> Idler {
+        Idler {
+            table: Arc::downgrade(&self.table),
+            clock: self.clock(),
+            park_after: self.limits.park_after,
             #[cfg(feature = "test-support")]
-            changed.notify_waiters();
-        });
-        inner.park = Some(task.abort_handle());
-        drop(inner);
-        self.notify_changed();
+            changed: self.changed.clone(),
+        }
     }
 
     /// Wakes the waits of `until`.
@@ -379,6 +399,34 @@ impl Rooms {
         self.failing_loads.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
     }
 
+    /// The next load waits at the gate that this gives, before it reads the store, until [`LoadGate::release`] (a test
+    /// hook: an event, not a time).
+    #[cfg(feature = "test-support")]
+    pub fn hold_next_load(&self) -> LoadGate {
+        let gate = LoadGate(Arc::new(tokio::sync::Semaphore::new(0)));
+        *self.held_load.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate.clone());
+        gate
+    }
+
+    /// The next encode of a `state_reply` fails as the encode of a poisoned document does (a test hook: an engine panic
+    /// cannot be made from a test).
+    #[cfg(feature = "test-support")]
+    pub fn poison_next_encode(&self) {
+        self.poisoned_encode.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True once after `poison_next_encode`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_poisoned_encode(&self) -> bool {
+        self.poisoned_encode.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The gate of `hold_next_load`, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_held_load(&self) -> Option<LoadGate> {
+        self.held_load.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
     /// Waits until `done` is true for the rooms. It is checked again at each change of the state of a room: an event,
     /// not a time.
     ///
@@ -402,6 +450,65 @@ impl Rooms {
         if tokio::time::timeout(crate::test_support::HANG_GUARD, wait).await.is_err() {
             panic!("`{what}` did not happen within the hang guard");
         }
+    }
+}
+
+/// A gate that a load waits at (a test hook of [`Rooms::hold_next_load`]).
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct LoadGate(Arc<tokio::sync::Semaphore>);
+
+#[cfg(feature = "test-support")]
+impl LoadGate {
+    /// Lets the load go on.
+    pub fn release(&self) {
+        self.0.add_permits(1);
+    }
+
+    /// Waits until the gate is released.
+    pub(crate) async fn wait(&self) {
+        // The semaphore is never closed: an error cannot come, and the wait ends with the release.
+        let _ = self.0.acquire().await;
+    }
+}
+
+/// The parts of [`Rooms`] that make a room idle and start its park task.
+pub(crate) struct Idler {
+    table: Weak<Mutex<Table>>,
+    clock: Arc<dyn Clock>,
+    park_after: Duration,
+    #[cfg(feature = "test-support")]
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Idler {
+    /// A loaded room with no connection and no open in progress becomes idle, and its park task starts.
+    pub(crate) fn idle_if_unused(&self, room: &Arc<Room>) {
+        let since = time_of(self.clock.as_ref());
+        let mut inner = room.lock();
+        if inner.state != RoomState::Open || !inner.conns.is_empty() || inner.openers > 0 {
+            return;
+        }
+        inner.state = RoomState::Idle { since };
+        if let Some(park) = inner.park.take() {
+            park.abort();
+        }
+        let at_ms = since.saturating_add(self.park_after);
+        let at_ms = i64::try_from(at_ms.as_millis()).unwrap_or(i64::MAX);
+        let wait = self.clock.sleep_until(at_ms);
+        let (table, weak) = (self.table.clone(), Arc::downgrade(room));
+        #[cfg(feature = "test-support")]
+        let changed = self.changed.clone();
+        let task = ferrobase_spawn::spawn(async move {
+            wait.await;
+            park_if_idle(&table, &weak, since);
+            #[cfg(feature = "test-support")]
+            changed.notify_waiters();
+        });
+        inner.park = Some(task.abort_handle());
+        drop(inner);
+        #[cfg(feature = "test-support")]
+        self.changed.notify_waiters();
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::yjs::{DocTarget, DocumentId};
+use ferrobase_data::yjs::DocumentId;
 use ferrobase_yjs::YDoc;
 use tokio::sync::watch;
 
@@ -35,8 +35,6 @@ pub enum RoomState {
 pub(crate) struct Opened {
     /// The document, with the server client id of the load.
     pub(crate) doc: YDoc,
-    /// The field of the row that holds the document.
-    pub(crate) target: DocTarget,
     /// The document sequence of the load.
     pub(crate) seq: u64,
     /// `server_client_id(Database::database_id())`, read in the load (ruling 9).
@@ -105,6 +103,12 @@ impl Room {
     #[must_use]
     pub fn connections(&self) -> usize {
         self.lock().conns.len()
+    }
+
+    /// The opens of the room that run now. A test and diagnostic reading.
+    #[must_use]
+    pub fn openers(&self) -> usize {
+        self.lock().openers
     }
 
     /// Ends the load: the room is `Open` with `opened`, or `Broken` with `failure` (also a loaded room whose document is
