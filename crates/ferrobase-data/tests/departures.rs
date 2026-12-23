@@ -69,7 +69,7 @@ fn row(fields: &[(&str, Value)]) -> Row {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "departures".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("departures".into(), None)
 }
 
 fn watch(collection: &str, column: &str, retention: Duration) -> Watch {

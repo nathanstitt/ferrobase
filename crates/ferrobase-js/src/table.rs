@@ -362,6 +362,7 @@ impl Registrations {
             }
         }
         table.check_cron_jobs()?;
+        table.check_audit(schema)?;
         table.check_channel_rules()?;
         if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
             return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
@@ -389,6 +390,27 @@ impl Registrations {
                     &registration.position,
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// The entries of the registry `ferrobase.audit`, checked against `schema` (the merged schema of the bundle, with the
+    /// declared audit set of the Rust packages), in the order of the calls (design of the audit log, section 3.3). The
+    /// value check of the registry saw their shape only: it has no schema and no package.
+    fn check_audit(&self, schema: &Schema) -> Result<(), LoadError> {
+        let Some(entries) = self.registries.get(crate::audit::AUDIT_REGISTRY) else { return Ok(()) };
+        let mut set = schema.audit().declared();
+        for entry in entries {
+            let position = self.all.get(entry.index).map_or_default(|registration| registration.position.clone());
+            let refused = |reason: String| {
+                let message =
+                    format!("registries.provide: the entry of the registry `{}` is refused: {reason}", crate::audit::AUDIT_REGISTRY);
+                refuse_with(ferrobase_data::AUDIT_REGISTRATION, message, &position)
+            };
+            let Some(registration) = entry.value.as_ref().and_then(|value| crate::audit::registration_of(&entry.package, value)) else {
+                return Err(refused("the value is not an entry of the registry".to_string()));
+            };
+            set.add(schema, &registration, true).map_err(|error| refused(error.reason))?;
         }
         Ok(())
     }

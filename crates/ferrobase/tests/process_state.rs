@@ -113,6 +113,18 @@ const ALLOWED: &[Allowed] = &[
         reason: "The worker is a separate process for one conversion that then exits; no org shares it.",
     },
     Allowed {
+        path: "crates/ferrobase-data/src/audit.rs",
+        item: "PASSES",
+        class: Class::Nature,
+        reason: "A thread local count of the audit passes that the core holds around its own statements: it holds no org data and ends with the statement.",
+    },
+    Allowed {
+        path: "crates/ferrobase-data/src/audit.rs",
+        item: "REFUSED",
+        class: Class::Nature,
+        reason: "A thread local flag of a refused write of the audit log, cleared when a write transaction begins: it holds no org data.",
+    },
+    Allowed {
         path: "crates/ferrobase-data/src/authorizer.rs",
         item: "STATEMENT_LAYERS",
         class: Class::Nature,
