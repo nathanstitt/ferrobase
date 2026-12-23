@@ -1,6 +1,7 @@
 //! The actor of an audit row on the auth paths (design `docs/specs/2026-12-22-audit-core-design.md`, section 4.3): a
 //! write of an impersonation session records the target user, and the real actor stays in the mark of the same commit;
-//! an op of the control socket records `cli`; the same op of a superuser (an admin op, `Actor::User`) records `system`.
+//! an op of the control socket records `cli`; the same op of a superuser (an admin op, `Actor::User`) records `system`;
+//! the delete of a user changes no audit row of that user.
 //!
 //! Test rules: no sleep, no time bound. The server's clock is a `TestClock`.
 use ferrobase_auth::{
@@ -132,4 +133,92 @@ async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_s
         .map(|(_, _, _, record, kind, actor)| (record, kind, actor))
         .collect();
     assert_eq!(deletes, [(test_id("o1"), "cli".to_string(), None), (test_id("o2"), "system".to_string(), None)]);
+}
+
+/// Each column of each audit row, in commit order: a change of any of them shows.
+type FullRow = (String, i64, i64, i64, String, String, String, Option<String>, String, Option<String>, String);
+
+fn full_rows(auth: &TestAuth) -> Vec<FullRow> {
+    auth.database()
+        .auth_read(|conn| {
+            conn.prepare(
+                "SELECT id, _seq, _version, at, op, collection, record, parent, actor_kind, actor, changes FROM audit ORDER BY _seq, id",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })?
+            .collect()
+        })
+        .expect("the audit rows")
+}
+
+/// AU3 (plan Task 9): alice updates a note, then a superuser deletes alice. The delete is the state "deleted" (spec 6a):
+/// it changes no audit row, so each row of alice keeps `actor = alice` and `actor_kind = user`, and the `users` row of
+/// alice stays with its name, so a client can show who wrote. (A deleted user cannot be the actor of a later write:
+/// `data/tests/audit.rs`.)
+#[tokio::test]
+async fn the_delete_of_a_user_keeps_the_actor_of_the_audit_rows() {
+    let auth = TestAuth::start(patch()).await;
+    let alice = auth.make_user("member").await;
+    let root = auth.make_superuser().await;
+    let set: Row = [("name".to_string(), DataValue::Text("Alice".into()))].into_iter().collect();
+    let named = Op::Update { collection: CollectionName::parse("users").expect("an address"), id: alice.id.clone().into(), set };
+    let database = auth.database().clone();
+    ferrobase_spawn::spawn_blocking(move || database.system_write(vec![named], |_| Ok(())))
+        .await
+        .expect("the write ends")
+        .expect("the name");
+    let signed = auth.sign_in(&alice).await;
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let insert = json!({"op": "insert", "collection": "demo/notes", "row": {"id": test_id("n1"), "title": "one"}});
+    let update = json!({"op": "update", "collection": "demo/notes", "id": test_id("n1"), "set": {"title": "two"}});
+    for (id, op) in [("w1", insert), ("w2", update)] {
+        let result = client.write(id, json!([op])).await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    drop(client);
+    let before = full_rows(&auth);
+    let actors: Vec<(String, String, Option<String>)> =
+        before.iter().map(|(_, _, _, _, op, _, _, _, kind, actor, _)| (op.clone(), kind.clone(), actor.clone())).collect();
+    let by_alice = |op: &str| (op.to_string(), "user".to_string(), Some(alice.id.clone()));
+    assert_eq!(actors, [by_alice("create"), by_alice("update")], "alice wrote both rows");
+    let user_row = |auth: &TestAuth, id: String| -> Option<(String, bool)> {
+        auth.database()
+            .auth_read(move |conn| {
+                use rusqlite::OptionalExtension as _;
+                conn.query_row("SELECT name, deleted FROM users WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+            })
+            .expect("the read of users")
+    };
+    assert_eq!(user_row(&auth, alice.id.clone()), Some(("Alice".to_string(), false)), "alice is not deleted yet");
+
+    let superuser = Actor::User {
+        id: root.id.clone().into(),
+        session: auth.sign_in(&root).await.session,
+        superuser: true,
+        role: "member".into(),
+        api_token: false,
+    };
+    let (service, id) = (auth.auth().clone(), alice.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ops::user_delete(&service, &superuser, &id)).await.expect("the op ends").expect("the delete");
+
+    assert_eq!(full_rows(&auth), before, "the delete of alice changes no audit row and adds none");
+    assert_eq!(
+        user_row(&auth, alice.id.clone()),
+        Some(("Alice".to_string(), true)),
+        "the users row of alice stays, deleted, with its name"
+    );
 }
