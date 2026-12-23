@@ -99,9 +99,14 @@ fn server(code: &str) -> Server {
 
 /// A server of `code` (after the prelude of this file) over a database on a `TestClock`, with `key` attached.
 fn server_with(code: &str, key: Option<Arc<dyn TokenKey>>) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{code}")), key, settings())
+}
+
+/// A server of `bundle` with the pool settings `settings` over a database on a `TestClock`, with `key` attached.
+fn server_of(bundle: ferrobase_js::Bundle, key: Option<Arc<dyn TokenKey>>, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -965,6 +970,8 @@ struct RecordingSessions {
     mails: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
     failed: std::sync::atomic::AtomicUsize,
     proof_checks: std::sync::atomic::AtomicUsize,
+    /// The starts that reached the service.
+    starts: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingSessions {
@@ -1001,11 +1008,13 @@ impl AppSessions for RecordingSessions {
     }
 
     fn start_check(&self, _reason: &str, _ttl_ms: Option<i64>) -> Result<(), SessionsRefusal> {
-        Err(unavailable())
+        Ok(())
     }
 
+    /// Each start passes, with the session `s<n>`.
     fn start(&self, _request: StartRequest) -> SessionsFuture {
-        Box::pin(std::future::ready(Err(unavailable())))
+        let n = self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(json!({ "session": { "id": format!("s{n}") } }))))
     }
 
     fn end_started(&self, _session: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -1206,4 +1215,42 @@ fn a_redeem_in_a_route_checks_class_t_and_counts_only_a_failed_proof() {
     let job = server.run("redeem", &json!({ "id": proof["id"], "code": "000000", "purpose": "signin" }));
     assert_eq!(job, "invalid_code");
     assert_eq!(count(&sessions.failed), 1, "a job is not a route call: it counts nothing");
+}
+
+/// R11: an `after` run and a job have no `ctx.auth`; a `ctx.auth` that a route call kept in a module variable is
+/// `unavailable_here` there (one shared thread that keeps an idle runtime, so the next call can find the variable). The
+/// twin: the route call itself starts. Only that start reaches the service.
+#[test]
+fn start_is_refused_in_an_after_run_and_a_job() {
+    let code = r"
+        let kept = null
+        const attempt = async (auth) => {
+            try { await auth.sessions.start('u1', { reason: 'r' }); return 'started' } catch (error) { return error.code }
+        }
+        const seen = async (ctx) => `${typeof ctx.auth}:${kept === null ? 'none' : await attempt(kept)}`
+        routes.get('/keep', async (_request, ctx) => {
+            kept = ctx.auth
+            await ctx.admin.db.create('notes/notes', { title: 'kept' })
+            return Response.json('kept')
+        }, { public: true })
+        routes.get('/start', async (_request, ctx) => Response.json(await attempt(ctx.auth)), { public: true })
+        hooks.after('notes/notes', 'create', async (ctx) => { __test.mark(`after:${await seen(ctx)}`) })
+        jobs.define('job', async (ctx) => seen(ctx))
+    ";
+    let mut bundle = bundle(&format!("{PRELUDE}{code}"));
+    let notes = PackageName::parse("notes").unwrap();
+    let mut grants = bundle.grants.of(&notes).cloned().unwrap_or_default();
+    grants.sessions = Some(ferrobase_data::grants::SessionsGrant { start: vec!["guest".to_string()], create: None, demo: None });
+    bundle.grants.set(notes, grants);
+    let server = server_of(bundle, Some(Arc::new(FixedKey)), PoolSettings { idle_runtimes: 1, ..shared_settings(1, 1) });
+    let sessions = Arc::new(RecordingSessions::default());
+    server.pool.attach_sessions(sessions.clone());
+    assert_eq!(server.body(server.route(server.request("GET", "/keep"))), "kept");
+    server.pool.wait_for_requests_containing_for_tests("mark:after:", 1);
+    let after: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|seen| seen.starts_with("mark:after:")).collect();
+    assert_eq!(after, vec!["mark:after:undefined:unavailable_here".to_string()], "an after run");
+    assert_eq!(server.run("job", &json!({})), "undefined:unavailable_here", "a job");
+    assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 0, "no start reached the service");
+    assert_eq!(server.body(server.route(server.request("GET", "/start"))), "started", "the twin: a route call");
+    assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

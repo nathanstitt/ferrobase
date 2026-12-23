@@ -478,6 +478,18 @@ async fn one_start_per_call() {
     assert_eq!(scene.package_rows(&user.id), [(id, None)], "one live session");
 }
 
+/// A start that is refused writes no row and gives the slot back: a second start in the same call passes.
+#[tokio::test]
+async fn a_refused_start_gives_the_slot_back() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let answer = scene.call("POST", "/start-retry", &body).await;
+    assert_eq!(answer["ok"]["first"], "not_found", "{answer}");
+    let id = answer["ok"]["second"]["session"]["id"].as_str().unwrap_or_else(|| panic!("a session: {answer}")).to_string();
+    assert_eq!(scene.package_rows(&user.id), [(id, None)], "one live session");
+}
+
 /// R11: `ctx.auth.sessions.start` is `unavailable_here` in an rpc call, inside a transaction of `ctx.admin.db`, and
 /// in the body of a stream route after the head went out. None of them writes a session. The twin: the same proof in a
 /// plain route starts (`one_start_per_call`).

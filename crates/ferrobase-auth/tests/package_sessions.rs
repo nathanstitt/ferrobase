@@ -203,6 +203,22 @@ async fn a_package_socket_renews_by_the_token_frame() {
     assert_eq!((caller.kind, caller.session.as_str()), (ferrobase_sync::auth::SessionKind::Package, answer.session.id.as_str()));
 }
 
+/// The `token` frame of a package session with a 5-minute ttl gives an access token that ends with the session, not
+/// after the 600 seconds of `accessTokenSeconds`.
+#[tokio::test]
+async fn a_socket_token_ends_with_a_short_session() {
+    let auth = TestAuth::start(start_settings()).await;
+    let user = auth.make_user("guest").await;
+    let now = auth.clock().now_ms();
+    let answer = StartCall { ttl_ms: Some(300_000), ..StartCall::proved(&user) }.on(&auth).await.expect("5 minutes");
+    let (mut client, ready) = auth.socket(&answer.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    auth.clock().advance(std::time::Duration::from_secs(60));
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    let renewed = client.next().await;
+    assert_eq!(renewed["expiresAt"].as_i64(), Some(now + 300_000), "{renewed}");
+}
+
 /// The column `limited`: R4, R6 and R9 for both limited kinds, R3 for a package session only.
 #[test]
 fn limited_kinds_column() {
@@ -882,21 +898,23 @@ fn start_settings() -> SettingsPatch {
 }
 
 /// R13: one user breaks each check at once; each step removes one cause, in the order of R13, and the next refusal comes:
-/// `not_found` (deleted: a twin, because a delete cannot be undone), `user_disabled`, `invalid_target` (superuser; the manager role `admin`; the role `member`
-/// that is not in `start`), `proof_required` (no proof and no marker; the marker of another package; the marker with a
-/// grant with no `demo`), `mfa_enrolled`, `mfa_required`, `insecure_transport` (a browser on a plain-http public URL);
-/// then the start passes. No refusal writes a session row.
+/// `not_found` (deleted: a twin, because a delete cannot be undone), `user_disabled`, `invalid_target` (a superuser
+/// with the role `guest`, which is in `start`; the manager role `admin` also when `start` has it; the role `member` that
+/// is not in `start`), `proof_required` (no proof and no marker; the marker of another package; the marker with a grant
+/// with no `demo`), `mfa_enrolled`, `mfa_required`, `insecure_transport`. Each call is a browser request on a plain-http
+/// public URL until the `insecure_transport` step, so that check is the last one; then a native start passes. No refusal
+/// writes a session row.
 #[tokio::test]
 async fn start_refusals_in_order() {
     let auth = TestAuth::start(start_settings()).await;
     // Another superuser, so that the target can stop being one.
     auth.make_superuser().await;
-    let new = || NewTestUser { role: "admin".to_string(), superuser: true, disabled: true, ..NewTestUser::default() };
+    let new = || NewTestUser { role: "guest".to_string(), superuser: true, disabled: true, ..NewTestUser::default() };
     // A delete cannot be undone, so the first step is a twin of the target with each cause and the delete.
     let deleted = auth.make_user_with(new()).await;
     auth.enrol_totp(&deleted.id).await;
     exec(&auth, "UPDATE users SET deleted = 1 WHERE id = ?1", &deleted.id);
-    let error = StartCall::proved(&deleted).on(&auth).await.expect_err("deleted");
+    let error = StartCall { browser: true, ..StartCall::proved(&deleted) }.on(&auth).await.expect_err("deleted");
     assert_eq!((error.code, error.status), ("not_found", 404), "deleted");
     assert!(package_rows(&auth, &deleted.id).is_empty(), "deleted: no session row");
     let target = auth.make_user_with(new()).await;
@@ -912,12 +930,15 @@ async fn start_refusals_in_order() {
             (error.code, error.status)
         }
     };
-    let proved = || StartCall::proved(&target);
-    let bare = || StartCall::bare(&id);
+    // A browser request until the `insecure_transport` step.
+    let proved = || StartCall { browser: true, ..StartCall::proved(&target) };
+    let bare = || StartCall { browser: true, ..StartCall::bare(&id) };
     assert_eq!(refused(proved(), "disabled").await, ("user_disabled", 403));
     exec(&auth, "UPDATE users SET disabled = 0 WHERE id = ?1", &id);
-    assert_eq!(refused(proved(), "a superuser").await, ("invalid_target", 422));
-    exec(&auth, "UPDATE users SET superuser = 0 WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "a superuser of the role guest").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET superuser = 0, role = 'admin' WHERE id = ?1", &id);
+    let with_admin = StartCall { grant: SessionsGrant { start: vec!["guest".into(), "admin".into()], ..start_grant() }, ..proved() };
+    assert_eq!(refused(with_admin, "the manager role admin, in start").await, ("invalid_target", 422));
     assert_eq!(refused(proved(), "the manager role admin").await, ("invalid_target", 422));
     exec(&auth, "UPDATE users SET role = 'member' WHERE id = ?1", &id);
     assert_eq!(refused(proved(), "a role not in start").await, ("invalid_target", 422));
@@ -932,9 +953,8 @@ async fn start_refusals_in_order() {
     exec(&auth, "DELETE FROM _totp WHERE user = ?1", &id);
     assert_eq!(refused(bare(), "requireMfa").await, ("mfa_required", 403));
     exec(&auth, "DELETE FROM _settings WHERE key = 'requireMfa'", "");
-    let browser = StartCall { browser: true, ..bare() };
-    assert_eq!(refused(browser, "a browser on plain http").await, ("insecure_transport", 403));
-    let started = bare().on(&auth).await.expect("the start passes");
+    assert_eq!(refused(bare(), "a browser on plain http").await, ("insecure_transport", 403));
+    let started = StartCall::bare(&id).on(&auth).await.expect("a native start passes");
     assert_eq!(package_rows(&auth, &id), [(started.session.id.clone(), None)], "one live row");
     assert_eq!(row(&auth, &started.session.id).1, "demo", "a demo start");
 }
@@ -1011,6 +1031,14 @@ async fn ttl_bounds() {
     let now = auth.clock().now_ms();
     let short = StartCall { ttl_ms: Some(300_000), ..StartCall::proved(&user) }.on(&auth).await.expect("5 minutes");
     assert_eq!(expires_at(&auth, &short.session.id), now + 300_000);
+    // The access token (600 s by default) does not outlive the session, also after a refresh.
+    assert_eq!(short.expires_at, now + 300_000, "the access token of the start");
+    auth.clock().advance(std::time::Duration::from_secs(60));
+    let token = short.refresh_token.clone().expect("a refresh token");
+    let refreshed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": token})).await;
+    assert_eq!(refreshed.status, 200, "{refreshed:?}");
+    assert_eq!(refreshed.json()["expiresAt"].as_i64(), Some(now + 300_000), "the access token of a refresh");
+    let now = auth.clock().now_ms();
     let longest = StartCall { ttl_ms: Some(max), ..StartCall::proved(&user) }.on(&auth).await.expect("sessionMaxDays");
     assert_eq!(expires_at(&auth, &longest.session.id), now + max);
     let normal = StartCall::proved(&user).on(&auth).await.expect("no ttl");

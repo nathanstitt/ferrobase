@@ -797,6 +797,13 @@ impl Auth {
         self.access_token_until(user, session, kind, now, end)
     }
 
+    /// As [`Auth::access_token_of`], but the token never outlives `session_end`, the absolute end of its session (a
+    /// package session with a short ttl), so its `expiresAt` is true.
+    pub(crate) fn access_token_within(&self, user: &str, session: &str, kind: SessionKind, now: i64, session_end: i64) -> (String, i64) {
+        let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000).min(session_end);
+        self.access_token_until(user, session, kind, now, end)
+    }
+
     /// A signed access token for `user` and `session` of `kind` that expires at `end` (milliseconds; cut to whole
     /// seconds from the second of `now`), and that expiry in milliseconds.
     pub(crate) fn access_token_until(&self, user: &str, session: &str, kind: SessionKind, now: i64, end: i64) -> (String, i64) {
@@ -856,7 +863,6 @@ impl Auth {
             let (token, exp) = self.access_token_until(new.user.as_str(), &id, new.kind, now, end);
             (token, exp, exp)
         } else {
-            let (token, exp) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
             let max_ms = package_sessions::max_session_ms(&self.settings);
             // The ttl of a package start (R14): the smaller of now + ttl and the absolute limit.
             let life = match (grant, new.package.and_then(|start| start.ttl_ms)) {
@@ -866,7 +872,9 @@ impl Auth {
                 }
                 _ => max_ms,
             };
-            (token, exp, now.saturating_add(life))
+            let end = now.saturating_add(life);
+            let (token, exp) = self.access_token_within(new.user.as_str(), &id, new.kind, now, end);
+            (token, exp, end)
         };
         // The method of a package session is its proof (decision D1), whatever the caller gave.
         let method = match grant {
@@ -1064,7 +1072,7 @@ impl Auth {
                 }
                 let generation = generation.saturating_add(1);
                 let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
-                let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
+                let (access_token, expires_at) = auth.access_token_within(&user.id, &id, kind, now, expires_at);
                 let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
                 let sealed = if grace_ms > 0 {
                     let text = Zeroizing::new(

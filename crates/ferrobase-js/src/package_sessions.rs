@@ -437,6 +437,7 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         reason: reason.clone(),
         ttl_ms,
     };
+    let package_of_call = request.package.clone();
     let work = service.start(request);
     let slot = http.clone();
     Ok(Box::pin(async move {
@@ -444,7 +445,9 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         match work.await {
             Ok(answer) => {
                 let Some(id) = answer["session"]["id"].as_str().map(str::to_string) else {
-                    // An answer with no session id: the slot stays taken, so the call starts nothing more.
+                    // A fault of the service: a session may be written that no id names, so no code can end it. The slot
+                    // stays taken (the call starts nothing more), and the fault goes to the log.
+                    tracing::error!(package = %package_of_call, "a start of server code answered no session id; the session cannot be ended");
                     return error_message("server_error", "the start answered no session");
                 };
                 match slot.finish(StartedSession { id, cookie: None }) {

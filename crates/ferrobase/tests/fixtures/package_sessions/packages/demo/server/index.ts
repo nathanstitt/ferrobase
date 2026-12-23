@@ -69,6 +69,22 @@ routes.post('/start-twice', async (request, ctx) => {
     })
 }, { public: true })
 
+// A redeem, a start of a user that does not exist (refused, so no row), then a start of `user` in the same call: the
+// code of the first and the answer of the second.
+routes.post('/start-retry', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    return answer(async () => {
+        await codes.redeem({ id, code, purpose: 'signin' })
+        let first = 'started'
+        try {
+            await ctx.auth.sessions.start('no-such-user', { reason: 'first' })
+        } catch (error) {
+            first = (error as { code?: string }).code ?? 'no code'
+        }
+        return { first, second: await ctx.auth.sessions.start(user, { reason: 'second' }) }
+    })
+}, { public: true })
+
 // A redeem, then `ctx.auth.sessions.start` inside a transaction of `ctx.admin.db`.
 routes.post('/start-in-transaction', async (request, ctx) => {
     const { id, code, user } = await request.json()

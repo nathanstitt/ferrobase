@@ -293,7 +293,7 @@ impl Authenticator for AuthAuthenticator {
                         return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
                     }
                 };
-                let (token, expires_at) = service.access_token_of(&row.user, &id, kind, now);
+                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, now, row.expires_at);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))
             })

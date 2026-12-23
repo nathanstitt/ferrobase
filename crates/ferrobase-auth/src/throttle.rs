@@ -54,7 +54,7 @@ pub enum LimitClass {
     /// Package sessions (G10, R18 and T5): each proof-code mail, `ensure` and `start`, by client address
     /// (`auth.throttle.packageSessions` in 15 minutes); each proof-code mail by the normal-form email
     /// (`auth.throttle.packageCodesPerEmail` in `auth.throttle.windowMinutes`); each email-proof start by the target
-    /// user ([`crate::package_sessions::PACKAGE_STARTS_PER_TARGET`] in 15 minutes, counted after the commit).
+    /// user ([`crate::package_sessions::PACKAGE_STARTS_PER_TARGET`] in 15 minutes, counted just before the insert).
     K,
 }
 
@@ -244,7 +244,7 @@ impl Throttle {
             ((LimitClass::K, KeyKind::Address), requests(settings.throttle_package_sessions, minutes(15))),
             ((LimitClass::K, KeyKind::Name), requests(settings.throttle_package_codes_per_email, window)),
             // The email-proof starts of one target user (decision D3). A check does not count: the start counts with
-            // `fail` after its commit, so a refused start uses none of the target's budget.
+            // `fail` in its write just before the insert, so a refused start uses none of the target's budget.
             ((LimitClass::K, KeyKind::User), failures(crate::package_sessions::PACKAGE_STARTS_PER_TARGET, minutes(15))),
         ]
         .into_iter()

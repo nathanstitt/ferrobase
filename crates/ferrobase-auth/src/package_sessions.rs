@@ -114,9 +114,8 @@ pub struct StartArgs<'a> {
 
 /// What the write of a start found.
 enum StartOutcome {
-    /// The session row is written: the prepared session of the proof, the user, the proof, and the sessions that the cap
-    /// ended.
-    Started(Box<Prepared>, UserView, Proof, Ended),
+    /// The session row is written: the prepared session of the proof, the user, and the sessions that the cap ended.
+    Started(Box<Prepared>, UserView, Ended),
     /// A check refused the start; nothing was written.
     Refused(AuthError),
 }
@@ -427,7 +426,7 @@ impl Auth {
     /// the role bounds of the settings now), `proof_required` (no email proof of the user's current email, and no demo
     /// start: the demo marker of the user is this package and the grant has `demo`), `mfa_enrolled` (a confirmed TOTP),
     /// `mfa_required` (`requireMfa` on), and `insecure_transport` (a browser on a plain-http public URL). Then, in the
-    /// same write: class K by the target for an email proof ([`PACKAGE_STARTS_PER_TARGET`], counted after the commit),
+    /// same write: class K by the target for an email proof ([`PACKAGE_STARTS_PER_TARGET`], counted just before the insert),
     /// the grant ceiling `maxStartsPerHour` of a demo start (by package and target, in 60 minutes), the cap
     /// `auth.packageSessions.maxPerUser` (the oldest live sessions of the user and the package end with the reason
     /// `replaced`), and the row with the event `session.package_start` (actor `package:<name>`).
@@ -472,7 +471,8 @@ impl Auth {
                     Err(error) => return Ok(StartOutcome::Refused(error)),
                 };
                 let limited = match proof {
-                    // Checked here, counted after the commit: a refused start does not count for the target.
+                    // A check that does not count: the count comes just before the insert, so a refused start does not
+                    // count for the target.
                     Proof::Email => auth.throttle.check(LimitClass::K, &ThrottleKey::User(target.clone())),
                     Proof::Demo => match grant.demo.as_ref().and_then(|demo| demo.max_starts_per_hour) {
                         Some(limit) => {
@@ -490,8 +490,12 @@ impl Auth {
                     Proof::Email => by_email,
                     Proof::Demo => by_demo,
                 };
+                if proof == Proof::Email {
+                    // Counted just before the insert: a rollback after it counts one too many, which is the safe side.
+                    auth.throttle.fail(LimitClass::K, &ThrottleKey::User(target.clone()));
+                }
                 match prepared.insert(tx)? {
-                    Started::Live(user) => Ok(StartOutcome::Started(Box::new(prepared), user, proof, ended)),
+                    Started::Live(user) => Ok(StartOutcome::Started(Box::new(prepared), user, ended)),
                     // The checks above read the same row in this write; a change here is a fault: roll back.
                     Started::Gone | Started::Disabled => {
                         Err(WriteError::Storage("the user of a package start changed in its write".into()))
@@ -501,11 +505,8 @@ impl Auth {
             .map_err(storage)?;
         match outcome {
             StartOutcome::Refused(error) => Err(error),
-            StartOutcome::Started(prepared, user, proof, ended) => {
+            StartOutcome::Started(prepared, user, ended) => {
                 self.after_end(ended);
-                if proof == Proof::Email {
-                    self.throttle.fail(LimitClass::K, &ThrottleKey::User(args.user.to_string()));
-                }
                 Ok(prepared.answer(user))
             }
         }
