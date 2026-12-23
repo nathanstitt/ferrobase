@@ -97,7 +97,7 @@ The master spec names five registries: search sources, quota, offboard, audit an
 - **Search sources.** Part 1d gives a live search of one collection, with the rules (1d spec, section 2 puts a search over many collections in sub-project 3). A client can run one search subscription for each collection. A list of the collections that join a global search is data for the client shell, so it belongs with the manifest of sub-project 4.
 - **Quota.** The core has no quota.
 - **Offboard.** Part 1c deletes and disables users. It has no successor that takes over the rows of a user. No hook covers a clean-up: auth writes `users` with system writes, which run no hook, and a user delete keeps the row in the state "deleted" (1c spec, section 6a). A later part builds a core "user deleted" event and the offboard registry (owner, 2026-12-22).
-- **Audit.** Part 1c has the auth events. The core has no audit log of records.
+- **Audit.** Part 1c has the auth events. The core had no audit log of records. Lane audit-core (2026-12-22, `docs/specs/2026-12-22-audit-core-design.md`) adds it: the registry `ferrobase.audit` and its consumer, the core collection `audit`.
 - **OAuth scopes.** The OAuth-provider role is "later" in the master spec, section 4.
 
 So part 3c builds the mechanism only, and proves it with a registry of the tests. Each product registry comes with its consumer, as one entry of the catalogue (ruling 2).
@@ -106,14 +106,17 @@ So part 3c builds the mechanism only, and proves it with a registry of the tests
 
 - A part of the core declares a registry in Rust with a `RegistryDecl`: its `name`, its `form` (`Data` or `Function`), its `cardinality` (`Many`, or `One` for each package), a check of the value (for `Data`) or of the result (for `Function`), for `Function` a time limit (at most the call limit of 3a, 10 s), and `max_entries` (1 to 64 for `Function`, 1 to 1,024 for `Data`): the most entries that one bundle gives it.
 - The catalogue is a static list in the binary (`ferrobase_js::registries::Catalogue`). Part 3c has no entry in the product build. The feature `test-support` adds the registry `test.greeters` (a `Function` registry) and `test.labels` (a `Data` registry).
+- The first core entry (lane audit-core, 2026-12-22): `ferrobase.audit` (`ferrobase_js::audit::AUDIT_DECL`), form `Data`, cardinality `Many`, `max_entries` 64 for the whole bundle. `App::catalogue` puts it before the registries of the Rust packages. A value is `{ collection, fields, parent? }` with no other member; the value check sees only that shape. The schema checks (the collection is of the package, the fields exist, no field read rule, `parent` is a required relation) run after the registrations of a load (`Registrations::check_with`), and a refused entry refuses the bundle with `audit_registration`. The design is `docs/specs/2026-12-22-audit-core-design.md`, section 3.
 - A registry name is 1 to 64 bytes of `[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)*`. The core names it by what it is, never by a package. (Ruling 42 of plan mail-2, 2026-12-21, permits capitals after the first letter of a part, for example `mailproto.beforeSend`.)
 
 ### 6.3 The JS API
 
 ```ts
 declare module 'ferrobase:server' {
-    /** The registries that the core declares. A part of the core adds each member. */
-    export interface Registries {}
+    /** The registries that the core declares. A part of the core adds each member (lane audit-core: `ferrobase.audit`). */
+    export interface Registries {
+        'ferrobase.audit': AuditDecl
+    }
 
     /**
      * Gives an implementation to a registry of the core. It works only while the entry module loads. A name that the

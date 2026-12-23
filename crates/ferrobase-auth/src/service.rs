@@ -105,6 +105,18 @@ pub enum Actor {
     },
 }
 
+impl Actor {
+    /// The actor kind of the audit rows of an op of this actor (design 4.3): `cli` for the control socket; `system` for
+    /// each other actor, also a superuser's admin op over HTTP, which writes through the same system write.
+    #[must_use]
+    pub fn audit_kind(&self) -> ferrobase_data::ActorKind {
+        match self {
+            Actor::Cli { .. } => ferrobase_data::ActorKind::Cli,
+            Actor::User { .. } | Actor::System | Actor::Package { .. } => ferrobase_data::ActorKind::System,
+        }
+    }
+}
+
 /// What a route keeps of the client of a request.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {

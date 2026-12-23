@@ -25,6 +25,8 @@
 //! separate process closes the class; the owner decides.
 
 mod after;
+pub mod audit;
+pub mod auth_events;
 mod bundle;
 mod bytes;
 mod call;

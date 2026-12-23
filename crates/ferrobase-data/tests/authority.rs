@@ -354,6 +354,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::query", Bound::User),
     ("database::Database::query_window", Bound::User),
     ("database::Database::query_ordered", Bound::User),
+    // Plan remote-cli-1, Task 2: a page of an ordered read with a start after a row, for the `records/query` route.
+    ("database::page_read::Database::query_page", Bound::User),
+    ("database::dry_run::Database::write_dry_run", Bound::User),
     ("database::Database::query_aggregate", Bound::User),
     ("database::Database::query_ids", Bound::User),
     ("database::Database::query_window_ids", Bound::User),
@@ -420,6 +423,26 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::system_write_checked",
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
+    (
+        "database::Database::system_write_as",
+        Bound::Unruled("`system_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::system_write_checked_as",
+        Bound::Unruled("`system_write_checked` whose audit rows record the actor kind that it is given (design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::install_audit",
+        Bound::Unruled("installs the registrations of the audit log on the writer (design 3): it reads and writes no row of a collection"),
+    ),
+    (
+        "database::Database::system_write_seated",
+        Bound::Unruled(
+            "`system_write_checked` with the cause of the seat check (the kind and the actor of a seat): a full-authority system write in the auth scope; no row rule, only the seat hooks",
+        ),
+    ),
+    // The seat check (TinyCld gap G62): it keeps the code source of the seat hooks; it reads and writes no row.
+    ("database::Database::attach_seat_code", Bound::NoRows),
     (
         "database::Database::guard_auth",
         Bound::Unruled("sets the guard of the auth tables on the writer and each reader: it reads no row, it can only refuse more"),
@@ -629,6 +652,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "deletes the core rows of one package (not a row of a collection) in the migration transaction of an uninstall, in the system scope; its downs drop the tables",
         ),
     ),
+    (
+        "uninstall::delete_audit_rows_on",
+        Bound::Unruled(
+            "deletes the audit rows of one collection whose table a package migration dropped or renamed (ruling 15), in the migration transaction, in the system scope: a fixed delete of `audit` rows, no row of another collection",
+        ),
+    ),
     ("uninstall::count_rows_on", Bound::Unruled("counts the cells of a table that the package owns by `dbstat`: it returns no row")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     (
@@ -690,6 +719,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "authorizer::install",
         Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
+    (
+        "audit::trim_step",
+        Bound::Unruled(
+            "one step of the retention trim of the audit log (design 6), in the `also` step of a system write: a fixed delete of old audit rows, no row of another collection",
+        ),
     ),
     ("search::indexed_tables", Bound::NoRows),
     (

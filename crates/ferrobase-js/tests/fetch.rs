@@ -139,7 +139,7 @@ impl Server {
             let old = vec![None];
             self.pool.guard(session.as_mut(), &user, "fetch-test", &ops, &old)?;
         }
-        let origin = Origin { request_id: "fetch-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("fetch-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }

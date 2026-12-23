@@ -20,7 +20,8 @@ const NOW: i64 = 1_796_860_800_000;
 const ALLOW: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 const FILE: &str = r#"{ "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] }"#;
 
-/// The private tables of the fixture, in the form of the auth crate's `_secrets`.
+/// The private tables of the fixture, in the form of the auth crate's `_secrets`, and the columns of the core collection
+/// `audit` that the uninstall reads (its delete of audit rows is tested in `audit_uninstall.rs`).
 const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_secrets" (
         "key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT NOT NULL
@@ -28,6 +29,7 @@ const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
     CREATE TABLE "_marks" ("seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL,
         "user" TEXT NOT NULL, "at" INTEGER NOT NULL) STRICT;
+    CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;
 "#;
 
 const GUARD: AuthGuard = AuthGuard {

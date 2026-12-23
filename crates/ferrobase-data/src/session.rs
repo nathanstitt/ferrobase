@@ -18,6 +18,7 @@ use crate::{
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
+    seat::SeatInput,
 };
 
 /// Where a write comes from: the request, the caller, and the depth of the hook chain (spec section 8.8).
@@ -38,6 +39,24 @@ pub struct Origin {
     /// the jobs that it enqueued). Each commit with a mark writes one row of the marks table. `None` for every other
     /// write, also a later job that the system enqueued (ruling 3 of the merge of 3a into 1c).
     pub mark: Option<CommitMark>,
+    /// The kind of the actor of a write with no caller and no named actor, which its audit rows record in `actor_kind`:
+    /// `system` (the default), `job` (a job or a cron run) or `cli` (the control socket). A write with a caller or with
+    /// `actor` is `user`; `user` here, with neither, is recorded as `system`.
+    pub kind: crate::audit::ActorKind,
+    /// The user that server code names as the actor of the write (`PackageData::with_actor`, `db.withActor`): its audit
+    /// rows record this user in place of the caller. The commit fails with `unknown_actor` unless `users` has an enabled,
+    /// not-deleted row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
+    /// write.
+    pub actor: Option<crate::names::UserId>,
+}
+
+impl Origin {
+    /// The origin of a write of `caller` (`None`: server code that acts for no user) at depth 0: no chain, no mark, the
+    /// kind `system` and no named actor.
+    #[must_use]
+    pub fn new(request_id: String, caller: Option<User>) -> Origin {
+        Origin { request_id, caller, depth: 0, chain: Vec::new(), mark: None, kind: crate::audit::ActorKind::System, actor: None }
+    }
 }
 
 /// The operation of a record write, as a hook registration names it.
@@ -82,16 +101,20 @@ pub enum HookKind {
     Before,
     /// A `beforeCommit` hook (spec section 9.3).
     BeforeCommit,
+    /// A seat hook (`hooks.beforeSeat`): it runs before an op that gives a `users` row a seat, and can only refuse
+    /// (`crate::seat`).
+    Seat,
 }
 
 impl HookKind {
-    /// The name of the kind: `guard`, `before` or `before_commit`.
+    /// The name of the kind: `guard`, `before`, `before_commit` or `seat`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             HookKind::Guard => "guard",
             HookKind::Before => "before",
             HookKind::BeforeCommit => "before_commit",
+            HookKind::Seat => "seat",
         }
     }
 }
@@ -107,6 +130,8 @@ pub struct HookTable {
     pub before_commit: Vec<(usize, CollectionName)>,
     /// The `after` hooks of each collection and operation. The write path does not run them (they run after the commit).
     pub after: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The seat hooks, in registration order (`crate::seat`): each runs before an op that gives a `users` row a seat.
+    pub seat: Vec<usize>,
 }
 
 /// One record that a transaction changed, as a `beforeCommit` hook gets it.
@@ -146,6 +171,8 @@ pub enum HookInput {
         /// One entry for each changed record.
         changes: Vec<RecordChange>,
     },
+    /// A seat hook: the kind, the row after and before the op, the actor and the counts of the live rows.
+    Seat(Box<SeatInput>),
 }
 
 /// One hook call that the writer sends to a session.
@@ -189,6 +216,8 @@ pub enum Limit {
     Guard,
     /// The guards of one batch, together.
     GuardBatch,
+    /// The seat hooks of one op, together (`crate::seat`): the duration and the CPU budget of the record limit.
+    Seat,
     /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
     /// the limits that count CPU time, so that a hook that blocks or waits still ends.
     HookWall,
@@ -196,7 +225,7 @@ pub enum Limit {
 
 impl Limit {
     /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
-    /// `hook_wall`.
+    /// `seat` or `hook_wall`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -206,6 +235,7 @@ impl Limit {
             Limit::DbTransaction => "db_transaction",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
+            Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
         }
     }
@@ -571,6 +601,18 @@ pub trait ServerCode: Send + Sync {
     /// its generation changed since. `None` (the default): this value is the server code, and the write has no check.
     fn pinned(&self) -> Option<(std::sync::Arc<dyn ServerCode>, u64)> {
         None
+    }
+
+    /// A session for the seat hooks of a write that has no session of its own (a system write, a plain
+    /// `Database::write`, a write of a Rust package with no session): the data layer asks for it before the write goes to
+    /// the writer, and only when an op of the write is an insert or update of `users` (`crate::seat`). `None` (the
+    /// default) when the server code has no seat hook.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time: a seat-granting op of the write is then refused with `seat_check_failed`.
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
     }
 }
 

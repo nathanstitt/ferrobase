@@ -316,6 +316,7 @@ async fn in_place(
     pool.attach_files(handles.files.clone());
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&handles.auth)));
     pool.attach_mail(handles.mail.clone());
+    // No read of the audit log (`attach_auth_events`): a seed has no caller, so `ctx.auth.events` has no place in it.
     pool.attach_push(handles.push.clone());
     // The same one convert service as the server: an in-place seed shares its places, as the fresh run has its own.
     pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(handles.convert.clone())));
@@ -819,7 +820,8 @@ async fn create_user_of(
                 password_hash: None,
                 invite: None,
             };
-            ops::user_create(auth, &Actor::System, create).await.map_err(|error| refusal(&error))?.user
+            // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`, `seat_check_failed`).
+            ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed).await.map_err(|error| refusal(&error))?.user
         }
         Some(found) => {
             let owner_id = found.id.clone();

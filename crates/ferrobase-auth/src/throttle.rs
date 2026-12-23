@@ -65,6 +65,9 @@ pub enum ThrottleKey {
     UnknownName([u8; 32]),
     /// The hash of a pending step.
     Pending([u8; 32]),
+    /// The id of a user: the server call `ctx.auth.events` counts in class G by the caller's user id, because server code
+    /// may not have the client address.
+    User(String),
 }
 
 impl std::fmt::Debug for ThrottleKey {
@@ -75,6 +78,7 @@ impl std::fmt::Debug for ThrottleKey {
             ThrottleKey::Name(_) => f.write_str("Name(..)"),
             ThrottleKey::UnknownName(_) => f.write_str("UnknownName(..)"),
             ThrottleKey::Pending(_) => f.write_str("Pending(..)"),
+            ThrottleKey::User(_) => f.write_str("User(..)"),
         }
     }
 }
@@ -86,6 +90,7 @@ enum KeyKind {
     Name,
     UnknownName,
     Pending,
+    User,
 }
 
 impl ThrottleKey {
@@ -95,6 +100,7 @@ impl ThrottleKey {
             ThrottleKey::Name(_) => KeyKind::Name,
             ThrottleKey::UnknownName(_) => KeyKind::UnknownName,
             ThrottleKey::Pending(_) => KeyKind::Pending,
+            ThrottleKey::User(_) => KeyKind::User,
         }
     }
 }
@@ -219,6 +225,8 @@ impl Throttle {
             ((LimitClass::P, KeyKind::Pending), failures(5, minutes(60))),
             ((LimitClass::S, KeyKind::Address), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
             ((LimitClass::G, KeyKind::Address), requests(600, minutes(5))),
+            // The server call `ctx.auth.events`: the same limit, by the caller's user id.
+            ((LimitClass::G, KeyKind::User), requests(600, minutes(5))),
             ((LimitClass::L, KeyKind::Address), requests(600, minutes(5))),
             ((LimitClass::R, KeyKind::Address), requests(3000, minutes(5))),
         ]

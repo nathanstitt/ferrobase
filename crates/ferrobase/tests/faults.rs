@@ -345,7 +345,7 @@ fn f3_a_reject_in_the_middle_of_a_batch() {
 }
 
 fn origin() -> ferrobase_data::Origin {
-    ferrobase_data::Origin { request_id: "faults".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    ferrobase_data::Origin::new("faults".to_string(), None)
 }
 
 /// Enqueues the job `work` of the fixture with the payload `spec`, outside any write.

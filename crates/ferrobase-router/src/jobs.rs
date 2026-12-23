@@ -15,10 +15,9 @@
 //! dies (ruling 40). Linux only: another system has no `/proc/<pid>/stat`, so there a killed router can leave a job.
 use std::{ffi::OsStr, io, os::fd::OwnedFd};
 
-use crate::{
-    fsat,
-    reap::{Killed, start_time},
-};
+#[cfg(target_os = "linux")]
+use crate::reap::start_time;
+use crate::{fsat, reap::Killed};
 
 /// The directory of the job pid files below `run/`.
 const JOBS_DIR: &str = "jobs";
@@ -35,6 +34,7 @@ pub(crate) enum Written {
     /// The pid file is written (on Linux), or the system keeps no pid files (another system).
     File,
     /// The job ended before its pid file: nothing is left to kill, so no file is written.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only the Linux `write` reads the start time of a job"))]
     Ended,
 }
 
