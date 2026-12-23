@@ -29,6 +29,12 @@ export interface ManifestDefinition {
     config?: Record<string, ConfigKeyDefinition>
     secrets?: Record<string, SecretKeyDefinition>
     capabilities?: { fetch?: string[]; sql?: true; listen?: string[] }
+    /**
+     * Additions to the Content Security Policy of the app HTML. `connectSrc`: at most 16 origins
+     * (`https://api.example.com`, `wss://push.example.com:8443`) that join `connect-src`. Each origin is https, wss,
+     * http or ws, a host and an optional port, with no path and no `*`. Use https and wss in production.
+     */
+    csp?: { connectSrc?: string[] }
     client?: {
         /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string

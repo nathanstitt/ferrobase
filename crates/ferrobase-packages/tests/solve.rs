@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::PackageName;
-use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
 use ferrobase_packages::npm::{NpmName, NpmRange, NpmVersion, Request};
 use ferrobase_packages::solve::{
     Asked, AvailableRust, Budget, Chosen, ChosenReason, Fixed, NpmCandidate, Solution, SolveError, SolveIndex, SolveInput, solve,
@@ -63,6 +63,7 @@ fn manifest(package: &str, at: &str, spec: &Spec<'_>) -> CompiledManifest {
         config: BTreeMap::new(),
         secrets: BTreeMap::new(),
         capabilities: Capabilities::default(),
+        csp: ManifestCsp::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
         route_memory_mb: None,

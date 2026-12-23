@@ -61,7 +61,7 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The limit of a call is 10 seconds of the held timer: only `advance` ends it.

@@ -6,12 +6,13 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    Actor,
+    Actor, Caller,
+    ops::{self, DeleteRequest},
     sessions::Which,
     test_support::{Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
-use ferrobase_data::{Clock as _, CollectionName, Op, Row, Value as DataValue, WriteError};
-use ferrobase_sync::{protocol::PROTOCOL_VERSION, test_support::Client};
+use ferrobase_data::{Clock as _, CollectionName, Op, Row, UserId, Value as DataValue, WriteError};
+use ferrobase_sync::{auth::SessionKind, protocol::PROTOCOL_VERSION, test_support::Client};
 use serde_json::json;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -218,6 +219,60 @@ async fn revoke_delete() {
         })
         .expect("the row stays");
     assert_eq!(state, (true, true));
+}
+
+/// The sign-in session `signed` of `user` as the caller of a route of server code.
+fn caller(user: &TestUser, signed: &Signed) -> Caller {
+    Caller { user: UserId::from(user.id.clone()), session: signed.session.clone(), kind: SessionKind::User, scopes: None }
+}
+
+/// Spec 29a, a self-delete (R57): A deletes the own account from session a1, which has a fresh proof. Each socket of A
+/// closes with 4003, also that of the calling session, and B's socket stays open.
+#[tokio::test]
+async fn revoke_self_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let out = scene
+        .auth
+        .http()
+        .with_bearer(&scene.a1.signed.access_token)
+        .send("DELETE", "/api/auth/me", Some("application/json"), Vec::new())
+        .await;
+    assert_eq!(out.status, 200, "{out:?}");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+}
+
+/// Spec 29a, a delete of server code (`auth.admin.remove`): a superuser deletes A as the user of a route. Each socket
+/// of A closes with 4003, and B's socket stays open.
+#[tokio::test]
+async fn revoke_server_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let root = scene.auth.make_superuser().await;
+    let signed = scene.auth.sign_in(&root).await;
+    let (service, id, caller) = (scene.auth.auth().clone(), scene.a.id.clone(), caller(&root, &signed));
+    ferrobase_spawn::spawn_blocking(move || ops::user_delete_as_server(&service, Some(&caller), "fbtest", &id, &DeleteRequest::default()))
+        .await
+        .expect("the delete ends")
+        .expect("a superuser can delete a member");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+}
+
+/// Spec 29a, a self-delete of server code (`auth.removeSelf`): A deletes the own account as the user of a route, from
+/// session a2. Each socket of A closes with 4003, and B's socket stays open.
+#[tokio::test]
+async fn revoke_server_self_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let (service, caller) = (scene.auth.auth().clone(), caller(&scene.a, &scene.a2.signed));
+    ferrobase_spawn::spawn_blocking(move || ops::account_delete_as_server(&service, Some(&caller), "fbtest", &DeleteRequest::default()))
+        .await
+        .expect("the delete ends")
+        .expect("a fresh proof");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
 }
 
 /// Spec 29a, the idle limit: the trim after 30 idle days ends A's sessions and closes their sockets with 4003. B

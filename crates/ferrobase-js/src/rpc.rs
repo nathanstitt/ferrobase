@@ -312,6 +312,7 @@ mod tests {
                 user: ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member"),
                 scopes: None,
                 mark: None,
+                session: None,
                 recheck: None,
             },
             client: Some(ClientAddress { address, network: ipnet::IpNet::new(address, 32).unwrap() }),

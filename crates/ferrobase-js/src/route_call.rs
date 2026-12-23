@@ -30,6 +30,9 @@ pub struct RouteIdentity {
     pub scopes: Option<RouteScopes>,
     /// The impersonation mark of the caller's session (fact F38); `None` else. Each write of the call carries it.
     pub mark: Option<CommitMark>,
+    /// The id of the caller's session row; `None` for an API token and a caller of a test. A self-delete of server code
+    /// checks the step-up proof of this session (plan offboard, ruling C6).
+    pub session: Option<String>,
     /// Reads the caller again: before each write, each begin and each commit of the call. `None` for a caller that cannot
     /// change (a test).
     pub recheck: Option<Recheck>,
@@ -543,6 +546,8 @@ pub(crate) enum Reported {
     Function,
     /// A run of a function rule of a channel (`channels.define`): the event `channel_rule_failed`. The rule is `false`.
     ChannelRule,
+    /// A run of a function of `pages.frameAncestors`: the event `frame_ancestors_failed`. No origin can frame the page.
+    FrameAncestors,
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
@@ -566,6 +571,9 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
         Reported::Function => tracing::error!(error = %detail, stack, "rpc_failed: the function {what}"),
         Reported::ChannelRule => {
             tracing::warn!(error = %detail, stack, "channel_rule_failed: the function rule {what}, so it refuses");
+        }
+        Reported::FrameAncestors => {
+            tracing::warn!(error = %detail, stack, "frame_ancestors_failed: the frame function {what}, so no origin can frame the page");
         }
     }
 }

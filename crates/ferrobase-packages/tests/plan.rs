@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ferrobase_data::PackageName;
 use ferrobase_data::grants::Grants;
 use ferrobase_packages::grants::GrantInput;
-use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
 use ferrobase_packages::plan::{Change, ChangeKind, Installed, NativeLine, NativeModules, Plan, PlanInput, PlanRefusal, plan};
 use ferrobase_packages::version::PackageVersion;
 
@@ -28,6 +28,7 @@ fn manifest(name: &str, version: &str, peers: &[(&str, &str)], optional: &[&str]
         config: BTreeMap::new(),
         secrets: BTreeMap::new(),
         capabilities: Capabilities::default(),
+        csp: ManifestCsp::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
         route_memory_mb: None,

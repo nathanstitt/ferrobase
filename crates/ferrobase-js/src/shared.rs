@@ -91,6 +91,13 @@ pub enum TopTarget {
         /// The entry of the function.
         entry: crate::rpc::FunctionEntry,
     },
+    /// The function of `pages.frameAncestors`: the entry of the table of page patterns that the page path matched. The
+    /// attempt compares it with the entry at its index in the table of the generation of its place, and fails closed on
+    /// any difference.
+    FrameAncestors {
+        /// The entry of the match: the page pattern and the index of the registration.
+        entry: crate::RouteEntry,
+    },
     /// The function of a rule of `channels.define`: the index of its registration, and the channel and the use that the
     /// lookup found it for. The attempt compares them with the registration at that index in the table of the generation
     /// of its place, and fails closed on any difference.
@@ -299,6 +306,7 @@ struct AttachedServices {
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
     auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -1508,6 +1516,14 @@ impl Place {
                 }
                 CallTarget::Rpc { index: entry.index }
             }
+            // The same rule: the registration at the index has the page pattern that the page path matched.
+            TopTarget::FrameAncestors { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.frame.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("frame ancestors {}", entry.pattern.text()))));
+                }
+                CallTarget::FrameAncestors { index: entry.index }
+            }
             // The same rule: the registration at the index is the function of this rule of this channel.
             TopTarget::ChannelRule { index, of } => {
                 let held = self.generation.registrations.all.get(*index).and_then(|registration| registration.channel_rule.as_ref());
@@ -1835,6 +1851,7 @@ impl Place {
             route: call.route.as_ref().map(|route| route.scope()),
             seq: call.seq.clone(),
             auth_events: services.auth_events,
+            auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1865,6 +1882,7 @@ impl Place {
             push: pool.push(),
             convert: pool.convert(),
             auth_events: pool.auth_events(),
+            auth_delete: pool.auth_delete(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {

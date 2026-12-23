@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ferrobase_data::PackageName;
 use ferrobase_data::grants::{Capability, Grants};
 use ferrobase_packages::grants::{GrantInput, GrantSpec, GrantState, asked_of};
-use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
 use ferrobase_packages::plan::{Change, ChangeKind, Installed, Plan, PlanInput, PlanRefusal, plan};
 use ferrobase_packages::version::PackageVersion;
 use serde_json::json;
@@ -27,6 +27,7 @@ fn manifest(name: &str, version: &str, kind: PackageKind, capabilities: Capabili
         config: BTreeMap::new(),
         secrets: BTreeMap::new(),
         capabilities,
+        csp: ManifestCsp::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
         route_memory_mb: None,

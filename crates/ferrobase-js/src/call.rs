@@ -63,6 +63,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The function of `pages.frameAncestors`.
+    FrameAncestors {
+        /// The index of the registration.
+        index: usize,
+    },
     /// A function entry of a registry.
     Registry {
         /// The index of the registration.
@@ -92,12 +97,14 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::Guard, index } => ("guard", index),
             CallTarget::Hook { kind: HookKind::Before, index } => ("before", index),
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
+            CallTarget::Hook { kind: HookKind::Offboard, index } => ("offboard", index),
             CallTarget::Hook { kind: HookKind::Seat, index } => ("seat", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
             CallTarget::Route { index } => ("route", index),
             CallTarget::Rpc { index } => ("rpc", index),
             CallTarget::ChannelRule { index } => ("channelRule", index),
+            CallTarget::FrameAncestors { index } => ("frameAncestors", index),
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
             CallTarget::Seed { index } => ("seed", index),

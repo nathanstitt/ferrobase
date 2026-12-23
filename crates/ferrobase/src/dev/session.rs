@@ -1264,6 +1264,7 @@ async fn start_rust(
         throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
+        started: backend.started_packages.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
         convert_background: backend.convert_background.clone(),
