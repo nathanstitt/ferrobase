@@ -352,7 +352,11 @@ pub(crate) fn check_seat(
             origin: place.origin.clone(),
         };
         // A nested write keeps the deadline of the hook that made it, as `op_deadline` gives it.
-        let deadline = if outermost { Deadline { cpu: deadline.cpu.map(|(budget, limit)| (budget.saturating_sub(cpu), limit)), ..deadline } } else { deadline };
+        let deadline = if outermost {
+            Deadline { cpu: deadline.cpu.map(|(budget, limit)| (budget.saturating_sub(cpu), limit)), ..deadline }
+        } else {
+            deadline
+        };
         let used_up = deadline.cpu.is_some_and(|(budget, _)| budget.is_zero()) || timer.now() >= deadline.at;
         if used_up {
             outcome = Err(failed(kind, &id, "the time of the seat hooks was used up before a call"));
