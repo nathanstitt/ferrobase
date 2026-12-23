@@ -7143,18 +7143,25 @@ impl Database {
 
     /// Sets each `running` row of the kind `kind` to `waiting` with `run_at = now`, or to `failed` when its attempts are
     /// at `limit_of(package, name)` (spec 11.5): the runs that a stop of the server cut. A row of the other kind is not
-    /// touched. Returns the count. The runner of the kind calls it before it starts.
+    /// touched. Returns the count, and the id of each row that it set to `failed`. The runner of the kind calls it before
+    /// it starts.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn recover_jobs(&self, kind: crate::jobs::JobKind, limit_of: &dyn Fn(&str, &str) -> u32) -> Result<usize, WriteError> {
+    pub fn recover_jobs(
+        &self,
+        kind: crate::jobs::JobKind,
+        limit_of: &dyn Fn(&str, &str) -> u32,
+    ) -> Result<(usize, Vec<String>), WriteError> {
         let running = self
             .with_reader(|conn| crate::jobs::running_rows(conn, kind).map_err(storage))
             .map_err(|error| write_storage(format!("the running jobs could not be read: {error}")))?;
-        let decided = running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
+        let decided: Vec<(String, bool)> =
+            running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
+        let failed = decided.iter().filter(|(_, failed)| *failed).map(|(id, _)| id.clone()).collect();
         match self.job_command(crate::jobs::JobCommand::Recover(decided))? {
-            crate::jobs::JobAnswer::Recovered(count) => Ok(count),
+            crate::jobs::JobAnswer::Recovered(count) => Ok((count, failed)),
             other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
         }
     }

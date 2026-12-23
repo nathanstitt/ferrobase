@@ -6,8 +6,8 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The limits of the calls
 //! and of the hooks are held by a `TestTimer` that only the test moves; the jobs have a `TestClock`. A test waits on a
-//! request that the pool recorded, on a count of the pool, on `Jobs::idle()`, `Jobs::ended_for_tests` or
-//! `Pool::settled()`. `HANG_GUARD` is a failure path only.
+//! request that the pool recorded, on a count of the pool, on `Jobs::idle()` (of the job runner or of the after
+//! runner) or `Jobs::ended_for_tests`. `HANG_GUARD` is a failure path only.
 use crate::data_support;
 use crate::support;
 

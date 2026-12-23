@@ -1232,6 +1232,45 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
     });
 }
 
+/// Review minor 7 of Task 3: the test above with `wait_for_after` (the default of a server). The runner reads the
+/// `after` rows on the one blocking thread before its place and again after it, so the test takes that thread only when
+/// the runner has its place: the keeper then waits behind the read that follows the place, and the claim of the first
+/// turn waits for the keeper. Red with no place step, as above.
+#[test]
+fn the_runner_that_waits_for_after_runs_is_held_before_the_job_when_its_first_turn_passed_the_hold() {
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+            wait_for_after: true,
+            ..job_settings
+        });
+        let placed = async {
+            while !server.pool.requests_for_tests().iter().any(|request| request == "place:Job") {
+                tokio::task::yield_now().await;
+            }
+        };
+        if tokio::time::timeout(HANG_GUARD, placed).await.is_err() {
+            panic!("the runner did not get the place in {HANG_GUARD:?}");
+        }
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let keeper = ferrobase_log::spawn_blocking(move || {
+            let _ = busy.recv();
+        });
+        let freer = ferrobase_log::spawn(async move { free.send(()) });
+        enqueue_with_the_runner_held(&server, "first").await;
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+            panic!("the runner did not stop at the hold in {HANG_GUARD:?}");
+        }
+        assert!(matches!(freer.await, Ok(Ok(()))));
+        assert!(keeper.await.is_ok());
+        assert!(
+            !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+            "the job started before the hold: {:?}",
+            server.pool.requests_for_tests()
+        );
+    });
+}
+
 /// An `after` hook that waits on the gate `a`, and a job that marks its start.
 const AFTER_AND_JOB: &str = "import { hooks } from 'ferrobase:server'
 hooks.after('notes/other', 'create', async () => { await __test.wait('a') })

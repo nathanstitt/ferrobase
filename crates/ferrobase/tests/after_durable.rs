@@ -14,7 +14,7 @@ fn fresh(app: &Path, dir: &Path) -> std::process::Output {
     run(&mut seed_command(app, dir, "test", &[]))
 }
 
-/// Ruling 9 of g88 with ruling 9 of plan 4d: an `after` row that fails at its last attempt fails a fresh seed run, as a
+/// Ruling 11 of g88 (the answer to Q9) with ruling 9 of plan 4d: an `after` row that fails at its last attempt fails a fresh seed run, as a
 /// failed job does, and the error names the row (`<package>/<collection>:<operation>:<ordinal>`). The drain of the run
 /// moves its clock through each retry. Mutation: `failed_jobs` reads only the kind `job` → the run is `done`.
 #[test]

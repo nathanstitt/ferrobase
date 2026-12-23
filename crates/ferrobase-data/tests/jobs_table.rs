@@ -399,7 +399,7 @@ fn recover_sets_a_cut_after_row_back_to_waiting_and_at_the_limit_to_failed() {
     insert_after(&fx, "after-last", "running", 5, 0, 0);
     let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
     fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
-    assert_eq!(fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap(), 2);
+    assert_eq!(fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap(), (2, vec!["after-last".to_string()]));
     assert_eq!(
         kinds(&fx),
         [triple("after-cut", "after", "waiting"), triple("after-last", "after", "failed"), triple(&job_id, "job", "running")].into()
@@ -413,7 +413,7 @@ fn recover_of_jobs_leaves_a_running_after_row() {
     insert_after(&fx, "after-cut", "running", 1, 0, 0);
     let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
     fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
-    assert_eq!(fx.db.recover_jobs(JobKind::Job, &|_, _| 5).unwrap(), 1);
+    assert_eq!(fx.db.recover_jobs(JobKind::Job, &|_, _| 5).unwrap(), (1, Vec::new()));
     assert_eq!(kinds(&fx), [triple("after-cut", "after", "running"), triple(&job_id, "job", "waiting")].into());
 }
 

@@ -34,8 +34,9 @@ use crate::{Ends, Serve, Settings, build_command::json_line};
 /// What the control routes act on.
 pub trait Control: Send + Sync {
     /// Resolves when no `after` run runs and none is due (a run that waits for a later retry does not hold it), with
-    /// the counts of the failures of the after runner (ruling 18 of g88).
-    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>>;
+    /// the counts of the failures of the after runner (ruling 18 of g88); `None` when the after runner is gone (the
+    /// server stops), so no count is known.
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Option<Settled>> + Send>>;
     /// Resolves when no schedule is due, no job runs and no job is due.
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
@@ -244,14 +245,15 @@ pub(crate) struct Running {
 }
 
 impl Control for Running {
-    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>> {
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Option<Settled>> + Send>> {
         let after = self.after.clone();
-        // An after runner that ended with the server ends the wait, with no count.
+        // An after runner that ended with the server ends the wait, with no count: zero counts would say that no hook
+        // failed, which nothing then knows.
         Box::pin(async move {
-            let Some(after) = after.upgrade() else { return Settled::default() };
+            let after = after.upgrade()?;
             after.idle().await;
             let (after_failed, after_attempts_failed) = after.after_failures();
-            Settled { after_failed, after_attempts_failed }
+            Some(Settled { after_failed, after_attempts_failed })
         })
     }
 
@@ -442,9 +444,16 @@ async fn guard(State(port): State<u16>, ConnectInfo(peer): ConnectInfo<SocketAdd
     if control_guard(peer, request.headers(), port).is_ok() { next.run(request).await } else { forbidden() }
 }
 
-async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {
-    let settled = control.settled().await;
-    Json(json!({"afterFailed": settled.after_failed, "afterAttemptsFailed": settled.after_attempts_failed}))
+async fn settled(State(control): State<Arc<dyn Control>>) -> Response {
+    match control.settled().await {
+        Some(settled) => {
+            Json(json!({"afterFailed": settled.after_failed, "afterAttemptsFailed": settled.after_attempts_failed})).into_response()
+        }
+        None => {
+            let error = json!({"error": {"code": "server_stopping", "message": "the after runner has stopped: the counts are not known"}});
+            (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
+        }
+    }
 }
 
 async fn jobs_idle(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {

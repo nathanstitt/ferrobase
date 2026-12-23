@@ -35,6 +35,9 @@ const PERMITS_PER_THREAD: usize = 4;
 /// The shortest time between two `after_hook_backlog` warnings, in ms of the runner's clock (ruling 10 of g88).
 const BACKLOG_WARN_PERIOD_MS: i64 = 60_000;
 
+/// The most row ids that the line of the recovery of the after runner names (the count gives all of them).
+const RECOVERED_IDS_SHOWN: usize = 100;
+
 /// The wait of the runner after the first failed claim; each next failure doubles it, up to `CLAIM_BACKOFF_MAX`.
 const CLAIM_BACKOFF_FIRST: Duration = Duration::from_secs(1);
 
@@ -235,16 +238,35 @@ impl Jobs {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
         let registrations = source().registrations();
-        let recovered = database.recover_jobs(settings.kind, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
+        let (recovered, failed) =
+            database.recover_jobs(settings.kind, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
             match settings.kind {
                 RunnerKind::Job => tracing::info!(recovered, "the runs that a stop cut go back to waiting"),
-                RunnerKind::After => tracing::info!(
-                    recovered,
-                    "after_hook_recovered: the after runs that a stop cut run again, or are failed at the attempts limit"
-                ),
+                RunnerKind::After => {
+                    // The line names the rows, at most `RECOVERED_IDS_SHOWN` of them; the count gives the rest.
+                    let shown: Vec<&str> = failed.iter().take(RECOVERED_IDS_SHOWN).map(String::as_str).collect();
+                    tracing::info!(
+                        recovered,
+                        failed = failed.len(),
+                        failed_ids = %shown.join(","),
+                        "after_hook_recovered: the after runs that a stop cut run again, or are failed at the attempts limit"
+                    );
+                    // A row that the recovery failed is a failed run, as a run that fails at its last attempt.
+                    for id in &failed {
+                        tracing::error!(
+                            run_id = %id,
+                            "after_hook_failed: a stop cut the last attempt of the after run; the run is failed"
+                        );
+                    }
+                }
             }
         }
+        // The cut last attempt is a failed attempt, and its run a failed run (`after_failures`).
+        let failed_at_recovery = match settings.kind {
+            RunnerKind::After => u64::try_from(failed.len()).unwrap_or(u64::MAX),
+            RunnerKind::Job => 0,
+        };
         let inner = Arc::new(Inner {
             clock: database.clock(),
             source,
@@ -259,8 +281,8 @@ impl Jobs {
             waits_for_after: AtomicU64::new(0),
             read_only_waits: AtomicU64::new(0),
             after,
-            after_failed: AtomicU64::new(0),
-            after_attempts_failed: AtomicU64::new(0),
+            after_failed: AtomicU64::new(failed_at_recovery),
+            after_attempts_failed: AtomicU64::new(failed_at_recovery),
             backlog_warned_at: std::sync::Mutex::new(None),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
@@ -495,6 +517,16 @@ async fn run_loop(inner: Arc<Inner>) {
         ends.borrow_and_update();
         // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
         inner.wait_for_after().await;
+        // An after runner takes a place only when a row is due. Its places are on the shared threads of the jobs: a turn
+        // that holds a place while its claim waits for the writer would keep a waiting job from the place.
+        if inner.settings.kind == RunnerKind::After && !inner.due_now().await {
+            drop(permit);
+            match wait_for_next(&inner, &mut wake, &mut ends).await {
+                Some(woken) => check_backlog |= woken,
+                None => return,
+            }
+            continue;
+        }
         let Some((place, key)) = place_of(&inner).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
@@ -574,32 +606,39 @@ async fn run_loop(inner: Arc<Inner>) {
             }
         }
         drop((place, permit, claim));
-        let next = blocking({
-            let (database, kind) = (inner.database.clone(), inner.settings.kind);
-            move || database.next_job_at(kind).map_err(|error| error.to_string())
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(error = %error, "the next due job could not be read; the runner waits for the next event");
-            None
-        });
-        let due = async {
-            match next {
-                Some(at) => inner.clock.sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            woken = wake.changed() => {
-                if woken.is_err() {
-                    // The database is gone: no job can come.
-                    return;
-                }
-                check_backlog = true;
-            }
-            _ = ends.changed() => {}
-            () = due => {}
+        match wait_for_next(&inner, &mut wake, &mut ends).await {
+            Some(woken) => check_backlog |= woken,
+            None => return,
         }
+    }
+}
+
+/// Waits for the first of: a wake (true), the end of a run, or the due time of the next row of the runner's kind
+/// (false). `None` when the database is gone: no row can come.
+async fn wait_for_next(
+    inner: &Inner,
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+    ends: &mut tokio::sync::watch::Receiver<u64>,
+) -> Option<bool> {
+    let next = blocking({
+        let (database, kind) = (inner.database.clone(), inner.settings.kind);
+        move || database.next_job_at(kind).map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(error = %error, "the next due job could not be read; the runner waits for the next event");
+        None
+    });
+    let due = async {
+        match next {
+            Some(at) => inner.clock.sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        woken = wake.changed() => woken.is_ok().then_some(true),
+        _ = ends.changed() => Some(false),
+        () = due => Some(false),
     }
 }
 
@@ -706,6 +745,20 @@ impl Inner {
         .await?;
         let quiet = self.in_claim.load(Ordering::SeqCst) == 0;
         Ok(quiet && next.is_none_or(|at| at > self.clock.now_ms()))
+    }
+
+    /// True when a row of the runner's kind is due now. A failed read counts as due: the claim then reads again, and its
+    /// failure takes the backoff of a failed claim.
+    async fn due_now(&self) -> bool {
+        let next = blocking({
+            let (database, kind) = (self.database.clone(), self.settings.kind);
+            move || database.next_job_at(kind).map_err(|error| error.to_string())
+        })
+        .await;
+        match next {
+            Ok(next) => next.is_some_and(|at| at <= self.clock.now_ms()),
+            Err(_) => true,
+        }
     }
 
     /// Resolves when `quiet_now` is true; it checks again after each change of the state of the runner.
@@ -987,7 +1040,7 @@ async fn run_after(inner: &Inner, job: &ClaimedJob, place: Place, pool: Option<P
 }
 
 /// The call of the hook of the `after` run `run` on its place: how its row ends, and the outcome of its span. A hook
-/// that the table of the place's generation does not have ends the row `Done`, with the `info` event `after_hook_gone`
+/// that the table of the place's generation does not have ends the row `Done`, with the `warn` event `after_hook_gone`
 /// (ruling 2 of g88): another hook never runs in its place.
 async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: Place) -> (JobEnd, Outcome) {
     let call = TopCall {
@@ -1008,7 +1061,8 @@ async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: 
     match result {
         Ok(_) => (JobEnd::Done, outcome),
         Err(CallError::UnknownJob(_)) => {
-            tracing::info!(
+            // `warn` (a controller ruling of g88): a write whose after run never ran is a change that an operator must see.
+            tracing::warn!(
                 package = %run.hook.package, collection = %run.collection, operation = run.operation.as_str(),
                 ordinal = run.hook.ordinal, run_id = %job.id,
                 "after_hook_gone: the server code has no after hook of this reference; the run ends and does not run again"

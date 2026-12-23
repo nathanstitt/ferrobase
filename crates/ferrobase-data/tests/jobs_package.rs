@@ -122,7 +122,7 @@ fn recover_reads_the_limit_by_package_and_name() {
         ("notes", "digest") => 5,
         _ => 0,
     };
-    assert_eq!(fx.db.recover_jobs(JobKind::Job, &limit_of).unwrap(), 2);
+    assert_eq!(fx.db.recover_jobs(JobKind::Job, &limit_of).unwrap().0, 2);
     assert_eq!(
         rows(&fx),
         vec![

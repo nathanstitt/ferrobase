@@ -3,8 +3,8 @@
 //! runtime.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The pool and the writer
-//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Pool::settled()`,
-//! on `Jobs::idle()`, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
+//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Jobs::idle()` of
+//! the job runner or of the after runner, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
 //! only.
 use crate::data_support;
 use crate::support;

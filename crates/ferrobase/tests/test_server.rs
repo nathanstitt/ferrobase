@@ -473,11 +473,15 @@ fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
     assert!(server.end_stdin().success());
 }
 
-struct Stub;
+/// The control of the router tests. `after_gone`: the after runner is gone, as at the stop of the server.
+struct Stub {
+    after_gone: bool,
+}
 
 impl Control for Stub {
-    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>> {
-        Box::pin(async { Settled { after_failed: 1, after_attempts_failed: 2 } })
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Option<Settled>> + Send>> {
+        let gone = self.after_gone;
+        Box::pin(async move { (!gone).then_some(Settled { after_failed: 1, after_attempts_failed: 2 }) })
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -499,10 +503,15 @@ impl Control for Stub {
 
 /// The real control router, served on a socket of the test with the peer address `peer` for each connection.
 async fn serve_control(peer: &str) -> u16 {
+    serve_stub(peer, Stub { after_gone: false }).await
+}
+
+/// `serve_control` with the control `stub`.
+async fn serve_stub(peer: &str, stub: Stub) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer: SocketAddr = peer.parse().unwrap();
-    let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(peer));
+    let router = control_router(Arc::new(stub), port).layer(MockConnectInfo(peer));
     ferrobase_log::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -567,6 +576,17 @@ async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_o
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
     let (status, text) = post(port, "/_test/clock", &overflow, Some(&host), "application/json").await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
+}
+
+/// Review minor 3 of Task 3: when the after runner is gone, `/_test/settled` answers an error, not counts of zero (which
+/// would say that no hook failed). Mutation: zero counts for a gone runner → status 200.
+#[tokio::test]
+async fn settled_answers_an_error_when_the_after_runner_is_gone() {
+    let port = serve_stub("127.0.0.1:4000", Stub { after_gone: true }).await;
+    let host = format!("127.0.0.1:{port}");
+    let (status, text) = post(port, "/_test/settled", "{}", Some(&host), "application/json").await;
+    assert_eq!(status, 503, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], "server_stopping");
 }
 
 /// The status and the body of an answer; a body that is not JSON is its text, so that an assertion shows it.

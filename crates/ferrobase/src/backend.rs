@@ -1009,6 +1009,10 @@ pub(crate) fn finish_backend(
             mark_dev(&database).map_err(StartFailure::After)?;
         }
         hub.attach(database.clone(), schema_version.clone());
+        // `attach` publishes the set of `after` hooks (g88). No hooked record write can commit between the open and here:
+        // the migrations and their data steps write on the raw connection of the writer, with change capture off (no
+        // hook runs), `mark_dev` writes a meta row, and no client or server code has the database yet (the hub has no
+        // server code, and the pool gets the database only here). So no commit misses its `after` rows.
         pool.attach(database.clone());
         // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
         // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
