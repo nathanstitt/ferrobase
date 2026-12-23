@@ -1245,9 +1245,10 @@ fn plugin(
 /// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
 /// build reads as Flow ([`reads_as_flow`]: the Flow strip's test, `@flow` anywhere in a `.js` file, a spec that is
 /// not TypeScript, or a client package's companion under `node_modules` whose Flow parse finds Flow), because the
-/// compiler's parser refuses Flow; the report counts such a module of app or package source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
-/// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
-/// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
+/// compiler's parser refuses Flow; the report counts such a module of app or package source as a Flow file. A spec
+/// in TypeScript is read; the compiler keeps the props interface and the `codegenNativeComponent` call, which are
+/// outside each function, so the codegen reads them after it. One's patches and uniwind's edits are for files of
+/// `node_modules`, which the compiler never reads.
 ///
 /// # Errors
 ///
