@@ -1100,7 +1100,7 @@ mod tests {
                 None => (SessionKind::User, Binding::Session(format!("s-{token}"))),
                 Some(_) => (SessionKind::ApiToken, Binding::ApiToken(format!("t-{token}"))),
             };
-            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
             Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None })
         }
 

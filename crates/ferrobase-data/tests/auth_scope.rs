@@ -397,7 +397,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
 /// `user` as the user of an impersonation session.
 fn impersonating(user: &ferrobase_data::User) -> ferrobase_data::User {
     ferrobase_data::User {
-        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
+        session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false),
         ..user.clone()
     }
 }

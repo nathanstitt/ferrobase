@@ -86,6 +86,13 @@ impl TestAuthenticator {
         format!("test:{user}:{}:{}:{session}", kind.as_str(), if mfa { "1" } else { "0" })
     }
 
+    /// The token of `user` in the package session `session` that `package` started with `reason`, with no MFA. The
+    /// reason has no `:`. A token of kind `package` with no package and reason (from `token_with`) is refused.
+    #[must_use]
+    pub fn package_token(user: &str, package: &str, reason: &str, session: &str) -> String {
+        format!("test:{user}:package:0:{session}:{package}:{reason}")
+    }
+
     /// The API token `token` of `user` with the scope `read` only.
     #[must_use]
     pub fn read_only_api_token(user: &str, token: &str) -> String {
@@ -151,12 +158,15 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state, and the scopes of an API token.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool, Scopes)> {
+    /// The parts of a token: the user, the kind, the MFA state, the scopes of an API token, and the package and the
+    /// reason of a package session.
+    fn parse(token: &str) -> Option<TokenParts<'_>> {
         let all = Scopes { read: true, write: true, admin: false };
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, all)) };
+        let Some(kind) = parts.next() else {
+            return Some(TokenParts { user, kind: SessionKind::User, mfa: false, scopes: all, package: None });
+        };
         let (kind, scopes) = match kind {
             "user" => (SessionKind::User, all),
             "api_token" => (SessionKind::ApiToken, all),
@@ -165,6 +175,7 @@ impl TestAuthenticator {
             NO_SCOPE_API_TOKEN => (SessionKind::ApiToken, Scopes::default()),
             ADMIN_ONLY_API_TOKEN => (SessionKind::ApiToken, Scopes { admin: true, ..Scopes::default() }),
             "impersonation" => (SessionKind::Impersonation, all),
+            "package" => (SessionKind::Package, all),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -173,7 +184,11 @@ impl TestAuthenticator {
             _ => return None,
         };
         let _session = parts.next()?;
-        parts.next().is_none().then_some((user, kind, mfa, scopes))
+        let package = match kind {
+            SessionKind::Package => Some((parts.next()?, parts.next()?)),
+            _ => None,
+        };
+        parts.next().is_none().then_some(TokenParts { user, kind, mfa, scopes, package })
     }
 
     /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
@@ -192,12 +207,24 @@ impl TestAuthenticator {
     }
 }
 
+/// The parts of a test token ([`TestAuthenticator::parse`]).
+struct TokenParts<'a> {
+    user: &'a str,
+    kind: SessionKind,
+    mfa: bool,
+    scopes: Scopes,
+    /// The package and the reason of a package session.
+    package: Option<(&'a str, &'a str)>,
+}
+
 impl Authenticator for TestAuthenticator {
     fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa, token_scopes)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some(TokenParts { user, kind, mfa, scopes: token_scopes, package }) = TestAuthenticator::parse(token) else {
+            return Err(AuthRefusal::InvalidToken);
+        };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -207,8 +234,9 @@ impl Authenticator for TestAuthenticator {
         }
         let (scopes, binding) = match kind {
             SessionKind::ApiToken => (Some(token_scopes), Binding::ApiToken(token.to_string())),
-            SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => (None, Binding::Session(token.to_string())),
         };
+        let (package, reason) = package.map_or((None, None), |(package, reason)| (Some(package.to_string()), Some(reason.to_string())));
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
         // unless the test asked for one with `mark_session` (for the actor check only).
         let mark = self.state().marked.contains(token).then(|| ferrobase_data::CommitMark {
@@ -216,7 +244,8 @@ impl Authenticator for TestAuthenticator {
             actor: test_id("admin").into(),
             user: user.into(),
         });
-        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark })
+        let user = session_user(user.into(), role, kind, mfa, package, reason);
+        Ok(Identity { user, kind, mfa, scopes, binding, expires_at: None, mark })
     }
 
     /// The binding of a test token is the token text, so its row is the state of that text.

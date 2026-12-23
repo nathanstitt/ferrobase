@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS "_sessions" (
     "mfa_at" INTEGER, "refresh_hash" BLOB, "prev_hash" BLOB, "prev_until" INTEGER, "expires_at" INTEGER NOT NULL,
     "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
     "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0,
-    "family_key" BLOB, "seq" INTEGER NOT NULL
+    "family_key" BLOB, "seq" INTEGER NOT NULL, "package" TEXT, "reason" TEXT,
+    CHECK (("kind" = 'package') = ("package" IS NOT NULL) AND ("kind" = 'package') = ("reason" IS NOT NULL))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
 CREATE INDEX IF NOT EXISTS "_sessions_prev_hash" ON "_sessions" ("prev_hash");
@@ -441,6 +442,16 @@ pub fn install(db: &Database) -> AuthResult<()> {
             return Err(WriteError::Storage(
                 "the table _auth_events has an older shape (no impersonation); start with a new data directory".into(),
             ));
+        }
+        // The package sessions: the kind `package` is read with its package and reason, so a table without them stops
+        // the start.
+        let packaged: bool = tx.query_row(
+            "SELECT count(*) = 2 FROM pragma_table_xinfo('_sessions') WHERE name IN ('package', 'reason') AND type = 'TEXT'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !packaged {
+            return Err(WriteError::Storage("the table _sessions has an older shape (no package); start with a new data directory".into()));
         }
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {

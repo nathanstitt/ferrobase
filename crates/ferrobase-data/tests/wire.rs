@@ -488,7 +488,7 @@ fn the_user() -> impl Strategy<Value = User> {
         .prop_map(|(id, role, kind, mfa)| User {
             id: test_id(id).as_str().into(),
             role: role.into(),
-            session: SessionValues { kind, mfa },
+            session: SessionValues::of(kind, mfa),
         })
 }
 

@@ -229,7 +229,7 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
 
 /// A caller of the kind `kind`, with `mfa`: alice with the session values of the rules (1c spec section 22a).
 fn alice_in(kind: SessionKindValue, mfa: bool) -> User {
-    User { session: SessionValues { kind, mfa }, ..alice() }
+    User { session: SessionValues::of(kind, mfa), ..alice() }
 }
 
 /// The JSON of alice that server code must see: the id, the role and the session values, and no other key (no

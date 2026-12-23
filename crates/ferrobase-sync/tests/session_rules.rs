@@ -61,7 +61,7 @@ fn alice() -> String {
 
 /// Alice in a session of kind `user` that proved a second factor: the writer of the seed rows.
 fn alice_with_mfa() -> User {
-    User { id: UserId::from(alice()), role: "member".into(), session: SessionValues { kind: SessionKindValue::User, mfa: true } }
+    User { id: UserId::from(alice()), role: "member".into(), session: SessionValues::of(SessionKindValue::User, true) }
 }
 
 /// A server with the user alice, her doc `d1`, her note `n1` with a secret, and one mark of each kind.

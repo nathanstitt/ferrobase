@@ -680,7 +680,8 @@ impl Auth {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
         // The kind of a session never changes, so the token carries it and no row of the session is read (spec 7.1, 9.4).
-        let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        // An unknown kind is refused (fail closed); `verify_access` refuses it first.
+        let kind = SessionKind::parse(&claims.knd).ok_or_else(|| refusal(&AuthRefusal::InvalidToken))?;
         if kind == SessionKind::Impersonation {
             let session = claims.sid.clone();
             let may = self
@@ -706,7 +707,7 @@ impl Auth {
             other => other,
         }
         .ok()?;
-        Some(if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User })
+        SessionKind::parse(&claims.knd)
     }
 
     /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
@@ -942,6 +943,12 @@ impl Auth {
                     }
                     Ok(Refreshed::Refused { error, ended })
                 };
+                // A verified token of a row whose kind is unknown, or the kind of an API token (whose row is not in
+                // `_sessions`), ends the row (fail closed): it is never a session of kind `user`.
+                let kind = match SessionKind::parse(&kind) {
+                    Some(kind @ (SessionKind::User | SessionKind::Impersonation | SessionKind::Package)) => kind,
+                    Some(SessionKind::ApiToken) | None => return end("unknown_kind", None, invalid_refresh()),
+                };
                 let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
                 // A verified token that is not the current one, and not the previous one in its grace time with a replay
                 // left for its channel, is reuse: an older generation, or the previous one past its grace time.
@@ -965,7 +972,6 @@ impl Auth {
                 if disabled {
                     return end("disabled", None, user_disabled());
                 }
-                let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
                 let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
                 let wrap = master.wrap_key(WrapLabel::RefreshGrace);
                 if !current {

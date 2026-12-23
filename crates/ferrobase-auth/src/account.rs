@@ -183,6 +183,8 @@ impl Auth {
                 let Some((kind, mfa, proved_at)) = row else {
                     return Ok(None);
                 };
+                // An unknown kind text is `session_ended` (fail closed): it is never a session of kind `user`.
+                let Some(kind) = SessionKind::parse(&kind) else { return Ok(None) };
                 let enrolled: bool =
                     conn.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [&user], |row| {
                         row.get(0)
@@ -210,10 +212,6 @@ impl Auth {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let kind = [SessionKind::Impersonation, SessionKind::ApiToken]
-                    .into_iter()
-                    .find(|each| each.as_str() == kind)
-                    .unwrap_or(SessionKind::User);
                 Ok(Some(MeView {
                     user: user_view,
                     session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at },

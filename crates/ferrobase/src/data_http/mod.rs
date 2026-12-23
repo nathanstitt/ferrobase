@@ -592,7 +592,7 @@ mod tests {
 
         fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
             let kind = SessionKind::ApiToken;
-            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
             let scopes = Some(Scopes { read: true, write: false, admin: false });
             let binding = Binding::ApiToken("t1".to_owned());
             Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None }) })

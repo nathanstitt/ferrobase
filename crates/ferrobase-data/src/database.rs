@@ -6473,7 +6473,8 @@ impl Database {
     ///
     /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
     pub fn cron_fire(&self, package: &str, name: &str, due: i64, next: i64, origin: &Origin) -> Result<bool, DbError> {
-        let op = crate::cron::CronOp::Fire { package: package.to_string(), name: name.to_string(), due, next, origin: origin.clone() };
+        let op =
+            crate::cron::CronOp::Fire { package: package.to_string(), name: name.to_string(), due, next, origin: Box::new(origin.clone()) };
         match self.cron_command(op)? {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),

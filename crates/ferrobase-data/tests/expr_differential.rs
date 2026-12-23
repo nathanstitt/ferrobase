@@ -60,7 +60,7 @@ const KINDS: [SessionKindValue; 4] =
 
 /// The session values of the calling user: each kind, and `mfa` true or false.
 fn session() -> impl Strategy<Value = SessionValues> {
-    (proptest::sample::select(KINDS.to_vec()), any::<bool>()).prop_map(|(kind, mfa)| SessionValues { kind, mfa })
+    (proptest::sample::select(KINDS.to_vec()), any::<bool>()).prop_map(|(kind, mfa)| SessionValues::of(kind, mfa))
 }
 
 /// A session value as an operand.
@@ -281,7 +281,7 @@ fn table() -> impl Strategy<Value = Table> {
     let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
     (columns, proptest::sample::select(user_ids()), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells, user, role: role.to_string(), session: SessionValues { kind: SessionKindValue::User, mfa: false } }
+        Table { nullable, cells, user, role: role.to_string(), session: SessionValues::of(SessionKindValue::User, false) }
     })
 }
 
@@ -340,7 +340,7 @@ fn stored(table: &Table) -> (rusqlite::Connection, Row) {
 }
 
 fn user_of(table: &Table) -> User {
-    User { id: table.user.as_str().into(), role: table.role.clone(), session: table.session }
+    User { id: table.user.as_str().into(), role: table.role.clone(), session: table.session.clone() }
 }
 
 /// The three values of `expr` on a row, read through the public `eval`: `Some(true)`, `Some(false)`, and `None` for unknown.
@@ -714,7 +714,7 @@ fn an_in_of_texts_compares_by_bytes_on_a_nocase_column() {
             Scalar::Text(alice.clone()),
         ];
         cells[index] = Scalar::Text(stored_value.clone());
-        let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+        let session = SessionValues::of(SessionKindValue::User, false);
         let table = Table { nullable: vec![false; FIELDS.len()], cells, user: alice.clone(), role: ROLES[0].to_string(), session };
         let in_list = |literals: &[&str]| {
             Expr::In(Box::new(Expr::Field(column.into())), literals.iter().map(|literal| Scalar::Text((*literal).into())).collect())
@@ -859,7 +859,7 @@ fn the_vectors_file_holds_what_eval_and_sqlite_give() {
                     Scalar::Text(parent_ids()[0].clone()),
                     Scalar::Text(parent_ids()[0].clone()),
                 ];
-                let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+                let session = SessionValues::of(SessionKindValue::User, false);
                 let table =
                     Table { nullable: vec![false; FIELDS.len()], cells, user: user_ids()[0].clone(), role: ROLES[0].into(), session };
                 let (db, row) = stored(&table);

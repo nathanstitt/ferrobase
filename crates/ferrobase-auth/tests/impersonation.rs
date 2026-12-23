@@ -542,7 +542,7 @@ async fn impersonation_session_values() {
     assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null}), "{ready}");
     assert_eq!(ready["user"]["id"], target.id.as_str());
     let identity = AuthAuthenticator::new(auth.auth().clone()).authenticate(&token).expect("the identity");
-    let user = session_user(identity.user.id.clone(), identity.user.role.clone(), identity.kind, identity.mfa);
+    let user = session_user(identity.user.id.clone(), identity.user.role.clone(), identity.kind, identity.mfa, None, None);
     let rule = |kind: &str| Expr::Eq(Box::new(Expr::Session(SessionField::Kind)), Box::new(Expr::Value(Scalar::Text(kind.into()))));
     assert!(rule("impersonation").eval(&Row::new(), &user), "a rule on session.kind sees impersonation");
     assert!(!rule("user").eval(&Row::new(), &user), "the positive control: not user");

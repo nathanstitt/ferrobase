@@ -243,7 +243,7 @@ fn a_call_with_no_caller_is_unavailable_here() {
 fn an_api_token_is_forbidden() {
     let server = server();
     let scoped = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..caller("manager", "admin") };
-    let kind = User { session: SessionValues { kind: SessionKindValue::ApiToken, mfa: false }, ..user("manager", "admin") };
+    let kind = User { session: SessionValues::of(SessionKindValue::ApiToken, false), ..user("manager", "admin") };
     let by_kind = RouteIdentity { user: kind.clone(), ..caller("manager", "admin") };
     let fresh_token = rechecked(caller("manager", "admin"), Ok(RouteIdentity { user: kind, ..caller("manager", "admin") }));
     for identity in [scoped, by_kind, fresh_token] {
@@ -261,7 +261,7 @@ fn an_api_token_is_forbidden() {
 #[test]
 fn only_a_sign_in_or_an_impersonation_session_reads() {
     let server = server();
-    let of_kind = |kind| User { session: SessionValues { kind, mfa: false }, ..user("manager", "admin") };
+    let of_kind = |kind| User { session: SessionValues::of(kind, false), ..user("manager", "admin") };
     let by_kind = RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") };
     let fresh_server =
         rechecked(caller("manager", "admin"), Ok(RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") }));
