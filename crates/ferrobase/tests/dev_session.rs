@@ -1596,6 +1596,28 @@ async fn a_new_package_route_reloads_and_the_entry_has_it() {
     h.stop().await;
 }
 
+/// Spec 14.4.7: a change of the `exports` or of the `name` of a package's `package.json` is a full build (the files of
+/// the imports by npm name can change); a change of another field is not.
+#[tokio::test]
+async fn a_change_of_exports_is_a_full_build() {
+    let mut added = client_added();
+    added.push(("packages/shelf/package.json", "{\"name\": \"@t/shelf\"}\n"));
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    h.send_one(h.write("packages/shelf/package.json", "{\"name\": \"@t/shelf\", \"version\": \"1.0.0\"}\n"));
+    assert_ne!(next_action(&mut h).await, Action::Reload, "a field that is not in the map");
+    h.send_one(h.write(
+        "packages/shelf/package.json",
+        "{\"name\": \"@t/shelf\", \"version\": \"1.0.0\", \"exports\": {\"./ui/*\": \"./ui/*.tsx\"}}\n",
+    ));
+    assert_eq!(next_action(&mut h).await, Action::Reload, "a new exports key");
+    h.send_one(h.write(
+        "packages/shelf/package.json",
+        "{\"name\": \"@t/shelf-two\", \"version\": \"1.0.0\", \"exports\": {\"./ui/*\": \"./ui/*.tsx\"}}\n",
+    ));
+    assert_eq!(next_action(&mut h).await, Action::Reload, "a new name");
+    h.stop().await;
+}
+
 /// Q5 (B5): a manifest change that adds `client.nav` is one batch: the backend procedure reads the manifest before the
 /// web task, so the full build of the same batch has the label in `ferrobase:packages`.
 #[tokio::test]

@@ -567,6 +567,7 @@ impl Server {
             url: format!("https://app.test{path}"),
             headers: Vec::new(),
             caller: Some(self.caller.clone()),
+            client: None,
             body: None,
             request_id: "request-1".to_string(),
         };

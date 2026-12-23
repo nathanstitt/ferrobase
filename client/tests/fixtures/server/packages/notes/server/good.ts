@@ -18,6 +18,7 @@ import {
     type GuardCreateContext,
     type GuardDeleteContext,
     type GuardUpdateContext,
+    type HookAuthority,
     type JobContext,
     type New,
     type OrderBy,
@@ -195,12 +196,13 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
 }
 
 // 6.1 and section 9: one context type for each kind and operation.
-hooks.guard('notes/notes', 'create', ({ user, values, db }: GuardCreateContext<'notes/notes'>) => {
+hooks.guard('notes/notes', 'create', ({ user, authority, values, db }: GuardCreateContext<'notes/notes'>) => {
     const read: ReadDb = db
+    const ofUser: 'user' = authority
     if (values.owner !== user.id) {
         throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
     }
-    log.debug('notes.guard', 'checked', { read })
+    log.debug('notes.guard', 'checked', { read, ofUser })
 })
 hooks.guard('notes/notes', 'update', async ({ values, old, db }: GuardUpdateContext<'notes/notes'>) => {
     const title: string | undefined = values.title
@@ -217,8 +219,9 @@ hooks.before('notes/notes', 'create', async ({ record, db }: BeforeCreateContext
     const [row] = await db.sql<{ n: number }>`SELECT count(*) AS n FROM notes_notes WHERE owner = ${record.owner}`
     record.count = row?.n ?? 0
 })
-hooks.before('notes/notes', 'update', ({ record, old, user }: BeforeUpdateContext<'notes/notes'>) => {
-    record.title = `${old.title} (${user?.id ?? 'server'})`
+hooks.before('notes/notes', 'update', ({ record, old, user, authority }: BeforeUpdateContext<'notes/notes'>) => {
+    const how: HookAuthority = authority
+    record.title = `${old.title} (${user?.id ?? 'server'}, ${how === 'full' ? 'full' : 'rules'})`
 })
 hooks.before('notes/authors', 'delete', async ({ record, db }: BeforeDeleteContext<'notes/authors'>) => {
     const notes = await db.find('notes/notes', { where: eq(note.author, record.id), limit: 2 })
@@ -243,9 +246,9 @@ hooks.after('notes/notes', 'create', async ({ record, seq, db }: AfterCreateCont
 hooks.after('notes/notes', 'update', ({ record, old }: AfterUpdateContext<'notes/notes'>) => {
     log.info('notes.after', 'changed', { from: old.title, to: record.title })
 })
-hooks.after('notes/notes', 'delete', ({ record, user }: AfterDeleteContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'delete', ({ record, user, authority }: AfterDeleteContext<'notes/notes'>) => {
     const caller: UserDb | null = user === null ? null : db.as(user)
-    log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null })
+    log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null, full: authority === 'full' })
 })
 jobs.define('send-notice', async ({ payload, job, db }: JobContext<{ noteId: string }>) => {
     await db.get('notes/notes', payload.noteId)

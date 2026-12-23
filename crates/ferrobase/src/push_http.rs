@@ -20,7 +20,7 @@ use axum::response::Response;
 use axum::routing::{delete, post};
 use ferrobase_auth::AuthError;
 use ferrobase_auth::http::PlainHttpPeers;
-use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::guard::INSECURE_TRANSPORT;
 use ferrobase_auth::push_devices::NewPushDevice;
 use ferrobase_auth::service::Auth;
 use ferrobase_data::{Clock, is_ulid};
@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::files_http::{finish_unread, insecure_bearer, route_fault};
-use crate::routes_http::{RouteCaller, bearer, before, busy, caller_with, closing, error_answer, refuse, refused};
+use crate::routes_http::{RouteCaller, bearer, before, busy, caller_with, closing, error_answer, refuse, refused, request_client};
 
 /// The most bytes of the body of a registration.
 pub const DEVICE_BODY_BYTES: usize = 4096;
@@ -95,7 +95,7 @@ async fn admit(
     sign_in: &str,
 ) -> Result<Admitted, Box<Response>> {
     let headers = &parts.headers;
-    if let Err(refusal) = routes.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = routes.caller.admit(request_client(routes.caller.as_ref(), headers, peer)) {
         return Err(Box::new(refused(&refusal)));
     }
     if insecure_bearer(&routes.plain_http, parts, peer) {

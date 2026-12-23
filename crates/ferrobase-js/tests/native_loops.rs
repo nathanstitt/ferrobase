@@ -13,33 +13,19 @@
 //! test takes about one minute (each abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace of
 //! 2 s; a row that runs on the CPU ends at its CPU limit of 1 s).
 use std::collections::BTreeMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::SystemTimer;
 use ferrobase_js::{Bundle, EngineCounts, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread};
 
 use crate::native_rows::{NOT_QUICK, OTHER_CALLS, PROTOTYPES, prototype_code, receivers, row_code};
-use crate::support::test_path;
+use crate::support::{in_child_of, test_path};
 
-/// The time after which a child gives up: a failure path only. A passing child ends long before it.
-const WATCHDOG: Duration = Duration::from_secs(60);
-
-/// True in the child process of the test `name`. The child also starts its watchdog.
+/// True in the child process of the test `name`. The child also starts the watchdog of the support module, whose line
+/// names the wait in progress.
 fn in_child(name: &str) -> bool {
-    if std::env::var("FERROBASE_CHILD").ok().as_deref() != Some(name) {
-        return false;
-    }
-    // The sender is never dropped, so the watchdog wakes only at its limit.
-    let (keep, never) = mpsc::channel::<()>();
-    std::mem::forget(keep);
-    ferrobase_log::spawn_thread(move || {
-        if never.recv_timeout(WATCHDOG).is_err() {
-            println!("WATCHDOG: a step of the child did not return");
-            std::process::exit(3);
-        }
-    });
-    true
+    in_child_of("FERROBASE_CHILD", name)
 }
 
 /// Runs the test `name` in a child process with the environment `row`, and returns its standard output, after it

@@ -286,7 +286,7 @@ fn a_cross_package_refusal_names_the_importing_module() {
         std::fs::write(root.join(file), "x").unwrap();
     }
     let package = |name: &str| ClientPackage { help: Some("help".into()), ..bare(name, root.join("packages").join(name)) };
-    let owners = ClientOwners::new(&root, &[package("notes"), package("extra")]).unwrap();
+    let owners = ClientOwners::new(&root, &[package("notes"), package("extra")], crate::PackageImports::default()).unwrap();
     let ids = ids();
     let request = |importer: &str, purpose: FilePurpose| FileRequest {
         importer: importer.into(),

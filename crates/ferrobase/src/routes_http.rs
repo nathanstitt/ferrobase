@@ -32,8 +32,8 @@ use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName, SessionKindValue};
 use ferrobase_js::{
-    BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
+    ADDRESS_HEADERS, BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, ClientAddress, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits,
+    RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
 use ferrobase_packages::package_auth::{BearerRefusal, bearer_refusal, parse_bearer};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
@@ -95,13 +95,19 @@ impl CallerRefusal {
 
 /// Who the bearer of a route request is (ruling 8): the `Authenticator` of 1c, through [`AuthRouteCaller`].
 pub trait RouteCaller: Send + Sync {
-    /// Counts one request of the client in the limit of each route (ruling 28), before the bearer is read. The default
-    /// counts nothing.
+    /// The client address of a request from `peer` with the `X-Forwarded-For` value `forwarded_for`. The default reads
+    /// no header and gives the canonical form of the peer (an IPv4 address in IPv6 form is the IPv4 address).
+    fn client_address(&self, peer: IpAddr, _forwarded_for: Option<&str>) -> IpAddr {
+        peer.to_canonical()
+    }
+
+    /// Counts one request of the client address `client` in the limit of each route (ruling 28), before the bearer is
+    /// read. The default counts nothing.
     ///
     /// # Errors
     ///
     /// `rate_limited` (429) with the wait.
-    fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+    fn admit(&self, _client: IpAddr) -> Result<(), CallerRefusal> {
         Ok(())
     }
 
@@ -211,8 +217,14 @@ fn storage_refusal() -> CallerRefusal {
 }
 
 impl RouteCaller for AuthRouteCaller {
-    fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
-        let client = client_address(peer, forwarded_for, &self.trusted_proxies);
+    /// The client of the request: behind a trusted proxy, the right-most entry of `X-Forwarded-For` that is not trusted.
+    /// For the full rule (also the fallback when an entry is not an address, or when each entry is trusted), see
+    /// [`ferrobase_auth::http::address::client_address`].
+    fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        client_address(peer, forwarded_for, &self.trusted_proxies)
+    }
+
+    fn admit(&self, client: IpAddr) -> Result<(), CallerRefusal> {
         self.throttle.check(LimitClass::R, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
             code: error.code,
             status: error.status,
@@ -808,33 +820,65 @@ async fn pump(mut frames: BodyStream<Body>, sender: mpsc::Sender<Result<Bytes, B
     }
 }
 
-/// The request headers for the JS, in order: no `authorization` and no `cookie`.
+/// The request headers for the JS, in order: no `authorization`, no `cookie`, and no header that can carry a client
+/// address ([`ADDRESS_HEADERS`]: an untrusted peer can write each; a route reads `ctx.client`).
 fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)
-        .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .filter(|(name, _)| !ADDRESS_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| (name.as_str().to_string(), latin1_text(value.as_bytes())))
         .collect()
 }
 
-/// The refusal of a request before anything of it is read, or `None`: the limit of 1c counts it (also one that no route
-/// matches, ruling 28), and a bearer must not cross a plain HTTP link from a peer that the rule of the server does not
-/// allow (as `/api/auth`). The routes of packages and the top-level paths of Rust packages take the same two rules.
+/// The bytes of a header value as text, one character for each byte (U+0000 to U+00FF), as the Fetch standard reads
+/// them. A UTF-8 decode is wrong here: a byte that is no part of UTF-8 becomes U+FFFD, which `Headers` refuses.
+fn latin1_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| char::from(*byte)).collect()
+}
+
+/// The header value of `text`, one byte for each character: the reverse of [`latin1_text`]. `None` for a character
+/// over U+00FF, or for a byte that hyper refuses.
+fn latin1_value(text: &str) -> Option<HeaderValue> {
+    let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c).ok()).collect();
+    HeaderValue::from_bytes(&bytes?).ok()
+}
+
+/// The client address `ip` with its network for a limit, as a route reads it (`ctx.client`, or the extension of a Rust
+/// package route).
+pub(crate) fn client_of(ip: IpAddr) -> ClientAddress {
+    ClientAddress { address: ip.to_canonical(), network: limit_key(ip) }
+}
+
+/// The client address of a request from `peer`: the one place that reads `X-Forwarded-For`, through the rule of `caller`.
+pub(crate) fn request_client(caller: &dyn RouteCaller, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    caller.client_address(peer, forwarded_for(headers).as_deref())
+}
+
+/// The client address of a request, or its refusal before anything of it is read: the limit of 1c counts it (also one
+/// that no route matches, ruling 28), and a bearer must not cross a plain HTTP link from a peer that the rule of the
+/// server does not allow (as `/api/auth`). The routes of packages and the top-level paths of Rust packages take the same
+/// two rules.
+///
+/// # Errors
+///
+/// The answer of the refusal (boxed: an answer is large).
 pub(crate) fn admit_request(
     caller: &dyn RouteCaller,
     plain_http: &PlainHttpPeers,
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
     peer: IpAddr,
-) -> Option<Response> {
-    if let Err(refusal) = caller.admit(peer, forwarded_for(headers).as_deref()) {
-        return Some(refused(&refusal));
+) -> Result<IpAddr, Box<Response>> {
+    let client = request_client(caller, headers, peer);
+    if let Err(refusal) = caller.admit(client) {
+        return Err(Box::new(refused(&refusal)));
     }
     let tls = extensions.get::<TlsTransport>().is_some();
     if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
-        return Some(refuse(403, "insecure_transport", INSECURE_TRANSPORT));
+        return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
-    None
+    Ok(client)
 }
 
 /// `request` with the dot segments of its path below `/api/<package>` removed (Task 1b of dav-2), so that no route of a
@@ -863,12 +907,16 @@ async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): Con
     if let Some(package) = package
         && let Some(route) = rust.package(&package)
     {
-        let (parts, body) = request.into_parts();
-        let refusal = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
-        return match refusal {
+        let (mut parts, body) = request.into_parts();
+        let admitted = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
+        return match admitted {
             // The package reads its body itself; a refusal leaves it unread, as a refusal of a JavaScript route does.
-            Some(refusal) => finish_unread_body(&service, Some(body), refusal),
-            None => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
+            Err(refusal) => finish_unread_body(&service, Some(body), *refusal),
+            Ok(client) => {
+                // The package reads the client address of the server; it does not compute one of its own.
+                parts.extensions.insert(client_of(client));
+                RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await
+            }
         };
     }
     let (parts, body) = request.into_parts();
@@ -893,9 +941,10 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
     let Some((package, path)) = package_and_path(parts.uri.path()) else { return not_found_json() };
-    if let Some(refusal) = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
-        return refusal;
-    }
+    let client = match admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
+        Ok(client) => client,
+        Err(refusal) => return *refusal,
+    };
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };
     // A name that is no package of this generation is no package here: the 404 JSON of `/api/{*rest}`.
@@ -938,6 +987,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         url: format!("{}{path_and_query}", service.origin),
         headers: forwarded(&parts.headers),
         caller,
+        client: Some(client_of(client)),
         body: taken.body,
         request_id: service.request_id("route"),
     };
@@ -966,8 +1016,9 @@ fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
 }
 
 /// The name and value of a header of the route, or `None` for a header that hyper refuses or that the route must not set.
+/// The value goes out one byte for each character, as the route read the request headers ([`latin1_text`]).
 fn header_of(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
-    let parsed = HeaderName::from_bytes(name.as_bytes()).ok().zip(HeaderValue::from_str(value).ok());
+    let parsed = HeaderName::from_bytes(name.as_bytes()).ok().zip(latin1_value(value));
     let Some((header, text)) = parsed else {
         tracing::warn!(header = name, "a route set a header that hyper refuses: it is dropped");
         return None;
@@ -1281,6 +1332,37 @@ mod tests {
         assert_eq!(parses, ["match parse_bearer(headers) {"]);
         let (_, after) = code.split_once("pub(crate) fn bearer(headers: &HeaderMap)").unwrap();
         assert!(after.split_once("\n}\n").unwrap().0.contains("match parse_bearer(headers) {"), "the parse is not in `bearer`");
+    }
+
+    /// G19, R4 (ruling 11): the headers of a JavaScript route have no bearer, no cookie, and no header that can carry a
+    /// client address.
+    #[test]
+    fn forwarded_drops_the_bearer_the_cookie_and_the_forwarded_chain() {
+        let mut headers = HeaderMap::new();
+        let names =
+            ["authorization", "cookie", "x-forwarded-for", "forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-test"];
+        for name in names {
+            headers.insert(HeaderName::from_static(name), HeaderValue::from_static("203.0.113.9"));
+        }
+        let names: std::collections::BTreeSet<String> = forwarded(&headers).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, std::collections::BTreeSet::from(["x-test".to_string()]));
+    }
+
+    /// TinyCld G87: a route header goes out one byte for each character; a character over U+00FF, or NUL, CR or LF,
+    /// drops the header (with a warning), as hyper would refuse it.
+    #[test]
+    fn a_route_header_is_one_byte_for_each_character_and_refuses_a_wide_or_a_control_character() {
+        assert_eq!(header_of("x-a", "caf\u{e9}").map(|(_, value)| value.as_bytes().to_vec()), Some(b"caf\xE9".to_vec()));
+        for bad in ["\u{4e2d}", "a\u{0}b", "a\rb", "a\nb"] {
+            assert!(header_of("x-a", bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// The default rule reads no header and gives the canonical peer.
+    #[test]
+    fn the_default_client_address_is_the_canonical_peer_and_reads_no_header() {
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(NoCallers.client_address(mapped, Some("203.0.113.9")), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 
     fn service() -> Arc<RouteService> {

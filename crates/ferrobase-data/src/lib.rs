@@ -82,7 +82,7 @@ pub use grants::{Capability, Grants, PackageGrants, is_listener_name};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
-pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
+pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{
@@ -118,9 +118,9 @@ pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, Seat
 pub use seat::{SeatHook, SeatScript};
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
-    Busy, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession, HookTable,
-    JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer, Written,
-    write_error,
+    Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
+    HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
+    WriteSource, Written, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

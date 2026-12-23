@@ -105,7 +105,7 @@ impl Fx {
 
     /// The statement `text` of `package` in a transaction, which holds the writer.
     fn in_transaction(&self, package: &str, text: &str, params: Vec<SqlValue>) -> Result<(), DbError> {
-        let tx = self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+        let tx = crate::scripted::full_transaction(&self.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
         let answer = tx.request(TxRequest::Sql { text: text.into(), params, scope: Some(self.scope(package)) });
         match answer {
             TxReply::SqlRows(_) => Ok(()),

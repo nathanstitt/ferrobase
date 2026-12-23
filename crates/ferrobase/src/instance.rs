@@ -501,7 +501,8 @@ impl Instance {
         };
         // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
         let port80_rule = plain_http.clone();
-        let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
+        let sync = http::SyncSocket { hub: hub.clone(), caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)) };
+        let router = http::app_router(sync, plain_http, api(auth_http), routes, site, ota, top_level);
         // Each request of a supervised instance runs in the `org` span of its org (ruling 16).
         let router = match &org_log {
             Some(_) => router.layer(axum::middleware::from_fn_with_state(span.clone(), in_org_span)),

@@ -305,3 +305,43 @@ fn the_types_name_the_dav_registries() {
     let notes = std::fs::read_to_string(app.path().join("packages/notes/server/ferrobase-env.d.ts")).unwrap();
     assert!(!notes.contains("dav."), "{notes}");
 }
+
+/// The allow table of `packages/notes/lib/emoji/normalize.ts`, as its text stands in the source and in the web output.
+const EMOJI_TABLE: &str = "1f44d+ 1f44e+ 1f64f+ 270c-fe0f+ 2764-fe0f 1f602 1f389 1f62e 1f622 1f440 2705 1f525";
+
+/// The answer of the public route `POST /api/<package>/emoji` for `value`: the canonical form of the emoji, or null.
+fn normalized(dav: &DavApp, package: &str, value: &str) -> Value {
+    let url = format!("{}/api/{package}/emoji", dav.server.url);
+    let body = json!({ "value": value }).to_string();
+    let (status, answer) = match ureq::post(&url).set("Content-Type", "application/json").send_string(&body) {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap()),
+        Err(error) => panic!("{url}: {error}"),
+    };
+    assert_eq!(status, 200, "{url}: {answer}");
+    serde_json::from_str::<Value>(&answer).unwrap()["emoji"].clone()
+}
+
+/// Plan package-imports, Task 8 (spec 14.4): `notes` publishes its emoji normalizer through the `exports` of its
+/// `package.json`. Its own server code and client route import it by the own npm name, and the server code and a client
+/// route of `drive` (a package with the required peer `notes`) import it by the entry `@ferrobase-example/notes/lib/emoji/
+/// normalize`. Both server routes give the canonical form, and the web output holds one copy of the module.
+#[test]
+fn the_example_shares_the_emoji_normalizer() {
+    let dav = DavApp::start();
+    for package in ["drive", "notes"] {
+        assert_eq!(normalized(&dav, package, "❤"), json!("❤\u{fe0f}"), "{package}: the heart gets U+FE0F");
+        assert_eq!(normalized(&dav, package, "❤\u{fe0f}"), json!("❤\u{fe0f}"), "{package}: the canonical heart stays");
+        assert_eq!(normalized(&dav, package, "✌\u{fe0f}\u{1f3fd}"), json!("✌\u{1f3fd}"), "{package}: a tone absorbs U+FE0F");
+        assert_eq!(normalized(&dav, package, "❤\u{1f3fd}"), Value::Null, "{package}: the heart takes no tone");
+        assert_eq!(normalized(&dav, package, "not an emoji"), Value::Null, "{package}: text is no emoji");
+    }
+    let mut copies = 0;
+    for entry in std::fs::read_dir(dav.data.path().join("build/assets")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "js") {
+            copies += std::fs::read_to_string(&path).unwrap().matches(EMOJI_TABLE).count();
+        }
+    }
+    assert_eq!(copies, 1, "the routes of notes and drive share one copy of the allow table");
+}

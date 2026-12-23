@@ -172,7 +172,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`, the record of
+    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_kv_limits`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`, the record of
     // seeding and the tables of files too), and none of a migration.
     assert_eq!(
         tables,
@@ -187,6 +187,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_horizons",
             "_jobs",
             "_kv",
+            "_kv_limits",
             "_meta",
             "_package_lock",
             "_package_ops",
@@ -293,9 +294,14 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
     // The copy has no server code of its own: its routes would conflict with those of `notes`. Nor has it the help of
-    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares.
+    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares. Nor has
+    // it the `package.json` of `notes` (an npm name is of one package, `package_npm_name_taken`), its emoji module, or the
+    // route that imports that module by the npm name of `notes` (`package_not_a_peer`).
     std::fs::remove_dir_all(journal.join("server")).unwrap();
     std::fs::remove_dir_all(journal.join("help")).unwrap();
+    std::fs::remove_file(journal.join("package.json")).unwrap();
+    std::fs::remove_dir_all(journal.join("lib")).unwrap();
+    std::fs::remove_file(journal.join("routes/about.tsx")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
@@ -1079,9 +1085,14 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
     // The copy has no server code of its own: its routes would conflict with those of `notes`. Nor has it the help of
-    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares.
+    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares. Nor has
+    // it the `package.json` of `notes` (an npm name is of one package, `package_npm_name_taken`), its emoji module, or the
+    // route that imports that module by the npm name of `notes` (`package_not_a_peer`).
     std::fs::remove_dir_all(journal.join("server")).unwrap();
     std::fs::remove_dir_all(journal.join("help")).unwrap();
+    std::fs::remove_file(journal.join("package.json")).unwrap();
+    std::fs::remove_dir_all(journal.join("lib")).unwrap();
+    std::fs::remove_file(journal.join("routes/about.tsx")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));

@@ -41,12 +41,19 @@ pub(crate) struct NativeEntry {
 }
 
 impl NativeEntry {
-    /// The entry of the routes of `scan` in `app`, for the packages `client`.
+    /// The entry of the routes of `scan` in `app`, for the packages `client`, with the map of the imports by npm name
+    /// `imports`.
     ///
     /// # Errors
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
-    pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
+    pub(crate) fn of(
+        app: &Path,
+        scan: &RouteScan,
+        mode: NativeMode,
+        client: &[ClientPackage],
+        imports: crate::PackageImports,
+    ) -> Result<Self, BuildError> {
         let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
             packages_code: code,
@@ -56,7 +63,7 @@ impl NativeEntry {
             help_warnings: warnings,
             code: entry_module(&scan.routes, mode),
             mounts: RouteMounts::of(app, &scan.routes, client)?,
-            owners: ClientOwners::new(app, client)?,
+            owners: ClientOwners::new(app, client, imports)?,
         })
     }
 }

@@ -85,7 +85,7 @@ fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {
 }
 
 fn begin(fx: &Fx, request_id: &str) -> TxHandle {
-    fx.db.transaction(origin(request_id), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+    crate::scripted::full_transaction(&fx.db, origin(request_id), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
 }
 
 fn enqueued(reply: TxReply) -> String {

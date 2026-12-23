@@ -70,7 +70,7 @@ pub(crate) enum SideKind {
     ListenerAuthenticate,
     /// The frame of a listener call: its bytes, once, before the handler runs. Served only in a listener call.
     ListenerFrame,
-    /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
+    /// `ctx.auth.events` (the read of the auth event log by managers, Task 4): a page of the auth event log for the caller of the
     /// call. Served only in a route call with a caller and in a call of `rpc.define`.
     AuthEvents,
     /// The `signal` of a statement of `ctx.db.read` aborted (ruling 2 of plan user-sql-read): interrupts the statement of
@@ -208,7 +208,7 @@ impl SideKind {
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
-    /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
+    /// while it waits for a place of the convert service. A read of the auth event log takes one, so that one call cannot
     /// park an unbounded number of reads on the blocking pool.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
@@ -559,7 +559,7 @@ pub(crate) struct SideContext {
     /// The record of a call of `rpc.define`, of a function rule of a channel and of a listener call: a caller that a
     /// recheck found gone marks it. `None` for each other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
-    /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
+    /// The read of the auth event log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
     /// The cancels of the open reads of the call (`read.cancel`, ruling 2 of plan user-sql-read): the reads of this call
     /// only, never a read that a request names by another table.

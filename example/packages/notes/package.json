@@ -1,0 +1,6 @@
+{
+    "name": "@ferrobase-example/notes",
+    "exports": {
+        "./lib/emoji/*": "./lib/emoji/*.ts"
+    }
+}

@@ -9,6 +9,7 @@ mod css;
 mod depfix;
 pub mod dev;
 mod diagnostic;
+mod duplicates;
 mod env;
 mod error;
 mod fingerprint;
@@ -21,6 +22,7 @@ pub mod module_order;
 mod native;
 mod output;
 mod package_files;
+mod package_imports;
 mod packages_module;
 mod page_ids;
 mod pnpm_patches;
@@ -38,12 +40,15 @@ mod syntax;
 mod tailwind;
 mod text;
 mod uniwind;
+pub mod walk;
 mod web;
 
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};
+pub use error::{
+    BuildError, CrossPackageImport, ExportMissing, FailedBuild, NativeModuleReason, OptionalForm, OptionalUse, PackageImportFacts,
+};
 pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
@@ -74,18 +79,22 @@ pub use output::{
     ServerModuleFile, ServerPackageFile, ServerStepFile, SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use package_files::is_package_directory;
+pub use package_imports::{
+    ExportsError, ImportingPackage, OPTIONAL_QUERY, PackageExports, PackageImports, import_package_name, optional_specifiers,
+    parse_exports, type_entries,
+};
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
-pub use resolve::MissingSet;
+pub use resolve::{GENERATED_MARK, GENERATED_TSCONFIG, MissingSet, app_tsconfig_paths};
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{
     USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
 };
 pub use server_module::{
-    OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
-    build_server_bundle_with_files, has_data_steps, server_entry,
+    OutputModule, SERVER_EXTENSIONS, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart,
+    StepModule, build_server_bundle_with_files, build_server_bundle_with_imports, has_data_steps, server_entry,
 };
 pub use sources::MODULE_TREE_MARKER;
 pub use text::{same_generated_text, shell_word};
@@ -131,6 +140,27 @@ pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[Str
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Import)
+}
+
+/// As [`web_resolve_for_tests`], for a `require()` of `specifier`: the resolver takes the `require` condition, not
+/// `import`.
+///
+/// # Errors
+/// The text of the resolve error.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn web_require_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Require)
+}
+
+#[cfg(feature = "test-support")]
+fn web_resolve_kind(
+    app: &std::path::Path,
+    importer: &std::path::Path,
+    specifier: &str,
+    kind: rolldown_common::ImportKind,
+) -> Result<std::path::PathBuf, String> {
     use oxc_resolver::FileSystem as _;
     let resolver = rolldown_resolver::Resolver::new(
         rolldown_fs::OsFileSystem::new(false),
@@ -140,7 +170,7 @@ pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, 
         resolve::web_resolve_options(),
     );
     resolver
-        .resolve(Some(importer), specifier, rolldown_common::ImportKind::Import, false)
+        .resolve(Some(importer), specifier, kind, false)
         .map(|resolved| std::path::PathBuf::from(resolved.path.as_str()))
         .map_err(|error| error.to_string())
 }

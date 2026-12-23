@@ -691,6 +691,7 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
             call_id: "call-1".to_string(),
             request_id: "request-1".to_string(),
             identity: identity("alice"),
+            client: None,
         },
     );
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
@@ -699,9 +700,9 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
 }
 
 /// A rule acts only for its user and is no route or rpc call: it has no `ctx.auth`, and the raw request `auth.events` is
-/// `unavailable_here` in it (the read of the audit log by managers, Task 4). The service is never called.
+/// `unavailable_here` in it (the read of the auth event log by managers, Task 4). The service is never called.
 #[test]
-fn a_rule_has_no_read_of_the_audit_log() {
+fn a_rule_has_no_read_of_the_auth_event_log() {
     let server = server(
         "channels.define('notes.audit', { subscribe: async (ctx) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))
@@ -811,7 +812,13 @@ impl Server {
     /// Starts the function `function` for alice with `args`, as a task.
     fn spawn_call(&self, function: &str, args: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
         let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
-        let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
+        let request = RpcRequest {
+            args,
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: identity("alice"),
+            client: None,
+        };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move {
             match pool.rpc(found, request, limits()).await {

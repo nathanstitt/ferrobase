@@ -354,6 +354,11 @@ enum Command {
         /// seed starts with the snapshot of this environment. Default: the setting seed.env, else test.
         #[arg(long, value_name = "NAME")]
         env: Option<String>,
+        /// A proxy whose X-Forwarded-For the server reads, and that may send a session over plain HTTP (it ends TLS in
+        /// front of the server), as a CIDR range (10.0.0.0/8). Any number of times. `@ferrobase/client/testing` passes
+        /// `127.0.0.1/32` for `startServer({ trustProxy: true })`.
+        #[arg(long = "trusted-proxy", value_name = "CIDR")]
+        trusted_proxy: Vec<String>,
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
@@ -2058,11 +2063,18 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, routes, listeners } => {
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code, listeners })
-                .await
-                .map(done)
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
+                app,
+                prebuilt,
+                env,
+                trusted_proxy,
+                server_code,
+                listeners,
+            })
+            .await
+            .map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };

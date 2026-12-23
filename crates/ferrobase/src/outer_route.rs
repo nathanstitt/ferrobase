@@ -12,12 +12,14 @@ use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Request};
 
-/// `request` with only the extensions that an inner router reads: the peer address, the original URI, the TLS mark and
-/// the upgrade of the connection. The parameters and the matched path of the outer route are gone.
+/// `request` with only the extensions that an inner router reads: the peer address, the client address of the server
+/// (a Rust package route reads it), the original URI, the TLS mark and the upgrade of the connection. The parameters and
+/// the matched path of the outer route are gone.
 pub(crate) fn without_outer_route(request: Request) -> Request {
     let (mut parts, body) = request.into_parts();
     let mut kept = axum::http::Extensions::new();
     keep::<ConnectInfo<SocketAddr>>(&mut parts.extensions, &mut kept);
+    keep::<ferrobase_js::ClientAddress>(&mut parts.extensions, &mut kept);
     keep::<axum::extract::OriginalUri>(&mut parts.extensions, &mut kept);
     keep::<ferrobase_auth::http::TlsTransport>(&mut parts.extensions, &mut kept);
     keep::<hyper::upgrade::OnUpgrade>(&mut parts.extensions, &mut kept);
