@@ -214,7 +214,17 @@ So:
 - A registration now adds approximately 0.15 ms to each update of a registered collection (before: approximately 0.19 ms): approximately 45 % of the time of a write of one row.
 - The p99 increases by 0.24 to 0.36 ms (before: 0.33 to 0.41 ms). The p99 is noisy at these loads, so this result is not certain.
 - One trim step holds the writer for approximately 18 ms (24 ms at most). The trim deletes 1000 rows in each step, so it does not hold the writer for a long time.
-- The example does not measure an update of a collection with no registration in a database where another collection has one.
+- An update of a collection with no registration costs nothing more when another collection of the database has a registration (the next table).
+
+A third mode of the example updates `bench/items` while only `bench/peers`, a second collection with the same 12 fields, has the registration of 7 fields. The results of three runs on commit 469726511 (the load average of brokkr was 13.2, 13.9 and 15.3 at the start of the runs; each run does the three modes one after the other):
+
+| Run | Load | Mean, no audit | Mean, other collection registered | Mean difference | p99, no audit | p99, other collection registered | Audit rows written |
+|---|---|---|---|---|---|---|---|
+| 1 | 13.2 | 310 µs | 286 µs | −24 µs (−7.7 %) | 484 µs | 341 µs | 0 |
+| 2 | 13.9 | 303 µs | 292 µs | −10 µs (−3.4 %) | 360 µs | 417 µs | 0 |
+| 3 | 15.3 | 302 µs | 326 µs | +24 µs (+8.0 %) | 483 µs | 616 µs | 0 |
+
+The differences go in the two directions and are in the noise of this load. So an unregistered collection pays no measurable cost: the audit writer of its commit looks only for the captured changes of the registered collection, and finds none. In the same runs, the mode with the registration on the updated collection gave +185 to +198 µs; that is more than in the pairs above, because the load was higher.
 
 ### 8.5 What stays, and why
 

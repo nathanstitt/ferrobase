@@ -1,9 +1,11 @@
 //! The cost of the record audit log (design `docs/specs/2026-12-22-audit-core-design.md`, section 8).
 //!
-//! It measures 10 000 updates of one bool field of a 12-field collection through [`Database::system_write`], once with
-//! no audit registration and once with a registration of 7 fields (the bool field is one of them, so each update writes
-//! an audit row). Each mode has its own file database in a temp dir, with the WAL and `synchronous = NORMAL`, as the
-//! server. Warm-up updates run first. Then it measures one step of the retention trim (`audit::trim_step` with the age
+//! It measures 10 000 updates of one bool field of a 12-field collection (`bench/items`) through
+//! [`Database::system_write`], in three modes: with no audit registration; with a registration of 7 fields of
+//! `bench/items` (the bool field is one of them, so each update writes an audit row); and with the same registration on
+//! `bench/peers`, a second collection of the same 12 fields, so the updated collection has no registration in a
+//! database where another collection has one. Each mode has its own file database in a temp dir, with the WAL and
+//! `synchronous = NORMAL`, as the server. Warm-up updates run first. Then it measures one step of the retention trim (`audit::trim_step` with the age
 //! cut, 1000 deletes) through the same `system_write` as the trim timer of the server.
 //!
 //! Run it in release mode: `cargo run --release -p ferrobase-data --example audit_cost`.
@@ -17,8 +19,8 @@ use ferrobase_data::{
 
 const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
-/// `bench/items`: 12 fields.
-const BENCH: &str = r#"{"formatVersion":6,"collections":{"items":{"fields":{
+/// The 12 fields of `bench/items` and of `bench/peers`.
+const FIELDS: &str = r#"{
     "seen":{"type":"bool","required":true,"default":false},
     "flagged":{"type":"bool","required":true,"default":false},
     "answered":{"type":"bool","required":true,"default":false},
@@ -31,7 +33,24 @@ const BENCH: &str = r#"{"formatVersion":6,"collections":{"items":{"fields":{
     "size":{"type":"int","required":false},
     "received":{"type":"date","required":false},
     "note":{"type":"text","required":false}
-},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+}"#;
+
+/// The compiled schema of the package `bench`: `items` and `peers`, each with [`FIELDS`].
+fn bench() -> String {
+    let collection = format!(r#"{{"fields":{FIELDS},"indexes":[],"rules":{{"read":{{}},"create":{{}},"update":{{}},"delete":{{}}}}}}"#);
+    format!(r#"{{"formatVersion":6,"collections":{{"items":{collection},"peers":{collection}}}}}"#)
+}
+
+/// What the audit log records in a run.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// No registration.
+    Off,
+    /// A registration on `bench/items`, the collection that the run updates.
+    Updated,
+    /// A registration on `bench/peers` only: the run updates a collection with no registration.
+    Other,
+}
 
 const RECORDS: usize = 1000;
 const WARM: usize = 2000;
@@ -44,13 +63,18 @@ fn items() -> Result<CollectionName, Failure> {
     Ok(CollectionName::parse("bench/items")?)
 }
 
-fn schema(audited: bool) -> Result<Schema, Failure> {
+fn schema(mode: Mode) -> Result<Schema, Failure> {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE)?;
-    schema.merge(Schema::from_compiled(&PackageName::parse("bench")?, BENCH)?)?;
-    if audited {
+    schema.merge(Schema::from_compiled(&PackageName::parse("bench")?, &bench())?)?;
+    let registered = match mode {
+        Mode::Off => None,
+        Mode::Updated => Some(items()?),
+        Mode::Other => Some(CollectionName::parse("bench/peers")?),
+    };
+    if let Some(registered) = registered {
         let fields = ["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"];
         let entry = AuditEntry { fields: fields.iter().map(|field| (*field).to_string()).collect(), parent: None };
-        schema.set_audit(AuditSet::new([(items()?, entry)]));
+        schema.set_audit(AuditSet::new([(registered, entry)]));
     }
     schema.validate()?;
     Ok(schema)
@@ -70,8 +94,8 @@ fn id(n: usize) -> String {
     new_ulid(1_700_000_000_000, random)
 }
 
-fn open(dir: &std::path::Path, audited: bool) -> Result<Database, Failure> {
-    let schema = schema(audited)?;
+fn open(dir: &std::path::Path, mode: Mode) -> Result<Database, Failure> {
+    let schema = schema(mode)?;
     let ddl = ddl(&schema)?;
     let db = Database::open(&dir.join("data"), schema, Options::default())?;
     db.with_writer(move |conn| conn.execute_batch(&ddl))??;
@@ -119,9 +143,9 @@ fn audit_rows(db: &Database) -> Result<i64, Failure> {
     Ok(db.with_writer(|conn| conn.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)))??)
 }
 
-fn run(audited: bool) -> Result<(Stats, Database, tempfile::TempDir), Failure> {
+fn run(mode: Mode) -> Result<(Stats, Database, tempfile::TempDir), Failure> {
     let dir = tempfile::tempdir()?;
-    let db = open(dir.path(), audited)?;
+    let db = open(dir.path(), mode)?;
     let collection = items()?;
     for n in 0..WARM {
         update(&db, &collection, n)?;
@@ -138,17 +162,29 @@ fn micros(duration: Duration) -> f64 {
 }
 
 fn main() -> Result<(), Failure> {
-    let (off, _off_db, _off_dir) = run(false)?;
-    let (on, on_db, _on_dir) = run(true)?;
+    let (off, _off_db, _off_dir) = run(Mode::Off)?;
+    let (on, on_db, _on_dir) = run(Mode::Updated)?;
+    let (other, other_db, _other_dir) = run(Mode::Other)?;
+    if audit_rows(&other_db)? != 0 {
+        return Err("an update of a collection with no registration wrote an audit row".into());
+    }
     println!("updates: {UPDATES} (after {WARM} warm-up), {RECORDS} records, 12 fields, system_write, WAL, synchronous=NORMAL");
-    println!("no audit:      mean {:8.1} us  p99 {:8.1} us  max {:8.1} us", micros(off.mean), micros(off.p99), micros(off.max));
-    println!("audit 7 fields: mean {:8.1} us  p99 {:8.1} us  max {:8.1} us", micros(on.mean), micros(on.p99), micros(on.max));
-    println!(
-        "difference:    mean {:+8.1} us ({:+.1} %)  p99 {:+8.1} us",
-        micros(on.mean) - micros(off.mean),
-        (on.mean.as_secs_f64() / off.mean.as_secs_f64() - 1.0) * 100.0,
-        micros(on.p99) - micros(off.p99)
-    );
+    let line = |label: &str, stats: &Stats| {
+        println!("{label:<26} mean {:8.1} us  p99 {:8.1} us  max {:8.1} us", micros(stats.mean), micros(stats.p99), micros(stats.max));
+    };
+    line("no audit:", &off);
+    line("audit 7 fields:", &on);
+    line("other collection audited:", &other);
+    let difference = |label: &str, stats: &Stats| {
+        println!(
+            "{label:<26} mean {:+8.1} us ({:+.1} %)  p99 {:+8.1} us",
+            micros(stats.mean) - micros(off.mean),
+            (stats.mean.as_secs_f64() / off.mean.as_secs_f64() - 1.0) * 100.0,
+            micros(stats.p99) - micros(off.p99)
+        );
+    };
+    difference("difference, audit:", &on);
+    difference("difference, other:", &other);
 
     // Each audit row is older than `before`: each age step deletes TRIM_ROWS rows until fewer are left.
     let rows = audit_rows(&on_db)?;
