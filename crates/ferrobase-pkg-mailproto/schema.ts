@@ -374,8 +374,6 @@ const messages = collection({
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['raw'] },
-        // The sweep of orphan drafts reads the drafts of the org in pages by id at each run, not each message.
-        { fields: ['direction', 'id'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {

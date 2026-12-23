@@ -87,8 +87,7 @@ fn guests(data: &PackageData, users: &[String]) -> Result<BTreeSet<String>, Data
 
 /// Each user of `mailbox`, one time, with the highest role of its direct rows and of its groups' rows (ruling 44), in
 /// user id order. A row with a role that is not known is not used. A guest is never a user of a mailbox (spec 11.3: a
-/// guest reads and writes nothing of a mailbox), whatever rows name it, so it is never a writer: the sweep deletes its
-/// drafts.
+/// guest reads and writes nothing of a mailbox), whatever rows name it, so it is never a writer.
 ///
 /// # Errors
 /// The read errors of `data`.

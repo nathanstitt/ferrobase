@@ -2315,13 +2315,6 @@
             "raw"
           ],
           "unique": false
-        },
-        {
-          "fields": [
-            "direction",
-            "id"
-          ],
-          "unique": false
         }
       ],
       "rules": {

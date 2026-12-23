@@ -125,10 +125,6 @@ pub enum StoreError {
     /// Nothing is written.
     #[error("draft")]
     Draft,
-    /// The sweep delete ([`delete_draft`]) found a row that is not a draft, or a draft with another `_version` than the
-    /// one that the sweep read. Nothing is written.
-    #[error("draft_changed")]
-    DraftChanged,
 }
 
 impl From<DataError> for StoreError {
@@ -643,22 +639,11 @@ pub fn store_copy_with_hook(
     copy_with_tries(store, (blob, parsed), target, meta, extra, |number| Ok(Seam { stale: hook(number)? }))
 }
 
-/// One try of a delete: the reads, then `between` (the test seam; production gives a no-op), then the one write. With
-/// `draft_version`, the row must still be a draft with that `_version`; the delete op carries the `_version` of the read,
-/// so a change after the read gives `Stale`, and the next try refuses it. It gives the thread that the delete keeps (a
-/// thread with other messages), or `None` (a draft, or the last message of its thread).
-fn try_delete(
-    data: &PackageData,
-    message: &str,
-    draft_version: Option<i64>,
-    between: &mut dyn FnMut() -> Result<(), StoreError>,
-) -> Tried<Option<String>> {
+/// One try of a delete: the reads, then `between` (the test seam; production gives a no-op), then the one write. The
+/// delete op carries the `_version` of the read, so a change after the read gives `Stale`. It gives the thread that the
+/// delete keeps (a thread with other messages), or `None` (a draft, or the last message of its thread).
+fn try_delete(data: &PackageData, message: &str, between: &mut dyn FnMut() -> Result<(), StoreError>) -> Tried<Option<String>> {
     let row = data.get(MESSAGES, message)?.ok_or(DataError::NotFound)?;
-    if let Some(version) = draft_version
-        && (text(&row, "direction") != Some(Direction::Draft.as_str()) || version_of(&row)? != Some(version))
-    {
-        return Err(StoreError::DraftChanged);
-    }
     let mailbox_id = text(&row, "mailbox").unwrap_or_default().to_string();
     let mailbox = data.get(MAILBOXES, &mailbox_id)?.ok_or(DataError::NotFound)?;
     let size = int(&row, "size").unwrap_or(0);
@@ -731,15 +716,15 @@ fn thread_ops_of_delete(
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///
-/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no user-facing caller
-/// yet. Its one system caller is the sweep of orphan drafts, through its variant [`delete_draft`]. A later user-facing
-/// caller (an expunge, a draft replace) must check the user's right to the delete before the call, and must give the
-/// delete a real actor for the audit log (S5-S7 review, item 1).
+/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no caller yet. A later
+/// user-facing caller (an expunge, a draft replace) must check, before the call, that the user is a writer of the mailbox
+/// of the message (`writer(mailbox)`; a draft is shared by the members of its mailbox, so its author is not a term), and
+/// must give the delete a real actor for the audit log (S5-S7 review, item 1).
 ///
 /// # Errors
 /// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data` for each other read or write error.
 pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreError> {
-    delete_checked(data, message, None, &mut |_| Ok(()))
+    delete_checked(data, message, &mut |_| Ok(()))
 }
 
 /// [`delete_message`] with a test seam (feature `test-support`): `hook` gets the number of the try (0 for the first)
@@ -753,28 +738,13 @@ pub fn delete_message_with_hook(
     message: &str,
     hook: &mut dyn FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    delete_checked(data, message, None, hook)
+    delete_checked(data, message, hook)
 }
 
-/// Blocking. The delete of the sweep of orphan drafts: as [`delete_message`], but it deletes the row `message` only when
-/// it is still a draft (`direction = draft`) with the `_version` `version` that the sweep read.
-///
-/// # Errors
-/// `DraftChanged` for a row that is not a draft or that has another `_version`; else the errors of [`delete_message`].
-pub fn delete_draft(data: &PackageData, message: &str, version: i64) -> Result<(), StoreError> {
-    delete_checked(data, message, Some(version), &mut |_| Ok(()))
-}
-
-/// [`delete_message`] and [`delete_draft`]: `draft_version` is the `_version` of the draft that the sweep read, or `None`
-/// for a delete of any message. `between` is the test seam of each try, by its number.
-fn delete_checked(
-    data: &PackageData,
-    message: &str,
-    draft_version: Option<i64>,
-    between: &mut dyn FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
+/// [`delete_message`]: `between` is the test seam of each try, by its number.
+fn delete_checked(data: &PackageData, message: &str, between: &mut dyn FnMut(usize) -> Result<(), StoreError>) -> Result<(), StoreError> {
     for number in 0..=MAX_RETRIES {
-        let Some(kept) = try_delete(data, message, draft_version, &mut || between(number))? else { continue };
+        let Some(kept) = try_delete(data, message, &mut || between(number))? else { continue };
         // The core gives the write no read of a collection in its transaction (the `also` step reaches private tables
         // only), so the summary of the write can miss a state change that committed after its reads. The thread task of
         // the follower also handles that change: when it writes the summary before the delete commits, the delete gets
