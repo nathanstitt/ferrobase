@@ -958,7 +958,7 @@ This section is the auth event log (`_auth_events`). The record audit log of pac
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name. The exception: a wrong R23 code of the `_otp` row of an address of no user is a `sign_in.failed` row with no user, and its detail `name` is a keyed hash of the row's class A name (the log label), never the address (the ruling after Task 28: R23 does the same write for each address). Its bound is the bound below, counted by that hash.
 - A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot fill the log. The bound counts the rows in the database from the start of the window; a success or a restart does not clear it. Past the bound, one `sign_in.failed_suppressed` row of the window holds the count of the further failures, so no failure goes unrecorded.
-- A user reads the own events (R11). R48 and the server call `ctx.auth.events` read the log of other users: a superuser all rows, a manager the manager view (below; plan `docs/plans/2026-12-22-auth-events-read.md`, TinyCld's G68 and G71). The row keeps the cut IP and the user agent.
+- A user reads the own events (R11). R48 and the server call `ctx.auth.events` read the log of other users: a superuser all rows, a manager the manager view (below; plan `docs/plans/2026-12-22-auth-events-read.md`, TinyCld's G68 and G71; widened by the owner decision of 2026-12-23). The row keeps the cut IP and the user agent.
 - Rows are kept 1 year: 365 days (`auth.eventKeepDays`; the owner's answer).
 - A change through the control socket or by the CLI has the actor `cli`, and its detail holds the uid of the caller.
 
@@ -1021,7 +1021,7 @@ For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org s
 
 **The rulings of the plan (2026-12-22; the owner can veto):**
 
-1. A manager reads the own events and those of the users that it may act on (section 6). This is narrower than each non-superuser user, and equal to G68. If wrong: widen term 2.
+1. A manager reads the own events and those of the users that it may act on (section 6). This is narrower than each non-superuser user, and equal to G68. **Vetoed by the owner decision of 2026-12-23:** term 2 is now each non-superuser user, of any role. The act-on rule of section 6 does not change.
 2. The subject is the `user` column. A row with no subject is for a superuser only.
 3. A row with a superuser actor and a normal subject is in the view (G71 needs it), with the actor id, and with the request fields blank.
 4. The detail is an allowlist for each kind; a kind that is not listed is for a superuser only.

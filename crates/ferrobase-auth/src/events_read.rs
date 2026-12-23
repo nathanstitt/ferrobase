@@ -2,8 +2,8 @@
 //! `ctx.auth.events`). A superuser reads each row. A manager reads the manager view: the kinds of [`MANAGER_EVENTS`]
 //! about the own user and about each user that is not a superuser, of any role (spec 23.1 term 2, owner decision
 //! 2026-12-23; the act-on rule of spec 6 is narrower and stays for acts), with no row of a superuser time, the request
-//! fields of another actor blank, and only the listed detail keys. Each term of the view is in one static SQL statement with bound values; the projection of the detail
-//! is in Rust after the read.
+//! fields of another actor blank, and only the listed detail keys. Each term of the view is in one static SQL
+//! statement with bound values; the projection of the detail is in Rust after the read.
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Map, Value};
 
