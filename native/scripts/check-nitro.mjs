@@ -47,7 +47,7 @@ export function checkNitro({ nativeDir, appDir }) {
         }
     }
 
-    const copies = appCopies(app)
+    const copies = appCopies(app, native)
     if (copies.length > 1) {
         problems.push(`The app tree has ${copies.length} copies of ${NITRO}. It must have one:`)
         for (const copy of copies) {
@@ -170,50 +170,80 @@ function findPackageDir(startDir, name) {
     }
 }
 
-// Each Nitro package directory (one for each real path) that the app can reach: in the node_modules of the app and
-// of each ancestor, in nested node_modules, below scopes, and in the .pnpm store of pnpm.
-function appCopies(app) {
-    const copies = new Map()
-    for (let dir = app; ; dir = dirname(dir)) {
-        walkModules(join(dir, 'node_modules'), copies)
+// Each Nitro package directory (one for each real path) that the bundle of the app can reach. The native resolver
+// looks upward from the real path of each importer, so the walk reads: the node_modules of the app and of each real
+// ancestor, nested node_modules, scopes, the .pnpm store of pnpm, and for each link (a `link:` dependency or a
+// workspace member) the node_modules of its real target and of each real ancestor of the target. The same for the
+// real ancestors of native/ (native/node_modules itself is a separate problem).
+function appCopies(app, native) {
+    const walker = { copies: new Map(), modules: new Set(), ancestors: new Set() }
+    walkUpward(walker, realOrSelf(app))
+    walkUpward(walker, dirname(realOrSelf(native)))
+    return [...walker.copies.values()].sort()
+}
+
+// Walks the node_modules of dir and of each of its ancestors. An ancestor that the walker read before had its own
+// ancestors read too, so the walk stops there.
+function walkUpward(walker, start) {
+    for (let dir = start; !walker.ancestors.has(dir); dir = dirname(dir)) {
+        walker.ancestors.add(dir)
+        walkModules(walker, join(dir, 'node_modules'))
         if (dir === parse(dir).root) {
             break
         }
     }
-    return [...copies.values()].sort()
 }
 
-// Walks one node_modules directory. It does not follow a link: the target of a link is in a store that the walk
-// also reads, or is a workspace package. But a link with the Nitro name counts, by its real path.
-function walkModules(modules, copies) {
+// Walks one node_modules directory once (by its real path), so a link cycle ends.
+function walkModules(walker, modules) {
+    if (!isDirectory(modules)) {
+        return
+    }
+    const real = realpathSync(modules)
+    if (walker.modules.has(real)) {
+        return
+    }
+    walker.modules.add(real)
     for (const entry of listDir(modules)) {
         const path = join(modules, entry.name)
         if (entry.name === '.pnpm' && entry.isDirectory()) {
             for (const stored of listDir(path)) {
                 if (stored.isDirectory()) {
-                    walkModules(join(path, stored.name, 'node_modules'), copies)
+                    walkModules(walker, join(path, stored.name, 'node_modules'))
                 }
             }
         } else if (entry.name.startsWith('@') && entry.isDirectory()) {
             for (const scoped of listDir(path)) {
-                visitPackage(join(path, scoped.name), scoped, copies)
+                visitPackage(walker, join(path, scoped.name), scoped)
             }
         } else {
-            visitPackage(path, entry, copies)
+            visitPackage(walker, path, entry)
         }
     }
 }
 
-function visitPackage(path, entry, copies) {
+function visitPackage(walker, path, entry) {
     if (entry.name === NITRO) {
         if (existsSync(join(path, 'package.json'))) {
             const real = realpathSync(path)
-            if (!copies.has(real)) {
-                copies.set(real, path)
+            if (!walker.copies.has(real)) {
+                walker.copies.set(real, path)
             }
         }
     } else if (entry.isDirectory()) {
-        walkModules(join(path, 'node_modules'), copies)
+        walkModules(walker, join(path, 'node_modules'))
+    } else if (entry.isSymbolicLink() && isDirectory(path)) {
+        const target = realpathSync(path)
+        walkModules(walker, join(target, 'node_modules'))
+        walkUpward(walker, dirname(target))
+    }
+}
+
+function realOrSelf(path) {
+    try {
+        return realpathSync(path)
+    } catch {
+        return path
     }
 }
 

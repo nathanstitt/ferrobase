@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+    chmodSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+    writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, test } from 'node:test'
@@ -63,7 +73,8 @@ function nitroPackage(dir, version = V) {
 
 // A tree with one native package and one hoisted app, all at the same Nitro version.
 function makeTree() {
-    const native = join(root, 'native')
+    // native/ is in a repository directory that is no ancestor of the app.
+    const native = join(root, 'repo', 'native')
     const app = join(root, 'app')
     writeJson(join(native, 'package.json'), {
         name: '@ferrobase/native',
@@ -103,7 +114,8 @@ function setJson(path, change) {
 }
 
 beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'check-nitro-'))
+    // The real path: the check names a copy that it finds through a link by the real path of the link target.
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'check-nitro-')))
     chmodSync(root, 0o700)
     assert.equal(statSync(root).mode & 0o777, 0o700)
 })
@@ -241,6 +253,45 @@ describe('checkNitro', () => {
         const upper = join(root, 'node_modules', 'react-native-nitro-modules')
         nitroPackage(upper)
         assertNames(problems(tree), upper)
+    })
+
+    test('a link to a package outside the app with a nested copy fails and names the copy', () => {
+        const tree = makeTree()
+        const target = join(root, 'client')
+        writeJson(join(target, 'package.json'), { name: '@ferrobase/client' })
+        const nested = join(target, 'node_modules', 'react-native-nitro-modules')
+        nitroPackage(nested)
+        mkdirSync(join(tree.app, 'node_modules', '@ferrobase'), { mode: 0o700 })
+        symlinkSync(target, join(tree.app, 'node_modules', '@ferrobase', 'client'))
+        assertNames(problems(tree), nested)
+    })
+
+    test('a link to a workspace member counts a copy in the node_modules of an ancestor of the member', () => {
+        const tree = makeTree()
+        const member = join(root, 'ws', 'packages', 'lib')
+        writeJson(join(member, 'package.json'), { name: 'lib' })
+        const upper = join(root, 'ws', 'node_modules', 'react-native-nitro-modules')
+        nitroPackage(upper)
+        symlinkSync(member, join(tree.app, 'node_modules', 'lib'))
+        assertNames(problems(tree), upper)
+    })
+
+    test('a copy in the node_modules of an ancestor of native/ counts', () => {
+        const tree = makeTree()
+        const upper = join(dirname(tree.native), 'node_modules', 'react-native-nitro-modules')
+        nitroPackage(upper)
+        assertNames(problems(tree), upper)
+    })
+
+    test('link cycles end', () => {
+        const tree = makeTree()
+        const a = join(root, 'cycle', 'a')
+        writeJson(join(a, 'package.json'), { name: 'a' })
+        mkdirSync(join(a, 'node_modules'), { mode: 0o700 })
+        symlinkSync(a, join(a, 'node_modules', 'a'))
+        symlinkSync(a, join(tree.app, 'node_modules', 'a'))
+        symlinkSync(tree.app, join(tree.app, 'node_modules', 'app'))
+        assert.deepEqual(problems(tree), [])
     })
 
     test('a copy under native/ outside codegen/ fails', () => {
