@@ -1314,3 +1314,29 @@ async fn parallel_starts_are_separate() {
     assert_eq!(answered.len(), 2, "two ids");
     assert_eq!(rows, answered, "two rows");
 }
+
+/// A user delete (R44 with its offboard, here from the CLI) ends each live package session of the user with the reason
+/// `deleted`, as each other session: the row is ended, and R3 with its refresh token is `invalid_refresh`. A new start
+/// of the deleted user, with a proof of its old email, is `not_found`.
+#[tokio::test]
+async fn a_user_delete_ends_the_package_sessions() {
+    let auth = TestAuth::start(start_settings()).await;
+    let user = auth.make_user("guest").await;
+    let answer = auth.package_session(&user, "demo", "r", Proof::Email).await;
+    let refresh = answer.refresh_token.clone().expect("a refresh token");
+    assert_eq!(package_rows(&auth, &user.id), [(answer.session.id.clone(), None)], "the session is live");
+
+    let (service, id) = (auth.auth().clone(), user.id.clone());
+    ferrobase_spawn::spawn_blocking(move || {
+        ferrobase_auth::ops::user_delete_to(&service, &Actor::Cli { uid: 0 }, &id, &ferrobase_auth::ops::DeleteRequest::default())
+    })
+    .await
+    .expect("the delete ends")
+    .expect("the delete");
+
+    assert_eq!(package_rows(&auth, &user.id), [(answer.session.id.clone(), Some("deleted".to_string()))], "the row is ended");
+    let reply = auth.http().post("/api/auth/refresh", &json!({"refreshToken": refresh})).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "invalid_refresh"), "{reply:?}");
+    let error = StartCall::proved(&user).on(&auth).await.expect_err("a deleted user");
+    assert_eq!((error.code, error.status), ("not_found", 404));
+}

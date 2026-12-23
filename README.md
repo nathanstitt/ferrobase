@@ -285,6 +285,8 @@ The calls:
 
 The new owner must be a user that is not deleted, not disabled, and not the leaver. The delete checks this in its transaction. Core allows a guest; a package can refuse one (mail does).
 
+The delete ends each session of the leaver, also each package session (see "Sessions from a package route"), with the reason `deleted`. The demo marker `users.demo_package` stays on the deleted row. `ensure` and `start` refuse a deleted user (`not_found`), so the marker gives no session.
+
 The event `user.deleted` (R48, superuser) has the detail `{ email, transfer_to, options, reassigned, packages }`, also `self: true` for a self-delete and `via: <package>` for a delete of server code. It commits with the delete or not at all. The record audit log records the reassign and the writes of the hooks: the actor is `system` for R44 and a seed, `cli` for the CLI, the user of the call for `auth.admin.remove`, and the leaver for R57 and `auth.removeSelf`.
 
 The codes:

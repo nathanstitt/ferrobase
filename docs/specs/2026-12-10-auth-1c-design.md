@@ -264,6 +264,8 @@ A user delete can give the rows of the leaver to another user. It also lets each
 
 Both phases get the same context. The leaver is still live while the hooks run, so a hook sees the role, the `group_members` rows and the profile rows.
 
+Step 4 ends each session of the leaver, also each session of the kind `package` (section 22b), with the reason `deleted`. The demo marker `users.demo_package` stays on the deleted row; `ensure` and `start` refuse a deleted user (`not_found`), so the marker gives no session.
+
 - JS `ctx`: `user` (`id`, `name`, `email`, `username`, `role`, as the row was before the delete), `to` (`id`, `name`, `role`, or null), `actor` (`Caller | null`: the user who deletes, with the kind of its session; the kind `server` for `auth.admin.remove`; null for the CLI and a seed), `options` (frozen; `{}` when absent), `dryRun`, `self`, and `db`: the `Tx` of the delete transaction, with full authority, as a `before` hook gets.
 - Rust `OffboardContext`: `user()`, `to()`, `actor()`, `options()`, `dry_run()`, `self_delete()`, `read` (bound SQL under the package layer) and `write` (validated ops, only on collections that the package can address). A Rust step must use only this context: each other database handle sends a command to the writer, which runs the step, so the call waits for itself forever (F5). A Rust step must cause no effect outside the transaction.
 - A hook returns nothing or a flat record of counts: at most 32 keys, each key matches `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to 2^53 − 1. A Rust step returns `OffboardCounts`, with the same limits. Core checks them.
