@@ -1106,6 +1106,25 @@ async fn a_guest_reads_no_domain_group_or_address() {
     }
 }
 
+/// Plan offboard, D6: a guest is no user of mail, so the term `aMailUser` of `identities.read` hides an identity of the
+/// guest that the server wrote, by id and in a find. The twin: `bob`, a member, reads his own that the server wrote.
+#[tokio::test]
+async fn a_guest_reads_no_identity_that_the_server_wrote() {
+    let fx = fixture().await;
+    let identity = |id: &str, user: &str| {
+        row(&[("id", text(id)), ("user", text(user)), ("address", text(&fx.address_support)), ("mailbox", text(&fx.support))])
+    };
+    let (of_eve, of_bob) = (test_id("id-eve-srv"), test_id("id-bob-srv"));
+    fx.system().insert(IDENTITIES, identity(&of_eve, &fx.eve)).expect("an identity of eve that the server wrote");
+    fx.system().insert(IDENTITIES, identity(&of_bob, &fx.bob)).expect("an identity of bob that the server wrote");
+    let eve = fx.user(&fx.eve);
+    assert!(eve.get(IDENTITIES, &of_eve).expect("a read").is_none(), "eve, a guest, reads her identity by id");
+    assert!(found_ids(&eve, IDENTITIES).is_empty(), "eve, a guest, finds an identity");
+    let bob = fx.user(&fx.bob);
+    assert!(bob.get(IDENTITIES, &of_bob).expect("a read").is_some(), "the twin: bob reads his identity by id");
+    assert!(found_ids(&bob, IDENTITIES).contains(&of_bob), "the twin: bob finds his identity");
+}
+
 /// SS7 (A2): a shared row stays out of Drafts and in its mailbox: `bob` cannot move it to Drafts or to the Inbox of
 /// `sales` (of which he is a member). The twin: he moves it to Archive.
 #[tokio::test]

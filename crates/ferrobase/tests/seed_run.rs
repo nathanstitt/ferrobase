@@ -783,6 +783,56 @@ fn the_clean_up_purges_a_user_that_an_admin_deleted() {
     assert!(row(&db, "users", &ann).is_none(), "the row is purged: {:?}", table(&db, "users"));
 }
 
+/// The offboard hook of the seed test: it refuses the delete of `rex`, and logs each other delete with the leaver's address
+/// and the target. The leaver's address comes from the users row, so a log entry shows that the hook ran before the purge.
+const CREW_SEED_HOOK: &str = "import { hooks, reject } from 'ferrobase:server'\n\
+    hooks.offboard(async (ctx) => {\n\
+        if (ctx.user.email === 'rex@example.test') throw reject('keep_rex', 'rex stays')\n\
+        await ctx.db.create('crew/log', { entry: `${ctx.user.email}>${ctx.to === null ? 'kept' : ctx.to.id}` })\n\
+    })\n";
+
+/// Plan offboard, D4: a seed user delete runs the offboard of the packages in Keep mode. `ctx.users.delete` and the
+/// clean-up each run the hook with `ctx.to` null before the purge, and a refusal of the hook fails the seed step: the user
+/// stays live.
+#[test]
+fn a_seed_user_delete_runs_the_offboard_in_keep_mode() {
+    let app = fixture_app();
+    let crew = app.path().join("packages/crew");
+    common::copy_dir(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/offboard/packages/crew")), &crew);
+    std::fs::write(crew.join("server/index.ts"), CREW_SEED_HOOK).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let db = db_of(dir.path());
+    person(dir.path(), "bob@example.test", "member", false);
+    let rex = person(dir.path(), "rex@example.test", "member", false);
+    // demo deletes bob, and no package seeds ann any more: the clean-up deletes her.
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.delete('bob@example.test')\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    std::fs::write(
+        app.path().join(EXTRA_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let mut log = column(&table(&db, "crew_log"), "entry");
+    log.sort();
+    assert_eq!(log, ["ann@example.test>kept", "bob@example.test>kept"]);
+    assert_eq!(column(&table(&db, "users"), "email"), ["rex@example.test"], "bob and ann are purged");
+    let refused = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.delete('rex@example.test')\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), refused).unwrap();
+    let output = in_place(app.path(), dir.path(), "test");
+    assert!(!output.status.success(), "the refusal fails the seed step");
+    assert!(stderr_of(&output).contains("offboard_refused"), "{}", stderr_of(&output));
+    assert_eq!(row(&db, "users", &rex).unwrap()["deleted"], 0, "rex stays live");
+    assert_eq!(table(&db, "crew_log").len(), 2, "the refused delete logs nothing");
+}
+
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
 /// names each failed job.
 #[test]

@@ -90,6 +90,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
+- **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
 - **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
@@ -196,6 +197,55 @@ seat rule not checked: server not running
 ```
 
 The CLI knows this from a mark (the `_meta` key `seat_rule`) that the server writes at each backend start, and under `serve` at each change of the server code and at an orderly stop. So the mark can be old: after a crash right after a code change, it can tell the rule of the code before. For a build that was never started, it is missing, so the command prints no line. A mark that cannot be read gives the line. With a running server, the CLI goes through the control socket, and the rule is checked.
+
+### User delete and offboard
+
+The spec is section 6c of `docs/specs/2026-12-10-auth-1c-design.md`. A user delete keeps the `users` row in the state "deleted" (section 6a). In the same writer transaction, it runs the offboard: the packages hand over or clean up what the leaver owns.
+
+- **Two modes.** Keep (no `transferTo`): the rows of the leaver stay and point at the deleted row. Transfer (`transferTo` is a user id): core writes the new owner into each field that a schema declares as a reassign field. The hooks of the packages run in both modes; in Keep mode `ctx.to` is null.
+- **A reassign field.** Declare it in `schema.ts` with `relation('users', { offboard: 'reassign' })`. Only a single relation to the core collection `users` can have the key; each other use is the schema error `offboard_field_invalid`. The option adds no column, so it needs no migration. Core rewrites each row with a validated update (types, required, unique, relations, change capture) with full authority, with no rules and no hooks. There is no row cap: the writer holds the transaction for the time that the rewrite takes. A unique clash stops the delete with `conflict`. Use the hook, not the declaration, for a table of memberships.
+
+  ```ts
+  tasks: collection({
+      fields: {
+          title: text(),
+          owner: relation('users', { onDelete: 'setNull', offboard: 'reassign' }),
+      },
+  }),
+  ```
+
+- **The order** in the transaction: the `before` hooks of each package (`hooks.offboard.before`, `RustPackage::offboard_before`), the core reassign, the main hooks (`hooks.offboard`, `RustPackage::offboard`), then the state "deleted", the clean-up, the end of the sessions and the event. Each phase runs in package-name order. The leaver is still live while the hooks run. The delete runs no `beforeCommit` hook and no `after` hook.
+- **Fail closed.** A refusal or a failure of any part rolls the whole delete back: no reassign, no package write, no state change, no event.
+- **Dry run.** `dryRun` runs all of the delete, then rolls it back. The answer has the same counts. No event, no session end, and a `jobs.enqueue` of a hook is dropped.
+
+The calls:
+
+- **R44** `DELETE /api/auth/admin/users/{id}?transferTo=<user id>&dryRun=true`, with an optional body `{ "options": {…} }`. A manager with step-up, as before. `options` is one JSON object of at most 4096 bytes, which core does not read: it goes to the hooks and to the event. The answer is 200 `{ reassigned, packages, dryRun }`. `reassigned` maps each `<package>/<collection>.<field>` to the count of rewritten rows; `packages` maps each package to the counts of its hooks. The client call is `auth.admin.remove(id, { transferTo?, options?, dryRun? })`.
+- **R57** `DELETE /api/auth/me?dryRun=true`, with the same optional body: the user deletes the own account. It needs step-up. An impersonation session and an API token get `not_allowed`. It is Keep mode only: `transferTo` is `invalid_request`. The client call is `auth.deleteAccount({ options?, dryRun? })`.
+- **Server code:** `auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` of `ferrobase:server`, in a route, an RPC function or a listener. They act as the user of the call (see "Server code", "The offboard hooks").
+- **The CLI and the control socket:** `ferrobase auth delete-user --user <id or email> [--transfer-to <id or email>] [--options <json>] [--dry-run]`, and the op `user.delete` with `{ user, transfer_to?, options?, dry_run? }`. The command needs a running server: with no server it fails with `offboard_unavailable`, because only the server runs the hooks of the packages.
+- **Seeds:** `ctx.users.delete` and the seed clean-up run the offboard in Keep mode before the purge. A refusal fails the seed step. A seed run starts no Rust package, so a seed delete runs no Rust step.
+
+The new owner must be a user that is not deleted, not disabled, and not the leaver. The delete checks this in its transaction. Core allows a guest; a package can refuse one (mail does).
+
+The event `user.deleted` (R48, superuser) has the detail `{ email, transfer_to, options, reassigned, packages }`, also `self: true` for a self-delete and `via: <package>` for a delete of server code. It commits with the delete or not at all. The record audit log records the reassign and the writes of the hooks: the actor is `system` for R44 and a seed, `cli` for the CLI, the user of the call for `auth.admin.remove`, and the leaver for R57 and `auth.removeSelf`.
+
+The codes:
+
+| Code | Status | When |
+|---|---|---|
+| `transfer_target_invalid` | 400 | The new owner is not a user, is deleted or disabled, or is the leaver |
+| `invalid_request` | 400 | A bad `options` (no object, over 4096 bytes), another query key, a key twice, `transferTo` on R57 |
+| `not_allowed` | 403 | An impersonation session or an API token; server code with no user of the call, or with no right over the target |
+| `reauth_required` | 403 | R57 and `auth.removeSelf` with no fresh step-up proof |
+| `conflict` | 409 | A reassign clashes with a unique index. `error.detail` is `{ field, index, package }` |
+| `offboard_refused` | 409 | A package refused. `error.detail` is `{ package, reason, message }` |
+| `last_owner`, `last_superuser` | 409 | The delete would remove the last owner or the last enabled superuser |
+| `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. `error.detail` is `{ package }`; the cause goes to the server log only |
+| `server_busy` | 503 | No runtime of the server code is free for the hooks; send the request again |
+| `offboard_unavailable` | 503 | The CLI with no server |
+
+The client calls throw a `FerrobaseError` whose `detail` holds `error.detail`.
 
 ### Behind a reverse proxy
 
@@ -1879,7 +1929,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It and the clean-up run the offboard of the packages in Keep mode before the purge (see "User delete and offboard"); a refusal of a package fails the seed step, and the user stays. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -2206,6 +2256,13 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 
 **Files.** `files()` gives `put`, `get`, `open`, `duplicate` and `duplicate_for`. `put` takes a `limit` and uses the smaller of it and `files.maxUploadMb`. A put to a full disk or quota (`StorageFull` or `QuotaExceeded`) is `no_space` (507). It leaves no temp file and no row. An S3 store never gives `no_space`. `duplicate` makes a new unattached file row of the same blob, with the owner of the source. `duplicate_for(record, owner)` does the same, but the new row is `owner`'s: a write as a user attaches only a file of that user, so a copy that a user makes needs it. Each reads the source row and makes the new row in one step, so a row names the blob at all times and a sweep cannot delete it. When the source row is gone, the result is `not_found` and no row is made.
 
+**Offboard.** A Rust package can hand over or clean up the rows of a deleted user (see "Auth", "User delete and offboard"). It implements `RustPackage::offboard_before` (before the core reassign) and `RustPackage::offboard` (after it). Each gets an `OffboardContext` and returns `Result<OffboardCounts, OffboardError>`; the default of each does nothing. The steps run in the delete transaction, in package-name order, with the JS hooks of the same phase. Only an active, started package has a step, so a seed delete runs no Rust step.
+
+- `OffboardContext` gives `user()`, `to()` (`None` in Keep mode), `actor()`, `options()`, `dry_run()`, `self_delete()`, `read(work)` (bound SQL under the layer of the package) and `write(ops)` (validated ops, only on collections that the package can address).
+- Use only the context for data. Each other handle (`PackageData`, `PackageDb`, `Database`, `PackageContext::system`) sends a command to the writer, which runs the step, so the call waits for itself and the writer stops forever.
+- Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
+- `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
+
 **Changes.** `changes()` gives the handle for sync tokens.
 
 - `watch(watches)` replaces the live watches of the package. Each watch is a collection, a scope column (a `relation` or `text` field) and a retention of 1 to 365 days. The call is all or nothing. The errors are `collection_not_addressable`, `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`, `watch_taken`, `server_busy` and `storage`. A collection that the package cannot address is `collection_not_addressable`, also when it does not exist. A (collection, column) that a live watch of another package holds is `watch_taken`. A stopped writer is `server_busy`. The watches are stored, so they work at each start before the package calls `watch`.
@@ -2507,8 +2564,18 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
-- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest and a deleted user read no `identities` (also not one that the server wrote for them), `domains`, `domain_groups` or `addresses`: the rules have the term `aMailUser` (not a guest, and a role that is not empty).
 - The `rule` addresses are the reconciler's: no client writes or deletes one.
+
+**A deleted user.** `Mail::offboard` runs in the transaction of a user delete (see "Auth", "User delete and offboard"; mail spec, section 11.3):
+
+- It deletes the leaver's identities, and each identity that sends from the leaver's personal mailbox or with one of its addresses.
+- It deletes the `rule` addresses of the leaver's personal mailbox.
+- With a new owner (`transferTo`), it moves each `manual` address of the leaver's personal mailbox to the new owner's personal mailbox, so new mail goes there. In Keep mode (also each self-delete), it deletes them, so inbound mail to them is refused as an unknown address.
+- With a new owner, it makes the new owner a direct `owner` of each shared mailbox whose only owner is the leaver. In Keep mode the reconciler then writes `mail_shared_no_owner`.
+- It refuses a guest as the new owner (`offboard_refused`, reason `mail_target_guest`) when the guest would get an address or a mailbox, and a new owner with no personal mailbox (`mail_target_no_mailbox`) when `manual` addresses must move. The whole delete then rolls back.
+- The old mail of the personal mailbox stays, and nobody gets access to it.
+- Its counts (only those that are not zero): `addressesMoved`, `addressesClosed`, `identitiesDeleted`, `mailboxesHandedOver`.
 
 **The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
 
@@ -5232,6 +5299,30 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 - While a seat rule runs inside the write of a `before` or `beforeCommit` hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
 - A bundle with a seat rule gives a write runtime to each `db.transaction` and to each write of `users`, as a bundle with a `guard` or a `before` hook does.
 - A Rust package cannot register a seat rule yet (a later item). Its writes of `users` through the data layer are checked against the JS seat rule.
+
+### The offboard hooks
+
+`hooks.offboard(run)` and `hooks.offboard.before(run)` are not hooks of a collection. A user delete (R44, R57, the CLI, server code and seeds) calls them in its transaction (see "Auth", "User delete and offboard"). `offboard.before` runs before core writes the new owner into the reassign fields; `offboard` runs after it. Each phase runs the hooks of all packages in package-name order. A package has at most one hook of each phase: a second is the load error `offboard_twice`.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+// The new owner gets a note that names the leaver. A guest cannot be the new owner.
+hooks.offboard(async (ctx) => {
+    if (ctx.to?.role === 'guest') throw reject('guest_heir', 'a guest cannot take the notes')
+    if (ctx.to === null) return
+    await ctx.db.create('notes/notes', { title: `The notes of ${ctx.user.name}`, private: true, owner: ctx.to.id })
+    return { notesMade: 1 }
+})
+```
+
+- `ctx` is `{ user, to, actor, options, dryRun, self, db }`. `user` is the leaver as the row was before the delete (`id`, `name`, `email`, `username`, `role`); the row is still live. `to` is the new owner (`id`, `name`, `role`), or `null` in Keep mode (always for a self-delete). `actor` is the `Caller` who deletes, or `null` for the CLI and a seed; for `auth.admin.remove` it is the user of the call with the session kind `server`. `options` is the frozen `options` of the request (`{}` when absent). `self` is true for a self-delete. `db` is the `Tx` of the delete transaction, with full authority, as a `before` hook gets. Both phases get the same values.
+- The hook returns nothing or a record of counts, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`. The answer of the delete and the event carry the counts of each package under `packages`.
+- `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` with `{ package, reason: code, message }`. A `reject` of a `before` hook of a write of `ctx.db` that the hook does not catch refuses in the same way. Each other throw, a timeout (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit and bad counts give `offboard_failed`; the cause goes to the log only. Nothing of the delete commits.
+- A write of `ctx.db` runs its guards and its `before` hooks. The delete runs no `beforeCommit` hook and no `after` hook: a package that needs work after the commit follows `users` (`deleted` true). `ctx.db` cannot change the guarded `users` columns or read the private auth tables; such a write fails the delete, also when the hook catches the error.
+- `fetch`, `mail`, the timers and the other side requests throw `unavailable_here`. `jobs.enqueue` is held to the commit, so a dry run or a failed delete drops it.
+
+`auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` delete a user as the user of the call, in a route, a function of `rpc.define` and a listener call. The call needs a user of a sign-in session: no user, an API token and an impersonation session get `not_allowed`. `auth.admin.remove` needs a superuser, or a manager whose role is above the target's role (never the own row, never a superuser); it skips step-up, because the route owns the confirmation. `auth.removeSelf` needs the fresh step-up proof of the session of the call (`reauth_required`). In a guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, both throw `unavailable_here`. The answer is that of R44, and the event `user.deleted` has `via: <package>`.
 
 ### Limits and their flags
 

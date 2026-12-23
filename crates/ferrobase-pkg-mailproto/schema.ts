@@ -291,6 +291,8 @@ const identities = collection({
         read: (row) => and(eq(row.user, user.id), aMailUser()),
         create: ownIdentity,
         update: ownIdentity,
+        // Defense in depth: the read term already hides the row from a user who is no user of mail, so a delete finds
+        // no row. This term holds if the read rule changes.
         delete: (row) => and(eq(row.user, user.id), aMailUser()),
     },
 })
