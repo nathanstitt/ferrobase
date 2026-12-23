@@ -1,7 +1,8 @@
 //! `ctx.auth.events` with the binary's service (the read of the audit log by managers, Task 4, a security task): a route
 //! of the fixture app `tests/fixtures/routes_auth` calls it for its caller, over the auth service of a `TestAuth` of 1c.
 //! A manager reads the manager view, a member is `forbidden`, a superuser reads each row, an API token is `forbidden`, the
-//! filter has the checks of R48, and each call counts in class G by the caller's user id.
+//! filter has the checks of R48, each call counts in class G by the caller's user id, and an impersonation caller reads
+//! as the user it acts as.
 //!
 //! Test rules: no sleep, no bound on elapsed time. A request waits for its answer; `HANG_GUARD` is a failure path only.
 use crate::server_code;
@@ -136,6 +137,35 @@ async fn a_route_reads_the_audit_log_for_its_caller() {
     let bad = scene.events("?since=0", &manager_token).await;
     assert_eq!(bad["code"], "invalid_request", "{bad}");
     assert!(bad["message"].as_str().unwrap().contains("since must be a whole number"), "{bad}");
+}
+
+/// E3: an impersonation caller reads as the user it acts as, never as the superuser that impersonates. A superuser that
+/// impersonates a member is `forbidden`; one that impersonates a manager reads the manager view: no row about the
+/// superuser (a row that only a superuser reads) is in it. The twin: the superuser's own session reads its own rows.
+#[tokio::test]
+async fn an_impersonation_caller_reads_as_its_target() {
+    let scene = Scene::start().await;
+    let root = scene.auth.make_superuser().await;
+    let manager = scene.auth.make_user("admin").await;
+    let member = scene.auth.make_user("member").await;
+    let root_token = scene.auth.sign_in(&root).await.access_token;
+    scene.auth.sign_in(&manager).await;
+    scene.auth.sign_in(&member).await;
+
+    let as_member = scene.auth.impersonation_session(&member, &root).await.access_token;
+    let refused = scene.events("", &as_member).await;
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+
+    let as_manager = scene.auth.impersonation_session(&manager, &root).await.access_token;
+    let page = scene.events("", &as_manager).await;
+    let seen = subjects(&page);
+    assert!(seen.contains(&manager.id) && seen.contains(&member.id), "the manager view: {page}");
+    assert!(!seen.contains(&root.id), "no row about the superuser: {page}");
+    let of_root = scene.events(&format!("?user={}", root.id), &as_manager).await;
+    assert_eq!(of_root["events"], serde_json::json!([]), "{of_root}");
+
+    let all = scene.events(&format!("?user={}", root.id), &root_token).await;
+    assert!(!subjects(&all).is_empty(), "the twin: the superuser reads its own rows: {all}");
 }
 
 /// E2: each call counts in class G by the caller's user id, in the server's own counters; over the limit the call is
