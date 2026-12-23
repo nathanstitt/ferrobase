@@ -1,5 +1,6 @@
 //! The control store of the router (plan 9-2, rulings 4, 5, 6 and 44): one SQLite file, `<root>/control/router.sqlite`,
-//! with the orgs, the package operations and the org events.
+//! with the orgs, the package operations and the org events, and from plan 9-3 the custom host names, the mail domains,
+//! the tables of the TLS service and the rollouts of a new binary.
 //!
 //! One writer thread owns the one connection that writes; it runs with `synchronous = FULL`, so a commit is on the disk
 //! before the caller hears of it. Reads go through a second connection that is opened read-only. Each statement is
@@ -32,9 +33,10 @@ const OPERATION_EVENT: &str = "INSERT INTO events (org, kind, at, detail) \
 pub const STORE_FILE: &str = "control/router.sqlite";
 
 /// The schema version of the store that this router writes and reads (`PRAGMA user_version`).
-/// Version 2 adds `unnamed_builds`. The router is not released, so a file of version 1 is a version that it does not
-/// know: no step moves an old file to the new version.
-pub const STORE_VERSION: u32 = 2;
+/// Version 2 adds `unnamed_builds`; version 3 the tables of plan 9-3 (ruling 15). The router is not released, so a file
+/// of an earlier version is a version that it does not know: no step moves an old file to the new version (9-3 ruling
+/// 2).
+pub const STORE_VERSION: u32 = 3;
 
 /// The reserved slugs (ruling 6). Each slug that starts with [`ARCHIVED_PREFIX`] is reserved too.
 pub const RESERVED_SLUGS: &[&str] =
@@ -43,9 +45,12 @@ pub const RESERVED_SLUGS: &[&str] =
 /// The start of each reserved slug of the archive (ruling 6).
 pub const ARCHIVED_PREFIX: &str = "archived-";
 
-/// The schema of version 2. `hostnames` and `mail_domains` stay empty until part 9-3. `unnamed_builds` holds each build
-/// that no org names, with the time at which the router first saw it unnamed: the sweep keeps that time over a restart.
-const SCHEMA_V2: &str = "
+/// The schema of version 3 (9-3 ruling 15). `unnamed_builds` holds each build that no org names, with the time at which
+/// the router first saw it unnamed: the sweep keeps that time over a restart. `orgs.binary` is the binary of the org
+/// (null: the default binary). `hostnames` and `mail_domains` are unique by name; an org has at most one primary host
+/// name (the index `hostnames_primary`). `certs`, `acme_accounts` and `tls_names` are the store of the TLS service (9-3
+/// ruling 6). At most one rollout is `active` (the index `rollouts_active`, checklist 6).
+const SCHEMA_V3: &str = "
 CREATE TABLE orgs (
     id TEXT PRIMARY KEY NOT NULL,
     slug TEXT NOT NULL UNIQUE,
@@ -56,7 +61,8 @@ CREATE TABLE orgs (
     build_key TEXT,
     inputs_hash TEXT,
     created_at INTEGER NOT NULL,
-    purged INTEGER NOT NULL CHECK (purged IN (0, 1))
+    purged INTEGER NOT NULL CHECK (purged IN (0, 1)),
+    binary TEXT
 ) STRICT;
 CREATE TABLE operations (
     id INTEGER PRIMARY KEY,
@@ -70,11 +76,60 @@ CREATE TABLE operations (
 CREATE INDEX operations_open ON operations (ended_at);
 CREATE TABLE hostnames (
     name TEXT PRIMARY KEY NOT NULL,
-    org TEXT NOT NULL REFERENCES orgs (id)
+    org TEXT NOT NULL REFERENCES orgs (id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'verified')),
+    primary_name INTEGER NOT NULL CHECK (primary_name IN (0, 1)),
+    added_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    verified_at INTEGER,
+    fails INTEGER NOT NULL CHECK (fails >= 0)
 ) STRICT;
+CREATE INDEX hostnames_org ON hostnames (org);
+CREATE UNIQUE INDEX hostnames_primary ON hostnames (org) WHERE primary_name = 1;
 CREATE TABLE mail_domains (
     name TEXT PRIMARY KEY NOT NULL,
-    org TEXT NOT NULL REFERENCES orgs (id)
+    org TEXT NOT NULL REFERENCES orgs (id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'verified')),
+    added_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    verified_at INTEGER,
+    fails INTEGER NOT NULL CHECK (fails >= 0)
+) STRICT;
+CREATE INDEX mail_domains_org ON mail_domains (org);
+CREATE TABLE certs (
+    name TEXT PRIMARY KEY NOT NULL,
+    directory TEXT NOT NULL,
+    chain_pem TEXT NOT NULL,
+    key_der BLOB NOT NULL,
+    not_after_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE acme_accounts (
+    directory TEXT PRIMARY KEY NOT NULL,
+    credentials TEXT NOT NULL
+) STRICT;
+CREATE TABLE tls_names (
+    name TEXT PRIMARY KEY NOT NULL,
+    owner TEXT NOT NULL,
+    added_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE rollouts (
+    id INTEGER PRIMARY KEY,
+    binary TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'halted', 'done')),
+    parallel INTEGER NOT NULL CHECK (parallel > 0),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    detail TEXT
+) STRICT;
+CREATE UNIQUE INDEX rollouts_active ON rollouts (state) WHERE state = 'active';
+CREATE TABLE rollout_orgs (
+    rollout INTEGER NOT NULL REFERENCES rollouts (id),
+    org TEXT NOT NULL REFERENCES orgs (id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'passed', 'reverted', 'failed')),
+    from_binary TEXT,
+    at INTEGER,
+    detail TEXT,
+    PRIMARY KEY (rollout, org)
 ) STRICT;
 CREATE TABLE events (
     id INTEGER PRIMARY KEY,
@@ -88,7 +143,7 @@ CREATE TABLE unnamed_builds (
     build_key TEXT PRIMARY KEY NOT NULL,
     since INTEGER NOT NULL
 ) STRICT;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 /// The state of an operation that has started and has no end yet.
@@ -165,6 +220,9 @@ pub struct OrgRow {
     pub created_at: i64,
     /// True when the purge deleted the org directory.
     pub purged: bool,
+    /// The SHA-256 in lower hex of the `ferrobase` binary of the org (a file `bin/ferrobase-<hex>`), or `None` for the
+    /// default binary `router.ferrobaseBin` (9-3 ruling 30).
+    pub binary: Option<String>,
 }
 
 /// The fields of a new org.
@@ -210,6 +268,207 @@ pub struct OperationRow {
     pub detail: Option<String>,
 }
 
+/// The age of a `pending` row of `hostnames` or `mail_domains` at which an add of another org replaces it (9-3 rulings
+/// 9 and 12): 7 days, in milliseconds.
+pub const PENDING_REPLACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The state of a row of `hostnames` or `mail_domains` (9-3 rulings 9 and 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NameState {
+    /// The DNS proof is not seen yet: the name does not route.
+    Pending,
+    /// The DNS proof was seen: the name routes to its org.
+    Verified,
+}
+
+impl NameState {
+    /// The text of the state in the store.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameState::Pending => "pending",
+            NameState::Verified => "verified",
+        }
+    }
+
+    /// The state of the text `text`, or `None` for another text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<NameState> {
+        match text {
+            "pending" => Some(NameState::Pending),
+            "verified" => Some(NameState::Verified),
+            _ => None,
+        }
+    }
+}
+
+/// One row of `hostnames` or of `mail_domains` (9-3 rulings 9 and 16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRow {
+    /// The name: a custom host name or a mail domain. The store does not check its form; the caller does.
+    pub name: String,
+    /// The id of the org that holds the name.
+    pub org: String,
+    /// The state.
+    pub state: NameState,
+    /// True for the one primary host name of the org (9-3 ruling 13); always false for a mail domain.
+    pub primary: bool,
+    /// The time of the add, in milliseconds since the Unix epoch.
+    pub added_at: i64,
+    /// The time of the last check of the DNS proof, when there was one.
+    pub checked_at: Option<i64>,
+    /// The time at which the row became `verified`; `None` while it is `pending`.
+    pub verified_at: Option<i64>,
+    /// The count of definitive "no" answers in a row (9-3 ruling 11).
+    pub fails: u32,
+}
+
+/// The result of an add of a host name or a mail domain that the store accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameAdd {
+    /// A new `pending` row.
+    Added,
+    /// The org holds the name already: the store changed nothing (9-3 ruling 34).
+    Held,
+    /// A `pending` row of another org of [`PENDING_REPLACE_MS`] or more was replaced by a new `pending` row (9-3 ruling
+    /// 12).
+    Replaced {
+        /// The id of the org that held the name.
+        from: String,
+    },
+}
+
+/// The result of a check of the DNS proof of a name, that [`Store::set_hostname_state`] and
+/// [`Store::set_mail_domain_state`] write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameCheck {
+    /// The new state.
+    pub state: NameState,
+    /// The time of the check, in milliseconds since the Unix epoch.
+    pub at: i64,
+    /// The count of definitive "no" answers in a row after the check.
+    pub fails: u32,
+}
+
+/// The state of a rollout (9-3 ruling 30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RolloutState {
+    /// The task of the rollout takes the pending orgs. At most one rollout is active.
+    Active,
+    /// The rollout stopped: by the operator, or at the first failed org. It can be active again.
+    Halted,
+    /// The rollout ended. It does not change again.
+    Done,
+}
+
+impl RolloutState {
+    /// The text of the state in the store.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolloutState::Active => "active",
+            RolloutState::Halted => "halted",
+            RolloutState::Done => "done",
+        }
+    }
+
+    /// The state of the text `text`, or `None` for another text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<RolloutState> {
+        match text {
+            "active" => Some(RolloutState::Active),
+            "halted" => Some(RolloutState::Halted),
+            "done" => Some(RolloutState::Done),
+            _ => None,
+        }
+    }
+}
+
+/// The state of one org in a rollout (9-3 ruling 30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RolloutOrgState {
+    /// The org waits for its turn.
+    Pending,
+    /// The move or the pre-open copy of the org runs.
+    Running,
+    /// The org uses the new binary.
+    Passed,
+    /// The org went back to its old binary.
+    Reverted,
+    /// The step of the org failed.
+    Failed,
+}
+
+impl RolloutOrgState {
+    /// The text of the state in the store.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolloutOrgState::Pending => "pending",
+            RolloutOrgState::Running => "running",
+            RolloutOrgState::Passed => "passed",
+            RolloutOrgState::Reverted => "reverted",
+            RolloutOrgState::Failed => "failed",
+        }
+    }
+
+    /// The state of the text `text`, or `None` for another text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<RolloutOrgState> {
+        match text {
+            "pending" => Some(RolloutOrgState::Pending),
+            "running" => Some(RolloutOrgState::Running),
+            "passed" => Some(RolloutOrgState::Passed),
+            "reverted" => Some(RolloutOrgState::Reverted),
+            "failed" => Some(RolloutOrgState::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One row of `rollouts` (9-3 ruling 30).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutRow {
+    /// The id of the rollout.
+    pub id: i64,
+    /// The SHA-256 in lower hex of the new binary.
+    pub binary: String,
+    /// The state.
+    pub state: RolloutState,
+    /// The most orgs that the rollout moves at one time.
+    pub parallel: u32,
+    /// The start, in milliseconds since the Unix epoch.
+    pub started_at: i64,
+    /// The end (the state `done`), in milliseconds since the Unix epoch.
+    pub ended_at: Option<i64>,
+    /// A note of the last change of the state (for example the org that halted it); it never holds a secret.
+    pub detail: Option<String>,
+}
+
+/// One row of `rollout_orgs` (9-3 ruling 30).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutOrgRow {
+    /// The id of the rollout.
+    pub rollout: i64,
+    /// The id of the org.
+    pub org: String,
+    /// The state of the org in the rollout.
+    pub state: RolloutOrgState,
+    /// The binary of the org at the start of the rollout (`None` is the default binary): a revert goes back to it.
+    pub from_binary: Option<String>,
+    /// The time of the last change, in milliseconds since the Unix epoch.
+    pub at: Option<i64>,
+    /// A note of the last change; it never holds a secret.
+    pub detail: Option<String>,
+}
+
+/// True when `text` is the name of a binary of `bin/`: a SHA-256 in lower hex (64 of `0-9` and `a-f`). The router makes
+/// the path `bin/ferrobase-<text>` from it (9-3 ruling 29), so the store checks it before each write.
+#[must_use]
+pub fn is_binary_name(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// One row of `events` (ruling 23).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRow {
@@ -243,6 +502,30 @@ pub enum StoreError {
     /// No operation with this id runs.
     #[error("no running operation has this id")]
     UnknownOperation,
+    /// Another org holds the name: its row is `verified`, or `pending` and younger than [`PENDING_REPLACE_MS`].
+    #[error("another org holds this name")]
+    Taken,
+    /// The org holds the most names of the table that the limit permits.
+    #[error("the org holds {limit} names of this kind, the most that it can hold")]
+    TooMany {
+        /// The limit.
+        limit: usize,
+    },
+    /// The org holds no row with this name.
+    #[error("the org holds no such name")]
+    UnknownName,
+    /// The name of a binary is not a SHA-256 in lower hex.
+    #[error("the name of a binary is 64 of 0-9 and a-f (its SHA-256 in lower hex)")]
+    InvalidBinary,
+    /// The parallel count of a rollout is 0.
+    #[error("a rollout moves at least one org at a time")]
+    InvalidParallel,
+    /// Another rollout is active.
+    #[error("another rollout is active")]
+    RolloutActive,
+    /// No rollout that has not ended has this id, or it has no row for this org.
+    #[error("no rollout that has not ended has this id and org")]
+    UnknownRollout,
     /// The file has a schema version that this router does not know.
     #[error("the control store has the schema version {found}; this router knows version {STORE_VERSION} only")]
     UnknownVersion {
@@ -282,6 +565,13 @@ impl StoreError {
             StoreError::SlugTaken => "slug_taken",
             StoreError::UnknownOrg => "unknown_org",
             StoreError::UnknownOperation => "unknown_operation",
+            StoreError::Taken => "name_taken",
+            StoreError::TooMany { .. } => "too_many_names",
+            StoreError::UnknownName => "unknown_name",
+            StoreError::InvalidBinary => "invalid_binary",
+            StoreError::InvalidParallel => "invalid_parallel",
+            StoreError::RolloutActive => "rollout_active",
+            StoreError::UnknownRollout => "unknown_rollout",
             StoreError::UnknownVersion { .. } => "unknown_version",
             StoreError::Foreign => "foreign_store",
             StoreError::NotAFile(_) => "not_a_file",
@@ -425,6 +715,7 @@ impl Store {
             inputs_hash: None,
             created_at: at,
             purged: false,
+            binary: None,
         };
         let written = row.clone();
         self.write(move |conn| {
@@ -461,7 +752,7 @@ impl Store {
         let slug = slug.to_owned();
         self.read(move |conn| {
             let mut statement = conn.prepare_cached(
-                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged FROM orgs WHERE slug = ?1",
+                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged, binary FROM orgs WHERE slug = ?1",
             )?;
             let row = statement.query_row(params![slug], |row| Ok(org_from_row(row))).optional()?;
             row.transpose()
@@ -477,7 +768,7 @@ impl Store {
     pub async fn orgs(&self) -> Result<Vec<OrgRow>, StoreError> {
         self.read(|conn| {
             let mut statement = conn.prepare_cached(
-                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged FROM orgs ORDER BY slug",
+                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged, binary FROM orgs ORDER BY slug",
             )?;
             let rows = statement.query_map([], |row| Ok(org_from_row(row)))?;
             let mut orgs = Vec::new();
@@ -821,6 +1112,402 @@ impl Store {
         .await
     }
 
+    /// Each host name of the org `org` (an org id), in the order of the names.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn hostnames_of(&self, org: &str) -> Result<Vec<NameRow>, StoreError> {
+        self.names_of(&HOSTNAMES, Some(org)).await
+    }
+
+    /// Each host name of each org, in the order of the names.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn hostnames(&self) -> Result<Vec<NameRow>, StoreError> {
+        self.names_of(&HOSTNAMES, None).await
+    }
+
+    /// The row of the host name `name`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn hostname(&self, name: &str) -> Result<Option<NameRow>, StoreError> {
+        self.name_row(&HOSTNAMES, name).await
+    }
+
+    /// Adds the host name `name` as `pending` for the org `org` (an org id) at `at`, when the org holds fewer than
+    /// `limit` host names (9-3 ruling 9). The check of the holder, the replace of an old `pending` row of another org
+    /// (9-3 ruling 12), the count and the write are one transaction. The store does not check the form of the name.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Taken`], [`StoreError::TooMany`], [`StoreError::UnknownOrg`], or a failure of the store (then
+    /// nothing is written).
+    pub async fn add_hostname(&self, org: &str, name: &str, at: i64, limit: usize) -> Result<NameAdd, StoreError> {
+        self.add_name(&HOSTNAMES, org, name, at, limit).await
+    }
+
+    /// Writes the check `check` of the host name `name`, only when the org `org` (an org id) holds it: a row that
+    /// another org holds now, or that was removed, is not written (checklist 4). `verified_at` keeps the time of the
+    /// first verify while the row stays `verified`; a `pending` row has none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownName`] when the org holds no such row, or a failure of the store.
+    pub async fn set_hostname_state(&self, name: &str, org: &str, check: NameCheck) -> Result<(), StoreError> {
+        self.set_name_state(&HOSTNAMES, name, org, check).await
+    }
+
+    /// Removes the host name `name`, only when the org `org` (an org id) holds it (9-3 ruling 14).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownName`] when the org holds no such row, or a failure of the store.
+    pub async fn remove_hostname(&self, name: &str, org: &str) -> Result<(), StoreError> {
+        self.remove_name(&HOSTNAMES, name, org).await
+    }
+
+    /// Makes `name` the one primary host name of the org `org` (an org id), and clears the primary flag of each other
+    /// name of the org, in one transaction (9-3 ruling 13). `None` clears the flag only. The store does not check the
+    /// state of the row; the caller does.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownName`] when the org holds no row `name` (then nothing changes), or a failure of the store.
+    pub async fn set_primary(&self, org: &str, name: Option<&str>) -> Result<(), StoreError> {
+        let (org, name) = (org.to_owned(), name.map(str::to_owned));
+        self.write(move |conn| {
+            // A dropped transaction rolls back: an error after the clear undoes it.
+            let tx = conn.transaction()?;
+            if let Some(name) = &name {
+                let held = tx.prepare_cached("SELECT 1 FROM hostnames WHERE name = ?1 AND org = ?2")?.exists(params![name, org])?;
+                if !held {
+                    return Err(StoreError::UnknownName);
+                }
+            }
+            tx.prepare_cached("UPDATE hostnames SET primary_name = 0 WHERE org = ?1 AND primary_name = 1")?.execute(params![org])?;
+            if let Some(name) = &name {
+                tx.prepare_cached("UPDATE hostnames SET primary_name = 1 WHERE name = ?1 AND org = ?2")?.execute(params![name, org])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Each mail domain of the org `org` (an org id), in the order of the names.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn mail_domains_of(&self, org: &str) -> Result<Vec<NameRow>, StoreError> {
+        self.names_of(&MAIL_DOMAINS, Some(org)).await
+    }
+
+    /// Each mail domain of each org, in the order of the names.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn mail_domains(&self) -> Result<Vec<NameRow>, StoreError> {
+        self.names_of(&MAIL_DOMAINS, None).await
+    }
+
+    /// The row of the mail domain `name`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn mail_domain(&self, name: &str) -> Result<Option<NameRow>, StoreError> {
+        self.name_row(&MAIL_DOMAINS, name).await
+    }
+
+    /// [`Store::add_hostname`] for a mail domain (9-3 ruling 16).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::add_hostname`].
+    pub async fn add_mail_domain(&self, org: &str, name: &str, at: i64, limit: usize) -> Result<NameAdd, StoreError> {
+        self.add_name(&MAIL_DOMAINS, org, name, at, limit).await
+    }
+
+    /// [`Store::set_hostname_state`] for a mail domain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::set_hostname_state`].
+    pub async fn set_mail_domain_state(&self, name: &str, org: &str, check: NameCheck) -> Result<(), StoreError> {
+        self.set_name_state(&MAIL_DOMAINS, name, org, check).await
+    }
+
+    /// [`Store::remove_hostname`] for a mail domain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::remove_hostname`].
+    pub async fn remove_mail_domain(&self, name: &str, org: &str) -> Result<(), StoreError> {
+        self.remove_name(&MAIL_DOMAINS, name, org).await
+    }
+
+    /// The rows of the name table `table`: of the org `org` (an org id), or of each org.
+    async fn names_of(&self, table: &'static NameSql, org: Option<&str>) -> Result<Vec<NameRow>, StoreError> {
+        let org = org.map(str::to_owned);
+        self.read(move |conn| {
+            let mut rows = Vec::new();
+            match &org {
+                Some(org) => {
+                    let mut statement = conn.prepare_cached(table.of_org)?;
+                    for row in statement.query_map(params![org], |row| Ok(name_from_row(row)))? {
+                        rows.push(row??);
+                    }
+                }
+                None => {
+                    let mut statement = conn.prepare_cached(table.all)?;
+                    for row in statement.query_map([], |row| Ok(name_from_row(row)))? {
+                        rows.push(row??);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// The row `name` of the name table `table`, or `None`.
+    async fn name_row(&self, table: &'static NameSql, name: &str) -> Result<Option<NameRow>, StoreError> {
+        let name = name.to_owned();
+        self.read(move |conn| {
+            let row = conn.prepare_cached(table.one)?.query_row(params![name], |row| Ok(name_from_row(row))).optional()?;
+            row.transpose()
+        })
+        .await
+    }
+
+    /// The add of [`Store::add_hostname`] in the name table `table`.
+    async fn add_name(&self, table: &'static NameSql, org: &str, name: &str, at: i64, limit: usize) -> Result<NameAdd, StoreError> {
+        let (org, name) = (org.to_owned(), name.to_owned());
+        self.write(move |conn| {
+            // A dropped transaction rolls back: a refusal after the delete of a replaced row keeps that row.
+            let tx = conn.transaction()?;
+            let holder: Option<(String, String, i64)> =
+                tx.prepare_cached(table.holder)?.query_row(params![name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
+            let mut outcome = NameAdd::Added;
+            if let Some((holder, state, added_at)) = holder {
+                if holder == org {
+                    return Ok(NameAdd::Held);
+                }
+                // Only a `pending` row of 7 days or more gives way (9-3 ruling 12); a `verified` row moves only by a
+                // verify of the other org (checklist 11).
+                let replaceable = state == NameState::Pending.as_str() && at.saturating_sub(added_at) >= PENDING_REPLACE_MS;
+                if !replaceable {
+                    return Err(StoreError::Taken);
+                }
+                tx.prepare_cached(table.delete_name)?.execute(params![name])?;
+                outcome = NameAdd::Replaced { from: holder };
+            }
+            let held: i64 = tx.prepare_cached(table.count)?.query_row(params![org], |row| row.get(0))?;
+            if usize::try_from(held).unwrap_or(usize::MAX) >= limit {
+                return Err(StoreError::TooMany { limit });
+            }
+            match tx.prepare_cached(table.insert)?.execute(params![name, org, at]) {
+                Ok(_) => {}
+                Err(error) if is_foreign_key_violation(&error) => return Err(StoreError::UnknownOrg),
+                Err(error) => return Err(StoreError::Sqlite(error)),
+            }
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// The write of [`Store::set_hostname_state`] in the name table `table`.
+    async fn set_name_state(&self, table: &'static NameSql, name: &str, org: &str, check: NameCheck) -> Result<(), StoreError> {
+        let (name, org) = (name.to_owned(), org.to_owned());
+        self.write(move |conn| {
+            // One statement: the condition on the org and the write are atomic (checklist 4).
+            let changed = conn.prepare_cached(table.set_state)?.execute(params![name, org, check.state.as_str(), check.at, check.fails])?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownName) }
+        })
+        .await
+    }
+
+    /// The remove of [`Store::remove_hostname`] in the name table `table`.
+    async fn remove_name(&self, table: &'static NameSql, name: &str, org: &str) -> Result<(), StoreError> {
+        let (name, org) = (name.to_owned(), org.to_owned());
+        self.write(move |conn| {
+            let changed = conn.prepare_cached(table.remove)?.execute(params![name, org])?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownName) }
+        })
+        .await
+    }
+
+    /// Sets the binary of the org `slug` (9-3 ruling 30): the SHA-256 in lower hex of a binary of `bin/`, or `None` for
+    /// the default binary.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidBinary`] (then nothing is written), [`StoreError::UnknownOrg`], or a failure of the store.
+    pub async fn set_binary(&self, slug: &str, binary: Option<&str>) -> Result<(), StoreError> {
+        if binary.is_some_and(|name| !is_binary_name(name)) {
+            return Err(StoreError::InvalidBinary);
+        }
+        let (slug, binary) = (slug.to_owned(), binary.map(str::to_owned));
+        self.write(move |conn| one_org(conn.prepare_cached("UPDATE orgs SET binary = ?2 WHERE slug = ?1")?.execute(params![slug, binary])?))
+            .await
+    }
+
+    /// Starts a rollout of the binary `binary` at `at` that moves at most `parallel` orgs at one time (9-3 ruling 30):
+    /// the `active` row and one `pending` row for each org of `orgs` (org ids), with the binary that the org has now, in
+    /// one transaction. At most one rollout is active (checklist 6). Gives the id of the rollout.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidBinary`], [`StoreError::InvalidParallel`], [`StoreError::RolloutActive`],
+    /// [`StoreError::UnknownOrg`], or a failure of the store (then nothing is written).
+    pub async fn start_rollout(&self, binary: &str, parallel: u32, orgs: &[String], at: i64) -> Result<i64, StoreError> {
+        if !is_binary_name(binary) {
+            return Err(StoreError::InvalidBinary);
+        }
+        if parallel == 0 {
+            return Err(StoreError::InvalidParallel);
+        }
+        let binary = binary.to_owned();
+        let orgs: std::collections::BTreeSet<String> = orgs.iter().cloned().collect();
+        self.write(move |conn| {
+            // A dropped transaction rolls back: an unknown org undoes the rollout row and each org row.
+            let tx = conn.transaction()?;
+            let inserted = tx
+                .prepare_cached("INSERT INTO rollouts (binary, state, parallel, started_at, ended_at, detail) VALUES (?1, 'active', ?2, ?3, NULL, NULL)")?
+                .execute(params![binary, parallel, at]);
+            match inserted {
+                Ok(_) => {}
+                Err(error) if is_unique_violation(&error) => return Err(StoreError::RolloutActive),
+                Err(error) => return Err(StoreError::Sqlite(error)),
+            }
+            let id = tx.last_insert_rowid();
+            for org in &orgs {
+                let added = tx
+                    .prepare_cached(
+                        "INSERT INTO rollout_orgs (rollout, org, state, from_binary, at, detail)
+                         SELECT ?1, id, 'pending', binary, ?3, NULL FROM orgs WHERE id = ?2",
+                    )?
+                    .execute(params![id, org, at])?;
+                if added != 1 {
+                    return Err(StoreError::UnknownOrg);
+                }
+            }
+            tx.commit()?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// The rollout `id`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn rollout(&self, id: i64) -> Result<Option<RolloutRow>, StoreError> {
+        self.read(move |conn| {
+            let row = conn
+                .prepare_cached("SELECT id, binary, state, parallel, started_at, ended_at, detail FROM rollouts WHERE id = ?1")?
+                .query_row(params![id], |row| Ok(rollout_from_row(row)))
+                .optional()?;
+            row.transpose()
+        })
+        .await
+    }
+
+    /// Each rollout, in the order of their start.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn rollouts(&self) -> Result<Vec<RolloutRow>, StoreError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare_cached("SELECT id, binary, state, parallel, started_at, ended_at, detail FROM rollouts ORDER BY id")?;
+            let mut rows = Vec::new();
+            for row in statement.query_map([], |row| Ok(rollout_from_row(row)))? {
+                rows.push(row??);
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// The org rows of the rollout `id`, in the order of the org ids.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn rollout_orgs(&self, id: i64) -> Result<Vec<RolloutOrgRow>, StoreError> {
+        self.read(move |conn| {
+            let mut statement = conn
+                .prepare_cached("SELECT rollout, org, state, from_binary, at, detail FROM rollout_orgs WHERE rollout = ?1 ORDER BY org")?;
+            let mut rows = Vec::new();
+            for row in statement.query_map(params![id], |row| Ok(rollout_org_from_row(row)))? {
+                rows.push(row??);
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Sets the state of the rollout `id` that has not ended to `state` at `at`, with the note `detail` (it never holds
+    /// a secret). `done` writes the end; a `done` rollout does not change again.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::RolloutActive`] for `active` while another rollout is active, [`StoreError::UnknownRollout`], or a
+    /// failure of the store.
+    pub async fn set_rollout_state(&self, id: i64, state: RolloutState, at: i64, detail: Option<&str>) -> Result<(), StoreError> {
+        let detail = detail.map(str::to_owned);
+        self.write(move |conn| {
+            let changed = conn
+                .prepare_cached(
+                    "UPDATE rollouts SET state = ?2, ended_at = CASE WHEN ?2 = 'done' THEN ?3 ELSE NULL END, detail = ?4
+                     WHERE id = ?1 AND state <> 'done'",
+                )?
+                .execute(params![id, state.as_str(), at, detail]);
+            match changed {
+                Ok(1) => Ok(()),
+                Ok(_) => Err(StoreError::UnknownRollout),
+                Err(error) if is_unique_violation(&error) => Err(StoreError::RolloutActive),
+                Err(error) => Err(StoreError::Sqlite(error)),
+            }
+        })
+        .await
+    }
+
+    /// Sets the state of the org `org` (an org id) in the rollout `id` to `state` at `at`, with the note `detail` (it
+    /// never holds a secret).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownRollout`] when the rollout has no row for the org, or a failure of the store.
+    pub async fn set_rollout_org(
+        &self,
+        id: i64,
+        org: &str,
+        state: RolloutOrgState,
+        at: i64,
+        detail: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let (org, detail) = (org.to_owned(), detail.map(str::to_owned));
+        self.write(move |conn| {
+            let changed = conn
+                .prepare_cached("UPDATE rollout_orgs SET state = ?3, at = ?4, detail = ?5 WHERE rollout = ?1 AND org = ?2")?
+                .execute(params![id, org, state.as_str(), at, detail])?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownRollout) }
+        })
+        .await
+    }
+
     /// The `synchronous` setting of the writer connection (2 is `FULL`), for the test of ruling 4.
     ///
     /// # Errors
@@ -856,7 +1543,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             if tables != 0 {
                 return Err(StoreError::Foreign);
             }
-            tx.execute_batch(SCHEMA_V2)?;
+            tx.execute_batch(SCHEMA_V3)?;
         }
         STORE_VERSION => {}
         found => return Err(StoreError::UnknownVersion { found }),
@@ -879,6 +1566,104 @@ fn org_from_row(row: &Row<'_>) -> Result<OrgRow, StoreError> {
         inputs_hash: row.get(7)?,
         created_at: row.get(8)?,
         purged: row.get(9)?,
+        binary: row.get(10)?,
+    })
+}
+
+/// The static statements of one name table (`hostnames` or `mail_domains`), so that the two tables share one code
+/// path with no SQL text built from a variable. Each `SELECT` of a row gives the columns of [`name_from_row`].
+struct NameSql {
+    /// The holder, state and add time of the row `?1`.
+    holder: &'static str,
+    /// Deletes the row `?1` of any org.
+    delete_name: &'static str,
+    /// The count of the rows of the org `?1`.
+    count: &'static str,
+    /// Inserts the `pending` row `?1` of the org `?2` at `?3`.
+    insert: &'static str,
+    /// The row `?1`.
+    one: &'static str,
+    /// The rows of the org `?1`, by name.
+    of_org: &'static str,
+    /// Each row, by name.
+    all: &'static str,
+    /// Writes the state `?3`, the check time `?4` and the fails `?5` of the row `?1` of the org `?2`.
+    set_state: &'static str,
+    /// Deletes the row `?1` of the org `?2`.
+    remove: &'static str,
+}
+
+/// The statements of `hostnames`.
+static HOSTNAMES: NameSql = NameSql {
+    holder: "SELECT org, state, added_at FROM hostnames WHERE name = ?1",
+    delete_name: "DELETE FROM hostnames WHERE name = ?1",
+    count: "SELECT count(*) FROM hostnames WHERE org = ?1",
+    insert: "INSERT INTO hostnames (name, org, state, primary_name, added_at, checked_at, verified_at, fails)
+             VALUES (?1, ?2, 'pending', 0, ?3, NULL, NULL, 0)",
+    one: "SELECT name, org, state, primary_name, added_at, checked_at, verified_at, fails FROM hostnames WHERE name = ?1",
+    of_org: "SELECT name, org, state, primary_name, added_at, checked_at, verified_at, fails FROM hostnames WHERE org = ?1 ORDER BY name",
+    all: "SELECT name, org, state, primary_name, added_at, checked_at, verified_at, fails FROM hostnames ORDER BY name",
+    set_state: "UPDATE hostnames SET state = ?3, checked_at = ?4, fails = ?5,
+                verified_at = CASE WHEN ?3 = 'verified' THEN (CASE WHEN state = 'verified' THEN verified_at ELSE ?4 END) ELSE NULL END
+                WHERE name = ?1 AND org = ?2",
+    remove: "DELETE FROM hostnames WHERE name = ?1 AND org = ?2",
+};
+
+/// The statements of `mail_domains`. A domain has no primary: its rows give 0 in that column.
+static MAIL_DOMAINS: NameSql = NameSql {
+    holder: "SELECT org, state, added_at FROM mail_domains WHERE name = ?1",
+    delete_name: "DELETE FROM mail_domains WHERE name = ?1",
+    count: "SELECT count(*) FROM mail_domains WHERE org = ?1",
+    insert: "INSERT INTO mail_domains (name, org, state, added_at, checked_at, verified_at, fails)
+             VALUES (?1, ?2, 'pending', ?3, NULL, NULL, 0)",
+    one: "SELECT name, org, state, 0, added_at, checked_at, verified_at, fails FROM mail_domains WHERE name = ?1",
+    of_org: "SELECT name, org, state, 0, added_at, checked_at, verified_at, fails FROM mail_domains WHERE org = ?1 ORDER BY name",
+    all: "SELECT name, org, state, 0, added_at, checked_at, verified_at, fails FROM mail_domains ORDER BY name",
+    set_state: "UPDATE mail_domains SET state = ?3, checked_at = ?4, fails = ?5,
+                verified_at = CASE WHEN ?3 = 'verified' THEN (CASE WHEN state = 'verified' THEN verified_at ELSE ?4 END) ELSE NULL END
+                WHERE name = ?1 AND org = ?2",
+    remove: "DELETE FROM mail_domains WHERE name = ?1 AND org = ?2",
+};
+
+/// A name row of a `SELECT` of the columns of [`NameSql`].
+fn name_from_row(row: &Row<'_>) -> Result<NameRow, StoreError> {
+    let state: String = row.get(2)?;
+    Ok(NameRow {
+        name: row.get(0)?,
+        org: row.get(1)?,
+        state: NameState::parse(&state).ok_or(StoreError::BadRow(state))?,
+        primary: row.get(3)?,
+        added_at: row.get(4)?,
+        checked_at: row.get(5)?,
+        verified_at: row.get(6)?,
+        fails: row.get(7)?,
+    })
+}
+
+/// A rollout row of a `SELECT` of the columns of `rollouts` in the order of the schema.
+fn rollout_from_row(row: &Row<'_>) -> Result<RolloutRow, StoreError> {
+    let state: String = row.get(2)?;
+    Ok(RolloutRow {
+        id: row.get(0)?,
+        binary: row.get(1)?,
+        state: RolloutState::parse(&state).ok_or(StoreError::BadRow(state))?,
+        parallel: row.get(3)?,
+        started_at: row.get(4)?,
+        ended_at: row.get(5)?,
+        detail: row.get(6)?,
+    })
+}
+
+/// A row of `rollout_orgs` of a `SELECT` of its columns in the order of the schema.
+fn rollout_org_from_row(row: &Row<'_>) -> Result<RolloutOrgRow, StoreError> {
+    let state: String = row.get(2)?;
+    Ok(RolloutOrgRow {
+        rollout: row.get(0)?,
+        org: row.get(1)?,
+        state: RolloutOrgState::parse(&state).ok_or(StoreError::BadRow(state))?,
+        from_binary: row.get(3)?,
+        at: row.get(4)?,
+        detail: row.get(5)?,
     })
 }
 

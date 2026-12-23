@@ -64,6 +64,7 @@ fn row(slug: &str, plan: &str) -> OrgRow {
         inputs_hash: None,
         created_at: 1,
         purged: false,
+        binary: None,
     }
 }
 

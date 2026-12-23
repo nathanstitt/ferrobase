@@ -7,7 +7,10 @@ use std::{
 use ferrobase_router::{
     root::Root,
     settings::PrivMode,
-    store::{NewOrg, OrgStatus, RESERVED_SLUGS, STORE_FILE, STORE_VERSION, Store, StoreError},
+    store::{
+        NameAdd, NameCheck, NameRow, NameState, NewOrg, OrgStatus, PENDING_REPLACE_MS, RESERVED_SLUGS, RolloutOrgRow, RolloutOrgState,
+        RolloutRow, RolloutState, STORE_FILE, STORE_VERSION, Store, StoreError,
+    },
 };
 
 use crate::common::{MINIMAL, private_dir};
@@ -39,6 +42,7 @@ fn set_version(path: &Path, version: u32) {
     match version {
         1 => conn.execute_batch("PRAGMA user_version = 1").unwrap(),
         2 => conn.execute_batch("PRAGMA user_version = 2").unwrap(),
+        3 => conn.execute_batch("PRAGMA user_version = 3").unwrap(),
         99 => conn.execute_batch("PRAGMA user_version = 99").unwrap(),
         other => panic!("no text for version {other}"),
     }
@@ -225,23 +229,23 @@ async fn t7_durability_and_schema_version() {
     assert_eq!(store.writer_synchronous().await.unwrap(), 2);
     store.create_org(new_org("acme"), 1).await.unwrap();
     drop(store);
-    assert_eq!(STORE_VERSION, 2);
+    assert_eq!(STORE_VERSION, 3);
     assert_eq!(version_of(&path), STORE_VERSION);
 
     // The twin: the current version opens, and the row is there.
-    set_version(&path, 2);
+    set_version(&path, 3);
     let store = Store::open_file(&path).unwrap();
     assert!(store.org_by_slug("acme").await.unwrap().is_some());
     drop(store);
 
-    // Version 1 (before `unnamed_builds`) is not moved forward: the router is not released.
-    for unknown in [1, 99] {
+    // Versions 1 and 2 are not moved forward: the router is not released (9-3 ruling 2).
+    for unknown in [1, 2, 99] {
         set_version(&path, unknown);
         let error = Store::open_file(&path).map(|_| ()).unwrap_err();
         assert!(matches!(error, StoreError::UnknownVersion { found } if found == unknown), "{error:?}");
         assert_eq!(version_of(&path), unknown, "the open changes nothing");
     }
-    set_version(&path, 2);
+    set_version(&path, 3);
     Store::open_file(&path).unwrap();
 
     // A file of another schema with version 0 is not taken as a new store.
@@ -293,4 +297,381 @@ async fn t8_open_operations() {
     assert!(store.open_operations().await.unwrap().is_empty());
     assert!(matches!(store.end_operation(third, "done", 32, None).await, Err(StoreError::UnknownOperation)));
     assert!(matches!(store.start_operation("no-such-org", "install", 1).await, Err(StoreError::UnknownOrg)));
+}
+
+/// A SHA-256 in lower hex: the name of a binary of `bin/` (9-3 ruling 29).
+const BINARY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// A second binary.
+const BINARY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The set of (table, column) of each table of the store file `path`, read through `PRAGMA table_info`.
+fn columns_of(path: &Path) -> std::collections::BTreeSet<(String, String)> {
+    let conn = ferrobase_data::connection::open(path).unwrap();
+    let mut statement =
+        conn.prepare("SELECT m.name, p.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS p WHERE m.type = 'table'").unwrap();
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// T20: the tables and columns of schema v3 (9-3 ruling 15), compared as sets.
+#[tokio::test]
+async fn t20_v3_tables() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    drop(Store::open_file(&path).unwrap());
+    let tables: [(&str, &[&str]); 11] = [
+        ("orgs", &["id", "slug", "status", "plan", "app", "hidden", "build_key", "inputs_hash", "created_at", "purged", "binary"]),
+        ("operations", &["id", "org", "kind", "state", "started_at", "ended_at", "detail"]),
+        ("hostnames", &["name", "org", "state", "primary_name", "added_at", "checked_at", "verified_at", "fails"]),
+        ("mail_domains", &["name", "org", "state", "added_at", "checked_at", "verified_at", "fails"]),
+        ("events", &["id", "org", "kind", "at", "detail"]),
+        ("unnamed_builds", &["build_key", "since"]),
+        ("certs", &["name", "directory", "chain_pem", "key_der", "not_after_ms"]),
+        ("acme_accounts", &["directory", "credentials"]),
+        ("tls_names", &["name", "owner", "added_at_ms"]),
+        ("rollouts", &["id", "binary", "state", "parallel", "started_at", "ended_at", "detail"]),
+        ("rollout_orgs", &["rollout", "org", "state", "from_binary", "at", "detail"]),
+    ];
+    let expected: std::collections::BTreeSet<(String, String)> =
+        tables.iter().flat_map(|(table, columns)| columns.iter().map(|column| ((*table).to_string(), (*column).to_string()))).collect();
+    assert_eq!(columns_of(&path), expected);
+    assert_eq!(version_of(&path), 3);
+}
+
+/// T21: a file of version 2 stops the start with the one text of an unknown version (9-3 ruling 2), and the open
+/// changes nothing in it. The twin: a new file opens with version 3.
+#[tokio::test]
+async fn t21_a_v2_file_stops_the_start() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    let conn = ferrobase_data::connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE orgs (id TEXT PRIMARY KEY NOT NULL) STRICT; PRAGMA user_version = 2;").unwrap();
+    drop(conn);
+    let error = Store::open_file(&path).map(|_| ()).unwrap_err();
+    assert!(matches!(error, StoreError::UnknownVersion { found: 2 }), "{error:?}");
+    assert_eq!(error.to_string(), "the control store has the schema version 2; this router knows version 3 only");
+    assert_eq!(error.code(), "unknown_version");
+    assert_eq!(version_of(&path), 2, "the open changes nothing");
+
+    let fresh_dir = private_dir();
+    let fresh = file_in(&fresh_dir);
+    drop(Store::open_file(&fresh).unwrap());
+    assert_eq!(version_of(&fresh), 3);
+}
+
+/// The pending row `name` of the org `org`, added at `at`, as the store gives it back.
+fn pending(name: &str, org: &str, at: i64) -> NameRow {
+    NameRow {
+        name: name.to_owned(),
+        org: org.to_owned(),
+        state: NameState::Pending,
+        primary: false,
+        added_at: at,
+        checked_at: None,
+        verified_at: None,
+        fails: 0,
+    }
+}
+
+/// The names that `rows` hold, as a set.
+fn names_in(rows: &[NameRow]) -> std::collections::BTreeSet<&str> {
+    rows.iter().map(|row| row.name.as_str()).collect()
+}
+
+/// T22: the rows of `hostnames` (9-3 rulings 9, 11 and 12): an add, the unique name (another org gets `Taken`, also
+/// while the row is pending, until 7 days), the limit of each org, a state change, the one primary of each org, and a
+/// remove; a change or a remove by another org changes nothing.
+#[tokio::test]
+async fn t22_hostname_rows() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    let store = Store::open_file(&path).unwrap();
+    let acme = store.create_org(new_org("acme"), 1).await.unwrap();
+    let beta = store.create_org(new_org("beta"), 1).await.unwrap();
+
+    assert_eq!(store.add_hostname(&acme.id, "shop.example", 100, 5).await.unwrap(), NameAdd::Added);
+    assert_eq!(store.hostname("shop.example").await.unwrap(), Some(pending("shop.example", &acme.id, 100)));
+    assert_eq!(store.hostname("other.example").await.unwrap(), None);
+    // An add of a row that the org holds already changes nothing (9-3 ruling 34).
+    assert_eq!(store.add_hostname(&acme.id, "shop.example", 200, 5).await.unwrap(), NameAdd::Held);
+    assert_eq!(store.hostname("shop.example").await.unwrap(), Some(pending("shop.example", &acme.id, 100)));
+
+    // Another org: `Taken` while the pending row is younger than 7 days; at 7 days the add replaces it.
+    let error = store.add_hostname(&beta.id, "shop.example", 100 + PENDING_REPLACE_MS - 1, 5).await.unwrap_err();
+    assert!(matches!(error, StoreError::Taken), "{error:?}");
+    assert_eq!(error.code(), "name_taken");
+    assert_eq!(store.hostname("shop.example").await.unwrap().unwrap().org, acme.id);
+    assert_eq!(PENDING_REPLACE_MS, 7 * 24 * 60 * 60 * 1000);
+    assert_eq!(store.add_hostname(&acme.id, "old.example", 0, 5).await.unwrap(), NameAdd::Added);
+    assert_eq!(
+        store.add_hostname(&beta.id, "old.example", PENDING_REPLACE_MS, 5).await.unwrap(),
+        NameAdd::Replaced { from: acme.id.clone() }
+    );
+    assert_eq!(store.hostname("old.example").await.unwrap(), Some(pending("old.example", &beta.id, PENDING_REPLACE_MS)));
+
+    // A state change: verified, with the time of the verify; a verified row is never replaced by an add.
+    store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Verified, at: 300, fails: 0 }).await.unwrap();
+    let verified = store.hostname("shop.example").await.unwrap().unwrap();
+    assert_eq!((verified.state, verified.checked_at, verified.verified_at, verified.fails), (NameState::Verified, Some(300), Some(300), 0));
+    let error = store.add_hostname(&beta.id, "shop.example", 100 + 10 * PENDING_REPLACE_MS, 5).await.unwrap_err();
+    assert!(matches!(error, StoreError::Taken), "{error:?}");
+    // A check again of a verified row keeps the time of the verify; one with fails counts them.
+    store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Verified, at: 400, fails: 2 }).await.unwrap();
+    let again = store.hostname("shop.example").await.unwrap().unwrap();
+    assert_eq!((again.checked_at, again.verified_at, again.fails), (Some(400), Some(300), 2));
+    // A state change of another org's row is `UnknownName` and writes nothing (checklist 4).
+    let error =
+        store.set_hostname_state("shop.example", &beta.id, NameCheck { state: NameState::Pending, at: 500, fails: 3 }).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownName), "{error:?}");
+    assert_eq!(error.code(), "unknown_name");
+    assert_eq!(store.hostname("shop.example").await.unwrap(), Some(again.clone()));
+    // Back to pending: no time of a verify.
+    store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Pending, at: 600, fails: 3 }).await.unwrap();
+    let demoted = store.hostname("shop.example").await.unwrap().unwrap();
+    assert_eq!((demoted.state, demoted.checked_at, demoted.verified_at, demoted.fails), (NameState::Pending, Some(600), None, 3));
+    store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Verified, at: 700, fails: 0 }).await.unwrap();
+
+    // The limit of each org: acme holds one name; with a limit of 2 one more passes and the next is `TooMany`.
+    assert_eq!(store.add_hostname(&acme.id, "a.example", 800, 2).await.unwrap(), NameAdd::Added);
+    let error = store.add_hostname(&acme.id, "b.example", 800, 2).await.unwrap_err();
+    assert!(matches!(error, StoreError::TooMany { limit: 2 }), "{error:?}");
+    assert_eq!(error.code(), "too_many_names");
+    assert_eq!(store.hostname("b.example").await.unwrap(), None);
+    assert_eq!(store.add_hostname(&acme.id, "b.example", 800, 3).await.unwrap(), NameAdd::Added);
+    // A replace that the limit refuses keeps the old row.
+    assert_eq!(store.add_hostname(&beta.id, "c.example", 0, 5).await.unwrap(), NameAdd::Added);
+    let error = store.add_hostname(&acme.id, "c.example", PENDING_REPLACE_MS, 3).await.unwrap_err();
+    assert!(matches!(error, StoreError::TooMany { limit: 3 }), "{error:?}");
+    assert_eq!(store.hostname("c.example").await.unwrap().unwrap().org, beta.id);
+    let error = store.add_hostname("no-such-org", "d.example", 1, 5).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownOrg), "{error:?}");
+    assert_eq!(names_in(&store.hostnames_of(&acme.id).await.unwrap()), ["a.example", "b.example", "shop.example"].into());
+    assert_eq!(names_in(&store.hostnames_of(&beta.id).await.unwrap()), ["c.example", "old.example"].into());
+
+    // One primary for each org: a second `set_primary` clears the first; the primary of another org stays.
+    store.set_primary(&acme.id, Some("shop.example")).await.unwrap();
+    store.set_primary(&beta.id, Some("old.example")).await.unwrap();
+    store.set_primary(&acme.id, Some("a.example")).await.unwrap();
+    let primaries = |rows: Vec<NameRow>| rows.into_iter().filter(|row| row.primary).map(|row| row.name).collect::<Vec<_>>();
+    assert_eq!(primaries(store.hostnames_of(&acme.id).await.unwrap()), ["a.example"]);
+    assert_eq!(primaries(store.hostnames_of(&beta.id).await.unwrap()), ["old.example"]);
+    // A name of another org is `UnknownName`, and the primary stays.
+    let error = store.set_primary(&acme.id, Some("old.example")).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownName), "{error:?}");
+    assert_eq!(primaries(store.hostnames_of(&acme.id).await.unwrap()), ["a.example"]);
+    store.set_primary(&acme.id, None).await.unwrap();
+    assert!(primaries(store.hostnames_of(&acme.id).await.unwrap()).is_empty());
+    assert_eq!(primaries(store.hostnames_of(&beta.id).await.unwrap()), ["old.example"]);
+    store.set_primary(&acme.id, Some("b.example")).await.unwrap();
+
+    // A remove by another org is `UnknownName` and the row stays; the remove by the holder deletes it.
+    let error = store.remove_hostname("b.example", &beta.id).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownName), "{error:?}");
+    assert!(store.hostname("b.example").await.unwrap().is_some());
+    store.remove_hostname("b.example", &acme.id).await.unwrap();
+    assert_eq!(store.hostname("b.example").await.unwrap(), None);
+    assert!(matches!(store.remove_hostname("b.example", &acme.id).await, Err(StoreError::UnknownName)));
+    assert_eq!(names_in(&store.hostnames().await.unwrap()), ["a.example", "c.example", "old.example", "shop.example"].into());
+
+    // The rows survive a reopen.
+    let before = store.hostnames().await.unwrap();
+    drop(store);
+    assert_eq!(Store::open_file(&path).unwrap().hostnames().await.unwrap(), before);
+}
+
+/// T23: the rows of `mail_domains` (9-3 ruling 16), as T22 for host names (a domain has no primary).
+#[tokio::test]
+async fn t23_mail_domain_rows() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    let store = Store::open_file(&path).unwrap();
+    let acme = store.create_org(new_org("acme"), 1).await.unwrap();
+    let beta = store.create_org(new_org("beta"), 1).await.unwrap();
+
+    assert_eq!(store.add_mail_domain(&acme.id, "acme.example", 100, 50).await.unwrap(), NameAdd::Added);
+    assert_eq!(store.mail_domain("acme.example").await.unwrap(), Some(pending("acme.example", &acme.id, 100)));
+    assert_eq!(store.add_mail_domain(&acme.id, "acme.example", 200, 50).await.unwrap(), NameAdd::Held);
+    // A host name and a mail domain of one name are two rows: the tables are apart.
+    assert_eq!(store.hostname("acme.example").await.unwrap(), None);
+
+    let error = store.add_mail_domain(&beta.id, "acme.example", 100 + PENDING_REPLACE_MS - 1, 50).await.unwrap_err();
+    assert!(matches!(error, StoreError::Taken), "{error:?}");
+    assert_eq!(store.add_mail_domain(&acme.id, "old.example", 0, 50).await.unwrap(), NameAdd::Added);
+    assert_eq!(
+        store.add_mail_domain(&beta.id, "old.example", PENDING_REPLACE_MS, 50).await.unwrap(),
+        NameAdd::Replaced { from: acme.id.clone() }
+    );
+    assert_eq!(store.mail_domain("old.example").await.unwrap(), Some(pending("old.example", &beta.id, PENDING_REPLACE_MS)));
+
+    store.set_mail_domain_state("acme.example", &acme.id, NameCheck { state: NameState::Verified, at: 300, fails: 0 }).await.unwrap();
+    let verified = store.mail_domain("acme.example").await.unwrap().unwrap();
+    assert_eq!(
+        (verified.state, verified.checked_at, verified.verified_at, verified.primary),
+        (NameState::Verified, Some(300), Some(300), false)
+    );
+    let error = store.add_mail_domain(&beta.id, "acme.example", 10 * PENDING_REPLACE_MS, 50).await.unwrap_err();
+    assert!(matches!(error, StoreError::Taken), "{error:?}");
+    let error = store
+        .set_mail_domain_state("acme.example", &beta.id, NameCheck { state: NameState::Pending, at: 400, fails: 1 })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StoreError::UnknownName), "{error:?}");
+    assert_eq!(store.mail_domain("acme.example").await.unwrap(), Some(verified));
+    store.set_mail_domain_state("acme.example", &acme.id, NameCheck { state: NameState::Pending, at: 500, fails: 3 }).await.unwrap();
+    let demoted = store.mail_domain("acme.example").await.unwrap().unwrap();
+    assert_eq!((demoted.state, demoted.verified_at, demoted.fails), (NameState::Pending, None, 3));
+
+    assert_eq!(store.add_mail_domain(&acme.id, "two.example", 600, 2).await.unwrap(), NameAdd::Added);
+    let error = store.add_mail_domain(&acme.id, "three.example", 600, 2).await.unwrap_err();
+    assert!(matches!(error, StoreError::TooMany { limit: 2 }), "{error:?}");
+    assert_eq!(store.add_mail_domain(&acme.id, "three.example", 600, 3).await.unwrap(), NameAdd::Added);
+    assert!(matches!(store.add_mail_domain("no-such-org", "x.example", 1, 50).await, Err(StoreError::UnknownOrg)));
+    assert_eq!(names_in(&store.mail_domains_of(&acme.id).await.unwrap()), ["acme.example", "three.example", "two.example"].into());
+
+    let error = store.remove_mail_domain("two.example", &beta.id).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownName), "{error:?}");
+    assert!(store.mail_domain("two.example").await.unwrap().is_some());
+    store.remove_mail_domain("two.example", &acme.id).await.unwrap();
+    assert_eq!(store.mail_domain("two.example").await.unwrap(), None);
+    assert_eq!(names_in(&store.mail_domains().await.unwrap()), ["acme.example", "old.example", "three.example"].into());
+
+    let before = store.mail_domains().await.unwrap();
+    drop(store);
+    assert_eq!(Store::open_file(&path).unwrap().mail_domains().await.unwrap(), before);
+}
+
+/// T24: the rows of a rollout (9-3 ruling 30): the start with an org row for each org (with the binary that it had),
+/// one active rollout at a time, the state changes, and each row after a reopen of the store.
+#[tokio::test]
+async fn t24_rollout_rows() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    let store = Store::open_file(&path).unwrap();
+    let acme = store.create_org(new_org("acme"), 1).await.unwrap();
+    let beta = store.create_org(new_org("beta"), 1).await.unwrap();
+    store.set_binary("acme", Some(BINARY_A)).await.unwrap();
+
+    // Refusals write no row: a bad binary, a parallel of 0, an unknown org.
+    for bad in
+        ["", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &BINARY_A[1..], "../ferrobase", &format!("{BINARY_A}0")]
+    {
+        let error = store.start_rollout(bad, 2, std::slice::from_ref(&acme.id), 50).await.unwrap_err();
+        assert!(matches!(error, StoreError::InvalidBinary), "{bad}: {error:?}");
+        assert_eq!(error.code(), "invalid_binary");
+    }
+    let error = store.start_rollout(BINARY_B, 0, std::slice::from_ref(&acme.id), 50).await.unwrap_err();
+    assert!(matches!(error, StoreError::InvalidParallel), "{error:?}");
+    assert_eq!(error.code(), "invalid_parallel");
+    let error = store.start_rollout(BINARY_B, 2, &[acme.id.clone(), "no-such-org".to_owned()], 50).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownOrg), "{error:?}");
+    assert!(store.rollouts().await.unwrap().is_empty());
+
+    let first = store.start_rollout(BINARY_B, 2, &[acme.id.clone(), beta.id.clone()], 50).await.unwrap();
+    let started = RolloutRow {
+        id: first,
+        binary: BINARY_B.to_owned(),
+        state: RolloutState::Active,
+        parallel: 2,
+        started_at: 50,
+        ended_at: None,
+        detail: None,
+    };
+    assert_eq!(store.rollout(first).await.unwrap(), Some(started.clone()));
+    assert_eq!(store.rollout(first + 1).await.unwrap(), None);
+    let org_row = |org: &str, from: Option<&str>| RolloutOrgRow {
+        rollout: first,
+        org: org.to_owned(),
+        state: RolloutOrgState::Pending,
+        from_binary: from.map(str::to_owned),
+        at: Some(50),
+        detail: None,
+    };
+    let rows: std::collections::BTreeSet<_> = store.rollout_orgs(first).await.unwrap().into_iter().map(|row| format!("{row:?}")).collect();
+    let want: std::collections::BTreeSet<_> =
+        [org_row(&acme.id, Some(BINARY_A)), org_row(&beta.id, None)].into_iter().map(|row| format!("{row:?}")).collect();
+    assert_eq!(rows, want);
+
+    // One active rollout at a time.
+    let error = store.start_rollout(BINARY_A, 1, std::slice::from_ref(&beta.id), 55).await.unwrap_err();
+    assert!(matches!(error, StoreError::RolloutActive), "{error:?}");
+    assert_eq!(error.code(), "rollout_active");
+    assert_eq!(store.rollouts().await.unwrap(), vec![started.clone()]);
+
+    // The state changes of the org rows and of the rollout.
+    store.set_rollout_org(first, &acme.id, RolloutOrgState::Running, 60, None).await.unwrap();
+    store.set_rollout_org(first, &acme.id, RolloutOrgState::Passed, 61, Some("moved")).await.unwrap();
+    store.set_rollout_org(first, &beta.id, RolloutOrgState::Reverted, 62, Some("the open failed")).await.unwrap();
+    let error = store.set_rollout_org(first, "no-such-org", RolloutOrgState::Passed, 63, None).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownRollout), "{error:?}");
+    assert!(matches!(store.set_rollout_org(first + 7, &acme.id, RolloutOrgState::Passed, 63, None).await, Err(StoreError::UnknownRollout)));
+    store.set_rollout_state(first, RolloutState::Halted, 70, Some("beta reverted")).await.unwrap();
+
+    // A halted rollout is not active: a second one can start; the first cannot be active again while it runs.
+    let second = store.start_rollout(BINARY_A, 1, std::slice::from_ref(&beta.id), 80).await.unwrap();
+    let error = store.set_rollout_state(first, RolloutState::Active, 81, None).await.unwrap_err();
+    assert!(matches!(error, StoreError::RolloutActive), "{error:?}");
+    assert_eq!(store.rollout(first).await.unwrap().unwrap().state, RolloutState::Halted);
+    store.set_rollout_state(second, RolloutState::Done, 90, None).await.unwrap();
+    // A done rollout has ended: it does not change again.
+    let error = store.set_rollout_state(second, RolloutState::Active, 91, None).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownRollout), "{error:?}");
+    assert_eq!(error.code(), "unknown_rollout");
+    assert!(matches!(store.set_rollout_state(second + 1, RolloutState::Halted, 91, None).await, Err(StoreError::UnknownRollout)));
+
+    // Each row survives a reopen of the store.
+    drop(store);
+    let store = Store::open_file(&path).unwrap();
+    assert_eq!(
+        store.rollout(first).await.unwrap(),
+        Some(RolloutRow { state: RolloutState::Halted, detail: Some("beta reverted".to_owned()), ..started.clone() })
+    );
+    assert_eq!(
+        store.rollout(second).await.unwrap(),
+        Some(RolloutRow {
+            id: second,
+            binary: BINARY_A.to_owned(),
+            state: RolloutState::Done,
+            parallel: 1,
+            started_at: 80,
+            ended_at: Some(90),
+            detail: None
+        })
+    );
+    let seen: std::collections::BTreeSet<_> =
+        store.rollout_orgs(first).await.unwrap().into_iter().map(|row| (row.org, row.state, row.from_binary, row.at, row.detail)).collect();
+    let want: std::collections::BTreeSet<_> = [
+        (acme.id.clone(), RolloutOrgState::Passed, Some(BINARY_A.to_owned()), Some(61), Some("moved".to_owned())),
+        (beta.id.clone(), RolloutOrgState::Reverted, None, Some(62), Some("the open failed".to_owned())),
+    ]
+    .into();
+    assert_eq!(seen, want);
+    assert_eq!(store.rollouts().await.unwrap().iter().map(|row| row.id).collect::<Vec<_>>(), vec![first, second]);
+    // The halted rollout can resume now that no other is active.
+    store.set_rollout_state(first, RolloutState::Active, 100, None).await.unwrap();
+    let resumed = store.rollout(first).await.unwrap().unwrap();
+    assert_eq!((resumed.state, resumed.ended_at), (RolloutState::Active, None));
+}
+
+/// T25: the binary of an org (9-3 ruling 30): none by default (the default binary), then the one that `set_binary`
+/// gives, also after a reopen; a bad name and an unknown org are refused.
+#[tokio::test]
+async fn t25_binary_of_an_org() {
+    let dir = private_dir();
+    let path = file_in(&dir);
+    let store = Store::open_file(&path).unwrap();
+    let created = store.create_org(new_org("acme"), 1).await.unwrap();
+    assert_eq!(created.binary, None);
+    assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().binary, None);
+    store.set_binary("acme", Some(BINARY_B)).await.unwrap();
+    assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().binary.as_deref(), Some(BINARY_B));
+    for bad in ["", "0123", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", "/usr/bin/x", &format!("{BINARY_B} ")] {
+        let error = store.set_binary("acme", Some(bad)).await.unwrap_err();
+        assert!(matches!(error, StoreError::InvalidBinary), "{bad}: {error:?}");
+    }
+    assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().binary.as_deref(), Some(BINARY_B));
+    assert!(matches!(store.set_binary("nobody", Some(BINARY_A)).await, Err(StoreError::UnknownOrg)));
+    drop(store);
+    let store = Store::open_file(&path).unwrap();
+    assert_eq!(store.orgs().await.unwrap()[0].binary.as_deref(), Some(BINARY_B));
+    store.set_binary("acme", None).await.unwrap();
+    assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().binary, None);
 }

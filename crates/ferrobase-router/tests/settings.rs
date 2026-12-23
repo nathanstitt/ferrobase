@@ -9,8 +9,12 @@ use std::{
 use ferrobase_router::{
     keys::{KEYS, refused},
     root::{EntryKind, Holder, MAX_ROOT, Root, RootError, Uids, layout},
-    settings::{DEFAULT_IDLE_MINUTES, PrivMode, RouterSettings, SettingsError, SystemView},
+    settings::{
+        DEFAULT_IDLE_MINUTES, DnsSettings, HostnameSettings, LETSENCRYPT_DIRECTORY, MailPort, MailSettings, MovesSettings, PortKind,
+        PrivMode, RouterSettings, SettingsError, SystemView, TlsMode, TlsSettings,
+    },
 };
+use ferrobase_tls::acme::ChallengeKind;
 
 use crate::common::{MINIMAL, mode_of, private_dir, private_dir_in};
 
@@ -419,4 +423,223 @@ fn the_root_has_its_modes_and_owner() {
     std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o711)).unwrap();
     // A helper entry of another owner than root is refused.
     assert!(matches!(Root::check_as(&root, PrivMode::Helper, Uids { root: me + 1, router: me }), Err(RootError::Owner { .. })));
+}
+
+/// `[router.tls]` with `mode = "acme"`, the shortest TLS form that a mail port can use.
+const ACME: &str = "[router.tls]\nmode = \"acme\"\n";
+
+/// One `[[router.mail.ports]]` entry.
+fn port(bind: &str, kind: &str, listener: &str) -> String {
+    format!("[[router.mail.ports]]\nbind = \"{bind}\"\nkind = \"{kind}\"\nlistener = \"{listener}\"\n")
+}
+
+/// The text of [`MINIMAL`] with `lines` added to `[router.http]`.
+fn with_http(lines: &str, extra: &str) -> Result<RouterSettings, SettingsError> {
+    let text = MINIMAL.replace("bind = \"127.0.0.1:0\"", &format!("bind = \"127.0.0.1:0\"\n{lines}"));
+    RouterSettings::parse(PathBuf::from("/srv/router"), &format!("{text}\n{extra}"))
+}
+
+/// Z10: the settings of 9-3 (rulings 3, 9, 16, 17, 21, 22 and 27). Each start error of checklist 31 and 32 has a twin
+/// that loads.
+#[test]
+fn z10_tls_and_mail() {
+    // The defaults: no TLS (the 9-2 behaviour), and the limits of rulings 3, 9, 16, 21, 22 and 27.
+    let none = parse("").unwrap();
+    assert_eq!(none.tls, TlsSettings { mode: TlsMode::None, http_bind: None, max_names: 20_000 });
+    assert!(!none.http_tls);
+    assert_eq!(none.hostnames, HostnameSettings { per_org: 5 });
+    assert_eq!(none.moves, MovesSettings { concurrency: 2 });
+    assert_eq!(none.dns, DnsSettings { resolver: None });
+    assert_eq!(
+        none.mail,
+        MailSettings {
+            mx_hostname: None,
+            ports: Vec::new(),
+            max_connections: 10_000,
+            max_per_address: 20,
+            max_message_mb: 25,
+            spool_max_mb: 1024,
+            domains_per_org: 50,
+        }
+    );
+    assert_eq!(parse("[router.tls]\nmode = \"none\"\n").unwrap().tls.mode, TlsMode::None);
+
+    // `files`: both paths; each one absent or not absolute is a start error.
+    let files = parse("[router.tls]\nmode = \"files\"\ncertFile = \"/etc/tls/chain.pem\"\nkeyFile = \"/etc/tls/key.pem\"\n").unwrap();
+    assert_eq!(files.tls.mode, TlsMode::Files { cert: PathBuf::from("/etc/tls/chain.pem"), key: PathBuf::from("/etc/tls/key.pem") });
+    assert!(files.http_tls, "router.http.tls is true by default when TLS is on");
+    for (text, key) in [
+        ("certFile = \"/etc/tls/chain.pem\"\n", "router.tls.keyFile"),
+        ("keyFile = \"/etc/tls/key.pem\"\n", "router.tls.certFile"),
+        ("certFile = \"chain.pem\"\nkeyFile = \"/etc/tls/key.pem\"\n", "router.tls.certFile"),
+        ("certFile = \"/etc/tls/chain.pem\"\nkeyFile = \"key.pem\"\n", "router.tls.keyFile"),
+    ] {
+        let error = error_text(&format!("[router.tls]\nmode = \"files\"\n{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+
+    // `acme`: the default directory and challenge, with no `httpBind`; the given values load.
+    let acme = parse(ACME).unwrap();
+    assert_eq!(LETSENCRYPT_DIRECTORY, "https://acme-v02.api.letsencrypt.org/directory");
+    assert_eq!(
+        acme.tls,
+        TlsSettings {
+            mode: TlsMode::Acme { directory: LETSENCRYPT_DIRECTORY.to_owned(), email: None, challenge: ChallengeKind::TlsAlpn01 },
+            http_bind: None,
+            max_names: 20_000,
+        }
+    );
+    assert!(acme.http_tls);
+    let given = parse(
+        "[router.tls]\nmode = \"acme\"\ndirectory = \"https://127.0.0.1:14000/directory\"\nemail = \"ops@example.test\"\nchallenge = \"tls-alpn-01\"\nmaxNames = 7\n",
+    )
+    .unwrap();
+    assert_eq!(
+        given.tls.mode,
+        TlsMode::Acme {
+            directory: "https://127.0.0.1:14000/directory".to_owned(),
+            email: Some("ops@example.test".to_owned()),
+            challenge: ChallengeKind::TlsAlpn01
+        }
+    );
+    assert_eq!(given.tls.max_names, 7);
+    // `http-01` with no `httpBind` is a start error; the twin with `httpBind` loads.
+    let error = error_text("[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\n");
+    assert!(error.contains("router.tls.httpBind") && error.contains("http-01"), "{error}");
+    let http01 = parse("[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\nhttpBind = \"0.0.0.0:80\"\n").unwrap();
+    assert!(matches!(http01.tls.mode, TlsMode::Acme { challenge: ChallengeKind::Http01, .. }));
+    assert_eq!(http01.tls.http_bind, Some("0.0.0.0:80".parse().unwrap()));
+    // Other values of the TLS table.
+    for (text, key) in [
+        ("directory = \"http://acme.test/directory\"\n", "router.tls.directory"),
+        ("email = \"no at sign\"\n", "router.tls.email"),
+        ("maxNames = 0\n", "router.tls.maxNames"),
+        ("certFile = \"/etc/tls/chain.pem\"\n", "router.tls.certFile"),
+        ("keyFile = \"/etc/tls/key.pem\"\n", "router.tls.keyFile"),
+    ] {
+        let error = error_text(&format!("{ACME}{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+    for (mode, text, key) in [
+        ("none", "certFile = \"/etc/tls/chain.pem\"\n", "router.tls.certFile"),
+        ("none", "directory = \"https://acme.test/directory\"\n", "router.tls.directory"),
+        ("none", "httpBind = \"0.0.0.0:80\"\n", "router.tls.httpBind"),
+        ("files", "challenge = \"http-01\"\n", "router.tls.challenge"),
+        ("files", "email = \"ops@example.test\"\n", "router.tls.email"),
+    ] {
+        let paths = if mode == "files" { "certFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n" } else { "" };
+        let error = error_text(&format!("[router.tls]\nmode = \"{mode}\"\n{paths}{text}"));
+        assert!(error.contains(key), "{mode} {text}: {error}");
+    }
+    assert!(error_text("[router.tls]\nmode = \"plain\"\n").contains("plain"));
+    assert!(error_text("[router.tls]\nmode = \"acme\"\nchallenge = \"dns-01\"\n").contains("dns-01"));
+    // `router.http.tls`: true with no TLS is a start error; false with TLS loads (TLS for mail only).
+    let error = with_http("tls = true", "").unwrap_err().to_string();
+    assert!(error.contains("router.http.tls"), "{error}");
+    assert!(!with_http("tls = false", ACME).unwrap().http_tls);
+    assert!(with_http("tls = true", ACME).unwrap().http_tls);
+
+    // An unknown key in each table of 9-3 is a start error that does not show its value (checklist 32).
+    let implicit = port("127.0.0.1:993", "implicit", "mail.imaps");
+    // The table `[router.tls]` is the one of `ACME` itself.
+    for table in ["", "[router.mail]\n", implicit.as_str(), "[router.hostnames]\n", "[router.moves]\n", "[router.dns]\n"] {
+        let error = error_text(&format!("{ACME}{table}colour = \"hunter2\"\n"));
+        assert!(error.contains("colour") && !error.contains("hunter2"), "{table}: {error}");
+    }
+
+    // A mail port needs TLS (checklist 31); the twin with `acme` loads, and `implicit` needs no `mxHostname`.
+    let error = error_text(&implicit);
+    assert!(error.contains("router.mail.ports") && error.contains("router.tls.mode"), "{error}");
+    let mail = parse(&format!("{ACME}{implicit}")).unwrap();
+    assert_eq!(
+        mail.mail.ports,
+        vec![MailPort { bind: "127.0.0.1:993".parse().unwrap(), kind: PortKind::Implicit, listener: "mail.imaps".to_owned() }]
+    );
+    assert_eq!(mail.mail.mx_hostname, None);
+    let files_mail = format!("[router.tls]\nmode = \"files\"\ncertFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n{implicit}");
+    assert_eq!(parse(&files_mail).unwrap().mail.ports.len(), 1);
+    // A port of kind `mx` or `submission` needs `mxHostname`; the twin with it loads.
+    for (kind, listener, want) in [("mx", "mail.smtp", PortKind::Mx), ("submission", "mail.submission", PortKind::Submission)] {
+        let entry = port("127.0.0.1:2525", kind, listener);
+        let error = error_text(&format!("{ACME}{entry}"));
+        assert!(error.contains("router.mail.mxHostname") && error.contains(kind), "{kind}: {error}");
+        let loaded = parse(&format!("{ACME}[router.mail]\nmxHostname = \"mx.example.test\"\n{entry}")).unwrap();
+        assert_eq!(loaded.mail.mx_hostname.as_deref(), Some("mx.example.test"));
+        assert_eq!(
+            loaded.mail.ports,
+            vec![MailPort { bind: "127.0.0.1:2525".parse().unwrap(), kind: want, listener: listener.to_owned() }]
+        );
+    }
+    let all = parse(&format!(
+        "{ACME}[router.mail]\nmxHostname = \"mx.example.test\"\n{}{}{}{}",
+        port("0.0.0.0:993", "implicit", "mail.imaps"),
+        port("0.0.0.0:465", "implicit", "mail.submissions"),
+        port("0.0.0.0:587", "submission", "mail.submission"),
+        port("0.0.0.0:25", "mx", "mail.smtp"),
+    ))
+    .unwrap();
+    assert_eq!(
+        all.mail.ports.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+        [PortKind::Implicit, PortKind::Implicit, PortKind::Submission, PortKind::Mx]
+    );
+    for bad in ["MX.example.test", "mx..example.test", "-mx.example.test", "mx.example.test."] {
+        let error = error_text(&format!("{ACME}[router.mail]\nmxHostname = \"{bad}\"\n"));
+        assert!(error.contains("router.mail.mxHostname"), "{bad}: {error}");
+    }
+    for bad in ["mail", "mail.", ".imaps", "Mail.imaps", "mail.Imaps", "mail.imaps.x", "mail.1imaps"] {
+        let error = error_text(&format!("{ACME}{}", port("127.0.0.1:993", "implicit", bad)));
+        assert!(error.contains("router.mail.ports[0].listener"), "{bad}: {error}");
+    }
+    assert!(error_text(&format!("{ACME}{}", port("127.0.0.1:143", "imap", "mail.imap"))).contains("imap"));
+    // Two ports on one address are a start error; port 0 (a port that the system picks) is not one address.
+    let twice = format!("{ACME}{}{}", port("127.0.0.1:993", "implicit", "mail.imaps"), port("127.0.0.1:993", "implicit", "mail.other"));
+    assert!(error_text(&twice).contains("127.0.0.1:993"), "{}", error_text(&twice));
+    let clash = format!("[router.tls]\nmode = \"acme\"\nhttpBind = \"127.0.0.1:993\"\n{}", port("127.0.0.1:993", "implicit", "mail.imaps"));
+    assert!(error_text(&clash).contains("127.0.0.1:993"), "{}", error_text(&clash));
+    let zeros = format!("{ACME}{}{}", port("127.0.0.1:0", "implicit", "mail.imaps"), port("127.0.0.1:0", "implicit", "mail.other"));
+    assert_eq!(parse(&zeros).unwrap().mail.ports.len(), 2);
+
+    // The limits of the mail front: each is above 0, `maxPerAddress` at most `maxConnections`, a message at most the
+    // spool; the given values load.
+    let limits = parse(&format!(
+        "{ACME}[router.mail]\nmaxConnections = 100\nmaxPerAddress = 100\nmaxMessageMb = 10\nspoolMaxMb = 10\ndomainsPerOrg = 3\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            limits.mail.max_connections,
+            limits.mail.max_per_address,
+            limits.mail.max_message_mb,
+            limits.mail.spool_max_mb,
+            limits.mail.domains_per_org
+        ),
+        (100, 100, 10, 10, 3)
+    );
+    for (text, key) in [
+        ("maxConnections = 0\n", "router.mail.maxConnections"),
+        ("maxPerAddress = 0\n", "router.mail.maxPerAddress"),
+        ("maxMessageMb = 0\n", "router.mail.maxMessageMb"),
+        ("spoolMaxMb = 0\n", "router.mail.spoolMaxMb"),
+        ("domainsPerOrg = 0\n", "router.mail.domainsPerOrg"),
+        ("maxConnections = 100\nmaxPerAddress = 101\n", "router.mail.maxPerAddress"),
+        ("maxMessageMb = 11\nspoolMaxMb = 10\n", "router.mail.maxMessageMb"),
+    ] {
+        let error = error_text(&format!("[router.mail]\n{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+
+    // `router.hostnames.perOrg`, `router.moves.concurrency` and `router.dns.resolver`.
+    assert_eq!(parse("[router.hostnames]\nperOrg = 7\n").unwrap().hostnames, HostnameSettings { per_org: 7 });
+    assert!(error_text("[router.hostnames]\nperOrg = 0\n").contains("router.hostnames.perOrg"));
+    assert_eq!(parse("[router.moves]\nconcurrency = 3\n").unwrap().moves, MovesSettings { concurrency: 3 });
+    assert!(error_text("[router.moves]\nconcurrency = 0\n").contains("router.moves.concurrency"));
+    assert_eq!(
+        parse("[router.dns]\nresolver = \"127.0.0.53:53\"\n").unwrap().dns,
+        DnsSettings { resolver: Some("127.0.0.53:53".parse().unwrap()) }
+    );
+    assert_eq!(parse("[router.dns]\nresolver = \"[::1]:5353\"\n").unwrap().dns.resolver, Some("[::1]:5353".parse().unwrap()));
+    for bad in ["dns.example:53", "127.0.0.53", "127.0.0.53:"] {
+        let error = error_text(&format!("[router.dns]\nresolver = \"{bad}\"\n"));
+        assert!(error.contains("router.dns.resolver"), "{bad}: {error}");
+    }
 }
