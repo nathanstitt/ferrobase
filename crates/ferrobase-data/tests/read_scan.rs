@@ -1,16 +1,18 @@
 //! The scan of the text pieces of a read (`ferrobase_data::read_scan`, design sections 5 and 2a).
 use ferrobase_data::connection;
-use ferrobase_data::read_scan::{ScanRefusal, ScanWhy, TableNames, scan_piece, scan_pieces};
+use ferrobase_data::read_scan::{ScanRefusal, ScanWhy, TableNames, scan_pieces};
 use proptest::prelude::*;
 
-/// The table names of the tests.
+/// The table names of the tests (`_meta` is a real table name too).
 fn names() -> TableNames {
-    TableNames::new(["books_lines", "books_accounts", "users"])
+    TableNames::new(["books_lines", "books_accounts", "users", "_meta"])
 }
 
-/// The refusal of piece `piece`, which must be refused.
+/// The refusal of `text` as piece `piece` of a list whose earlier pieces are empty; it must be refused.
 fn refused(piece: usize, text: &str) -> ScanRefusal {
-    match scan_piece(piece, text, &names()) {
+    let mut pieces = vec![""; piece];
+    pieces.push(text);
+    match scan_pieces(&pieces, &names()) {
         Ok(()) => panic!("piece {text:?} was accepted"),
         Err(refusal) => refusal,
     }
@@ -18,9 +20,28 @@ fn refused(piece: usize, text: &str) -> ScanRefusal {
 
 /// Asserts that the piece is accepted.
 fn accepted(text: &str) {
-    if let Err(refusal) = scan_piece(0, text, &names()) {
+    if let Err(refusal) = scan_pieces(&[text], &names()) {
         panic!("piece {text:?} was refused: {refusal}");
     }
+}
+
+#[test]
+fn a_nul_byte_is_refused_where_sqlite_stops() {
+    for (text, at) in [("SELECT 1\0", 8), ("\0 books_lines", 0), ("SELECT 'a\0'", 9), ("SELECT 1 -- \0\n", 12), ("x /* \0 */", 5)] {
+        let refusal = refused(1, text);
+        assert_eq!((refusal.why, refusal.piece, refusal.at), (ScanWhy::NulByte, 1, at), "{text:?}: {refusal:?}");
+        assert_eq!(refusal.why.code(), "invalid_request");
+    }
+}
+
+#[test]
+fn a_string_is_refused_only_when_it_equals_a_table_name() {
+    // A LIKE pattern starts with `_` but names no table: allowed in a string, refused as a word or a quoted name.
+    accepted("WHERE code LIKE '_1%' OR code LIKE 'sqlite_%'");
+    assert_eq!(refused(0, "SELECT \"_1\"").why, ScanWhy::InternalName);
+    assert_eq!(refused(0, "SELECT [sqlite_x]").why, ScanWhy::InternalName);
+    let refusal = refused(0, "SELECT '_META'");
+    assert_eq!((refusal.why, refusal.word.as_str()), (ScanWhy::TableName, "_META"));
 }
 
 #[test]
@@ -102,7 +123,8 @@ fn a_name_of_a_table_is_refused_in_each_form() {
         ("SELECT 'books_lines'", "books_lines", ScanWhy::TableName),
         ("SELECT * FROM sqlite_schema", "sqlite_schema", ScanWhy::InternalName),
         ("SELECT * FROM SQLITE_MASTER", "SQLITE_MASTER", ScanWhy::InternalName),
-        ("SELECT * FROM _meta", "_meta", ScanWhy::InternalName),
+        ("SELECT * FROM _meta", "_meta", ScanWhy::TableName),
+        ("SELECT * FROM _other", "_other", ScanWhy::InternalName),
         ("SELECT _x", "_x", ScanWhy::InternalName),
         ("SELECT \"_x\"", "_x", ScanWhy::InternalName),
     ] {
@@ -172,7 +194,8 @@ fn the_refusal_names_the_word_the_piece_and_the_byte() {
 }
 
 /// The bytes that the random pieces are made of: quotes, comment openers, word bytes, marks and space.
-const ALPHABET: &[&str] = &["'", "\"", "[", "]", "`", "-", "/", "*", "\n", " ", "a", "X", "0", "f", "_", "é", "?", ","];
+const ALPHABET: &[&str] =
+    &["'", "\"", "[", "]", "`", "-", "/", "*", "\n", "\r", " ", "a", "X", "x", "0", "f", "_", "é", "?", "$", ":", "@", "#", ".", ","];
 
 /// The SQLite message of the prepare error of `SELECT (1 <piece> zq)`, if any (not the statement text). The closing
 /// `)` is needed: in `SELECT 1 WHERE 1 <piece> zq` a comment that runs to the end hides `zq` and the statement still
@@ -191,7 +214,7 @@ proptest! {
     fn random_pieces_never_end_inside_a_token(parts in proptest::collection::vec(proptest::sample::select(ALPHABET), 0..24)) {
         let piece = parts.concat();
         let conn = connection::open_in_memory().map_err(|error| TestCaseError::fail(error.to_string()))?;
-        if scan_piece(0, &piece, &TableNames::default()).is_ok() {
+        if scan_pieces(&[&piece], &TableNames::default()).is_ok() {
             // When the piece ends inside a token, the appended word joins it: an unrecognized token that holds `zq`,
             // or the incomplete input of a comment that runs to the end.
             if let Some(error) = prepare_error(&conn, &piece) {

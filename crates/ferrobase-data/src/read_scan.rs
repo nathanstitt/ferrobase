@@ -18,13 +18,15 @@
 //!    `SAVEPOINT`, `RELEASE`. `END` is not in the list (`CASE … END`). A column whose bare name is one of these words is
 //!    refused too: server code writes it with `read.field`. The pass runs first because a write names its table, and
 //!    the name pass would give that table word a plain `invalid_request`.
-//! 2. **The pass of each piece** ([`scan_piece`], code `invalid_request`). A piece must end in plain text, never
-//!    inside a string, a quoted name, a blob or a comment ([`ScanWhy::Unterminated`]). A parameter mark outside a
-//!    string (`?`, `:x`, `@x`, `$x`, `#x`) is refused ([`ScanWhy::ParameterMark`]): Rust binds every value. A word (a run
-//!    of `[A-Za-z0-9_$]` and bytes ≥ 0x80), a quoted name or a whole string content that equals, in ASCII case, a name of
-//!    [`TableNames`] is refused ([`ScanWhy::TableName`]); one that starts with `sqlite_` or `_` is refused
-//!    ([`ScanWhy::InternalName`]). A CTE, an alias or a column with such a name is refused too: that is the price of a
-//!    check that needs no parser. Comment content is skipped.
+//! 2. **The pass of each piece** (code `invalid_request`). A NUL byte is refused ([`ScanWhy::NulByte`]): SQLite
+//!    stops reading the statement at a NUL, so the scan must not read more than SQLite. A piece must end in plain
+//!    text, never inside a string, a quoted name, a blob or a comment ([`ScanWhy::Unterminated`]). A parameter mark
+//!    outside a string (`?`, `:x`, `@x`, `$x`, `#x`) is refused ([`ScanWhy::ParameterMark`]): Rust binds every value. A
+//!    word (a run of `[A-Za-z0-9_$]` and bytes ≥ 0x80), a quoted name or a whole string content that equals, in ASCII
+//!    case, a name of [`TableNames`] is refused ([`ScanWhy::TableName`]). A word or a quoted name (not a string) that
+//!    starts with `sqlite_` or `_` is refused ([`ScanWhy::InternalName`]); so a `LIKE '_1%'` pattern passes. A CTE, an
+//!    alias or a column with such a name is refused too: that is the price of a check that needs no parser. Comment
+//!    content is skipped.
 //!
 //! Each refusal names the word, the index of the piece and the byte position in the piece.
 use std::collections::BTreeSet;
@@ -78,8 +80,10 @@ pub enum ScanWhy {
     ParameterMark,
     /// A word, a quoted name or a string content equal to a table or view name.
     TableName,
-    /// A word, a quoted name or a string content that starts with `sqlite_` or `_`.
+    /// A word or a quoted name that starts with `sqlite_` or `_`.
     InternalName,
+    /// A NUL byte: SQLite stops reading the statement there, so the scan must not read past it.
+    NulByte,
     /// A write word (the write pass).
     Write,
 }
@@ -90,7 +94,7 @@ impl ScanWhy {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Write => "forbidden_sql",
-            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName => "invalid_request",
+            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte => "invalid_request",
         }
     }
 
@@ -99,7 +103,7 @@ impl ScanWhy {
     pub const fn reason(self) -> Option<&'static str> {
         match self {
             Self::Write => Some("read_only"),
-            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName => None,
+            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte => None,
         }
     }
 }
@@ -126,6 +130,7 @@ impl fmt::Display for ScanRefusal {
             ScanWhy::ParameterMark => "is a parameter mark: put each value in a ${} of read.sql",
             ScanWhy::TableName => "is the name of a table or view: read a table only through read.table",
             ScanWhy::InternalName => "starts with sqlite_ or _, the names of internal tables",
+            ScanWhy::NulByte => "is a NUL byte: SQLite stops reading the statement there",
             ScanWhy::Write => "is a write word: a read runs read statements only (write a column of that name with read.field)",
         };
         write!(f, "the word \"{}\" of piece {} at byte {} {because}", self.word, self.piece, self.at)
@@ -154,15 +159,19 @@ pub fn scan_pieces(pieces: &[&str], names: &TableNames) -> Result<(), ScanRefusa
 /// # Errors
 ///
 /// The first token of the piece that the scan refuses.
-pub fn scan_piece(piece: usize, text: &str, names: &TableNames) -> Result<(), ScanRefusal> {
+pub(crate) fn scan_piece(piece: usize, text: &str, names: &TableNames) -> Result<(), ScanRefusal> {
+    if let Some(at) = text.find('\0') {
+        return Err(ScanRefusal { piece, at, word: "\\0".to_owned(), why: ScanWhy::NulByte });
+    }
     for token in Tokens::new(text) {
         let (at, token) = token.map_err(|open| ScanRefusal { piece, at: open.at, word: open.word, why: ScanWhy::Unterminated })?;
         let refuse = |word: &str, why| ScanRefusal { piece, at, word: word.to_owned(), why };
         match token {
             Token::Mark(mark) => return Err(refuse(mark, ScanWhy::ParameterMark)),
             Token::Word(name) => name_check(name, names).map_or(Ok(()), |why| Err(refuse(name, why)))?,
-            Token::Quoted(name) => name_check(&name, names).map_or(Ok(()), |why| Err(refuse(&name, why)))?,
-            Token::Plain => {}
+            Token::Name(name) => name_check(&name, names).map_or(Ok(()), |why| Err(refuse(&name, why)))?,
+            Token::Text(content) if names.contains(&content) => return Err(refuse(&content, ScanWhy::TableName)),
+            Token::Text(_) | Token::Plain => {}
         }
     }
     Ok(())
@@ -191,7 +200,7 @@ fn is_write_word(word: &str, after: &str) -> bool {
     listed && !(word.eq_ignore_ascii_case("replace") && after.trim_start_matches(|c: char| c.is_ascii_whitespace()).starts_with('('))
 }
 
-/// Why `name` (a word, a quoted name or a string content) is refused, if it is.
+/// Why `name` (a word or a quoted name) is refused, if it is.
 fn name_check(name: &str, names: &TableNames) -> Option<ScanWhy> {
     let lower = name.to_ascii_lowercase();
     if names.0.contains(&lower) {
@@ -207,8 +216,10 @@ fn name_check(name: &str, names: &TableNames) -> Option<ScanWhy> {
 enum Token<'a> {
     /// A run of word bytes.
     Word(&'a str),
-    /// The content of a quoted name or a string, with the doubled quotes made single.
-    Quoted(String),
+    /// The content of a quoted name (`"…"`, `[…]`, `` `…` ``), with the doubled quotes made single.
+    Name(String),
+    /// The content of a string `'…'`, with the doubled quotes made single.
+    Text(String),
     /// A parameter mark and the word bytes that follow it.
     Mark(&'a str),
     /// A comment, a blob, white space or punctuation.
@@ -241,10 +252,10 @@ impl<'a> Tokens<'a> {
         let byte = bytes.get(at).copied().unwrap_or(b' ');
         let next = bytes.get(at + 1).copied();
         match byte {
-            b'\'' => closed(text, at, 1, b'\'', true).map(|(content, end)| (Token::Quoted(content), end)).ok_or_else(|| open("'")),
-            b'"' => closed(text, at, 1, b'"', true).map(|(content, end)| (Token::Quoted(content), end)).ok_or_else(|| open("\"")),
-            b'`' => closed(text, at, 1, b'`', true).map(|(content, end)| (Token::Quoted(content), end)).ok_or_else(|| open("`")),
-            b'[' => closed(text, at, 1, b']', false).map(|(content, end)| (Token::Quoted(content), end)).ok_or_else(|| open("[")),
+            b'\'' => closed(text, at, 1, b'\'', true).map(|(content, end)| (Token::Text(content), end)).ok_or_else(|| open("'")),
+            b'"' => closed(text, at, 1, b'"', true).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("\"")),
+            b'`' => closed(text, at, 1, b'`', true).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("`")),
+            b'[' => closed(text, at, 1, b']', false).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("[")),
             b'-' if next == Some(b'-') => find_from(text, at + 2, "\n").map(|end| (Token::Plain, end + 1)).ok_or_else(|| open("--")),
             b'/' if next == Some(b'*') => find_from(text, at + 2, "*/").map(|end| (Token::Plain, end + 2)).ok_or_else(|| open("/*")),
             b'?' | b':' | b'@' | b'#' | b'$' => {
