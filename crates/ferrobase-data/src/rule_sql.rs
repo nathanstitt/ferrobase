@@ -424,7 +424,9 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// branches fail closed: a collection that the schema lacks, or whose rule does not compile (its record branch and its
 /// parent branch both go: only a superuser reads its rows), and a parent whose collection or rule does not compile, give
 /// no branch. A collection with no read rule has none either. The rule of a collection other than `audit` never
-/// compiles here (`compiles`), so no rule reads itself.
+/// compiles here (`compiles`), so no rule reads itself. These exits remove only the record and parent branches: for a
+/// `managers` collection, each manager also reads its rows when its record rule does not compile, or when it has no
+/// read rule, because the manager branch reads no rule of the collection.
 fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
     let mut branches = Vec::new();
     if let Some(superuser) = superuser_sql(context, next) {

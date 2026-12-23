@@ -969,7 +969,7 @@ mod tests {
     async fn the_schema_version_has_the_manager_roles() {
         let dir = ferrobase_testlog::private_tempdir();
         let managers = vec!["owner".to_string(), "admin".to_string()];
-        let roles = ManagerRoles { marker: managers.clone(), managers: managers.clone() };
+        let roles = ManagerRoles::for_test(managers.clone(), managers.clone());
         // No data directory: no operator rows.
         let none = App::load(dir.path(), &ManagerRoles::NONE, RustPackages::default()).await.expect("app");
         let owners = App::load(dir.path(), &roles, RustPackages::default()).await.expect("app");

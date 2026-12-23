@@ -47,7 +47,7 @@ pub(crate) async fn compiled_schemas_with_files(
     read: &mut BTreeSet<PathBuf>,
     roles: &ManagerRoles,
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
-    let manager_roles = roles.marker.as_slice();
+    let manager_roles = roles.marker();
     let extension = users_extension(app, read).await?;
     let invalid = match extension {
         Some(_) => format!("{} is not valid with the core schema", ferrobase_build::USERS_FILE),
@@ -114,7 +114,7 @@ pub(crate) async fn compiled_schemas_with_files(
 /// # Errors
 /// `audit_registration` with the reason: the start stops.
 fn audit_set(schema: &Schema, registrations: &[AuditRegistration], roles: &ManagerRoles) -> anyhow::Result<AuditSet> {
-    Ok(AuditSet::checked(schema, registrations)?.with_managers(roles.managers.clone()))
+    Ok(AuditSet::checked(schema, registrations)?.with_managers(roles.managers().to_vec()))
 }
 
 /// The peers that the manifest of `package` names.
@@ -236,7 +236,7 @@ mod tests {
     /// `marker`), and a Rust decl with `Managers` keeps its readers in the set.
     #[test]
     fn the_audit_set_of_the_start_has_the_manager_roles() {
-        let roles = ManagerRoles { marker: vec!["admin".into(), "ghost".into()], managers: vec!["admin".into()] };
+        let roles = ManagerRoles::for_test(vec!["admin".into(), "ghost".into()], vec!["admin".into()]);
         let managed = AuditRegistration { readers: ferrobase_data::AuditReaders::Managers, ..notes(None) };
         let set = audit_set(&merged(), &[managed], &roles).unwrap();
         assert_eq!(set.managers(), ["admin".to_string()]);
