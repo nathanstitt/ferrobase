@@ -43,6 +43,7 @@ use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
 use crate::{
+    client_packages::ClientPackage,
     diagnostic::Diagnostic,
     error::{BuildError, CrossPackageImport, PackageImportFacts, io},
     package_imports::{
@@ -149,7 +150,9 @@ pub struct ServerBundle {
 pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
 
 /// The server code of the app, by canonical path, for the guard of the web and native builds: each file under the
-/// canonical `packages/<p>/server/` of a package (spec 5.1), and each file of the package that its server module graph
+/// canonical `server/` of each package that the build knows (spec 5.1): a directory of `packages/`, and each package of
+/// the map and of the client packages, wherever it lives (`node_modules`, an operator store); and each file of the
+/// package that its server module graph
 /// reaches: the entry (the `server` of its manifest, any file of the package), the data steps, and what they import by a
 /// relative path. The path is the real file, wherever it is, so a file is server code by this path, not by where its
 /// import points.
@@ -190,16 +193,34 @@ impl ServerCode {
     /// # Errors
     /// `BuildError::Io` when `packages/`, a package directory or a file of the server graph cannot be read: a guard that
     /// knows no server code would let it into the bundle.
-    pub(crate) fn load(app: &Path, declared: &ServerEntries) -> Result<Self, BuildError> {
+    pub(crate) fn load(app: &Path, declared: &ServerEntries, imports: &PackageImports, client: &[ClientPackage]) -> Result<Self, BuildError> {
         let mut code = Self::default();
         let default = ServerStart::default();
+        // Each package that the build knows, wherever it lives: a directory of `packages/` (the server build of a caller
+        // with no package set builds those), and each package of the map and of the client packages, so an npm package of
+        // the base set and an operator package too (final review I1). One directory under two names is read with the
+        // starts of each: more server code, never less.
+        let mut packages = BTreeSet::new();
         for (name, dir) in crate::schema_bundle::package_dirs(app)? {
-            let package = dir.canonicalize().map_err(io("read", &dir))?;
+            packages.insert((name, dir.canonicalize().map_err(io("read", &dir))?));
+        }
+        let installed = imports.packages().iter().map(|package| (&package.name, &package.dir));
+        for (name, dir) in installed.chain(client.iter().map(|package| (&package.name, &package.dir))) {
+            match dir.canonicalize() {
+                Ok(canonical) => {
+                    packages.insert((name.clone(), canonical));
+                }
+                // A package with no directory has no file to guard; the build that reads it reports it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io("read", dir)(error)),
+            }
+        }
+        for (name, package) in &packages {
             let server = package.join("server");
             if server.is_dir() {
                 code.roots.push(server.canonicalize().map_err(io("read", &server))?);
             }
-            code.graph.extend(server_graph(&package, declared.get(&name).unwrap_or(&default))?);
+            code.graph.extend(server_graph(package, declared.get(name).unwrap_or(&default))?);
         }
         Ok(code)
     }
@@ -2252,10 +2273,47 @@ mod tests {
         let app = ferrobase_testlog::private_tempdir();
         let server = app.path().join("packages/notes/server");
         std::fs::create_dir_all(&server).unwrap();
-        ServerCode::load(app.path(), &ServerEntries::new()).unwrap();
+        load(app.path(), &ServerEntries::new()).unwrap();
         std::fs::create_dir(server.join("index.ts")).unwrap();
-        let loaded = ServerCode::load(app.path(), &ServerEntries::new());
+        let loaded = load(app.path(), &ServerEntries::new());
         assert!(matches!(loaded, Err(BuildError::Io { .. })), "{loaded:?}");
+    }
+
+    /// The guard of an app with no map and no client packages: the directories of `packages/` only.
+    fn load(app: &Path, declared: &ServerEntries) -> Result<ServerCode, BuildError> {
+        ServerCode::load(app, declared, &PackageImports::default(), &[])
+    }
+
+    /// Final review I1: a package of the map outside `packages/` (here under `node_modules`) has its server code in the
+    /// guard: its `server/` directory, and the graph of the entry that its manifest declares.
+    #[test]
+    fn the_guard_knows_a_package_of_the_map_outside_packages() {
+        let app = ferrobase_testlog::private_tempdir();
+        let package = app.path().join("node_modules/@t/cal");
+        std::fs::create_dir_all(package.join("server")).unwrap();
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("server/x.ts"), "export {}\n").unwrap();
+        std::fs::write(package.join("src/main.ts"), "import './helper'\n").unwrap();
+        std::fs::write(package.join("src/helper.ts"), "export {}\n").unwrap();
+        let dir = package.canonicalize().unwrap();
+        let cal = crate::package_imports::ImportingPackage {
+            name: "cal".into(),
+            npm: Some("@t/cal".into()),
+            dir: dir.clone(),
+            schema: None,
+            exports: crate::package_imports::PackageExports::default(),
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+        };
+        let imports = PackageImports::new(vec![cal], BTreeMap::new()).unwrap();
+        let declared = ServerEntries::from([("cal".to_string(), ServerStart::of(Some("src/main.ts"), None))]);
+        let (x, helper) = (dir.join("server/x.ts"), dir.join("src/helper.ts"));
+        let blind = load(app.path(), &declared).unwrap();
+        assert!(!blind.contains(&x) && !blind.contains(&helper), "no package of the map is given");
+        let code = ServerCode::load(app.path(), &declared, &imports, &[]).unwrap();
+        assert!(code.contains(&x), "the server directory");
+        assert!(code.contains(&helper), "the graph of the declared entry");
     }
 
     /// The entry of a package is the `server` of its compiled manifest, which the caller declares: a file that only the
@@ -2271,9 +2329,9 @@ mod tests {
         std::fs::write(package.join("src/decoy.ts"), "export {}\n").unwrap();
         let helper = package.join("src/helper.ts").canonicalize().unwrap();
         let decoy = package.join("src/decoy.ts").canonicalize().unwrap();
-        assert!(!ServerCode::load(app.path(), &ServerEntries::new()).unwrap().contains(&helper), "no entry is declared");
+        assert!(!load(app.path(), &ServerEntries::new()).unwrap().contains(&helper), "no entry is declared");
         let declared = ServerEntries::from([("notes".to_string(), ServerStart::of(Some("src/main.ts"), None))]);
-        let code = ServerCode::load(app.path(), &declared).unwrap();
+        let code = load(app.path(), &declared).unwrap();
         assert!(code.contains(&helper));
         assert!(!code.contains(&decoy));
     }

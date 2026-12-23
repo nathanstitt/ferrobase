@@ -1310,7 +1310,12 @@ fn plugin(
         resolved: findings.resolved.clone(),
         missing: findings.missing.clone(),
         top_level_await: findings.top_level_await.clone(),
-        server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
+        server_code: crate::server_module::ServerCode::load(
+            app,
+            &inputs.options.watch.server_entries(),
+            &inputs.options.watch.package_imports(),
+            &inputs.options.watch.client_packages(),
+        )?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
         alias_entries: inputs.tsconfig.map(|_| {

@@ -1725,7 +1725,12 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
     let BuildInputs { app, tsconfig, public, uniwind, watch, .. } = *inputs;
     Ok(OneEntryPlugin {
         app: app.to_path_buf(),
-        server_code: crate::server_module::ServerCode::load(app, &watch.server_entries())?,
+        server_code: crate::server_module::ServerCode::load(
+            app,
+            &watch.server_entries(),
+            &watch.package_imports(),
+            &watch.client_packages(),
+        )?,
         uniwind: uniwind.cloned(),
         routes: state.routes.clone(),
         assets: state.assets.clone(),

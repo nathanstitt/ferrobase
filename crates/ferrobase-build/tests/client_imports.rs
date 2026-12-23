@@ -2393,3 +2393,90 @@ async fn a_dev_route_that_brings_in_a_nested_copy_after_other_scans_stops() {
     let Err(LazyError::Failed(errors)) = b else { panic!("the route b took a second copy") };
     assert_first(Mode::DevWeb, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
 }
+
+/// Where the peer `a` of [`outside_peer`] lives: an npm package of the base set, or an operator package.
+#[derive(Debug, Clone, Copy)]
+enum PeerHome {
+    /// `<app>/node_modules/@t/a` (ruling 20).
+    Npm,
+    /// A store directory outside the app, with no link in it (spec 14.4.2).
+    Operator,
+}
+
+/// The peer `a` (`@t/a`, `exports` `{"./*": "./*"}`) at `home`, with a server file `server/secret.ts`, a pure file
+/// `shared/ok.ts`, and `a_route` as its one route; and `extra` in `packages/` (requires `a`) with `extra_route` as its
+/// route. Returns the client packages and the map. `outside` holds the store directory of an operator package.
+fn outside_peer(root: &Path, outside: &Path, home: PeerHome, a_route: &str, extra_route: &str) -> (Vec<ClientPackage>, PackageImports) {
+    let dir = match home {
+        PeerHome::Npm => root.join("node_modules/@t/a"),
+        PeerHome::Operator => outside.join("a"),
+    };
+    write(&dir, "package.json", r#"{"name": "@t/a", "version": "1.0.0", "exports": {"./*": "./*"}}"#);
+    write(&dir, "server/secret.ts", "export default 'MARKER_A_SECRET'\n");
+    write(&dir, "shared/ok.ts", "export default 'MARKER_A_OK'\n");
+    write(&dir, "routes/index.tsx", a_route);
+    write(root, "packages/extra/routes/index.tsx", extra_route);
+    let a = ClientPackage { dir: dir.clone(), ..package(root, "a", false, &[]) };
+    let client = vec![a, package(root, "extra", false, &["a"])];
+    let a_map = ImportingPackage {
+        name: "a".into(),
+        dir: dir.canonicalize().unwrap(),
+        ..importing(root, "extra", "@t/a", json!({"./*": "./*"}), &[], &[], &[])
+    };
+    let map = vec![a_map, importing(root, "extra", "@t/extra", json!(null), &["a"], &[], &[])];
+    (client, PackageImports::new(map, BTreeMap::new()).unwrap())
+}
+
+const A_PLAIN_ROUTE: &str = "export default function A() { return 'MARKER_A_INDEX' }\n";
+
+/// Final review I1: the guard of server code knows the server code of every installed package, also of a peer outside
+/// `packages/`: an npm package of the base set and an operator package. A client import of the peer's `server/` file by
+/// npm name is `server_code_imported` with the chain; the pure file of the same wildcard builds.
+#[tokio::test]
+async fn the_server_code_of_a_peer_outside_packages_is_refused() {
+    for home in [PeerHome::Npm, PeerHome::Operator] {
+        for mode in WITH_DEV {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let store = ferrobase_testlog::private_tempdir();
+            let outside = store.path().canonicalize().unwrap();
+            let route = route_of(&[("x", "@t/a/server/secret")]);
+            let (client, imports) = outside_peer(root, &outside, home, A_PLAIN_ROUTE, &route);
+            let errors = chain_errors(mode, root, client, imports).await;
+            assert!(!format!("{errors:?}").contains("MARKER_A_SECRET"), "{home:?} {mode:?}: {errors:#?}");
+            assert_first(mode, &errors, "server_code_imported", &["packages/extra/routes/index.tsx", "@t/a/server/secret"]);
+            let message = &errors[0].message;
+            let (_, chain) = message.split_once("import chain: ").unwrap_or_else(|| panic!("{home:?} {mode:?}: no chain in {message}"));
+            let parts: Vec<&str> = chain.split(" > ").collect();
+            assert_eq!(parts.len(), 2, "{home:?} {mode:?}: {message}");
+            assert_eq!(parts[0], "packages/extra/routes/index.tsx", "{home:?} {mode:?}: {message}");
+            assert!(parts[1].ends_with("server/secret.ts"), "{home:?} {mode:?}: {message}");
+
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let route = route_of(&[("x", "@t/a/shared/ok")]);
+            let (client, imports) = outside_peer(root, &outside, home, A_PLAIN_ROUTE, &route);
+            let text = built_with(mode, root, client, imports).await;
+            assert!(text.contains("MARKER_A_OK"), "{home:?} {mode:?}");
+        }
+    }
+}
+
+/// Final review I1, the part that predates the branch: a client file of a package outside `packages/` that imports its
+/// own `../server/secret` is `server_code_imported`, as for a package in `packages/`.
+#[tokio::test]
+async fn an_own_server_file_of_a_package_outside_packages_is_refused() {
+    for home in [PeerHome::Npm, PeerHome::Operator] {
+        for mode in WITH_DEV {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let store = ferrobase_testlog::private_tempdir();
+            let outside = store.path().canonicalize().unwrap();
+            let a_route = "import x from '../server/secret'\nexport default function A() { return x }\n";
+            let (client, imports) = outside_peer(root, &outside, home, a_route, A_PLAIN_ROUTE);
+            let errors = chain_errors(mode, root, client, imports).await;
+            assert!(!format!("{errors:?}").contains("MARKER_A_SECRET"), "{home:?} {mode:?}: {errors:#?}");
+            assert_first(mode, &errors, "server_code_imported", &["../server/secret"]);
+        }
+    }
+}
