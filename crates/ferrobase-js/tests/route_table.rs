@@ -388,7 +388,7 @@ fn a_route_option_is_read_as_an_own_data_property() {
 #[test]
 fn a_page_pattern_is_registered_in_the_table_of_frames() {
     let table = checked(
-        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => 'any')\npages.frameAncestors('/', () => 'none')\n",
+        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => 'any')\npages.frameAncestors('/embed/:id', () => 'none')\n",
     );
     match table.frames.find("GET", "/p/forms/abc") {
         RouteLookup::Found(found) => assert_eq!((found.entry.index, found.params), (0, params(&[("token", "abc")]))),
@@ -418,6 +418,7 @@ fn a_bad_page_pattern_is_refused() {
         ("pages.frameAncestors('/_test', () => 'any')", "reserved"),
         ("pages.frameAncestors('/p/*rest', () => 'any')", "*name"),
         ("pages.frameAncestors('/p/', () => 'any')", "trailing"),
+        ("pages.frameAncestors('/', () => 'any')", "the path `/` is the app index, which cannot be framed"),
         ("pages.frameAncestors(42, () => 'any')", "not a text"),
         ("pages.frameAncestors('/p', 'any')", "not a function"),
     ] {

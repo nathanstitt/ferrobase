@@ -579,7 +579,8 @@ declare module 'ferrobase:server' {
     /**
      * The frame policy of the page documents of the app (not of `/api`, files or assets). `pattern` is a page path in the
      * grammar of `routes` with literals and `:name` only: a `*name` is refused, so a sub-path never matches. A pattern whose
-     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused. Two patterns of one shape, in one package or in
+     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused, and so is `/` (the app index). A literal segment
+     * matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`). Two patterns of one shape, in one package or in
      * two packages, refuse the load (`frame_conflict`). It works only while the entry module loads.
      *
      * The server calls `fn` at each load of a page document whose path matches. A throw, a timeout, an answer of another

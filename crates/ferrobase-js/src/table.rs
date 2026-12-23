@@ -1035,6 +1035,9 @@ fn check_frame(raw: &RawRegistration, index: usize, function: &str, position: &s
     };
     let pattern = RoutePattern::parse(path)
         .map_err(|error| refuse(format!("{function}: the path `{}` is not valid: {error}", shown(path)), position))?;
+    if path == "/" {
+        return Err(refuse(format!("{function}: the path `/` is the app index, which cannot be framed"), position));
+    }
     if pattern.has_rest() {
         return Err(refuse(
             format!("{function}: the path `{}` is not valid: a page pattern has no `*name` segment", shown(path)),
