@@ -774,6 +774,41 @@ async fn u6_in_helper_mode_the_reaped_pids_come_from_hello() {
     task.abort();
 }
 
+/// B7 (re-review M4): a stop whose remove of the admin socket fails (here a directory took its path) logs one `error`
+/// line and goes on: the router ends with success, and the lock of the root is free, so a second router starts.
+#[tokio::test]
+async fn u8_a_failed_remove_of_the_admin_socket_does_not_stop_the_stop() {
+    let parent = private_dir();
+    let root = router_root(parent.path());
+    let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+        .args(["serve", "--root"])
+        .arg(root.path())
+        .env("RUST_LOG", "info")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(router.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(HANG_GUARD, stdout.read_line(&mut line)).await.expect("a ready line").unwrap();
+    let socket = root.path().join(ferrobase_router::admin::ADMIN_SOCKET);
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::create_dir(&socket).unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(i32::try_from(router.id().unwrap()).unwrap()), nix::sys::signal::Signal::SIGTERM)
+        .unwrap();
+    let mut stderr = router.stderr.take().unwrap();
+    let mut log = String::new();
+    tokio::time::timeout(HANG_GUARD, tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut log)).await.expect("the log ended").unwrap();
+    let status = tokio::time::timeout(HANG_GUARD, router.wait()).await.expect("the router ended").unwrap();
+    assert!(status.success(), "the stop goes on after the failed remove: {status:?} {log}");
+    assert!(log.contains("the admin socket cannot be removed at the stop"), "{log}");
+    std::fs::remove_dir(&socket).unwrap();
+    let (mut second, ready) = router_child(root.path()).await;
+    assert_eq!(ready["event"], "ready", "the lock of the root is free: {ready}");
+    second.kill().await.unwrap();
+}
+
 /// U6 (A7): the reap removes the temp file `<generation>.pid.tmp` that a crash before the rename left in
 /// `run/<shard>/`. The twin: a file of another name stays.
 #[tokio::test]
