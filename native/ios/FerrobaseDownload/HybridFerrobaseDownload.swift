@@ -1,6 +1,9 @@
 import Foundation
 import NitroModules
 
+private typealias Hop = DownloadRules.Hop
+private typealias ProgressGate = DownloadRules.ProgressGate
+
 // The iOS code of FerrobaseDownload: a foreground download (GET) to a file below the caches or the documents
 // directory of the app. The rules (redirects, names, limits, progress, the sweep) are in DownloadRules.swift; the
 // Android code (HybridFerrobaseDownload.kt) has the same behaviour.
@@ -270,8 +273,11 @@ private final class DownloadCore: NSObject, URLSessionDataDelegate, @unchecked S
                 throw DownloadError(.network, "the redirect (\(http.statusCode)) was not followed")
             }
             try DownloadRules.checkStatus(http.statusCode)
-            // -1 (NSURLResponseUnknownLength) when the server gives no length.
-            let total = response.expectedContentLength
+            // URLSession decodes gzip and deflate itself (and br, which our rule refuses, as Android does). The
+            // response keeps the Content-Encoding header. expectedContentLength is -1 (NSURLResponseUnknownLength)
+            // when the server gives no length.
+            let coding = try DownloadRules.contentCodingOf(http.value(forHTTPHeaderField: "Content-Encoding"))
+            let total = DownloadRules.expectedTotal(response.expectedContentLength, coding: coding)
             try DownloadRules.checkContentLength(total, maxBytes: job.maxBytes, freeSpace: { try Self.freeSpace(job.dir) })
             job.total = total
             job.gate = ProgressGate(total: total)
@@ -383,8 +389,8 @@ private final class DownloadCore: NSObject, URLSessionDataDelegate, @unchecked S
         for header in hop.headers {
             request.addValue(header.value, forHTTPHeaderField: header.name)
         }
-        // This header only asks the server to send the body with no content coding. URLSession still decodes a body
-        // that a server sends with a Content-Encoding (gzip, br) against it.
+        // This header asks the server to send the body with no content coding. When a server codes it anyway,
+        // URLSession decodes it (see contentCodingOf), so the file holds the decoded body, as on Android.
         if DownloadRules.needsIdentityEncoding(hop.headers.map { $0.name }) {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         }

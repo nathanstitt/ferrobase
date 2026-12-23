@@ -34,20 +34,51 @@ struct DownloadError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-struct Origin: Equatable {
-    let scheme: String
-    let host: String
-    let port: Int
-}
-
-// One request of a download: its URL, the caller headers that it sends, and the count of redirects before it.
-struct Hop<H> {
-    let url: URL
-    let headers: [H]
-    let redirects: Int
-}
-
+// The pod has one Swift module for all the native modules, so the types of these rules are nested in DownloadRules:
+// a later module cannot clash with them.
 enum DownloadRules {
+    // The content coding of an answer. The file holds the decoded body on both platforms.
+    enum ContentCoding: Equatable {
+        case identity
+        case gzip
+        case deflate
+    }
+
+    // The Content-Encoding value: absent, empty or `identity`, `gzip` or `deflate` (case ignored). Each other value
+    // (also a list such as `gzip, deflate`) fails, so that no platform writes bytes that the other cannot decode.
+    static func contentCodingOf(_ header: String?) throws -> ContentCoding {
+        let value = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch value.lowercased() {
+        case "", "identity":
+            return .identity
+        case "gzip":
+            return .gzip
+        case "deflate":
+            return .deflate
+        default:
+            throw DownloadError(.network, "unsupported content encoding \(value)")
+        }
+    }
+
+    // The total for the checks before the first byte and for the progress. With a content coding, Content-Length
+    // is the coded size, so the total is not known (-1).
+    static func expectedTotal(_ contentLength: Int64, coding: ContentCoding) -> Int64 {
+        coding == .identity ? contentLength : -1
+    }
+
+    struct Origin: Equatable {
+        let scheme: String
+        let host: String
+        let port: Int
+    }
+
+    // One request of a download: its URL, the caller headers that it sends, and the count of redirects before it.
+    struct Hop<H> {
+        let url: URL
+        let headers: [H]
+        let redirects: Int
+    }
+
     static let maxRedirects = 10
     static let maxNameBytes = 255
     static let progressBytes: Int64 = 256 * 1024
@@ -296,28 +327,30 @@ enum DownloadRules {
     }
 }
 
-// Says when to call onProgress: at most once for each 256 KiB, or for each whole percent when the total is known.
-// The caller also calls onProgress once at the end.
-final class ProgressGate {
-    private let total: Int64
-    private var lastBytes: Int64 = 0
-    private var lastPercent: Int64 = 0
+extension DownloadRules {
+    // Says when to call onProgress: at most once for each 256 KiB, or for each whole percent when the total is
+    // known. The caller also calls onProgress once at the end.
+    final class ProgressGate {
+        private let total: Int64
+        private var lastBytes: Int64 = 0
+        private var lastPercent: Int64 = 0
 
-    init(total: Int64) {
-        self.total = total
-    }
-
-    func shouldReport(_ received: Int64) -> Bool {
-        // A count past Int64.max / 100 cannot be multiplied; it is 100 percent (Kotlin wraps there).
-        let (scaled, overflow) = received.multipliedReportingOverflow(by: 100)
-        let percent = total > 0 ? (overflow ? 100 : scaled / total) : 0
-        let byBytes = received - lastBytes >= DownloadRules.progressBytes
-        let byPercent = total > 0 && percent > lastPercent
-        if !byBytes && !byPercent {
-            return false
+        init(total: Int64) {
+            self.total = total
         }
-        lastBytes = received
-        lastPercent = max(lastPercent, percent)
-        return true
+
+        func shouldReport(_ received: Int64) -> Bool {
+            // A count past Int64.max / 100 cannot be multiplied; it is 100 percent (Kotlin wraps there).
+            let (scaled, overflow) = received.multipliedReportingOverflow(by: 100)
+            let percent = total > 0 ? (overflow ? 100 : scaled / total) : 0
+            let byBytes = received - lastBytes >= DownloadRules.progressBytes
+            let byPercent = total > 0 && percent > lastPercent
+            if !byBytes && !byPercent {
+                return false
+            }
+            lastBytes = received
+            lastPercent = max(lastPercent, percent)
+            return true
+        }
     }
 }

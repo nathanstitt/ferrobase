@@ -18,12 +18,17 @@ import java.net.URI
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.Inflater
 import okhttp3.Call
 import okhttp3.CookieJar
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.BufferedSource
+import okio.GzipSource
+import okio.InflaterSource
+import okio.buffer
 
 // The Android code of FerrobaseDownload: a foreground download (GET) to a file below the cache or the files
 // directory of the app. The rules (redirects, names, limits, progress, the sweep) are in DownloadRules.kt.
@@ -204,9 +209,10 @@ class HybridFerrobaseDownload : HybridFerrobaseDownloadSpec() {
                     DownloadRules.checkStatus(response.code)
                     val body = response.body
                         ?: throw DownloadException(DownloadErrorCode.Network, "the answer has no body")
-                    val total = body.contentLength()
+                    val coding = DownloadRules.contentCodingOf(response.header("Content-Encoding"))
+                    val total = DownloadRules.expectedTotal(body.contentLength(), coding)
                     DownloadRules.checkContentLength(total, maxBytes, part.file.parentFile!!.usableSpace)
-                    val size = copy(job, body.byteStream(), part, total, maxBytes, onProgress)
+                    val size = copy(job, decoded(body.source(), coding).inputStream(), part, total, maxBytes, onProgress)
                     val type = body.contentType()?.let { "${it.type}/${it.subtype}" }
                     return Fetched(size, type, response.request.url.toString())
                 }
@@ -214,6 +220,17 @@ class HybridFerrobaseDownload : HybridFerrobaseDownloadSpec() {
             }
         }
     }
+
+    // The decoded body. OkHttp decodes nothing, because the request sets Accept-Encoding itself (requestOf). A decode
+    // error is an IOException of the read, so a Network error. The close of the result closes the body and ends the
+    // Inflater.
+    private fun decoded(source: BufferedSource, coding: DownloadRules.ContentCoding): BufferedSource =
+        when (coding) {
+            DownloadRules.ContentCoding.Identity -> source
+            DownloadRules.ContentCoding.Gzip -> GzipSource(source).buffer()
+            // `deflate` is the zlib format (RFC 9110), so the Inflater is not in nowrap mode.
+            DownloadRules.ContentCoding.Deflate -> InflaterSource(source, Inflater()).buffer()
+        }
 
     private fun requestOf(hop: Hop<Header>): Request {
         val url = hop.url.toString().toHttpUrlOrNull()

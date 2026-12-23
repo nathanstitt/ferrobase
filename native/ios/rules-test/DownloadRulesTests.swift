@@ -4,6 +4,10 @@ import Foundation
 // program, not XCTest, so a CLI run needs no Xcode project: run.sh compiles it with the rules file and runs it. Each
 // failure is printed, and the exit code is 1 when a check fails.
 
+private typealias Origin = DownloadRules.Origin
+private typealias Hop = DownloadRules.Hop
+private typealias ProgressGate = DownloadRules.ProgressGate
+
 private let token = "0123456789abcdef0123456789abcdef"
 
 // A request header of the tests. The rules keep the header type of the caller.
@@ -344,6 +348,30 @@ private let cases: [(String, () -> Void)] = [
         for text in [nil, "", "text", "text/", "/plain", "text/plain garbage", "text/plain; charset", "text /plain"] as [String?] {
             isTrue(DownloadRules.mimeTypeOf(text) == nil, text ?? "nil")
         }
+    }),
+
+    // The content coding. The file holds the decoded body on both platforms: URLSession decodes gzip and deflate,
+    // Android decodes them with okio. Each other coding fails on both, so the bytes are the same.
+    ("theContentCodingIsIdentityGzipOrDeflate", {
+        for text in [nil, "", "identity", " Identity "] as [String?] {
+            equal(passes { try DownloadRules.contentCodingOf(text) }, .identity, text ?? "nil")
+        }
+        equal(passes { try DownloadRules.contentCodingOf("gzip") }, .gzip)
+        equal(passes { try DownloadRules.contentCodingOf("GZip") }, .gzip)
+        equal(passes { try DownloadRules.contentCodingOf("deflate") }, .deflate)
+        for text in ["br", "x-gzip", "gzip, deflate", "compress", "zstd"] {
+            let error = failsWith(.network, text) { try DownloadRules.contentCodingOf(text) }
+            equal(error?.message, "Network: unsupported content encoding \(text)")
+        }
+    }),
+
+    // With a content coding, Content-Length is the coded size: the checks before the first byte are skipped and
+    // the total of the progress is not known. maxBytes still counts the decoded bytes while the file is written.
+    ("aCodedBodyHasNoKnownTotal", {
+        equal(DownloadRules.expectedTotal(100, coding: .identity), 100)
+        equal(DownloadRules.expectedTotal(-1, coding: .identity), -1)
+        equal(DownloadRules.expectedTotal(100, coding: .gzip), -1)
+        equal(DownloadRules.expectedTotal(100, coding: .deflate), -1)
     }),
 
     // The numbers from JS

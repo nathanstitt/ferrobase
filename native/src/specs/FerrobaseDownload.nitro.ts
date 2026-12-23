@@ -14,12 +14,21 @@ import type { HybridObject } from 'react-native-nitro-modules'
 // - HttpStatus: the last answer is not 2xx. The text starts with the status.
 // - TooManyRedirects: more than 10 redirects.
 // - InsecureRedirect: a redirect from https to http, or to a URL that is not http or https.
-// - Network: a connection or read error, or a redirect with a missing or bad Location.
+// - Network: a connection or read error, a redirect with a missing or bad Location, or a content coding that is not
+//   identity, gzip or deflate.
 // - Io: a local file error.
 // - Aborted: cancel stopped the download.
-// - Unsupported: the platform cannot do the download (no React context, no iOS code yet).
-// The request sends `Accept-Encoding: identity` when the caller gives no Accept-Encoding header, so the file gets the
-// bytes as the server sends them and Content-Length stays valid.
+// - Unsupported: the platform cannot do the download (Android: no React context; iOS: no caches or documents
+//   directory).
+// The request sends `Accept-Encoding: identity` when the caller gives no Accept-Encoding header. When the answer has a
+// Content-Encoding of gzip or deflate, the file gets the decoded body on both platforms. Then Content-Length is the
+// coded size: the TooLarge and NoSpace checks before the first byte are skipped, and the total of onProgress is -1.
+// maxBytes still counts the decoded bytes while the file is written.
+// Platform differences:
+// - A redirect to a file: URL gives Network on iOS (URLSession refuses it first) and InsecureRedirect on Android.
+// - iOS has no separate connect timeout: the 60 s timeout with no byte also limits the connect. Android: connect
+//   30 s, read 60 s.
+// - On iOS, an HSTS upgrade of an http URL (URLSession changes it to https by itself) fails with Network.
 // onProgress can be called after the promise settles (the native side does not wait for the JS thread). The JS
 // layer ignores such a call.
 

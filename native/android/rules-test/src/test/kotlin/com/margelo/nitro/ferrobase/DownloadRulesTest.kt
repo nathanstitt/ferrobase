@@ -261,6 +261,33 @@ class DownloadRulesTest {
         assertFalse(DownloadRules.needsIdentityEncoding(listOf("Accept-Encoding")))
     }
 
+    // The content coding. The file holds the decoded body on both platforms: Android decodes gzip and deflate with
+    // okio, URLSession decodes them on iOS. Each other coding fails on both, so the bytes are the same.
+
+    @Test
+    fun theContentCodingIsIdentityGzipOrDeflate() {
+        for (value in listOf(null, "", "identity", " Identity ")) {
+            assertEquals(DownloadRules.ContentCoding.Identity, DownloadRules.contentCodingOf(value), value)
+        }
+        assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf("gzip"))
+        assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf("GZip"))
+        assertEquals(DownloadRules.ContentCoding.Deflate, DownloadRules.contentCodingOf("deflate"))
+        for (value in listOf("br", "x-gzip", "gzip, deflate", "compress", "zstd")) {
+            val error = failsWith(DownloadErrorCode.Network) { DownloadRules.contentCodingOf(value) }
+            assertEquals("Network: unsupported content encoding $value", error.message)
+        }
+    }
+
+    // With a content coding, Content-Length is the coded size: the checks before the first byte are skipped and the
+    // total of the progress is not known. maxBytes still counts the decoded bytes while the file is written.
+    @Test
+    fun aCodedBodyHasNoKnownTotal() {
+        assertEquals(100L, DownloadRules.expectedTotal(100, DownloadRules.ContentCoding.Identity))
+        assertEquals(-1L, DownloadRules.expectedTotal(-1, DownloadRules.ContentCoding.Identity))
+        assertEquals(-1L, DownloadRules.expectedTotal(100, DownloadRules.ContentCoding.Gzip))
+        assertEquals(-1L, DownloadRules.expectedTotal(100, DownloadRules.ContentCoding.Deflate))
+    }
+
     // The numbers from JS
 
     @Test

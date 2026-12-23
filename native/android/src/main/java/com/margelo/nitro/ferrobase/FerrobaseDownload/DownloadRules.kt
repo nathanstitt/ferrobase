@@ -108,10 +108,31 @@ object DownloadRules {
     private fun resolveBase(url: URI): URI =
         if (url.rawPath.isNullOrEmpty()) URI("${url.scheme}://${url.rawAuthority}/") else url
 
-    // When the caller sends no Accept-Encoding, the request sends `Accept-Encoding: identity`. Then OkHttp does not
-    // add gzip and unzip the body: the file gets the bytes as the server sends them, and Content-Length is valid.
+    // When the caller sends no Accept-Encoding, the request sends `Accept-Encoding: identity`, so that the server
+    // sends the body with no content coding. OkHttp does not decode a body when the request sets this header itself;
+    // a coded body is decoded by our code (contentCodingOf), so the file holds the decoded body, as on iOS.
     fun needsIdentityEncoding(headerNames: List<String>): Boolean =
         headerNames.none { it.equals("Accept-Encoding", ignoreCase = true) }
+
+    // The content coding of an answer. The file holds the decoded body on both platforms.
+    enum class ContentCoding { Identity, Gzip, Deflate }
+
+    // The Content-Encoding value: absent, empty or `identity`, `gzip` or `deflate` (case ignored). Each other value
+    // (also a list such as `gzip, deflate`) fails, so that no platform writes bytes that the other cannot decode.
+    fun contentCodingOf(header: String?): ContentCoding {
+        val value = header?.trim() ?: ""
+        return when (value.lowercase()) {
+            "", "identity" -> ContentCoding.Identity
+            "gzip" -> ContentCoding.Gzip
+            "deflate" -> ContentCoding.Deflate
+            else -> throw DownloadException(DownloadErrorCode.Network, "unsupported content encoding $value")
+        }
+    }
+
+    // The total for the checks before the first byte and for the progress. With a content coding, Content-Length is
+    // the coded size, so the total is not known (-1).
+    fun expectedTotal(contentLength: Long, coding: ContentCoding): Long =
+        if (coding == ContentCoding.Identity) contentLength else -1L
 
     // 1-255 bytes of UTF-8, not `.` or `..`, with no `/`, `\`, NUL or control character. A name that looks like a
     // part file fails too: a later start in that directory could delete it.
