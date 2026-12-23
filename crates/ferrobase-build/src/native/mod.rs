@@ -452,8 +452,8 @@ impl NativePlugin {
     }
 
     /// Metro's fallback (plan nb-nb5, R2-R5): the file of the bare import `specifier` of `importer`, resolved from
-    /// `origin` with no `exports` (or from a farther copy of the package when that gives none), when the resolution
-    /// from `origin` failed with `error`, an `exports` error of the package
+    /// `origin` with no `exports` (or, for a missing subpath file, from a farther copy of the package), when the
+    /// resolution from `origin` failed with `error`, an `exports` error of the package
     /// (`exports_fallback::ExportsFallback::resolve`). A specifier that a tsconfig alias matches keeps the
     /// alias's own rule (G47). The import gets an `exports_fallback` warning where Metro gives one. The caller judges the
     /// file as any result.

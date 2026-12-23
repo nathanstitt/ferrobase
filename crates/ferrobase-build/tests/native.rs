@@ -931,6 +931,43 @@ async fn a_library_import_of_an_exports_miss_falls_back_on_native() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Plan nb-nb5, m1 reversal: a library's nested copy of a package has a missing `exports` target for a subpath and no
+/// file for it, so Metro goes on to the app's copy and resolves it with its `exports` (metro-resolver
+/// src/resolve.js:245-279, 404-407). Metro warned for the nested copy, so the import gets one `exports_fallback`
+/// warning, with no path of the machine.
+#[tokio::test]
+async fn a_farther_copy_resolves_with_its_exports_and_warns_on_native() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-shadow2", "\"main\": \"./main.js\", \"exports\": {\"./extra\": \"./exp.js\"}");
+    add_package(
+        &app,
+        "fx-fb-lib5",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib5\", \"main\": \"./index.js\"}"),
+            ("index.js", "export { m } from 'fx-fb-shadow2/extra'\n"),
+            ("node_modules/fx-fb-shadow2/package.json", "{\"name\": \"fx-fb-shadow2\", \"exports\": {\"./extra\": \"./gone.js\"}}"),
+        ],
+    );
+    import_route(&app, "fblib5", "fx-fb-lib5");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    let plain = ["MARKER_FXFBSHADOW2_EXTRA", "MARKER_FXFBSHADOW2_EXTRA_NATIVE"];
+    assert!(
+        code.contains("MARKER_FXFBSHADOW2_EXP") && plain.iter().all(|marker| !code.contains(marker)),
+        "the bundle has not the exports file"
+    );
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib5/index.js", "fx-fb-shadow2", "fx-fb-shadow2/extra")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Plan nb-nb5, a guard: a package whose `exports` match is no fallback case.
 #[tokio::test]
 async fn an_exports_hit_does_not_fall_back() {

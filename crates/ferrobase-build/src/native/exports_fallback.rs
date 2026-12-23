@@ -18,9 +18,11 @@ use super::resolve::native_resolve_options;
 /// (`resolveModulePath`, :609, :471-508): as a file with the platform and source extensions, else as a directory by
 /// its `package.json` main fields (`react-native`, `browser`, `main`: `@expo/metro-config` ExpoMetroConfig.js:324-328,
 /// `getPackageEntryPoint` src/PackageResolve.js:15-39), else `index`. So Metro falls back for every `exports` failure,
-/// inside the package that it found. When that gives no file either, `resolveModuleFromTargetPath` gives `null`
-/// (src/resolve.js:404-407) and the hierarchical lookup goes on to the next `node_modules` directory (:245-279), where
-/// the next copy of the package resolves as any copy: with its `exports` first, then with its own fallback.
+/// inside the package that it found. When the target there is a directory with a `package.json` that gives no file,
+/// `resolvePackageEntryPoint` throws (src/resolve.js:752-757) and the resolve ends with an error. When the target gives
+/// no file in another way (a missing subpath file), `resolveModuleFromTargetPath` gives `null` (:404-407) and the
+/// hierarchical lookup goes on to the next `node_modules` directory (:245-279), where the next copy of the package
+/// resolves as any copy: with its `exports` first, then with its own fallback.
 ///
 /// Why more resolvers: Rolldown's resolve options cannot change per call (`PluginContextResolveOptions` has no
 /// `exports_fields`), and oxc stops at the first `exports` error with no fallback and no next copy
@@ -72,8 +74,10 @@ impl ExportsFallback {
     /// for an `exports` target file that does not exist. The copy where oxc stopped is the package that the error
     /// names; for `NotFound`, the first `node_modules/<package>` directory on the lookup path from `origin`, whose
     /// `package.json` has `exports` (else the miss was already a lookup with no `exports`). The fallback file of that
-    /// copy must be inside it. When it has none, each farther copy on the lookup path is tried in order, as Metro does:
-    /// with its `exports`, then with its own fallback, and its file must be inside it.
+    /// copy must be inside it. When it has none, the error stays if the target is a directory with a `package.json`
+    /// (always so for the package root: [`ends_the_lookup`]). Else each farther copy on the lookup path is tried in
+    /// order, as Metro does: with its `exports`, then with its own fallback; its file must be inside it, and the same
+    /// stop rule applies to it.
     pub(crate) fn resolve(&self, origin: &Path, specifier: &str, kind: ImportKind, error: &ResolveError) -> Option<ResolveReturn> {
         let name = crate::sources::package_name(specifier)?;
         let named = match error {
@@ -103,20 +107,31 @@ impl ExportsFallback {
         if let Some(found) = inside(&package, self.resolver.resolve(Some(origin), specifier, kind, false)) {
             return Some(found);
         }
+        let subpath = specifier.strip_prefix(name)?.trim_start_matches('/');
+        if ends_the_lookup(&package, subpath) {
+            return None;
+        }
         let copies = self.package_copies(origin, name);
         let start = copies.iter().position(|copy| *copy == package)?;
-        copies[start + 1..].iter().find_map(|copy| {
+        for copy in &copies[start + 1..] {
             // The `node_modules` directory as the importer: the lookup starts at its parent, so this copy is the first
             // candidate (Metro's next `nodeModulesPath`).
             let modules = copy.ancestors().nth(name.split('/').count()).filter(|dir| dir.ends_with("node_modules"))?;
-            match self.with_exports.resolve(Some(modules), specifier, kind, false) {
+            let found = match self.with_exports.resolve(Some(modules), specifier, kind, false) {
                 Ok(found) => inside(copy, Ok(found)),
                 Err(error) if exports_error_package(&error).is_some() || matches!(error, ResolveError::NotFound(_)) => {
                     inside(copy, self.resolver.resolve(Some(modules), specifier, kind, false))
                 }
                 Err(_) => None,
+            };
+            if found.is_some() {
+                return found;
             }
-        })
+            if ends_the_lookup(copy, subpath) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Each `node_modules/<name>` directory with a `package.json` on the lookup path of a bare import from `origin`,
@@ -150,6 +165,14 @@ fn exports_error_package(error: &ResolveError) -> Option<&PathBuf> {
         | ResolveError::InvalidPackageConfigDirectory(path) => Some(path),
         _ => None,
     }
+}
+
+/// Whether Metro stops with an error, and tries no farther copy, when the target `subpath` of the copy `package` gave
+/// no file: the target is a directory with a `package.json` whose main fields and `index` give no file, and
+/// `resolvePackageEntryPoint` throws `InvalidPackageError` (metro-resolver src/resolve.js:729-758). That is always so
+/// for the package root. A missing target gives a `failedFor` instead (:721-728), and the lookup goes on.
+fn ends_the_lookup(package: &Path, subpath: &str) -> bool {
+    package.join(subpath).join("package.json").is_file()
 }
 
 /// The resolved file when it is inside the copy `package` (canonical).
@@ -316,12 +339,14 @@ mod tests {
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
-    /// Plan nb-nb5, m1 reversal: when the first copy of a package gives no file, also with no `exports`, Metro goes on
-    /// to the next `node_modules` copy and resolves it as any copy, with its `exports` first (metro-resolver
-    /// src/resolve.js:245-279, 404-407). A copy of `fx-fb-shadow` nested in `fx-fb-lib` has a missing `exports` target;
-    /// the app's own copy has `exports` and a main file.
+    /// Plan nb-nb5, m1 reversal: a copy of `fx-fb-shadow` nested in `fx-fb-lib` has `exports` that miss and gives no
+    /// file with no `exports`. oxc gives `NotFound` for the root cases here and `PackagePathNotExported`, a named
+    /// error, for the subpath cases (also for the missing target of `./extra`). For the package root, or a target directory with a `package.json`, Metro
+    /// throws (metro-resolver src/resolve.js:752-757): the error stays. For a missing subpath file, Metro goes on to the
+    /// app's copy and resolves it as any copy, with its `exports` first (:245-279, 404-407). A file in the first copy
+    /// always wins.
     #[test]
-    fn a_first_copy_with_no_file_goes_on_to_the_next_copy_as_metro() {
+    fn a_first_copy_with_no_file_goes_on_to_the_next_copy_only_as_metro() {
         let (_dir, app) = project();
         write(&app.join("package.json"), r#"{"name":"tiny"}"#);
         let lib = app.join("node_modules/fx-fb-lib");
@@ -339,37 +364,104 @@ mod tests {
             )
         };
         let origin = lib.join("index.js");
-        // (outer package.json fields, inner has a main file, the wanted file below `app`)
-        let cases = [
-            // The outer copy resolves with its `exports`, as Metro does: not with its main file.
-            (r#""main":"./main.js","exports":{".":"./exp.js"}"#, false, "node_modules/fx-fb-shadow/exp.js"),
-            // The outer copy also misses its `exports`: its own fallback gives its main file.
-            (r#""main":"./main.js","exports":{".":"./gone.js"}"#, false, "node_modules/fx-fb-shadow/main.js"),
-            // The first copy has a file with no `exports`: a farther copy never wins.
-            (r#""main":"./main.js","exports":{".":"./exp.js"}"#, true, "node_modules/fx-fb-lib/node_modules/fx-fb-shadow/main.js"),
+        let outer_exports = r#""main":"./main.js","exports":{".":"./exp.js","./extra":"./exp.js"}"#;
+        let inner_dir = "node_modules/fx-fb-lib/node_modules/fx-fb-shadow";
+        // (specifier, inner package.json fields, inner files, outer package.json fields, the oxc error, the wanted file
+        // below `app`, or none: the error stays)
+        type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a str, Option<String>);
+        let cases: [Case; 8] = [
+            // The package root: Metro throws in the first copy, also when the outer copy has a file.
+            ("fx-fb-shadow", r#""exports":{".":"./gone.js"}"#, &[], outer_exports, "NotFound", None),
+            ("fx-fb-shadow", r#""exports":{".":{"node":"./exp.js"}}"#, &[], outer_exports, "NotFound", None),
+            // The package root with a main file in the first copy: that file.
+            (
+                "fx-fb-shadow",
+                r#""main":"./main.js","exports":{".":"./gone.js"}"#,
+                &["main.js"],
+                outer_exports,
+                "NotFound",
+                Some(format!("{inner_dir}/main.js")),
+            ),
+            // A subpath file missing in the first copy: the outer copy with its `exports`, not its plain file.
+            (
+                "fx-fb-shadow/extra",
+                r#""exports":{"./extra":"./gone.js"}"#,
+                &[],
+                outer_exports,
+                "PackagePathNotExported",
+                Some("node_modules/fx-fb-shadow/exp.js".into()),
+            ),
+            // The same with an outer copy with no `exports`: its file by the native extensions.
+            (
+                "fx-fb-shadow/extra",
+                r#""exports":{"./extra":"./gone.js"}"#,
+                &[],
+                r#""main":"./main.js""#,
+                "PackagePathNotExported",
+                Some("node_modules/fx-fb-shadow/extra.native.js".into()),
+            ),
+            // A subpath that the first copy does not list goes on in the same way.
+            (
+                "fx-fb-shadow/extra",
+                r#""exports":{".":"./exp.js"}"#,
+                &[],
+                outer_exports,
+                "PackagePathNotExported",
+                Some("node_modules/fx-fb-shadow/exp.js".into()),
+            ),
+            // The first copy has the subpath file: that file.
+            (
+                "fx-fb-shadow/extra",
+                r#""exports":{"./extra":"./gone.js"}"#,
+                &["extra.js"],
+                outer_exports,
+                "PackagePathNotExported",
+                Some(format!("{inner_dir}/extra.js")),
+            ),
+            // The subpath is a directory with a `package.json` and no file in the first copy: Metro throws.
+            (
+                "fx-fb-shadow/extra",
+                r#""exports":{"./extra":"./gone.js"}"#,
+                &["extra/package.json"],
+                outer_exports,
+                "PackagePathNotExported",
+                None,
+            ),
         ];
         let mut mismatches = Vec::new();
-        for (outer, inner_main, wanted) in cases {
-            package(&app, "fx-fb-shadow", outer);
-            let inner_fields = if inner_main { r#","main":"./main.js""# } else { "" };
-            write(&inner.join("package.json"), &format!(r#"{{"name":"fx-fb-shadow","exports":{{".":"./gone.js"}}{inner_fields}}}"#));
-            if inner_main {
-                write(&inner.join("main.js"), "export const m = 'MARKER_INNER_MAIN'\n");
+        for (specifier, inner_fields, inner_files, outer, wanted_variant, wanted) in cases {
+            let case = format!("{specifier} {inner_fields} {inner_files:?} {outer}");
+            let outer_dir = app.join("node_modules/fx-fb-shadow");
+            for dir in [&inner, &outer_dir] {
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
             }
-            let error = match plain.resolve(Some(&origin), "fx-fb-shadow", ImportKind::Import, false) {
+            package(&app, "fx-fb-shadow", outer);
+            write(&inner.join("package.json"), &format!(r#"{{"name":"fx-fb-shadow",{inner_fields}}}"#));
+            for file in inner_files {
+                let text = if file.ends_with(".json") { "{}\n" } else { "export const m = 'MARKER_INNER'\n" };
+                write(&inner.join(file), text);
+            }
+            let error = match plain.resolve(Some(&origin), specifier, ImportKind::Import, false) {
                 Ok(found) => {
-                    mismatches.push(format!("{outer} {inner_main}: the nested copy resolved with exports: {}", found.path));
+                    mismatches.push(format!("{case}: the nested copy resolved with exports: {}", found.path));
                     continue;
                 }
                 Err(error) => error,
             };
-            if variant(&error) != "NotFound" {
-                mismatches.push(format!("{outer} {inner_main}: error {error:?}, wanted NotFound"));
+            if variant(&error) != wanted_variant {
+                mismatches.push(format!("{case}: error {error:?}, wanted {wanted_variant}"));
             }
             let fallback = ExportsFallback::new(&app, Platform::Ios);
-            let got = fallback.resolve(&origin, "fx-fb-shadow", ImportKind::Import, &error).map(|found| found.path.to_string());
-            if !got.as_deref().is_some_and(|path| Path::new(path) == app.join(wanted)) {
-                mismatches.push(format!("{outer} {inner_main}: fallback {got:?}, wanted {wanted}"));
+            let got = fallback.resolve(&origin, specifier, ImportKind::Import, &error).map(|found| found.path.to_string());
+            let matches = match (&got, &wanted) {
+                (Some(path), Some(wanted)) => Path::new(path) == app.join(wanted),
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches {
+                mismatches.push(format!("{case}: fallback {got:?}, wanted {wanted:?}"));
             }
         }
         assert!(mismatches.is_empty(), "{mismatches:#?}");
