@@ -110,6 +110,24 @@ async fn every_route_but_r3_r4_r6_r9_refuses_a_package_session() {
     assert_eq!((rename.status, code(&rename).as_str()), (403, "not_allowed"), "R7: {rename:?}");
 }
 
+/// HEAD with a package bearer on R1 (`/config`, no caller check) and on R11 (`/events`) answers `not_allowed`: axum
+/// serves HEAD with the GET route, so the guard reads the column of that route. A HEAD answer has no body, so the test
+/// reads the status; the same GET answers 403 `not_allowed`. The positive control: HEAD on R6.
+#[tokio::test]
+async fn head_with_a_package_bearer_is_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let answer = started(&auth).await;
+    let client = auth.http().with_bearer(&answer.access_token);
+    for path in ["/api/auth/config", "/api/auth/events"] {
+        let reply = client.send("HEAD", path, None, Vec::new()).await;
+        assert_eq!(reply.status, 403, "HEAD {path}: {reply:?}");
+        let get = client.get(path).await;
+        assert_eq!((get.status, code(&get).as_str()), (403, "not_allowed"), "GET {path}: {get:?}");
+    }
+    let me = client.send("HEAD", "/api/auth/me", None, Vec::new()).await;
+    assert_eq!(me.status, 200, "HEAD /me: {me:?}");
+}
+
 /// Each route of `ROUTES` with step-up answers `not_allowed` to a package session, and the step-up check of the service
 /// refuses its caller too.
 #[tokio::test]

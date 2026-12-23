@@ -402,7 +402,7 @@ async fn impersonation_may_read_only() {
 /// A package session may not list, register or remove a push device (the package-sessions rulings of 2026-12-23): a demo
 /// user is shared, so each visitor's device would take the pushes of the others, and a list would show their devices.
 #[tokio::test]
-async fn a_package_session_cannot_change_push_devices() {
+async fn a_package_session_cannot_use_push_devices() {
     let scene = Scene::start(None).await;
     let a = scene.auth.make_user("member").await;
     let own = scene.auth.sign_in(&a).await.access_token;

@@ -1558,3 +1558,51 @@ fn owned_which(which: Which<'_>) -> OwnedWhich {
         Which::DemoSessionsOf(user, package) => OwnedWhich::DemoSessionsOf(user.clone(), package.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use ferrobase_data::UserId;
+    use ferrobase_sync::auth::SessionKind;
+
+    use super::{Grant, NewSession, PackageStart, package_of};
+    use crate::{package_sessions::Proof, service::Request};
+
+    /// The new session of `kind` with `mfa` and `package`, for [`package_of`].
+    fn check(grant: Grant, kind: SessionKind, mfa: bool, package: Option<PackageStart<'_>>) -> Result<Option<(String, String)>, String> {
+        let user = UserId::from("u1".to_string());
+        let request = Request { ip: IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+        let new = NewSession { user: &user, kind, method: "email", mfa, request: &request, actor: None, package };
+        package_of(grant, &new).map_err(|error| error.code.to_string())
+    }
+
+    /// `package_of` refuses each mix that is not a whole package start: a second factor, an empty package name, a ttl
+    /// (until it is taken), the kind `package` from another grant, and a package start of another kind. The positive
+    /// controls: a whole package start, and a sign-in of kind `user`.
+    #[test]
+    fn package_of_refuses_each_wrong_mix() {
+        let start = |package| Some(PackageStart { package, reason: "r", ttl_ms: None });
+        let grant = Grant::PackageStart(Proof::Email);
+        assert_eq!(check(grant, SessionKind::Package, false, start("demo")), Ok(Some(("demo".into(), "r".into()))), "the control");
+        assert_eq!(check(Grant::FirstFactorDone, SessionKind::User, false, None), Ok(None), "a sign-in");
+        let ttl = Some(PackageStart { package: "demo", reason: "r", ttl_ms: Some(300_000) });
+        let refused = [
+            ("mfa true", check(grant, SessionKind::Package, true, start("demo"))),
+            ("an empty package name", check(grant, SessionKind::Package, false, start(""))),
+            ("ttl_ms Some", check(grant, SessionKind::Package, false, ttl)),
+            ("no package", check(grant, SessionKind::Package, false, None)),
+            ("kind package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, start("demo"))),
+            ("kind package with no package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, None)),
+            ("kind package from the CLI", check(Grant::Cli, SessionKind::Package, false, start("demo"))),
+            ("a package start of kind user", check(grant, SessionKind::User, false, start("demo"))),
+            ("a package start of kind impersonation", check(grant, SessionKind::Impersonation, false, start("demo"))),
+            ("a package on a sign-in of kind user", check(Grant::FirstFactorDone, SessionKind::User, false, start("demo"))),
+        ];
+        for (what, result) in refused {
+            assert_eq!(result, Err("storage".to_string()), "{what}");
+        }
+        let bad_reason = check(grant, SessionKind::Package, false, Some(PackageStart { package: "demo", reason: "a\nb", ttl_ms: None }));
+        assert_eq!(bad_reason, Err("invalid_request".to_string()), "a reason with a line break");
+    }
+}
