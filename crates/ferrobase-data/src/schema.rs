@@ -1211,6 +1211,18 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
                 }
                 continue;
             }
+            // `_seq` is the sequence number of the commit, a column but not a field, by the same rule as `id`: rows with
+            // equal values of the other fields (the rows of one ms) then read in commit order from the index. Two rows of
+            // one commit share it, so a read that needs a full order ends with `id`.
+            if field_name == "_seq" {
+                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names _seq only as the last field of a plain index of two or more fields".into(),
+                    ));
+                }
+                continue;
+            }
             match collection.fields.get(field_name) {
                 None => return Err(invalid(Some(field_name), "an index names a field that does not exist".into())),
                 Some(Field { field_type: FieldType::Json, .. }) => {

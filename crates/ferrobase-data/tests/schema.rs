@@ -732,6 +732,29 @@ fn a_plain_index_can_end_with_id() {
     assert_eq!(things.indexes[0].fields, ["title", "id"]);
 }
 
+/// `_seq` (the sequence number of the commit, not a field) is allowed by the rule of `id`: only as the last field of a
+/// plain index of two or more fields. Rows of one ms then read in commit order from the index.
+#[test]
+fn a_plain_index_can_end_with_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false}"#;
+    let accepted = Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","x","_seq"],"unique":false}"#, "null"));
+    assert!(accepted.is_ok(), "{accepted:?}");
+    let schema = accepted.unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.indexes[0].fields, ["title", "x", "_seq"]);
+    for index in [
+        r#"{"fields":["_seq"],"unique":false}"#,
+        r#"{"fields":["_seq","title"],"unique":false}"#,
+        r#"{"fields":["title","_seq","x"],"unique":false}"#,
+        r#"{"fields":["title","_seq"],"unique":true}"#,
+        r#"{"fields":["title","id","_seq"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":false}"#,
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains("notes/things") && error.contains("only as the last field of a plain index"), "{index}: {error}");
+    }
+}
+
 #[test]
 fn an_empty_enum_value_is_refused() {
     refused_field(r#""state":{"type":"enum","values":["a",""],"required":false}"#, "state", "empty");
