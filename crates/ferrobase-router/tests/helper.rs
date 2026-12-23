@@ -1051,8 +1051,10 @@ fn h7_the_group_watch_stops_at_the_first_empty() {
 
 /// Sends SIGKILL, on drop, to the process whose pid a test script wrote to the file: a process that a test child left
 /// does not outlive the test, also when an assert fails first.
+#[cfg(target_os = "linux")]
 struct KillOnDrop(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let pid = std::fs::read_to_string(&self.0).ok().and_then(|text| text.trim().parse::<i32>().ok());

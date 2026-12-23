@@ -694,6 +694,10 @@ impl ServerCode for PinnedCode {
     fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
         Some((self.code.clone(), self.generation))
     }
+
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        self.code.seat_session()
+    }
 }
 
 /// The code source of the data handles: at each call, the server code and the writer generation that `read` gives (one

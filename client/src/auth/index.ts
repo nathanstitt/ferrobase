@@ -43,6 +43,7 @@ export type {
     AdminUserRow,
     ApiTokenRow,
     AuthConfig,
+    AuthEventName,
     CreatedApiToken,
     DeleteOptions,
     DeleteResult,
@@ -78,6 +79,7 @@ export type {
 } from './http.ts'
 export { tokenFromLocation } from './account.ts'
 export type { AdminHelpers } from './admin.ts'
+export { isSeatRefused, SEAT_CODES } from './admin.ts'
 export type { MfaHelpers } from './mfa.ts'
 export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
@@ -247,7 +249,7 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     reauth(proof: ReauthProof): Promise<Proof>
     /** R7: a new shown name. */
     updateProfile(patch: { name: string }): Promise<UserView>
-    /** R55: deletes the user's own account, with a fresh proof. The rows stay; the packages run their offboard. After a
+    /** R57: deletes the user's own account, with a fresh proof. The rows stay; the packages run their offboard. After a
      * delete (not a dry run) the session is gone and the auth object is signed out. */
     deleteAccount(options?: DeleteOptions): Promise<DeleteResult>
     /** R9: the user's live sessions. */

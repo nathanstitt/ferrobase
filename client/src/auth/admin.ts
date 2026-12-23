@@ -41,7 +41,7 @@ function isCounts(value: unknown): value is Record<string, number> {
     return isObject(value) && Object.values(value).every((count) => typeof count === 'number')
 }
 
-/** The answer of R44 or R55, checked. */
+/** The answer of R44 or R57, checked. */
 export function deleteResultOf(body: unknown): DeleteResult {
     if (!isObject(body) || !isCounts(body.reassigned) || !isObject(body.packages) || typeof body.dryRun !== 'boolean') {
         throw malformed('delete result')
@@ -51,18 +51,39 @@ export function deleteResultOf(body: unknown): DeleteResult {
     return { reassigned: body.reassigned, packages: packages as Record<string, Record<string, number>>, dryRun: body.dryRun }
 }
 
+/**
+ * The codes of the seat rule of the app (`hooks.beforeSeat`; README "Auth", "The seat rule"). A write that gives a user a
+ * seat (an invite, a create, an enable, a role change, a superuser grant) runs the rule first:
+ * - `seat_refused` (402): the rule refused the seat. The message is the app's message; show it to the user.
+ * - `seat_check_failed` (503): the rule could not be checked (a throw, a timeout, the memory limit, no free runtime).
+ *   The write is refused. A later try can pass.
+ * In both cases nothing is written.
+ */
+export const SEAT_CODES: ReadonlySet<string> = new Set(['seat_refused', 'seat_check_failed'])
+
+/**
+ * True when `error` is a FerrobaseError with the code `seat_refused`: the app's seat rule refused the seat. It narrows
+ * only to that code, so a FerrobaseError keeps its type when the answer is false.
+ */
+export function isSeatRefused(error: unknown): error is FerrobaseError & { readonly code: 'seat_refused' } {
+    return error instanceof FerrobaseError && error.code === 'seat_refused'
+}
+
 /** The admin helpers. */
 export interface AdminHelpers {
     /** R39: a page of the users, in id order. The deleted users are left out; with `deleted: true` a superuser gets
      * only them. */
     users(page?: { after?: string; limit?: number; deleted?: boolean }): Promise<AdminUserPage>
-    /** R40: a new user with an invite. */
+    /** R40: a new user with an invite. The app's seat rule can refuse it: `seat_refused` (402, with the app's message)
+     * or `seat_check_failed` (503) (see `SEAT_CODES`). */
     invite(args: InviteArgs): Promise<Invited>
     /** R41: a new invite token of an invited user; the older one ends. */
     inviteAgain(id: string, options?: SendMail): Promise<IssuedInvite>
     /** R42: the invite token of a user ends; the user row stays. */
     revokeInvite(id: string): Promise<void>
-    /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. */
+    /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. An enable, a role change or a superuser
+     * grant runs the app's seat rule: `seat_refused` (402, with the app's message) or `seat_check_failed` (503) (see
+     * `SEAT_CODES`). */
     update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
     /** R44: deletes a user, with a fresh proof. `transferTo` (a user id) gets the rows that the packages declare;
      * with none, the rows stay. */
@@ -73,7 +94,11 @@ export interface AdminHelpers {
     resetMfa(id: string): Promise<void>
     /** R47: each session of a user ends. */
     signOut(id: string): Promise<void>
-    /** R48: a page of the events of each user, newest first (a superuser only). */
+    /**
+     * R48: a page of the events of the audit log, newest first. A superuser reads each event; a manager reads the manager
+     * view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * that a manager may read. Each other caller gets `forbidden`.
+     */
     events(filter?: EventFilter): Promise<EventPage>
     /** R49: the org settings (a superuser only). */
     settings(): Promise<OrgSettings>

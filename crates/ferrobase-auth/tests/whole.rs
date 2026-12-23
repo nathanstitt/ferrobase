@@ -80,21 +80,24 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
         .collect()
 }
 
-/// The routes that the DAV spec adds after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
+/// The routes that later specs add after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
 /// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
-/// plan dav-1a, ruling 12), and the self-delete (plan offboard, ruling C6; the plan's R54 is R55 here).
-const LATER_ROUTES: [(&str, &str, &str); 2] = [("R54", "POST", "/app-passwords"), ("R55", "DELETE", "/me")];
+/// plan dav-1a, ruling 12), the describe and the revoke of the calling API token (the remote CLI spec, section 2b;
+/// plan remote-cli-1, rulings 15 to 17), and the self-delete (plan offboard, ruling C6).
+const LATER_ROUTES: [(&str, &str, &str); 4] =
+    [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current"), ("R57", "DELETE", "/me")];
 
 /// The events that the DAV spec adds to the names of spec 23 (the spec of the DAV package, section 8.1). They are
 /// events of a spec after part 1c, not events that are built later.
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
-/// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13; plan 9-2, ruling 30 and
-/// owner answer Q1).
-const LATER_OPS: [&str; 3] = ["app_password.list", "app_password.revoke", "user.password_reset_link"];
+/// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
+/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1).
+const LATER_OPS: [&str; 6] =
+    ["app_password.list", "app_password.revoke", "api_token.create", "api_token.list", "api_token.revoke", "user.password_reset_link"];
 
-/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 55 rows, R1 to R55: the method and the path of
-/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 and R55.
+/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 57 rows, R1 to R57: the method and the path of
+/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 to R57.
 #[test]
 fn routes_table_is_the_spec() {
     let mut spec = spec_routes();
@@ -102,10 +105,10 @@ fn routes_table_is_the_spec() {
     spec.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let code: BTreeSet<(String, String, String)> =
         ROUTES.iter().map(|route| (route.id.to_string(), route.method.as_str().to_string(), route.path.to_string())).collect();
-    assert_eq!(ROUTES.len(), 55, "one row for each route");
-    let expected: BTreeSet<String> = (1..=55).map(|n| format!("R{n}")).collect();
+    assert_eq!(ROUTES.len(), 57, "one row for each route");
+    let expected: BTreeSet<String> = (1..=57).map(|n| format!("R{n}")).collect();
     let ids: BTreeSet<String> = code.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_eq!(ids, expected, "R1 to R55");
+    assert_eq!(ids, expected, "R1 to R57");
     let missing: Vec<_> = spec.difference(&code).collect();
     let extra: Vec<_> = code.difference(&spec).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");

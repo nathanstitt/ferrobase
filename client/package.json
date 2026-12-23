@@ -10,6 +10,9 @@
         ".": "./src/index.ts",
         "./auth": "./src/auth/index.ts",
         "./auth/native": "./src/auth/native.ts",
+        "./auth/events": {
+            "types": "./src/auth/events.ts"
+        },
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./manifest": "./src/manifest.ts",

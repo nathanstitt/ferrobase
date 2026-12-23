@@ -1,5 +1,5 @@
 //! The user delete with its offboard (plan offboard, Task 3; D1, D4, D5, F7, F12, F14 and rulings C1-C6): R44 with
-//! `transferTo`, `dryRun` and `options`, the socket op, the server-code delete, and the self-delete R55. The app schema has
+//! `transferTo`, `dryRun` and `options`, the socket op, the server-code delete, and the self-delete R57. The app schema has
 //! two declared reassign fields (`demo/notes.owner`, and `demo/members.user` with a unique index); a test source gives
 //! one scripted Rust step of the package `demo`.
 //!
@@ -143,7 +143,7 @@ async fn r44(auth: &TestAuth, token: &str, id: &str, query: &str, body: Option<V
     auth.http().with_bearer(token).send("DELETE", &path, Some("application/json"), bytes).await
 }
 
-/// R55 with the query `query` and the body `body`.
+/// R57 with the query `query` and the body `body`.
 async fn r55(auth: &TestAuth, token: &str, query: &str, body: Option<Value>) -> Reply {
     let path = if query.is_empty() { "/api/auth/me".to_string() } else { format!("/api/auth/me?{query}") };
     let bytes = body.map_or_else(Vec::new, |body| serde_json::to_vec(&body).expect("JSON"));
@@ -493,7 +493,7 @@ async fn server_delete_needs_a_caller_with_rights() {
     let (owner, admin, target) = (auth.make_user("owner").await, auth.make_user("admin").await, auth.make_user("admin").await);
     let member = auth.make_user("member").await;
     // Two superusers: `manage::allow` passes a superuser on any row, so only the own-row guard refuses a superuser's
-    // delete of the own account (C6 needs the step-up of R55 for it). The second keeps `last_superuser` out of the way.
+    // delete of the own account (C6 needs the step-up of R57 for it). The second keeps `last_superuser` out of the way.
     let (root, _second_root) = (auth.make_superuser().await, auth.make_superuser().await);
     let user = |test_user: &TestUser| UserId::from(test_user.id.clone());
     let delete = |caller: Option<UserId>, id: String| {
@@ -534,7 +534,7 @@ async fn self_fixture(auth: &TestAuth) -> (TestUser, Signed) {
     (user, signed)
 }
 
-/// C6: R55 needs a proof of the last minutes: an old one is `reauth_required` and changes nothing; after R8 it passes.
+/// C6: R57 needs a proof of the last minutes: an old one is `reauth_required` and changes nothing; after R8 it passes.
 #[tokio::test]
 async fn self_delete_needs_step_up() {
     let auth = TestAuth::start(settings()).await;
@@ -554,7 +554,7 @@ async fn self_delete_needs_step_up() {
     assert_eq!((me.status, code(&me).as_str()), (401, "session_ended"), "the session ended: {me:?}");
 }
 
-/// C6: a self-delete keeps the rows: `transferTo` is `invalid_request` on R55 and in the op.
+/// C6: a self-delete keeps the rows: `transferTo` is `invalid_request` on R57 and in the op.
 #[tokio::test]
 async fn self_delete_refuses_transfer_to() {
     let auth = TestAuth::start(settings()).await;

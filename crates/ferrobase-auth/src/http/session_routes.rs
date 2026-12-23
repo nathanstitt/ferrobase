@@ -1,6 +1,6 @@
 //! The routes of spec 12.1: R1 (`GET /config`), R2 (`POST /sign-in`), R3 (`POST /refresh`), R4 (`POST /sign-out`),
 //! R5 (`POST /sign-out-all`), R6 and R7 (`GET` and `PATCH /me`), R8 (`POST /reauth`), R9 (`GET /sessions`), R10
-//! (`DELETE /sessions/{id}`) and R11 (`GET /events`), and R55 (`DELETE /me`, the self-delete). The refresh token goes in the cookie of spec 7.2 for a browser (a
+//! (`DELETE /sessions/{id}`) and R11 (`GET /events`), and R57 (`DELETE /me`, the self-delete). The refresh token goes in the cookie of spec 7.2 for a browser (a
 //! request with an `Origin`), and in the body for a native app or a script.
 use axum::{
     Json, Router,
@@ -63,8 +63,12 @@ pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> A
     if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
         return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
     }
-    if let Some(scopes) = caller.scopes {
-        super::api_token_allows(route, scopes)?;
+    match caller.scopes {
+        Some(scopes) => super::api_token_allows(route, scopes)?,
+        None if super::api_token_only(route) => {
+            return Err(AuthError::new("not_allowed", 403, "this route describes an API token"));
+        }
+        None => {}
     }
     let user = caller.user.clone();
     state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;
@@ -127,7 +131,7 @@ async fn rename(
     Ok(Json(json!({"user": user})).into_response())
 }
 
-/// R55: the self-delete (plan offboard, ruling C6), with step-up. Keep mode only: the query takes `dryRun` and no
+/// R57: the self-delete (plan offboard, ruling C6), with step-up. Keep mode only: the query takes `dryRun` and no
 /// `transferTo`; the body takes `options`. The answer is the counts of the delete.
 async fn delete_account(
     State(state): State<HttpState>,
@@ -136,7 +140,7 @@ async fn delete_account(
     RawQuery(query): RawQuery,
     MaybeJsonBody(body): MaybeJsonBody<DeleteBody>,
 ) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer, "R55").await?;
+    let caller = caller(&state, &bearer, "R57").await?;
     let query = query_of(query.as_deref(), &["dryRun"])?;
     let request =
         DeleteRequest { transfer_to: None, options: body.unwrap_or_default().options()?, dry_run: dry_run_of(query.get("dryRun"))? };

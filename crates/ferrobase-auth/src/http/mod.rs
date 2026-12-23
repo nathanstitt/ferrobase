@@ -58,6 +58,9 @@ pub enum ApiTokenUse {
     /// An API token with the scopes `read` and `admin` passes: an admin route whose answer carries data (fix H, the
     /// coordinator ruling on R7).
     ReadAdmin,
+    /// An API token with any scope passes, and the caller check refuses a session (`not_allowed`): R55 and R56, the
+    /// routes of the token itself. App passwords, sessions and impersonation do not use it.
+    AnyScope,
 }
 
 /// One route of spec 12. The tests read [`ROUTES`] to cover each route.
@@ -94,7 +97,7 @@ impl RouteInfo {
 
 /// The check of an API token with `scopes` on the route `route` (an id of [`ROUTES`]; spec 12.7, 22): `not_allowed`
 /// where the route's `api_token` column is `No` (or for an unknown id), `insufficient_scope` when the token lacks a
-/// scope that the column names (`read` before `admin`).
+/// scope that the column names (`read` before `admin`). Each scope passes where the column is `AnyScope`.
 ///
 /// # Errors
 ///
@@ -106,6 +109,7 @@ pub(crate) fn api_token_allows(route: &str, scopes: ferrobase_sync::auth::Scopes
         ApiTokenUse::Read => (!scopes.read).then_some("read"),
         ApiTokenUse::Admin => (!scopes.admin).then_some("admin"),
         ApiTokenUse::ReadAdmin => scopes.lacks(true, false).or((!scopes.admin).then_some("admin")),
+        ApiTokenUse::AnyScope => None,
     };
     match missing {
         None => Ok(()),
@@ -119,6 +123,12 @@ impl ApiTokenUse {
     pub fn needs_admin(self) -> bool {
         matches!(self, ApiTokenUse::Admin | ApiTokenUse::ReadAdmin)
     }
+}
+
+/// True when the column `api_token` of `route` (an id of [`ROUTES`]) is `AnyScope`: the route is for an API token only,
+/// and the caller check refuses a session (remote-cli ruling 15). An unknown id is false.
+pub(crate) fn api_token_only(route: &str) -> bool {
+    ROUTES.iter().any(|info| info.id == route && info.api_token == ApiTokenUse::AnyScope)
 }
 
 /// When a route needs step-up (spec 19.3, the list of the `step` routes). The route checks it; the tests read it.
@@ -471,7 +481,7 @@ pub static ROUTES: &[RouteInfo] = &[
         id: "R48",
         method: Method::GET,
         path: "/admin/events",
-        auth: RouteAuth::Superuser,
+        auth: RouteAuth::Manager,
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::ReadAdmin,
@@ -695,10 +705,32 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
-    // The self-delete (plan offboard, ruling C6): a session of the user with step-up; no impersonation session and no
-    // API token. The plan names it R54, which the create of an app password has: it is R55 here.
+    // R55 and R56 (remote-cli plan, rulings 15-17): an API token describes and revokes itself, with any scope. A
+    // session is refused (`not_allowed`): the routes are for API tokens only.
     RouteInfo {
         id: "R55",
+        method: Method::GET,
+        path: "/tokens/current",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::AnyScope,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R56",
+        method: Method::DELETE,
+        path: "/tokens/current",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::AnyScope,
+        step_up: StepUp::No,
+    },
+    // The self-delete (plan offboard, ruling C6): a session of the user with step-up; no impersonation session and no
+    // API token.
+    RouteInfo {
+        id: "R57",
         method: Method::DELETE,
         path: "/me",
         auth: RouteAuth::Step,

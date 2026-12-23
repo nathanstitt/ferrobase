@@ -19,6 +19,7 @@ use crate::{
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
+    seat::SeatInput,
 };
 
 /// Where a write comes from: the request, the caller, and the depth of the hook chain (spec section 8.8).
@@ -85,10 +86,13 @@ pub enum HookKind {
     BeforeCommit,
     /// The offboard hook of a package (`hooks.offboard`), in the transaction of a user delete.
     Offboard,
+    /// A seat hook (`hooks.beforeSeat`): it runs before an op that gives a `users` row a seat, and can only refuse
+    /// (`crate::seat`).
+    Seat,
 }
 
 impl HookKind {
-    /// The name of the kind: `guard`, `before`, `before_commit` or `offboard`.
+    /// The name of the kind: `guard`, `before`, `before_commit`, `offboard` or `seat`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -96,6 +100,7 @@ impl HookKind {
             HookKind::Before => "before",
             HookKind::BeforeCommit => "before_commit",
             HookKind::Offboard => "offboard",
+            HookKind::Seat => "seat",
         }
     }
 }
@@ -116,6 +121,8 @@ pub struct HookTable {
     /// The `before` offboard hook of each package that registered one (`hooks.offboard.before`, at most one for each
     /// package): it runs before the core reassign.
     pub offboard_before: BTreeMap<PackageName, usize>,
+    /// The seat hooks, in registration order (`crate::seat`): each runs before an op that gives a `users` row a seat.
+    pub seat: Vec<usize>,
 }
 
 /// One record that a transaction changed, as a `beforeCommit` hook gets it.
@@ -163,6 +170,8 @@ pub enum HookInput {
         /// the input of the other kinds.
         input: Box<OffboardInput>,
     },
+    /// A seat hook: the kind, the row after and before the op, the actor and the counts of the live rows.
+    Seat(Box<SeatInput>),
 }
 
 /// One hook call that the writer sends to a session.
@@ -208,6 +217,8 @@ pub enum Limit {
     Guard,
     /// The guards of one batch, together.
     GuardBatch,
+    /// The seat hooks of one op, together (`crate::seat`): the duration and the CPU budget of the record limit.
+    Seat,
     /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
     /// the limits that count CPU time, so that a hook that blocks or waits still ends.
     HookWall,
@@ -215,7 +226,7 @@ pub enum Limit {
 
 impl Limit {
     /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
-    /// `hook_wall`.
+    /// `seat` or `hook_wall`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -225,6 +236,7 @@ impl Limit {
             Limit::DbTransaction => "db_transaction",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
+            Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
         }
     }
@@ -599,6 +611,18 @@ pub trait ServerCode: Send + Sync {
     ///
     /// [`Busy`] when no runtime is free in time.
     fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
+    }
+
+    /// A session for the seat hooks of a write that has no session of its own (a system write, a plain
+    /// `Database::write`, a write of a Rust package with no session): the data layer asks for it before the write goes to
+    /// the writer, and only when an op of the write is an insert or update of `users` (`crate::seat`). `None` (the
+    /// default) when the server code has no seat hook.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time: a seat-granting op of the write is then refused with `seat_check_failed`.
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
         Ok(None)
     }
 }

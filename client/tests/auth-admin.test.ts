@@ -16,7 +16,7 @@ let member: Auth
 let memberId: string
 
 beforeAll(async () => {
-    server = await startAuthServer()
+    server = await startAuthServer({ set: ['auth.roles=admin,member', 'auth.managerRoles=admin'] })
     const rootId = await server.createUser('root')
     const set = await server.cli(['set-superuser', '--user', rootId, '--on'])
     if (!set.ok) throw new Error(`set-superuser: ${set.error.code}`)
@@ -195,6 +195,22 @@ describe('auth.admin.remove requests (plan offboard, D4)', () => {
         expect(page.events.length).toBeGreaterThan(0)
         expect(page.events.every((event) => event.event === 'sign_in')).toBe(true)
         expect(await codeOf(member.admin.events())).toBe('forbidden')
+    })
+
+    it('events: a manager reads a managed member from a time on', async () => {
+        await server.createUser('mavis', 'admin')
+        const manager = await signedIn('mavis')
+        const id = await target('nell')
+        await (await signedIn('nell')).signOut()
+        await server.advanceClock(1000)
+        const since = await server.advanceClock(0)
+        await signedIn('nell')
+        const all = await manager.admin.events({ user: id })
+        expect(all.events.some((event) => event.at < since)).toBe(true)
+        const page = await manager.admin.events({ user: id, since })
+        expect(page.events.map((event) => event.event)).toContain('sign_in')
+        expect(page.events.every((event) => event.user === id && event.at >= since)).toBe(true)
+        expect(await codeOf(member.admin.events({ user: id, since }))).toBe('forbidden')
     })
 
     it('settings and updateSettings: requireMfa', async () => {

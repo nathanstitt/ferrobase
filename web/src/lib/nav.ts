@@ -144,6 +144,11 @@ export const docsNav: DocSection[] = [
                 description: 'Upload, attach and download files, on disk or in S3.',
             },
             {
+                slug: 'remote-command-line',
+                label: 'Remote command line',
+                description: 'Use the data of a running server from a script or an agent, and the v1 HTTP API.',
+            },
+            {
                 slug: 'email',
                 label: 'Email',
                 description: 'Send email from the server, with templates.',

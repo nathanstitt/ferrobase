@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     AuthError, AuthResult,
+    api_tokens::CliNewToken,
     config_secrets::MAX_SECRET_BYTES,
     ops,
     service::{Actor, Auth},
@@ -339,6 +340,9 @@ pub const OPS: &[&str] = &[
     "secret.list",
     "app_password.list",
     "app_password.revoke",
+    "api_token.create",
+    "api_token.list",
+    "api_token.revoke",
 ];
 
 /// The most bytes of the answer of an op of [`ExtraOps`] (as JSON text): a longer answer is an error, so a part of the
@@ -456,6 +460,20 @@ struct AppPasswordRevokeArgs {
     #[serde(default)]
     id: Option<String>,
 }
+
+/// The arguments of `api_token.create`: the life is required (remote-cli ruling 18).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ApiTokenCreateArgs {
+    user: String,
+    #[serde(default)]
+    name: Option<String>,
+    scopes: Vec<String>,
+    expires_in_days: u32,
+}
+
+/// The name of a token of `api_token.create` with no name (remote-cli ruling 18).
+const CLI_TOKEN_NAME: &str = "ferrobase auth api-token create";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -639,6 +657,22 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
         "app_password.revoke" => {
             let AppPasswordRevokeArgs { user, id } = args(&op, given)?;
             let revoked = auth.blocking(move |auth| ops::app_password_revoke(auth, &actor, &user, id.as_deref())).await?;
+            Ok(json!({"revoked": revoked}))
+        }
+        "api_token.create" => {
+            let ApiTokenCreateArgs { user, name, scopes, expires_in_days } = args(&op, given)?;
+            let new = CliNewToken { name: name.unwrap_or_else(|| CLI_TOKEN_NAME.to_string()), scopes, expires_in_days };
+            let created = auth.blocking(move |auth| ops::api_token_create(auth, &actor, &user, new)).await?;
+            serde_json::to_value(created).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
+        "api_token.list" => {
+            let UserArgs { user } = args(&op, given)?;
+            let tokens = auth.blocking(move |auth| ops::api_token_list(auth, &actor, &user)).await?;
+            Ok(json!({"tokens": tokens}))
+        }
+        "api_token.revoke" => {
+            let AppPasswordRevokeArgs { user, id } = args(&op, given)?;
+            let revoked = auth.blocking(move |auth| ops::api_token_revoke(auth, &actor, &user, id.as_deref())).await?;
             Ok(json!({"revoked": revoked}))
         }
         "session.token" => {
