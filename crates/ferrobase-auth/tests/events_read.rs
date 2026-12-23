@@ -10,10 +10,10 @@ use std::{
 
 use ferrobase_auth::{
     Actor, Caller,
-    account::EventView,
+    account::{EVENTS_PAGE, EventView},
     app_passwords::BasicProtocol,
     events::{EVENTS, EventFields, Source, record},
-    events_read::{EventQuery, EventReader, MANAGER_EVENTS},
+    events_read::{EventFilter, EventQuery, EventReader, MANAGER_EVENTS, USER_BYTES},
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
@@ -664,6 +664,90 @@ async fn the_reader_of_an_actor() {
     let not_a_manager = EventReader::manager_for_tests("someone", "member");
     let error = auth.auth().read_events(&not_a_manager, EventQuery::default()).expect_err("not a manager");
     assert_eq!(code(&error), "forbidden");
+}
+
+/// The reader of a user id (the server call): a superuser, a manager; a member, a disabled or deleted manager or
+/// superuser, a user with a role that is not a manager role, and an id with no row are `forbidden`.
+#[tokio::test]
+async fn the_reader_of_a_user_id() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let owner = auth.make_user("owner").await;
+    let admin = auth.make_user("admin").await;
+    let member = auth.make_user("member").await;
+    let unknown = auth.make_user_with(NewTestUser { role: "contractor".to_string(), ..NewTestUser::default() }).await;
+    let disabled = auth.make_user_with(NewTestUser { role: "admin".to_string(), disabled: true, ..NewTestUser::default() }).await;
+    let disabled_root =
+        auth.make_user_with(NewTestUser { role: "member".to_string(), superuser: true, disabled: true, ..NewTestUser::default() }).await;
+    let deleted = auth.make_user("admin").await;
+    let id = deleted.id.clone();
+    cli(&auth, move |service| ferrobase_auth::ops::user_delete(service, &CLI, &id)).await;
+    auth.user_changes_settled().await;
+
+    let reader = |id: &str| auth.auth().event_reader_of_user(id);
+    assert_eq!(reader(&root.id).ok(), Some(EventReader::Superuser));
+    for (user, role) in [(&owner, "owner"), (&admin, "admin")] {
+        let found = reader(&user.id).expect(role);
+        let EventReader::Manager(manager) = &found else { panic!("{role}: a manager reader: {found:?}") };
+        assert_eq!((manager.id(), manager.role()), (user.id.as_str(), role), "{role}");
+    }
+    let missing = test_id("nobody");
+    for (name, id) in [
+        ("a member", member.id.as_str()),
+        ("an unknown role", unknown.id.as_str()),
+        ("a disabled admin", disabled.id.as_str()),
+        ("a disabled superuser", disabled_root.id.as_str()),
+        ("a deleted admin", deleted.id.as_str()),
+        ("no row", missing.as_str()),
+    ] {
+        let error = reader(id).expect_err(name);
+        assert_eq!(code(&error), "forbidden", "{name}");
+    }
+}
+
+/// The checks of a filter (R48 and the server call share them): each bad value is `invalid_request` with a message that
+/// names it; the edges pass; an absent limit is the page size.
+#[test]
+fn the_checks_of_a_filter() {
+    let ok = |filter: EventFilter| filter.query().expect("a good filter");
+    assert_eq!(ok(EventFilter::default()), EventQuery::default());
+    let full = EventFilter {
+        user: Some("u".repeat(USER_BYTES)),
+        event: Some("sign_in".to_string()),
+        since: Some(1),
+        until: Some(i64::MAX),
+        before: Some(i64::MAX),
+        limit: Some(i64::from(EVENTS_PAGE)),
+    };
+    assert_eq!(
+        ok(full),
+        EventQuery {
+            user: Some("u".repeat(USER_BYTES)),
+            event: Some("sign_in".to_string()),
+            since: Some(1),
+            until: Some(i64::MAX),
+            before: Some(i64::MAX),
+            limit: EVENTS_PAGE,
+        }
+    );
+    assert_eq!(ok(EventFilter { limit: Some(1), ..EventFilter::default() }).limit, 1);
+    let refused = [
+        (EventFilter { user: Some(String::new()), ..EventFilter::default() }, "user must be a user id of 1 to 64 bytes"),
+        (EventFilter { user: Some("u".repeat(USER_BYTES + 1)), ..EventFilter::default() }, "user must be a user id"),
+        (EventFilter { event: Some("not.an.event".to_string()), ..EventFilter::default() }, "event must be the name of an event"),
+        (EventFilter { since: Some(0), ..EventFilter::default() }, "since must be a whole number from 1 to"),
+        (EventFilter { until: Some(-1), ..EventFilter::default() }, "until must be a whole number from 1 to"),
+        (EventFilter { before: Some(0), ..EventFilter::default() }, "before must be a whole number from 1 to"),
+        (EventFilter { limit: Some(0), ..EventFilter::default() }, "limit must be a whole number from 1 to 100"),
+        (EventFilter { limit: Some(i64::from(EVENTS_PAGE) + 1), ..EventFilter::default() }, "limit must be a whole number from 1 to 100"),
+        (EventFilter { since: Some(5), until: Some(5), ..EventFilter::default() }, "since must be before until"),
+        (EventFilter { since: Some(6), until: Some(5), ..EventFilter::default() }, "since must be before until"),
+    ];
+    for (filter, message) in refused {
+        let error = filter.clone().query().expect_err(message);
+        assert_eq!(code(&error), "invalid_request", "{filter:?}");
+        assert!(error.message.contains(message), "{filter:?}: {}", error.message);
+    }
 }
 
 /// The field names of the answers whose text values are secrets.

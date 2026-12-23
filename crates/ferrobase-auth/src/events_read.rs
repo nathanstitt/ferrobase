@@ -4,12 +4,13 @@
 //! the own role), with no row of a superuser time, the request fields of another actor blank, and only the listed
 //! detail keys. Each term of the view is in one static SQL statement with bound values; the projection of the detail
 //! is in Rust after the read.
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Map, Value};
 
 use crate::{
     AuthError, AuthResult,
     account::{EVENTS_PAGE, EventView, EventsPage},
+    events::EVENTS,
     manage::is_manager,
     service::{Actor, Auth},
     sessions::storage,
@@ -146,6 +147,65 @@ impl Default for EventQuery {
     }
 }
 
+/// The longest `user` of a filter, in bytes.
+pub const USER_BYTES: usize = 64;
+
+/// The filters of a read as the caller gave them: the values of the query of R48, or of the filter of the server call
+/// `ctx.auth.events`. [`EventFilter::query`] checks them; both paths use it, so the two cannot drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventFilter {
+    /// `user`: 1 to [`USER_BYTES`] bytes.
+    pub user: Option<String>,
+    /// `event`: a name of [`EVENTS`].
+    pub event: Option<String>,
+    /// `since`: 1 to `i64::MAX`.
+    pub since: Option<i64>,
+    /// `until`: 1 to `i64::MAX`, after `since`.
+    pub until: Option<i64>,
+    /// `before`: 1 to `i64::MAX`.
+    pub before: Option<i64>,
+    /// `limit`: 1 to [`EVENTS_PAGE`]; [`EVENTS_PAGE`] when absent.
+    pub limit: Option<i64>,
+}
+
+fn invalid(message: impl Into<String>) -> AuthError {
+    AuthError::new("invalid_request", 400, message)
+}
+
+/// `value` when it is absent or from 1 to `max`, else `invalid_request` that names `name`.
+fn in_range(value: Option<i64>, name: &str, max: i64) -> AuthResult<Option<i64>> {
+    match value {
+        Some(number) if !(1..=max).contains(&number) => Err(invalid(format!("{name} must be a whole number from 1 to {max}"))),
+        _ => Ok(value),
+    }
+}
+
+impl EventFilter {
+    /// The query of the filter, after the checks of R48: `user` of 1 to [`USER_BYTES`] bytes; `event` in [`EVENTS`];
+    /// `since`, `until` and `before` from 1 to `i64::MAX`; `since` before `until`; `limit` from 1 to [`EVENTS_PAGE`].
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request`, with a message that names the value.
+    pub fn query(self) -> AuthResult<EventQuery> {
+        let EventFilter { user, event, since, until, before, limit } = self;
+        if user.as_deref().is_some_and(|user| user.is_empty() || user.len() > USER_BYTES) {
+            return Err(invalid(format!("user must be a user id of 1 to {USER_BYTES} bytes")));
+        }
+        if event.as_deref().is_some_and(|event| !EVENTS.contains(&event)) {
+            return Err(invalid("event must be the name of an event of the audit log"));
+        }
+        let since = in_range(since, "since", i64::MAX)?;
+        let until = in_range(until, "until", i64::MAX)?;
+        if matches!((since, until), (Some(since), Some(until)) if since >= until) {
+            return Err(invalid("since must be before until"));
+        }
+        let before = in_range(before, "before", i64::MAX)?;
+        let limit = in_range(limit, "limit", i64::from(EVENTS_PAGE))?.and_then(|limit| u32::try_from(limit).ok()).unwrap_or(EVENTS_PAGE);
+        Ok(EventQuery { user, event, since, until, before, limit })
+    }
+}
+
 /// The read of a superuser: each row.
 const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.session, e.api_token, e.ip, e.user_agent, e.detail, 0 \
      FROM _auth_events e \
@@ -183,7 +243,39 @@ fn json_list<'a>(items: impl Iterator<Item = &'a str>) -> AuthResult<String> {
     serde_json::to_string(&items.collect::<Vec<_>>()).map_err(storage)
 }
 
+/// The users row of a reader of the server call: superuser, role, disabled, deleted.
+const READER_ROW: &str = "SELECT superuser, role, disabled, deleted FROM users WHERE id = ?1";
+
 impl Auth {
+    /// The reader of the user `user_id`, read again from its users row in one read: the reader of the server call
+    /// `ctx.auth.events`, whose caller has no session id for [`Auth::actor_of`]. The rule is the rule of
+    /// [`EventReader::of`]: a superuser is [`EventReader::Superuser`], a manager is [`EventReader::Manager`]. A user that
+    /// is disabled, deleted or not there, and each other user, is `forbidden`.
+    ///
+    /// # Errors
+    ///
+    /// `forbidden`, `storage`.
+    pub fn event_reader_of_user(&self, user_id: &str) -> AuthResult<EventReader> {
+        let id = user_id.to_string();
+        let row: Option<(bool, String, bool, bool)> = self
+            .db
+            .auth_read(move |conn| {
+                conn.query_row(READER_ROW, [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()
+            })
+            .map_err(storage)?;
+        let Some((superuser, role, disabled, deleted)) = row else { return Err(forbidden()) };
+        if disabled || deleted {
+            return Err(forbidden());
+        }
+        if superuser {
+            return Ok(EventReader::Superuser);
+        }
+        if !is_manager(&self.settings, &role) {
+            return Err(forbidden());
+        }
+        Ok(EventReader::Manager(ManagerReader { id: user_id.to_string(), role }))
+    }
+
     /// A page of the audit log for `reader`, newest first by id: at most `query.limit` rows (1 to [`EVENTS_PAGE`])
     /// that pass the filters. A superuser reads each row as stored; a manager reads the manager view (see the module).
     /// The filters are in the SQL, so a page is full when enough rows pass; a `user` outside the view is an empty page.

@@ -378,6 +378,28 @@ fn class_l_counts_each_connection_by_address() {
     }
 }
 
+/// Class G by user id (the server call `ctx.auth.events`): 600 in 5 minutes for each user; another user and an address
+/// have their own counts; no other class counts a user id; `Debug` does not print the id.
+#[test]
+fn class_g_counts_each_call_by_user_id() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let user = ThrottleKey::User("01USERAAAAAAAAAAAAAAAAAAAA".to_string());
+    for _ in 0..600 {
+        throttle.check(LimitClass::G, &user).expect("below the limit");
+    }
+    let retry = limited(throttle.check(LimitClass::G, &user));
+    assert!((1..=5 * 60).contains(&retry), "{retry}");
+    throttle.check(LimitClass::G, &ThrottleKey::User("01USERBBBBBBBBBBBBBBBBBBBB".to_string())).expect("another user is not counted");
+    throttle.check(LimitClass::G, &address("198.51.100.7")).expect("an address is not counted");
+    for class in [LimitClass::A, LimitClass::M, LimitClass::R, LimitClass::L] {
+        throttle.check(class, &user).expect("only class G counts a user id");
+    }
+    clock.advance(Duration::from_secs(5 * 60));
+    throttle.check(LimitClass::G, &user).expect("the window passed");
+    assert_eq!(format!("{user:?}"), "User(..)");
+}
+
 #[test]
 fn class_l_window_opens_on_the_clock() {
     let clock = TestClock::at(1_700_000_000_000);

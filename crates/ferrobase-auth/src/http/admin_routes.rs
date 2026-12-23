@@ -28,8 +28,7 @@ use super::{
 use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
-    events::EVENTS,
-    events_read::{EventQuery, EventReader},
+    events_read::{EventFilter, EventReader},
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
     oidc::providers::{AppleFields, ProviderArgs, ProviderKind, providers_json},
@@ -37,9 +36,6 @@ use crate::{
     service::{Actor, Auth, Caller},
     sessions::source_of,
 };
-
-/// The most bytes of the user id of the filter of R48.
-const USER_BYTES: usize = 64;
 
 /// The routes R39 to R53.
 pub(crate) fn routes() -> Router<HttpState> {
@@ -376,22 +372,17 @@ async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query):
     let (_, actor) = admin(&state, &bearer, "R48", false).await?;
     let reader = EventReader::of(&state.settings, &actor)?;
     let query = query_of(query.as_deref(), &["user", "event", "since", "until", "before", "limit"])?;
-    let user = query.get("user").cloned();
-    if user.as_deref().is_some_and(|user| user.is_empty() || user.len() > USER_BYTES) {
-        return Err(invalid(format!("user must be a user id of 1 to {USER_BYTES} bytes")));
-    }
-    let event = query.get("event").cloned();
-    if event.as_deref().is_some_and(|event| !EVENTS.contains(&event)) {
-        return Err(invalid("event must be the name of an event of the audit log"));
-    }
-    let since = number(query.get("since"), "since", i64::MAX)?;
-    let until = number(query.get("until"), "until", i64::MAX)?;
-    if matches!((since, until), (Some(since), Some(until)) if since >= until) {
-        return Err(invalid("since must be before until"));
-    }
-    let before = number(query.get("before"), "before", i64::MAX)?;
-    let limit = limit(query.get("limit"), EVENTS_PAGE)?;
-    let query = EventQuery { user, event, since, until, before, limit };
+    // The texts become numbers here; `EventFilter::query` makes the checks of the values, which the server call
+    // `ctx.auth.events` shares.
+    let filter = EventFilter {
+        user: query.get("user").cloned(),
+        event: query.get("event").cloned(),
+        since: number(query.get("since"), "since", i64::MAX)?,
+        until: number(query.get("until"), "until", i64::MAX)?,
+        before: number(query.get("before"), "before", i64::MAX)?,
+        limit: number(query.get("limit"), "limit", i64::from(EVENTS_PAGE))?,
+    };
+    let query = filter.query()?;
     let page = state.auth.blocking(move |auth| auth.read_events(&reader, query)).await?;
     Ok(Json(page).into_response())
 }
