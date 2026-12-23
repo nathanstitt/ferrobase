@@ -16,6 +16,9 @@ use super::errors::{ApiError, of_query};
 /// The number of records of a page when the request gives no `limit` (ruling 22).
 pub const DEFAULT_LIMIT: usize = 100;
 
+/// The keys of a record that are not fields of the schema and that `fields` can name: the id and the version.
+const ROW_KEYS: [&str; 2] = ["id", "_version"];
+
 /// The result of a read: the answer document, or the error answer.
 pub type Read = Result<Value, ApiError>;
 
@@ -105,7 +108,8 @@ pub fn query(database: &Database, user: &User, bytes: &Bytes) -> Read {
     let schema = database.schema();
     let definition = schema.collections.get(&name).ok_or_else(|| of_query(&ferrobase_data::QueryError::UnknownCollection(name.clone())))?;
     if let Some(fields) = &body.fields
-        && let Some(unknown) = fields.iter().find(|field| field.as_str() != "id" && !definition.fields.contains_key(field.as_str()))
+        && let Some(unknown) =
+            fields.iter().find(|field| !ROW_KEYS.contains(&field.as_str()) && !definition.fields.contains_key(field.as_str()))
     {
         return Err(ApiError::invalid_request(&format!("the collection has no field \"{unknown}\"")));
     }

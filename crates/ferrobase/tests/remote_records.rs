@@ -52,6 +52,16 @@ async fn each_user_reads_only_its_own_rows() {
         let keys: BTreeSet<&str> = record.as_object().expect("a record is an object").keys().map(String::as_str).collect();
         assert_eq!(keys, BTreeSet::from(["id", "title"]), "{record}");
     }
+    // Item (d) of the final review: `_version` can be named, so a client keeps the version of each record.
+    let versioned = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--fields", "title,_version", "--json"]));
+    assert_eq!(versioned.status.code(), Some(0), "list --fields _version: {}", String::from_utf8_lossy(&versioned.stderr));
+    let doc = document(&versioned);
+    let records = doc["records"].as_array().unwrap_or_else(|| panic!("no records: {doc}"));
+    assert_eq!(records.len(), ann_items.len(), "{doc}");
+    for record in records {
+        let keys: BTreeSet<&str> = record.as_object().expect("a record is an object").keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["id", "title", "_version"]), "{record}");
+    }
     let unknown = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--fields", "title,nope", "--json"]));
     assert_eq!(unknown.status.code(), Some(7), "an unknown field: {}", String::from_utf8_lossy(&unknown.stderr));
     assert_eq!(document(&unknown)["error"]["code"], "invalid_request", "{}", document(&unknown));
