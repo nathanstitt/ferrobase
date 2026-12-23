@@ -46,15 +46,21 @@ fn identity_of(app: &Path, env: &[(&str, &str)]) -> Value {
 }
 
 /// The version of the manifest of `notes` in the example.
-fn notes_version(app: &Path) -> String {
-    let manifest = std::fs::read_to_string(app.join("packages/notes/manifest.ts")).unwrap();
-    let line = manifest.lines().find(|line| line.trim_start().starts_with("version:")).unwrap();
-    line.split('\'').nth(1).unwrap().to_string()
+const NOTES_VERSION: &str = "1.0.0";
+
+/// A copy of the example with a `.git` that is a link: the reader stops there (a link gives no commit), so a
+/// repository above the temporary directory cannot give the app or its packages a commit.
+fn example_with_no_repository() -> tempfile::TempDir {
+    let app = example_copy();
+    std::os::unix::fs::symlink("nowhere", app.path().join(".git")).unwrap();
+    app
 }
 
 #[test]
 fn build_json_holds_the_env_commit_the_time_and_each_package() {
-    let app = example_copy();
+    let app = example_with_no_repository();
+    let manifest = std::fs::read_to_string(app.path().join("packages/notes/manifest.ts")).unwrap();
+    assert!(manifest.contains(&format!("version: '{NOTES_VERSION}'")), "the example's notes changed its version: {manifest}");
     let build = identity_of(app.path(), &[(BUILD_COMMIT_ENV, A), (SOURCE_DATE_EPOCH_ENV, "1700000000")]);
     assert_eq!(build["app"], json!({"builtAt": 1_700_000_000_000u64, "commit": A}), "{build}");
     assert_eq!(build["server"], json!({"version": env!("CARGO_PKG_VERSION")}), "{build}");
@@ -62,7 +68,7 @@ fn build_json_holds_the_env_commit_the_time_and_each_package() {
     // The example's `packages/` holds `drive` and `notes`; its `package.json` names no npm package; `drive` needs the
     // Rust package `dav` of the binary, which the set adds as a peer. Each package of the set is a key.
     assert_eq!(keys, BTreeSet::from(["dav", "drive", "notes"]), "{build}");
-    assert_eq!(build["packages"]["notes"], json!({"commit": null, "version": notes_version(app.path())}), "{build}");
+    assert_eq!(build["packages"]["notes"], json!({"commit": null, "version": NOTES_VERSION}), "{build}");
     // A Rust package of the binary has no commit; its version is the binary's.
     assert_eq!(build["packages"]["dav"], json!({"commit": null, "version": env!("CARGO_PKG_VERSION")}), "{build}");
 }
@@ -97,6 +103,12 @@ fn a_bad_env_value_stops_the_build_and_is_not_echoed() {
         assert_eq!(json["error"]["code"], code, "{json}");
         assert!(!stdout.contains("MARKER") && !stderr.contains("MARKER"), "{name}: {stdout} {stderr}");
         assert!(!out.exists(), "{name}");
+        // `types` loads the app on the same path as `build`: it stops too, and does not echo the value.
+        let types = ferrobase(&["types", "--app", app.path().to_str().unwrap()]).env(name, value).output().unwrap();
+        let stderr = String::from_utf8_lossy(&types.stderr).into_owned();
+        assert_ne!(types.status.code(), Some(0), "{name}: {stderr}");
+        assert!(stderr.contains(&format!("the environment variable {name} must be")), "{name}: {stderr}");
+        assert!(!stderr.contains("MARKER") && !String::from_utf8_lossy(&types.stdout).contains("MARKER"), "{name}: {stderr}");
     }
 }
 

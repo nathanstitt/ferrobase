@@ -341,9 +341,9 @@ impl BackendInputs {
     }
 
     /// True when the compiled schemas, the server module (its code and its map), the stored step modules, the build
-    /// identity that server code reads and the list of migration files
-    /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
-    /// bytes: a changed, new or removed template is a change).
+    /// identity that server code reads and the list of migration files (package, name, text) are equal, and so are the
+    /// files of `<app>/mail/` that the loader reads (their names and bytes: a changed, new or removed template is a
+    /// change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
@@ -2339,5 +2339,28 @@ mod tests {
         let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
+    }
+
+    /// Plan G85, ruling 11: two inputs that differ only in the build identity of the bundle are not the same, so a dev
+    /// backend loads the new identity that server code reads. The twin: the same identity is the same.
+    #[test]
+    fn a_new_build_identity_is_a_change_of_the_inputs() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = App {
+            dir: dir.path().to_path_buf(),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+            package_imports: Default::default(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+        };
+        let templates = Arc::new(Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES).unwrap());
+        let old = BackendInputs::of_build(app.clone(), Bundle::empty(), templates, Arc::default()).unwrap();
+        assert!(old.same_as(&old.with_grants(app.clone(), Bundle::empty())), "the same identity");
+        let mut build = ferrobase_data::BuildIdentity::unknown();
+        build.app.commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let new = old.with_grants(app, Bundle { build, ..Bundle::empty() });
+        assert!(!old.same_as(&new), "a new identity");
     }
 }
