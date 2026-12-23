@@ -65,6 +65,7 @@ pub(crate) mod link_set;
 pub(crate) mod maps;
 pub(crate) mod one_members;
 pub(crate) mod output;
+pub(crate) mod precheck;
 pub(crate) mod resolve;
 pub(crate) mod swc;
 pub(crate) mod update;
@@ -85,6 +86,7 @@ pub use output::{
     Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
     read_native_manifest, read_native_manifest_allowing,
 };
+use precheck::ScriptText;
 pub use update::{
     UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash,
     check_update_fields, update_id, update_id_of, update_manifest, update_manifest_json,
@@ -1294,7 +1296,7 @@ pub(crate) fn compile(
     let Some(step) = step else { return Ok(None) };
     // Only source that the compiler reads gets the parse here (a client package's companion under `node_modules`):
     // the other files of `node_modules` get their decision once, in `module_transforms`.
-    if is_flow_module(id, code) || (step.wants(id, code) && swc::needs_flow_strip_by_parse(id, code, &file)?) {
+    if is_flow_module(id, code) || (step.wants(id, code) && swc::needs_flow_strip_by_parse(id, &ScriptText::new(code), &file)?) {
         step.flow(id);
         return Ok(None);
     }
@@ -1351,7 +1353,8 @@ pub(crate) fn web_transforms(
     if worklets_version.is_none() && is_worklets_package_code(id) {
         return Err(on_web(worklets_missing(app, file())));
     }
-    let flow = swc::needs_flow_strip_on_web(id, code, file).map_err(on_web)?;
+    let script = ScriptText::new(code);
+    let flow = swc::needs_flow_strip_on_web(id, &script, file).map_err(on_web)?;
     let first = if flow {
         if let Some(step) = step {
             step.flow(id);
@@ -1365,8 +1368,12 @@ pub(crate) fn web_transforms(
                 .map(|module| Stepped { code: module.code, map: module.map }),
             None => None,
         };
-        let code = compiled.as_ref().map_or(code, |compiled| compiled.code.as_str());
-        let fields = swc::strip_untyped_fields(id, &file(), code, maps).map_err(on_web)?;
+        // The pre-check of the Flow decision serves the field rule too, unless React Compiler changed the text.
+        let fields = match &compiled {
+            Some(compiled) => swc::strip_untyped_fields(id, &file(), &ScriptText::new(&compiled.code), maps),
+            None => swc::strip_untyped_fields(id, &file(), &script, maps),
+        }
+        .map_err(on_web)?;
         then(compiled, fields)
     };
     let code = first.as_ref().map_or(code, |stepped| stepped.code.as_str());
@@ -1409,14 +1416,20 @@ fn is_flow_module(id: &str, code: &str) -> bool {
     swc::needs_flow_strip(id, code) || (swc::is_codegen_spec(id, code) && swc::is_flow_spec(id))
 }
 
+/// Whether the module `id` (`file` as the app shows it) is in the scope of the Oxc pre-check: a plain script of
+/// `node_modules` that [`is_flow_module`] does not take. For the corpus test.
+pub(crate) fn is_precheck_scope(id: &str, code: &str, file: &str) -> bool {
+    swc::is_node_modules_script(file) && !is_flow_module(id, code)
+}
+
 /// Whether the native build reads the module `id` as Flow: [`is_flow_module`], or a script of `node_modules` whose Flow
 /// parse finds Flow (`swc::needs_flow_strip_by_parse`). `file` names the module in an error.
 ///
 /// # Errors
 ///
 /// The error of `swc::needs_flow_strip_by_parse`.
-fn reads_as_flow(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
-    Ok(is_flow_module(id, code) || swc::needs_flow_strip_by_parse(id, code, file)?)
+fn reads_as_flow(id: &str, script: &ScriptText<'_>, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    Ok(is_flow_module(id, script.code()) || swc::needs_flow_strip_by_parse(id, script, file)?)
 }
 
 /// The SWC transforms that the native build runs on the module `id` (after One's patches and React
@@ -1433,12 +1446,28 @@ pub(crate) fn module_transforms(
     worklets_version: Option<&str>,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
+    module_transforms_of(id, &ScriptText::new(code), worklets_version, file)
+}
+
+/// [`module_transforms`] on `script`, whose Oxc pre-check serves both the Flow decision and the class-field rule
+/// (`ScriptText::without_precheck` gives the SWC path alone, for the tests).
+///
+/// # Errors
+///
+/// As [`module_transforms`].
+pub(crate) fn module_transforms_of(
+    id: &str,
+    script: &ScriptText<'_>,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let code = script.code();
     let file = std::cell::LazyCell::new(file);
     let is_spec = swc::is_codegen_spec(id, code);
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
-    let flow = reads_as_flow(id, code, || file.clone())?;
-    let fields = untyped_fields(id, &file, code, flow, false)?;
+    let flow = reads_as_flow(id, script, || file.clone())?;
+    let fields = untyped_fields(id, &file, script, flow, false)?;
     let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
@@ -1455,8 +1484,8 @@ pub(crate) fn module_transforms(
 /// # Errors
 ///
 /// The error of `swc::strip_untyped_fields`.
-fn untyped_fields(id: &str, file: &str, code: &str, flow: bool, maps: bool) -> Result<Option<Stepped>, BuildError> {
-    if flow { Ok(None) } else { swc::strip_untyped_fields(id, file, code, maps) }
+fn untyped_fields(id: &str, file: &str, script: &ScriptText<'_>, flow: bool, maps: bool) -> Result<Option<Stepped>, BuildError> {
+    if flow { Ok(None) } else { swc::strip_untyped_fields(id, file, script, maps) }
 }
 
 /// `first`, then `second` on its text: the text of the last step that ran, with the join of the maps.
@@ -1536,8 +1565,9 @@ fn source_transforms_mapped(
     let compiled = compile(step, id, code, worklets_version, || file.clone())?.map(|module| Stepped { code: module.code, map: module.map });
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     let is_spec = swc::is_codegen_spec(id, code);
-    let flow = reads_as_flow(id, code, || file.clone())?;
-    let fields = untyped_fields(id, &file, code, flow, true)?;
+    let script = ScriptText::new(code);
+    let flow = reads_as_flow(id, &script, || file.clone())?;
+    let fields = untyped_fields(id, &file, &script, flow, true)?;
     let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {

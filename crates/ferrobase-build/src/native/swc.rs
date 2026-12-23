@@ -32,6 +32,7 @@ use swc_ecma_transforms_base::{
 use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith};
 
 use super::maps::{self, Stepped};
+use super::precheck::ScriptText;
 use super::worklet_sites;
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
@@ -431,6 +432,8 @@ const AMBIGUOUS_TYPE_ARGUMENTS: &str =
 /// package source keep the rule of the comment.
 ///
 /// `file` gives the module as the app shows it (`crate::sources::display`): the scope reads it, and an error names it.
+/// `script` holds the text; its Oxc pre-check ([`ScriptText::clears_flow`]) skips the Flow parse of a script that can have
+/// no Flow.
 ///
 /// # Errors
 ///
@@ -438,11 +441,11 @@ const AMBIGUOUS_TYPE_ARGUMENTS: &str =
 /// type arguments of a call, an optional call, a `new`, a tagged template, a JSX element or an instantiation before a
 /// line break ([`FlowFinding::AmbiguousTypeArguments`]):
 /// SWC's strip would give a call where Babel reads comparisons (or fails), so no output is right.
-pub(crate) fn needs_flow_strip_by_parse(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
-    if needs_flow_strip(id, code) {
+pub(crate) fn needs_flow_strip_by_parse(id: &str, script: &ScriptText<'_>, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    if needs_flow_strip(id, script.code()) {
         return Ok(false);
     }
-    flow_parse_decision(id, code, file)
+    flow_parse_decision(id, script, file)
 }
 
 /// Whether the web build strips Flow types from a module: babel-preset-expo runs `@react-native/babel-preset` on the
@@ -454,12 +457,12 @@ pub(crate) fn needs_flow_strip_by_parse(id: &str, code: &str, file: impl FnOnce(
 /// # Errors
 ///
 /// As [`needs_flow_strip_by_parse`].
-pub(crate) fn needs_flow_strip_on_web(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+pub(crate) fn needs_flow_strip_on_web(id: &str, script: &ScriptText<'_>, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
     let path = id.replace('\\', "/");
-    if (path.ends_with(".js") || path.ends_with(".jsx")) && code.contains("@flow") {
+    if (path.ends_with(".js") || path.ends_with(".jsx")) && script.code().contains("@flow") {
         return Ok(true);
     }
-    flow_parse_decision(id, code, file)
+    flow_parse_decision(id, script, file)
 }
 
 /// Whether a module is a plain script of `node_modules`, the scope of the Flow parse ([`needs_flow_strip_by_parse`])
@@ -468,19 +471,19 @@ pub(crate) fn needs_flow_strip_on_web(id: &str, code: &str, file: impl FnOnce() 
 /// in one that the app's packages resolve to outside it (a workspace root), and not for the app's own source when a
 /// folder above the app has that name. Limit: a file outside the app (a linked folder) below a folder named
 /// `node_modules` counts as one. The query is left out; the extension is `.js .jsx .mjs .cjs`.
-fn is_node_modules_script(file: &str) -> bool {
+pub(crate) fn is_node_modules_script(file: &str) -> bool {
     let path = file.split_once('?').map_or(file, |(path, _)| path).replace('\\', "/");
     path.starts_with("node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext))
 }
 
-/// The decision of [`needs_flow_strip_by_parse`] after the test of the path and comment: the scope, then
-/// [`flow_finding`].
-fn flow_parse_decision(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+/// The decision of [`needs_flow_strip_by_parse`] after the test of the path and comment: the scope, then the Oxc
+/// pre-check, then [`flow_finding`] for a script that the pre-check does not clear.
+fn flow_parse_decision(id: &str, script: &ScriptText<'_>, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
     let file = file();
-    if !is_node_modules_script(&file) {
+    if !is_node_modules_script(&file) || script.clears_flow() {
         return Ok(false);
     }
-    match flow_finding(id, code) {
+    match flow_finding(id, script.code()) {
         FlowFinding::None => Ok(false),
         FlowFinding::Flow => Ok(true),
         FlowFinding::AmbiguousTypeArguments { line, column } => Err(BuildError::NativeTransform {
@@ -793,9 +796,19 @@ impl swc_ecma_visit::VisitMut for BabelFlowClassFields {
     }
 }
 
-/// Whether a class member is a field that [`BabelFlowClassFields`] removes: no value and no decorator.
+/// Whether a class member is a field that [`BabelFlowClassFields`] removes ([`babel_removes_field`] on a public field).
 fn is_untyped_field(member: &swc_ecma_ast::ClassMember) -> bool {
-    matches!(member, swc_ecma_ast::ClassMember::ClassProp(prop) if prop.value.is_none() && prop.decorators.is_empty())
+    matches!(member, swc_ecma_ast::ClassMember::ClassProp(prop) if babel_removes_field(prop.value.is_some(), !prop.decorators.is_empty()))
+}
+
+/// The class-field rule of Babel's Flow strip (its `ClassProperty` visitor): a public field (a key that is no private
+/// name; not an `accessor`) goes when it has no value and no decorator. The one meaning of the rule: SWC's predicate
+/// ([`is_untyped_field`], on a `ClassProp`) and the Oxc pre-check's (`precheck`, on a `PropertyDefinition` whose key is
+/// no `PrivateIdentifier`) both call it. In a JavaScript program the two parsers give these nodes to the same fields:
+/// a private field is SWC's `PrivateProp` and Oxc's private key, an `accessor` is SWC's `AutoAccessor` and Oxc's
+/// `AccessorProperty`, and neither is taken.
+pub(super) fn babel_removes_field(has_value: bool, has_decorators: bool) -> bool {
+    !has_value && !has_decorators
 }
 
 /// Finds a field that [`BabelFlowClassFields`] removes, in any class.
@@ -823,12 +836,14 @@ impl swc_ecma_visit::Visit for UntypedFields {
 /// error). With `maps`, the map of the step. The other comments of the file stay, but a comment attached to a removed
 /// field (`/** @type {X} */ x;`, `x; // note`) is dropped: SWC prints a comment only next to a node it prints, where
 /// Babel's `path.remove()` moves it to a sibling. License and `/*#__PURE__*/` comments are not attached to a field.
+/// `script` holds the text; its Oxc pre-check ([`ScriptText::clears_fields`]) skips SWC for a script with no such field.
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `class-fields` when the pass fails.
-pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool) -> Result<Option<Stepped>, BuildError> {
-    if !is_node_modules_script(file) || !code.contains("class") || !has_untyped_field(id, code) {
+pub(crate) fn strip_untyped_fields(id: &str, file: &str, script: &ScriptText<'_>, maps: bool) -> Result<Option<Stepped>, BuildError> {
+    let code = script.code();
+    if !is_node_modules_script(file) || !code.contains("class") || script.clears_fields() || !has_untyped_field(id, code) {
         return Ok(None);
     }
     let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
@@ -840,7 +855,7 @@ pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool)
 
 /// Whether `code` parses as JavaScript with JSX with no recovered error and has a field that [`BabelFlowClassFields`]
 /// removes.
-fn has_untyped_field(id: &str, code: &str) -> bool {
+pub(super) fn has_untyped_field(id: &str, code: &str) -> bool {
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Lrc::default();
         let source = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
@@ -1549,9 +1564,10 @@ mod tests {
     fn ambiguous_type_arguments_in_a_flow_file_have_their_place() {
         let finding = flow_finding("a.js", "const n: number = 1;\nconst r = g(f<T>(x), new C<U>());\n");
         assert_eq!(finding, FlowFinding::AmbiguousTypeArguments { line: 2, column: 14 });
-        let error =
-            needs_flow_strip_by_parse("/a/node_modules/p/a.js", "const n: number = 1;\nf<T>(n);\n", || "node_modules/p/a.js".into())
-                .unwrap_err();
+        let error = needs_flow_strip_by_parse("/a/node_modules/p/a.js", &ScriptText::new("const n: number = 1;\nf<T>(n);\n"), || {
+            "node_modules/p/a.js".into()
+        })
+        .unwrap_err();
         let text = error.to_string();
         assert!(text.contains("node_modules/p/a.js") && text.contains("line 2, column 2") && text.contains("comparisons"), "{text}");
         assert!(text.contains("column 2: type arguments in a file"), "{text}");
@@ -1565,7 +1581,9 @@ mod tests {
         let flow = "const a: number = 1;\n";
         use std::path::Path;
         let app = Path::new("/w/node_modules/proj");
-        let decide = |id: &str, code: &str| needs_flow_strip_by_parse(id, code, || crate::sources::display(app, Path::new(id))).unwrap();
+        let decide = |id: &str, code: &str| {
+            needs_flow_strip_by_parse(id, &ScriptText::new(code), || crate::sources::display(app, Path::new(id))).unwrap()
+        };
         for id in [
             "/w/node_modules/proj/node_modules/p/a.js",
             "/w/node_modules/proj/node_modules/p/a.jsx",
@@ -1576,7 +1594,10 @@ mod tests {
         ] {
             assert!(decide(id, flow), "{id}");
         }
-        assert!(needs_flow_strip_by_parse("C:\\a\\node_modules\\p\\a.js", flow, || "node_modules\\p\\a.js".to_string()).unwrap());
+        assert!(
+            needs_flow_strip_by_parse("C:\\a\\node_modules\\p\\a.js", &ScriptText::new(flow), || "node_modules\\p\\a.js".to_string())
+                .unwrap()
+        );
         for id in [
             "/w/node_modules/proj/app/a.js",
             "/w/node_modules/proj/node_modules/p/a.ts",

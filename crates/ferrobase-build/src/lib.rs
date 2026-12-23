@@ -345,6 +345,47 @@ pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&s
     native::module_transforms(id, code, worklets_version, || sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id)))
 }
 
+/// The results of a script with the Oxc pre-check and with the SWC path alone ([`precheck_comparison_for_tests`]).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PrecheckComparison {
+    /// A plain script of `node_modules` (`.js .jsx .mjs .cjs`, as the app shows it) that the rules of the name, the
+    /// `@flow` comment and the Flow spec do not take.
+    pub in_scope: bool,
+    /// The pre-check clears the Flow parse.
+    pub cleared_flow: bool,
+    /// The pre-check clears the class-field rule.
+    pub cleared_fields: bool,
+    /// With the pre-check: the native build's SWC transforms (no worklets), and the web build's Flow decision (`Debug`).
+    pub with_precheck: (String, String),
+    /// The same with the SWC path alone.
+    pub swc_only: (String, String),
+}
+
+/// The native build's SWC transforms (no worklets) and the web build's Flow decision on the module `id` (an absolute
+/// path) of the app `app`, with the Oxc pre-check and with the SWC path alone, for the corpus test of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn precheck_comparison_for_tests(app: &std::path::Path, id: &str, code: &str) -> PrecheckComparison {
+    use native::precheck::ScriptText;
+    let file = || sources::display(app, std::path::Path::new(id));
+    let results = |script: &ScriptText<'_>| {
+        let native = native::module_transforms_of(id, script, None, file);
+        let web = native::swc::needs_flow_strip_on_web(id, script, file);
+        (format!("{native:?}"), format!("{web:?}"))
+    };
+    let script = ScriptText::new(code);
+    let with_precheck = results(&script);
+    let swc_only = results(&ScriptText::without_precheck(code));
+    PrecheckComparison {
+        in_scope: native::is_precheck_scope(id, code, &file()),
+        cleared_flow: script.clears_flow(),
+        cleared_fields: script.clears_fields(),
+        with_precheck,
+        swc_only,
+    }
+}
+
 /// The transforms of the native build on the source of the module `id` (an absolute path) of the app `app` (a
 /// canonical directory), with the React Compiler step on: the compiler, the codegen of a spec, the Flow strip, the
 /// worklets transform with `worklets_version`; and the step's report. The module text is `None` when no step
@@ -428,8 +469,10 @@ pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_ve
         // The class-field rule of a plain script of `node_modules` (`id` is an absolute path in the app `/a`).
         "class-fields" => {
             let file = sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id));
-            let text =
-                |maps| swc::strip_untyped_fields(id, &file, code, maps).map(|stepped| stepped.map_or_else(|| code.to_string(), |s| s.code));
+            let text = |maps| {
+                swc::strip_untyped_fields(id, &file, &native::precheck::ScriptText::new(code), maps)
+                    .map(|stepped| stepped.map_or_else(|| code.to_string(), |s| s.code))
+            };
             Ok((text(false)?, text(true)?))
         }
         // The Flow strip, then the worklets transform, as the build runs them on a Flow file that is not a spec.
