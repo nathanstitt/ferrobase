@@ -34,6 +34,10 @@ pub(crate) enum CallScope {
     },
     /// A `before` or `beforeCommit` hook: `ctx.db` goes to the lease loop, which serves it on the write's transaction.
     Hook,
+    /// A seat rule (`hooks.beforeSeat`): it decides from its context only. Each request of the database primitive, of
+    /// KV, of `jobs.enqueue`, of a token and of a code is refused with `unavailable_here`; the transaction server of the
+    /// call refuses each request too.
+    Seat,
     /// The `up` or `down` of the data step of a migration: `ctx.sql` goes to the lease loop, which serves it on the
     /// connection of the migration. The step has no record API, no transaction of its own and no `db`.
     DataStep,
@@ -848,6 +852,9 @@ const NO_KEY: &str = "no key is attached";
 /// that a rolled-back write left) cannot come to be.
 const CODES_NOT_HERE: &str = "a code is not part of a record write: use codes outside a transaction, a hook and a guard";
 
+/// The message of each refused request of a seat rule: the rule decides from its context only.
+pub(crate) const SEAT_IS_PURE: &str = "a seat rule decides from its context only: it has no db, no KV, no jobs and no network";
+
 /// `tokens.sign` or `tokens.verify`: the key and the clock of the database, and no table.
 fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) -> Result<Value, DbError> {
     let key = pool.token_key().ok_or_else(|| unavailable(name, NO_KEY))?;
@@ -1022,6 +1029,7 @@ pub(crate) fn secret_in_lease(
             Err(unavailable(&name, "a guard reads the request; it cannot sign or verify a token, or issue or redeem a code"))
         }
         (CallScope::DataStep, _) => Err(unavailable(&name, "a data step has only ctx.sql: tokens and codes are not available")),
+        (CallScope::Seat, _) => Err(unavailable(&name, SEAT_IS_PURE)),
         (CallScope::Outside | CallScope::InTransaction { .. }, _) => Err(unavailable(&name, "the request is not of a guard or a hook")),
     };
     Some(answer.map_or_else(|refusal| error_text(&refusal), |value| value.to_string()))
@@ -1036,9 +1044,17 @@ pub(crate) fn hook_request(
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
 ) -> Result<TxRequest, String> {
-    let parsed = parse(request, schema, who.0, who.1).map_err(|refusal| error_text(&refusal))?;
+    let parsed = match parse(request, schema, who.0, who.1) {
+        Ok(parsed) => parsed,
+        // A seat rule learns nothing from a request, not even why its form is wrong.
+        Err(_) if matches!(scope, CallScope::Seat) => return Err(error_text(&unavailable("a request", SEAT_IS_PURE))),
+        Err(refusal) => return Err(error_text(&refusal)),
+    };
     let refuse = |refusal: DbError| Err(error_text(&refusal));
     let name = parsed.name.as_str();
+    if matches!(scope, CallScope::Seat) {
+        return refuse(unavailable(name, SEAT_IS_PURE));
+    }
     if parsed.key.is_some() {
         return refuse(invalid(name, "only a job run has write keys"));
     }
@@ -1091,6 +1107,7 @@ pub(crate) fn hook_request(
             Err(refusal) => refuse(refusal),
         },
         (CallScope::DataStep, _, Request::Data(request)) => Ok(request),
+        (CallScope::Seat, ..) => refuse(unavailable(name, SEAT_IS_PURE)),
         (CallScope::Outside | CallScope::InTransaction { .. }, ..) => refuse(unavailable(name, "the request is not of a guard or a hook")),
     }
 }
@@ -1163,7 +1180,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let (in_transaction, transaction_key) = match scope {
         CallScope::InTransaction { tx, key, .. } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
-        CallScope::Guard { .. } | CallScope::Hook | CallScope::DataStep => {
+        CallScope::Guard { .. } | CallScope::Hook | CallScope::Seat | CallScope::DataStep => {
             return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard, a hook or a data step is served by its lease")));
         }
     };

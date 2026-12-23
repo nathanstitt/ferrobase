@@ -41,6 +41,7 @@ mod registries_load;
 mod route_calls;
 mod route_table;
 mod rpc;
+mod seat;
 mod seed_call;
 mod seed_clock;
 mod seed_put;

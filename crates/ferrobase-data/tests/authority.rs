@@ -424,6 +424,14 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
     (
+        "database::Database::system_write_seated",
+        Bound::Unruled(
+            "`system_write_checked` with the cause of the seat check (the kind and the actor of a seat): a full-authority system write in the auth scope; no row rule, only the seat hooks",
+        ),
+    ),
+    // The seat check (TinyCld gap G62): it keeps the code source of the seat hooks; it reads and writes no row.
+    ("database::Database::attach_seat_code", Bound::NoRows),
+    (
         "database::Database::guard_auth",
         Bound::Unruled("sets the guard of the auth tables on the writer and each reader: it reads no row, it can only refuse more"),
     ),

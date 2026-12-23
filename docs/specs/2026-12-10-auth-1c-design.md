@@ -173,6 +173,7 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 - An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true, an `email` or a `username`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
 - A delete of a `users` row by server code is refused (`user_delete_refused`, section 6a). A user delete is the auth op, which puts the row in the state "deleted"; the last-superuser trigger (section 6) and the reaction to the commit (section 9.4) apply to it.
 - Server code that needs such a change calls the functions of the auth crate (sub-project 3 gives them to JS).
+- **Raw SQL is not seat-checked (section 6b; a reviewed exception, plan 2026-12-22 seat-refusal, R9).** The guard does not deny an `UPDATE` of `users.role`, nor an insert of a row with only `name` and `role`. The seat rule of section 6b runs on each op on `users` of the data layer, in any scope, but not on raw SQL: a raw write of server code (`db.sql`, the work of `PackageDb::write`), the `put` work of a package seed (`Database::seed_put`: its work is raw SQL and can address the core collection `users`, so it can insert a row with only `name` and `role`), `Database::with_writer`, and the `first` and `also` steps of a system write run no seat rule. Server code is full trust for the app's data. Migrations are trusted code: a migration and its data step (also `migrate down`, which builds its own pool with no seat source) run no seat rule, and an app trigger that a migration made (for example one that writes `users.role` when another table changes) runs no seat rule either.
 - A refused statement fails with a storage error whose message names the column or the table, and no value. SQLite's own text does not name the column of an update, so the guard records what it denied, and Ferrobase's code builds the message.
 - The triggers of section 9.4 write `_auth_changes` from a statement of server code. The guard lets that one insert pass, and only when it comes from one of those triggers.
 - **`recursive_triggers` is ON in the writer connection (ruling R-i).** Without it, `INSERT OR REPLACE INTO users` deletes the old row with no delete trigger, so it could remove the last superuser and hide a delete from auth.
@@ -213,6 +214,34 @@ Owner decision 2026-12-22: a user delete no longer removes the `users` row. Othe
 **Lists.** R39 leaves out deleted rows. A superuser gets them with `?deleted=true`, with `state: "deleted"` (before `disabled`). `manager_ids`, the push targets and the owner warning read `disabled = 0`, which leaves deleted users out. The DAV trim of a gone user (`ferrobase-pkg-dav`, `trim.rs`) also takes a deleted user. A package that lists members reads `deleted` from `users`. The mail package treats a deleted user as a guest: the reconciler makes and counts nothing for the user, removes the user's rule addresses and clears the profile's `email_name` (so a new user can take the name); the profile, the personal mailbox, the member rows, the manual addresses and the mail stay (mail spec, section 11.3).
 
 **Read rules.** The row read rule of `users` does not change: each signed-in user reads `id`, `name` and `deleted` of a deleted row, for history. The private fields keep the rule "the user, or a manager"; on a deleted row they hold no secret (`email` and `username` null, `role` empty). A deleted user has no credential, session, token or identity, so no rule ever runs with that user as `user`, and a membership row of a package never grants that user anything. Package rows that name the user stay. A later part builds a core "user deleted" event and the offboard registry, so a package can clean up or hand over (Q5).
+
+## 6b. Seats (2026-12-22)
+
+TinyCld gap G62: an app must refuse a seat before the auth write, for example a user cap of its plan. Plan: `docs/plans/2026-12-22-seat-refusal.md` (rulings R1 to R11).
+
+**The rule of the app.** Server code declares it with `hooks.beforeSeat(run)` (packages spec 4, section 10.6). With no seat rule, nothing is checked. One edge fails closed: a retired or gone pool answers `Busy` before it reads its table, so while the server code is being replaced a write that gives a seat can get `seat_check_failed`, also when the bundle has no seat rule.
+
+**What gives a seat (R2).** A row is live when `deleted` and `disabled` are false. An insert or an update of `users` gives a seat when the row is live after the op, and there was no row, or the row was not live, or its `role` changed (in either direction), or `superuser` went from false to true. A rename, a disable, a delete (section 6a), the removal of `superuser`, an email change and an invite accept give no seat and call no rule. An invited row is live, so an accept is not checked: a cap that is lowered after an invite does not stop its accept.
+
+**Where (R1).** The check runs in the data layer, in the shared op path, before each insert or update of `users`: after the `before` hooks of the op, the type check and the relation check, before the statement. So it covers each path that writes `users` as an op, in any scope: the system writes of the auth crate, a full-authority write, a package write for a user (`PackageDb::write_for_user`; `PackageDb::write` and `Database::package_write` take raw SQL and are not checked), a write of a hook's `db`, an explicit transaction, a client write and the seeds. Raw SQL is not checked (section 5.5): also the `put` work of a package seed (`Database::seed_put`) and an app trigger that a migration made. A future auth path must write `users` as an op, never with SQL in `first` or `also`, or it skips the check.
+
+**The kinds (R3).** An insert gives the kind of its cause: `invite` (R40, `user.create` with `invite`), `create` (`user.create`, and each write that names no cause), `setup` (R21) and `seed`. An update gives the first that matches of `enable`, `role` and `superuser`. The set is open text, so a later path can add a kind. There is no `signup` and no `oauth` (sections 2 and 20.2), and no `restore` (section 6a).
+
+**The context (R4).** `{ kind, user, old, actor, seats }`. `user` and `old` (`null` for an insert) have `id`, `role`, `superuser`, `disabled`, `email`, `username` and `name`. `actor` is `{kind: 'user', id}`, `{kind: 'package', name}`, `{kind: 'cli'}` or `{kind: 'system'}`. A package write for a user (`PackageDb::write_for_user`) has the user as its actor. `seats` is `{ live, superusers, byRole }`: one static statement with one bound value counts the live rows in the transaction of the write, without the target row, so the earlier ops of the batch count.
+
+**The call.** The rule cannot change the row: its return value is ignored. Its `TxServer` refuses each request (`unavailable_here`), and the JS side refuses `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers. `config` and `log` work. The rules of all packages run in registration order; the first refusal wins. A write with its own hook session (a client write, a hook's or a job's `db`) runs the rule on that session; a write with no session (an auth path, a package write for a user, a seed) takes a seat session from the code source that the binary attaches to the database (`Database::attach_seat_code`). After a code swap, that session can be of a later generation than the request; this is safe, because the rule reads no data.
+
+**Limits (R5).** The seat rules of one op share one CPU budget of the record limit (`--hook-limit-ms`), within the rest of the transaction limit for hooks and the wall limit for hooks. A nested write uses the deadline of its hook. A time-out gives `seat_check_failed`, not `hook_timeout`.
+
+**Errors (R6), fail closed.** `throw reject(code, message)` gives `seat_refused` (402) with the app's message, capped at 8,192 bytes; the app's code goes to an `info` log line only. Each other throw, a timeout, the memory limit, no free runtime, a panic of the session and a failed count give `seat_check_failed` (503, fixed message) and one `error` log line with the kind, the user id and the cause (no email); for a throw the line also has the stack frames of the rule, never the message. `seat_refused` is a decided code: a keyed write stores it under its own code, as it stores `rejected`. `seat_check_failed` is not stored. In server code a refused `db` write throws the code; a route or a call that does not catch it answers `server_error`, and a hook that does not catch it ends the client write with `server_error`. In both cases the transaction rolls back: no `users`, `_credentials`, `_auth_tokens` or `_auth_events` row, no mail, no commit number.
+
+**Race (R7).** The count and the write are in one transaction on the one writer, so two invites at the same time cannot both take the last seat.
+
+**Setup and seeds.** They fail closed as each kind. The rule sees `kind` and may let `setup` or `seed` pass. R21 checks "a superuser exists" before the op, so a late setup answers `not_found` and calls no rule.
+
+**The direct CLI (R8).** With no server running, `ferrobase auth create-user` (also `--invite`), `set-role`, `set-superuser --on` and `enable` (section 26) open the database with no JS pool, so no seat rule runs. The operator has the data directory and can change the database anyway. When the server code has a seat rule, the command prints one line to stderr before the write: `seat rule not checked: server not running`. The CLI reads a mark, the `_meta` key `seat_rule`, that the server writes at each backend start, and under `serve` at each change of the generation and at an orderly stop (`dev`, `test-server` and a seed run write it at their start only). The mark can be old after a crash right after a code swap. It is missing for a build that was never started, so the command prints no line. A mark that cannot be read gives the line. With a running server the CLI goes through the control socket (section 26.2), and the rule runs. This is also the path of the first superuser by CLI (section 16.3).
+
+**Later (R10).** A Rust package cannot register a seat rule. The data layer takes any `ServerCode`, so a later registration needs no change of the auth paths.
 
 ## 7. Tokens
 
@@ -458,6 +487,7 @@ Referrer-Policy: no-referrer
 | `identity_not_linked` | 403 | The provider identity belongs to no user |
 | `not_found` | 404 | No such row for this caller; a route that is off (OTP, setup after the first superuser) |
 | `conflict` | 409 | The email, username or id is in use (admin routes only); `identity_in_use`, `already_enrolled`, `last_superuser` and `last_sign_in_method` are their own codes with 409 |
+| `seat_refused` | 402 | The seat rule of the app refused a write that gives a seat (section 6b). The message is the app's |
 | `too_large` | 413 | The body is larger than 64 KiB |
 | `unsupported_media_type` | 415 | Section 11.1 |
 | `weak_password` | 422 | Section 13. The message says which rule failed |
@@ -466,6 +496,7 @@ Referrer-Policy: no-referrer
 | `rate_limited` | 429 | Section 14, with `retryAfter` |
 | `busy` | 503 | The password hash queue is full, with `retryAfter` |
 | `not_configured` | 503 | The flow needs a URL template or a provider that the app did not set |
+| `seat_check_failed` | 503 | The seat rule of the app could not be checked (section 6b). Nothing is written. No `retryAfter` |
 | `provider_error` | 502 | The provider refused, or its answer failed a check. The log has the detail; the answer does not |
 | `storage` | 500 | A database error |
 
@@ -513,7 +544,7 @@ Each path is below `/api/auth`. The columns:
 |---|---|---|---|---|---|---|
 | R19 | POST `/invite/inspect` | none | `{token}` | `{email, name, signInWith, username, providers: [...]}` | `invalid_token` | T |
 | R20 | POST `/invite/accept` | none | `{token, name, password}` | Session, or Pending | `invalid_token`, `weak_password`, `busy` | T |
-| R21 | POST `/setup` | none | `{token, id, email, name, password, username?}` | Session | `invalid_token`, `weak_password`, `invalid_email`, `invalid_username`; `not_found` after the first superuser | S |
+| R21 | POST `/setup` | none | `{token, id, email, name, password, username?}` | Session | `invalid_token`, `weak_password`, `invalid_email`, `invalid_username`, `seat_refused`, `seat_check_failed` (section 6b, kind `setup`); `not_found` after the first superuser | S |
 | R22 | POST `/otp/request` | none | `{email}` | 200 `{otpId, expiresAt}`, always | `not_found` when OTP is off | M |
 | R23 | POST `/otp/verify` | none | `{otpId, code}` | Session, or Pending | `invalid_code`, `user_disabled`; `not_found` when OTP is off | A |
 
@@ -554,10 +585,10 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
 | R39 | GET `/admin/users?after=&limit=&deleted=` | manager; superuser for `deleted=true` | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active` or `disabled`. Deleted users are left out; `deleted=true` lists only them, with `state` `deleted` (section 6a) | `forbidden` | G |
-| R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role` | M |
-| R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends | `forbidden`, `not_found`, `conflict` (the user is active) | M |
+| R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role`, `seat_refused`, `seat_check_failed` (section 6b, kind `invite`) | M |
+| R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends. It writes no `users` op and gives no seat, so the seat rule does not run (section 6b) | `forbidden`, `not_found`, `conflict` (the user is active) | M |
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |
-| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser` | G |
+| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser`, `seat_refused`, `seat_check_failed` (an enable, a role change or a superuser grant, section 6b) | G |
 | R44 | DELETE `/admin/users/:id` | manager, step | | 204 | `forbidden`, `not_found`, `last_superuser` | G |
 | R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited) | M |
 | R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
@@ -723,7 +754,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 ### 16.3 The CLI path (D20)
 
-`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26), also while the server runs. It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`).
+`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26), also while the server runs. It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`). On a stopped server it does not run the seat rule of the app, and prints `seat rule not checked: server not running` when the app has one (section 6b).
 
 ## 17. Email OTP (D21)
 
@@ -1229,6 +1260,8 @@ Each command takes `--data <dir>` and `--json`, and never prompts. The direct pa
 | `ferrobase serve` | New: `--public-url`, `--trusted-proxy`, `--env-file`, `--set`. Removed: `--insecure-dev-auth`, `--dev-user` | |
 
 On the direct path, the commands make their `users` changes with the system write, so `_seq` and the tombstones are correct for the next start.
+
+The seat rule (section 6b): through the socket, `create-user` (also `--invite`), `set-role`, `set-superuser --on` and `enable` can fail with `seat_refused` (the app's message; the CLI prints `error: seat_refused: <message>` and exits with 1) or `seat_check_failed`. On the direct path the rule does not run, and these commands print `seat rule not checked: server not running` to stderr before the write when the server code has a seat rule.
 
 ## 27. Crates
 

@@ -69,6 +69,7 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+mod seat_code;
 pub mod seed_command;
 pub mod seed_run;
 pub mod seed_settings;
@@ -1787,6 +1788,9 @@ async fn start(
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
+    // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
+    // `finish_backend`.
+    seat_code::attach_live(&database, server_code.clone(), &live);
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
