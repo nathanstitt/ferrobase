@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ferrobase_data::departures::WatchError;
 use ferrobase_data::{
-    Authority, CollectionName, Field, Op, Operand, Row, RowRule, RuleTree, Scalar, ThroughOperand, UserValue, Value, test_id,
+    Authority, CollectionName, Field, Op, Operand, Row, RowRule, RuleTree, Scalar, ThroughOperand, User, UserId, UserValue, Value, test_id,
 };
 use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
@@ -95,6 +95,15 @@ impl Fx {
     fn core_insert(&self, collection: &str, fields: &[(&str, Value)]) {
         let collection = CollectionName::parse(collection).expect("a core collection");
         self.h.database().write_as(&Authority::Full, vec![Op::Insert { collection, row: row(fields) }]).expect("the core row");
+    }
+
+    /// A data handle of `id` with the identity that its stored `users` row gives: its role now. After a core delete, the
+    /// role is the empty text (core spec 6a). Core also ends the sessions of a deleted user and refuses its tokens, so
+    /// such a handle is what a server path that acts for the user from its row would hold.
+    fn as_stored(&self, id: &str) -> PackageData {
+        let stored = self.system().get("users", id).expect("a read").expect("the user row");
+        let Some(Value::Text(role)) = stored.get("role") else { panic!("the role of {id}") };
+        self.h.cx().as_user(User::server(UserId::from(id), role.clone())).expect("the data parts")
     }
 
     /// Stores `bytes` as a file of the package and gives its id.
@@ -929,6 +938,58 @@ async fn a_draft_stays_when_its_author_is_purged() {
     assert!(ann.get(MESSAGES, &fx.draft).expect("a read").is_some(), "ann reads the draft");
     assert!(ann.get(STATES, &fx.draft_state).expect("a read").is_some(), "ann reads its state row");
     passed(ann.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(true))]), None), "ann flags the draft");
+}
+
+/// D6b (core spec 6a; the reconciler deletes no draft): when the author is deleted, the user row stays in the state
+/// "deleted", `sent_by` keeps its id, and the draft and its state row stay, shared: `ann`, a live writer, reads both and
+/// changes the state row.
+#[tokio::test]
+async fn a_draft_stays_when_its_author_is_deleted() {
+    let fx = fixture().await;
+    fx.h.delete_user(&fx.bob).await;
+    let message = fx.system().get(MESSAGES, &fx.draft).expect("a read").expect("the draft stays");
+    assert_eq!(message.get("sent_by"), Some(&text(&fx.bob)), "the delete keeps sent_by");
+    assert!(fx.system().get(STATES, &fx.draft_state).expect("a read").is_some(), "the state row stays");
+    let ann = fx.user(&fx.ann);
+    assert!(ann.get(MESSAGES, &fx.draft).expect("a read").is_some(), "ann reads the draft");
+    assert!(ann.get(STATES, &fx.draft_state).expect("a read").is_some(), "ann reads its state row");
+    passed(ann.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(true))]), None), "ann flags the draft");
+    assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
+}
+
+/// D7 (core spec 6a): a deleted user keeps its direct `members` rows, but reads no draft and changes no state row of one.
+/// `dan` has a direct `member` row of `support`, and `bob` is a member through `team`. The core delete takes bob's
+/// `group_members` row; the test puts it back, so that the rules alone refuse a deleted user in a group too. Each handle
+/// has the identity of the stored user row ([`Fx::as_stored`]). The twin: before the delete, each reads the draft's
+/// message row and state row, and changes the state row.
+#[tokio::test]
+async fn a_deleted_member_reads_and_writes_no_draft() {
+    let fx = fixture().await;
+    let dan_row = test_id("m-dan");
+    let member = row(&[("id", text(&dan_row)), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("member"))]);
+    fx.system().insert(MEMBERS, member).expect("dan is a member of support");
+    for (name, id) in [("dan", &fx.dan), ("bob", &fx.bob)] {
+        let data = fx.as_stored(id);
+        assert!(data.get(MESSAGES, &fx.draft).expect("a read").is_some(), "the twin: {name} reads the draft");
+        assert!(data.get(STATES, &fx.draft_state).expect("a read").is_some(), "the twin: {name} reads its state row");
+        passed(data.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(true))]), None), &format!("the twin: {name} changes it"));
+        passed(data.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(false))]), None), &format!("the twin: {name} sets it back"));
+    }
+    fx.h.delete_user(&fx.dan).await;
+    fx.h.delete_user(&fx.bob).await;
+    assert!(fx.system().get(MEMBERS, &dan_row).expect("a read").is_some(), "the member row of dan stays");
+    assert!(fx.system().get("group_members", &fx.team_bob).expect("a read").is_none(), "the core delete takes bob's group row");
+    // Put the group row back with full authority: the rules alone must refuse a deleted user who is still in a group.
+    fx.core_insert("group_members", &[("id", text(&fx.team_bob)), ("group_id", text(&fx.team)), ("user", text(&fx.bob))]);
+    for (name, id) in [("dan", &fx.dan), ("bob", &fx.bob)] {
+        let data = fx.as_stored(id);
+        assert!(data.get(MESSAGES, &fx.draft).expect("a read").is_none(), "deleted {name} reads no draft");
+        assert!(data.get(STATES, &fx.draft_state).expect("a read").is_none(), "deleted {name} reads no draft state");
+        assert!(found_ids(&data, STATES).is_empty(), "deleted {name} finds no state row");
+        assert!(found_ids(&data, MESSAGES).is_empty(), "deleted {name} finds no message");
+        not_found(data.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(true))]), None), &format!("deleted {name} changes it"));
+    }
+    assert_eq!(stored(&fx, STATES, &fx.draft_state, "seen"), Some(Value::Bool(false)));
 }
 
 /// SS7 (A2): a shared row stays out of Drafts and in its mailbox: `bob` cannot move it to Drafts or to the Inbox of

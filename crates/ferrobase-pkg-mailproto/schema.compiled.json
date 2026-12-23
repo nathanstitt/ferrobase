@@ -236,11 +236,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -385,11 +396,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -447,11 +469,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -547,11 +580,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -690,11 +734,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -835,11 +890,22 @@
                         {
                           "_and": [
                             {
-                              "_user": {
-                                "role": {
-                                  "_neq": "guest"
+                              "_and": [
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": "guest"
+                                    }
+                                  }
+                                },
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": ""
+                                    }
+                                  }
                                 }
-                              }
+                              ]
                             },
                             {
                               "_or": [
@@ -980,11 +1046,22 @@
                         {
                           "_and": [
                             {
-                              "_user": {
-                                "role": {
-                                  "_neq": "guest"
+                              "_and": [
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": "guest"
+                                    }
+                                  }
+                                },
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": ""
+                                    }
+                                  }
                                 }
-                              }
+                              ]
                             },
                             {
                               "_or": [
@@ -1123,11 +1200,22 @@
                     {
                       "_and": [
                         {
-                          "_user": {
-                            "role": {
-                              "_neq": "guest"
+                          "_and": [
+                            {
+                              "_user": {
+                                "role": {
+                                  "_neq": "guest"
+                                }
+                              }
+                            },
+                            {
+                              "_user": {
+                                "role": {
+                                  "_neq": ""
+                                }
+                              }
                             }
-                          }
+                          ]
                         },
                         {
                           "_or": [
@@ -1405,11 +1493,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1524,11 +1623,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1675,11 +1785,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -1731,11 +1852,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1835,11 +1967,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1968,11 +2111,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -2124,11 +2278,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2353,11 +2518,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2526,11 +2702,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2578,11 +2765,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -2768,11 +2966,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2891,11 +3100,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [

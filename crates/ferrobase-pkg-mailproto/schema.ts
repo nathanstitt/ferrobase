@@ -51,14 +51,18 @@ const manager = () => inList(user.role, [MANAGER_ROLES_MARKER])
 /** A signed-in user who is not a guest. */
 const notAGuest = () => ne(user.role, 'guest')
 
-/** A user who is not a guest and is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */
+/** A user of mail: not a guest and not deleted. The delete of a user (core spec 6a) keeps its `members` rows and sets its
+ * role to the empty text, which core never gives a live user; core also ends its sessions. The test costs no `exists`. */
+const aMailUser = () => and(notAGuest(), ne(user.role, ''))
+
+/** A user of mail who is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */
 function member(mailbox: Operand) {
-    return and(notAGuest(), memberOf(mailbox))
+    return and(aMailUser(), memberOf(mailbox))
 }
 
-/** A user who is not a guest and is an `owner` or a `member` of `mailbox` (not a `reader`): the write test [6]. */
+/** A user of mail who is an `owner` or a `member` of `mailbox` (not a `reader`): the write test [6]. */
 function writer(mailbox: Operand) {
-    return and(notAGuest(), or(memberOf(mailbox, 'owner'), memberOf(mailbox, 'member')))
+    return and(aMailUser(), or(memberOf(mailbox, 'owner'), memberOf(mailbox, 'member')))
 }
 
 /** The write rule of a field that only the server writes: no user passes it. */
@@ -87,10 +91,10 @@ function exactlyOne(a: Operand, b: Operand) {
 /** The local parts that only a manager gives to an address: the catch-all and the role names of RFC 2142. */
 const RESERVED_LOCAL_PARTS = ['*', 'postmaster', 'abuse']
 
-/** A user who is not a guest and is an `owner` of `mailbox`: the write test of its `members` rows [3]. A guest keeps an
- * `owner` row (the reconciler does not remove it) but writes nothing of the mailbox (spec 11.3). */
+/** A user of mail who is an `owner` of `mailbox`: the write test of its `members` rows [3]. A guest or a deleted user
+ * keeps an `owner` row (the reconciler does not remove it) but writes nothing of the mailbox (spec 11.3). */
 function owner(mailbox: Operand) {
-    return and(notAGuest(), memberOf(mailbox, 'owner'))
+    return and(aMailUser(), memberOf(mailbox, 'owner'))
 }
 
 /** An owner of `mailbox` (not a guest) when `mailbox` is a shared mailbox (an address of a shared mailbox) [4]. */
