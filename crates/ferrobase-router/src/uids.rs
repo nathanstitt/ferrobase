@@ -440,10 +440,15 @@ fn remove_sockets(dir: &OwnedFd, ids: &UidMap, depth: usize) -> Result<(), PrivE
             return Err(PrivError::Code(Code::BadPath));
         }
         match found.kind {
-            Kind::Socket => fsat::unlink_at(dir, os_name).map_err(|error| {
-                tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
-                PrivError::io("remove a socket", &error)
-            })?,
+            // ENOENT: the socket went after the read (the slot uid removed it), which is the aim of this step.
+            Kind::Socket => match fsat::unlink_at(dir, os_name) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(nix::libc::ENOENT) => {}
+                Err(error) => {
+                    tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
+                    return Err(PrivError::io("remove a socket", &error));
+                }
+            },
             Kind::Dir => {
                 let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
                 let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory for its sockets", &error))?;
@@ -474,8 +479,46 @@ pub fn digest(entries: &[PlanEntry]) -> String {
 ///
 /// # Errors
 ///
-/// The errors of [`plan`]; `bad_uid` for a slot outside the range; `io` when a change fails.
+/// The errors of [`plan`]; `bad_uid` for a slot outside the range; `bad_path` when an entry went between the walk's
+/// read of it and its change (ENOENT: the tree changed); `io` when a change fails otherwise.
 pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Result<GivePlan, PrivError> {
+    give_with(root, target, to, ids, &mut |_| {})
+}
+
+/// [`give`], with `before_change` run on the name of each entry just before its change (a test seam of the root-run
+/// fix: a test changes the tree in the window between the walk's read of an entry and its change, as a racing slot uid
+/// can).
+///
+/// # Errors
+///
+/// The errors of [`give`].
+#[cfg(feature = "test-support")]
+pub fn give_racing(
+    root: &OwnedFd,
+    target: &GiveTarget,
+    to: Owner,
+    ids: &UidMap,
+    before_change: &mut dyn FnMut(&OsStr),
+) -> Result<GivePlan, PrivError> {
+    give_with(root, target, to, ids, before_change)
+}
+
+/// The error of a change of an entry by its name: ENOENT means that the slot uid removed or renamed the entry after
+/// the walk read it (`mv`, `rm` of its own tree), so the tree is not as the plan read it: `bad_path`. Each other error
+/// (EPERM, EIO, ENOSPC, EROFS, …) is a fault: `io`. ENOTDIR and ELOOP cannot come from a change by a single name
+/// relative to an open directory with no follow of a link.
+fn change_error(step: &'static str, error: &io::Error) -> PrivError {
+    if error.raw_os_error() == Some(nix::libc::ENOENT) { PrivError::Code(Code::BadPath) } else { PrivError::io(step, error) }
+}
+
+/// [`give`], with the seam `before_change`.
+fn give_with(
+    root: &OwnedFd,
+    target: &GiveTarget,
+    to: Owner,
+    ids: &UidMap,
+    before_change: &mut dyn FnMut(&OsStr),
+) -> Result<GivePlan, PrivError> {
     let (uid, gid) = ids.effective(ids.ids_of(to)?);
     let run_dir_slot = matches!((target, to), (GiveTarget::RunDir(..), Owner::Slot(_))) && ids.range.is_some();
     let (target_gid, mode) = if run_dir_slot { (ids.effective((uid, ids.router_gid)).1, RUN_DIR_SLOT_MODE) } else { (gid, TARGET_MODE) };
@@ -491,8 +534,9 @@ pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Res
     let mut change = |dir: &OwnedFd, name: &OsStr, found: &Facts| -> Result<(), PrivError> {
         let failed = |error: io::Error| {
             tracing::warn!(op = "give", target = %target.path(), error = %error, "a change of owner failed");
-            PrivError::io("change the owner of an entry", &error)
+            change_error("change the owner of an entry", &error)
         };
+        before_change(name);
         match found.kind {
             Kind::Dir => {
                 let child = fsat::open_dir(dir, name).map_err(|error| path_error(&error))?;

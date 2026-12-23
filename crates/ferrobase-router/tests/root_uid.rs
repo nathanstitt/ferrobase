@@ -613,6 +613,7 @@ async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
     command.args(["-c", &script]).uid(RANGE_UID).gid(RANGE_UID).stdin(std::process::Stdio::null());
     let mut swapper = tokio::process::Command::from(command).kill_on_drop(true).spawn().unwrap();
     let mut answers = BTreeMap::<String, usize>::new();
+    let mut unexpected = Vec::new();
     let budget = usize::try_from(helper::REQUESTS_PER_SECOND).unwrap();
     for give in 0..RU4_GIVES {
         // The helper admits REQUESTS_PER_SECOND requests in each window of 1 s of its clock, which moves only here: a
@@ -623,6 +624,10 @@ async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
         }
         let answer = control.ask(json!({"op": "give", "target": GiveTarget::Org("a".into()), "to": Owner::Slot(0)})).await;
         let kind = if answer["answer"] == "given" { "given".to_string() } else { code(&answer).to_string() };
+        if kind != "given" && kind != "bad_path" {
+            // The whole answer, with the `cause` (step and errno) of an `io`, for the panic below.
+            unexpected.push(answer.clone());
+        }
         *answers.entry(kind).or_default() += 1;
     }
     // The swapper ran through all the gives: a child that died at once (a bad path, no rights) would make the race empty.
@@ -631,7 +636,7 @@ async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
     assert_eq!(owners(&other), before, "no file of orgs/b changed owner: {answers:?}");
     // No `limit` may appear: the clock steps keep each window under REQUESTS_PER_SECOND, so a `limit` here would point
     // to a change in the window and could hide a give that did not run.
-    assert!(answers.keys().all(|kind| kind == "given" || kind == "bad_path"), "{answers:?}");
+    assert!(answers.keys().all(|kind| kind == "given" || kind == "bad_path"), "{answers:?}; the unexpected answers: {unexpected:?}");
 
     // An owner outside the router's uid and the range stops the walk; nothing changes. The twin passes.
     let outside = world.router_dir("orgs/c");

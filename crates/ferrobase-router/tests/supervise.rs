@@ -9,7 +9,7 @@
 //! Test rules: no sleep, no poll, no fixed port; `HANG_GUARD` is a failure path only. Each refusal has a twin that
 //! passes.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -1127,6 +1127,79 @@ fn the_give_of_a_run_dir_removes_sockets_only() {
     assert!(generation.join("data").exists());
     nix::unistd::mkfifo(&generation.join("fifo"), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     assert_eq!(give(&open(), &target, Owner::Router, &direct_ids()), Err(PrivError::Code(Code::BadPath)), "a fifo still refuses");
+}
+
+/// The root-run fix (RU4 gave one `io`): a slot uid that removes an entry of its own tree between the walk's read of
+/// it and its change (the `rm d` of the RU4 swapper) makes the change fail with ENOENT; that is `bad_path` (the tree
+/// changed), not `io`. The seam removes the link `l` just before its change. The twin: with no race the give passes.
+#[test]
+fn an_entry_that_goes_before_its_change_is_bad_path() {
+    use std::os::fd::OwnedFd;
+
+    use ferrobase_router::uids::give_racing;
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let data = root.join("orgs/a/data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("x"), "x").unwrap();
+    let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
+    let target = GiveTarget::Org("a".into());
+    std::os::unix::fs::symlink("x", data.join("l")).unwrap();
+    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut |_| {}).unwrap();
+    assert_eq!(plan.entries, 3, "the twin: data, x and l");
+    let link = data.join("l");
+    let mut remove = |name: &std::ffi::OsStr| {
+        if name == "l" {
+            std::fs::remove_file(&link).unwrap();
+        }
+    };
+    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut remove);
+    assert_eq!(raced, Err(PrivError::Code(Code::BadPath)), "an entry that went before its change");
+}
+
+/// The twin of RU4 with no root: gives in `Direct` mode (the test's uid) while a child of the same uid swaps `data/d`
+/// for a link to another org's data and back, again and again. Each give is `given` or `bad_path` (never `io`), and no
+/// entry of the other org changes. The counts go to stdout (`--nocapture`) for a stress run.
+#[test]
+fn a_give_during_a_swap_by_the_same_uid_is_given_or_bad_path() {
+    use std::os::{fd::OwnedFd, unix::fs::MetadataExt as _};
+    let ctime = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let org = root.join("orgs/a/data");
+    let other = root.join("orgs/b/data");
+    std::fs::create_dir_all(org.join("d")).unwrap();
+    std::fs::write(org.join("d/x"), "x").unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("y"), "y").unwrap();
+    let before = ctime(&other.join("y"));
+    let script = format!("cd {} || exit 1; while :; do mv d d.real; ln -s {} d; rm d; mv d.real d; done", org.display(), other.display());
+    let mut swapper = std::process::Command::new("/bin/sh").args(["-c", &script]).stdin(std::process::Stdio::null()).spawn().unwrap();
+    let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
+    let target = GiveTarget::Org("a".into());
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut unexpected = Vec::new();
+    for _ in 0..2_000 {
+        let kind = match give(&open(), &target, Owner::Router, &direct_ids()) {
+            Ok(_) => "given".to_string(),
+            Err(PrivError::Code(Code::BadPath)) => "bad_path".to_string(),
+            Err(other) => {
+                unexpected.push(format!("{other:?}"));
+                "other".to_string()
+            }
+        };
+        *counts.entry(kind).or_default() += 1;
+    }
+    let running = swapper.try_wait().unwrap().is_none();
+    swapper.kill().unwrap();
+    swapper.wait().unwrap();
+    println!("the gives during the swap: {counts:?}");
+    assert!(running, "the swapper ran through all the gives: {counts:?}");
+    assert!(unexpected.is_empty(), "{counts:?}: {unexpected:?}");
+    assert_eq!(ctime(&other.join("y")), before, "no entry of orgs/b changed");
 }
 
 /// Checklist C16: the longest socket path of a shard below the root must fit `sun_path`; a root that is too long is a
