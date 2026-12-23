@@ -931,8 +931,8 @@ fn other_users_row(id: &Value) -> Value {
 }
 
 /// The core `users` rules let a user read the own row and its `role` by `user.id`. A member and an admin must both
-/// complete `hello` and read their own `users` row whole with the stored role, and each other row with `id` and `name`
-/// only (the test server has no manager roles).
+/// complete `hello` and read their own `users` row whole with the stored role, and each other row with `id`, `name` and
+/// `deleted` only (the test server has no manager roles).
 #[tokio::test]
 async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
     let server = serve().await;
@@ -952,7 +952,7 @@ async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
 }
 
 #[tokio::test]
-async fn a_sub_to_users_that_names_another_user_gives_the_id_and_name_only() {
+async fn a_sub_to_users_that_names_another_user_gives_the_id_name_and_deleted_only() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let filter = json!({"id": {"_eq": test_id("bob")}});
