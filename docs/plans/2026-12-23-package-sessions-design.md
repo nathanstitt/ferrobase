@@ -157,6 +157,26 @@ for the controller are (Q).
 - Required tests: a foreign `Origin` cannot start a browser session (R16); a package session has `proved_at` 0 and
   each step-up route refuses it.
 
+## TinyCld points, controller rulings (2026-12-23)
+
+- T1 (changes R18). One seeded demo user takes every demo visitor. The per-target limit (10 per 15 min) applies only
+  to an email-proof start. A no-proof start of a `demo_package` target counts only in class K by address, plus an
+  optional grant ceiling `demo: { maxStartsPerHour?: number }` (default none). So the grant shape is
+  `sessions: { start, create?, demo?: true | { maxStartsPerHour?: number } }`.
+- T2 (changes R2, adds R21). A package session sees only its own row in R9 (no other devices, addresses, user agents)
+  and cannot end another session (R5, R10 are refused already by R2). **R21:** an operator setting
+  `auth.packageSessions.maxPerUser` (default 1000) caps the live package sessions of one (user, package); a start
+  over the cap ends the oldest (by `created_at`, reason `replaced`) in the same transaction. README states the cap,
+  `ttlMs` and the idle end.
+- T3 (changes R4, R10, overrides Q6). `users.demo_package` is a built-in field of `users` with the field read rule
+  "the user, or a manager" (as `role`), readable by server code. Rules get `session.kind`, `session.package` and
+  `session.reason` now: `{"_session": "package"}` and `{"_session": "reason"}`, text, null for a session that is not
+  of kind `package`; no ordering (as the other session values).
+- T4. The code mail (R8) takes `mail: { subject, text, html? }`; `text` and `html` (when given) each hold `{code}`.
+- T5 (adds to R18). The proof-code mails count in class K by the normal-form email: at most 5 per 15 minutes per
+  email (`throttle.packageCodesPerEmail` 5 in `windowMinutes`), and by address with the other class K hits. Over the
+  limit: `rate_limited` before any mail. The app mail limit `mail.sendsPerMinute` also applies.
+
 ## Open questions for the controller (answered above)
 
 - Q1 (security). R8: must the server mail an email-proof code itself (code never in JS)? Recommended yes.
