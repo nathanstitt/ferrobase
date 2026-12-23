@@ -576,6 +576,52 @@ async fn a_folder_target_takes_the_platform_and_index_files() {
     }
 }
 
+/// Task 8b, item 2: a `null` key keeps its subpath private. An import that matches it is `package_export_missing`, with
+/// the text of a path that the map does not export; a sibling path of the wider pattern builds.
+#[tokio::test]
+async fn a_null_target_keeps_a_subpath_private() {
+    let private = json!({"./client/*": "./client/*", "./client/internal/*": null, "./shared/*": "./shared/*"});
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/client/internal/x.ts", "export default 'MARKER_INTERNAL'\n");
+        write(root, "packages/notes/client/ok.ts", "export default 'MARKER_OK'\n");
+        let (client, imports) = peers(root, private.clone(), &route_of(&[("ok", "@t/notes/client/ok")]));
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_OK") && !text.contains("MARKER_INTERNAL"), "{mode:?}");
+
+        let route = route_of(&[("x", "@t/notes/client/internal/x")]);
+        let (client, imports) = peers(root, private.clone(), &route);
+        let errors = refused_with(mode, root, client.clone(), imports, "MARKER_INTERNAL").await;
+        assert_first(mode, &errors, "package_export_missing", &["packages/extra/routes/index.tsx", "@t/notes/client/internal/x"]);
+        let (_, unexported) = peers(root, json!({"./shared/*": "./shared/*"}), &route);
+        let baseline = refused_with(mode, root, client, unexported, "MARKER_INTERNAL").await;
+        assert_eq!(errors[0].message, baseline[0].message, "{mode:?}: a null key and a missing key give one text");
+    }
+}
+
+/// Task 8b, item 2: a self-import by the package's own npm name still reads a file under a `null` key: the rule of own
+/// files reads no `exports`.
+#[tokio::test]
+async fn a_self_import_reads_a_file_under_a_null_key() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/core/package.json", "{\"name\": \"@t/core\"}\n");
+        write(root, "packages/core/client/internal/x.ts", "export default 'MARKER_OWN_INTERNAL'\n");
+        write(
+            root,
+            "packages/core/routes/index.tsx",
+            "import x from '@t/core/client/internal/x'\nexport default function Index() { return x }\n",
+        );
+        let exports = json!({"./client/*": "./client/*", "./client/internal/*": null});
+        let map = vec![importing(root, "core", "@t/core", exports, &[], &[], &[])];
+        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let text = built_with(mode, root, vec![package(root, "core", false, &[])], imports).await;
+        assert!(text.contains("MARKER_OWN_INTERNAL"), "{mode:?}");
+    }
+}
+
 /// Ruling 3: a target with a source extension names that file, not another file of the stem.
 #[tokio::test]
 async fn a_target_with_an_extension_names_that_file() {

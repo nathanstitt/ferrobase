@@ -14,7 +14,8 @@ const MAX_NESTING: usize = 4;
 const MAX_PATH: usize = 1024;
 
 /// The public entries of a package: each key (`.` or `./…`) with its targets after the conditions, in the order that
-/// the build tries them. A key that gives no target is not here.
+/// the build tries them. A key that gives no target (`null`) has an empty list: it publishes nothing, and it hides the
+/// paths that it matches from a shorter pattern.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageExports {
     /// Each key with its targets, in the order of the map.
@@ -86,9 +87,9 @@ pub fn parse_exports(value: &Value) -> Result<PackageExports, ExportsError> {
         if !key.contains('*') && targets.iter().any(|target| target.contains('*')) {
             return Err(refuse("a target has a * and its key has none".to_string()));
         }
-        if !targets.is_empty() {
-            entries.push((key.to_string(), targets));
-        }
+        // A key with no target (`null`, or only ignored conditions) stays: it still wins the match, so it keeps its
+        // subpaths from a shorter pattern (Node).
+        entries.push((key.to_string(), targets));
     }
     Ok(PackageExports { entries })
 }
@@ -178,13 +179,17 @@ fn collect_targets(value: &Value, depth: usize, out: &mut Vec<String>) -> Result
             }
             Ok(())
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => Err("a target is a string, an array or a conditions object".to_string()),
+        // Node's `null`: no target here. As a key's value it keeps the subpath private; in an array or a conditions
+        // object the build moves on to the next item.
+        Value::Null => Ok(()),
+        Value::Bool(_) | Value::Number(_) => Err("a target is a string, an array, a conditions object or null".to_string()),
     }
 }
 
 /// The substituted targets of `entry` (`"."` or `"./…"`), in order (ruling 3): an exact key first, else the pattern
 /// with the longest text before `*`, then the longest key, then the first in byte order; the capture (at least one
-/// byte, `/` included) replaces the `*` of each target. `None`: no key matches, or a substituted path is refused.
+/// byte, `/` included) replaces the `*` of each target. `None`: no key matches, the key that wins has no target, or a
+/// substituted path is refused.
 pub(crate) fn match_export(exports: &PackageExports, entry: &str) -> Option<Vec<String>> {
     let (targets, capture) = match exports.entries.iter().find(|(key, _)| !key.contains('*') && key == entry) {
         Some((_, targets)) => (targets, ""),
@@ -208,6 +213,10 @@ pub(crate) fn match_export(exports: &PackageExports, entry: &str) -> Option<Vec<
             (targets, capture)
         }
     };
+    // The key that wins has no target (`null`): the path is private, as a path that no key matches.
+    if targets.is_empty() {
+        return None;
+    }
     let mut out = Vec::with_capacity(targets.len());
     for target in targets {
         let path = target.replacen('*', capture, 1);
@@ -257,7 +266,8 @@ mod tests {
         );
         assert_eq!(entries(&json!({"./x": {"default": "./b.ts", "import": "./a.ts"}})), [pair("./x", &["./a.ts", "./b.ts"])]);
         assert_eq!(entries(&json!({"./x": {"import": {"default": "./a.ts"}}})), [pair("./x", &["./a.ts"])]);
-        assert_eq!(entries(&json!({"./t": {"types": "./t.d.ts"}})), Vec::<(String, Vec<String>)>::new());
+        // A key with no target stays in the map: it publishes nothing and hides its subpaths from a shorter pattern.
+        assert_eq!(entries(&json!({"./t": {"types": "./t.d.ts"}})), [pair("./t", &[])]);
         assert_eq!(entries(&json!({"./old/*": "./legacy.ts"})), [pair("./old/*", &["./legacy.ts"])]);
         // Four levels are read; the positive control of the nesting refusal below.
         assert_eq!(entries(&json!({"./n": {"import": {"import": {"import": {"default": "./n.ts"}}}}})), [pair("./n", &["./n.ts"])]);
@@ -307,7 +317,7 @@ mod tests {
         let long_key = format!("./{}", "k".repeat(254));
         refused(json!({ long_key.clone(): "./k.ts" }), Some(long_key.as_str()));
         refused(json!({"./a": 1}), Some("./a"));
-        refused(json!({"./a": null}), Some("./a"));
+        refused(json!({"./a": [true]}), Some("./a"));
         refused(json!({".": "./a.ts", "import": "./b.ts"}), Some("import"));
         refused(json!(null), None);
     }
@@ -336,6 +346,28 @@ mod tests {
         let root = map(json!("./index.ts"));
         assert_eq!(found(&root, "."), Some(vec!["./index.ts".to_string()]));
         assert_eq!(found(&ui, "."), None);
+    }
+
+    /// Task 8b, item 2: a `null` target keeps its subpath private (Node). The more specific key wins as for any key, in
+    /// both orders of the map; a `null` in an array or a conditions object is no target for that item.
+    #[test]
+    fn a_null_target_keeps_its_subpath_private() {
+        let forward = json!({"./client/*": "./client/*", "./client/internal/*": null});
+        let reverse = json!({"./client/internal/*": null, "./client/*": "./client/*"});
+        for value in [forward, reverse] {
+            let exports = map(value.clone());
+            assert_eq!(found(&exports, "./client/internal/x"), None, "{value}");
+            assert_eq!(found(&exports, "./client/internal/a/b"), None, "{value}");
+            assert_eq!(found(&exports, "./client/ok"), Some(vec!["./client/ok".to_string()]), "{value}");
+        }
+        let exact = map(json!({"./ui/*": "./ui/*", "./ui/secret": null}));
+        assert_eq!(found(&exact, "./ui/secret"), None);
+        assert_eq!(found(&exact, "./ui/secrets"), Some(vec!["./ui/secrets".to_string()]));
+        assert_eq!(entries(&json!({"./a": [null, "./a.ts"]})), [pair("./a", &["./a.ts"])]);
+        assert_eq!(entries(&json!({"./a": {"import": null, "default": "./b.ts"}})), [pair("./a", &["./b.ts"])]);
+        assert_eq!(entries(&json!({"./a": null})), [pair("./a", &[])]);
+        let none = map(json!({"./*": "./*", "./a": {"import": null}}));
+        assert_eq!(found(&none, "./a"), None);
     }
 
     #[test]

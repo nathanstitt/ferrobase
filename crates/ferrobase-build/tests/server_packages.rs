@@ -592,6 +592,32 @@ async fn a_folder_target_gives_an_index_file_to_a_server_file() {
     assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
 }
 
+/// Task 8b, item 2: on the server too, a `null` key keeps its subpath private, and a sibling path of the wider pattern
+/// builds.
+#[tokio::test]
+async fn a_null_target_keeps_a_subpath_private_on_the_server() {
+    for (specifier, private) in [("@t/a/client/ok", false), ("@t/a/client/internal/x", true)] {
+        let by_name = uses_norm(specifier);
+        let dir = app(&[
+            ("packages/a/client/ok.ts", NORM),
+            ("packages/a/client/internal/x.ts", NORM),
+            ("packages/b/server/index.ts", &by_name),
+        ]);
+        let mut a = map_package(dir.path(), "a", &[], &[]);
+        a.exports = parse_exports(&serde_json::json!({"./client/*": "./client/*", "./client/internal/*": null})).unwrap();
+        let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new()).unwrap();
+        if private {
+            let error = refused_imports(dir.path(), &["b"], &imports).await;
+            assert_eq!(error.code(), "package_export_missing", "{error}");
+            let message = error.to_string();
+            assert!(message.contains("packages/b/server/index.ts") && message.contains(specifier), "{message}");
+        } else {
+            let bundle = built_imports(dir.path(), &["b"], &imports).await;
+            assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"));
+        }
+    }
+}
+
 /// Review Focus 2: an entry that re-exports a private file whose closure reaches `ferrobase:server` is not pure.
 #[tokio::test]
 async fn an_entry_that_reaches_the_instance_is_not_pure() {
