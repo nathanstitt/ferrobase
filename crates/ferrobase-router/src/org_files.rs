@@ -327,7 +327,8 @@ impl OrgFiles {
         Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings, &values), env })
     }
 
-    /// The hash of the org files of `row`, with no write: the start compares it with the hash of the build of the org.
+    /// The hash of the org files of `row`, with no write. The open compares the stamp of this hash (with the hash of the
+    /// binary) with the stamp of the build of the org (R-11-1).
     ///
     /// # Errors
     ///

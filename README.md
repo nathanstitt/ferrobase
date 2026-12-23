@@ -5285,7 +5285,7 @@ The process umask is 077 from the start. The router has two modes:
 - **`Direct`** (no `shards.uidBase`): each shard, build and package job runs with the uid of the router. Each directory is 0700 and each file 0600 of the router's uid. The router makes the missing directories. At start the router logs one `warn` line, `per_shard_uids_off`.
 - **`Helper`** (with `shards.uidBase`, Linux only): each shard and each job runs with a uid of its own, and the root helper does each step that needs root. The helper makes `<root>`, `helper/` and `builds/` (0711 of root), `control/` (0700 of the router's uid), and `orgs/`, `run/` and `shards/` (0711 of the router's uid: others can pass but not list). Each `orgs/<slug>/` and `shards/<name>/` is 0700 and belongs to the uid that uses it at that time. A `run/<shard>/<generation>/` of a live shard belongs to the shard's uid, with the mode 2710 and the router's group.
 
-The start refuses a link, another owner or another mode at each of these paths. `router.toml` and `operator.env` are 0600 of the router's uid. The longest socket path, `<root>/run/<shard>/<generation>/config.sock`, must fit the platform (107 bytes on Linux, 103 on macOS), so the root can have at most 44 bytes on Linux and 40 on macOS. A longer root is a start error.
+The start refuses a link, another owner or another mode at each of these paths. `router.toml` is 0600 of the router's uid; `operator.env` is 0600 or 0400 of the router's uid. The longest socket path, `<root>/run/<shard>/<generation>/config.sock`, must fit the platform (107 bytes on Linux, 103 on macOS), so the root can have at most 44 bytes on Linux and 40 on macOS. A longer root is a start error.
 
 ### `router.toml`
 
@@ -5322,7 +5322,7 @@ uidRange = 64
 concurrency = 2
 ```
 
-A key that the file does not know is a start error. A parse error names the line, not its text.
+A key that the file does not know is a start error. A parse error names the line, not its text. But a value of the wrong type (for example a text where a number must be) can be in the text of the error. Thus do not put a secret into `router.toml`: secrets go into `operator.env`.
 
 `[router]`:
 
@@ -5427,7 +5427,7 @@ sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
 | `org events <slug>` | The events of the org: the changes of the admin ops (for example `suspended`, `hidden`, `plan`); `open`, `close`, `park` and `crash`; `operation_started` and `operation_ended` of a package operation (`{"id","op","state"}`); and `refused` with the reason of a refused open (for example `operation`, `no_build`, `back_off`, `shard_refused`). A `refused` row comes once for a reason until the org opens again. |
 | `shard list` | The shards: for each one its `name`, its key (`app` and the `binary` SHA-256), `generation`, `pid`, `slot` (`Helper` mode), `shared`, `cap`, `orgs`, `full` (it holds `cap` orgs, or it answered that it is full) and `ending` (it ended or stops; no org goes there). |
 
-A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and a request has 30 s.
+A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
 
 ### Create an org
 
@@ -5494,7 +5494,7 @@ The org is offline for the operation:
 
 When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the operation is open, a new operation of the org gets `operation_open` (409).
 
-A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of the org files of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`.
+A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of `operator.env` and of `control/orgs/<slug>.env` (with its quotes removed, as the core reads it; an empty value is not replaced), each value of the plan's `set` of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`. Thus a short env value (for example `1`) is replaced at each place where it occurs in that text.
 
 ### Per-shard uids
 
