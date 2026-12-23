@@ -72,6 +72,9 @@ pub struct EngineCounts {
     /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
     #[cfg(feature = "test-support")]
     interrupt_polls: AtomicU64,
+    /// The reads of the thread CPU clock in the interrupt handlers (see [`EngineCounts::interrupt_cpu_reads`]).
+    #[cfg(feature = "test-support")]
+    interrupt_cpu_reads: AtomicU64,
 }
 
 impl EngineCounts {
@@ -85,7 +88,18 @@ impl EngineCounts {
             full: tokio::sync::Notify::new(),
             #[cfg(feature = "test-support")]
             interrupt_polls: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            interrupt_cpu_reads: AtomicU64::new(0),
         })
+    }
+
+    /// The reads of the thread CPU clock that the interrupt handlers of the runtimes of this start made, so far (feature
+    /// `test-support`). The handler reads the clock only when the wall time since its last read reaches the rest of the
+    /// CPU budget (ruling 8 of the plan of hook limits that count CPU time), so a short hook makes no read.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn interrupt_cpu_reads(&self) -> u64 {
+        self.interrupt_cpu_reads.load(Ordering::SeqCst)
     }
 
     /// The calls of the interrupt handlers of the runtimes of this start, so far (feature `test-support`). The engine
@@ -195,8 +209,9 @@ pub(crate) enum Message {
     Stop,
     /// Starts a call.
     Begin(Begun),
-    /// The answer to a request of a call.
-    Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes> },
+    /// The answer to a request of a call, and the CPU time that its serve charges to the chain of the call (ruling 2 of
+    /// the plan of hook limits that count CPU time).
+    Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, charge: Duration },
     /// Ends a call.
     Cut { call: u64 },
     /// Evaluates a script and replies with its value as text, or the text of its error.
@@ -527,6 +542,13 @@ impl Control {
         self.counts.interrupt_polls.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Counts one read of the thread CPU clock in the interrupt handler of a runtime of this thread (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_interrupt_cpu_read(&self) {
+        self.counts.interrupt_cpu_reads.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
     pub(crate) fn halt(&self) -> Option<Fired> {
         if self.stop.load(Ordering::SeqCst) {
@@ -769,7 +791,7 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits, turn_limit } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -777,7 +799,7 @@ impl RuntimeThread {
             state.call_permits.insert(id, permits);
         }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock, turn_limit }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -806,13 +828,35 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn answer_bytes(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Result<(), ThreadGone> {
+        self.answer_charged(call, request, (text, bytes), Duration::ZERO)
+    }
+
+    /// Answers `request` of `call` with `text`, and charges `charge` to the CPU time of the chain of the call: the CPU
+    /// time of the serving thread while it served the request, less what the nested serves in it charged (ruling 2 of
+    /// the plan of hook limits that count CPU time). The thread takes the charge off the CPU budget of the outermost
+    /// call of the chain before the turn of the answer.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn answer_with_charge(&self, call: u64, request: u64, text: String, charge: Duration) -> Result<(), ThreadGone> {
+        self.answer_charged(call, request, (text, None), charge)
+    }
+
+    fn answer_charged(
+        &self,
+        call: u64,
+        request: u64,
+        (text, bytes): (String, Option<::bytes::Bytes>),
+        charge: Duration,
+    ) -> Result<(), ThreadGone> {
         // The text of the request leaves the count of the call, and its answer comes in.
         self.control.answered(call, request);
         let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         if self.control.queue_answer(call, held) {
-            self.message(Message::Answer { call, request, text, bytes })
+            self.message(Message::Answer { call, request, text, bytes, charge })
         } else {
-            self.message(Message::Answer { call, request, text: String::new(), bytes: None })
+            self.message(Message::Answer { call, request, text: String::new(), bytes: None, charge })
         }
     }
 

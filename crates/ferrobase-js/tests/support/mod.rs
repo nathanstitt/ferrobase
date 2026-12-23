@@ -181,6 +181,7 @@ impl Driver {
             input: input.to_string(),
             origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
             deadline,
+            cpu: None,
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
@@ -402,10 +403,12 @@ pub fn run_child(variable: &str, module: &str, name: &str) -> Child {
     }
 }
 
-/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and its deadline (on the pool's timer).
+/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call, its wall end (on the pool's timer) and
+/// its CPU budget (the writer gives a nested call the deadline of its outer call).
 pub struct Nest {
     pub call: HookCall,
     pub deadline: Instant,
+    pub cpu: Option<Duration>,
 }
 
 /// A `TxServer` over a map of rows, which records each request.
@@ -503,7 +506,7 @@ impl TxServer for MemoryTx {
         match request {
             TxRequest::Sql { text, .. } if text == "wait:nest" => {
                 if let Some(nest) = self.nest.take() {
-                    let result = session.call_until(nest.call, self, nest.deadline);
+                    let result = session.call(nest.call, self, HookDeadline { cpu: nest.cpu, wall: nest.deadline }).reply;
                     self.nested.push(result);
                 }
                 TxReply::Done

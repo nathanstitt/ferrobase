@@ -10,6 +10,7 @@ mod engine_kept;
 mod facts_3b;
 mod fetch;
 mod files;
+mod hook_cpu;
 mod job_keys;
 mod jobs;
 mod js_bytes;

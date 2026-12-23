@@ -122,7 +122,7 @@ hooks.before('notes/notes', 'update', () => { __test.mark('nested'); for (;;) {}
     );
     let mut nested = before_at(1, note("n", "x"));
     nested.operation = Some(ferrobase_data::Operation::Update);
-    let tx = MemoryTx::with_nest(Nest { call: nested, deadline: timer.now() + SHORT });
+    let tx = MemoryTx::with_nest(Nest { call: nested, deadline: timer.now() + SHORT, cpu: None });
     // The outer deadline does not come on the held timer: the outer call ends at once after the nested one, or at its
     // hang guard. The nested loop runs: the timer moves past the nested deadline only.
     let running = call_on_thread(lease(&pool), before_create(note("n", "x")), tx, far());

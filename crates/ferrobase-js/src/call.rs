@@ -119,6 +119,11 @@ pub struct CallStart {
     pub origin: Origin,
     /// The end of the call, on the clock of the thread's `HookTimer`.
     pub deadline: Instant,
+    /// The CPU budget of the call (a hook call of a lease), on the thread CPU clock of the thread's `HookTimer`: the CPU
+    /// time of the turns of the call and of its nested calls, and the charges that come with its answers. A nested call
+    /// shares the budget of the outermost call of its chain, and its own is not read. `None`: no CPU budget (a call of
+    /// a shared thread, a data step). A call with a budget sends `CallEvent::Used` just before its end.
+    pub cpu: Option<Duration>,
     /// The channel of the events of the call.
     pub events: EventSink,
     /// The `tracing` context of the caller, in the span of the call: the thread enters it at each turn of the call
@@ -146,6 +151,7 @@ impl std::fmt::Debug for CallStart {
             .field("target", &self.target)
             .field("origin", &self.origin)
             .field("deadline", &self.deadline)
+            .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
             .finish_non_exhaustive()
     }
@@ -201,6 +207,13 @@ pub enum CallEvent {
         /// package of the registration of its target).
         package: Option<ferrobase_data::PackageName>,
     },
+    /// The CPU time that the call used: the CPU time of the runtime thread in the turns of the call and of its nested
+    /// calls, and the charges that came with the answers to their requests. Sent just before `Ended`, only for a call
+    /// with a CPU budget (`CallStart::cpu`).
+    Used {
+        /// The CPU time.
+        cpu: Duration,
+    },
     /// The last event of the call.
     Ended(CallEnd),
 }
@@ -249,6 +262,8 @@ pub enum CallEnd {
 pub enum TimeoutOf {
     /// The deadline of the call, or a cut.
     Call,
+    /// The CPU budget of the call (`CallStart::cpu`): the one of the outermost call of its chain.
+    Cpu,
     /// The turn limit of a shared thread.
     Turn,
     /// The load limit of the runtime of the call.
@@ -274,6 +289,7 @@ pub(crate) struct Begun {
     pub(crate) target: CallTarget,
     pub(crate) input: String,
     pub(crate) deadline: Instant,
+    pub(crate) cpu: Option<Duration>,
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,

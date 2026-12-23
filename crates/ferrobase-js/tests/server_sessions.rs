@@ -420,7 +420,7 @@ hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} 
         other => panic!("no server session: {:?}", other.map(|lease| lease.is_some())),
     };
     let limit = Duration::from_millis(30);
-    let nest = support::Nest { call: support::before_at(1, note("inner", "x")), deadline: timer.now() + limit };
+    let nest = support::Nest { call: support::before_at(1, note("inner", "x")), deadline: timer.now() + limit, cpu: None };
     let running = support::call_on_thread(session, before_create(note("outer", "x")), MemoryTx::with_nest(nest), far());
     // The inner hook loops: the timer moves past its deadline only.
     support::seen(&pool, "mark:inner");

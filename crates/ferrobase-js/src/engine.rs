@@ -49,6 +49,8 @@ const NEVER_RESOLVES: &str = "the entry module awaits a promise that nothing res
 pub(crate) enum Fired {
     /// The deadline of the call (on a write runtime: of the call or of a parent).
     Call,
+    /// The CPU budget of the outermost call of the chain of the call.
+    Cpu,
     /// The turn limit of a shared thread.
     Turn,
     /// The load limit.
@@ -72,6 +74,59 @@ struct Ends {
     real_clock: bool,
     /// What stopped the JS since the last `take_fired`. The handler stops each later poll too.
     fired: Option<Fired>,
+    /// The end on the thread CPU clock, with the cheap check of the handler (ruling 8 of the plan of hook limits that
+    /// count CPU time).
+    cpu: Option<CpuEnd>,
+}
+
+/// An end on the thread CPU clock of the `HookTimer` of a runtime thread, read by the interrupt handler with a cheap
+/// check: CPU time cannot pass wall time on one thread, so the end cannot be past while the wall time since the last
+/// read of the CPU clock is less than the rest from that read to the end. The handler reads the CPU clock only when
+/// that wall time reaches the rest; a short turn reads it only at its edges, which the engine does.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CpuEnd {
+    /// The end, on the thread CPU clock of the timer (when `wall_counted`: the rest at `read_wall`).
+    end: Duration,
+    /// The thread CPU clock at the last read (when `wall_counted`: zero).
+    read_cpu: Duration,
+    /// The clock of the ends (the timer's, or the real clock with `Ends::real_clock`) at the last read.
+    read_wall: Instant,
+    /// True when the CPU clock could not be read at the arm: the end counts wall time from `read_wall` (fail closed).
+    wall_counted: bool,
+    /// What the end stops the JS with.
+    fires: Fired,
+}
+
+impl CpuEnd {
+    /// The end `rest` from now on the CPU clock: `read` is the thread CPU clock now (`None`: it could not be read, and
+    /// the end counts wall time) and `now` the clock of the ends now.
+    pub(crate) fn after(rest: Duration, read: Option<Duration>, now: Instant, fires: Fired) -> CpuEnd {
+        match read {
+            Some(read) => CpuEnd { end: read.saturating_add(rest), read_cpu: read, read_wall: now, wall_counted: false, fires },
+            None => CpuEnd { end: rest, read_cpu: Duration::ZERO, read_wall: now, wall_counted: true, fires },
+        }
+    }
+
+    /// True when the end is past at `now` on the clock of the ends. `read` reads the thread CPU clock; it is called only
+    /// when the wall time since the last read reaches the rest. A read that is not past becomes the last read. A read
+    /// that fails counts the wall time, which reached the rest (fail closed).
+    fn past(&mut self, now: Instant, read: impl FnOnce() -> Option<Duration>) -> bool {
+        let rest = self.end.saturating_sub(self.read_cpu);
+        if now.saturating_duration_since(self.read_wall) < rest {
+            return false;
+        }
+        if self.wall_counted {
+            return true;
+        }
+        match read() {
+            Some(cpu) if cpu < self.end => {
+                self.read_cpu = cpu;
+                self.read_wall = now;
+                false
+            }
+            Some(_) | None => true,
+        }
+    }
 }
 
 impl Ends {
@@ -95,7 +150,8 @@ impl Ends {
 }
 
 /// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
-/// or when one end of the runtime is past. It reads only the ends of its own runtime.
+/// or when one end of the runtime is past. It reads only the ends of its own runtime, and the CPU clock of its own
+/// thread, only through the cheap check of [`CpuEnd`].
 fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
     #[cfg(feature = "test-support")]
     control.note_interrupt_poll();
@@ -107,11 +163,23 @@ fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bo
         ends.fired = Some(halt);
         return true;
     }
-    if ends.earliest().is_none() {
+    if ends.earliest().is_none() && ends.cpu.is_none() {
         return false;
     }
     let now = if ends.real_clock { Instant::now() } else { timer.now() };
     ends.fired = ends.past(now);
+    if ends.fired.is_none()
+        && let Some(cpu) = ends.cpu.as_mut()
+    {
+        let read = || {
+            #[cfg(feature = "test-support")]
+            control.note_interrupt_cpu_read();
+            timer.thread_cpu()
+        };
+        if cpu.past(now, read) {
+            ends.fired = Some(cpu.fires);
+        }
+    }
     ends.fired.is_some()
 }
 
@@ -216,7 +284,12 @@ impl Unit {
 
     /// Sets the ends of the next JS of this runtime.
     fn arm(&self, call: Option<Instant>, turn: Option<Instant>, load: Option<Instant>, real_clock: bool) {
-        *self.ends() = Ends { call, turn, load, real_clock, fired: None };
+        *self.ends() = Ends { call, turn, load, real_clock, fired: None, cpu: None };
+    }
+
+    /// Sets the end on the thread CPU clock of the next JS of this runtime, after `arm`.
+    fn arm_cpu(&self, cpu: Option<CpuEnd>) {
+        self.ends().cpu = cpu;
     }
 
     /// What stopped the JS since the last arm, and no end after it.
@@ -643,6 +716,43 @@ struct Call {
     budget: Budget,
     /// The first error of a job of the call.
     job_error: Option<CallEnd>,
+    /// Where the CPU time of the call counts from: the clocks at its first turn, after a reload of the runtime (ruling
+    /// 12 of the plan of hook limits that count CPU time). `None` before its first turn, and on a shared thread.
+    meter: Option<Meter>,
+    /// The charges of the answers to the requests of the call and of its nested calls (ruling 2).
+    charged: Duration,
+}
+
+/// The clocks of the timer of a write thread at the first turn of a call: its thread CPU clock (`None`: it could not be
+/// read, and the call counts wall time) and the clock of the ends.
+#[derive(Debug, Clone, Copy)]
+struct Meter {
+    cpu: Option<Duration>,
+    wall: Instant,
+}
+
+impl Call {
+    fn new(begun: Begun) -> Call {
+        Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
+    }
+
+    /// The CPU time that the call used, with the thread CPU clock `read` and the clock of the ends `now` of now: the CPU
+    /// time of the runtime thread since its first turn (its turns and the turns of its nested calls), and its charges.
+    /// A failed read counts the wall time since the first turn (fail closed).
+    fn used(&self, read: Option<Duration>, now: Instant) -> Duration {
+        let ran = match (self.meter, read) {
+            (None, _) => Duration::ZERO,
+            (Some(Meter { cpu: Some(start), .. }), Some(read)) => read.saturating_sub(start),
+            (Some(Meter { wall, .. }), _) => now.saturating_duration_since(wall),
+        };
+        ran.saturating_add(self.charged)
+    }
+
+    /// The rest of the CPU budget of the call (`CallStart::cpu`) at `read` and `now` (as for `used`); `None` with no
+    /// budget. Only the rest of the outermost call of a chain is read: a nested call shares it (ruling 8).
+    fn rest(&self, read: Option<Duration>, now: Instant) -> Option<Duration> {
+        self.begun.cpu.map(|budget| budget.saturating_sub(self.used(read, now)))
+    }
 }
 
 /// Go on, or stop the thread.
@@ -711,7 +821,9 @@ impl Engine {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
             // Each turn of a call runs in the `TraceContext` of the call (spec 12.2, item 4).
-            Message::Answer { call, request, text, bytes } => self.trace_of(call).instrument(self.answer(call, request, text, bytes)).await,
+            Message::Answer { call, request, text, bytes, charge } => {
+                self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
+            }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
@@ -814,7 +926,8 @@ impl Engine {
             unit.state.reset_rejections();
         }
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
-        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        // The CPU time of the call counts from its first turn, after the reload above (ruling 12).
+        self.calls.insert(id, Call::new(begun));
         self.turn(id, action).await
     }
 
@@ -826,7 +939,7 @@ impl Engine {
         if let Some(unit) = &idle {
             unit.state.reset_rejections();
         }
-        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        self.calls.insert(id, Call::new(begun));
         let unit = match idle {
             Some(unit) => unit,
             None => match self.load_call(id).await {
@@ -875,6 +988,7 @@ impl Engine {
             (Some(Fired::Stop), _) => None,
             (Some(Fired::Memory), _) => Some(CallEnd::OutOfMemory),
             (Some(Fired::Call | Fired::Cut), _) => Some(CallEnd::Timeout(TimeoutOf::Call)),
+            (Some(Fired::Cpu), _) => Some(CallEnd::Timeout(TimeoutOf::Cpu)),
             (Some(Fired::Load | Fired::Turn), _) | (None, Err(LoadError::Timeout(_))) => Some(CallEnd::Timeout(TimeoutOf::Load)),
             (None, Err(LoadError::MemoryLimit { .. })) => Some(CallEnd::OutOfMemory),
             (None, Err(error)) => Some(self.call_load_failed(id, &error)),
@@ -1032,10 +1146,26 @@ impl Engine {
             RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(call_turn_limit.unwrap_or(turn_limit)),
             RuntimeKind::Write => None,
         };
+        // A write runtime counts the CPU time of its turns and checks the ends at the edges of each turn (ruling 8), so
+        // that a call that only makes requests ends too.
+        let counted = self.start.kind == RuntimeKind::Write;
+        let timer = self.start.timer.clone();
+        let (turn_wall, turn_cpu) = if counted { (timer.now(), timer.thread_cpu()) } else { (deadline, None) };
+        if counted
+            && let Some(call) = self.calls.get_mut(&id)
+            && call.meter.is_none()
+        {
+            call.meter = Some(Meter { cpu: turn_cpu, wall: turn_wall });
+        }
+        let rest = self.calls.get(&top).and_then(|call| call.rest(turn_cpu, turn_wall));
+        if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
+            return self.finish(id, CallEnd::Timeout(of)).await;
+        }
         let Some(unit) = self.unit_of(id) else {
             return Flow::Go;
         };
         unit.arm(Some(deadline), turn_end, None, false);
+        unit.arm_cpu(rest.filter(|_| counted).map(|rest| CpuEnd::after(rest, turn_cpu, turn_wall, Fired::Cpu)));
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
@@ -1075,6 +1205,17 @@ impl Engine {
         if let Some(call) = self.calls.get_mut(&top) {
             call.budget = budget;
         }
+        if counted {
+            // The end of the turn, before its requests go out: a call that used its CPU budget in a turn that did not
+            // poll the interrupt past it ends at its budget, also when it settled (ruling 8).
+            let now = timer.now();
+            let rest = self.calls.get(&top).and_then(|call| call.rest(timer.thread_cpu(), now));
+            if fired.is_none()
+                && let Some(of) = past_end(rest, deadline, now)
+            {
+                return self.finish(id, CallEnd::Timeout(of)).await;
+            }
+        }
         if let Some(fired) = fired {
             let of = match fired {
                 Fired::Stop => return Flow::Stop,
@@ -1082,6 +1223,7 @@ impl Engine {
                 Fired::Memory => return self.finish(id, CallEnd::OutOfMemory).await,
                 Fired::Turn => TimeoutOf::Turn,
                 Fired::Load => TimeoutOf::Load,
+                Fired::Cpu => TimeoutOf::Cpu,
                 Fired::Call | Fired::Cut => TimeoutOf::Call,
             };
             // On a write runtime this ends each other call of the runtime too (`finish`).
@@ -1134,15 +1276,31 @@ impl Engine {
     /// end makes the runtime again before any JS runs on it (spec 7.3).
     async fn finish(&mut self, id: u64, end: CallEnd) -> Flow {
         let ends_all = self.start.kind == RuntimeKind::Write && recreation_reason(&end).is_some() && self.calls.contains_key(&id);
+        // The CPU budget is the one of the outermost call, which the chain shares: at its end each call of the chain
+        // used it up.
+        let of = if end == CallEnd::Timeout(TimeoutOf::Cpu) { TimeoutOf::Cpu } else { TimeoutOf::Call };
         let flow = self.finish_one(id, end).await;
         if ends_all {
             let mut others: Vec<u64> = self.calls.keys().copied().collect();
             others.sort_unstable_by(|left, right| right.cmp(left));
             for other in others {
-                self.finish_one(other, CallEnd::Timeout(TimeoutOf::Call)).await;
+                self.finish_one(other, CallEnd::Timeout(of)).await;
             }
         }
         flow
+    }
+
+    /// Charges `charge` of CPU time (the serve of a request of the call `id`) to each call of the chain of `id`: so it
+    /// leaves the rest of the budget of the outermost call too.
+    fn charge(&mut self, id: u64, charge: Duration) {
+        if charge.is_zero() || !self.calls.contains_key(&id) {
+            return;
+        }
+        for call in self.chain(id) {
+            if let Some(call) = self.calls.get_mut(&call) {
+                call.charged = call.charged.saturating_add(charge);
+            }
+        }
     }
 
     /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
@@ -1161,6 +1319,8 @@ impl Engine {
         if matches!(end, CallEnd::Floating(_)) {
             tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
         }
+        let timer = &self.start.timer;
+        let used = call.begun.cpu.map(|_| call.used(timer.thread_cpu(), timer.now()));
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
@@ -1191,6 +1351,9 @@ impl Engine {
                 }
             }
         }
+        if let Some(cpu) = used {
+            self.control.send(id, CallEvent::Used { cpu });
+        }
         self.control.end(id, end);
         if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() && !self.control.stopping() {
             // The next call finds the runtime ready; a load that fails is tried again at the next call.
@@ -1211,8 +1374,11 @@ impl Engine {
 
     /// The answer to a request: its promise is resolved in the runtime of its call, in a turn of the call. An answer
     /// for a call that ended, or for a request that is not open, is dropped.
-    async fn answer(&mut self, id: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Flow {
+    /// The `charge` (the CPU time of the serve) counts for the chain of the call before the turn, whose start checks the
+    /// rest of the budget.
+    async fn answer(&mut self, id: u64, request: u64, (text, bytes): (String, Option<::bytes::Bytes>), charge: Duration) -> Flow {
         self.control.took_answer(id, text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len)));
+        self.charge(id, charge);
         // The answers of the call went over its memory limit while they waited (the M5 ruling): it ends `OutOfMemory`,
         // and its other answers are dropped.
         if self.control.is_over(id) && self.calls.contains_key(&id) {
@@ -1278,6 +1444,15 @@ impl Engine {
         }
         self.control.drop_all_permits();
     }
+}
+
+/// The end of a call on a write runtime that is past at `now` (on the clock of the ends), at an edge of a turn: the CPU
+/// budget when its `rest` is used up, else the deadline of the chain.
+fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
+    if rest.is_some_and(|rest| rest.is_zero()) {
+        return Some(TimeoutOf::Cpu);
+    }
+    (deadline <= now).then_some(TimeoutOf::Call)
 }
 
 /// The name of a kind for the log.
