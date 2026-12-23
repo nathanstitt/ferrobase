@@ -202,7 +202,7 @@ declare module 'ferrobase:server' {
         /**
          * The same full authority, and the rules of full authority; the audit log records each write of it with `userId`
          * as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
-         * fails with `unknown_actor` and rolls back unless `userId` is the id of a user that is not disabled. It has no `as`.
+         * fails with `unknown_actor` and rolls back unless `userId` is the id of an enabled, not-deleted user. It has no `as`.
          */
         withActor(userId: string): Omit<Db, 'as'>
     }
@@ -539,11 +539,39 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
-     * declaration file (interface merging), with the type of the value of a data registry or the function type of a
-     * function registry (`RegistryFunction`). With no such package the interface is empty, and no name is valid.
+     * One entry of the core registry `ferrobase.audit`: a collection of this package that the audit log records. Each
+     * commit that changes a record of the collection writes one row of the core collection `audit`, in the same
+     * transaction, with the old and the new value of each field of `fields` that changed. A user reads the rows of a
+     * record while that user can read the record; a superuser reads all rows.
+     *
+     * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
+     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
+     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
+     * of the collection. A bundle has at most 64 entries, for all its packages together.
      */
-    export interface Registries {}
+    export interface AuditDecl {
+        /** The short name of a collection of this package. */
+        readonly collection: string
+        /** The fields to record: at least 1, at most 64. */
+        readonly fields: readonly string[]
+        /**
+         * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
+         * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
+         * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
+         * only a superuser reads the rows of a deleted record.
+         */
+        readonly parent?: string
+    }
+
+    /**
+     * The registries of the server. The core declares `ferrobase.audit`. A Rust package of the server adds each of its
+     * registries as a member, in its own declaration file (interface merging), with the type of the value of a data
+     * registry or the function type of a function registry (`RegistryFunction`).
+     */
+    export interface Registries {
+        /** The audit log of records (`AuditDecl`). */
+        'ferrobase.audit': AuditDecl
+    }
 
     /** The context of a function entry of a registry. */
     export interface RegistryContext {
