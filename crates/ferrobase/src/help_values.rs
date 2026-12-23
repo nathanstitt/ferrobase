@@ -17,14 +17,14 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::Response;
 use axum::routing::get;
 use ferrobase_auth::http::PlainHttpPeers;
-use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::guard::INSECURE_TRANSPORT;
 use ferrobase_build::{ClientPackages, read_help_topics};
 use ferrobase_data::PackageName;
 use ferrobase_js::{PackageConfig, ScopeNeed};
 
 use crate::app::App;
 use crate::files_http::insecure_bearer;
-use crate::routes_http::{RouteCaller, bearer, caller_with, finish, refuse, refused};
+use crate::routes_http::{RouteCaller, bearer, caller_with, finish, refuse, refused, request_client};
 
 /// The path of the route.
 pub const HELP_VALUES_PATH: &str = "/api/packages/help-values";
@@ -150,7 +150,7 @@ async fn answer(State(routes): State<Arc<HelpRoutes>>, ConnectInfo(peer): Connec
 /// the scope `read` (the answer carries data). Only a signed-in user passes.
 async fn admit(routes: &HelpRoutes, parts: &axum::http::request::Parts, peer: IpAddr) -> Result<(), Box<Response>> {
     let headers = &parts.headers;
-    if let Err(refusal) = routes.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = routes.caller.admit(request_client(routes.caller.as_ref(), headers, peer)) {
         return Err(Box::new(refused(&refusal)));
     }
     if insecure_bearer(&routes.plain_http, parts, peer) {

@@ -409,12 +409,13 @@ fn changes_a_resolution(read: &BTreeSet<PathBuf>, path: &Path) -> bool {
 
 /// A name that is never a file of the app's code: a temporary name of an editor ([`is_editor_temporary`]), a hidden
 /// name with no extension (`.env`, `.npmrc`: no import may load it, and `.env*` of the app root is config), or a path
-/// under `node_modules` or `.git`. A dot directory is no reason: production's route walk and the read rule of the web
-/// build read the files in it.
+/// under a directory that no walk enters ([`ferrobase_build::walk::NEVER_WALKED`]: `node_modules`, `.git`,
+/// `.ferrobase`). A dot directory is no reason: production's route walk and the read rule of the web build read the
+/// files in it.
 fn is_ignored(parts: &[&str]) -> bool {
     let name = fold(parts[parts.len() - 1]);
     let hidden = name.starts_with('.') && Path::new(&name).extension().is_none() && !(parts.len() == 1 && name.starts_with(".env"));
-    is_editor_temporary(&name) || hidden || parts.iter().any(|part| matches!(fold(part).as_str(), "node_modules" | ".git" | ".ferrobase"))
+    is_editor_temporary(&name) || hidden || parts.iter().any(|part| ferrobase_build::walk::NEVER_WALKED.contains(&fold(part).as_str()))
 }
 
 /// A file that an editor writes beside the file that it edits:

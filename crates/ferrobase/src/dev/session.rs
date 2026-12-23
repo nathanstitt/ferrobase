@@ -927,8 +927,12 @@ impl DevCallers {
 }
 
 impl routes_http::RouteCaller for DevCallers {
-    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
-        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    fn client_address(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> std::net::IpAddr {
+        self.current().map_or_else(|| peer.to_canonical(), |caller| caller.client_address(peer, forwarded_for))
+    }
+
+    fn admit(&self, client: std::net::IpAddr) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(client))
     }
 
     fn caller<'a>(
@@ -2000,10 +2004,10 @@ impl DevSession {
             .route(
                 "/ws",
                 any({
-                    let hub = shared.hub.clone();
+                    let (hub, callers) = (shared.hub.clone(), shared.callers.clone());
                     move |request: Request| {
-                        let hub = hub.clone();
-                        async move { sync_socket(&hub, request).await }
+                        let (hub, callers) = (hub.clone(), callers.clone());
+                        async move { sync_socket(&hub, callers.as_ref(), request).await }
                     }
                 }),
             )
@@ -2510,6 +2514,8 @@ impl DevSession {
 
     /// One merged batch: steps 1 to 9 of the loop.
     async fn batch(&mut self, waiting: Waiting) {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::hold_batch_on_stdin();
         let started = Instant::now();
         // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
         // it, and the link itself is the change that the re-scan needs.
@@ -3332,6 +3338,9 @@ impl DevSession {
         match event {
             // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
             ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                if let Some(native) = platform.native() {
+                    self.shared.native.stock.said_hello(native, &client);
+                }
                 self.native_client(client, platform, NativeState::Connected, fingerprint);
             }
             ClientEvent::Gone { client, platform, .. } if platform != ClientPlatform::Web => {
@@ -3527,10 +3536,15 @@ impl HubSlot {
     }
 }
 
-/// `/ws`: the sync socket of the backend that runs; 503 while none runs.
-async fn sync_socket(hub: &HubSlot, request: Request) -> Response {
+/// `/ws`: the sync socket of the backend that runs; 503 while none runs. The address of the client is computed one time
+/// here, with the rule of the routes (`callers`); a request with no peer address (no `ConnectInfo`) gives `None`.
+async fn sync_socket(hub: &HubSlot, callers: &DevCallers, request: Request) -> Response {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| routes_http::request_client(callers, request.headers(), peer.ip()));
     match hub.hub().await {
-        Some(hub) => upgrade_on(hub, request).await,
+        Some(hub) => upgrade_on(hub, client, request).await,
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

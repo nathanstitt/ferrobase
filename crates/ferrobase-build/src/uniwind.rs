@@ -549,7 +549,8 @@ async fn bundle(app: &Path, package: &Path, entry_script: &'static str) -> Resul
         format: Some(rolldown::OutputFormat::Iife),
         resolve: Some(rolldown::ResolveOptions {
             alias: Some(vec![("@".to_string(), vec![Some(package.join("src").display().to_string())])]),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
+            // The resolver adds `import` for an import and `require` for a `require()`.
+            condition_names: Some(["default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
             ..Default::default()

@@ -552,7 +552,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 delay_ms,
             }))
         }
-        // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
+        // `kv.get`, `kv.set`, `kv.delete`, `kv.list` and `kv.limit` (ruling 20): the JS half checked the limits, and the data core checks
         // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
         "kv" => Request::Data(TxRequest::Kv(kv_of(&message, package, &name)?)),
         // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
@@ -671,7 +671,7 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }
                     | TxRequest::Enqueue(_)
-                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. })
+                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
@@ -794,7 +794,7 @@ fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<
     }
 }
 
-/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit }`.
+/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit, max, windowMs }`.
 fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<KvOp, DbError> {
     let package = package.as_str().to_string();
     let key = || -> Result<String, DbError> { Ok(text_of(message, "key", name)?.to_string()) };
@@ -817,6 +817,12 @@ fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Res
                 after: optional_text(message, "after", name)?,
                 limit: limit.ok_or_else(|| invalid(name, "a limit is a whole number"))?,
             })
+        }
+        "limit" => {
+            let whole = |field: &str| {
+                message.get(field).and_then(Value::as_i64).ok_or_else(|| invalid(name, &format!("{field} is a whole number")))
+            };
+            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")? })
         }
         _ => Err(invalid(name, "the request names no known kind of KV operation")),
     }
@@ -1767,6 +1773,9 @@ fn kv_answer(answer: &KvAnswer) -> Value {
         KvAnswer::Set(done) => json!({ "set": done }),
         KvAnswer::Deleted(done) => json!({ "deleted": done }),
         KvAnswer::Keys { rows, more } => json!({ "keys": rows, "more": more }),
+        KvAnswer::Limit { allowed, remaining, retry_after_ms } => {
+            json!({ "limit": { "allowed": allowed, "remaining": remaining, "retryAfterMs": retry_after_ms } })
+        }
     }
 }
 

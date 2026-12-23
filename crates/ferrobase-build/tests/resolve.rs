@@ -218,9 +218,10 @@ async fn with_package(name: &str, json: &str, files: &[(&str, &str)]) -> Result<
     try_build(&app_with(&refs)).await
 }
 
-/// The web conditions: `vxrn-web`, `browser`, `module`, `production`, `import` and `default`
+/// The web conditions: `vxrn-web`, `browser`, `module`, `production` and `default`
 /// (`vxrn/src/config/getBaseVitePlugins.ts` gives `vxrn-web` to Vite, whose client conditions are
-/// `module`, `browser` and `production`; the resolver adds `import` and `default`), and never `react-native`.
+/// `module`, `browser` and `production`), and never `react-native`. The resolver adds `import` or `require` by the
+/// kind of the import.
 #[tokio::test]
 async fn the_export_conditions_of_the_web_are_chosen_and_react_native_is_not() {
     let files = [

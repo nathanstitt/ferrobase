@@ -30,9 +30,12 @@ pub(crate) const WEB_EXTENSIONS: &[&str] =
     &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".web.jsx", ".mjs", ".js", ".ts", ".tsx", ".jsx", ".json"];
 
 /// The conditions of a package `exports` map on the web: `vxrn-web` (`vxrn/src/config/getBaseVitePlugins.ts`,
-/// the client environment), Vite's client conditions `module`, `browser` and `production`, and `import`
-/// and `default`. The order in an `exports` map decides, not this list. `react-native` is not in it.
-pub(crate) const WEB_CONDITIONS: &[&str] = &["vxrn-web", "browser", "module", "production", "import", "default"];
+/// the client environment), Vite's client conditions `module`, `browser` and `production`, and `default`.
+/// The order in an `exports` map decides, not this list. `react-native` is not in it.
+/// `import` and `require` are not in the list: the resolver adds `import` for an import statement or an `import()`,
+/// and `require` for a `require()`, as Vite and Metro do. If `import` were in the list, a `require()` of a CommonJS
+/// file would also get the ES module file (`@babel/runtime`'s helpers, G79).
+pub(crate) const WEB_CONDITIONS: &[&str] = &["vxrn-web", "browser", "module", "production", "default"];
 
 /// `main` fields: Vite's client order, with `main` as the last.
 pub(crate) const WEB_MAIN_FIELDS: &[&str] = &["browser", "module", "main"];
