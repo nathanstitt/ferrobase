@@ -774,6 +774,8 @@ impl Threads {
                 continue;
             }
             let Some(thread) = &slot.thread else { continue };
+            // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with
+            // a new thread in the slot, and each path that ends or adds a thread wakes the waiters.
             let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
             if slot.places.saturating_add(kept).saturating_add(weight) > self.places {
                 continue;
