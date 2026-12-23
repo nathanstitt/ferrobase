@@ -897,6 +897,28 @@ async fn b16_a_build_that_another_org_names_is_not_unnamed() {
     assert_eq!(world.build_dirs(), [acme.to_string(), beta.to_string()].into_iter().collect());
 }
 
+/// B6 (A8): the remove of a tree reads a directory in batches of at most `REMOVE_BATCH` names, so a directory with very
+/// many entries takes no more memory than one batch; a directory with more entries than one batch is still removed
+/// whole, with a directory below it.
+#[test]
+fn b6_the_remove_of_a_large_directory_reads_it_in_batches() {
+    let dir = private_dir();
+    let big = dir.path().join("big");
+    std::fs::create_dir(&big).unwrap();
+    for n in 0..fsat::REMOVE_BATCH + 5 {
+        std::fs::write(big.join(format!("f{n}")), b"x").unwrap();
+    }
+    std::fs::create_dir(big.join("sub")).unwrap();
+    std::fs::write(big.join("sub/inner"), b"y").unwrap();
+    let parent = std::os::fd::OwnedFd::from(std::fs::File::open(dir.path()).unwrap());
+    // Each read has its own descriptor: a descriptor that a read used is not at the start of the directory.
+    let open = || fsat::open_dir(&parent, std::ffi::OsStr::new("big")).unwrap();
+    assert_eq!(fsat::names_first(&open(), fsat::REMOVE_BATCH).unwrap().len(), fsat::REMOVE_BATCH, "one batch at most");
+    assert_eq!(fsat::names_first(&open(), usize::MAX).unwrap().len(), fsat::REMOVE_BATCH + 6, "the twin: each name");
+    fsat::remove_tree(&parent, std::ffi::OsStr::new("big")).unwrap();
+    assert!(!big.exists(), "the whole tree is gone");
+}
+
 /// B11 (fix round 1, I1): the hash of a file of a seal reads exactly the size of the lock: a file that gives more bytes
 /// (a process that still appends) or fewer is refused. The twin: the size of the file passes.
 #[test]

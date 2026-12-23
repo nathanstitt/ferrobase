@@ -774,6 +774,42 @@ async fn u6_in_helper_mode_the_reaped_pids_come_from_hello() {
     task.abort();
 }
 
+/// U6 (A7): the reap removes the temp file `<generation>.pid.tmp` that a crash before the rename left in
+/// `run/<shard>/`. The twin: a file of another name stays.
+#[tokio::test]
+async fn u6_the_reap_removes_the_temp_file_of_a_pid_file() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let shard_run = root.join("run").join(LEFTOVER);
+    std::fs::create_dir_all(&shard_run).unwrap();
+    for dir in [root.clone(), root.join("run"), shard_run.clone()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+    }
+    std::fs::write(shard_run.join("7.pid.tmp"), "123").unwrap();
+    std::fs::write(shard_run.join("notes.tmp"), "kept").unwrap();
+    let bin = fake_bin(parent.path(), "ferrobase", "exit 0");
+    let config = HelperConfig::for_test(&root, &bin);
+    let mut events = config.events();
+    let task = ferrobase_spawn::spawn(helper::serve(config, Arc::new(TestClock::at(1_000_000))));
+    tokio::time::timeout(HANG_GUARD, async { while events.recv().await.unwrap() != ferrobase_router::child::RunEvent::Serving {} })
+        .await
+        .expect("the helper serves");
+    let (uid, gid) = own_ids();
+    let fields = HelloFields {
+        uid_base: UID_BASE,
+        uid_range: UID_RANGE,
+        router_uid: uid,
+        router_gid: gid,
+        binary_sha256: sha256_file(&bin).unwrap(),
+        cgroup_root: None,
+    };
+    let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    assert_eq!(Privileged::Helper(client).reap().await.unwrap(), Vec::<u32>::new());
+    assert!(!shard_run.join("7.pid.tmp").exists(), "the temp file of a pid file is gone");
+    assert!(shard_run.join("notes.tmp").exists(), "the twin: another file stays");
+    task.abort();
+}
+
 /// U9: a router that cannot take the lock of the root reaps nothing (the lock comes before the reap): the leftover
 /// shard lives and its pid file stays (the twin: U6, where the lock is free).
 #[tokio::test]

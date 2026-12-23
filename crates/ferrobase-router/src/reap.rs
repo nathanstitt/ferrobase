@@ -30,6 +30,9 @@ use crate::{
 /// The suffix of a pid file.
 pub const PID_SUFFIX: &str = ".pid";
 
+/// The suffix of the temp file of a pid file before its rename (`<generation>.pid.tmp`).
+pub const PID_TMP_SUFFIX: &str = ".pid.tmp";
+
 /// The longest wait of a reap for the end of the processes that it killed. At the bound the start goes on, with one
 /// `error` line.
 pub const REAP_WAIT: Duration = Duration::from_secs(5);
@@ -170,6 +173,14 @@ pub(crate) fn candidates(root: &OwnedFd, ids: &UidMap) -> Vec<Candidate> {
         }
         for name in fsat::names(&shard_dir).unwrap_or_default() {
             let name = fsat::text_of(&name);
+            // A7: the temp file of a pid file that a crash cut before its rename; no router writes one now (the reap
+            // runs before any start of a shard).
+            if name.strip_suffix(PID_TMP_SUFFIX).and_then(parse_generation).is_some() {
+                if let Err(error) = fsat::unlink_at(&shard_dir, OsStr::new(&name)) {
+                    tracing::warn!(shard = %shard, error = %error, "the reap cannot remove the temp file of a pid file");
+                }
+                continue;
+            }
             let Some(generation) = name.strip_suffix(PID_SUFFIX).and_then(parse_generation) else { continue };
             // The pid, then (optional) the start time of the shard.
             let (pid, start) = match fsat::read_at(&shard_dir, OsStr::new(&name), MAX_PID_FILE) {

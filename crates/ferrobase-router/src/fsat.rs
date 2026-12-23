@@ -180,6 +180,32 @@ pub fn names_at_most(fd: &OwnedFd, most: usize) -> io::Result<Option<Vec<CString
     Ok(Some(out))
 }
 
+/// The first names (at most `most`) of the entries of the directory `fd` (not `.` and `..`): the read stops there, so a
+/// directory with very many entries takes no more memory than `most` names (A8).
+///
+/// # Errors
+///
+/// The error of the system.
+pub fn names_first(fd: &OwnedFd, most: usize) -> io::Result<Vec<CString>> {
+    let mut dir = Dir::from_fd(fd.try_clone()?).map_err(io_error)?;
+    let mut out = Vec::new();
+    for entry in dir.iter() {
+        if out.len() >= most {
+            break;
+        }
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            out.push(name.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// The most names that [`remove_tree`] reads from one directory at a time (A8): a tree that a job wrote can have a
+/// directory with very many entries, and the remove runs as root.
+pub const REMOVE_BATCH: usize = 1024;
+
 /// The text of a C string name, for a plan or a log line.
 #[must_use]
 pub fn text_of(name: &CString) -> String {
@@ -344,13 +370,24 @@ fn remove_tree_depth(dir: &OwnedFd, name: &OsStr, depth: usize) -> io::Result<()
     if depth >= MAX_DEPTH {
         return Err(io::Error::other("the tree is deeper than the walk goes"));
     }
-    let child = open_dir(dir, name)?;
-    // A read-only directory of the process's own uid cannot lose its entries; root needs no write bit.
-    let _ = chmod_fd(&child, 0o700);
-    for entry in names(&child)? {
-        remove_tree_depth(&child, os(&entry), depth + 1)?;
+    // A8: the entries go in batches of at most `REMOVE_BATCH` names. Each batch reads the directory again from its start
+    // through a new descriptor (a read of a directory whose entries go has no fixed order), and that descriptor must be
+    // the directory that was checked first.
+    loop {
+        let child = open_dir(dir, name)?;
+        if facts_of(&child)?.id != found.id {
+            return Err(io::Error::other("the directory changed during its remove"));
+        }
+        // A read-only directory of the process's own uid cannot lose its entries; root needs no write bit.
+        let _ = chmod_fd(&child, 0o700);
+        let batch = names_first(&child, REMOVE_BATCH)?;
+        if batch.is_empty() {
+            break;
+        }
+        for entry in batch {
+            remove_tree_depth(&child, os(&entry), depth + 1)?;
+        }
     }
-    drop(child);
     match unlinkat(dir, c_name.as_c_str(), UnlinkatFlags::RemoveDir) {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
         Err(errno) => Err(io_error(errno)),
