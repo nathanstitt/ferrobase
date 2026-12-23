@@ -673,7 +673,12 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin::new("pool-test".to_string(), Some(alice()))
+    Origin::client("pool-test".to_string(), alice())
+}
+
+/// The origin of a client batch of `user` with the request id `request_id`, as the sync server makes it.
+pub fn client_origin(request_id: &str, user: &User) -> Origin {
+    Origin::client(request_id.to_string(), user.clone())
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.

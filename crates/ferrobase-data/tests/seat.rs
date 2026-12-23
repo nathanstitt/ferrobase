@@ -408,7 +408,7 @@ impl ferrobase_data::ServerCode for CountedSeat {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 
@@ -611,7 +611,7 @@ impl ferrobase_data::ServerCode for PanicsCode {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 

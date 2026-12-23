@@ -48,15 +48,52 @@ pub struct Origin {
     /// not-deleted row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
     /// write.
     pub actor: Option<crate::names::UserId>,
+    /// Where the write came from, as its hooks see it (`ctx.origin`). Each place that makes an origin sets it; it is not
+    /// read from `depth`, since the writes of an `after` run are one level deeper and still `Server`. It changes no
+    /// authority, no rule check and no audit row.
+    pub source: WriteSource,
 }
 
 impl Origin {
-    /// The origin of a write of `caller` (`None`: server code that acts for no user) at depth 0: no chain, no mark, the
-    /// kind `system` and no named actor.
+    /// The origin of a write of server code for `caller` (`None`: server code that acts for no user) at depth 0: no
+    /// chain, no mark, the kind `system`, no named actor and the source [`WriteSource::Server`]. A client batch uses
+    /// [`Origin::client`].
     #[must_use]
     pub fn new(request_id: String, caller: Option<User>) -> Origin {
-        Origin { request_id, caller, depth: 0, chain: Vec::new(), mark: None, kind: crate::audit::ActorKind::System, actor: None }
+        Origin {
+            request_id,
+            caller,
+            depth: 0,
+            chain: Vec::new(),
+            mark: None,
+            kind: crate::audit::ActorKind::System,
+            actor: None,
+            source: WriteSource::Server,
+        }
     }
+
+    /// The origin of a client batch of `user` at depth 0 (the sync write path): as [`Origin::new`] with the source
+    /// [`WriteSource::Client`]. Only the write path of a client batch makes it.
+    #[must_use]
+    pub fn client(request_id: String, user: User) -> Origin {
+        Origin { source: WriteSource::Client, ..Origin::new(request_id, Some(user)) }
+    }
+}
+
+/// Where a write came from, as its hooks see it (`ctx.origin`): a client batch, server code, or a hook inside the
+/// transaction of another write. The JS runtime refuses a call whose source it does not know (fail closed), so a new
+/// variant cannot reach a hook as a wrong claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteSource {
+    /// A client batch at depth 0 (the sync write path).
+    Client,
+    /// A write of server code at depth 0 (a route, an RPC, a job, a cron run, a seed, a migration, the CLI, a registry,
+    /// a listener, a channel), and each write of an `after` run, which is a new transaction.
+    Server,
+    /// A write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write, whatever
+    /// that write was.
+    Hook,
 }
 
 /// The operation of a record write, as a hook registration names it.
@@ -608,19 +645,14 @@ pub trait ServerCode: Send + Sync {
 
     /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
     /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
-    /// `request_id` is the id of the write: the guards are hooks of its batch (spec 12.2, item 3).
+    /// `origin` is the origin of the write: its request id names the batch whose hooks the guards are (spec 12.2, item
+    /// 3), and its source is the `origin` of the guards' contexts.
     ///
     /// # Errors
     ///
     /// The refusal of a guard, as the write's error.
-    fn guard(
-        &self,
-        session: &mut dyn HookSession,
-        user: &User,
-        request_id: &str,
-        ops: &[Op],
-        old: &[Option<Row>],
-    ) -> Result<(), WriteError>;
+    fn guard(&self, session: &mut dyn HookSession, user: &User, origin: &Origin, ops: &[Op], old: &[Option<Row>])
+    -> Result<(), WriteError>;
 
     /// The server code of one write and the generation of the writer that it belongs to
     /// ([`crate::Database::write_generation`]), read one time for the write (I1 of the review of Task 12 of plan 4c): the
@@ -655,7 +687,7 @@ impl ServerCode for NoServerCode {
         &self,
         _session: &mut dyn HookSession,
         _user: &User,
-        _request_id: &str,
+        _origin: &Origin,
         _ops: &[Op],
         _old: &[Option<Row>],
     ) -> Result<(), WriteError> {

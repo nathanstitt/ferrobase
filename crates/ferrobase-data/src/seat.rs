@@ -510,7 +510,7 @@ impl ServerCode for SeatScript {
         &self,
         _session: &mut dyn HookSession,
         _user: &crate::scalar::User,
-        _request_id: &str,
+        _origin: &crate::session::Origin,
         _ops: &[Op],
         _old: &[Option<Row>],
     ) -> Result<(), WriteError> {

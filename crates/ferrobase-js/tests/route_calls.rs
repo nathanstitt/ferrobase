@@ -1603,11 +1603,11 @@ impl Server {
     fn client_write(&self, user: &User, ops: Vec<Op>) -> Result<(), ferrobase_data::WriteError> {
         use ferrobase_data::ServerCode;
         let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = ferrobase_data::Origin::client("context-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None; ops.len()];
-            self.pool.guard(session.as_mut(), user, "context-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), user, &origin, &ops, &old)?;
         }
-        let origin = ferrobase_data::Origin::new("context-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session).map(|_| ())
     }
 

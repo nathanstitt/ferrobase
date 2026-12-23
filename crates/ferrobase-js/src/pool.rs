@@ -2026,11 +2026,11 @@ impl ServerCode for Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &Origin,
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError> {
-        self.guard_ending(session, user, request_id, (ops, old), None)
+        self.guard_ending(session, user, origin, (ops, old), None)
     }
 }
 
@@ -2050,7 +2050,7 @@ impl Pool {
         old: &[Option<Row>],
         until: Instant,
     ) -> Result<(), WriteError> {
-        self.guard_until(session, user, "guard-until-test", ops, old, until)
+        self.guard_until(session, user, &Origin::new("guard-until-test".to_string(), Some(user.clone())), ops, old, until)
     }
 
     /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
@@ -2064,7 +2064,7 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &Origin,
         ops: &[Op],
         old: &[Option<Row>],
         until: Instant,
@@ -2072,10 +2072,10 @@ impl Pool {
         // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
         // from the pool's timer. With a held timer the two clocks are one.
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) {
-            return self.guard_ending(session, user, request_id, (ops, old), Some(until));
+            return self.guard_ending(session, user, origin, (ops, old), Some(until));
         }
         let rest = until.saturating_duration_since(self.shared.timer.now());
-        self.guard_ending(session, user, request_id, (ops, old), Instant::now().checked_add(rest))
+        self.guard_ending(session, user, origin, (ops, old), Instant::now().checked_add(rest))
     }
 
     /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
@@ -2106,7 +2106,7 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        write: &Origin,
         (ops, old): (&[Op], &[Option<Row>]),
         call_end: Option<Instant>,
     ) -> Result<(), WriteError> {
@@ -2114,7 +2114,8 @@ impl Pool {
         // The CPU time and the wall time of the guards of the batch so far.
         let (mut batch_cpu, mut batch_wall) = (Duration::ZERO, Duration::ZERO);
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin::new(request_id.to_string(), Some(user.clone()));
+        // The request id and the source of the write; `user` as the caller, as for each guard call before.
+        let origin = Origin { source: write.source, ..Origin::new(write.request_id.clone(), Some(user.clone())) };
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);

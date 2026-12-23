@@ -931,9 +931,8 @@ impl Server {
 #[test]
 fn the_hooks_of_an_rpc_write_see_the_caller_and_the_authority_of_the_write() {
     let alice = alice_id();
-    let seen = |user: Option<&str>, authority: &str, origin: &str| {
-        json!({ "user": user, "authority": authority, "origin": origin }).to_string()
-    };
+    let seen =
+        |user: Option<&str>, authority: &str, origin: &str| json!({ "user": user, "authority": authority, "origin": origin }).to_string();
     for (name, authority) in [("notes.userMake", "user"), ("notes.adminMake", "full"), ("notes.userTx", "user")] {
         let server = server(RPC_CONTEXT_HOOKS);
         let title = format!("before:{}", seen(Some(&alice), authority, "server"));

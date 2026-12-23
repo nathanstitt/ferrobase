@@ -25,7 +25,7 @@ use crate::{
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
-    session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
+    session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer, WriteSource},
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -59,7 +59,7 @@ fn unavailable(message: &str) -> TxReply {
 
 impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     /// The scope of a hook call: its writes are one level deeper than the hook and share its deadline. `guard` is
-    /// the user of a guard call.
+    /// the user of a guard call. Its writes have the source `Hook`, whatever the source of the write of the hook.
     pub(crate) fn for_hook(
         w: &'s mut Writing<'a, 'f>,
         hook: &Origin,
@@ -67,7 +67,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         chain: Vec<CollectionName>,
         guard: Option<User>,
     ) -> Self {
-        TxScope { w, origin: Origin { depth: hook.depth.saturating_add(1), ..hook.clone() }, outer: Some(deadline), chain, guard }
+        let origin = Origin { depth: hook.depth.saturating_add(1), source: WriteSource::Hook, ..hook.clone() };
+        TxScope { w, origin, outer: Some(deadline), chain, guard }
     }
 
     /// The scope of an explicit transaction: its writes have the depth of its origin.

@@ -315,7 +315,7 @@ impl ferrobase_data::ServerCode for Pinned {
         &self,
         _session: &mut dyn ferrobase_data::HookSession,
         _user: &ferrobase_data::User,
-        _request_id: &str,
+        _origin: &ferrobase_data::Origin,
         _ops: &[Op],
         _old: &[Option<ferrobase_data::Row>],
     ) -> Result<(), ferrobase_data::WriteError> {
