@@ -1,4 +1,6 @@
 //! The helpers that the test files of the router share.
+pub mod root_bins;
+
 use std::{
     collections::BTreeSet,
     os::unix::fs::PermissionsExt as _,

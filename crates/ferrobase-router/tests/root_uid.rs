@@ -10,9 +10,11 @@
 //! ```
 //!
 //! A login as root runs them the same way, with no `sudo`: the tests need no `SUDO_*` variable, `HOME` or cwd (each
-//! child starts in `/`). The root of each test is below `/run` (short socket paths); its binaries are below the first
-//! of `/run`, `/var/lib`, `/opt` and `/usr/local/lib` whose mount permits exec (`/run` is `noexec` on brokkr). A child
-//! that fails shows its stderr in the panic; RU2 and RU3 also show the logs of their fake shards.
+//! child starts in `/`). The root of each test is below `/run` (short socket paths). The binaries are shared copies
+//! (`tests/common/root_bins.rs`) in `ferrobase-router-root-bins/` below the first of `/run`, `/srv`, `/var/lib`, `/opt`
+//! and `/usr/local/lib` that is of root, permits exec and has room for them (`/run` is `noexec` on brokkr). The copies
+//! stay between runs; delete that directory to free their space. A child that fails shows its stderr in the panic; RU2
+//! and RU3 also show the logs of their fake shards.
 //!
 //! The tests come with the tasks that need them (RU1-RU6, RH1-RH5). Their client child is the harness of
 //! `tests/root_harness.rs`, which the filter `root_uid::` does not run.
@@ -49,7 +51,7 @@ use tokio::{
 };
 
 use crate::{
-    common::{MINIMAL, copy_bin, fake_bin, ferrobase_bin, private_dir, private_dir_in},
+    common::{MINIMAL, fake_bin, ferrobase_bin, private_dir, private_dir_in, root_bins},
     helper::{Conn, code},
     root_harness::{
         FAKE_SHARD_ENV, FAKE_SHARD_TEST, HarnessChild, LIFECYCLE_ENV, LIFECYCLE_TEST, PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV,
@@ -124,9 +126,10 @@ async fn ru5_admin_sock_refuses_a_range_uid() {
 // ---------------------------------------------------------------------------------------------------------------------
 // The root helper (Task 3b: RH1-RH4) and the sockets of a shard with a slot uid (RU6).
 
-/// A root test's world: a private directory below `/run` (each parent of the root and of the binary is of root and
-/// not writable by others, as the start checks of the helper need), the copy of `ferrobase` in it, and a real helper
-/// as root in this process, on a test clock.
+/// A root test's world: a private directory below `/run` for the root, a private directory below the base of the
+/// binaries for small files (each parent of the root and of the binary is of root and not writable by others, as the
+/// start checks of the helper need), the shared copy of `ferrobase`, and a real helper as root in this process, on a
+/// test clock.
 struct RootHelper {
     parent: tempfile::TempDir,
     root: PathBuf,
@@ -136,7 +139,7 @@ struct RootHelper {
     cgroup: PathBuf,
     /// The `ferrobase` binary of the helper.
     bin: PathBuf,
-    /// The directory of the binary: on a mount that permits exec (`/run` is `noexec` on many hosts).
+    /// The private directory of the test below the base of the binaries (`bin/` and the logs of the fake shards).
     bin_parent: tempfile::TempDir,
 }
 
@@ -167,23 +170,11 @@ fn test_cgroup(parent: &Path) -> PathBuf {
     cgroup
 }
 
-/// A new private directory for the binaries of a root test, below the first base whose mount permits exec and whose
-/// path is of root with no write bit for group or others (the start checks of the helper check the parents of the
-/// binary). `/run` comes first; it is `noexec` on many hosts.
-fn exec_dir() -> tempfile::TempDir {
-    use ferrobase_router::helper::checks::{HelperSystem as _, HostHelperSystem};
-    let of_root =
-        |dir: &Path| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0);
-    let mut tried = Vec::new();
-    for base in ["/run", "/var/lib", "/opt", "/usr/local/lib"] {
-        let base = Path::new(base);
-        let no_exec = HostHelperSystem.no_exec(base);
-        if base.ancestors().all(of_root) && matches!(no_exec, Ok(false)) {
-            return private_dir_in(base);
-        }
-        tried.push(format!("{}: of root {}, noexec {no_exec:?}", base.display(), base.ancestors().all(of_root)));
-    }
-    panic!("no base for the binaries of the root tests: {tried:?}");
+/// The base of the binaries of the root tests (`tests/common/root_bins.rs`): it must hold one shared copy of the
+/// workspace's `ferrobase` and one of the test binary.
+fn bin_base() -> PathBuf {
+    let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+    root_bins::exec_base(size(&ferrobase_bin()) + size(&std::env::current_exe().unwrap()))
 }
 
 /// The limits of the children of the root tests.
@@ -192,30 +183,27 @@ fn limits() -> Option<Limits> {
 }
 
 impl RootHelper {
-    /// Starts the helper with a copy of the workspace's `ferrobase` and waits until it serves.
+    /// Starts the helper with the shared copy of the workspace's `ferrobase` and waits until it serves.
     async fn start() -> RootHelper {
-        RootHelper::start_with(|bin_dir| {
-            let bin = bin_dir.join("ferrobase");
-            copy_bin(&ferrobase_bin(), &bin, "755");
-            bin
-        })
-        .await
+        RootHelper::start_with(|_, shared| root_bins::shared_copy(&ferrobase_bin(), shared, "ferrobase")).await
     }
 
-    /// Starts the helper with the binary that `install` puts into the directory of root `bin/` (mode 0755), and waits
-    /// until it serves.
-    async fn start_with(install: impl FnOnce(&Path) -> PathBuf) -> RootHelper {
+    /// Starts the helper with the binary that `install` gives, and waits until it serves. `install` gets the directory
+    /// of root `bin/` of the test (mode 0755, for small files) and the directory of the shared copies (for a large
+    /// binary: [`root_bins::shared_copy`]).
+    async fn start_with(install: impl FnOnce(&Path, &Path) -> PathBuf) -> RootHelper {
         assert_eq!(nix::unistd::geteuid().as_raw(), 0, "the root tests run as root");
         let parent = private_dir_in(Path::new("/run"));
         // The uids of the range and the router's uid go through this directory to the root.
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
-        // The binary is not below `/run`: it is `noexec` on many hosts (brokkr), and then each spawn fails.
-        let bin_parent = exec_dir();
+        // The binaries are not below `/run`: it is `noexec` on many hosts (brokkr), and then each spawn fails.
+        let base = bin_base();
+        let bin_parent = private_dir_in(&base);
         std::fs::set_permissions(bin_parent.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
         let bin_dir = bin_parent.path().join("bin");
         std::fs::create_dir(&bin_dir).unwrap();
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = install(&bin_dir);
+        let bin = install(&bin_dir, &base.join(root_bins::SHARED_DIR));
         let root = parent.path().join("root");
         let cgroup = test_cgroup(parent.path());
         let args = HelperArgs {
@@ -678,9 +666,8 @@ impl LifecycleChild {
     /// the router's uid, 0600), makes `orgs/<slug>/data/x` of the router's uid for each slug of `orgs`, and starts the
     /// lifecycle child.
     async fn start(orgs: &[&str]) -> (RootHelper, LifecycleChild) {
-        let world = RootHelper::start_with(|bin_dir| {
-            let exe = bin_dir.join("tests");
-            copy_bin(&std::env::current_exe().unwrap(), &exe, "755");
+        let world = RootHelper::start_with(|bin_dir, shared| {
+            let exe = root_bins::shared_copy(&std::env::current_exe().unwrap(), shared, "tests");
             // Each slot uid writes the log of its fake shard here (sticky, so no uid removes the log of another).
             let logs = bin_dir.parent().unwrap().join(FAKE_LOGS);
             std::fs::create_dir(&logs).unwrap();
