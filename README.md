@@ -5457,7 +5457,7 @@ The front holds a pool of idle connections to the HTTP socket of each shard (`sh
 
 When the shard answers with its own 421 `misdirected` or 503 `closing` (marked with `Ferrobase-Shard-Answer: 1`), the front waits for the close and looks up the org once more. It does this only when no byte of the request body went to the shard; else the answer is 503 with `Retry-After: 2`. An app's own 421 or 503 passes on.
 
-The start reads `RLIMIT_NOFILE`, and logs one `warn` line (`nofile_low`) when it is lower than 3 × (`maxConnections` + `shards.max` × `poolPerShard`).
+The start reads `RLIMIT_NOFILE`, and logs one `warn` line (`nofile_low`) when it is lower than 3 × (`maxConnections` + `shards.max` × `poolPerShard`). With the default caps that is 31 536, and the default soft limit of systemd is 1024, so the router unit sets `LimitNOFILE=65536` (see "The systemd units"). The router does not lower its caps by itself: when you raise a cap, raise `LimitNOFILE` too.
 
 ### Open, park and crash
 
@@ -5473,7 +5473,7 @@ A parked org runs no cron job, no job of its queue and no scheduled backup. Thus
 
 ### Builds
 
-The router builds the package set of each org with `ferrobase build --app <app> --data <org data> --set … --env-file <org>/runtime/operator.env --out <root>/builds/tmp-<n> --json`, with a job uid and in a cgroup when they are set. The seal makes the tree read-only (directories 0555, files 0444, owner root in `Helper` mode) and renames it to `builds/<key>/`. The key is the SHA-256 of the sealed tree, a hyphen, and 16 hex characters of the SHA-256 of the `inputs` of `build.json`. Orgs with equal builds share one directory. The seal refuses a tree with a link, a hard-linked file, a special file, more than 200 000 entries or more than `builds.maxMb`.
+The router builds the package set of each org with `ferrobase build --app <app> --data <org data> --set … --env-file <org>/runtime/operator.env --out <root>/builds/tmp-<n>/out --json`, with a job uid and in a cgroup when they are set. Only `builds/tmp-<n>/` belongs to the job uid: the build writes its temp directory beside its output, in that directory. The seal makes the tree read-only (directories 0555, files 0444, owner root in `Helper` mode), renames it to `builds/<key>/`, and removes `tmp-<n>`. The key is the SHA-256 of the sealed tree, a hyphen, and 16 hex characters of the SHA-256 of the `inputs` of `build.json`. Orgs with equal builds share one directory. The seal refuses a tree with a link, a hard-linked file, a special file, more than 200 000 entries or more than `builds.maxMb`.
 
 A build runs at `org create`, in a package operation, at `org plan --now`, and at an open whose inputs changed. The build records a stamp: the hash of the org files and of the binary. Each open compares it with the stamp of the org now. When they differ (a change of the plan, of an env source, or of the binary), the open builds first, under the org lock and in the pool of the builds. When the app directory changed, the shard refuses the old build (`prebuilt_mismatch`), and the open builds once and tries again. While the build runs, a browser gets the "starting" page and another request waits or gets 503, as for each open. A failed build gives 503: the org never opens with the old build when its inputs changed. The `error` line and the `refused` event (`build_failed:<code>`) give the code of the failure, and the open does not build the same inputs again for 10 minutes. When the shard refuses the new build too (the app directory changed again during the build), the refused event is `prebuilt_mismatch`, and each open in the next 10 minutes gets `build_failed:prebuilt_mismatch` with no build. The start of the router builds nothing: after an upgrade of the binary, the first request of each org waits for its build. A build that no org names for `builds.keepDays` is deleted. `builds/` is 0711 of root in `Helper` mode, so a shard can read a build whose name it knows but cannot list them. A build holds code and `FERROBASE_PUBLIC_*` values only, no secret.
 
@@ -5494,7 +5494,13 @@ The org is offline for the operation:
 
 When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the root helper is lost, each try fails, so each stuck org gets one `error` line every 30 s until the helper answers again. While the operation is open, a new operation of the org gets `operation_open` (409).
 
-A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of `operator.env` and of `control/orgs/<slug>.env` (with its quotes removed, as the core reads it; an empty value is not replaced), each value of the plan's `set` of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`. Thus a short env value (for example `1`) is replaced at each place where it occurs in that text. No part of a value shows: places of values that overlap or touch are replaced as one `[redacted]`.
+A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). These values are replaced by `[redacted]`. A value comes from `operator.env`, from `control/orgs/<slug>.env` (with its quotes removed, as the core reads it) or from the plan's `set`.
+
+- Each value of 8 bytes or more, at each place, also inside a word.
+- A shorter value whose name has the word `KEY`, `SECRET`, `TOKEN` or `PASSWORD` (in any case; for example `FERROBASE_API_KEY`). It is replaced only as a whole word, where no letter, digit or `_` touches it.
+- Each `fb_` token.
+
+Another short value (for example `1` of `FERROBASE_TEST_VALUE`) and an empty value are not replaced. Give a secret 8 bytes or more, or a name with one of these words. No part of a value shows: places of values that overlap or touch are replaced as one `[redacted]`.
 
 ### Per-shard uids
 
@@ -5568,6 +5574,7 @@ After=ferrobase-router-helper.service
 ExecStart=/usr/local/bin/ferrobase-router serve --root /srv/ferrobase-router
 User=ferrobase-router
 NoNewPrivileges=yes
+LimitNOFILE=65536
 Restart=on-failure
 
 [Install]

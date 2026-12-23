@@ -1337,6 +1337,41 @@ maxConnections = 20\nmaxConnectionsPerAddress = 5\n\n[shards]\ncap = 3\nmax = 4\
     assert!(!ferrobase_testlog::capture(|| check_nofile(30_120, &defaults)).1);
 }
 
+/// The `LimitNOFILE=` value of the unit text `unit`: the last such line, as systemd takes it.
+fn limit_nofile(unit: &str) -> Option<u64> {
+    unit.lines().filter_map(|line| line.trim().strip_prefix("LimitNOFILE=")).next_back().and_then(|value| value.trim().parse().ok())
+}
+
+/// The part of `text` from the first line that holds `from` to the next line that starts with `to`.
+fn section<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+    let start = text.find(from).unwrap_or_else(|| panic!("no {from:?}"));
+    let rest = &text[start..];
+    let end = rest.find(&format!("\n{to}")).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// U13b (the root run of the cgroup check, the coordinator's ruling): the router unit of the README, and the one of
+/// `tests/root-cgroup-check.sh`, give a `LimitNOFILE` that covers the need of the default caps, as `check_nofile`
+/// (the start check of U13) computes it. Under the default of systemd (1024 soft) the router logs `nofile_low`.
+#[test]
+fn u13b_the_router_units_give_room_for_the_default_caps() {
+    let defaults = RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", "")).unwrap();
+    assert!(ferrobase_testlog::capture(|| check_nofile(1024, &defaults)).1, "the default of systemd is low");
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
+    let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/root-cgroup-check.sh")).unwrap();
+    let units = [
+        ("the README", section(&readme, "# /etc/systemd/system/ferrobase-router.service", "```")),
+        ("the cgroup check script", section(&script, "router_unit_text() {", "EOF")),
+    ];
+    for (place, unit) in units {
+        assert!(unit.contains("ExecStart=") && unit.contains(" serve --root "), "{place}: the router unit: {unit}");
+        let limit = limit_nofile(unit);
+        assert!(limit.is_some(), "{place}: the router unit has no LimitNOFILE: {unit}");
+        let (captured, low) = ferrobase_testlog::capture(|| check_nofile(limit.unwrap_or_default(), &defaults));
+        assert!(!low, "{place}: LimitNOFILE={limit:?} is low ({} nofile_low lines)", captured.events_named("nofile_low").len());
+    }
+}
+
 /// U14: `control` sends a `ControlBody` to `POST /org/control` and gives its answer; a refusal comes back with its
 /// code; `Debug` of the answer hides its values.
 #[tokio::test]

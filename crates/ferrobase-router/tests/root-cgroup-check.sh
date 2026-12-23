@@ -10,7 +10,8 @@
 #   (a) the helper runs in <unit cgroup>/helper (DelegateSubgroup=helper);
 #   (b) the shard runs in <unit cgroup>/shards/child-<helper pid>-<id>, and memory.max, pids.max and cpu.max there are
 #       the values of router.toml, as the router writes them;
-#   (c) after a stop of the helper unit no process of the uid range is left, and the shards cgroup has no process.
+#   (c) after a stop of the helper unit no process of the uid range is left, and the shards cgroup has no process;
+#   (d) the router logged no `nofile_low` (its unit has LimitNOFILE=65536).
 # It prints PASS or FAIL for each, and exits with 1 when one fails. A trap removes the units, the scratch root and the
 # binary copies on each exit. The system user ferrobase-router stays.
 #
@@ -101,6 +102,7 @@ After=$HELPER_UNIT
 ExecStart=$BIN_DIR/ferrobase-router serve --root $ROOT
 User=$ROUTER_USER
 NoNewPrivileges=yes
+LimitNOFILE=65536
 Restart=on-failure
 EOF
 }
@@ -254,6 +256,7 @@ router_unit_text >"$UNIT_DIR/$ROUTER_UNIT"
 systemctl daemon-reload
 
 # The helper first, until its socket exists; then the router, until its admin socket answers.
+since=$(date '+%Y-%m-%d %H:%M:%S')
 systemctl start "$HELPER_UNIT"
 waited=0
 until [ -S "$ROOT/helper/helper.sock" ]; do
@@ -325,6 +328,10 @@ dir="/sys/fs/cgroup$shard_cgroup"
 check b "$(cat "$dir/memory.max" 2>/dev/null || echo none)" "$EXPECT_MEMORY"
 check b "$(cat "$dir/pids.max" 2>/dev/null || echo none)" "$EXPECT_PIDS"
 check b "$(cat "$dir/cpu.max" 2>/dev/null || echo none)" "$EXPECT_CPU"
+
+# (d) The limit of open files of the router unit covers its connection caps.
+nofile_lines=$(journalctl -u "$ROUTER_UNIT" --since "$since" --no-pager | grep -c nofile_low || true)
+check d "nofile_low lines: $nofile_lines" "nofile_low lines: 0"
 
 # (c) A stop of the helper unit ends each process of the range (the router stops too: it requires the helper).
 systemctl stop "$HELPER_UNIT"
