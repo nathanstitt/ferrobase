@@ -5492,9 +5492,9 @@ The org is offline for the operation:
 3. It gives the org directory to a job uid, runs `ferrobase package <command> … --data <org data> --json` with the `packages.*` values of the org as `FERROBASE_PACKAGES_*`, and gives the directory back.
 4. It builds the org and opens it.
 
-When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the operation is open, a new operation of the org gets `operation_open` (409).
+When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the root helper is lost, each try fails, so each stuck org gets one `error` line every 30 s until the helper answers again. While the operation is open, a new operation of the org gets `operation_open` (409).
 
-A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of `operator.env` and of `control/orgs/<slug>.env` (with its quotes removed, as the core reads it; an empty value is not replaced), each value of the plan's `set` of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`. Thus a short env value (for example `1`) is replaced at each place where it occurs in that text.
+A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of `operator.env` and of `control/orgs/<slug>.env` (with its quotes removed, as the core reads it; an empty value is not replaced), each value of the plan's `set` of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`. Thus a short env value (for example `1`) is replaced at each place where it occurs in that text. No part of a value shows: places of values that overlap or touch are replaced as one `[redacted]`.
 
 ### Per-shard uids
 
@@ -5504,7 +5504,7 @@ The start of the router fails when:
 
 - the system is not Linux;
 - `uidBase` is 0, or the range holds the router's uid or reaches the largest uid;
-- `uidRange` is smaller than `shards.max` + `builds.concurrency`;
+- `uidRange` is smaller than `shards.max` + `builds.concurrency`, or more than 65536;
 - a uid of the range has a passwd entry;
 - `/proc/sys/fs/protected_hardlinks` is not 1;
 - no root helper answers on `helper/helper.sock`, the peer of the socket is not root, or the `Hello` of the helper names another `uidBase`, `uidRange`, router uid, router gid, binary SHA-256 or `cgroupRoot`.
@@ -5524,9 +5524,9 @@ The front, the proxy, the store and the admin socket run with no privilege. Only
 |---|---|
 | `--root <dir>` | The root of the router. |
 | `--router-uid <uid>`, `--router-gid <gid>` | The uid and gid of the router. Not 0, and not in the range. |
-| `--uid-base <n>`, `--uid-range <n>` | The uid range. They must be equal to `shards.uidBase` and `shards.uidRange`. |
+| `--uid-base <n>`, `--uid-range <n>` | The uid range. They must be equal to `shards.uidBase` and `shards.uidRange`. `--uid-range` is at most 65536. |
 | `--ferrobase-bin <path>` | The program of each child: an absolute path to a regular file of root with no write bit for the group or others, in directories of root with no such write bit. |
-| `--cgroup-root <dir>` | Required. A delegated cgroup v2 directory whose `cgroup.subtree_control` holds `memory pids cpu`. It must be equal to `shards.cgroupRoot`. |
+| `--cgroup-root <dir>` | Required. A delegated cgroup v2 directory of root that the group and others cannot write, whose `cgroup.subtree_control` holds `memory pids cpu`. It must be equal to `shards.cgroupRoot`. |
 
 The helper also refuses to start when it is not root or not on Linux, when a uid of the range has a passwd entry, when `fs.protected_hardlinks` is not 1, when `<root>` is not a directory of root with the mode 0711 (or its parent is not a directory of root that the group and others cannot write), and when the group `--router-gid` lists a member. The router's group must hold no other user: the HTTP and listen sockets of each shard are open to it.
 

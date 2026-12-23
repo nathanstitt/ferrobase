@@ -86,6 +86,7 @@ The rulings 42-55 come from the pre-flight scan (`.superpowers/sdd/2026-12-18-sh
 
 ### Later items
 
+- The rest of A8 (final review, a ruling of the coordinator): the plan of a give (`uids.rs`, `walk`) and `remove_sockets` read a whole directory listing into memory as root. A batched read as in `fsat::remove_tree` is a later item.
 - A copy-free package operation (a snapshot or a rename of the data directory) is a later item, because the copy bound of B5 (`builds.copyMaxMb`, Task 9) blocks package operations on large orgs.
 
 ### Owner questions
