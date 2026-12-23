@@ -238,6 +238,12 @@ fn read_entry(key: &str, value: &Json, resolve: Resolve<'_>) -> Result<RuleTree,
             Some(resolve) => read_exists(value, resolve).map(RuleTree::Exists),
             None => Err(r#"a filter or a field rule cannot use "_exists""#.into()),
         },
+        // The body is `{}`: the node takes no argument. Where it may stand is checked with the schema (`check_collection`).
+        "_auditTarget" => match (resolve, value) {
+            (Some(_), Json::Object(entries)) if entries.is_empty() => Ok(RuleTree::AuditTarget),
+            (Some(_), _) => Err(r#""_auditTarget" takes {}"#.into()),
+            (None, _) => Err(r#"a filter or a field rule cannot use "_auditTarget""#.into()),
+        },
         _ if NOT_SUPPORTED.contains(&key) => Err(format!("{} is not supported", shown_key(key))),
         _ if key.starts_with('_') => Err(format!("{} is not a key of a condition", shown_key(key))),
         _ if !short_name_ok(key) => Err(format!("{} is not a field name", shown_key(key))),

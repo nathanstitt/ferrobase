@@ -113,8 +113,8 @@ impl Exists {
     }
 }
 
-/// A row rule that holds at least one `exists`: and/or/not over pure conditions and `exists` nodes.
-/// It has no in-memory evaluation.
+/// A row rule that holds at least one `exists` (or the `_auditTarget` node): and/or/not over pure conditions and `exists`
+/// nodes. It has no in-memory evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleTree {
     /// A pure condition.
@@ -127,14 +127,23 @@ pub enum RuleTree {
     Or(Vec<RuleTree>),
     /// The negation of a part.
     Not(Box<RuleTree>),
+    /// `{"_auditTarget": {}}`: the read rule of the built-in collection `audit` (design of the audit log, section 5.1). The
+    /// row is readable when the user is a superuser, or when the user reads the record that the row is about, under the
+    /// read rule of its collection now (for a deleted record with a registered parent: the parent row, under the read rule
+    /// of the parent's collection). The SQL compile reads the registered collections from the schema's audit set
+    /// (`Schema::audit`). The schema check refuses it everywhere but in the read rule of `audit`.
+    AuditTarget,
 }
+
+/// The refusal of `_auditTarget` in any rule but the read rule of the built-in collection `audit`.
+pub(crate) const AUDIT_TARGET_PLACE: &str = r#""_auditTarget" is allowed only in the read rule of the built-in collection audit"#;
 
 /// A read, create, update or delete rule.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowRule {
     /// A rule with no `exists`: it evaluates in memory and in SQL.
     Pure(Expr),
-    /// A rule with at least one `exists`. `RowRule::new` gives this variant only for such a tree.
+    /// A rule with at least one `exists` or `_auditTarget`. `RowRule::new` gives this variant only for such a tree.
     WithExists(RuleTree),
 }
 
@@ -142,10 +151,20 @@ impl RuleTree {
     /// The `exists` nodes, in tree order.
     pub(crate) fn exists_nodes(&self) -> Vec<&Exists> {
         match self {
-            RuleTree::Condition(_) => Vec::new(),
+            RuleTree::Condition(_) | RuleTree::AuditTarget => Vec::new(),
             RuleTree::Exists(exists) => vec![exists],
             RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(RuleTree::exists_nodes).collect(),
             RuleTree::Not(inner) => inner.exists_nodes(),
+        }
+    }
+
+    /// True when the tree holds an `_auditTarget` node.
+    pub(crate) fn holds_audit_target(&self) -> bool {
+        match self {
+            RuleTree::AuditTarget => true,
+            RuleTree::Condition(_) | RuleTree::Exists(_) => false,
+            RuleTree::And(items) | RuleTree::Or(items) => items.iter().any(RuleTree::holds_audit_target),
+            RuleTree::Not(inner) => inner.holds_audit_target(),
         }
     }
 
@@ -164,14 +183,16 @@ impl RuleTree {
             }
             RuleTree::And(items) | RuleTree::Or(items) => 1 + items.iter().map(RuleTree::node_count).sum::<usize>(),
             RuleTree::Not(inner) => 1 + inner.node_count(),
+            RuleTree::AuditTarget => 1,
         }
     }
 
-    /// The same tree as an `Expr`; `None` when it holds an `exists`.
+    /// The same tree as an `Expr`; `None` when it holds an `exists` or an `_auditTarget` (both read other tables, so the
+    /// rule is dependent).
     pub(crate) fn to_expr(&self) -> Option<Expr> {
         Some(match self {
             RuleTree::Condition(expr) => expr.clone(),
-            RuleTree::Exists(_) => return None,
+            RuleTree::Exists(_) | RuleTree::AuditTarget => return None,
             RuleTree::And(items) => Expr::And(items.iter().map(RuleTree::to_expr).collect::<Option<_>>()?),
             RuleTree::Or(items) => Expr::Or(items.iter().map(RuleTree::to_expr).collect::<Option<_>>()?),
             RuleTree::Not(inner) => Expr::Not(Box::new(inner.to_expr()?)),
@@ -182,7 +203,7 @@ impl RuleTree {
     pub(crate) fn conditions(&self) -> Vec<&Expr> {
         match self {
             RuleTree::Condition(expr) => vec![expr],
-            RuleTree::Exists(_) => Vec::new(),
+            RuleTree::Exists(_) | RuleTree::AuditTarget => Vec::new(),
             RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(RuleTree::conditions).collect(),
             RuleTree::Not(inner) => inner.conditions(),
         }
@@ -211,9 +232,21 @@ impl RowRule {
     /// The collections that the rule's `exists` nodes name, with the join collection of each join step; empty for a pure
     /// rule. A change of a row of one of them can change which rows the rule allows: a sync server queries the rule's
     /// collection again at that commit, so a user that the change revokes loses the rows then.
+    ///
+    /// The tables of an `_auditTarget` come from the audit set of a schema, so they are not here: use
+    /// `Schema::read_dependencies`, which adds them.
     #[must_use]
     pub fn dependencies(&self) -> BTreeSet<CollectionName> {
         self.exists_nodes().into_iter().flat_map(Exists::collections).cloned().collect()
+    }
+
+    /// True when the rule holds an `_auditTarget` node: its rows follow the audit set of the schema.
+    #[must_use]
+    pub fn holds_audit_target(&self) -> bool {
+        match self {
+            RowRule::Pure(_) => false,
+            RowRule::WithExists(tree) => tree.holds_audit_target(),
+        }
     }
 
     /// The `exists` nodes; empty for a pure rule.

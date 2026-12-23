@@ -5,6 +5,8 @@
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
 mod app_users;
+pub mod audit_settings;
+pub mod audit_trim;
 pub mod auth_command;
 pub mod auth_events_service;
 mod backend;
@@ -262,6 +264,8 @@ pub struct Settings {
     pub tls: tls_settings::TlsSettings,
     /// The convert service (`convert.*`).
     pub convert: ferrobase_convert::service::ConvertSettings,
+    /// The retention of the audit log (`audit.*`).
+    pub audit: audit_settings::AuditSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).
@@ -1788,6 +1792,19 @@ async fn start(
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
+    // After each replacement of the live generation (a reload, a grant change, an operation), the writer gets the audit
+    // entries of its pool (registry `ferrobase.audit`), with the number of the generation as the stamp: the writer ignores an
+    // install that an operation made old. The task ends with the live value. No `live.replace` runs before this line (the
+    // first is the write stamp below, and the reload and the operations start later), so the watch misses no change.
+    let live_pool: ferrobase_js::audit::CurrentPool = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || {
+            let current = live.upgrade()?.current();
+            Some((current.number, current.pool.clone()))
+        })
+    };
+    ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
+        .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;
     // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
     // `finish_backend`.
     seat_code::attach_live(&database, server_code.clone(), &live);

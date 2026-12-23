@@ -266,7 +266,7 @@ impl Pool {
         let call = TopCall {
             target: TopTarget::Rpc { entry },
             input: input.to_string(),
-            origin: Origin { request_id, caller: Some(user), depth: 0, chain: Vec::new(), mark },
+            origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),

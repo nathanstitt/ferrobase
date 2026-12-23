@@ -74,6 +74,11 @@ export const docsNav: DocSection[] = [
                 description: 'The core collections for groups of users.',
             },
             {
+                slug: 'the-audit-log',
+                label: 'The audit log',
+                description: 'Record who changed a record, what changed, and when.',
+            },
+            {
                 slug: 'seed-data',
                 label: 'Seed data',
                 description: 'Fill a database with data for development, tests and demos.',

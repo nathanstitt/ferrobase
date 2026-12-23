@@ -7,7 +7,7 @@ use ferrobase_data::{Analyzer, Database, Durability, Options, Origin, SqlValue, 
 use search_fixture::{integrity, notes_schema, search_db};
 
 fn origin() -> Origin {
-    Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("raw".into(), None)
 }
 
 fn open() -> (tempfile::TempDir, Database) {

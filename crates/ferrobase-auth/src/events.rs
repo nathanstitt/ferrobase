@@ -1,5 +1,5 @@
-//! The audit log (spec 23): one row of `_auth_events` for each event, written in the transaction of the change that it
-//! records. A row never holds a token, a code, a password, a secret or a full unknown sign-in name.
+//! The auth event log (spec 23): one row of `_auth_events` for each event, written in the transaction of the change
+//! that it records. A row never holds a token, a code, a password, a secret or a full unknown sign-in name.
 use ferrobase_data::WriteError;
 use rusqlite::{Transaction, params};
 use serde_json::Value;

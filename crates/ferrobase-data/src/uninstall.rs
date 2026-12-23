@@ -105,9 +105,23 @@ fn prefix_range(prefix: &str) -> (String, String) {
     (prefix.to_string(), format!("{stem}`"))
 }
 
+/// The range of the texts that start with `stem` and then `separator`: from that text up to, and not with, `stem` and
+/// then `next`, the character after `separator`. A text in it starts with `stem` and `separator`, as no character is
+/// between the two.
+fn separated_range(stem: &str, separator: char, next: char) -> (String, String) {
+    (format!("{stem}{separator}"), format!("{stem}{next}"))
+}
+
 /// The range of the secrets of the package: `pkg.<name>.` up to `pkg.<name>/`. `pkg.<name>s.x` is not in it.
 fn secret_range(package: &PackageName) -> (String, String) {
-    (format!("pkg.{package}."), format!("pkg.{package}/"))
+    separated_range(&format!("pkg.{package}"), '.', '/')
+}
+
+/// The range of the collection addresses of the package: `<name>/` up to `<name>0`. It holds each address of the package,
+/// also of a collection that an earlier version dropped. `<name>x/notes` is not in it, and no core address (it has no
+/// `/`) is.
+fn address_range(package: &PackageName) -> (String, String) {
+    separated_range(package.as_str(), '/', '0')
 }
 
 /// The (type, name, tbl_name) of each `sqlite_schema` object that `package` owns: one static range query with bound
@@ -130,8 +144,9 @@ pub fn owned_names_on(conn: &Connection, package: &PackageName) -> rusqlite::Res
 }
 
 /// What the uninstall of `package` removes (spec 13.4 item 2): [`owned_names_on`], the row counts and the core rows.
-/// `collections` come from the stored schema. The core tables of the auth schema (`_secrets`) must exist: a real server
-/// has them, as its core migrations run before any operation.
+/// `collections` come from the stored schema; the count of `audit` is of the audit rows in the address range of the
+/// package, so also of a collection that an earlier version dropped. The core tables of the auth schema (`_secrets`)
+/// and the core collection `audit` must exist: a real server has them, as its core migrations run before any operation.
 ///
 /// # Errors
 /// `NotOwned` for a collection that is not one of `package`; the error of SQLite.
@@ -175,6 +190,9 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
     owned.core_rows.insert("_file_refs".into(), refs);
     owned.core_rows.insert("_departures".into(), departures);
     owned.core_rows.insert("_horizons".into(), horizons);
+    let (low, high) = address_range(package);
+    let audit = counted(conn, "SELECT count(*) FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?;
+    owned.core_rows.insert(crate::audit::AUDIT_COLLECTION.into(), audit);
     Ok(owned)
 }
 
@@ -204,13 +222,16 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// package still references. The `_migrations` rows go with the downs. A secret goes by its key range, so the key of
 /// another package whose name starts with this name stays. The departures and the horizons of the package's collections
 /// go (plan dav-1b, ruling 20), and each live watch of the package on another collection ends; the writer reads its
-/// watch set again after the closure that runs this. Last, when the package has a collection, the sequence number moves
-/// up by 1 and the horizon and each horizon of `_horizons` rise to it (`raise_unstamped`), so a cursor from before the
-/// uninstall gets a full read; the caller holds the transaction, so the raise commits with the deletes or not at all. A
-/// package with no collection had no row that a client holds, so it does not raise.
+/// watch set again after the closure that runs this. The audit rows of the package go by its address range, also those
+/// of a collection that an earlier version dropped, with no capture (the audit plan, Task 8). Last, when the package has
+/// a collection or the delete removed an audit row, the sequence number moves up by 1 and the horizon and each horizon
+/// of `_horizons` rise to it (`raise_unstamped`), so a cursor from before the uninstall gets a full read; the caller
+/// holds the transaction, so the raise commits with the deletes or not at all. A package with no collection and no audit
+/// row had no row that a client holds, so it does not raise.
 ///
-/// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open); a real server has
-/// them, as its core migrations run before any operation. Without them the call fails with the error of SQLite.
+/// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open), and so does the
+/// core collection `audit`; a real server has them, as its core migrations run before any operation. Without them the
+/// call fails with the error of SQLite.
 ///
 /// # Errors
 /// `NotOwned` for a collection or a file field of another package or of the core, before any write; the error of SQLite.
@@ -258,6 +279,14 @@ pub fn uninstall_on(
         departures += deleted(conn, "DELETE FROM _departures WHERE collection = ?1", params![address])?;
         horizons += deleted(conn, "DELETE FROM _horizons WHERE collection = ?1", params![address])?;
     }
+    // The audit rows of the package (plan Task 8) go by its address range, so the rows of a collection that an earlier
+    // version dropped go too: a reinstall with that collection would show them under its new read rule. Only this fixed
+    // delete runs while the pass lives, and `deleted` does not cache its statement. Capture is off here: the raise below
+    // makes each client read again.
+    let audit = {
+        let (low, high) = address_range(package);
+        audit_deleted(conn, "DELETE FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?
+    };
     // A live watch of the package on a collection of another package or of the core ends and keeps its horizon, as a
     // watch that the package leaves out (plan dav-1b, ruling 16): no removed package keeps a retention floor, and the
     // watch can be taken again. The row is not deleted, so it is not in the report.
@@ -266,12 +295,15 @@ pub fn uninstall_on(
     report.deleted.insert("_tombstones".into(), tombstones);
     report.deleted.insert("_departures".into(), departures);
     report.deleted.insert("_horizons".into(), horizons);
-    // The deletes above are of `_` tables, which the change capture does not count, and they drop the tombstones of the
-    // package: the closure path would not raise. A cursor from before the uninstall must get a full read (a reinstall
-    // reads the same collections), so the number and the horizon move here, in the migration transaction. A package with
-    // no collection had no row that a client holds: its uninstall does not raise, so it does not close the sync
-    // connections (a raise closes each of them).
-    if !collections.is_empty() {
+    report.deleted.insert(crate::audit::AUDIT_COLLECTION.into(), audit);
+    // The change capture is off in the migration transaction, so the deletes above (of `_` tables and of `audit`) make
+    // no change frame, and they drop the tombstones of the package: the closure path would not raise. A cursor from
+    // before the uninstall must get a full read (a reinstall reads the same collections), so the number and the horizon
+    // move here, in the migration transaction. An audit row of a collection that an earlier version dropped is a row
+    // that a client can hold, so its delete raises too. A package with no collection and no such row had no row that a
+    // client holds: its uninstall does not raise, so it does not close the sync connections (a raise closes each of
+    // them).
+    if !collections.is_empty() || audit > 0 {
         crate::database::raise_unstamped(conn)?;
     }
     Ok(report)
@@ -298,4 +330,24 @@ fn counted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -
 
 fn deleted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {
     Ok(u64::try_from(conn.execute(sql, bound)?).unwrap_or(0))
+}
+
+/// Deletes the audit rows of `collection`, in the caller's transaction, and gives their count (plan Task 8b, ruling 15).
+/// A package migration that drops or renames the table of a collection calls it: a later version that adds a
+/// collection with the same name would show the old rows under its new read rule. The caller raises when the count is
+/// not 0 (a client can hold the rows, and the delete makes no change frame).
+///
+/// Precondition: the core collection `audit` exists.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn delete_audit_rows_on(conn: &Connection, collection: &CollectionName) -> rusqlite::Result<u64> {
+    audit_deleted(conn, "DELETE FROM audit WHERE collection = ?1", params![collection.to_string()])
+}
+
+/// Runs the fixed delete `sql` of audit rows under an [`crate::audit::AuditPass`] that lives for this one statement.
+/// `deleted` does not cache the statement, so no other code finds it prepared with the pass.
+fn audit_deleted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {
+    let _pass = crate::audit::AuditPass::enter();
+    deleted(conn, sql, bound)
 }

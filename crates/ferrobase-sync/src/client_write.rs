@@ -106,7 +106,7 @@ pub fn write_batch(
             return refused(database, (user, key), &ops, refusal);
         }
     }
-    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new(request_id, Some(user.clone()));
     match key {
         Some(key) => database
             .write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)

@@ -43,7 +43,7 @@ fn write_key(path: &Path, bytes: &[u8]) {
 async fn k1_the_table_is_private() {
     assert!(PRIVATE_TABLES.contains(&"_secrets"));
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let origin = Origin { request_id: "k1".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("k1".to_string(), None);
     let refused = auth.database().sql(origin, "SELECT key FROM _secrets", &[]).expect_err("raw SQL that reads _secrets");
     assert!(refused.message.contains("_secrets"), "{}", refused.message);
     let rows: i64 = auth
@@ -59,7 +59,7 @@ async fn k1_the_table_is_private() {
         "DELETE FROM _secrets",
         "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('x', x'00', 1, 'cli')",
     ] {
-        let origin = Origin { request_id: "k1".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("k1".to_string(), None);
         let refused = auth.database().sql(origin, sql, &[]).expect_err(sql);
         assert!(refused.message.to_lowercase().contains("_secrets"), "{sql}: {}", refused.message);
     }

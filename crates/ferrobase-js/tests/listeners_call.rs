@@ -842,7 +842,7 @@ listeners.define('notes.other', { port: 7001, onConnect: () => ({ state: 'other'
             let call = TopCall {
                 target: TopTarget::Listener { name, index },
                 input: input.to_string(),
-                origin: Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+                origin: Origin::new(String::new(), None),
                 limit: HOUR,
                 job: None,
                 route: None,
