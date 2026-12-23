@@ -326,6 +326,52 @@ async fn authorization_and_cookie_do_not_reach_the_route() {
     assert_eq!((status, code(&body)), (400, "invalid_request"));
 }
 
+/// TinyCld G87: a header value is bytes, and a route reads each byte as one character (U+0000 to U+00FF, as the Fetch
+/// standard does), also a byte that is no part of UTF-8. A header that the route sets with such characters goes out as
+/// the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_value_is_read_one_byte_for_each_character_and_goes_back_as_the_same_bytes() {
+    let served = serve_routes().await;
+    let wide = "中".as_bytes();
+    let answer = served
+        .request(reqwest::Method::GET, "/headers", None)
+        .header("user-agent", reqwest::header::HeaderValue::from_bytes(b"caf\xE9").unwrap())
+        .header("x-wide", reqwest::header::HeaderValue::from_bytes(wide).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, seen) = json_of(answer).await;
+    assert_eq!(status, 200, "{seen}");
+    assert_eq!(seen["user-agent"], "caf\u{e9}");
+    assert_eq!(seen["x-wide"], "\u{e4}\u{b8}\u{ad}");
+
+    for sent in [&b"caf\xE9"[..], wide] {
+        let answer = served
+            .request(reqwest::Method::GET, "/echo", None)
+            .header("x-test", reqwest::header::HeaderValue::from_bytes(sent).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        assert_eq!(answer.headers().get("x-echo").map(reqwest::header::HeaderValue::as_bytes), Some(sent));
+    }
+}
+
+/// A header value with NUL, CR or LF is still refused before a route runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_value_with_nul_or_a_bare_line_end_is_refused() {
+    let served = serve_routes().await;
+    for bad in [&b"a\0b"[..], b"a\rb", b"a\nb"] {
+        let mut socket = served.connect().await;
+        let mut head = b"GET /api/notes/headers HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Test: ".to_vec();
+        head.extend_from_slice(bad);
+        head.extend_from_slice(b"\r\n\r\n");
+        socket.write_all(&head).await.unwrap();
+        let answer = guard("the answer", Served::read_to_close(socket)).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400"), "{bad:?}: {answer}");
+    }
+}
+
 /// H10.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_set_cookie_of_the_auth_prefix_is_dropped() {
