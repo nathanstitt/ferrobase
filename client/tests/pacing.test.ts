@@ -369,9 +369,11 @@ describe('write order under rate_limited refusals', () => {
                     vi.advanceTimersByTime(Math.floor(random() * 1500))
                 }
             }
-            // The end: the server accepts everything, and time passes until every write settled. The async advance runs the
-            // callbacks of the settled writes, so that the loop ends with the last one (a few rounds, not all 200).
-            for (let round = 0; round < 200 && settled < made.length; round += 1) {
+            // The end: the server accepts everything, and time passes until every write settled and the server answered every
+            // write frame that the client sent. A write can settle (reject) while a frame of it is still on the wire: that
+            // frame must reach the server too, else a rejected write that the server applies would pass. The async advance
+            // runs the callbacks of the settled writes, so that the loop ends after a few rounds, not all 200.
+            for (let round = 0; round < 200 && (settled < made.length || answered < writeFrames(socket).length); round += 1) {
                 serve(false)
                 await vi.advanceTimersByTimeAsync(1500)
             }
