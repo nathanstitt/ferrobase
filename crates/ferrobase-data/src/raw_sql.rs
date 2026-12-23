@@ -131,6 +131,8 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // write of a user is judged by them.
     "ferrobase_owner_role",
     "first_value",
+    // The case fold of `crate::text_keys`: a pure function of its argument.
+    "fold",
     "format",
     "fts5_get_locale",
     "fts5_insttoken",
@@ -187,6 +189,8 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "matchinfo",
     "max",
     "min",
+    // The natural sort key of `crate::text_keys`: a pure function of its argument.
+    "natural",
     "nth_value",
     "ntile",
     "nullif",
@@ -263,7 +267,7 @@ fn auth_trigger(accessor: Option<&str>, auth_triggers: &[&str]) -> bool {
 
 /// The first keyword of `text`, after white space, comments and empty statements: the keyword of the statement that
 /// `Batch` prepares first. `None` when the text has no keyword there.
-fn first_keyword(text: &str) -> Option<&str> {
+pub(crate) fn first_keyword(text: &str) -> Option<&str> {
     let mut rest = text;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
@@ -347,13 +351,13 @@ impl RawFailure {
     }
 }
 
-fn refused(code: &'static str, message: String, field: Option<String>) -> RawFailure {
+pub(crate) fn refused(code: &'static str, message: String, field: Option<String>) -> RawFailure {
     RawFailure::Refused(DbError { code, message, field, reason: None })
 }
 
 /// The refusal of an action of the allow-list or of a layer of the connection: `audit_read_only` for a write of the audit
 /// log, else `forbidden_sql`.
-fn forbidden(message: impl Into<String>) -> RawFailure {
+pub(crate) fn forbidden(message: impl Into<String>) -> RawFailure {
     let message = message.into();
     let code = if crate::audit::is_read_only_refusal(&message) { crate::audit::AUDIT_READ_ONLY } else { "forbidden_sql" };
     refused(code, message, None)
@@ -660,14 +664,14 @@ fn raw_limits() -> [(SqlLimit, i32); 4] {
     ]
 }
 
-/// The raw layer of the authorizer chain, the progress handler and the limits of `raw_limits` on a connection while it
-/// lives. The drop takes the raw layer off the chain (and no other layer: the layers of the connection, such as the
-/// guard of the auth tables, stay), puts back the progress handler of the end below it on the stack of the writer (or
-/// removes the handler when there is none) and puts each limit back, also when the owner returns early or panics.
-struct Fence<'c> {
+/// A layer of the authorizer chain, the progress handler and a set of SQLite limits on a connection while it lives. The
+/// drop takes the layer off the chain (and no other layer: the layers of the connection, such as the guard of the auth
+/// tables, stay), puts back the progress handler of the end below it on the stack of the writer (or removes the handler
+/// when there is none) and puts each limit back, also when the owner returns early or panics. Raw SQL uses it with the
+/// raw layer and `raw_limits`; a read as a user with the read layer and its own limits (`crate::user_read`).
+pub(crate) struct Fence<'c> {
     conn: &'c Connection,
-    seen: Arc<Mutex<Seen>>,
-    /// The raw layer on the authorizer chain of this thread; its drop takes the layer off.
+    /// The layer on the authorizer chain of this thread; its drop takes the layer off.
     _layer: authorizer::Pushed,
     /// The end of the statement on the progress handler; its drop puts back the handler of the end below it.
     _stop: Stop<'c>,
@@ -676,72 +680,89 @@ struct Fence<'c> {
 }
 
 impl<'c> Fence<'c> {
-    /// Pushes the raw layer on the authorizer chain, and installs a progress handler that stops a statement at `end` on
-    /// the clock of `timer`, and the limits of `raw_limits`. `auth_triggers`: the triggers of the auth guard of the
-    /// database (none before the guard is set). `peers`: the scope check of the package of the statement. `ends`: the
-    /// stack of the ends of the writer (`crate::progress`), on which the end of the statement goes; `None` on a
-    /// connection with no other end (a reader, a migration step, a raw write outside a transaction).
+    /// Pushes `layer` on the authorizer chain, and installs a progress handler that stops a statement at `end` on the
+    /// clock of `timer`, and each limit of `limits`. `ends`: the stack of the ends of the writer (`crate::progress`,
+    /// G93), on which the end of the statement goes, so that the drop puts back the handler of the end below it. `None`
+    /// on a connection with no other end (a reader, a migration step, a raw write outside a transaction): the drop
+    /// removes the handler.
     ///
     /// # Errors
     ///
     /// A fatal `storage` error when SQLite refuses a limit (it does not for a valid category): the statement must not
     /// run without it. The limits set before it are put back.
-    fn install(
+    pub(crate) fn install(
         conn: &'c Connection,
-        end: Instant,
-        timer: &Arc<dyn HookTimer>,
-        auth_triggers: &'static [&'static str],
-        mut peers: Option<PeerCheck>,
+        (end, timer): (Instant, &Arc<dyn HookTimer>),
+        layer: authorizer::Layer,
+        limits: &[(SqlLimit, i32)],
         ends: Option<&'c Ends>,
     ) -> Result<Fence<'c>, RawFailure> {
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let sink = seen.clone();
-        let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
-            let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
-            seen.actions += 1;
-            if let Some(message) = peers.as_mut().and_then(|peers| peers.refusal(context)) {
-                seen.not_a_peer.get_or_insert_with(|| message.clone());
-                return Err(message);
-            }
-            if let AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } = context.action
-                && context.accessor.is_none()
-                && table_name.eq_ignore_ascii_case(crate::guard::USERS_TABLE)
-            {
-                seen.writes_users = true;
-            }
-            judge(context, seen.prepared, auth_triggers).inspect_err(|message| {
-                seen.denied.get_or_insert_with(|| message.clone());
-            })
-        }));
+        Fence::build(conn, (end, timer), layer, limits, (Vec::new(), ends))
+    }
+
+    /// As [`Fence::install`] with no stack; the progress handler also stops the statement when a flag of `flags` is
+    /// set. An interrupt that comes when no statement of the connection is active is cleared at the next step
+    /// (`sqlite3_step`), so a flag that is set before the first step still stops the statement here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fence::install`].
+    pub(crate) fn install_watched(
+        conn: &'c Connection,
+        (end, timer): (Instant, Arc<dyn HookTimer>),
+        layer: authorizer::Layer,
+        limits: &[(SqlLimit, i32)],
+        flags: Vec<Arc<AtomicBool>>,
+    ) -> Result<Fence<'c>, RawFailure> {
+        Fence::build(conn, (end, &timer), layer, limits, (flags, None))
+    }
+
+    /// The fence: the layer, the end with the stop `flags` on the progress handler (on `ends` when given), and `limits`.
+    fn build(
+        conn: &'c Connection,
+        (end, timer): (Instant, &Arc<dyn HookTimer>),
+        layer: authorizer::Layer,
+        limits: &[(SqlLimit, i32)],
+        (flags, ends): (Vec<Arc<AtomicBool>>, Option<&'c Ends>),
+    ) -> Result<Fence<'c>, RawFailure> {
+        let layer = authorizer::push(layer);
         authorizer::clear_last_refusal();
-        let stop = Stop::push(ends, conn, end, timer);
-        let mut fence = Fence { conn, seen, _layer: layer, _stop: stop, limits: Vec::new() };
-        for (limit, value) in raw_limits() {
+        let stop = Stop::push_watched(ends, conn, (end, timer), flags);
+        let mut fence = Fence { conn, _layer: layer, _stop: stop, limits: Vec::new() };
+        for &(limit, value) in limits {
             let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
             fence.limits.push((limit, before));
         }
         Ok(fence)
     }
+}
 
-    /// True when the statement of server code inserts or updates a row of `users` (`Seen::writes_users`).
-    fn writes_users(&self) -> bool {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).writes_users
-    }
+/// The raw layer of the authorizer chain over `seen`. `auth_triggers`: the triggers of the auth guard of the database
+/// (none before the guard is set). `peers`: the scope check of the package of the statement.
+fn raw_layer(seen: &Arc<Mutex<Seen>>, auth_triggers: &'static [&'static str], mut peers: Option<PeerCheck>) -> authorizer::Layer {
+    let sink = seen.clone();
+    Box::new(move |context: &AuthContext<'_>| {
+        let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.actions += 1;
+        if let Some(message) = peers.as_mut().and_then(|peers| peers.refusal(context)) {
+            seen.not_a_peer.get_or_insert_with(|| message.clone());
+            return Err(message);
+        }
+        if let AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } = context.action
+            && context.accessor.is_none()
+            && table_name.eq_ignore_ascii_case(crate::guard::USERS_TABLE)
+        {
+            seen.writes_users = true;
+        }
+        judge(context, seen.prepared, auth_triggers).inspect_err(|message| {
+            seen.denied.get_or_insert_with(|| message.clone());
+        })
+    })
+}
 
-    /// The count of actions so far and the first refusal.
-    fn seen(&self) -> (usize, Option<String>) {
-        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        (seen.actions, seen.denied.clone())
-    }
-
-    /// The message of the first action on a table of a package that the statement cannot address.
-    fn not_a_peer(&self) -> Option<String> {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).not_a_peer.clone()
-    }
-
-    /// The statement of server code was prepared and checked (`Seen::prepared`).
-    fn mark_prepared(&self) {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).prepared = true;
+impl Seen {
+    fn lock(seen: &Mutex<Seen>) -> std::sync::MutexGuard<'_, Seen> {
+        seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -770,16 +791,17 @@ pub(crate) struct Prepared<'c> {
 /// of the statement. Only a failure that is the interrupt counts: a round that came while no statement ran stops no
 /// statement, and a later failure keeps its own cause. `None` when the read was not stopped, and for a statement on
 /// the writer (`stopped` is `None`).
-fn stopped_read(stopped: Option<&Arc<AtomicBool>>, error: &rusqlite::Error) -> Option<RawFailure> {
+pub(crate) fn stopped_read(stopped: Option<&Arc<AtomicBool>>, error: &rusqlite::Error) -> Option<RawFailure> {
     let interrupted = error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted);
     stopped.filter(|flag| interrupted && flag.load(Ordering::SeqCst)).map(|_| RawFailure::Refused(DbError::from(&QueryError::Stopped)))
 }
 
 /// The error of a failed prepare. The progress handler runs during a prepare too: a prepare that it stopped is the
 /// fatal `hook_timeout` of a stopped step (the time of the transaction is over, so its next request would fail at
-/// once). A text longer than SQLite's limit is `forbidden_sql`. Any other failure (a syntax error, an unknown table)
-/// is a `storage` refusal: nothing ran, and the transaction goes on.
-fn prepare_error(error: &rusqlite::Error, limit: Limit) -> RawFailure {
+/// once). A text longer than SQLite's limit (`max_text` bytes) is `forbidden_sql`. Any other failure (a syntax error,
+/// an unknown table) is a `storage` refusal: nothing ran, and the transaction goes on; `detail` gives the text of its
+/// cause.
+fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize, detail: Detail) -> RawFailure {
     match error.sqlite_error_code() {
         Some(ErrorCode::OperationInterrupted) => {
             tracing::error!(
@@ -789,9 +811,34 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit) -> RawFailure {
             );
             RawFailure::Fatal(WriteError::HookTimeout { limit })
         }
-        Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")),
-        _ => refused("storage", format!("the statement cannot be prepared: {error}{}", sqlite_codes(error)), None),
+        Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {max_text} bytes")),
+        _ => refused("storage", format!("the statement cannot be prepared: {}", detail(error)), None),
     }
+}
+
+/// How the cause of a failure of SQLite becomes text.
+pub(crate) type Detail = fn(&rusqlite::Error) -> String;
+
+/// The whole error with SQLite's codes. rusqlite's text of a prepare error holds the statement (`… in <sql> at offset
+/// N`): right for raw SQL, whose text is the text of server code.
+pub(crate) fn whole_detail(error: &rusqlite::Error) -> String {
+    format!("{error}{}", sqlite_codes(error))
+}
+
+/// SQLite's message and codes only, never the statement or an offset into it: for a text that holds more than the text
+/// of its caller (the fragments of a read as a user, with their rules and the facts of the user).
+pub(crate) fn message_detail(error: &rusqlite::Error) -> String {
+    let message = match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
+        rusqlite::Error::SqliteFailure(failure, message) => message.clone().unwrap_or_else(|| failure.to_string()),
+        // Only the name of the variant: the fields of another variant are not read here.
+        other => {
+            let debug = format!("{other:?}");
+            let variant = debug.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+            format!("SQLite failed with the rusqlite error {variant}")
+        }
+    };
+    format!("{message}{}", sqlite_codes(error))
 }
 
 /// SQLite's primary and extended code of `error`, for the cause of a `storage` error (empty for an error that is not
@@ -835,14 +882,7 @@ pub(crate) fn prepare_raw<'c>(
     if text.len() > MAX_SQL_TEXT_BYTES {
         return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
     }
-    if text.contains('\0') {
-        return Err(forbidden("the text holds a NUL byte: SQLite would ignore the text after it"));
-    }
-    // SQLite asks the authorizer nothing about `VACUUM`: `VACUUM INTO f(x)` shows only the call of `f`, and it would copy
-    // the database to a file.
-    if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
-        return Err(forbidden("raw SQL cannot run VACUUM"));
-    }
+    check_text(text, "raw SQL")?;
     // The read of the triggers is a statement of the read: a stop round can interrupt it as it interrupts the raw
     // statement.
     let peers = scope.map(|(scope, triggers)| PeerCheck::new(scope.clone(), "raw SQL", conn, triggers)).transpose().map_err(|error| {
@@ -850,11 +890,15 @@ pub(crate) fn prepare_raw<'c>(
             RawFailure::Fatal(write_storage(format!("the triggers of the database cannot be read: {error}{}", sqlite_codes(&error))))
         })
     })?;
-    let fence = Fence::install(conn, end.at, timer, auth_triggers, peers, ends)?;
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let fence = Fence::install(conn, (end.at, timer), raw_layer(&seen, auth_triggers, peers), &raw_limits(), ends)?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
-    let (actions, denied) = fence.seen();
-    if let Some(message) = fence.not_a_peer() {
+    let (actions, denied, not_a_peer, writes_users) = {
+        let seen = Seen::lock(&seen);
+        (seen.actions, seen.denied.clone(), seen.not_a_peer.clone(), seen.writes_users)
+    };
+    if let Some(message) = not_a_peer {
         return Err(refused("sql_not_a_peer", message, None));
     }
     if let Some(message) = denied {
@@ -862,26 +906,11 @@ pub(crate) fn prepare_raw<'c>(
     }
     // With the auth guard, a replace of a `users` row would delete the user's private rows through the delete trigger
     // (`recursive_triggers` is on): raw SQL changes a user with an upsert, and removes one with a delete.
-    if !auth_triggers.is_empty() && fence.writes_users() && has_replace_keyword(text) {
+    if !auth_triggers.is_empty() && writes_users && has_replace_keyword(text) {
         return Err(forbidden(REPLACE_OF_A_USER));
     }
-    let mut statement = match first {
-        Ok(Some(statement)) => statement,
-        Ok(None) => return Err(forbidden("one statement for each call: the text has no statement")),
-        // A layer of the connection (the guard of the auth tables) refused an action that the raw layer allowed.
-        Err(error) if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) => {
-            return Err(forbidden(authorizer::take_last_refusal().unwrap_or_else(|| "the authorizer refused the statement".to_string())));
-        }
-        Err(error) => return Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, end.limit))),
-    };
-    if !matches!(batch.next(), Ok(None)) {
-        return Err(forbidden("one statement for each call: the text has more after its first statement"));
-    }
-    if actions == 0 {
-        // An empty text or a comment has no statement. A connection whose authorizer is not the chain (its raw layer saw
-        // nothing) is refused here too: no raw statement runs unchecked.
-        return Err(forbidden("one statement for each call: the text has no statement that the authorizer can check"));
-    }
+    let mut statement = first_statement(first, stopped, (end.limit, MAX_SQL_TEXT_BYTES), whole_detail)?;
+    one_statement(&mut batch, actions)?;
     let count = statement.parameter_count();
     if count != params.len() {
         return Err(forbidden(format!("the statement has {count} markers and the call gives {} values", params.len())));
@@ -894,12 +923,73 @@ pub(crate) fn prepare_raw<'c>(
             .raw_bind_parameter(index + 1, value)
             .map_err(|error| refused("storage", format!("a value cannot be bound: {error}"), None))?;
     }
-    fence.mark_prepared();
+    // The statement of server code was prepared and checked (`Seen::prepared`).
+    Seen::lock(&seen).prepared = true;
     Ok(Prepared { statement, limit: end.limit, stopped: stopped.cloned(), _fence: fence })
 }
 
+/// The checks of a text that SQLite's authorizer cannot make, before its prepare: a NUL byte (SQLite stops at a NUL
+/// and ignores the rest) and `VACUUM`. `who` names the caller in the message (`raw SQL`).
+///
+/// # Errors
+///
+/// `forbidden_sql` for a NUL byte and for a text whose first keyword is `VACUUM`.
+pub(crate) fn check_text(text: &str, who: &str) -> Result<(), RawFailure> {
+    if text.contains('\0') {
+        return Err(forbidden("the text holds a NUL byte: SQLite would ignore the text after it"));
+    }
+    // SQLite asks the authorizer nothing about `VACUUM`: `VACUUM INTO f(x)` shows only the call of `f`, and it would copy
+    // the database to a file.
+    if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
+        return Err(forbidden(format!("{who} cannot run VACUUM")));
+    }
+    Ok(())
+}
+
+/// The first statement of a text, from the first step of its `Batch`. `max_text`: the length limit of the text, for the
+/// message of SQLite's `TOOBIG`. `detail`: the text of the cause of a `storage` error.
+///
+/// # Errors
+///
+/// `forbidden_sql` for no statement and for a refusal of a layer of the connection (the guard of the auth tables, after
+/// the layer of the caller allowed the action); `server_busy` for a read that a stop round stopped; the errors of
+/// `prepare_error`.
+pub(crate) fn first_statement<'c>(
+    first: rusqlite::Result<Option<Statement<'c>>>,
+    stopped: Option<&Arc<AtomicBool>>,
+    (limit, max_text): (Limit, usize),
+    detail: Detail,
+) -> Result<Statement<'c>, RawFailure> {
+    match first {
+        Ok(Some(statement)) => Ok(statement),
+        Ok(None) => Err(forbidden("one statement for each call: the text has no statement")),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) => {
+            Err(forbidden(authorizer::take_last_refusal().unwrap_or_else(|| "the authorizer refused the statement".to_string())))
+        }
+        Err(error) => Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, limit, max_text, detail))),
+    }
+}
+
+/// The checks after the first statement of a text: the second step of `batch` must give no statement, and the layer of
+/// the caller must have seen `actions` > 0.
+///
+/// # Errors
+///
+/// `forbidden_sql` for more after the first statement, and for a statement that the authorizer did not see.
+pub(crate) fn one_statement(batch: &mut Batch<'_, '_>, actions: usize) -> Result<(), RawFailure> {
+    if !matches!(batch.next(), Ok(None)) {
+        return Err(forbidden("one statement for each call: the text has more after its first statement"));
+    }
+    if actions == 0 {
+        // An empty text or a comment has no statement. A connection whose authorizer is not the chain (its layer saw
+        // nothing) is refused here too: no statement of server code runs unchecked.
+        return Err(forbidden("one statement for each call: the text has no statement that the authorizer can check"));
+    }
+    Ok(())
+}
+
 /// The JSON value of one result column, or `invalid_row` that names the column.
-fn json_value(column: &str, value: ValueRef<'_>) -> Result<serde_json::Value, RawFailure> {
+pub(crate) fn json_value(column: &str, value: ValueRef<'_>) -> Result<serde_json::Value, RawFailure> {
     let invalid = |why: &str| refused("invalid_row", format!("the column \"{column}\" {why}"), Some(column.to_string()));
     match value {
         ValueRef::Null => Ok(serde_json::Value::Null),
@@ -917,7 +1007,7 @@ fn json_value(column: &str, value: ValueRef<'_>) -> Result<serde_json::Value, Ra
 }
 
 /// About the bytes of a value in a JSON text, read from SQLite's value before any copy.
-fn value_size(value: ValueRef<'_>) -> usize {
+pub(crate) fn value_size(value: ValueRef<'_>) -> usize {
     match value {
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len() + 2,
         _ => 8,
@@ -926,7 +1016,7 @@ fn value_size(value: ValueRef<'_>) -> usize {
 
 /// The error of a failed step: the limit is fatal (`hook_timeout`); a constraint of the table is a refusal of the
 /// statement (`conflict` for a key, else `invalid_row`); any other failure of SQLite is fatal (`storage`).
-fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
+pub(crate) fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
     let rusqlite::Error::SqliteFailure(failure, message) = &error else {
         return RawFailure::Fatal(write_storage(format!("a raw statement failed: {error}")));
     };
@@ -1180,6 +1270,12 @@ mod tests {
         Deadline::after(&SystemTimer, Duration::from_secs(3600), Limit::DbTransaction)
     }
 
+    /// The fence of a raw statement (the raw layer and `raw_limits`) on `conn`, ending at `end`.
+    fn raw_fence(conn: &Connection, end: Instant) -> Fence<'_> {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        Fence::install(conn, (end, &timer()), raw_layer(&seen, &[], None), &raw_limits(), None).unwrap()
+    }
+
     fn connection() -> Connection {
         let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE demo_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
@@ -1273,14 +1369,14 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         conn.execute_batch("CREATE TABLE after_success (a)").expect("no authorizer after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, Instant::now(), &timer(), &[], None, None).unwrap();
+            let _fence = raw_fence(&conn, Instant::now());
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
         conn.execute_batch("CREATE TABLE after_panic (a)").expect("no authorizer after a panic");
         // A deadline that passed: with the handler left on, this statement would be stopped.
         let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        drop(Fence::install(&conn, past.at, &timer(), &[], None, None).unwrap());
+        drop(raw_fence(&conn, past.at));
         assert_eq!(count_to_100000(&conn), Ok(100_000), "no progress handler after the fence");
     }
 
@@ -1304,7 +1400,8 @@ mod tests {
         assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the end of the request stops a statement");
         assert!(request.fired());
         {
-            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, Some(&ends)).unwrap();
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let _fence = Fence::install(&conn, (far().at, &timer()), raw_layer(&seen, &[], None), &raw_limits(), Some(&ends)).unwrap();
             assert_eq!(count_to_100000(&conn), Ok(100_000), "the handler of the fence is on top");
         }
         assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the handler of the request is back");
@@ -1320,7 +1417,7 @@ mod tests {
         let before: Vec<i32> = raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect();
         assert!(before.iter().zip(raw_limits()).all(|(old, (_, value))| *old > value), "each limit is lower than SQLite's default");
         {
-            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, None).unwrap();
+            let _fence = raw_fence(&conn, far().at);
             for (limit, value) in raw_limits() {
                 assert_eq!(conn.limit(limit).unwrap(), value, "{limit:?}");
             }
@@ -1333,7 +1430,7 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         assert_eq!(now(&conn), before, "after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, None).unwrap();
+            let _fence = raw_fence(&conn, far().at);
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
@@ -1349,17 +1446,33 @@ mod tests {
     fn a_stopped_prepare_is_the_hook_timeout_of_its_limit() {
         let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert_eq!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record })
         );
         assert!(matches!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Refused(DbError { code: "forbidden_sql", .. })
         ));
         assert!(matches!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Refused(DbError { code: "storage", .. })
         ));
+    }
+
+    /// `message_detail` keeps SQLite's message and codes, never the statement or the offset; another rusqlite error is
+    /// named by its variant only.
+    #[test]
+    fn the_message_detail_holds_no_statement() {
+        let input = rusqlite::Error::SqlInputError {
+            error: rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            msg: "near \"FROM\": syntax error".into(),
+            sql: "SELECT FROM (SELECT r.\"owner\" FROM main.\"t\" AS r)".into(),
+            offset: 7,
+        };
+        assert_eq!(message_detail(&input), "near \"FROM\": syntax error (SQLite code 1, extended code 1)");
+        assert!(whole_detail(&input).contains("main.\"t\""), "raw SQL keeps the whole text");
+        let other = rusqlite::Error::InvalidColumnName("secret".into());
+        assert_eq!(message_detail(&other), "SQLite failed with the rusqlite error InvalidColumnName");
     }
 
     /// A reader connection is opened with `query_only`: a write that came to it by a defect of the routing still

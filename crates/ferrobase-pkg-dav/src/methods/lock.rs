@@ -1,5 +1,9 @@
-//! `LOCK` and `UNLOCK` of a file, a folder or the root folder of a file entry (spec 13.4; RFC 4918 sections 9.10 and
-//! 9.11), and the lock check that each write method calls before its hook ([`check`]).
+//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar or a calendar object (spec 3,
+//! 13.2, 13.4; RFC 4918 sections 9.10 and 9.11), and the lock check that each write method calls before its hook
+//! ([`check`]).
+//!
+//! A LOCK of a missing calendar object is 409 `dav_lock_no_object` and makes nothing: an empty object is not a valid
+//! calendar text, so the lock-null resource of a file has no calendar twin.
 //!
 //! - A LOCK with a `lockinfo` body makes a lock: 200 on a resource that exists, with a write privilege of the user on it
 //!   (else 403: a reader cannot block the writers); 201 on a name that does not exist, which first gets an empty file row
@@ -17,7 +21,7 @@ use std::time::Duration;
 
 use crate::error::DavError;
 use crate::files::{etag_of, need_privileges, props_key, refusal};
-use crate::if_header::{IfHeader, parse_if};
+use crate::if_header::{IfHeader, Test, parse_if};
 use crate::locks::{Lock, LockDepth, LockRequest, LockScope, LockTarget, WriteCheck, check_write, lock_path};
 use crate::mapping::FileEntry;
 use crate::methods::put_file::put_file;
@@ -130,17 +134,49 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
         Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
             Resource::Folder(entry, row) => Written::at(path, entry, None, text_of(row, "id").map(str::to_string), None),
             Resource::FileEntryRoot(entry) => Written::at(path, entry, None, None, Some(path_user(path).to_string())),
+            Resource::Calendar(calendar) => Written { target: none().target.with_ancestors(vec![calendar.props_key()]), ..none() },
             _ => none(),
         },
         Resource::FileEntryRoot(entry) => Written::folder(path, entry, None),
+        // A calendar and a calendar object have their row key, so that a lock of the row at any path covers it. An
+        // object and a new name in a calendar have the calendar key as their ancestor: a lock of depth infinity on the
+        // calendar at the path of another user covers them too.
+        Resource::Calendar(calendar) => Written { target: none().target.with_row(&calendar.props_key()), ..none() },
+        Resource::CalObject(calendar, row) => {
+            let target = none().target.with_ancestors(vec![calendar.props_key()]);
+            match text_of(row, "id") {
+                Some(id) => Written { target: target.with_row(&format!("{}:{id}", calendar.entry.name)), ..none() },
+                None => Written { target, ..none() },
+            }
+        }
         _ => none(),
     }
+}
+
+/// The calendar of a calendar object at `path` (an object or a new name in it): a write that binds or unbinds a member in
+/// it. `None` for another resource.
+fn calendar_parent(path: &DavPath, resource: &Resource) -> Option<Written> {
+    let calendar = match resource {
+        Resource::CalObject(calendar, _) => calendar,
+        Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
+            Resource::Calendar(calendar) => calendar,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let DavPath::CalObject { user, entry, parent, .. } = path else { return None };
+    let path = DavPath::Calendar { user: user.clone(), entry: entry.clone(), parent: parent.clone() };
+    let target = LockTarget::at(&lock_path(&path)).with_row(&calendar.props_key());
+    Some(Written { target, entry: None, from: None, skip: 0, root_owner: None, always: false })
 }
 
 /// The folder of `resource` at `path` (a bind or an unbind changes it, RFC 4918 section 7.4): the path with no last
 /// name, and the row of the folder. For a row, the folder is its `parent` (a row of another user for a shared root);
 /// for a missing name, the folder that the resolve found. `None` for a path with no names.
 pub(crate) fn written_parent(path: &DavPath, resource: &Resource) -> Option<Written> {
+    if let Some(calendar) = calendar_parent(path, resource) {
+        return Some(calendar);
+    }
     let parent_path = parent_path(path)?;
     match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => match text_of(row, &entry.parent) {
@@ -288,11 +324,40 @@ pub(crate) fn parent_path(path: &DavPath) -> Option<DavPath> {
     Some(DavPath::Files { user: user.clone(), entry: entry.clone(), names: above.to_vec() })
 }
 
-/// The ETag of `resource` at `path`, for the entity tags of the `If` header: a file with a stored file has one.
-pub(crate) fn etag_pair(path: &DavPath, resource: &Resource) -> Option<(String, String)> {
-    match resource {
+/// The ETag of `resource` at `path`, for the entity tags of the `If` header: a file with a stored file and a calendar
+/// object have one. The ETag of an object is the ETag of its GET (spec 16.4): of the text that it builds or merges when
+/// the web app made or changed the row, read as the user of `target`.
+///
+/// The text of an object is made only when the `If` header of `headers` names an entity tag (fix round 1, I2): a write
+/// with no such condition does not depend on the `read` hook.
+///
+/// # Errors
+/// The errors of [`crate::object::get::object_text`] for a calendar object.
+pub(crate) async fn etag_pair(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    path: &DavPath,
+    resource: &Resource,
+) -> Result<Option<(String, String)>, DavError> {
+    Ok(match resource {
         Resource::File(_, _, Some(record)) => Some((lock_path(path), etag_of(record))),
+        Resource::CalObject(calendar, row) if if_names_tag(headers) => {
+            Some((lock_path(path), crate::object::get::calendar_text(target, calendar, row).await?.etag))
+        }
         _ => None,
+    })
+}
+
+/// True when the `If` header of `headers` holds an entity-tag condition (RFC 4918 section 10.4), as the parsed header
+/// gives it: a `[` in a resource tag (an IPv6 host) is no condition. A header that does not parse gives true: the lock
+/// check refuses it later with 400, and until then the safe answer is to make the ETag.
+pub(crate) fn if_names_tag(headers: &HeaderMap) -> bool {
+    match if_header(headers) {
+        Ok(Some(parsed)) => {
+            parsed.lists.iter().flat_map(|(_, conditions)| conditions).any(|condition| matches!(condition.test, Test::Etag(_)))
+        }
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -413,13 +478,19 @@ fn answer(target: &Target<'_>, lock: &Lock, status: StatusCode, new: bool) -> Re
 /// The answer of a `LOCK` of the resource of `target` with the request `headers` and `body`.
 ///
 /// # Errors
-/// 405 outside the file tree; 400 for a bad `Depth`, a bad body, an owner over 4 KiB or a refresh with no token; 409 for
-/// a missing parent; 403 `need-privileges` for a user with no write privilege; 412 for a refresh of no lock of the user;
+/// 405 for a path that is not a file path, a calendar or a calendar object; 400 for a bad `Depth`, a bad body, an owner
+/// over 4 KiB or a refresh with no token; 409 for a missing parent and a missing calendar object; 403 `need-privileges`
+/// for a user with no write privilege on the resource (a calendar object: the update or delete rule of its own row, as
+/// PUT and DELETE judge it); 412 for a refresh of no lock of the user;
 /// 423 `no-conflicting-lock`; 503 `dav_user_locks_full` and `dav_locks_full`; the refusals of the PUT of a new name.
 pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
-    if !matches!(path, DavPath::Files { .. }) {
-        return Err(refusal(405, "dav_not_lockable"));
+    match (path, resource) {
+        (DavPath::Files { .. } | DavPath::Calendar { .. }, _) => {}
+        // An empty object is not a valid calendar text: a LOCK of a new name makes no row and no lock (fix round 2).
+        (DavPath::CalObject { .. }, Resource::Missing { .. }) => return Err(refusal(409, "dav_lock_no_object")),
+        (DavPath::CalObject { .. }, _) => {}
+        _ => return Err(refusal(405, "dav_not_lockable")),
     }
     let depth = depth_of(headers)?;
     let timeout = timeout_of(headers);
@@ -611,5 +682,20 @@ mod tests {
         assert_eq!(tag_path("http://other.test/dav/files/u1/drive/a", &host, &roots), None);
         assert_eq!(tag_path("/api/x", &host, &roots), None);
         assert_eq!(tag_path("urn:uuid:x", &host, &roots), None);
+    }
+
+    fn if_of(value: &'static str) -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::HeaderName::from_static("if"), HeaderValue::from_static(value))])
+    }
+
+    /// Final review B, minor 8: only an entity-tag condition names a tag. A tagged list with an IPv6 host and a state
+    /// token names none; the twins with an entity tag (tagged or not, with `Not` too) name one; no header names none.
+    #[test]
+    fn only_an_entity_tag_condition_names_a_tag() {
+        assert!(!if_names_tag(&if_of("<http://[::1]/dav/cal/u/calendar/c/a.ics> (<urn:uuid:token>)")));
+        assert!(if_names_tag(&if_of("<http://[::1]/dav/cal/u/calendar/c/a.ics> ([\"etag\"])")));
+        assert!(if_names_tag(&if_of("(<urn:uuid:token> Not [\"etag\"])")));
+        assert!(!if_names_tag(&if_of("(<urn:uuid:token>)")));
+        assert!(!if_names_tag(&HeaderMap::new()));
     }
 }

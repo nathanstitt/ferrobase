@@ -28,6 +28,7 @@ use crate::side::Taken;
 use crate::table::{
     MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
 };
+use crate::user_reads::SchemaNames;
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
 
 /// The memory limit of the runtime of `evaluate_pure`.
@@ -248,6 +249,8 @@ pub(crate) struct PoolShares {
     pub(crate) seed: Option<Arc<SeedSource>>,
     /// The engine counts of the start of the server that the pool belongs to.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool, for the early checks of `ctx.db.read` (ruling 1 of plan user-sql-read).
+    pub(crate) schema_names: Arc<SchemaNames>,
 }
 
 /// What a runtime thread does at its start.
@@ -266,6 +269,8 @@ pub(crate) struct Start {
     pub(crate) seed: Option<Arc<SeedSource>>,
     /// The counts of the start of the server that the thread belongs to.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool: the natives `schemaHas` and `isTableName` read them.
+    pub(crate) schema_names: Arc<SchemaNames>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -745,7 +750,7 @@ impl RuntimeThread {
         counts: Arc<EngineCounts>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        let shares = PoolShares { package_config: Arc::default(), seed: None, counts };
+        let shares = PoolShares { package_config: Arc::default(), seed: None, counts, schema_names: Arc::default() };
         RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
     }
 
@@ -759,9 +764,9 @@ impl RuntimeThread {
         stacks: Option<Arc<StackMap>>,
         shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let PoolShares { package_config, seed, counts } = shares;
+        let PoolShares { package_config, seed, counts, schema_names } = shares;
         let bundle = Arc::new(bundle.clone());
-        RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts })
+        RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts, schema_names })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -1211,6 +1216,8 @@ pub(crate) struct State {
     package_config: Arc<PackageConfig>,
     /// The seed source of the pool: one `Arc` for each runtime and each call runtime of a shared thread.
     seed: Option<Arc<SeedSource>>,
+    /// The schema names of the pool (`schemaHas`, `isTableName`, `readHoldMaxMs`).
+    schema_names: Arc<SchemaNames>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
@@ -1294,7 +1301,12 @@ fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<Strin
 const MAX_FIELD_NAME_BYTES: usize = 16;
 
 impl State {
-    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>, seed: Option<Arc<SeedSource>>) -> State {
+    pub(crate) fn new(
+        control: Arc<Control>,
+        package_config: Arc<PackageConfig>,
+        seed: Option<Arc<SeedSource>>,
+        schema_names: Arc<SchemaNames>,
+    ) -> State {
         State {
             open: Cell::new(false),
             raw: RefCell::default(),
@@ -1316,6 +1328,7 @@ impl State {
             control,
             package_config,
             seed,
+            schema_names,
             refusals: Arc::default(),
         }
     }
@@ -1627,7 +1640,8 @@ impl State {
         }
         let (call, request) = self.new_request(function)?;
         let package = asker.package();
-        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        // A cancel of a read statement (`read.cancel`) is answered at once, as a `cancel` is: it is no work in flight.
+        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel | crate::side::SideKind::ReadCancel));
         let counted = kind.is_some_and(crate::side::SideKind::takes_permit);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
@@ -1898,6 +1912,19 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
             settings.config_get(&ctx, &owner, &key)
         })?),
     )?;
+    // The early checks of `ctx.db.read` (ruling 1 of plan user-sql-read): the names of the pool's schema and the peers of
+    // this package. Sync, and only an early error: Rust checks each name and each peer again.
+    let names = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "schemaHas",
+        Property::from(Function::new(ctx.clone(), move |collection: String, field: Option<String>| -> &'static str {
+            names.schema_names.has(&owner, &collection, field.as_deref()).text()
+        })?),
+    )?;
+    let names = state.clone();
+    natives.prop("isTableName", Property::from(Function::new(ctx.clone(), move |name: String| names.schema_names.is_table(&name))?))?;
+    natives.prop("readHoldMaxMs", Property::from(state.schema_names.hold_max_ms()))?;
     // `ctx.id(key)` of a seed (ruling 31): the package is the one that bound, so a seed cannot name the id of another's row.
     let owner = package.clone();
     natives.prop(

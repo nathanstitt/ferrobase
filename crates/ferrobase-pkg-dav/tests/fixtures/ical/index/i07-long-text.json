@@ -1,0 +1,20 @@
+{
+  "summaryOfText": { "repeat": "a", "count": 3999, "then": "€b" },
+  "index": {
+    "uid": "i7@example.test",
+    "component": "VEVENT",
+    "summary": { "repeat": "a", "count": 3999, "then": "€" },
+    "description": null,
+    "location": null,
+    "start": 1780308000000,
+    "end": 1780311600000,
+    "allDay": false,
+    "tz": null,
+    "rrule": null,
+    "recurrenceEnd": null,
+    "status": null,
+    "due": null,
+    "transp": null,
+    "organizer": null
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "uid": "i6-none@example.test",
+  "component": "VTODO",
+  "summary": "No date at all",
+  "description": null,
+  "location": null,
+  "start": 0,
+  "end": 0,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

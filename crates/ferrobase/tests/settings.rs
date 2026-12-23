@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 35] = [
+const FLAGS: [&str; 36] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -40,6 +40,7 @@ const FLAGS: [&str; 35] = [
     "--call-limit-ms",
     "--transaction-limit-ms",
     "--migration-step-limit-ms",
+    "--read-hold-max-ms",
     "--hook-depth",
     "--runtime-queue-limit",
     "--runtime-queue-wait-ms",
@@ -110,6 +111,7 @@ fn the_defaults_are_those_of_the_spec() {
         call_limit,
         transaction_limit,
         migration_step_limit,
+        read_hold_max,
         hook_depth,
         runtime_queue_limit,
         runtime_queue_wait,
@@ -150,6 +152,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(call_limit, ms(10_000));
     assert_eq!(transaction_limit, ms(1000));
     assert_eq!(migration_step_limit, ms(600_000));
+    assert_eq!(read_hold_max, ms(600_000));
     assert_eq!(hook_depth, 8);
     assert_eq!(runtime_queue_limit, 1000);
     assert_eq!(runtime_queue_wait, ms(5000));
@@ -242,6 +245,22 @@ fn the_config_key_sets_the_wall_limit_for_hooks() {
         error.contains("--hook-wall-limit-ms") && error.contains("--transaction-hook-limit-ms") && error.contains("ferrobase.toml"),
         "{error}"
     );
+}
+
+/// `--read-hold-max-ms` / `serverCode.readHoldMaxMs` (plan user-sql-read, design 2a): the longest hold of a read as a
+/// user, 600,000 ms by default. It reaches the limits of the writer (`HookLimits::read_hold_max`), beside the default
+/// work budget of a statement (30 s). The flag and the key set it; 0 is refused with the name of the flag.
+#[test]
+fn read_hold_max_defaults_to_600000() {
+    let default = settings_of(&[]);
+    assert_eq!(default.read_hold_max, ms(600_000));
+    assert_eq!((default.hooks().read_hold_max, default.hooks().read_statement), (ms(600_000), ms(30_000)));
+    let flag = settings_of(&["--read-hold-max-ms", "1234"]);
+    assert_eq!((flag.read_hold_max, flag.hooks().read_hold_max), (ms(1234), ms(1234)));
+    let key = code_of_file("[serverCode]\nreadHoldMaxMs = 4321\n").unwrap();
+    assert_eq!(key.hooks().read_hold_max, ms(4321));
+    let error = parse(&["--read-hold-max-ms", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--read-hold-max-ms"), "{error}");
 }
 
 #[test]
@@ -405,6 +424,7 @@ fn each_flag_sets_its_field() {
         "27",
         "29",
         "61",
+        "65",
         "4",
         "31",
         "33",
@@ -446,6 +466,7 @@ fn each_flag_sets_its_field() {
         call_limit: ms(27),
         transaction_limit: ms(29),
         migration_step_limit: ms(61),
+        read_hold_max: ms(65),
         hook_depth: 4,
         runtime_queue_limit: 31,
         runtime_queue_wait: ms(33),
@@ -493,6 +514,7 @@ fn each_flag_sets_its_field() {
         "--before-commit",
         "--transaction",
         "--migration-step",
+        "--read-hold",
         "--guard",
         "--call",
         "--after-hook",

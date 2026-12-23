@@ -186,12 +186,84 @@ declare module 'ferrobase:server' {
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
+
+    // A read with SQL as a user (`db.read`, spec section 6.5a).
+
+    /** The brand of a fragment: only `read.sql`, `read.table`, `read.field`, `read.alias` and `read.join` make one. */
+    const fragmentMark: unique symbol
+    /**
+     * A part of a statement of `db.read`. It is a frozen object with no property and no `then`: it is not a promise, and
+     * a hand-made object is not a fragment (a `TypeError`).
+     */
+    export interface Fragment {
+        readonly [fragmentMark]: true
+    }
+    /** The options of `read.all`. `timeoutMs` is the work time of the statement: 1 to 30,000 ms, 30,000 by default. */
+    export interface ReadAllOptions {
+        readonly timeoutMs?: number
+        /** An abort interrupts the statement, and the promise rejects with `signal.reason`. */
+        readonly signal?: AbortSignal | null
+    }
+    /** The options of `read.stream`. `batch` is the most rows of one batch: 1 to 1,000, 500 by default. */
+    export interface ReadStreamOptions extends ReadAllOptions {
+        readonly batch?: number
+    }
+    /** One row of `EXPLAIN QUERY PLAN` (`read.explain`). */
+    export interface QueryPlanRow {
+        readonly id: number
+        readonly parent: number
+        readonly detail: string
+    }
+    /**
+     * The object of one read of `db.read`: the statements of the read run in one snapshot, as the user of the view. A
+     * statement reads a table only through `read.table`. Each use after the function of `db.read` settles is
+     * `invalid_request`.
+     */
+    export interface Read {
+        /** A fragment: the text parts are SQL text; a `${fragment}` is joined; each other `${value}` is a bound value. */
+        sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
+        /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
+        table(collection: Address): Fragment
+        /** The quoted column of a field of the collection, or of its `id`. */
+        field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
+        /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */
+        alias(name: string): Fragment
+        /** The fragments with `separator` (a fragment or SQL text) between each two. */
+        join(fragments: readonly Fragment[], separator: Fragment | string): Fragment
+        /** Runs the statement and gives all its rows. The JSON of the rows is at most the memory limit of the call: else `too_many_rows`. */
+        all<R = Record<string, unknown>>(statement: Fragment, options?: ReadAllOptions): Promise<R[]>
+        /** The rows of one statement in batches, on one cursor. A stop of the loop closes the statement. One stream at a time. */
+        stream<R = Record<string, unknown>>(statement: Fragment, options?: ReadStreamOptions): AsyncIterableIterator<R[]>
+        stream<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): AsyncIterableIterator<R[]>
+        /** The rows of `EXPLAIN QUERY PLAN` of the statement. The statement does not run. */
+        explain(statement: Fragment): Promise<QueryPlanRow[]>
+        /** The collections that the statements of this read that ran read so far (also through their rules), sorted. */
+        collections(): string[]
+    }
+    /** A view that acts for a user outside a transaction: it has `read`, a read with SQL as that user. */
+    export interface UserReadDb extends UserDb {
+        /**
+         * Opens one read snapshot, calls `fn`, and ends the snapshot when the promise of `fn` settles (also on a throw).
+         * `holdMs` is the longest time that the read holds its snapshot: 1 to `--read-hold-max-ms`, 120,000 by default (or
+         * `--read-hold-max-ms` when it is lower).
+         */
+        read<T>(fn: (read: Read) => Promise<T>, options?: { readonly holdMs?: number }): Promise<T>
+    }
+    /**
+     * `ctx.db` of a route, a function of `rpc.define`, a function rule of a channel and a listener: the view of the caller.
+     * Its transaction acts for the caller too: `tx` has the rules of the caller, and no `read`, `sql` or `as`.
+     */
+    export interface CallerDb extends UserReadDb {
+        transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>
+    }
     export interface Tx extends UserDb {
         /** The same API with the rules of `user` on every read and write. It has no `sql`. */
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
     export interface Db extends Tx {
+        /** The same API with the rules of `user` on every read and write, and `read` outside a transaction. It has no `sql`. */
+        as(user: User): UserReadDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
@@ -512,7 +584,7 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
-        readonly db: UserDb & ReadDb
+        readonly db: CallerDb & ReadDb
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
         readonly auth: AuthContext
@@ -558,8 +630,11 @@ declare module 'ferrobase:server' {
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
-        /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
-        readonly db: Db
+        /**
+         * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
+         * write). `read` is a read with SQL as the caller.
+         */
+        readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. */
@@ -600,8 +675,8 @@ declare module 'ferrobase:server' {
         readonly user: User
         /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
         readonly key: string | null
-        /** The rules of the user: each read of it is one that the user may make. */
-        readonly db: Db
+        /** The rules of the user: each read of it is one that the user may make. `read` is a read with SQL as the user. */
+        readonly db: CallerDb & ReadDb
     }
 
     /**
@@ -672,7 +747,7 @@ declare module 'ferrobase:server' {
         /** The user of the connection, after `authenticate`. Null before. */
         readonly user: Caller | null
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
-        readonly db: UserDb & ReadDb
+        readonly db: CallerDb & ReadDb
         /** Full authority. */
         readonly admin: { readonly db: AdminDb }
         /**
@@ -761,7 +836,7 @@ declare module 'ferrobase:server' {
         /** Full authority, as in an `after` hook. */
         readonly db: AdminDb
         /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
-        readonly as: UserDb | null
+        readonly as: UserReadDb | null
     }
 
     /** A function entry of a registry. Its result must be JSON (own data properties only) that the registry accepts. */

@@ -66,6 +66,12 @@ serde-content = "=0.1.2"
 thiserror = "2"
 # The XML reader and writer of the DAV package (a vendored copy, no features: no `encoding`, no `serialize`).
 quick-xml = { path = "vendor/quick-xml", default-features = false }
+# The iCalendar reader and writer of the DAV package (a vendored copy). Only the feature `jmap` (it turns on `serde` too; no `rkyv`):
+# with `jmap` off, the crate gives two `dead_code` warnings (`common::IdReference`), and CI denies warnings.
+calcard = { path = "vendor/calcard", default-features = false, features = ["jmap"] }
+# The local times and the zones of the CalDAV index (dav-3 Task 4), at the versions that `calcard` resolves (ruling P11).
+chrono = "0.4.46"
+chrono-tz = "0.10.4"
 # Versions and ranges of npm's syntax, for the packages (part 4a-1).
 nodejs-semver = "=8.0.1"
 serde = { version = "1", features = ["derive"] }
@@ -75,6 +81,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 # The path of the field that a type error of a manifest names (spec 5.3). In Cargo.lock already.
 serde_path_to_error = "0.1.20"
+# The Unicode default case fold of the SQL function `fold` (`ferrobase-data` `text_keys`). In Cargo.lock already.
+caseless = "=0.2.2"
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"

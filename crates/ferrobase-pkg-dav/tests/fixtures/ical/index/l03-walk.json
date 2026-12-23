@@ -1,0 +1,12 @@
+{
+  "dtstart": "1996-01-02T09:00:00",
+  "rrule": "FREQ=WEEKLY;BYDAY=TU",
+  "walkEnd": "2026-03-03T09:00:00",
+  "countByHand": "1996-01-02 to 2026-01-02 is 30 x 365 days + 8 leap days (1996, 2000, ..., 2024) = 10958 days; 2026-01-02 to 2026-03-03 is 29 + 28 + 3 = 60 days; 11018 days = 1574 weeks, so 1574 + 1 starts (both ends are Tuesdays)",
+  "count": 1575,
+  "first": "1996-01-02T09:00:00",
+  "last": "2026-03-03T09:00:00",
+  "walk": 100000,
+  "smallWalk": 10,
+  "smallWalkLast": "1996-03-05T09:00:00"
+}

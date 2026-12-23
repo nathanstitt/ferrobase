@@ -20,12 +20,14 @@ use crate::database::HookTimer;
 /// Instructions of SQLite between two calls of the progress handler (the number of the facts of Task 1).
 pub(crate) const PROGRESS_STEP: i32 = 1000;
 
-/// One active end: the time on the clock of `timer`, and the flag that the handler sets when it stops a statement.
+/// One active end: the time on the clock of `timer`, the flag that the handler sets when it stops a statement at that
+/// time, and the stop flags (`watched`) that also stop a statement when one is set (a cancel or a stop round of a read).
 #[derive(Clone)]
 struct End {
     at: Instant,
     timer: Arc<dyn HookTimer>,
     fired: Arc<AtomicBool>,
+    watched: Arc<[Arc<AtomicBool>]>,
 }
 
 /// The stack of the active ends on the writer's connection, from the outermost. One `Writing` owns one stack, and only
@@ -52,7 +54,18 @@ pub(crate) struct Stop<'e> {
 impl<'e> Stop<'e> {
     /// Installs the handler of the end `at` on `conn`; with `ends`, the end goes on that stack first.
     pub(crate) fn push(ends: Option<&'e Ends>, conn: &'e Connection, at: Instant, timer: &Arc<dyn HookTimer>) -> Stop<'e> {
-        let end = End { at, timer: timer.clone(), fired: Arc::new(AtomicBool::new(false)) };
+        Stop::push_watched(ends, conn, (at, timer), Vec::new())
+    }
+
+    /// As [`Stop::push`]; the handler also stops a statement while a flag of `watched` is set. A stop by a flag does
+    /// not set [`Stop::fired`]: the owner of the flag reads it.
+    pub(crate) fn push_watched(
+        ends: Option<&'e Ends>,
+        conn: &'e Connection,
+        (at, timer): (Instant, &Arc<dyn HookTimer>),
+        watched: Vec<Arc<AtomicBool>>,
+    ) -> Stop<'e> {
+        let end = End { at, timer: timer.clone(), fired: Arc::new(AtomicBool::new(false)), watched: watched.into() };
         install(conn, Some(&end));
         let fired = end.fired.clone();
         if let Some(ends) = ends {
@@ -87,10 +100,13 @@ impl Drop for Stop<'_> {
 fn install(conn: &Connection, end: Option<&End>) {
     match end {
         Some(end) => {
-            let End { at, timer, fired } = end.clone();
+            let End { at, timer, fired, watched } = end.clone();
             conn.progress_handler(
                 PROGRESS_STEP,
                 Some(move || {
+                    if watched.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+                        return true;
+                    }
                     let past = timer.now() >= at;
                     if past {
                         fired.store(true, Ordering::SeqCst);

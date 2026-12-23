@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Berlin: UNTIL in UTC equal to the last instance keeps it",
+    "dtstart": "2026-06-01T09:00:00", "rrule": "FREQ=DAILY;UNTIL=20260602T070000Z", "zone": "Europe/Berlin",
+    "walkEnd": "2100-12-31T23:59:59", "walk": 100,
+    "starts": ["2026-06-01T09:00:00", "2026-06-02T09:00:00"]
+  },
+  {
+    "name": "Berlin: UNTIL equal to DTSTART gives one instance",
+    "dtstart": "2026-06-01T09:00:00", "rrule": "FREQ=DAILY;UNTIL=20260601T070000Z", "zone": "Europe/Berlin",
+    "walkEnd": "2100-12-31T23:59:59", "walk": 100,
+    "starts": ["2026-06-01T09:00:00"]
+  },
+  {
+    "name": "New York at 20:00: no instance too many",
+    "dtstart": "2026-06-01T20:00:00", "rrule": "FREQ=DAILY;UNTIL=20260602T235959Z", "zone": "America/New_York",
+    "walkEnd": "2100-12-31T23:59:59", "walk": 100,
+    "starts": ["2026-06-01T20:00:00"]
+  },
+  {
+    "name": "A DATE UNTIL includes its day",
+    "dtstart": "2026-06-01T09:00:00", "rrule": "FREQ=DAILY;UNTIL=20260603", "zone": "Europe/Berlin",
+    "walkEnd": "2100-12-31T23:59:59", "walk": 100,
+    "starts": ["2026-06-01T09:00:00", "2026-06-02T09:00:00", "2026-06-03T09:00:00"]
+  },
+  {
+    "name": "The walk end cuts UNTIL",
+    "dtstart": "2026-06-01T09:00:00", "rrule": "FREQ=DAILY;UNTIL=20260610T070000Z", "zone": "Europe/Berlin",
+    "walkEnd": "2026-06-02T09:00:00", "walk": 100,
+    "starts": ["2026-06-01T09:00:00", "2026-06-02T09:00:00"]
+  }
+]

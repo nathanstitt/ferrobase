@@ -1,0 +1,30 @@
+{
+  "cases": [
+    {
+      "window": ["2026-01-10T00:00:00Z", "2026-01-20T00:00:00Z"],
+      "caps": { "steps": 5 },
+      "steps_cut": true,
+      "walk_cut": false,
+      "steps_used": 6,
+      "instances": []
+    },
+    {
+      "window": ["2026-01-10T00:00:00Z", "2026-01-20T00:00:00Z"],
+      "caps": { "steps": 20 },
+      "steps_cut": false,
+      "steps_used": 20,
+      "instances": [
+        { "comp": 1, "start": "2026-01-10T09:00:00Z", "end": "2026-01-10T10:00:00Z", "recurrence_id": "2026-01-10T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-11T09:00:00Z", "end": "2026-01-11T10:00:00Z", "recurrence_id": "2026-01-11T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-12T09:00:00Z", "end": "2026-01-12T10:00:00Z", "recurrence_id": "2026-01-12T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-13T09:00:00Z", "end": "2026-01-13T10:00:00Z", "recurrence_id": "2026-01-13T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-14T09:00:00Z", "end": "2026-01-14T10:00:00Z", "recurrence_id": "2026-01-14T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-15T09:00:00Z", "end": "2026-01-15T10:00:00Z", "recurrence_id": "2026-01-15T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-16T09:00:00Z", "end": "2026-01-16T10:00:00Z", "recurrence_id": "2026-01-16T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-17T09:00:00Z", "end": "2026-01-17T10:00:00Z", "recurrence_id": "2026-01-17T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-18T09:00:00Z", "end": "2026-01-18T10:00:00Z", "recurrence_id": "2026-01-18T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-19T09:00:00Z", "end": "2026-01-19T10:00:00Z", "recurrence_id": "2026-01-19T09:00:00Z", "all_day": false, "status": null, "transp": null }
+      ]
+    }
+  ]
+}
