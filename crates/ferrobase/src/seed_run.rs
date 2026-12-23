@@ -252,6 +252,9 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             if dir.join("db").exists() {
                 bail!("seed_dir_not_empty: {} holds a database already; a fresh seed run needs an empty directory", dir.display());
             }
+            // The other fields are the defaults, not those of the caller: the `settings.test` seams of the caller
+            // (`TestSeams`: held limits, holds and the like) do not reach a fresh seed run. The timer of the caller's
+            // limits comes in as `timer` (FreshPool), not through these settings.
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth = FreshAuth { settings: auth, env_values, secret_keys };
             fresh(inputs, dir, auth, FreshPool { settings, counts: &counts, timer }, terms).await
