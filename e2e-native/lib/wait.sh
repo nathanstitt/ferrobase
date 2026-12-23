@@ -86,22 +86,25 @@ app_watch() {
             local file="$WAIT_FILE.watch-$pid"
             (
                 # The file exists before the wait opens it. The redirect of a background job runs in the child, so
-                # with no file made here the wait can open the path first and fail (FileNotFoundError, exit 1).
+                # with no file made here the wait can open the path first and fail (exit 5, log file missing).
                 : > "$file"
                 # The stderr of logcat and of the wait are kept: a watcher that ends early names its cause.
                 adb_device logcat -b events -b main -T 1 > "$file" 2> "$file.err" &
                 reader=$!
-                if n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
-                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader" 2> "$file.wait-err"); then
-                    # logcat can have ended already; under the caller's errexit a failed kill would end the watcher.
-                    kill "$reader" 2> /dev/null || true
+                code=0
+                n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
+                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader" 2> "$file.wait-err") || code=$?
+                # logcat can have ended already; under the caller's errexit a failed kill would end the watcher.
+                kill "$reader" 2> /dev/null || true
+                if [ "$code" = 0 ]; then
                     line=$(sed -n "${n}p" "$file")
                     printf '{"runner":"app-ended","pid":%s,"detail":%s}\n' "$pid" "$(jq -Rn --arg l "$line" '$l')" >> "$WAIT_FILE"
                 else
-                    kill "$reader" 2> /dev/null || true
+                    cause="logcat ended before the end of the app"
+                    [ "$code" != 5 ] || cause="the log file of the watch is missing"
                     printf '{"runner":"watcher-ended","pid":%s,"detail":%s}\n' "$pid" \
-                        "$(jq -Rn --arg e "$(head -c 400 "$file.err")" --arg w "$(tail -c 400 "$file.wait-err")" \
-                            '"the watch of the app ended before the end of the app; logcat stderr: " + $e + "; wait stderr: " + $w')" \
+                        "$(jq -Rn --arg c "$cause" --arg e "$(head -c 400 "$file.err")" --arg w "$(tail -c 400 "$file.wait-err")" \
+                            '$c + "; logcat stderr: " + $e + "; wait stderr: " + $w')" \
                         >> "$WAIT_FILE"
                 fi
             ) 2> /dev/null &

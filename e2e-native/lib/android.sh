@@ -181,7 +181,7 @@ log_wait_start() {
 
 # log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
 # (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
-# hang guard ended the wait.
+# hang guard ended the wait, 5 when the log file is missing.
 log_wait_line() {
     python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
         > /dev/null 2> "$1.wait-err"

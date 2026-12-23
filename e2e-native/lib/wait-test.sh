@@ -153,6 +153,13 @@ wait_event '.burst == "done"' || read_code=$?
 if [ "$burst" = 0 ] && [ "$read_code" = 0 ]; then status=0; else status=1; fi
 check "a server that writes 2 MiB while no read runs is not blocked, and the read gets its last line" "$status"
 
+# 3e. A wait on a path that does not exist has its own exit (5) and says "log file missing": exit 1 means that the
+# process ended first, and a missing file must not read as that.
+missing=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/no-such-file" 0 'x' "$$" > /dev/null 2> "$WORK/missing.err" || missing=$?
+if [ "$missing" = 5 ] && grep -q "^log file missing: .*no-such-file" "$WORK/missing.err"; then status=0; else status=1; fi
+check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: $(tail -1 "$WORK/missing.err"))" "$status"
+
 # 4. The end of the stand-in server ends the read with 1.
 say end
 wait_event '.served == "never"'
