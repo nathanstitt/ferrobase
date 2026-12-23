@@ -3,12 +3,14 @@
 //
 // Usage (paths are relative to the root of the repository):
 //   pnpm --dir native run new-module <Name> [--package <dir>] [--app <dir>]
+//   pnpm --dir native run new-module --regenerate [--package <dir>] [--app <dir>]
 //   pnpm --dir native run new-module --check [--package <dir>]
 //
 // <Name> writes the spec, the Kotlin and Swift stubs, the nitro.json autolinking entry, the getter in src/index.ts, a
 // client stub pair with its exports entry, a fixture page and a Maestro flow stub, and runs nitrogen. It runs the
 // Nitro version rule (check-nitro.mjs) first, against the app (default e2e-native/fixture). It writes nothing when a
 // step fails.
+// --regenerate writes nitrogen/generated again after a change of a spec. It runs the Nitro version rule first.
 // --check runs nitrogen into a private temporary directory and compares the result with nitrogen/generated. Exit 1
 // names each file that differs, is missing or is extra.
 //
@@ -107,6 +109,25 @@ export function newModule({
     return [...plan.files.keys()]
 }
 
+// Writes nitrogen/generated again from the specs, after a change of a spec. It runs the Nitro version rule first. It
+// writes nothing when a step fails.
+export function regenerate({ repoDir = REPO, packageDir, appDir, check = defaultCheck, runNitrogen = runRealNitrogen }) {
+    const repo = resolve(repoDir)
+    const pkg = packageDir === undefined ? join(repo, 'native') : resolve(repo, packageDir)
+    const app = appDir === undefined ? join(repo, 'e2e-native', 'fixture') : resolve(repo, appDir)
+    const problems = check({ nativeDir: pkg, appDir: app })
+    if (problems.length > 0) {
+        throw new Error(`check-nitro: the Nitro version rule fails.\n${problems.join('\n')}`)
+    }
+    const work = privateTempdir()
+    try {
+        const out = generateInStage({ work, pkg, nativeDir: join(repo, 'native'), extra: new Map(), runNitrogen })
+        replaceGenerated(join(pkg, 'nitrogen', 'generated'), out)
+    } finally {
+        rmSync(work, { recursive: true, force: true })
+    }
+}
+
 // Compares a fresh nitrogen run with nitrogen/generated. Returns the problems as text lines; an empty list means
 // that they are the same.
 export function checkGenerated({ repoDir = REPO, packageDir, runNitrogen = runRealNitrogen }) {
@@ -184,6 +205,8 @@ function planModule({ name, repo, pkg }) {
     const files = new Map(created)
     files.set(nitroPath, jsonText(nitro))
     files.set(clientPath, jsonText(client))
+    const tsconfigPath = join(repo, 'client', 'tsconfig.json')
+    files.set(tsconfigPath, addExclude(readFileSync(tsconfigPath, 'utf8'), `src/${kebab}.native.ts`, tsconfigPath))
     files.set(indexPath, addGetter(index, name, fill('getter.ts.tmpl')))
     return { files, exists }
 }
@@ -199,6 +222,19 @@ function render(templatePath, values) {
 
 function jsonText(value) {
     return `${JSON.stringify(value, null, 4)}\n`
+}
+
+// Adds a path to the "exclude" list of the client tsconfig.json. The client has no @ferrobase/native dependency, so
+// its tsc cannot check the native file (as src/updates.native.ts). The file has comments, so this is a text edit.
+function addExclude(tsconfig, path, shown) {
+    const list = /("exclude"\s*:\s*\[)([^\]]*)\]/
+    const match = tsconfig.match(list)
+    if (match === null) {
+        throw new Error(`${shown}: no "exclude" list. Add one ("exclude": [])`)
+    }
+    const items = match[2].trim()
+    const entry = JSON.stringify(path)
+    return tsconfig.replace(list, `$1${items === '' ? entry : `${match[2].replace(/\s+$/, '')}, ${entry}`}]`)
 }
 
 // Adds the imports of a module after the last import (or after the first comment lines) of src/index.ts, and its
@@ -304,13 +340,15 @@ function privateTempdir() {
     return mkdtempSync(join(tmpdir(), 'ferrobase-new-module-'))
 }
 
-// Returns { name } or { check: true }, with package and app when given; undefined on bad usage.
+// Returns { name }, { check: true } or { regenerate: true }, with package and app when given; undefined on bad usage.
 export function parseArgs(argv) {
     const args = {}
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i]
         if (arg === '--check') {
             args.check = true
+        } else if (arg === '--regenerate') {
+            args.regenerate = true
         } else if (arg === '--package' || arg === '--app') {
             i += 1
             const value = argv[i]
@@ -324,7 +362,12 @@ export function parseArgs(argv) {
             return undefined
         }
     }
-    const ok = args.check ? args.name === undefined && args.app === undefined : args.name !== undefined
+    let ok = args.name !== undefined
+    if (args.check) {
+        ok = args.name === undefined && args.app === undefined && !args.regenerate
+    } else if (args.regenerate) {
+        ok = args.name === undefined
+    }
     return ok ? args : undefined
 }
 
@@ -333,6 +376,7 @@ function main() {
     if (args === undefined) {
         process.stderr.write(
             'Usage: pnpm --dir native run new-module <Name> [--package <dir>] [--app <dir>]\n' +
+                '       pnpm --dir native run new-module --regenerate [--package <dir>] [--app <dir>]\n' +
                 '       pnpm --dir native run new-module --check [--package <dir>]\n'
         )
         process.exit(2)
@@ -346,6 +390,11 @@ function main() {
                 )
                 process.exit(1)
             }
+            return
+        }
+        if (args.regenerate) {
+            regenerate({ packageDir: args.package, appDir: args.app })
+            process.stdout.write('new-module: wrote nitrogen/generated\n')
             return
         }
         const written = newModule({ name: args.name, packageDir: args.package, appDir: args.app })

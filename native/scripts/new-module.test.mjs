@@ -17,7 +17,7 @@ import { dirname, join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { checkGenerated, newModule, parseArgs } from './new-module.mjs'
+import { checkGenerated, newModule, parseArgs, regenerate } from './new-module.mjs'
 
 const NATIVE = dirname(dirname(fileURLToPath(import.meta.url)))
 const REPO = dirname(NATIVE)
@@ -27,22 +27,29 @@ let repo
 let native
 let runs
 
-// A fake repository: a copy of native/ (with no installed packages), the templates, and the client and e2e-native
-// directories that the generator writes to.
+// A fake repository: native/ as a package with no module (the real package.json, and nitro.json with no autolinking
+// entry), the templates, and the client and e2e-native directories that the generator writes to.
 function makeRepo() {
     root = mkdtempSync(join(tmpdir(), 'new-module-test-'))
     assert.equal(statSync(root).mode & 0o777, 0o700)
     repo = join(root, 'repo')
     native = join(repo, 'native')
-    cpSync(NATIVE, native, {
-        recursive: true,
-        filter: (path) => !relative(NATIVE, path).split('/').includes('node_modules'),
-    })
+    write(join(native, 'package.json'), readFileSync(join(NATIVE, 'package.json'), 'utf8'))
+    const nitro = JSON.parse(readFileSync(join(NATIVE, 'nitro.json'), 'utf8'))
+    write(join(native, 'nitro.json'), `${JSON.stringify({ ...nitro, autolinking: {} }, null, 4)}\n`)
+    write(
+        join(native, 'src', 'index.ts'),
+        '// The typed getters of the hybrid objects. Each module adds its getter here (scripts/new-module.mjs).\nexport {}\n'
+    )
     cpSync(join(REPO, 'tools', 'native-module-templates'), join(repo, 'tools', 'native-module-templates'), {
         recursive: true,
     })
     write(join(repo, 'client', 'package.json'), `${JSON.stringify({ name: '@ferrobase/client', exports: { '.': './src/index.ts' } }, null, 4)}\n`)
     write(join(repo, 'client', 'src', 'index.ts'), 'export {}\n')
+    write(
+        join(repo, 'client', 'tsconfig.json'),
+        '{\n    "compilerOptions": { "strict": true },\n    // A comment [with brackets].\n    "exclude": ["tests/fixtures/server", "src/updates.native.ts"]\n}\n'
+    )
     write(join(repo, 'e2e-native', 'fixture', 'app', 'index.tsx'), 'export default function Home() {}\n')
     write(join(repo, 'e2e-native', 'maestro', 'open.yaml'), 'appId: x\n')
 }
@@ -124,7 +131,12 @@ describe('new-module', () => {
             'native/nitrogen/generated/shared/c++/HybridProbeSpec.hpp',
             'native/src/specs/Probe.nitro.ts',
         ])
-        assert.deepEqual(changed, ['client/package.json', 'native/nitro.json', 'native/src/index.ts'])
+        assert.deepEqual(changed, ['client/package.json', 'client/tsconfig.json', 'native/nitro.json', 'native/src/index.ts'])
+        // The client has no @ferrobase/native dependency, so its tsc leaves the native file out (as updates.native.ts).
+        assert.equal(
+            readFileSync(join(repo, 'client', 'tsconfig.json'), 'utf8'),
+            '{\n    "compilerOptions": { "strict": true },\n    // A comment [with brackets].\n    "exclude": ["tests/fixtures/server", "src/updates.native.ts", "src/probe.native.ts"]\n}\n'
+        )
         assert.deepEqual(removed, [])
 
         assert.equal(runs.length, 1)
@@ -285,6 +297,43 @@ describe('new-module --check', () => {
     })
 })
 
+describe('new-module --regenerate', () => {
+    test('writes nitrogen/generated again from the edited specs, and changes no other file', () => {
+        generate('Probe')
+        const spec = join(native, 'src', 'specs', 'Probe.nitro.ts')
+        write(spec, `${readFileSync(spec, 'utf8')}// edited\n`)
+        write(join(native, 'nitrogen', 'generated', 'ios', 'Old.swift'), 'old\n')
+        const before = snapshot(repo)
+        regenerate({ repoDir: repo, check: passing, runNitrogen: fakeNitrogen })
+        assert.deepEqual(changes(before, snapshot(repo)), {
+            added: [],
+            changed: ['native/nitrogen/generated/shared/c++/HybridProbeSpec.hpp'],
+            removed: ['native/nitrogen/generated/ios/Old.swift'],
+        })
+        assert.equal(readFileSync(join(native, 'nitrogen', 'generated', 'shared', 'c++', 'HybridProbeSpec.hpp'), 'utf8'), readFileSync(spec, 'utf8'))
+        assert.deepEqual(checkGenerated({ repoDir: repo, runNitrogen: fakeNitrogen }), [])
+    })
+
+    test('refuses when the Nitro version rule fails, with no write', () => {
+        generate('Probe')
+        const before = snapshot(repo)
+        const check = () => ['native/package.json: peerDependencies react-native-nitro-modules 0.36.0']
+        assert.throws(() => regenerate({ repoDir: repo, check, runNitrogen: fakeNitrogen }), /the Nitro version rule fails/)
+        assert.deepEqual(changes(before, snapshot(repo)), { added: [], changed: [], removed: [] })
+        assert.equal(runs.length, 1)
+    })
+
+    test('writes nothing when nitrogen fails', () => {
+        generate('Probe')
+        const before = snapshot(repo)
+        const failing = () => {
+            throw new Error('nitrogen exit 1')
+        }
+        assert.throws(() => regenerate({ repoDir: repo, check: passing, runNitrogen: failing }), /nitrogen exit 1/)
+        assert.deepEqual(changes(before, snapshot(repo)), { added: [], changed: [], removed: [] })
+    })
+})
+
 describe('pnpm run in native/', () => {
     test('does not install the peers first', () => {
         const config = readFileSync(join(NATIVE, 'pnpm-workspace.yaml'), 'utf8')
@@ -302,10 +351,24 @@ describe('parseArgs', () => {
         })
         assert.deepEqual(parseArgs(['--check']), { check: true })
         assert.deepEqual(parseArgs(['--check', '--package', 'native-x']), { check: true, package: 'native-x' })
+        assert.deepEqual(parseArgs(['--regenerate']), { regenerate: true })
+        assert.deepEqual(parseArgs(['--regenerate', '--package', 'native-x', '--app', 'app']), {
+            regenerate: true,
+            package: 'native-x',
+            app: 'app',
+        })
     })
 
     test('refuses bad usage', () => {
-        for (const argv of [[], ['Probe', 'Other'], ['--check', 'Probe'], ['Probe', '--package'], ['Probe', '--x', 'y']]) {
+        for (const argv of [
+            [],
+            ['Probe', 'Other'],
+            ['--check', 'Probe'],
+            ['Probe', '--package'],
+            ['Probe', '--x', 'y'],
+            ['--regenerate', 'Probe'],
+            ['--regenerate', '--check'],
+        ]) {
             assert.equal(parseArgs(argv), undefined, JSON.stringify(argv))
         }
     })
