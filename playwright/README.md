@@ -102,6 +102,8 @@ A run builds one app: the global setup refuses projects with two apps or two bin
 
 `newContext()` always makes a new context and closes it at the end of the test. The built-in `page` is the page of your Playwright, with its isolation.
 
+Flashwright's default `isolation: 'recycled'` (Chromium only) keeps one browser context for each worker and gives each test a new tab in it, after a reset. `e2e/fixture/isolation.spec.ts` proves that the next test of the worker gets none of these states of the earlier test: cookie, localStorage, sessionStorage, IndexedDB, Cache Storage, service worker, permission, viewport, context route, init script, extra HTTP header, offline and the Playwright fake clock. It runs under Flashwright and under stock Playwright. No state of this list needs `isolation: 'strict'`. A state that is not in the list is not proven. Under 'recycled', the tabs of a context share one renderer process (`--renderer-process-limit=1`), so a crash of one tab ends the others too.
+
 ## No orphans
 
 A test server stops when its stdin closes. Only the worker that started the server holds the other end of that pipe (a browser of the worker does not get a copy). So when a worker dies, also by SIGKILL, each of its servers stops and removes its data directory. A SIGINT to the runner (Ctrl-C) stops the workers, their servers and the build of the run in order. A SIGKILL of a server itself leaves its data directory. `server.pid` is the process id of a server.
