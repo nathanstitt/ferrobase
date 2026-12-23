@@ -47,6 +47,7 @@ mod recovery;
 mod revoke;
 mod rotate_master;
 mod schema;
+mod seat;
 mod secrets;
 mod seed_user;
 mod sessions;

@@ -1161,3 +1161,37 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-new' 
         assert_eq!(left, 0, "each run ended its row: no row waits for a second attempt");
     }
 }
+
+/// `ferrobase auth create-user --email <email> --role member --invite --json`, through the socket of a running server,
+/// else directly.
+fn invite_by_cli(data: &Path, email: &str) -> Run {
+    let mut command = ferrobase(&["auth", "create-user", "--email", email, "--role", "member", "--invite", "--json"]);
+    command.args(["--data", data.to_str().unwrap(), "--public-url", PUBLIC_URL]).stdin(Stdio::null());
+    Run::of(&mut command)
+}
+
+/// The seat rule of a package that a live install adds (gap G62): the next auth write with no session of its own (the
+/// control op `user.create`) runs the rule of the new generation, not the retired pool of the start, and is
+/// `seat_refused`. After the stop, the direct CLI says that it does not check the rule.
+#[test]
+fn a_live_install_of_a_seat_rule_checks_the_next_auth_write() {
+    const NOT_CHECKED: &str = "seat rule not checked: server not running";
+    let fixture = Fixture::new();
+    let serving = fixture.serve(&[], &[]);
+    let first = invite_by_cli(fixture.data(), "one@example.test");
+    assert_eq!((first.code, first.json()["ok"].as_bool()), (Some(0), Some(true)), "{}", first.stderr);
+    fixture.op(&["install", &fixture.spec("seatrule")]).done();
+
+    let refused = invite_by_cli(fixture.data(), "two@example.test");
+    let answer = refused.json();
+    assert_eq!(refused.code, Some(1), "{answer}");
+    assert_eq!(answer["error"], json!({"code": "seat_refused", "message": "one seat after the install"}), "{answer}");
+    assert!(!refused.stderr.lines().any(|line| line == NOT_CHECKED), "{}", refused.stderr);
+
+    serving.signal(nix::sys::signal::Signal::SIGTERM);
+    let (status, _) = serving.exit();
+    assert!(status.success(), "{status}");
+    let direct = invite_by_cli(fixture.data(), "three@example.test");
+    assert_eq!(direct.json()["ok"], true, "the direct CLI writes: {}", direct.stdout);
+    assert_eq!(direct.stderr.lines().filter(|line| *line == NOT_CHECKED).count(), 1, "{}", direct.stderr);
+}

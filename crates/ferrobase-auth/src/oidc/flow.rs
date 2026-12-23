@@ -936,10 +936,13 @@ impl Auth {
                 Ok(())
             })
             .map_err(|error| {
-                refusal.or(
-                    error,
-                    |error| if matches!(error, WriteError::NotFound { .. }) { mail_tokens::invalid_token() } else { storage(error) },
-                )
+                refusal.or(error, |error| {
+                    if matches!(error, WriteError::NotFound { .. }) {
+                        mail_tokens::invalid_token()
+                    } else {
+                        crate::ops::storage_or_seat(error)
+                    }
+                })
             })?;
         Ok(user)
     }

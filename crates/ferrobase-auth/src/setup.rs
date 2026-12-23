@@ -8,7 +8,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use data_encoding::BASE64URL_NOPAD;
-use ferrobase_data::{Op, Row, UserId, Value as DataValue};
+use ferrobase_data::{Op, Row, SeatKind, UserId, Value as DataValue};
 use rusqlite::{Connection, Transaction, params};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,10 +23,10 @@ use crate::{
     http::address::limit_key,
     manage::Refusal,
     names,
-    ops::{map_guard, users},
+    ops::{map_guard, seat_cause, users},
     password::UserNames,
     random,
-    service::{Auth, Request, SignedIn},
+    service::{Actor, Auth, Request, SignedIn},
     sessions::{source_of, storage},
     settings::AuthSettings,
     throttle::{LimitClass, ThrottleKey},
@@ -146,7 +146,7 @@ impl Auth {
     ///
     /// `not_found` after the first superuser; `insecure_transport`; `rate_limited` while R21 is locked (class S);
     /// `invalid_token` (400); `invalid_request`, `invalid_email`, `invalid_username`, `weak_password`, `busy`,
-    /// `conflict`, `storage`.
+    /// `conflict`, `seat_refused` and `seat_check_failed` (the app's seat check, kind `setup`), `storage`.
     pub async fn setup(&self, token: &str, args: SetupArgs, request: &Request<'_>) -> AuthResult<SignedIn> {
         if !self.blocking(Auth::setup_required).await? {
             return Err(not_found());
@@ -191,13 +191,16 @@ impl Auth {
             let now = auth.timer.now_ms();
             let refusal = Refusal::default();
             let kept = refusal.clone();
+            // Inside the transaction and before the op: a second request that passed the checks above finds the first
+            // superuser and gets `not_found`, before the app's seat check of the op can refuse it.
+            let first = move |tx: &Transaction<'_>| {
+                let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |r| r.get(0))?;
+                if exists { Err(kept.refuse(not_found())) } else { Ok(()) }
+            };
+            // No user exists yet: the system is the actor.
+            let (cause, ops) = (seat_cause(&Actor::System, SeatKind::Setup), vec![Op::Insert { collection: users()?, row }]);
             auth.db
-                .system_write(vec![Op::Insert { collection: users()?, row }], move |tx| {
-                    // Inside the transaction: a second request that passed the checks above finds the first superuser.
-                    let others: i64 = tx.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND id <> ?1", [&id], |r| r.get(0))?;
-                    if others > 0 {
-                        return Err(kept.refuse(not_found()));
-                    }
+                .system_write_seated(cause, first, ops, move |tx| {
                     insert_credentials(tx, &id, &email, username.as_deref(), &phc, now)?;
                     let fields = EventFields {
                         at: now,

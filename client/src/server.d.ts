@@ -307,6 +307,48 @@ declare module 'ferrobase:server' {
         down?(ctx: DataStepContext): Promise<void> | void
     }
 
+    /**
+     * Why a write gives a row a seat. An insert: `invite`, `create`, `setup` or `seed`. An update, the first that
+     * matches: `enable` (the row was disabled), `role` (the role changed, in either direction), `superuser` (the flag
+     * went from false to true). A later version can add a kind.
+     */
+    export type SeatKind = 'invite' | 'create' | 'setup' | 'seed' | 'enable' | 'role' | 'superuser' | (string & {})
+
+    /** A `users` row as a seat rule sees it: never a credential or a token. */
+    export interface SeatUser {
+        readonly id: string
+        readonly role: string
+        readonly superuser: boolean
+        readonly disabled: boolean
+        readonly email: string | null
+        readonly username: string | null
+        readonly name: string
+    }
+
+    /** Who makes the write. `system` when the write names no one. */
+    export type SeatActor =
+        | { readonly kind: 'user'; readonly id: string }
+        | { readonly kind: 'package'; readonly name: string }
+        | { readonly kind: 'cli' }
+        | { readonly kind: 'system' }
+
+    /**
+     * The context of a seat rule (`hooks.beforeSeat`). `seats` counts the live rows of `users` (not deleted, not
+     * disabled) in the transaction of the write, without the row of the write; the earlier ops of the same batch count.
+     * `byRole` has one entry for each role of a live row.
+     */
+    export interface SeatContext {
+        readonly kind: SeatKind
+        /** The row after the write. */
+        readonly user: SeatUser
+        /** The row before the write; null for an insert. */
+        readonly old: SeatUser | null
+        readonly actor: SeatActor
+        readonly seats: { readonly live: number; readonly superusers: number; readonly byRole: Readonly<Record<string, number>> }
+        /** Each function throws `unavailable_here`: a seat rule decides from its context only. */
+        readonly db: Db
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
@@ -318,6 +360,20 @@ declare module 'ferrobase:server' {
         before<A extends Address>(collection: A, operation: 'update', run: Run<BeforeUpdateContext<NoInfer<A>>>): void
         before<A extends Address>(collection: A, operation: 'delete', run: Run<BeforeDeleteContext<NoInfer<A>>>): void
         beforeCommit<A extends Address>(collection: A, run: Run<BeforeCommitContext<NoInfer<A>>>): void
+        /**
+         * The seat rule of the app. It runs before each insert or update of `users` that gives a row a seat (the row is
+         * live after the write, and it was not live before, had no row, has another role, or became a superuser), in the
+         * transaction of that write, whatever path writes it: an invite, a create, the first-run setup, a seed, an enable, a
+         * role change, a superuser grant, a write of server code or of a client. `throw reject(code, message)` refuses the
+         * seat: the write gets `seat_refused` with `message` (the code goes to the log only). Each other throw, a timeout,
+         * the memory limit or no free runtime refuses the write with `seat_check_failed`. The value that it returns is
+         * ignored: it cannot change the row. It is pure: each `db` call (also the module's `db`), `kv`, `jobs.enqueue`,
+         * `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push` and the timers throw `unavailable_here`; `config` and
+         * `log` work. The rules of all packages run in the order of their registration, and the first refusal wins. A
+         * raw SQL write (`db.sql`) is not checked. While a seat rule runs inside the write of a `before` or `beforeCommit`
+         * hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
+         */
+        beforeSeat(run: Run<SeatContext>): void
         after<A extends Address>(collection: A, operation: 'create', run: Run<AfterCreateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'update', run: Run<AfterUpdateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'delete', run: Run<AfterDeleteContext<NoInfer<A>>>): void
