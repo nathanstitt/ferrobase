@@ -118,6 +118,18 @@ async function runChannelRule(entry, input) {
     return { __proto__: null, result: value ? 'true' : 'false', record: null }
 }
 
+/**
+ * The call of a function of `pages.frameAncestors` (F2): `fn({ params, path }, { params, admin })`. The visitor of the page
+ * has no session, so the call has no user and no `ctx.db`; `ctx.admin.db` has full authority, as in a route. The answer
+ * goes to Rust as JSON text (`undefined` is `null`), and Rust checks it.
+ */
+async function runFrameAncestors(entry, input) {
+    const ctx = { params: input.params, admin: ObjectFreeze({ db: entry.P.adminDb }) }
+    const value = await entry.run(ObjectFreeze({ __proto__: null, params: input.params, path: input.path }), ctx)
+    const result = JSONStringify(value === undefined ? null : value)
+    return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
+}
+
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)

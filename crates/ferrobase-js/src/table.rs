@@ -561,7 +561,14 @@ impl Registrations {
                 if let Some(entry) = &registration.frame
                     && let Err(held) = self.frames.insert_or_held(entry.clone())
                 {
-                    let held_package = self.all.get(held.index).map_or_else(|| registration.package.clone(), |held| held.package.clone());
+                    // The held entry is of a registration before this one: an index with no registration is a defect of the
+                    // indexes, which must not show as a conflict with the package of this registration.
+                    let Some(held_package) = self.all.get(held.index).map(|held| held.package.clone()) else {
+                        return Err(refuse(
+                            "pages.frameAncestors: the table of page patterns is not whole".to_string(),
+                            &registration.position,
+                        ));
+                    };
                     return Err(refuse(
                         format!(
                             "frame_conflict: {} (package {held_package}) and {} (package {})",

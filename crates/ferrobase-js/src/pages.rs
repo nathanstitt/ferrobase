@@ -1,8 +1,104 @@
-//! The frame policy of a page: a strict parser of a web origin, and the parser of the answer of a
-//! `pages.frameAncestors` function.
+//! The frame policy of a page: a strict parser of a web origin, the parser of the answer of a
+//! `pages.frameAncestors` function, and the call of that function on the pool (`Pool::find_frame`,
+//! `Pool::frame_ancestors`).
 //!
 //! An origin enters a header value, so the parser accepts only `scheme://host[:port]` with a small set of bytes.
 //! Each bad entry makes the full answer an error, and the caller then uses `'none'` (fail closed).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use ferrobase_data::Origin;
+use serde_json::json;
+
+use crate::TraceContext;
+use crate::pool::Pool;
+use crate::route_call::{Reported, RouteChannels, RouteLimits, report};
+use crate::routes::{RouteLookup, RouteMatch};
+use crate::shared::{TopCall, TopTarget};
+use crate::trace::{Outcome, record_end, route_span};
+
+impl Pool {
+    /// The page pattern of `pages.frameAncestors` that `path` (a page path, as the request has it) matches in the
+    /// table of page patterns of the current generation (`RouteTable::find` with `GET`), or `None`. The match holds
+    /// the generation until `frame_ancestors` takes a place, as `find_route` does.
+    #[must_use]
+    pub fn find_frame(&self, path: &str) -> Option<RouteMatch> {
+        let hold = Arc::new(self.hold_current());
+        match hold.registrations().frames.find("GET", path) {
+            RouteLookup::Found(mut found) => {
+                found.hold = Some(hold);
+                Some(found)
+            }
+            _ => None,
+        }
+    }
+
+    /// The frame policy of the page `path` (the raw request path, with no query) that `matched` (of `find_frame`) found.
+    /// The function runs as `fn({ params, path }, { params, admin })` on a place of the class `Route` of the generation
+    /// whose table gave the match, with no user and with full authority (`ctx.admin.db`). It waits at most `limits.wait`
+    /// for a place and runs at most `limits.call`. The drop of this future cuts the run.
+    ///
+    /// It never fails: a throw, a timeout, no place (`server_busy`), a retired pool, a match with no generation, an
+    /// answer of a bad shape, an answer of more than `MAX_FRAME_ANSWER_BYTES` and a bad origin each give
+    /// `FrameAncestors::None` (no origin can frame the page), with one warn line `frame_ancestors_failed`.
+    pub async fn frame_ancestors(
+        self: &Arc<Self>,
+        mut matched: RouteMatch,
+        path: &str,
+        request_id: String,
+        limits: RouteLimits,
+    ) -> FrameAncestors {
+        let pattern = matched.entry.pattern.text().to_string();
+        let Some(hold) = matched.hold.take() else {
+            tracing::warn!(route = %pattern, "frame_ancestors_failed: the match holds no generation, so no origin can frame the page");
+            return FrameAncestors::None;
+        };
+        let Some(package) = hold.registrations().package_of(matched.entry.index).cloned() else {
+            tracing::warn!(route = %pattern, "frame_ancestors_failed: the match has no package, so no origin can frame the page");
+            return FrameAncestors::None;
+        };
+        if self.is_retired() {
+            tracing::warn!(route = %pattern, "frame_ancestors_failed: pool_retired: the generation has ended, so no origin can frame the page");
+            return FrameAncestors::None;
+        }
+        // The call runs on the generation whose table gave the match, or not at all (as a route, ruling 31).
+        let Some(place) = self.route_place(limits.wait, matched.generation, false).await else {
+            tracing::warn!(route = %pattern, "frame_ancestors_failed: server_busy: no place came in time, so no origin can frame the page");
+            return FrameAncestors::None;
+        };
+        // The place keeps the thread of the generation from here on.
+        drop(hold);
+        let input = json!({ "params": matched.params, "path": path });
+        let span = route_span(&package, "FRAME", &pattern, &request_id, None, &place);
+        let call = TopCall {
+            target: TopTarget::FrameAncestors { entry: matched.entry },
+            input: input.to_string(),
+            origin: Origin::new(request_id, None),
+            limit: limits.call,
+            job: None,
+            // No caller (a page document has no session), and the view `admin` with full authority; no body, no head.
+            route: Some(Arc::new(RouteChannels::for_listener(None))),
+            seq: None,
+            listener: None,
+        };
+        let trace = span.in_scope(TraceContext::capture);
+        let started = Instant::now();
+        let result = trace.instrument(place.run(call)).await;
+        record_end(&span, started, Outcome::of_result(&result));
+        let _entered = span.enter();
+        match result {
+            Ok(text) => frame_answer(&text).unwrap_or_else(|reason| {
+                tracing::warn!(reason = %reason, "frame_ancestors_failed: {reason}, so no origin can frame the page");
+                FrameAncestors::None
+            }),
+            Err(error) => {
+                report(&error, Reported::FrameAncestors);
+                FrameAncestors::None
+            }
+        }
+    }
+}
 
 /// The most bytes of one origin.
 pub const MAX_ORIGIN_BYTES: usize = 300;

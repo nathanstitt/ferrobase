@@ -87,6 +87,7 @@ pub use listener_call::{
 pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
+pub use pages::FrameAncestors;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{

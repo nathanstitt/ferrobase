@@ -502,7 +502,8 @@ declare module 'ferrobase:server' {
      */
     export interface FrameContext {
         readonly params: Readonly<Record<string, string>>
-        readonly admin: { readonly db: Db }
+        /** Full authority, as `ctx.admin.db` of a route. The visitor of the page has no session, so no `ctx.db` acts for a user. */
+        readonly admin: { readonly db: AdminDb }
     }
     /**
      * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins

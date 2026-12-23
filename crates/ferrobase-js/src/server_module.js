@@ -1650,8 +1650,11 @@ function checkScope(name, view) {
     // A seat rule has no view of the database at all: not the module's `db`, not `ctx.db`.
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    // A listener call has the same two views.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+    // A listener call has the same two views, and a frame function (`pages.frameAncestors`) has `ctx.admin.db` only.
+    if (
+        view === 'global' &&
+        (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener' || callKind === 'frameAncestors')
+    ) {
         throw unavailable(name, IN_A_ROUTE)
     }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
@@ -2180,6 +2183,7 @@ async function runCall(kind, index, input) {
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
+    if (kind === 'frameAncestors') return runFrameAncestors(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
