@@ -22,10 +22,16 @@ pub(crate) fn extensions(platform: Platform) -> Vec<String> {
 /// Metro's conditions on native. With `import` or `browser` here, a package that lists those keys
 /// before `react-native` (uniwind does) would resolve to its web build.
 ///
-/// Rolldown also adds `import` for an `import` statement and keeps `require` on, so both are on for it.
-/// Metro turns on only one of `import` and `require`, by the kind of the import. A package that lists
-/// `require` before `import` thus gets its `require` file here where Metro gives the `import` file.
-pub(crate) const CONDITIONS: &[&str] = &["react-native", "require"];
+/// Metro on iOS and Android turns on `default`, one of `import` and `require` by the kind of the import, and
+/// `react-native` (metro-resolver 0.88.1 `src/utils/matchSubpathFromExportsLike.js:17-24`;
+/// `@react-native/metro-config` 0.88.1 `dist/index.js:49`; Expo's `unstable_conditionsByPlatform` gives
+/// `react-native` for ios and android, `ExpoMetroConfig.js:306-322`). Rolldown adds `default`, and `import` for
+/// an `import`, an `export … from` or an `import()`, or `require` for a `require()` (`rolldown_resolver` 1.3.2
+/// `resolver_config.rs:27-48`), so this list has only `react-native`.
+///
+/// Unlike Metro, a package whose `exports` match none of these conditions is an error of the build, not a fall
+/// back to the main fields.
+pub(crate) const CONDITIONS: &[&str] = &["react-native"];
 
 /// Metro's main fields on native: `@react-native/metro-config` 0.88.1 (`dist/index.js:47`) and
 /// `@expo/metro-config` (`ExpoMetroConfig.js:324-328`) set `react-native`, `browser`, `main`. There is no
@@ -68,5 +74,52 @@ mod tests {
     #[test]
     fn the_main_fields_are_metros() {
         assert_eq!(MAIN_FIELDS, ["react-native", "browser", "main"]);
+    }
+
+    /// Metro turns on `import` for an ES import and `require` for a `require()`, never both: a package that lists
+    /// `require` before `import` gives its `import` file to an `import`, an `import()` and a hot accept.
+    #[test]
+    fn the_conditions_follow_the_kind_of_import_as_metro() {
+        use oxc_resolver::FileSystem as _;
+        use rolldown_common::ImportKind;
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let put = |path: &str, text: &str| {
+            let file = app.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        put("package.json", r#"{"name":"tiny"}"#);
+        put("app/index.tsx", "export default 1\n");
+        put(
+            "node_modules/fx-kind/package.json",
+            r#"{"name":"fx-kind","exports":{".":{"require":"./req.cjs","import":"./imp.js","default":"./def.js"}}}"#,
+        );
+        put("node_modules/fx-kind/imp.js", "export const m = 'MARKER_FXKIND_IMP'\n");
+        put("node_modules/fx-kind/req.cjs", "exports.m = 'MARKER_FXKIND_REQ'\n");
+        put("node_modules/fx-kind/def.js", "export const m = 'MARKER_FXKIND_DEF'\n");
+        let resolver = rolldown_resolver::Resolver::new(
+            rolldown_fs::OsFileSystem::new(false),
+            app.clone(),
+            rolldown_common::Platform::Neutral,
+            &rolldown_common::TsConfig::Auto(false),
+            native_resolve_options(Platform::Ios, &app),
+        );
+        let importer = app.join("app/index.tsx");
+        let package = app.join("node_modules/fx-kind");
+        let found: Vec<_> = [ImportKind::Import, ImportKind::DynamicImport, ImportKind::HotAccept, ImportKind::Require]
+            .into_iter()
+            .map(|kind| {
+                let path = resolver.resolve(Some(&importer), "fx-kind", kind, false).unwrap().path;
+                (kind, Path::new(path.as_str()).strip_prefix(&package).unwrap().to_string_lossy().into_owned())
+            })
+            .collect();
+        let want = [
+            (ImportKind::Import, "imp.js".to_string()),
+            (ImportKind::DynamicImport, "imp.js".to_string()),
+            (ImportKind::HotAccept, "imp.js".to_string()),
+            (ImportKind::Require, "req.cjs".to_string()),
+        ];
+        assert_eq!(found, want);
     }
 }
