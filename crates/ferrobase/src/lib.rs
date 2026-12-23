@@ -1756,6 +1756,7 @@ async fn start(
         js_listeners: _,
         rust_functions,
         rust_channels,
+        started_packages,
         commit,
         channels,
     } = backend::finish_backend(
@@ -1942,6 +1943,7 @@ async fn start(
             throttle: conn_throttle,
             functions: rust_functions,
             channels: rust_channels,
+            started: started_packages,
             publisher: channels.clone(),
             convert: convert.clone(),
             convert_background: convert_background.clone(),

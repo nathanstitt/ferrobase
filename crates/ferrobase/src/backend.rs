@@ -40,6 +40,7 @@ use crate::{
     live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    offboard::StartedPackages,
     operation::base_set,
     package_secrets::AuthPackageSecrets,
     push_service::PushService,
@@ -450,6 +451,9 @@ pub(crate) struct Backend {
     /// The channels of the Rust packages, as [`Backend::rust_functions`]: the channel service of the hub reads this table,
     /// and the start of the Rust packages fills it.
     pub rust_channels: RustChannels,
+    /// The Rust packages that started, as [`Backend::rust_functions`]: the offboard source of the auth service of this
+    /// backend reads this table, and the start of the Rust packages fills it.
+    pub started_packages: StartedPackages,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
@@ -1001,6 +1005,7 @@ pub(crate) fn finish_backend(
         (false, true) => base_set::Hint::Dev,
         (false, false) => base_set::Hint::Serve,
     };
+    let started_packages = StartedPackages::default();
     let started = after_open(inputs, &database, &db_dir, steps, pre_migration, hint).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
@@ -1015,8 +1020,9 @@ pub(crate) fn finish_backend(
             .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
         // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
-        // has no source and refuses them (plan offboard, F7).
-        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard));
+        // has no source and refuses them (plan offboard, F7). The one source of the backend: the start of the Rust
+        // packages fills its table later, and the stop of a package empties its part, so the source is never set again.
+        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone())));
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
@@ -1080,6 +1086,7 @@ pub(crate) fn finish_backend(
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
+                started_packages,
                 commit,
                 channels,
             })
