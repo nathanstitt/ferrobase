@@ -1232,7 +1232,8 @@ async fn start_rust(
 }
 
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
-/// its extensions (the peer address of `ConnectInfo`); 503 while no backend runs.
+/// only the extensions that it reads (the peer address of `ConnectInfo`, the TLS mark) and without the parameters of the outer
+/// route `/api/auth/{*rest}` ([`crate::outer_route::without_outer_route`]); 503 while no backend runs.
 fn api_answer(
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
 ) -> impl Fn(Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone + Send + Sync + 'static {
@@ -1241,7 +1242,7 @@ fn api_answer(
         Box::pin(async move {
             let current = api.read().await.clone();
             match current {
-                Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+                Some(router) => match tower::ServiceExt::oneshot(router, crate::outer_route::without_outer_route(request)).await {
                     Ok(response) => response,
                     Err(never) => match never {},
                 },

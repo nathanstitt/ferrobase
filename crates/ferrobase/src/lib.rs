@@ -50,6 +50,7 @@ pub mod npm_source;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
+mod outer_route;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
