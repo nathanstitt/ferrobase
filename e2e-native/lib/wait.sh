@@ -85,7 +85,8 @@ app_watch() {
             # assert-log.py exits 1, and the watcher says so.
             local file="$WAIT_FILE.watch-$pid"
             (
-                adb_device logcat -b events -b main -T 1 > "$file" &
+                # Its stderr is kept: a logcat that ends early names its cause there.
+                adb_device logcat -b events -b main -T 1 > "$file" 2> "$file.err" &
                 reader=$!
                 if n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
                     "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader"); then
@@ -94,7 +95,9 @@ app_watch() {
                     printf '{"runner":"app-ended","pid":%s,"detail":%s}\n' "$pid" "$(jq -Rn --arg l "$line" '$l')" >> "$WAIT_FILE"
                 else
                     kill "$reader"
-                    printf '{"runner":"watcher-ended","pid":%s,"detail":"logcat ended before the end of the app"}\n' "$pid" >> "$WAIT_FILE"
+                    printf '{"runner":"watcher-ended","pid":%s,"detail":%s}\n' "$pid" \
+                        "$(jq -Rn --arg e "$(head -c 400 "$file.err")" '"logcat ended before the end of the app; its stderr: " + $e')" \
+                        >> "$WAIT_FILE"
                 fi
             ) 2> /dev/null &
             ;;
