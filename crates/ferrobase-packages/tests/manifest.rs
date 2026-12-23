@@ -399,6 +399,8 @@ fn client_slot_values_are_checked() {
         "/lib/search#T",
         "lib/search#T#U",
         "lib/search#a-b",
+        "lib//search#T",
+        "lib/#T",
         long_type.as_str(),
     ] {
         assert_eq!(field(types("search", target)), "client.slotTypes.search", "{target:?}");
@@ -424,6 +426,8 @@ fn client_slot_values_are_checked() {
     assert_eq!(field(entries(json!(["a", ".hidden/b"]))), "client.slots.core.steps[1].module");
     assert_eq!(field(entries(json!(["a", "node_modules/b"]))), "client.slots.core.steps[1].module");
     assert_eq!(field(entries(json!(["a", ""]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", "a//b"]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", {"module": "a/"}]))), "client.slots.core.steps[1].module");
     assert_eq!(field(entries(json!(["a", "a"]))), "client.slots.core.steps[1].module");
     assert_eq!(field(entries(json!(["a", {"module": "a", "order": 3}]))), "client.slots.core.steps[1].module");
     assert_eq!(field(entries(json!({"module": "a", "order": 1_000_001}))), "client.slots.core.steps[0].order");

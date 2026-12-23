@@ -2160,14 +2160,14 @@ client: { slots: { 'notes.cards': 'slots/card' } },
 **Declare.** `client.slotTypes` maps a slot name to `<path>#<Type>`. The slot of the package `p` with the name `cards` is `p.cards`.
 
 - A slot name matches `^[a-z][a-zA-Z0-9]{0,63}$`, the name rule of server functions and registries.
-- `<path>` is a file of the package, with the rule of a settings `component`: 1 to 255 bytes of `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `-`, with no leading `/` and no part that starts with `.` or is `node_modules`.
+- `<path>` is a file of the package: 1 to 255 bytes of `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `-`, with no leading `/`, no empty part (`a//b` or `a/`), and no part that starts with `.` or is `node_modules`.
 - `<Type>` is a type that the file exports. It matches `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`.
 - A package declares at most 64 slots.
 
 **Give.** `client.slots` maps a slot `<definer>.<name>` to one entry or to a list of entries. An entry is a module path (`'slots/card'`) or an object `{ module: 'slots/card', order: 5 }`.
 
 - A package gives entries to at most 64 slots, and 1 to 16 entries to one slot. An empty list is refused.
-- A module path has the rule of a settings `component`. One module two times in one slot is refused.
+- A module path has the rule of `<path>` above. One module two times in one slot is refused.
 - `order` is an integer from −1 000 000 to 1 000 000. The default is 0.
 - A key that is not `<package>.<name>` is refused. Only packages declare slots, so a key `app.<name>` is refused.
 - A bad key or value is the error `manifest_client`.

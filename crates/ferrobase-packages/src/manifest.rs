@@ -734,9 +734,9 @@ pub fn is_type_name(text: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
 }
 
-/// A file of the package that a client part names: the rule of a settings `component`.
+/// A file of the package that a slot names: the rule of a settings `component`, and no empty part (`a//b`, `a/`).
 fn is_client_file(text: &str) -> bool {
-    is_component(text) && !has_hidden_part(text)
+    is_component(text) && !has_hidden_part(text) && !text.split('/').any(str::is_empty)
 }
 
 fn check_slot_types(ctx: &Ctx, slot_types: &BTreeMap<String, String>) -> Checked<()> {
