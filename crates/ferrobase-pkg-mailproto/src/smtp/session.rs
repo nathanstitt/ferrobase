@@ -34,6 +34,8 @@ use super::codec::{self, Reply};
 use super::{Envelope, MAX_LINE, SessionLimits, SessionMode, Transaction};
 use crate::ids::{ClockIds, RowIds};
 use crate::instance::MailInstance;
+use ferrobase_packages::package_data::DataError;
+
 use crate::model::Verdict;
 use crate::quota::{QuotaRoom, room};
 use crate::route::{Recipient, RouteError, resolve, targets};
@@ -484,33 +486,46 @@ impl SmtpSession {
 
     /// The quota step of ruling 10 (4), on a blocking thread: the mailboxes that `recipient` reaches (`route::targets`,
     /// with `admins` for `Admins`), and room for `add` bytes in one of them. No mailbox is `Unknown` (the admins with no
-    /// personal mailbox); no mailbox with room is `Full`. A group is full only when each member mailbox is full; a full
-    /// member mailbox is left out at the end of the data.
+    /// personal mailbox). A group is full only when each member mailbox is full; a full member mailbox is left out at the
+    /// end of the data.
+    ///
+    /// The answer does not depend on the order of the mailboxes: a mailbox with room gives `Ok` (the end of the data
+    /// checks the room again), also when the read of another mailbox failed. With no mailbox with room, a failed read
+    /// gives `Lookup` (`451 4.3.0`, the sender tries again), and else the answer is `Full`.
     async fn room(&self, recipient: Recipient, admins: Vec<String>, add: u64) -> Result<(), RcptRefusal> {
         // A system() handle, as for the routing: the reads are of the group members, the mailboxes and their quota;
         // nothing is written.
-        let Some(data) = self.inst.cx.system() else { return Err(RcptRefusal::Lookup) };
+        let Some(data) = self.inst.cx.system() else {
+            tracing::warn!(event = "mail_smtp_quota_failed", id = self.id.as_str(), code = "no_data", "the quota cannot be read");
+            return Err(RcptRefusal::Lookup);
+        };
         let settings = Arc::clone(&self.inst.settings);
         let id = self.id.clone();
+        let inst = Arc::clone(&self.inst);
         let check = move || {
             // `targets` gives no error but `Lookup`, and it logs the code of the failure.
             let copies = targets(&data, &admins, &[(String::new(), recipient)], Verdict::Accept).map_err(|_| RcptRefusal::Lookup)?;
             if copies.is_empty() {
                 return Err(RcptRefusal::Unknown);
             }
+            let mut failed = false;
             for copy in &copies {
-                match room(&data, &settings, &copy.mailbox, add) {
+                let room = if inst.quota_fault(&copy.mailbox) { Err(DataError::Busy) } else { room(&data, &settings, &copy.mailbox, add) };
+                match room {
                     Ok(QuotaRoom::Fits) => return Ok(()),
                     Ok(QuotaRoom::Full | QuotaRoom::OverAfter) => {}
                     Err(error) => {
                         tracing::warn!(event = "mail_smtp_quota_failed", id = id.as_str(), code = error.code(), "a quota read failed");
-                        return Err(RcptRefusal::Lookup);
+                        failed = true;
                     }
                 }
             }
-            Err(RcptRefusal::Full)
+            Err(if failed { RcptRefusal::Lookup } else { RcptRefusal::Full })
         };
-        ferrobase_spawn::spawn_blocking(check).await.unwrap_or(Err(RcptRefusal::Lookup))
+        ferrobase_spawn::spawn_blocking(check).await.unwrap_or_else(|_| {
+            tracing::warn!(event = "mail_smtp_quota_failed", id = self.id.as_str(), code = "task_failed", "the quota task failed");
+            Err(RcptRefusal::Lookup)
+        })
     }
 
     /// A refused recipient: one `debug` line with the reply code only (ruling 27), and the reply.

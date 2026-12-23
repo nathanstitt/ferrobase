@@ -150,7 +150,8 @@ pub fn rcpt_parameters_offered(to: &RcptTo<String>) -> bool {
 }
 
 /// The path of a `RCPT TO:<path>` line whose path is a bare local part: no `@`, only the characters of a dot-atom (RFC
-/// 5321 4.1.2), and nothing after the `>` but spaces. `None` for each other line.
+/// 5321 4.1.2) or UTF-8 letters (RFC 6531), and nothing after the `>` but spaces. A quoted local part of the same
+/// characters is the same name (`<"Postmaster">` is `Postmaster`); the quotes are removed. `None` for each other line.
 ///
 /// `smtp-proto` gives the address `""` for both `<Postmaster>` and the null path `<>`, and refuses another bare local
 /// part as a bad address (B3). The session reads this form from the line before the parse, so that `<Postmaster>`
@@ -169,7 +170,8 @@ pub fn bare_recipient(line: &[u8]) -> Option<String> {
     }
     let rest = rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
     let path = rest.strip_prefix('<')?.trim_end_matches(' ').strip_suffix('>')?;
-    let atom = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&byte);
+    let path = path.strip_prefix('"').and_then(|quoted| quoted.strip_suffix('"')).unwrap_or(path);
+    let atom = |byte: u8| byte.is_ascii_alphanumeric() || byte >= 0x80 || b"!#$%&'*+-/=?^_`{|}~.".contains(&byte);
     (!path.is_empty() && path.bytes().all(atom)).then(|| path.to_string())
 }
 
@@ -254,6 +256,8 @@ mod tests {
         let bare = |line: &str| bare_recipient(line.as_bytes());
         assert_eq!(bare("RCPT TO:<Postmaster>\r\n").as_deref(), Some("Postmaster"));
         assert_eq!(bare("rcpt to : <ann.b> \n").as_deref(), Some("ann.b"), "the spaces that smtp-proto accepts");
+        assert_eq!(bare("RCPT TO:<\"Postmaster\">\r\n").as_deref(), Some("Postmaster"), "the quotes are removed");
+        assert_eq!(bare("RCPT TO:<jöe>\r\n").as_deref(), Some("jöe"), "UTF-8 letters");
         for other in [
             "RCPT TO:<>\r\n",
             "RCPT TO:<ann@a.test>\r\n",
@@ -262,7 +266,9 @@ mod tests {
             "RCPTTO:<Postmaster>\r\n",
             "MAIL FROM:<Postmaster>\r\n",
             "RCPT TO:<a b>\r\n",
-            "RCPT TO:<\"x\">\r\n",
+            "RCPT TO:<\"a b\">\r\n",
+            "RCPT TO:<\"\">\r\n",
+            "RCPT TO:<\"x@y.test\">\r\n",
         ] {
             assert_eq!(bare(other), None, "{other:?}");
         }

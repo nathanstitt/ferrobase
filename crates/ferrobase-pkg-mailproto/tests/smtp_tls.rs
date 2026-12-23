@@ -1,10 +1,10 @@
 //! STARTTLS on port 25 (plan mail-3, Task 3; spec 12.1, 12.2; RFC 3207; rulings 5, 6, 12; security C2, C3).
 //!
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with the `domains` row `a.test`
-//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox, and serves one `127.0.0.1:0` socket and a channel source (`ChannelAccept`) with `InboundHandler`,
-//! `ListenLimits::mail()` and a throttle that admits each peer. The TLS listener is `TlsMode::StartTls` with a `MailTls`
-//! for the name `mx.a.test`: a leaf signed by a test CA, both made with rcgen from the fixed keys of the listen layer's
-//! tests (`crates/ferrobase-listen/tests/fixtures`). The client trusts the DER form of that CA.
+//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox. It serves one `127.0.0.1:0` socket and a channel
+//! source (`ChannelAccept`) with `InboundHandler`, `ListenLimits::mail()` and a throttle that admits each peer. The TLS
+//! listener is `TlsMode::StartTls` with a `MailTls` for the name `mx.a.test`: a leaf signed by a test CA, both made with
+//! rcgen from the fixed keys of the listen layer's tests (`crates/ferrobase-listen/tests/fixtures`). The client trusts the DER form of that CA.
 //!
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s, also in `SmtpClient`), on a
 //! failure path only. Each "refused" case has a twin that passes.

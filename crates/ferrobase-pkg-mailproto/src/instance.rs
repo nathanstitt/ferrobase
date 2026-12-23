@@ -54,6 +54,10 @@ pub struct MailInstance {
     /// `true` (see [`ThreadsFault`]).
     #[cfg(feature = "test-support")]
     threads_fault: Mutex<Option<ThreadsFault>>,
+    /// A test seam (feature `test-support`): the quota read of `RCPT` fails for each mailbox for which it gives `true`
+    /// (see [`QuotaFault`]).
+    #[cfg(feature = "test-support")]
+    quota_fault: Mutex<Option<QuotaFault>>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
     /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
@@ -88,6 +92,11 @@ pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
 /// It writes nothing, so it does not change the horizon of the database.
 #[cfg(feature = "test-support")]
 pub type ThreadsFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The test seam of the quota step of `RCPT`: it gets the id of a mailbox, and `true` makes the quota read of that
+/// mailbox fail as `Busy`, the error of a read that a stop round stopped. The database has no fault for one row only.
+#[cfg(feature = "test-support")]
+pub type QuotaFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
 /// when no other read holds the gate.
@@ -144,6 +153,8 @@ impl MailInstance {
             batch_hook: Mutex::default(),
             #[cfg(feature = "test-support")]
             threads_fault: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            quota_fault: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
             hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
@@ -353,6 +364,26 @@ impl MailInstance {
     #[cfg(feature = "test-support")]
     pub fn set_threads_fault(&self, fault: ThreadsFault) {
         *self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Sets the test seam of the quota step of `RCPT` (feature `test-support`): see [`QuotaFault`].
+    #[cfg(feature = "test-support")]
+    pub fn set_quota_fault(&self, fault: QuotaFault) {
+        *self.quota_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Whether the test seam makes the quota read of `mailbox` fail (feature `test-support`; else `false`).
+    pub(crate) fn quota_fault(&self, mailbox: &str) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            let fault = self.quota_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            fault.is_some_and(|fault| fault(mailbox))
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mailbox;
+            false
+        }
     }
 
     /// Whether the test seam makes the summaries of `mailbox` fail (feature `test-support`; else `false`).

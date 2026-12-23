@@ -2,9 +2,9 @@
 //! C39).
 //!
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with the `domains` row `a.test`
-//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox, and serves one `127.0.0.1:0` socket with `TlsMode::Plain`, no `MailTls`, a throttle that admits
-//! each peer, `ListenLimits::mail()` and `InboundHandler`. The same listener also serves the connections of a channel
-//! source (`ChannelAccept`): a test that needs a stream with a small buffer gives one end of an in-memory pipe to it.
+//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox. It serves one `127.0.0.1:0` socket with
+//! `TlsMode::Plain`, no `MailTls`, a throttle that admits each peer, `ListenLimits::mail()` and `InboundHandler`. The
+//! same listener also serves the connections of a channel source (`ChannelAccept`): a test that needs a stream with a small buffer gives one end of an in-memory pipe to it.
 //!
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s, also in `SmtpClient`), on a
 //! failure path only. Each "refused" case has a twin that passes.

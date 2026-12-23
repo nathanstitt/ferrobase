@@ -4,9 +4,11 @@
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with this fixture, written with `system()`:
 //! - the users `ann` (admin, a manager) and `bob` (member), each with a personal mailbox (no quota row value, so the
 //!   default quota of the settings applies), and the core group `team` (ann, bob);
+//! - the user `cat` (member) with no mailbox, and the core group `lonely` (cat);
 //! - the domains `a.test` and `b2.test` (`inbound = true`) and `off.test` (`inbound = false`);
-//! - the addresses `ann@a.test` and `bob@a.test` (their mailboxes), `team@a.test` (the group), `support@a.test` (the
-//!   shared mailbox `support`, quota 1000 bytes, 1000 bytes used) and `*@b2.test` (bob's mailbox).
+//! - the addresses `ann@a.test` and `bob@a.test` (their mailboxes), `team@a.test` and `lonely@a.test` (the groups),
+//!   `support@a.test` (the shared mailbox `support`, quota 1000 bytes, 1000 bytes used) and `*@b2.test` (bob's
+//!   mailbox).
 //!
 //! The harness serves one `127.0.0.1:0` socket with `TlsMode::Plain`, `ListenLimits::mail()` and `InboundHandler`. The
 //! `DATA` of this part reads and drops the data (`554 5.3.0`, Task 6 stores it), and the instance keeps the envelope of
@@ -74,6 +76,8 @@ async fn fixture_with(settings: &[(&str, &str)], managers: &[&str], ann_box: boo
     let ann = h.make_user("ann", "admin");
     let bob = h.make_user("bob", "member");
     h.make_group("team", &[&ann, &bob]);
+    let cat = h.make_user("cat", "member");
+    h.make_group("lonely", &[&cat]);
     let (a, b2, off) = (test_id("a"), test_id("b2"), test_id("off"));
     insert(DOMAINS, &[("id", text(&a)), ("name", text("a.test")), ("status", text("active")), ("inbound", Value::Bool(true))]);
     insert(DOMAINS, &[("id", text(&b2)), ("name", text("b2.test")), ("status", text("active")), ("inbound", Value::Bool(true))]);
@@ -115,6 +119,10 @@ async fn fixture_with(settings: &[(&str, &str)], managers: &[&str], ann_box: boo
     insert(
         ADDRESSES,
         &[("id", text(&test_id("a-catch"))), ("local_part", text("*")), ("domain", text(&b2)), ("mailbox", text(&bob_box_id))],
+    );
+    insert(
+        ADDRESSES,
+        &[("id", text(&test_id("a-lonely"))), ("local_part", text("lonely")), ("domain", text(&a)), ("group_id", text(&test_id("lonely")))],
     );
     let inst = MailInstance::of_context(h.cx()).expect("an instance");
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -236,6 +244,7 @@ async fn unknown_is_550_5_1_1() {
     let fx = fixture(&[]).await;
     let mut client = fx.in_transaction("").await;
     assert_eq!(rcpt(&mut client, "nobody@a.test").await, (550, "5.1.1 No such user".to_string()), "no row");
+    assert_eq!(codes(&rcpt(&mut client, "lonely@a.test").await), (550, "5.1.1"), "a group with no member mailbox");
     assert_eq!(codes(&rcpt(&mut client, "ann+tag@a.test").await), (250, "2.1.5"), "twin: a sub-address");
     assert_eq!(codes(&rcpt(&mut client, "x@b2.test").await), (250, "2.1.5"), "twin: the catch-all");
     end_data(&mut client).await;
@@ -282,6 +291,38 @@ async fn a_lookup_failure_is_451() {
     fx.h.break_reads();
     assert_eq!(rcpt(&mut client, "ann@a.test").await, (451, "4.3.0 Temporary lookup failure".to_string()));
     assert_eq!(codes(&rcpt(&mut client, "nobody@a.test").await), (451, "4.3.0"), "an unknown address is not 550 in a fault");
+    // The bare form skips the routing: the first read is the read of the admins.
+    assert_eq!(codes(&rcpt(&mut client, "Postmaster").await), (451, "4.3.0"), "a failed read of the admins");
+}
+
+/// R5b (C40, review I1): a failed read of the mailboxes of the admins (the read after the read of the admins) is
+/// `451 4.3.0`, never `550 5.1.1`. Twin: the same recipient with no fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_of_the_admin_mailboxes_is_451() {
+    let fx = fixture(&[]).await;
+    let mut client = fx.in_transaction("").await;
+    assert_eq!(codes(&rcpt(&mut client, "Postmaster").await), (250, "2.1.5"), "twin: no fault");
+    // The admins read passes; the next read, the personal mailboxes of `route::targets`, fails.
+    fx.h.database().script_reads_for_tests(&[false, true]);
+    assert_eq!(codes(&rcpt(&mut client, "Postmaster").await), (451, "4.3.0"));
+}
+
+/// R11 (review M1): the quota answer of a group does not depend on the order of its members. A failed quota read of one
+/// member with room in the other is `250`; with no room in the other it is `451 4.3.0`, not `452`. Each member takes the
+/// failed read in turn. Twin: R10, where each read works and no member has room (`452 4.2.2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_quota_does_not_depend_on_the_member_order() {
+    for failing in ["ann", "bob"] {
+        let fx = fixture(&[]).await;
+        let (broken, other) =
+            if failing == "ann" { (fx.ann_box.clone(), fx.bob_box.clone()) } else { (fx.bob_box.clone(), fx.ann_box.clone()) };
+        let fault = broken.clone();
+        fx.inst.set_quota_fault(Arc::new(move |mailbox: &str| mailbox == fault));
+        let mut client = fx.in_transaction("").await;
+        assert_eq!(codes(&rcpt(&mut client, "team@a.test").await), (250, "2.1.5"), "the read of {failing} fails, the other has room");
+        fx.set_quota(&other, 100, 100);
+        assert_eq!(codes(&rcpt(&mut client, "team@a.test").await), (451, "4.3.0"), "the read of {failing} fails, the other is full");
+    }
 }
 
 /// R6 (C1, Review Focus 1): one write of `MAIL`, three `RCPT` and `DATA` gets five replies in order; `DATA` is accepted
@@ -347,10 +388,14 @@ async fn bare_postmaster() {
     assert_eq!(rcpt(&mut client, "ann").await, (550, "5.7.1 Relay access denied".to_string()), "another local part");
     assert_eq!(codes(&rcpt(&mut client, "").await), (550, "5.7.1"), "the null path");
     assert_eq!(codes(&ask(&mut client, "RCPT TO:<Postmaster> NOTIFY=NEVER\r\n").await), (555, "5.5.4"), "a parameter is checked");
+    // Review M5: the quoted form is the same name (RFC 5321 4.1.2), and a non-ASCII bare local part is relay too.
+    assert_eq!(codes(&rcpt(&mut client, "\"Postmaster\"").await), (250, "2.1.5"), "<\"Postmaster\">");
+    assert_eq!(codes(&rcpt(&mut client, "\"ann\"").await), (550, "5.7.1"), "a quoted other local part");
+    assert_eq!(codes(&rcpt(&mut client, "jöe").await), (550, "5.7.1"), "a non-ASCII local part");
     end_data(&mut client).await;
     let envelopes = fx.envelopes();
     let stored: Vec<&str> = envelopes[0].rcpts.iter().map(|(address, _)| address.as_str()).collect();
-    assert_eq!(stored, ["Postmaster", "POSTMASTER"]);
+    assert_eq!(stored, ["Postmaster", "POSTMASTER", "Postmaster"]);
     assert_eq!(fx.targets_of(&envelopes[0]).await, vec![admin_copy(&fx.ann_box)], "the targets of R7");
 }
 
