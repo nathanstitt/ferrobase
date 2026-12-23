@@ -399,8 +399,8 @@ async fn impersonation_may_read_only() {
     assert_eq!(scene.register(&own, &"cd".repeat(32)).await.status, 200);
 }
 
-/// A package session may not register or remove a push device (the package-sessions ruling of 2026-12-23): a demo user
-/// is shared, so each visitor's device would take the pushes of the others.
+/// A package session may not list, register or remove a push device (the package-sessions rulings of 2026-12-23): a demo
+/// user is shared, so each visitor's device would take the pushes of the others, and a list would show their devices.
 #[tokio::test]
 async fn a_package_session_cannot_change_push_devices() {
     let scene = Scene::start(None).await;
@@ -409,6 +409,8 @@ async fn a_package_session_cannot_change_push_devices() {
     let id = scene.register(&own, &token()).await.json["device"]["id"].as_str().unwrap().to_string();
     let package = scene.auth.package_session(&a, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Demo).await.access_token;
 
+    let read = scene.list(&package).await;
+    assert_eq!((read.status, read.code()), (403, "not_allowed"), "{}", read.text);
     let write = scene.register(&package, &"cd".repeat(32)).await;
     assert_eq!((write.status, write.code()), (403, "not_allowed"), "{}", write.text);
     let delete = scene.remove(&package, &id).await;

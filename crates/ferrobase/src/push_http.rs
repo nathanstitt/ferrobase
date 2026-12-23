@@ -86,7 +86,8 @@ struct Admitted {
 
 /// The checks of each route, in the order of the module comment. `needed` is the scopes that an API token needs (fix H
 /// ruling R6): register answers the stored row (`read` and `write`), list answers rows (`read`), remove answers no data
-/// (`write`). A route whose need has `write` changes devices, so an impersonation session cannot call it.
+/// (`write`). A route whose need has `write` changes devices, so an impersonation session cannot call it. A package
+/// session can call no route of this router.
 async fn admit(
     routes: &PushRoutes,
     parts: &axum::http::request::Parts,
@@ -108,9 +109,10 @@ async fn admit(
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot change push devices")));
     }
     // A demo user of a package is shared by its visitors: a device of one visitor would take the pushes of each other
-    // visitor (the package-sessions ruling of 2026-12-23).
-    if needed.writes() && identity.user.session.kind == ferrobase_data::SessionKindValue::Package {
-        return Err(Box::new(refuse(403, "not_allowed", "a package session cannot change push devices")));
+    // visitor, and a list would show their devices. So each device route refuses a package session, reads included
+    // (the package-sessions rulings of 2026-12-23).
+    if identity.user.session.kind == ferrobase_data::SessionKindValue::Package {
+        return Err(Box::new(refuse(403, "not_allowed", "a package session cannot use push devices")));
     }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
     Ok(Admitted { identity, auth })
