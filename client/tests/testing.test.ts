@@ -48,18 +48,21 @@ afterAll(() => {
 
 const started: TestServer[] = []
 
-async function start(): Promise<TestServer> {
-    const server = await startServer({ app, prebuilt: web, binary })
+async function start(settings?: Readonly<Record<string, string>>): Promise<TestServer> {
+    const server = await startServer({ app, prebuilt: web, binary, settings })
     started.push(server)
     return server
 }
 
-/** As `start`, with `name=value` in the environment of the server (the child takes the environment at its spawn). */
-async function startWithEnv(name: string, value: string): Promise<TestServer> {
+/**
+ * As `start`, with `name=value` in the environment of the server (the child takes the environment at its spawn), and
+ * the `settings` of the server.
+ */
+async function startWithEnv(name: string, value: string, settings?: Readonly<Record<string, string>>): Promise<TestServer> {
     const before = process.env[name]
     process.env[name] = value
     try {
-        return await start()
+        return await start(settings)
     } finally {
         if (before === undefined) Reflect.deleteProperty(process.env, name)
         else process.env[name] = before
@@ -110,8 +113,10 @@ const PROBES_WHILE_GATED = 200
 it('hooks.settled waits for an after hook', async () => {
     // The call limit of an `after` hook (10 s by default) ends a hook that waits at its gate. On a slow machine the probes
     // took longer than that (the hook's reads of its gate share the one shared thread with the probes), so this server has
-    // a limit far above the time-out of the test: only the gate ends the hook.
-    const server = await startWithEnv('FERROBASE_SERVER_CODE_CALL_LIMIT_MS', '3600000')
+    // a limit far above the time-out of the test: only the gate ends the hook. Each probe is a route call, and a call on a
+    // shared thread gets a new runtime and loads the bundle (13 ms in CI, more than 20 ms under load, so 200 probes took
+    // 3 to 6 s): with one idle runtime the probes reuse the runtime of the probe before.
+    const server = await startWithEnv('FERROBASE_SERVER_CODE_CALL_LIMIT_MS', '3600000', { 'serverCode.sharedIdleRuntimes': '1' })
     const written = await server.fetch('/api/notes/write/w1', { method: 'POST' })
     expect(await written.json()).toEqual({ written: true })
     // The hook is running (and waits at its gate, which only the test opens) once it has set its `started` mark.
