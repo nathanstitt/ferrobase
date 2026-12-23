@@ -643,6 +643,9 @@ flow_server() {
 
 flow_unused() {
     flow_begin unused || return 0
+    # The lab first: app/dev.tsx is the module of a route that only a tap opens. Before that tap the module has not run,
+    # so a refresh of it changes nothing and the app reports `none` (rule 3 of spec 11).
+    maestro dev-error.yaml before
     marker written
     local from failed
     from=$(wc -l < "$D/server.jsonl")
@@ -661,7 +664,6 @@ flow_unused() {
     else
         record FAIL "unused: $failed failed event(s) of $PLATFORM after native-lab/notes.md: $(tail -n +"$((from + 1))" "$D/server.jsonl" | jq -c 'select(.event == "failed")' | head -1 | cut -c1-600)"
     fi
-    maestro dev-error.yaml before
     marker broken
     # A side-effect import: the transform keeps it, so the resolve of the missing file fails.
     edit app/dev.tsx "export default function DevLab" "import '../lib/fresh-value'
