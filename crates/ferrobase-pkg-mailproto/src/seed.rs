@@ -8,8 +8,8 @@
 //! [`FALLBACK_RECEIVED_MS`]), never from the seed clock, so a second run writes the same values: its puts only mark.
 //!
 //! The seed writes:
-//! - for each user of the app who is not a guest and has no profile: a profile and a personal mailbox with its `owner`
-//!   row;
+//! - for each user of the app who is not a guest, is not deleted (core spec 6a) and has no profile: a profile and a
+//!   personal mailbox with its `owner` row;
 //! - the domain [`DOMAIN`] (coverage `everyone`);
 //! - the shared mailbox [`SUPPORT`] with an `owner`, a `member` and a `reader` (the first users who are not guests, in id
 //!   order). When a seed of the app made the core group [`TEAM`] before this seed, the group is the `member` (ruling
@@ -278,7 +278,8 @@ fn default_limits() -> Result<ParseLimits, PackageError> {
 #[derive(Clone)]
 struct User {
     id: String,
-    guest: bool,
+    /// A guest or a deleted user (core spec 6a): the seed gives it nothing.
+    no_mail: bool,
     name: Option<String>,
     email: Option<String>,
     username: Option<String>,
@@ -321,12 +322,12 @@ impl World {
         cx.db()
             .read(move |conn| {
                 let mut world = World::default();
-                let mut users = conn.prepare("SELECT id, role, name, email, username FROM users ORDER BY id")?;
+                let mut users = conn.prepare("SELECT id, role, name, email, username, deleted FROM users ORDER BY id")?;
                 world.users = users
                     .query_map([], |row| {
                         Ok(User {
                             id: row.get(0)?,
-                            guest: column(row, 1)?.as_deref() == Some(GUEST),
+                            no_mail: column(row, 1)?.as_deref() == Some(GUEST) || row.get::<_, bool>(5)?,
                             name: column(row, 2)?,
                             email: column(row, 3)?,
                             username: column(row, 4)?,
@@ -384,9 +385,9 @@ impl World {
             .map_err(|error| failed(&error))
     }
 
-    /// The users who are not guests, in id order.
+    /// The users who are not guests and not deleted, in id order.
     fn members(&self) -> Vec<&User> {
-        self.users.iter().filter(|user| !user.guest).collect()
+        self.users.iter().filter(|user| !user.no_mail).collect()
     }
 }
 
