@@ -5397,8 +5397,61 @@ The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sectio
 ### Authority and raw SQL
 
 - `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
-- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`. For SQL as a user, use `db.read` (see "Read SQL as a user").
 - Server code is trusted. It is not a sandbox against the author of the app.
+
+### Read SQL as a user
+
+`db.read(fn)` runs read-only SQL with the rules of a user: joins, groups and reports across the collections that the package can address. The spec is section 6.5a of `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.get('/notes/titles', async (request, ctx) => {
+    const rows = await ctx.db.read(async (read) => {
+        const n = read.alias('n')
+        const a = read.alias('a')
+        const title = read.field('notes/notes', 'title')
+        const q = read.sql`
+            SELECT ${n}.${title} AS title, ${a}.name AS author
+            FROM ${read.table('notes/notes')} AS ${n} LEFT JOIN ${read.table('notes/authors')} AS ${a} ON ${a}.id = ${n}.author
+            WHERE ${n}.owner = ${ctx.user.id} AND ${n}.private = ${false}
+            ORDER BY natural(${n}.${title})`
+        return read.all<{ title: string; author: string | null }>(q, { timeoutMs: 5000, signal: request.signal })
+    })
+    return Response.json(rows)
+})
+```
+
+- **Where.** `read` is on `ctx.db` of a route with a caller, on `ctx.db` of a listener after `ctx.authenticate`, on `db.as(user)` (a job, an `after` hook, a registry function) and on `ctx.admin.db.as(user)`. Full authority has no `read` (`db.read` and `ctx.admin.db.read` throw `unavailable_here`; it has `db.sql`). A guard, a `before` or `beforeCommit` hook, a data step and an open transaction throw `unavailable_here` too: `tx` has no `read`. While a transaction of the call is open, each request of an open read throws `unavailable_here`; the end of the read and the close of a stream still work.
+- **One snapshot.** `db.read` opens one snapshot on a reader of its own, calls `fn(read)`, and ends the snapshot when the promise of `fn` settles, also on a throw. A use of `read` after that is `invalid_request`.
+- **The pieces.** `read.table('pkg/name')` is the rows of the collection that the user may read; a field that a field rule hides is null. Its columns are `id` and the fields, with no `_version`. `read.field(collection, field)` is a checked, quoted column name; `read.alias(name)` is a checked, quoted alias (`[A-Za-z_][A-Za-z0-9_]{0,63}`, not a table name, not with `_`, `sqlite_` or `pragma_` first). `read.join(fragments, separator)` joins fragments; the separator is a fragment or SQL text. In `` read.sql`…` `` a fragment is joined and each other `${value}` is a bound value, as in `db.sql`. An unknown collection, field or alias throws `invalid_request` at once, and a collection of a package that is no peer throws `collection_not_a_peer`.
+- **Bind literal values.** A statement reads a table only through `read.table`. The server scans the text parts: a word, a quoted name or a whole string that is the name of a table, a view or a virtual table module, a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`, a string that starts with `sqlite_` or `pragma_`, and a parameter mark (`?`, `:x`, `@x`, `$x`, `#x`) are `invalid_request`. The message names the word, the piece and the byte position. So write `${'notes_notes'}`, not `'notes_notes'`. A CTE, an alias or a column with such a name is refused too. A CTE with another name works, also `SELECT count(*) FROM c`.
+- **Read only.** A write word outside strings and comments (`INSERT`, `UPDATE`, `DELETE`, `REPLACE` but not `replace(`, `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) is `forbidden_sql` with reason `read_only`; write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, `json_each` and `json_tree` over a bound value, and the functions of the allow-list; each other action is `forbidden_sql`. The statement must be one read-only statement.
+- **One space between pieces.** The server puts one space between each two pieces, so a piece never joins a word, a string or a name of the next piece.
+- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call (16 MiB, `--shared-call-memory-mb`): a larger answer is `too_many_rows`, with a message that names `read.stream`. A large result streams.
+- **`read.stream(q, { timeoutMs, signal, batch })`**, also `` read.stream`…` ``, gives batches of rows of one statement on one cursor. A batch has at most `batch` rows (1 to 1,000, default 500) and at most 1 MiB (one row alone can pass it). A `break` or a throw in the loop closes the statement. One stream at a time is open in a read; a second one is `invalid_request`.
+- **`read.explain(q)`** gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`); the statement does not run. The plan shows the tables, the indexes and the subqueries of the fragments, never a row value. An error of SQLite holds its message only, never the made text.
+- **`read.collections()`** gives the collections that the statements that ran read so far, through `read.table` and through their rules, sorted.
+- **Time.** `timeoutMs` (1 to 30,000 ms, default 30,000) is the work of one statement, the prepare and the steps, not the wait between batches. Past it: `hook_timeout`, reason `read_statement`. An abort of `signal` stops the statement, and the promise rejects with `signal.reason`. `holdMs` of `db.read(fn, { holdMs })` (1 to `--read-hold-max-ms`, default 120,000 ms) is the longest time that the read holds its snapshot; past it the next request gets `read_expired`.
+- **Stop rounds.** A read holds the WAL while it is open. A stop round of the WAL ceiling (`--wal-ceiling-mb`) ends each read at once, also between two statements, and its next request gets `server_busy`. Start the read again.
+- **Counts and sizes.** A call has at most 4 open reads (a fifth is `invalid_request`), and the end of the call ends them. A dropped read cancels its statement. One statement has at most 512 KiB of text pieces, 65,536 pieces, 2 MiB of made text, and 32,766 bound values (with the values of the fragments). A `LIKE` or `GLOB` pattern is at most 1,000 bytes. A long list is one bound value: `IN (SELECT value FROM json_each(${ids}))`.
+- **`fold` and `natural`.** Each connection has the SQL functions `fold(text)` (full Unicode case folding, no locale) and `natural(text)` (the fold, with each run of digits as a two-digit count and the digits without leading zeros, so `A-2` sorts before `A-10`). `db.sql` has them too. NULL gives NULL. A real number fails the statement: write `natural(CAST(x AS TEXT))`. `@ferrobase/client/text` exports the same `fold` and `natural` for JS; compare two keys by their UTF-8 bytes.
+- **Statistics.** The server runs `PRAGMA optimize` after the migrations at each open and once a day before a write, and the readers then plan with the new statistics. The log event is `sql_optimize`.
+
+```ts
+import { db, type User } from 'ferrobase:server'
+
+export async function longTitles(user: User): Promise<number> {
+    return db.as(user).read(async (read) => {
+        let count = 0
+        for await (const batch of read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`) {
+            for (const row of batch) if (row.title.length > 80) count += 1
+        }
+        return count
+    })
+}
+```
 
 ### What server code does not have
 

@@ -14,12 +14,15 @@ import {
     type ConvertWarning,
     type DataStep,
     type Db,
+    type Fragment,
     type GuardCreateContext,
     type GuardDeleteContext,
     type GuardUpdateContext,
     type JobContext,
     type New,
     type OrderBy,
+    type QueryPlanRow,
+    type Read,
     type ReadDb,
     type Rec,
     type RegistryFunction,
@@ -27,6 +30,7 @@ import {
     type Tx,
     type User,
     type UserDb,
+    type UserReadDb,
     type Where,
     authorize,
     can,
@@ -159,7 +163,34 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
 
     const where: Where<'notes/notes'> = eq(note.owner, user.id)
     const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
-    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order, nickname })
+    // 6.5a: a read with SQL as a user, in a job (the module's `db.as(user)`).
+    const viewer: UserReadDb = db.as(user)
+    const report = await viewer.read(
+        async (read: Read) => {
+            const n = read.alias('n')
+            const title = read.field('notes/notes', 'title')
+            const meta = read.field('notes/notes', 'meta')
+            const q: Fragment = read.sql`
+                SELECT ${n}.${title} AS title, ${n}.${meta} AS meta FROM ${read.table('notes/notes')} AS ${n}
+                WHERE ${n}.owner = ${user.id} AND ${n}.private = ${false} ORDER BY natural(${n}.${title})`
+            const plan: QueryPlanRow[] = await read.explain(q)
+            const rows: { title: string }[] = await read.all<{ title: string }>(q, { timeoutMs: 5000 })
+            const plain: Record<string, unknown>[] = await read.all(read.sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(1000) })
+            let streamed = 0
+            for await (const batch of read.stream<{ title: string }>(q, { batch: 500, timeoutMs: 30_000, signal: null })) {
+                streamed += batch.length
+            }
+            for await (const batch of read.stream`SELECT ${n}.${read.field('users', 'name')} FROM ${read.table('users')} AS ${n}`) {
+                streamed += batch.length
+            }
+            const list: Fragment = read.join([title, meta, read.sql`${n}.owner`], ', ')
+            const either: Fragment = read.join([read.sql`1`, read.sql`2`], read.sql` OR `)
+            const seen: string[] = read.collections()
+            return { plan: plan.map((row) => `${row.id} ${row.parent} ${row.detail}`), rows, plain, streamed, list, either, seen }
+        },
+        { holdMs: 60_000 }
+    )
+    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order, nickname, report })
 }
 
 // 6.1 and section 9: one context type for each kind and operation.
@@ -239,6 +270,12 @@ routes.post(
     },
     { stream: true }
 )
+// A read with SQL as the caller (`ctx.db.read`), and as another user with full authority's `as` (`ctx.admin.db.as(user).read`).
+routes.get('/notes/report', async (_request, ctx) => {
+    const mine = await ctx.db.read(async (read) => read.all<{ n: number }>(read.sql`SELECT count(*) AS n FROM ${read.table('notes/notes')}`))
+    const theirs = await ctx.admin.db.as(ctx.user).read(async (read) => read.all(read.sql`SELECT ${read.field('users', 'name')} FROM ${read.table('users')}`))
+    return Response.json({ mine: mine[0]?.n ?? 0, theirs: theirs.length })
+})
 routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymous' : ctx.user.id), { public: true })
 routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
 routes.put('/files/*path', () => new Response('ok'))
@@ -323,6 +360,7 @@ registries.provide('ferrobase.audit', audited)
 registries.provide('ferrobase.audit', { collection: 'authors', fields: ['name'], parent: 'user' })
 registries.provide('demo.greet', async (input, ctx) => {
     const others = ctx.as === null ? 0 : (await ctx.as.find('notes/notes')).length
+    await ctx.as?.read(async (read) => read.explain(read.sql`SELECT id FROM ${read.table('notes/notes')}`))
     return { greeting: `hello ${input.name} from entry ${ctx.entry} of ${ctx.registry}, ${others} notes` }
 })
 
@@ -346,6 +384,7 @@ listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
             await ctx.write(`OK ${user.id} ${ctx.listener} ${ctx.connection} ${ctx.peer.address} ${ctx.tls?.serverName ?? ''}\r\n`)
             const mine = ctx.user === null ? [] : await ctx.db.find('notes/notes')
             const all = await ctx.admin.db.find('notes/notes')
+            await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')}`), { holdMs: 1000 })
             return { state: { greeted: true, count: count + mine.length + all.length }, next: frames[count % 3] }
         }
         if (line === 'QUIT') {
