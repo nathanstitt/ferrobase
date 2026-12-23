@@ -221,6 +221,45 @@ async fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only()
     assert_eq!(rows(&subscribe(&mut dave, &mut held, "d", &of("notes/loose")).await), [row("create", "l1")]);
 }
 
+/// Plan Task 8: the uninstall of `notes` deletes its audit rows with no capture. The raise of the uninstall closes the
+/// superuser's connection with 1012; it resumes, and its `sub` with `since` gets a snapshot with none of the rows.
+#[tokio::test]
+async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_sub() {
+    let server = serve().await;
+    // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
+    server
+        .database
+        .with_writer(|conn| {
+            conn.execute_batch(r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#)
+        })
+        .unwrap()
+        .unwrap();
+    let mut held = Held::default();
+    let (mut dave, ready) = Client::connect_resuming(server.port, &test_id("dave"), None).await;
+    let session = ready["session"].as_str().unwrap().to_string();
+    let snapshot = subscribe(&mut dave, &mut held, "d", &of(SHARED)).await;
+    assert_eq!(rows(&snapshot), [row("create", "s1")]);
+    let since = snapshot["seq"].as_u64().unwrap();
+
+    let collections: Vec<_> =
+        ["notes/shared", "notes/memo", "notes/loose"].map(|c| ferrobase_data::CollectionName::parse(c).unwrap()).into();
+    server
+        .database
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            ferrobase_data::uninstall::uninstall_on(&tx, &PackageName::parse("notes").unwrap(), &collections, &[], 0).unwrap();
+            tx.commit().unwrap();
+        })
+        .unwrap();
+
+    assert_eq!(dave.close_before_pong().await, Some(1012), "the raise of the uninstall closes the connection");
+    let (mut dave, _) = Client::connect_resuming(server.port, &test_id("dave"), Some(&session)).await;
+    dave.send(json!({"t": "sub", "id": "d2", "collection": AUDIT, "where": of(SHARED), "since": since})).await;
+    let answer = dave.next().await;
+    assert_eq!(answer["t"], "snapshot", "a cursor from before the uninstall gets a snapshot: {answer}");
+    assert_eq!(rows(&answer), Vec::new(), "the rows of the package are gone");
+}
+
 /// A sub and an aggregate on `audit` need `collection` `_eq` a value in their `where`.
 #[tokio::test]
 async fn a_sub_or_an_aggregate_with_no_collection_is_refused() {

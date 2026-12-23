@@ -33,6 +33,7 @@ mod audit;
 mod audit_guard;
 mod audit_read;
 mod audit_registration;
+mod audit_uninstall;
 mod auth_scope;
 mod authority;
 mod before_commit;

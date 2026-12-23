@@ -129,8 +129,9 @@ pub fn owned_names_on(conn: &Connection, package: &PackageName) -> rusqlite::Res
 }
 
 /// What the uninstall of `package` removes (spec 13.4 item 2): [`owned_names_on`], the row counts and the core rows.
-/// `collections` come from the stored schema. The core tables of the auth schema (`_secrets`) must exist: a real server
-/// has them, as its core migrations run before any operation.
+/// `collections` come from the stored schema; the count of `audit` is of the audit rows of those collections. The core
+/// tables of the auth schema (`_secrets`) and the core collection `audit` must exist: a real server has them, as its
+/// core migrations run before any operation.
 ///
 /// # Errors
 /// `NotOwned` for a collection that is not one of `package`; the error of SQLite.
@@ -160,11 +161,12 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
         .insert("_secrets".into(), counted(conn, "SELECT count(*) FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
     // A seeded row of this package, and a row of another package in a collection of this one: each row is counted once.
     let mut seeded = counted(conn, "SELECT count(*) FROM _seeded WHERE package = ?1", params![by])?;
-    let (mut tombstones, mut refs, mut departures, mut horizons) = (0, 0, 0, 0);
+    let (mut tombstones, mut refs, mut departures, mut horizons, mut audit) = (0, 0, 0, 0, 0);
     for collection in collections {
         let address = collection.to_string();
         seeded += counted(conn, "SELECT count(*) FROM _seeded WHERE collection = ?1 AND package <> ?2", params![address, by])?;
         tombstones += counted(conn, "SELECT count(*) FROM _tombstones WHERE collection = ?1", params![address])?;
+        audit += counted(conn, "SELECT count(*) FROM audit WHERE collection = ?1", params![address])?;
         refs += counted(conn, "SELECT count(*) FROM _file_refs WHERE collection = ?1", params![address])?;
         departures += counted(conn, "SELECT count(*) FROM _departures WHERE collection = ?1", params![address])?;
         horizons += counted(conn, "SELECT count(*) FROM _horizons WHERE collection = ?1", params![address])?;
@@ -174,6 +176,7 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
     owned.core_rows.insert("_file_refs".into(), refs);
     owned.core_rows.insert("_departures".into(), departures);
     owned.core_rows.insert("_horizons".into(), horizons);
+    owned.core_rows.insert(crate::audit::AUDIT_COLLECTION.into(), audit);
     Ok(owned)
 }
 
@@ -203,13 +206,15 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// package still references. The `_migrations` rows go with the downs. A secret goes by its key range, so the key of
 /// another package whose name starts with this name stays. The departures and the horizons of the package's collections
 /// go (plan dav-1b, ruling 20), and each live watch of the package on another collection ends; the writer reads its
-/// watch set again after the closure that runs this. Last, when the package has a collection, the sequence number moves
+/// watch set again after the closure that runs this. The audit rows of the package's collections go, with no capture
+/// (the audit plan, Task 8). Last, when the package has a collection, the sequence number moves
 /// up by 1 and the horizon and each horizon of `_horizons` rise to it (`raise_unstamped`), so a cursor from before the
 /// uninstall gets a full read; the caller holds the transaction, so the raise commits with the deletes or not at all. A
 /// package with no collection had no row that a client holds, so it does not raise.
 ///
-/// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open); a real server has
-/// them, as its core migrations run before any operation. Without them the call fails with the error of SQLite.
+/// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open), and so does the
+/// core collection `audit`; a real server has them, as its core migrations run before any operation. Without them the
+/// call fails with the error of SQLite.
 ///
 /// # Errors
 /// `NotOwned` for a collection or a file field of another package or of the core, before any write; the error of SQLite.
@@ -249,13 +254,17 @@ pub fn uninstall_on(
     let (low, high) = secret_range(package);
     report.deleted.insert("_secrets".into(), deleted(conn, "DELETE FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
     let mut seeded = deleted(conn, "DELETE FROM _seeded WHERE package = ?1", params![by])?;
-    let (mut tombstones, mut departures, mut horizons) = (0, 0, 0);
+    let (mut tombstones, mut departures, mut horizons, mut audit) = (0, 0, 0, 0);
     for collection in collections {
         let address = collection.to_string();
         seeded += deleted(conn, "DELETE FROM _seeded WHERE collection = ?1", params![address])?;
         tombstones += deleted(conn, "DELETE FROM _tombstones WHERE collection = ?1", params![address])?;
         departures += deleted(conn, "DELETE FROM _departures WHERE collection = ?1", params![address])?;
         horizons += deleted(conn, "DELETE FROM _horizons WHERE collection = ?1", params![address])?;
+        // The audit rows of the collection (plan Task 8). Only this fixed delete runs while the pass lives, and
+        // `deleted` does not cache its statement. Capture is off here: the raise below makes each client read again.
+        let _pass = crate::audit::AuditPass::enter();
+        audit += deleted(conn, "DELETE FROM audit WHERE collection = ?1", params![address])?;
     }
     // A live watch of the package on a collection of another package or of the core ends and keeps its horizon, as a
     // watch that the package leaves out (plan dav-1b, ruling 16): no removed package keeps a retention floor, and the
@@ -265,8 +274,9 @@ pub fn uninstall_on(
     report.deleted.insert("_tombstones".into(), tombstones);
     report.deleted.insert("_departures".into(), departures);
     report.deleted.insert("_horizons".into(), horizons);
-    // The deletes above are of `_` tables, which the change capture does not count, and they drop the tombstones of the
-    // package: the closure path would not raise. A cursor from before the uninstall must get a full read (a reinstall
+    report.deleted.insert(crate::audit::AUDIT_COLLECTION.into(), audit);
+    // The change capture is off in the migration transaction, so the deletes above (of `_` tables and of `audit`) make
+    // no change frame, and they drop the tombstones of the package: the closure path would not raise. A cursor from before the uninstall must get a full read (a reinstall
     // reads the same collections), so the number and the horizon move here, in the migration transaction. A package with
     // no collection had no row that a client holds: its uninstall does not raise, so it does not close the sync
     // connections (a raise closes each of them).
