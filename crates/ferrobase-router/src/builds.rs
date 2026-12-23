@@ -356,22 +356,36 @@ impl StderrTail {
 }
 
 /// `text` with each value of `secrets` ([`Secrets::values`]) replaced by `[redacted]`, and each `fb_` token form (`fb_`
-/// and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. One pass from the start: at each place the
-/// longest value that starts there goes, so that a value inside another does not leave a part of the longer one, and a
-/// short value never matches inside a `[redacted]` that the pass wrote.
+/// and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. A secret never shows in part (re-review ruling):
+/// each place of each value is found first (also places that overlap), the places that overlap or touch are merged,
+/// and each merged range is replaced once. A value never matches inside a `[redacted]` that the replace wrote.
 fn redact(text: &str, secrets: &Secrets) -> String {
-    let values = secrets.values();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(next) = rest.chars().next() {
-        if let Some(value) = values.iter().find(|value| rest.starts_with(**value)) {
-            out.push_str("[redacted]");
-            rest = &rest[value.len()..];
-        } else {
-            out.push(next);
-            rest = &rest[next.len_utf8()..];
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for value in secrets.values() {
+        let mut from = 0;
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value)) {
+            let start = from + at;
+            ranges.push((start, start + value.len()));
+            // The next search starts one character after this place, so places that overlap are found too.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in merged {
+        out.push_str(&text[at..start]);
+        out.push_str("[redacted]");
+        at = end;
+    }
+    out.push_str(&text[at..]);
     let mut redacted = String::with_capacity(out.len());
     let mut rest = out.as_str();
     while let Some(at) = rest.find("fb_") {
@@ -903,5 +917,55 @@ impl Builds {
     #[must_use]
     pub fn events(&self) -> tokio::sync::broadcast::Receiver<BuildEvent> {
         self.inner.events.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Secrets, redact};
+
+    /// The env secrets `values`.
+    fn env(values: &[&str]) -> Secrets {
+        Secrets { set: Vec::new(), env: values.iter().map(|value| (*value).to_string()).collect() }
+    }
+
+    /// True when no character of a value of `values` is left in `text` outside of the `[redacted]` marks.
+    fn nothing_left(text: &str, values: &[&str]) -> bool {
+        let bare = text.replace("[redacted]", "");
+        values.iter().all(|value| value.chars().all(|c| !bare.contains(c)))
+    }
+
+    /// The re-review ruling: two secrets that overlap leave no part of either, in each order of the values and of
+    /// their places in the text.
+    #[test]
+    fn overlapping_secrets_leave_no_part() {
+        for (values, text) in [
+            (["secret-ab", "abcd-token"], "( secret-abcd-token )"),
+            (["abcd-token", "secret-ab"], "( secret-abcd-token )"),
+            (["token-xyz9", "qq-token"], "( qq-token-xyz9 )"),
+            (["qq-token", "token-xyz9"], "( qq-token-xyz9 )"),
+        ] {
+            let out = redact(text, &env(&values));
+            assert!(nothing_left(&out, &values), "{values:?} in {text:?} gave {out:?}");
+            assert_eq!(out, "( [redacted] )", "the rest stays");
+        }
+    }
+
+    /// A short secret that lies inside a longer one goes with it, and its other places go too.
+    #[test]
+    fn a_short_secret_inside_a_longer_one_goes() {
+        let values = ["long-secret-value", "qk"];
+        let out = redact("a long-secret-value b qk c", &env(&values));
+        assert_eq!(out, "a [redacted] b [redacted] c");
+        let inside = ["xqkx-secret", "qk"];
+        let out = redact("a xqkx-secret b", &env(&inside));
+        assert!(nothing_left(&out, &inside), "{out:?}");
+    }
+
+    /// Two places of one secret that overlap each other ("aaa" in "aaaa") leave no part of it.
+    #[test]
+    fn overlapping_places_of_one_secret_leave_no_part() {
+        let out = redact("x zzazzaz y", &env(&["zzaz"]));
+        assert_eq!(out, "x [redacted] y");
     }
 }
