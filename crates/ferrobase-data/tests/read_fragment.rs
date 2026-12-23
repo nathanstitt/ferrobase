@@ -7,8 +7,12 @@
 //! and a collection with no read rule.
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use ferrobase_data::{CollectionName, Database, Options, PackageName, Row, Schema, SqlRow, SqlValue, User, Value, test_id};
+use ferrobase_data::{
+    Authority, CollectionName, Database, Op, Options, PackageAccess, PackageName, Piece, Row, RowId, Schema, SqlRow, SqlScope, SqlValue,
+    User, Value, test_id,
+};
 use proptest::prelude::*;
 
 use crate::support;
@@ -500,4 +504,114 @@ fn an_exists_through_a_join_reads_the_grant_once() {
     // `accounts`, `lines` and `companies` have one grant (the companies of the user's rows of `members`): one read.
     let (_, _, reads) = db.fragments_for_tests(&user, &[name("accounts"), name("lines"), name("companies")]).unwrap();
     assert_eq!(reads, 1);
+}
+
+/// The `audit` collection of `audit_read`, whose read rule is `_auditTarget`: the rows of the rule path as JSON texts,
+/// each with every field (a hidden field null). A `json` field is its parsed value on both sides.
+fn audit_rule_rows(db: &Database, user: &User) -> BTreeSet<String> {
+    let names = audit_fields();
+    db.query(user, &audit(), None)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row: &Row| {
+            let object: serde_json::Map<String, serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    let value = match row.get(name) {
+                        None | Some(Value::Null) => serde_json::Value::Null,
+                        Some(Value::Text(text)) => serde_json::Value::from(text.clone()),
+                        Some(Value::Int(int)) => serde_json::Value::from(*int),
+                        Some(Value::Bool(flag)) => serde_json::Value::from(*flag),
+                        Some(Value::Json(json)) => json.clone(),
+                        Some(other) => panic!("an audit value is text, int, bool, json or null: {other:?}"),
+                    };
+                    (name.clone(), value)
+                })
+                .collect();
+            serde_json::Value::Object(object).to_string()
+        })
+        .collect()
+}
+
+/// The rows of `audit` of a fragment or a read statement, as `audit_rule_rows` writes them.
+fn audit_sql_rows(rows: Vec<SqlRow>) -> BTreeSet<String> {
+    let names = audit_fields();
+    rows.into_iter()
+        .map(|row| {
+            let columns: BTreeSet<&String> = row.keys().collect();
+            assert_eq!(columns, names.iter().collect::<BTreeSet<_>>(), "the columns are the fields of audit");
+            let object: serde_json::Map<String, serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    let value = match &row[name] {
+                        serde_json::Value::String(text) if name == "changes" => serde_json::from_str(text).unwrap(),
+                        other => other.clone(),
+                    };
+                    (name.clone(), value)
+                })
+                .collect();
+            serde_json::Value::Object(object).to_string()
+        })
+        .collect()
+}
+
+fn audit() -> CollectionName {
+    CollectionName::parse("audit").unwrap()
+}
+
+fn audit_fields() -> Vec<String> {
+    crate::audit_read::schema_with(crate::audit_read::set()).collections[&audit()].fields.keys().cloned().collect()
+}
+
+/// The rows of `audit` for `who` by the rule path, by its fragment and by a read statement as the user (code of `demo`)
+/// are the same, and their records are `records`.
+fn assert_audit_rows(db: &Database, who: &str, records: &[&str]) {
+    let user = crate::audit_read::user(who);
+    let rule = audit_rule_rows(db, &user);
+    assert_eq!(audit_sql_rows(db.fragment_rows_for_tests(&user, &audit()).unwrap()), rule, "the fragment of audit for {who}");
+    let demo = PackageName::parse("demo").unwrap();
+    let scope = SqlScope { package: demo.clone(), access: Arc::new(PackageAccess::single(demo)) };
+    let pieces = [Piece::Text("SELECT * FROM ".into()), Piece::Table(audit())];
+    assert_eq!(audit_sql_rows(db.read_once_for_tests(&user, &scope, &pieces, &[]).unwrap()), rule, "a read of audit as {who}");
+    let mut found: Vec<String> = db
+        .query(&user, &audit(), None)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| match row.get("record") {
+            Some(Value::Text(record)) => record.clone(),
+            other => panic!("an audit row has a record: {other:?}"),
+        })
+        .collect();
+    found.sort();
+    let mut expected: Vec<String> = records.iter().map(|short| test_id(short)).collect();
+    expected.sort();
+    assert_eq!(found, expected, "the audit records that {who} reads");
+}
+
+/// A read as a user of `audit` follows `_auditTarget` as the rule path does: a superuser reads every row, a member of the
+/// group reads the rows of the group's records, a user outside it reads only the rows of `memo` (each user reads it),
+/// and after a delete the parent branch gives each reader of the parent group the rows of the deleted record.
+#[test]
+fn a_read_of_the_audit_collection_follows_its_rule() {
+    let (db, _dir) = crate::audit_read::open(crate::audit_read::set());
+    assert_audit_rows(&db, "dave", &["s1", "c1", "o1"]);
+    assert_audit_rows(&db, "carol", &["s1", "c1", "o1"]);
+    assert_audit_rows(&db, "bob", &["o1"]);
+    // Each table of the branches is in `main`, as in each other fragment: a temp table of the same name never answers.
+    let (sql, _) = db.fragment_for_tests(&crate::audit_read::user("bob"), &audit()).unwrap();
+    for table in ["users", "demo_shared", "demo_chain", "demo_memo", "user_groups", "group_members"] {
+        assert!(sql.contains(&format!("main.\"{table}\"")), "{table} in {sql}");
+    }
+    assert!(!sql.contains("FROM \"") && !sql.contains("JOIN \""), "a table with no schema: {sql}");
+
+    let delete = |collection: &str, id: &str| Op::Delete {
+        collection: CollectionName::parse(collection).unwrap(),
+        id: RowId::from(test_id(id).as_str()),
+    };
+    db.write_as(&Authority::Full, vec![delete("demo/shared", "s1")]).unwrap();
+    assert_audit_rows(&db, "bob", &["o1", "s1", "s1"]);
+    assert_audit_rows(&db, "carol", &["s1", "c1", "o1", "s1"]);
+    assert_audit_rows(&db, "dave", &["s1", "c1", "o1", "s1"]);
 }
