@@ -5566,9 +5566,11 @@ fn writer_loop(
                 }
                 let answer = match ran {
                     Ok(Ok(OffboardEnd::Committed(seq))) => {
-                        // No `after` hook runs for the commit: its origin has no generation (ruling F9). The delete
-                        // writes in the auth scope and through the offboard steps, with no rule of a user.
-                        // The caller of R44 (`offboard_write_by`) is the caller of the origin.
+                        // The delete ran no `beforeCommit` hook. Its `after` hooks run after the commit (ruling F9, as
+                        // corrected): the listener uses the current generation. The delete writes in the auth scope and
+                        // through the offboard steps, with no rule of a user. The caller of R44 (`offboard_write_by`)
+                        // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
+                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
                         let commit_of = (&plain_origin(caller.as_ref()), HookAuthority::Full);
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                         published = seq;
@@ -8130,7 +8132,8 @@ impl Database {
     ///    package-name order. Core checks the counts that each step gives back.
     /// 3. In the auth scope again: the ops (full authority, no session), then `also` with the report.
     ///
-    /// The commit runs no `beforeCommit` hook and no `after` hook. A dry run (`OffboardParties::dry_run`) runs all of it
+    /// The commit runs no `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in
+    /// caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete. A dry run (`OffboardParties::dry_run`) runs all of it
     /// and then rolls back: nothing commits and nothing is published. Returns the commit's number (`None` for a dry run)
     /// and the value of `also`.
     ///
