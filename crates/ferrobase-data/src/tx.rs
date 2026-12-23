@@ -548,7 +548,11 @@ pub(crate) fn serve_transaction(
     match (stop, refused) {
         (Stop::Commit(reply, _, keyed), Some(error)) => {
             let _ = ended.set(error.code());
-            tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
+            let cause = match &error {
+                WriteError::AuditReadOnly => "a statement of the transaction wrote the audit log",
+                _ => "a beforeCommit hook failed the commit of a transaction",
+            };
+            tracing::warn!(request_id = %origin.request_id, code = error.code(), "{cause}; it is rolled back");
             roll_back(tx, origin);
             // A decided refusal is the answer of the key, as for a record write.
             if let Some((keyed, _)) = keyed.filter(|_| error.is_decided()) {

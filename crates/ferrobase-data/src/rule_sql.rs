@@ -450,7 +450,11 @@ fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
         let record = context.columns.field("record");
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
         let gone = Sql::new(
-            format!("(NOT EXISTS (SELECT 1 FROM \"{}\" AS t WHERE t.\"id\" COLLATE BINARY IS {}))", collection.table(), record.text),
+            format!(
+                "(NOT EXISTS (SELECT 1 FROM \"{}\" AS {TARGET_ALIAS} WHERE {TARGET_ALIAS}.\"id\" COLLATE BINARY IS {}))",
+                collection.table(),
+                record.text
+            ),
             record.params,
         );
         branches.push(joined(vec![same(), gone, parent_rule], " AND ").wrapped());
