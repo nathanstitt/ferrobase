@@ -2675,7 +2675,23 @@ The key is optional. Only a `?optional` import in the shell needs it, and no oth
 - `ferrobase-installed.json` at the app root: the installed packages, and one scope for each package directory and for the shell (`.`). Each scope holds the npm names that its files can import with `?optional`, each with its presence. The vite plugin reads this file.
 - The command reads only the packages of the app, not the operator packages of a data directory. `serve` does not write these files. Commit them, and exclude them from your formatters, as the other generated files.
 
-A package with peer entries needs its own TypeScript project. The `tsc` of the app reads each package file with the `paths` of the app, so it cannot see the peer entries of one package. Give the package a `tsconfig.json` that extends the app's file and its `tsconfig.ferrobase.json`, and leave the package out of the app's project (`"exclude": [..., "packages/drive"]`; the example does this). When a package has its own `tsconfig.json`, the generated `server/tsconfig.json` of the package extends it, so `tsc -p packages/<p>/server` reads the peer entries too.
+A package with peer entries needs its own TypeScript project. The `tsc` of the app reads each package file with the `paths` of the app, so it cannot see the peer entries of one package. When a package has its own `tsconfig.json`, the generated `server/tsconfig.json` of the package extends it, so `tsc -p packages/<p>/server` reads the peer entries too.
+
+To use peer imports in the package `drive` of an app that has one `tsconfig.json` at its root (the example does this):
+
+1. Add `packages/drive/tsconfig.json`. It extends the app's file, then the generated file:
+
+   ```json
+   {
+       "extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"],
+       "include": ["."],
+       "exclude": ["node_modules", "**/dist"]
+   }
+   ```
+
+2. Leave the package out of the root project. In the root `tsconfig.json`: `"exclude": ["node_modules", "**/dist", "packages/drive"]`.
+3. Run `ferrobase types --app <dir>`. It writes `packages/drive/tsconfig.ferrobase.json`, and `packages/drive/server/tsconfig.json` with `"extends": "../tsconfig.json"`.
+4. Check each project: `tsc --noEmit` in the app, `tsc --noEmit -p packages/drive` and `tsc --noEmit -p packages/drive/server`.
 
 `@ferrobase/client/vite` exports `ferrobaseOptional({ app? })`, a vite plugin for unit tests. It gives a `?optional` import the value that the build gives: the module of the entry when the package is installed, `undefined` when it is not. Presence comes only from `ferrobase-installed.json`, never from `node_modules`. `app` is the app directory; the default is the vite `root`. Without the file the plugin fails with "run ferrobase types". Without the plugin, vite drops the unknown `?optional` query and gives the default export of the file, which is wrong with no error.
 

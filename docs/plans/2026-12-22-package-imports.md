@@ -64,7 +64,7 @@ Fact-check resolutions:
 - `$ENV` below means, typed out in the same command: `CARGO_HOME=$HOME/code/vendor/cargo CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only RUSTC_WRAPPER=sccache SCCACHE_DIR=/Volumes/builds/cargo/sccache SCCACHE_CACHE_SIZE=300G CARGO_TARGET_DIR=/Volumes/builds/cargo/ferrobase-package-imports/target CARGO_BUILD_JOBS=6`.
 - One test binary per crate (`autotests = false`, `tests/main.rs`). Run: `cargo test -p <crate> --test integration -- <module>::<test>`.
 - Client: `source ~/.nvm/nvm.sh && nvm use 26 && cd /Users/nas/code/ferrobase-package-imports/client && pnpm vitest run …`; `pnpm exec tsc --noEmit -p .`.
-- A change under `example/app`, `example/lib` or `example/packages` needs the React Compiler records again (`node tools/regenerate-react-compiler-expected.mjs`, then `cargo test -p ferrobase-react-compiler --test integration -- babel_reference::`).
+- A change of a `.js`, `.ts`, `.jsx` or `.tsx` file (not `.d.ts`) under `example/app` or `example/lib` needs the React Compiler records again (`node tools/regenerate-react-compiler-expected.mjs`, then `cargo test -p ferrobase-react-compiler --test integration -- babel_reference::`). The tool reads no file under `example/packages`, so a change there needs no new records (README, "Rules for contributors").
 
 ## Security checklist (every implementer brief carries it; every review checks it)
 
