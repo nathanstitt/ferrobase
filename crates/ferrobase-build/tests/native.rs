@@ -269,23 +269,76 @@ async fn native_bundle_is_the_same_twice_and_in_another_directory() {
     }
 }
 
+/// The package's entry, with Flow types and no `@flow` comment (as `react-native-blob-util` 0.25.1 ships).
+const TYPED_INDEX: &str = "import type { T } from './t'\nexport function addCode(code: string, error: Error): Error { error.code = code; return error }\nexport const MARKER_TYPED: string = 'MARKER_TYPED'\n";
+
+/// Metro's Babel strips Flow types from every file of `node_modules`, with or without a `@flow` comment, so the build
+/// does too. This reverses the 5b rule (docs/plans/2026-12-05-build-5b-native-bundles.md:40) that such a file fails
+/// with its name: real packages (`react-native-blob-util` 0.25.1) ship Flow with no comment and build with Metro.
 #[tokio::test]
-async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name() {
+async fn flow_file_outside_react_native_without_flow_comment_builds() {
     let (_work, app) = app();
     add_package(
         &app,
         "typed",
         &[
             ("package.json", "{\"name\": \"typed\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
-            ("index.js", "export const a: number = 1\n"),
+            ("index.js", TYPED_INDEX),
+            ("t.js", "export type T = string\n"),
         ],
     );
-    std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { addCode, MARKER_TYPED } from 'typed'\n\nexport default function Typed() { return String(addCode(MARKER_TYPED, new Error())) }\n",
+    )
+    .unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await;
+        let code = code.unwrap_or_else(|error| panic!("{platform}: {error:?}"));
+        assert!(code.contains("MARKER_TYPED"), "{platform}");
+        assert!(code.contains("function addCode(code, error)"), "{platform}");
+    }
+}
+
+/// A script of `node_modules` that is neither JavaScript nor Flow fails the build with its name.
+#[tokio::test]
+async fn a_broken_script_in_node_modules_still_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "broken",
+        &[("package.json", "{\"name\": \"broken\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"), ("index.js", "export const a = ;\n")],
+    );
+    std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
         .unwrap();
     let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
     let text = error.to_string();
-    assert!(text.contains("node_modules/typed/index.js"), "{text}");
+    assert!(text.contains("node_modules/broken/index.js"), "{text}");
     assert_eq!(error.code(), "native_build_failed", "{error:?}");
+}
+
+/// Type arguments of a `new` in a Flow file with no `@flow` comment: Metro's Babel reads comparisons, SWC's strip a
+/// call, so the build fails with the file's name.
+#[tokio::test]
+async fn a_flow_package_with_type_arguments_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "typed-args",
+        &[
+            ("package.json", "{\"name\": \"typed-args\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const n: number = 1\nexport const m = new Map<string, number>()\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { n, m } from 'typed-args'\n\nexport default function Typed() { return String(n) + String(m) }\n",
+    )
+    .unwrap();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
+    let text = error.to_string();
+    assert_eq!(error.code(), "native_transform", "{error:?}");
+    assert!(text.contains("node_modules/typed-args/index.js"), "{text}");
 }
 
 #[tokio::test]

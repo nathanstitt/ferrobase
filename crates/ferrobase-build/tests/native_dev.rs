@@ -187,6 +187,29 @@ async fn a_change_with_no_bundle_request_runs_no_lowering() {
     dev.close().await.unwrap();
 }
 
+/// A package with Flow types and no `@flow` comment, with maps on (the mapped path of the transforms).
+#[tokio::test]
+async fn a_flow_package_without_a_flow_comment_loads_in_dev() {
+    let app = App::new();
+    app.write("node_modules/typed-dev/package.json", "{\"name\": \"typed-dev\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    app.write(
+        "node_modules/typed-dev/index.js",
+        "import type { T } from './t'\nexport function addCode(code: string, error: Error): Error { error.code = code; return error }\nexport const MARKER_TYPED: string = 'MARKER_TYPED'\n",
+    );
+    app.write("node_modules/typed-dev/t.js", "export type T = string\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!(
+            "import {{ addCode, MARKER_TYPED }} from 'typed-dev'\n{index}\n(globalThis as Record<string, unknown>).typed = addCode(MARKER_TYPED, new Error())\n"
+        ),
+    );
+    let (dev, task) = DevNative::start(&app.root, NativeDevOptions { maps: true, ..options(Platform::Ios) }).await.unwrap();
+    assert!(task.build.is_ok(), "{:#?}", task.build.as_ref().err());
+    assert!(chunk(Platform::Ios, &task).contains("MARKER_TYPED"));
+    dev.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_first_build_has_no_bundle() {
     let app = App::new();
