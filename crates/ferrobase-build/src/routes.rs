@@ -426,6 +426,8 @@ struct Mount {
     /// The canonical route directory of the mount: the package's `routes` or its `publicRoutes` (ruling 8 of plan
     /// package-mounts).
     routes_dir: PathBuf,
+    /// Which route directory `routes_dir` is, for the text of a refusal.
+    kind: DirKind,
 }
 
 /// Why the entry's import of a route file is refused.
@@ -438,8 +440,8 @@ pub(crate) enum EntryRefusal {
 }
 
 /// The identity of a real file: its device and inode on unix, so a file by two names (a link, a hard link, or one
-/// directory by two names on a file system that folds case) is one file whatever `realpath` gives (M1 of the review of
-/// Task 2 of plan package-mounts). Other targets compare the canonical path.
+/// directory by two names on a file system that folds case) is one file whatever `realpath` gives (Minor 1 of the review
+/// of Task 2 of plan package-mounts). Other targets compare the canonical path.
 #[cfg(unix)]
 type FileIdentity = (u64, u64);
 #[cfg(not(unix))]
@@ -463,14 +465,14 @@ impl RouteMounts {
     /// # Errors
     ///
     /// `BuildError::Io` when the directory of a package with routes cannot be made canonical; `BuildError::InvalidRouteFile`
-    /// for a file that is in two mounts by its real path; `BuildError::RoutePublicDirMissing` for public routes with no
+    /// for a file that is in two mounts as one real file (device and inode on unix); `BuildError::RoutePublicDirMissing` for public routes with no
     /// `publicDir` in `mounts`.
     pub(crate) fn of(app: &Path, routes: &[Route], packages: &[ClientPackage], mounts: &PackageMounts) -> Result<Self, BuildError> {
         let mut files = BTreeMap::new();
         let mut outside = BTreeMap::new();
         // One `Mount` for each route directory of a package (ruling 8 of plan package-mounts): a file is checked against
         // the directory of its own mount, so a public route cannot be a file of `routes`, nor the reverse.
-        for PackageDir { package, dir: routes_dir, key_prefix, .. } in package_dirs(packages, mounts)? {
+        for PackageDir { package, dir: routes_dir, key_prefix, kind, .. } in package_dirs(packages, mounts)? {
             let package_label = package_label(app, package);
             let routes_label = format!("{package_label}/{}", routes_dir.trim_end_matches('/'));
             let label = format!("{routes_label}/");
@@ -494,7 +496,7 @@ impl RouteMounts {
             for file in mounted {
                 files.insert(
                     file,
-                    Mount { package: package.name.clone(), package_dir: package_dir.clone(), routes_dir: routes_dir.clone() },
+                    Mount { package: package.name.clone(), package_dir: package_dir.clone(), routes_dir: routes_dir.clone(), kind },
                 );
             }
         }
@@ -533,22 +535,29 @@ impl RouteMounts {
         if is_server(&id) {
             return Err(EntryRefusal::Server);
         }
-        let outside = |package: &str, why: Option<String>| {
-            let place = format!("is not a file inside the route directory app/ or the routes directory of {package}");
+        // `directory` names the route directory of the package: `the routes directory of package notes`, or `the
+        // public routes directory of …` for a file of a `publicRoutes` mount (M6 of the final review of plan
+        // package-mounts).
+        let outside = |directory: &str, why: Option<String>| {
+            let place = format!("is not a file inside the route directory app/ or {directory}");
             EntryRefusal::Outside(why.map_or(place.clone(), |why| format!("{place}: {why}")))
         };
         let Some(mount) = self.files.get(file) else {
             if file.starts_with(FILE_PREFIX) {
-                return Err(outside("a package", Some("the name names no route file of the table".to_string())));
+                return Err(outside("the routes directory of a package", Some("the name names no route file of the table".to_string())));
             }
             // A route file of the shell: a real file inside `<app>/app`, not under `node_modules`.
             let root = app.join("app").canonicalize();
             let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(found, root)| {
                 found.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
             });
-            return if inside { Ok(id) } else { Err(outside("a package (a route cannot be a link to another place)", None)) };
+            return if inside {
+                Ok(id)
+            } else {
+                Err(outside("the routes directory of a package (a route cannot be a link to another place)", None))
+            };
         };
-        let package = format!("package {}", mount.package);
+        let package = format!("the {} directory of package {}", mount.kind.text(), mount.package);
         let canonical = check_package_file(app, &mount.package_dir, &target).map_err(|refusal| outside(&package, Some(refusal.reason)))?;
         if !in_package_source(&mount.routes_dir, &canonical) {
             return Err(outside(&package, None));
@@ -1785,7 +1794,11 @@ mod tests {
         std::fs::remove_file(&public).unwrap();
         std::os::unix::fs::symlink(app.path().join("packages/notes/routes/x.tsx"), &public).unwrap();
         let text = refusal_text(mounts.check(app.path(), "packages/notes/public-routes/y.tsx", not_server));
-        assert!(text.contains("package notes"), "{text}");
+        // M6 of the final review: the text names the directory of the mount of the file.
+        assert!(
+            text.starts_with("is not a file inside the route directory app/ or the public routes directory of package notes"),
+            "{text}"
+        );
     }
 
     /// M2 of the review of Task 1: a file in two mounts (`public` a link to `routes`, or one directory by two names on a
@@ -1812,7 +1825,7 @@ mod tests {
         RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap();
     }
 
-    /// M1 of the review of Task 2: the real file is compared by its device and inode, not by its canonical path. A hard
+    /// Minor 1 of the review of Task 2: the real file is compared by its device and inode, not by its canonical path. A hard
     /// link has two canonical paths but is one file; so is one directory by two names on a file system that folds case
     /// (that row runs only where the file system of the tempdir folds case).
     #[test]
@@ -1840,6 +1853,8 @@ mod tests {
                 matches!(&result, Err(BuildError::InvalidRouteFile { .. })),
                 "one directory by two names must be invalid_route_file: {result:?}"
             );
+        } else {
+            eprintln!("SKIPPED (part): this file system keeps names of another case apart (case-sensitive), so Routes is not routes");
         }
     }
 
