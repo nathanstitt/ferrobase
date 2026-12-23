@@ -307,10 +307,13 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 - `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
   rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
   the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
-  (`collection_not_a_peer`). An expression of the statement never runs on a row that the rule hides, so its error
-  never tells that a hidden row exists. A fragment whose rule keeps a correlated `exists` ends with `LIMIT -1` for this:
-  an outer filter on it does not use an index of its table. A grant rule of the column form needs no barrier and keeps
-  its index plans.
+  (`collection_not_a_peer`). A row that the rule hides is never a row of the result. A fragment whose rule keeps a
+  correlated `exists` after the fold ends with `LIMIT -1`. Then an expression of the statement does not run on a hidden
+  row, and an outer filter on it does not use an index of its table. The other fragments (the column form, the
+  `json_each` form, a pure rule) have no barrier, and keep their index plans. This is a known limit: when the statement
+  reads the table through an index on a column that the rule does not read, an expression can run on a hidden row, and
+  its error (for example an integer overflow) can tell that the row exists. Server code has full authority, so this
+  limit does not give it more access than `db` gives.
 - `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
   alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
   or `pragma_`.

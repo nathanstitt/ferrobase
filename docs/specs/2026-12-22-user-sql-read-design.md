@@ -120,12 +120,21 @@ for the read only (the answer belongs to one reader and one snapshot):
 - **(iii) A barrier for a correlated rule** (final review, I1). SQLite codes a term with a correlated subquery after the
   other terms of its loop. In a flattened fragment, or one with an outer term pushed into it, an outer expression thus
   runs on a row before the rule hides it, and an error of that expression (`abs(-9223372036854775808)`) tells that a
-  hidden row with that value exists. A fragment whose rule keeps a correlated subquery (an `exists` of the correlated
-  form, `_auditTarget`) ends with `LIMIT -1`: SQLite neither flattens a subquery with a `LIMIT` into an outer query with a
-  `WHERE`, a join, an aggregate or `DISTINCT`, nor pushes an outer term into it. The cost: an outer filter of such a
-  fragment does not choose an index of its table. The column form and the `json_each` form have no correlated subquery
-  and no barrier, so their plans stay the plans of no rule (`read_plans`). Test:
-  `read_fragment::a_hidden_row_never_reaches_an_outer_expression`.
+  hidden row with that value exists. A fragment whose folded rule keeps a correlated subquery (an `exists` of the
+  correlated form, `_auditTarget`) ends with `LIMIT -1`. SQLite does not flatten a subquery with a `LIMIT` into an outer
+  query with a `WHERE`, a join, an aggregate or `DISTINCT`, and pushes no outer term into it. The cost: an outer filter of
+  such a fragment does not choose an index of its table. The mark is set after the fold: `_or` of the admin rule and a
+  correlated `exists` folds to true for an admin and gets no barrier. Test:
+  `read_fragment::a_hidden_row_never_reaches_an_outer_expression` (also with an index on a column that the rule does not
+  read, an `exists` in `_or`, under `_not` and through a join step) and `a_fragment_with_a_true_rule_has_no_barrier`.
+- **(iv) The known limit of the other fragments** (I1 residual). The column form, the `json_each` form and a pure rule
+  have no barrier. An outer query can read the table through an index that does not hold the rule column. Then SQLite
+  (3.50.2) codes the outer terms that the index covers before the rule term, and an outer expression can run on a hidden
+  row. Its error tells that the row exists. It never gives a value of a hidden row as a row. A barrier on every fragment
+  with a rule that is not true was measured: it stops the push-down of the outer terms, `read_plans` gets a new
+  `SCAN l` of `lines`, and the report run of the covering-index variant took up to 1,270 ms (bar 1 s). So these
+  fragments keep the push-down. Server code has full authority, so this limit does not give it more access than `db`
+  gives. Test (documented behavior): `read_fragment::an_outer_error_can_tell_a_hidden_row_of_a_fragment_with_no_barrier`.
 - The whole fragment is built from validated schema names only.
 
 ## 5. No table except through `read.table`

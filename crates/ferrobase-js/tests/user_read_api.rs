@@ -337,7 +337,13 @@ fn a_route_streams_its_body_from_read_stream() {
         async pull(controller) {
             await isOpen
             if (failure !== null) throw failure
-            const step = await iterator.next()
+            let step
+            try {
+                step = await iterator.next()
+            } catch (error) {
+                finish()
+                throw error
+            }
             if (step.done) {
                 finish()
                 await reading

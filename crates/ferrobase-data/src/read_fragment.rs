@@ -9,9 +9,15 @@
 //!
 //! The columns of a fragment are `id` and the fields of the collection; it has no `_version` and no `_seq` column.
 //!
-//! A fragment whose rule keeps a correlated subquery (an `exists` of the correlated form, `_auditTarget`) ends with
-//! `LIMIT -1` ([`BARRIER`]): SQLite then neither flattens it nor pushes an outer term into it, so an outer expression
-//! never runs on a row that the rule hides (an error of it would tell that the row exists).
+//! A fragment whose rule keeps a correlated subquery after the fold (an `exists` of the correlated form,
+//! `_auditTarget`) ends with `LIMIT -1` ([`BARRIER`]). SQLite then does not flatten it and pushes no outer term into it.
+//! So an outer expression does not run on a row that the rule hides.
+//!
+//! The other fragments (the column form, the `json_each` form, a pure rule) have no barrier. This is a known limit. An
+//! outer term can run on a hidden row when the outer query reads the table through an index on a column that the rule
+//! does not read: SQLite codes the terms that the index covers first. An error of that term (for example an integer
+//! overflow) then tells that the hidden row exists. The term never gives a value of a hidden row as a row. A barrier on
+//! these fragments stops the push-down of the outer terms, and the reads lose their index plans (`read_plans`).
 //!
 //! The rule parts are the SQL of the rule compiler (`rule_sql.rs`, `Expr::condition_sql`), with two changes, both
 //! answered on the connection of the read (one snapshot) and kept in the [`FragmentCache`] of that read only:
@@ -44,13 +50,17 @@ use crate::{
     schema::Schema,
 };
 
-/// The end of a fragment whose rule holds a correlated subquery. SQLite codes a term with a correlated subquery after
-/// the other terms of its loop, so in a flattened fragment (or one with the outer terms pushed down) an outer term runs
-/// on a row before the rule hides it, and an error of that term tells that the hidden row exists. A subquery with a
-/// `LIMIT` is never flattened into an outer query with a `WHERE`, a join, an aggregate, `DISTINCT` or a `LIMIT`, and
-/// no outer term is pushed into it, so each outer term sees only the rows that the rule passes. `LIMIT -1` has no row
-/// limit. The column form and the `json_each` form have no correlated subquery and keep the push-down (their index
-/// plans, `read_plans`).
+/// The end of a fragment whose folded rule holds a correlated subquery. SQLite codes a term with a correlated subquery
+/// after the other terms of its loop. So in a flattened fragment (or one with the outer terms pushed down) an outer term
+/// runs on a row before the rule hides it, and an error of that term tells that the hidden row exists. SQLite does not
+/// flatten a subquery with a `LIMIT` into an outer query with a `WHERE`, a join, an aggregate, `DISTINCT` or a `LIMIT`.
+/// It pushes no outer term into it. So each outer term sees only the rows that the rule passes. `LIMIT -1` has no row
+/// limit.
+///
+/// The column form, the `json_each` form and a pure rule get no barrier, so that the outer terms on an index are
+/// pushed down and keep the index plan (`read_plans`). Their limit: when the outer query uses an index that does not
+/// hold the rule column, SQLite codes the outer terms that the index covers before the rule term. Then an outer
+/// expression can run on a hidden row (see the module text).
 const BARRIER: &str = " LIMIT -1";
 
 /// The most grant values that the column form lists as parameters; above it, one JSON value read with `json_each`.
@@ -217,15 +227,17 @@ pub(crate) fn fragment(
     let columns = Columns::Alias(ROW_ALIAS);
     let context = Context { schema, own, own_name: collection, user, columns: &columns, exclude: None, prefix: "main." };
     let table = collection.table();
-    let mut fold = Fold { conn, context, cache, tables: BTreeSet::from([table.clone()]), next: 0, correlated: false };
+    let mut fold = Fold { conn, context, cache, tables: BTreeSet::from([table.clone()]), next: 0 };
     let mut select = Vec::with_capacity(own.fields.len());
     for (name, field) in &own.fields {
         let rule = field.read.as_ref().filter(|_| name != "id");
         // A validated schema name: safe as a quoted identifier.
         select.push(format!("{} AS \"{name}\"", fold.field(name, rule, params)?));
     }
-    let condition = numbered(fold.row_rule(own.rules.read.as_ref())?.into_sql(), params)?;
-    let barrier = if fold.correlated { BARRIER } else { "" };
+    let rule = fold.row_rule(own.rules.read.as_ref())?;
+    // After the fold: an `exists` that the fold dropped (`_or` with a true part) gives no barrier.
+    let barrier = if matches!(rule, Part::Correlated(_)) { BARRIER } else { "" };
+    let condition = numbered(rule.into_sql(), params)?;
     let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition}{barrier})", select.join(", "));
     let mut collections = BTreeSet::from([collection.clone()]);
     collections.extend(schema.read_dependencies(collection));
@@ -238,21 +250,26 @@ pub(crate) fn fragment(
 /// marks are numbered only in the text that stays (`numbered`), so a part that the simplifier drops binds nothing.
 enum Part {
     Known(Truth),
+    /// SQL with no correlated subquery.
     Sql(Sql),
+    /// SQL that holds a correlated subquery (an `exists` of the correlated form, `_auditTarget`).
+    Correlated(Sql),
 }
 
 impl Part {
     fn into_sql(self) -> Sql {
         match self {
             Part::Known(truth) => Sql::new(known_text(truth), vec![]),
-            Part::Sql(sql) => sql,
+            Part::Sql(sql) | Part::Correlated(sql) => sql,
         }
     }
 
     fn not(self) -> Part {
+        let negated = |sql: Sql| Sql::new(format!("(NOT {})", sql.text), sql.params);
         match self {
             Part::Known(truth) => Part::Known(truth.not()),
-            Part::Sql(sql) => Part::Sql(Sql::new(format!("(NOT {})", sql.text), sql.params)),
+            Part::Sql(sql) => Part::Sql(negated(sql)),
+            Part::Correlated(sql) => Part::Correlated(negated(sql)),
         }
     }
 }
@@ -267,17 +284,22 @@ fn known_text(truth: Truth) -> &'static str {
 
 /// `AND` (when `and`) or `OR` of the parts by SQLite's rules: the absorbing value (0 for `AND`, 1 for `OR`) gives
 /// itself; the neutral value is dropped; unknown stays as `(NULL)` beside the SQL parts, or is the value when no SQL part
-/// is left; no part left gives the neutral value.
+/// is left; no part left gives the neutral value. The result is correlated when a kept part is.
 fn combine(parts: Vec<Part>, and: bool) -> Part {
     let (absorbing, neutral, glue) = if and { (Truth::False, Truth::True, " AND ") } else { (Truth::True, Truth::False, " OR ") };
     let mut kept: Vec<Sql> = Vec::new();
     let mut unknown = false;
+    let mut correlated = false;
     for part in parts {
         match part {
             Part::Known(truth) if truth == absorbing => return Part::Known(absorbing),
             Part::Known(Truth::Unknown) => unknown = true,
             Part::Known(_) => {}
             Part::Sql(sql) => kept.push(sql),
+            Part::Correlated(sql) => {
+                correlated = true;
+                kept.push(sql);
+            }
         }
     }
     if kept.is_empty() {
@@ -286,11 +308,13 @@ fn combine(parts: Vec<Part>, and: bool) -> Part {
     if unknown {
         kept.push(Sql::new(known_text(Truth::Unknown), vec![]));
     }
-    if kept.len() == 1 {
-        return Part::Sql(kept.remove(0));
-    }
-    let text = kept.iter().map(|sql| sql.text.as_str()).collect::<Vec<_>>().join(glue);
-    Part::Sql(Sql::new(format!("({text})"), kept.into_iter().flat_map(|sql| sql.params).collect()))
+    let sql = if kept.len() == 1 {
+        kept.remove(0)
+    } else {
+        let text = kept.iter().map(|sql| sql.text.as_str()).collect::<Vec<_>>().join(glue);
+        Sql::new(format!("({text})"), kept.into_iter().flat_map(|sql| sql.params).collect())
+    };
+    if correlated { Part::Correlated(sql) } else { Part::Sql(sql) }
 }
 
 /// The text of `sql` with each `?` replaced by its number in `params`. The text of the rule compiler holds a `?` only as
@@ -334,9 +358,6 @@ struct Fold<'a, 'c> {
     tables: BTreeSet<String>,
     /// The number of the next alias of a correlated `exists`.
     next: usize,
-    /// The rules hold a correlated subquery (an `exists` of the correlated form, `_auditTarget`): the fragment then
-    /// gets the barrier [`BARRIER`].
-    correlated: bool,
 }
 
 impl Fold<'_, '_> {
@@ -353,7 +374,9 @@ impl Fold<'_, '_> {
         Ok(match part {
             Part::Known(Truth::True) => column,
             Part::Known(Truth::False | Truth::Unknown) => "NULL".to_string(),
-            Part::Sql(condition) => format!("CASE WHEN {} THEN {column} END", numbered(condition, params)?),
+            Part::Sql(condition) | Part::Correlated(condition) => {
+                format!("CASE WHEN {} THEN {column} END", numbered(condition, params)?)
+            }
         })
     }
 
@@ -398,8 +421,7 @@ impl Fold<'_, '_> {
     fn audit_target(&mut self) -> Part {
         let schema = self.context.schema;
         self.tables.extend(schema.read_dependencies(self.context.own_name).iter().map(CollectionName::table));
-        self.correlated = true;
-        Part::Sql(audit_target_sql(&self.context, &mut self.next))
+        Part::Correlated(audit_target_sql(&self.context, &mut self.next))
     }
 
     fn exists(&mut self, exists: &Exists) -> Result<Part, QueryError> {
@@ -420,12 +442,11 @@ impl Fold<'_, '_> {
             }
         }
         let sql = exists_sql(exists, &self.context, &mut self.next);
-        self.correlated = true;
         self.tables.insert(exists.collection.table());
         if let Some(through) = &exists.through {
             self.tables.insert(through.collection.table());
         }
-        Ok(Part::Sql(sql))
+        Ok(Part::Correlated(sql))
     }
 
     /// An `exists` with no row operand: one `SELECT EXISTS(…)` for the read.
@@ -738,7 +759,7 @@ mod tests {
     ) -> Fold<'a, 'a> {
         let own = &schema.collections[name];
         let context = Context { schema, own, own_name: name, user, columns, exclude: None, prefix: "main." };
-        Fold { conn, context, cache, tables: BTreeSet::new(), next: 0, correlated: false }
+        Fold { conn, context, cache, tables: BTreeSet::new(), next: 0 }
     }
 
     /// The folded condition of `rule` and the condition of the rule path, each for every row.

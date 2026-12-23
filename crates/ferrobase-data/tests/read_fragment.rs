@@ -619,124 +619,230 @@ fn a_read_of_the_audit_collection_follows_its_rule() {
     assert_audit_rows(&db, "dave", &["s1", "c1", "o1", "s1"]);
 }
 
-/// `docs` has a read rule of the correlated form (an `exists` with two row pairs stays `EXISTS`), `cards` one of the
-/// column form (one row pair); `grants` and `extras` have no rule.
-const HIDDEN_SCHEMA: &str = r#"{
-    "formatVersion": 6,
-    "collections": {
-        "cards": {
-            "fields": { "owner": { "type": "text", "required": false }, "title": { "type": "text", "required": false } },
-            "indexes": [],
-            "rules": { "read": { "_exists": { "_collection": "grants",
-                "_on": { "owner": { "_field": "owner" }, "member": { "_user": "id" } } } } }
-        },
-        "docs": {
-            "fields": { "owner": { "type": "text", "required": false }, "team": { "type": "text", "required": false },
-                "title": { "type": "text", "required": false } },
-            "indexes": [],
-            "rules": { "read": { "_exists": { "_collection": "grants",
-                "_on": { "owner": { "_field": "owner" }, "team": { "_field": "team" }, "member": { "_user": "id" } } } } }
-        },
-        "grants": {
-            "fields": { "owner": { "type": "text", "required": false }, "team": { "type": "text", "required": false },
-                "member": { "type": "text", "required": false } },
-            "indexes": [],
-            "rules": {}
-        },
-        "extras": { "fields": { "x": { "type": "int", "required": false } }, "indexes": [], "rules": {} }
-    }
-}"#;
+/// The rule collections of the hidden-row test, each with the fields `owner`, `team` and `title` and an index on `title`
+/// (a column that no rule reads), and its read rule:
+///
+/// - `cards`: the column form (one row pair, a list of parameters);
+/// - `notes`: the column form with more than 64 grant values (`json_each`);
+/// - `routes`: the column form of an `exists` through a join step;
+/// - `labels`: a pure rule that reads the row;
+/// - `docs`: the correlated form (two row pairs);
+/// - `pages`: the correlated form in an `_or` with the admin rule (a member keeps the `exists`, an admin folds to true);
+/// - `memos`: the correlated form under `_not`;
+/// - `trips`: the correlated form through a join step.
+///
+/// `grants`, `wide`, `teams` and `blocks` have no rule; `extras` has a rule that is true for a member.
+const HIDDEN: [&str; 8] = ["cards", "notes", "routes", "labels", "docs", "pages", "memos", "trips"];
 
-/// A database of `HIDDEN_SCHEMA`: one granted doc and card ("alpha"), one row of `extras`, and, when `hidden` is set,
-/// one doc and one card that the user cannot read ("secret").
+/// The collections of `HIDDEN` whose fragment has the barrier: the rule keeps a correlated `exists` after the fold.
+const CORRELATED: [&str; 4] = ["docs", "pages", "memos", "trips"];
+
+fn hidden_schema() -> String {
+    let grant_owner = r#"{"_exists":{"_collection":"grants","_on":{"owner":{"_field":"owner"},"member":{"_user":"id"}}}}"#;
+    let wide_owner = r#"{"_exists":{"_collection":"wide","_on":{"owner":{"_field":"owner"},"member":{"_user":"id"}}}}"#;
+    let team_through = r#"{"_exists":{"_collection":"teams","_on":{"id":{"_field":"team"}},
+        "_through":{"_collection":"grants","_on":{"team":{"_other":"id"},"member":{"_user":"id"}}}}}"#;
+    let grant_both = r#"{"_exists":{"_collection":"grants",
+        "_on":{"owner":{"_field":"owner"},"team":{"_field":"team"},"member":{"_user":"id"}}}}"#;
+    let admin_or_grant = format!(r#"{{"_or":[{ADMIN},{grant_both}]}}"#);
+    let not_blocked = r#"{"_not":{"_exists":{"_collection":"blocks","_on":{"owner":{"_field":"owner"},"team":{"_field":"team"}}}}}"#;
+    let owner_through = r#"{"_exists":{"_collection":"teams","_on":{"id":{"_field":"team"},"owner":{"_field":"owner"}},
+        "_through":{"_collection":"grants","_on":{"team":{"_other":"id"},"member":{"_user":"id"}}}}}"#;
+    let t = text(false);
+    let row = |rule: &str| {
+        format!(
+            r#"{{ "fields": {{ "owner": {t}, "team": {t}, "title": {t} }}, "indexes": [{{ "fields": ["title"], "unique": false }}],
+            "rules": {{ "read": {rule} }} }}"#
+        )
+    };
+    format!(
+        r#"{{
+        "formatVersion": 6,
+        "collections": {{
+            "cards": {}, "notes": {}, "routes": {}, "labels": {}, "docs": {}, "pages": {}, "memos": {}, "trips": {},
+            "grants": {{ "fields": {{ "owner": {t}, "team": {t}, "member": {t} }}, "indexes": [], "rules": {{}} }},
+            "wide": {{ "fields": {{ "owner": {t}, "member": {t} }}, "indexes": [], "rules": {{}} }},
+            "teams": {{ "fields": {{ "owner": {t} }}, "indexes": [], "rules": {{}} }},
+            "blocks": {{ "fields": {{ "owner": {t}, "team": {t} }}, "indexes": [], "rules": {{}} }},
+            "extras": {{ "fields": {{ "x": {{ "type": "int", "required": false }} }}, "indexes": [],
+                "rules": {{ "read": {{"_user":{{"role":{{"_eq":"member"}}}}}} }} }}
+        }}
+    }}"#,
+        row(grant_owner),
+        row(wide_owner),
+        row(team_through),
+        row(r#"{"owner":{"_eq":"o1"}}"#),
+        row(grant_both),
+        row(&admin_or_grant),
+        row(not_blocked),
+        row(owner_through),
+    )
+}
+
+/// A database of `hidden_schema`: in each rule collection one row that user 1 reads ("alpha", owner `o1`, team `t`), one
+/// row of `extras`, and, when `hidden` is set, one row that user 1 cannot read ("secret", owner `o2`; for `routes` team
+/// `u`). User 1 has the grant `(o1, t)`, 65 grants of `wide` (`o1` and 64 others), and team `t` (owner `o1`); `blocks`
+/// holds `(o2, t)`.
 fn hidden_rows_db(dir: &Path, hidden: bool) -> Database {
-    let schema = Schema::from_compiled(&PackageName::parse("books").unwrap(), HIDDEN_SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("books").unwrap(), &hidden_schema()).unwrap();
     let db = Database::open(&dir.join("data"), schema.clone(), Options::default()).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let doc = |i: usize, owner: &str, title: &str| Insert {
-        collection: "docs",
-        cells: vec![
-            ("id", Value::Text(test_id(&format!("d{i}")))),
-            ("owner", Value::Text(owner.into())),
-            ("team", Value::Text("t".into())),
-            ("title", Value::Text(title.into())),
-        ],
+    let cell = |value: &str| Value::Text(value.into());
+    let row = |collection: &'static str, id: String, owner: &str, team: &str, title: &str| Insert {
+        collection,
+        cells: vec![("id", Value::Text(id)), ("owner", cell(owner)), ("team", cell(team)), ("title", cell(title))],
     };
-    let grant = Insert {
-        collection: "grants",
-        cells: vec![
-            ("id", Value::Text(test_id("g0"))),
-            ("owner", Value::Text("o1".into())),
-            ("team", Value::Text("t".into())),
-            ("member", Value::Text(user_id(1))),
-        ],
-    };
-    let other = Insert { collection: "extras", cells: vec![("id", Value::Text(test_id("x0"))), ("x", Value::Int(1))] };
-    let card = |i: usize, owner: &str, title: &str| Insert {
-        collection: "cards",
-        cells: vec![
-            ("id", Value::Text(test_id(&format!("c{i}")))),
-            ("owner", Value::Text(owner.into())),
-            ("title", Value::Text(title.into())),
-        ],
-    };
-    let mut rows = vec![grant, other, doc(0, "o1", "alpha"), card(0, "o1", "alpha")];
-    if hidden {
-        rows.extend([doc(1, "o2", "secret"), card(1, "o2", "secret")]);
+    let mut rows = vec![
+        Insert {
+            collection: "grants",
+            cells: vec![
+                ("id", Value::Text(test_id("g0"))),
+                ("owner", cell("o1")),
+                ("team", cell("t")),
+                ("member", Value::Text(user_id(1))),
+            ],
+        },
+        Insert { collection: "teams", cells: vec![("id", cell("t")), ("owner", cell("o1"))] },
+        Insert { collection: "blocks", cells: vec![("id", Value::Text(test_id("b0"))), ("owner", cell("o2")), ("team", cell("t"))] },
+        Insert { collection: "extras", cells: vec![("id", Value::Text(test_id("x0"))), ("x", Value::Int(1))] },
+    ];
+    for n in 0..=MAX_LISTED {
+        let owner = if n == 0 { "o1".to_string() } else { format!("w{n}") };
+        rows.push(Insert {
+            collection: "wide",
+            cells: vec![("id", Value::Text(test_id(&format!("w{n}")))), ("owner", Value::Text(owner)), ("member", Value::Text(user_id(1)))],
+        });
+    }
+    for (i, collection) in HIDDEN.into_iter().enumerate() {
+        rows.push(row(collection, test_id(&format!("a{i}")), "o1", "t", "alpha"));
+        if hidden {
+            let team = if collection == "routes" { "u" } else { "t" };
+            rows.push(row(collection, test_id(&format!("s{i}")), "o2", team, "secret"));
+        }
     }
     insert_all(&db, rows);
     db
 }
 
-/// The rows of a read as user 1 of `pieces`, as JSON texts, or the error.
-fn hidden_read(db: &Database, pieces: &[Piece]) -> Result<BTreeSet<String>, String> {
+/// The most grant values of the parameter list of the column form (`MAX_LISTED_VALUES` of the crate).
+const MAX_LISTED: usize = 64;
+
+/// The rows of a read as `user` of `pieces`, as JSON texts, or the error.
+fn hidden_read(db: &Database, user: &User, pieces: &[Piece]) -> Answer {
     let books = PackageName::parse("books").unwrap();
     let scope = SqlScope { package: books.clone(), access: Arc::new(PackageAccess::single(books)) };
-    db.read_once_for_tests(&member(1, "member"), &scope, pieces, &[])
+    db.read_once_for_tests(user, &scope, pieces, &[])
         .map(|rows| rows.iter().map(|row| serde_json::to_string(row).unwrap()).collect())
         .map_err(|error| format!("{error:?}"))
 }
 
-/// A term that raises an error (`integer overflow`) only on the title of the hidden doc.
+/// A term that raises an error (`integer overflow`) only on the title of a hidden row.
 const RAISE: &str = "iif(t.title GLOB 'se*', abs(-9223372036854775808), 1)";
 
-/// The reads of the hidden-row test over `collection`: an outer `WHERE`, a `JOIN … ON`, and an outer `WHERE` with an
-/// `ORDER BY`.
+/// The reads of the hidden-row test over `collection`: an outer `WHERE`, a `JOIN … ON`, an outer `WHERE` with an
+/// `ORDER BY` on the indexed column, and each of them with a term on the indexed column (which SQLite codes first, from
+/// the index, before a rule term that the index does not cover).
 fn hidden_reads(collection: &str) -> Vec<Vec<Piece>> {
     let text = |part: String| Piece::Text(part);
     let table = || Piece::Table(name(collection));
-    vec![
-        vec![text("SELECT count(*) AS n FROM ".into()), table(), text(format!(" AS t WHERE {RAISE}"))],
-        vec![
+    let mut reads = Vec::new();
+    for indexed in ["", "t.title > '' AND "] {
+        reads.push(vec![text("SELECT count(*) AS n FROM ".into()), table(), text(format!(" AS t WHERE {indexed}{RAISE}"))]);
+        reads.push(vec![
             text("SELECT count(*) AS n FROM ".into()),
             table(),
             text(" AS t JOIN ".into()),
             Piece::Table(name("extras")),
-            text(format!(" AS o ON {RAISE}")),
-        ],
-        vec![text("SELECT t.title FROM ".into()), table(), text(format!(" AS t WHERE {RAISE} ORDER BY t.title"))],
-    ]
+            text(format!(" AS o ON {indexed}{RAISE}")),
+        ]);
+        reads.push(vec![text("SELECT t.title FROM ".into()), table(), text(format!(" AS t WHERE {indexed}{RAISE} ORDER BY t.title"))]);
+    }
+    reads.push(vec![text("SELECT t.title FROM ".into()), table(), text(format!(" AS t WHERE {RAISE} AND t.title = 'alpha'"))]);
+    reads
 }
 
-/// A hidden row never reaches an outer expression: a term that raises an error only on the value of a hidden row gives
-/// the answer of the same read with no hidden row, in the `WHERE` of the outer query and in a `JOIN … ON`. The
-/// correlated form (`docs`) has the barrier; the column form (`cards`) has none, and needs none.
+/// The rows of a read as JSON texts, or its error.
+type Answer = Result<BTreeSet<String>, String>;
+
+/// For each read of `hidden_reads(collection)` as user 1: the answer with the hidden rows, and the answer of the same
+/// read with no hidden row.
+fn hidden_answers(collection: &str) -> Vec<(Vec<Piece>, Answer, Answer)> {
+    let shown = ferrobase_testlog::private_tempdir();
+    let shown_db = hidden_rows_db(shown.path(), false);
+    let hidden = ferrobase_testlog::private_tempdir();
+    let hidden_db = hidden_rows_db(hidden.path(), true);
+    let user = member(1, "member");
+    hidden_reads(collection)
+        .into_iter()
+        .map(|pieces| {
+            let expected = hidden_read(&shown_db, &user, &pieces);
+            assert!(expected.is_ok(), "{pieces:?} with no hidden row: {expected:?}");
+            let found = hidden_read(&hidden_db, &user, &pieces);
+            (pieces, found, expected)
+        })
+        .collect()
+}
+
+/// A hidden row never reaches an outer expression when the rule keeps a correlated `exists` (the fragment has the
+/// barrier): a term that raises an error only on the value of a hidden row gives the answer of the same read with no
+/// hidden row, also when the outer query reads the fragment's table through an index on a column that the rule does not
+/// read, and for an `exists` in `_or`, under `_not` and through a join step.
 #[test]
 fn a_hidden_row_never_reaches_an_outer_expression() {
-    for collection in ["docs", "cards"] {
-        for pieces in hidden_reads(collection) {
-            let shown = ferrobase_testlog::private_tempdir();
-            let expected = hidden_read(&hidden_rows_db(shown.path(), false), &pieces);
-            assert!(expected.is_ok(), "{pieces:?} with no hidden row: {expected:?}");
-            let hidden = ferrobase_testlog::private_tempdir();
-            assert_eq!(hidden_read(&hidden_rows_db(hidden.path(), true), &pieces), expected, "{pieces:?}");
+    for collection in CORRELATED {
+        for (pieces, found, expected) in hidden_answers(collection) {
+            assert_eq!(found, expected, "{collection}: {pieces:?}");
         }
     }
     let dir = ferrobase_testlog::private_tempdir();
     let db = hidden_rows_db(dir.path(), true);
-    let (docs, _) = db.fragment_for_tests(&member(1, "member"), &name("docs")).unwrap();
-    assert!(docs.contains("(EXISTS (") && docs.ends_with(" LIMIT -1)"), "{docs}");
-    let (cards, _) = db.fragment_for_tests(&member(1, "member"), &name("cards")).unwrap();
-    assert!(cards.contains(" IN (?") && !cards.contains("LIMIT"), "{cards}");
+    for collection in CORRELATED {
+        let (sql, _) = db.fragment_for_tests(&member(1, "member"), &name(collection)).unwrap();
+        assert!(sql.contains("(EXISTS (") && sql.ends_with(" LIMIT -1)"), "{sql}");
+    }
+}
+
+/// The documented limit: a fragment of the column form (a parameter list or `json_each`, also through a join step) or
+/// of a pure rule has no barrier, so that an outer term on an index keeps the index (`read_plans`). When the outer
+/// query reads the table through an index on a column that the rule does not read, SQLite codes the terms that the
+/// index covers first, so an outer expression can run on a hidden row. Its error then tells that the row exists. It never
+/// gives a value of a hidden row as a row: each answer is the answer with no hidden row, or that error.
+#[test]
+fn an_outer_error_can_tell_a_hidden_row_of_a_fragment_with_no_barrier() {
+    for collection in HIDDEN.into_iter().filter(|collection| !CORRELATED.contains(collection)) {
+        let mut errors = 0;
+        for (pieces, found, expected) in hidden_answers(collection) {
+            if found != expected {
+                assert!(matches!(&found, Err(error) if error.contains("integer overflow")), "{collection}: {pieces:?}: {found:?}");
+                errors += 1;
+            }
+        }
+        assert!(errors > 0, "{collection}: no outer term reaches a hidden row; the limit in the docs is gone");
+    }
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = hidden_rows_db(dir.path(), true);
+    let fragment = |collection: &str| db.fragment_for_tests(&member(1, "member"), &name(collection)).unwrap().0;
+    assert!(fragment("cards").contains(" COLLATE BINARY IN (?"), "{}", fragment("cards"));
+    assert!(fragment("notes").contains("json_each(?"), "{}", fragment("notes"));
+    assert!(fragment("routes").contains(" COLLATE BINARY IN (?"), "{}", fragment("routes"));
+    for collection in ["cards", "notes", "routes", "labels"] {
+        assert!(!fragment(collection).contains("LIMIT"), "{}", fragment(collection));
+    }
+}
+
+/// A fragment whose folded rule is true has no barrier: an admin reads `pages` (`_or` of the admin rule and a
+/// correlated `exists`) as the plain table, and a member reads `extras` (a rule of the user only) as the plain table.
+#[test]
+fn a_fragment_with_a_true_rule_has_no_barrier() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = hidden_rows_db(dir.path(), true);
+    let (pages, _) = db.fragment_for_tests(&member(1, "admin"), &name("pages")).unwrap();
+    assert!(pages.ends_with(" WHERE (1))") && !pages.contains("EXISTS"), "{pages}");
+    let (member_pages, _) = db.fragment_for_tests(&member(1, "member"), &name("pages")).unwrap();
+    assert!(member_pages.ends_with(" LIMIT -1)"), "{member_pages}");
+    let (extras, _) = db.fragment_for_tests(&member(1, "member"), &name("extras")).unwrap();
+    assert!(extras.ends_with(" WHERE (1))"), "{extras}");
+    let read = [Piece::Text("SELECT count(*) AS n FROM ".into()), Piece::Table(name("pages")), Piece::Text(" AS t".into())];
+    assert_eq!(hidden_read(&db, &member(1, "admin"), &read), Ok(BTreeSet::from([r#"{"n":2}"#.to_string()])));
 }
