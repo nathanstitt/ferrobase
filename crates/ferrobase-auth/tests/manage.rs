@@ -448,6 +448,35 @@ async fn manager_reads_events() {
     assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
 }
 
+/// R48 with the `read` `admin` API token of a superuser that was demoted and is now a manager: the token is `forbidden`
+/// (the scope `admin` works only while the user is a superuser, spec 22; an API token never reads as a manager). The
+/// twin: a session of the same user reads the manager view.
+#[tokio::test]
+async fn demoted_superuser_token_reads_no_events() {
+    let auth = TestAuth::start(tinycld()).await;
+    // The last superuser cannot lose the flag: this one stays.
+    auth.make_superuser().await;
+    let user = auth.make_superuser().await;
+    let token = auth.api_token(&user, &["read", "admin"]).await;
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "the token reads while its user is a superuser: {reply:?}");
+    let service = auth.auth().clone();
+    let id = user.id.clone();
+    ferrobase_spawn::spawn_blocking(move || {
+        ferrobase_auth::ops::user_set_superuser(&service, &CLI, &id, false)?;
+        ferrobase_auth::ops::user_set_role(&service, &CLI, &id, "admin")
+    })
+    .await
+    .expect("the ops end")
+    .expect("the demote and the role");
+    auth.user_changes_settled().await;
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let session = auth.sign_in(&user).await.access_token;
+    let reply = auth.http().with_bearer(&session).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "the session of the manager reads: {reply:?}");
+}
+
 /// R48 `since` and `until`: `since` keeps the rows with `at >= since`, `until` the rows with `at < until`.
 #[tokio::test]
 async fn admin_events_since_until() {
