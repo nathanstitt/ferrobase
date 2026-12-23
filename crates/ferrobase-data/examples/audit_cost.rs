@@ -144,7 +144,7 @@ fn audit_rows(db: &Database) -> Result<i64, Failure> {
 }
 
 fn run(mode: Mode) -> Result<(Stats, Database, tempfile::TempDir), Failure> {
-    let dir = tempfile::tempdir()?;
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), mode)?;
     let collection = items()?;
     for n in 0..WARM {
