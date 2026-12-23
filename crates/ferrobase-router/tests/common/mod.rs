@@ -67,9 +67,21 @@ pub fn unlock_tree(dir: &Path) {
     }
 }
 
-/// A new temporary directory of the test, mode 0700, below `parent`.
+/// A new temporary directory of the test, mode 0700 and of the test's own group, below the canonical path of `parent`.
+///
+/// The router opens its root and its cgroup root from `/` with no follow of a link at any component (`/tmp` of macOS
+/// is a link to `/private/tmp`), so the path has no link. A new directory takes the group of its parent on macOS
+/// (`wheel` in `/private/tmp`), and on Linux below a set-group-id directory; the helper refuses a top directory of 0711
+/// of another group than its own, so the directory gets the test's own group, and its mode is set again with no
+/// set-group-id bit.
 pub fn private_dir_in(parent: &Path) -> tempfile::TempDir {
-    ferrobase_testlog::private_tempdir_in_with_prefix(parent, "router-")
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|error| panic!("the canonical path of {}: {error}", parent.display()));
+    let dir = ferrobase_testlog::private_tempdir_in_with_prefix(&parent, "router-");
+    std::os::unix::fs::chown(dir.path(), None, Some(nix::unistd::getegid().as_raw()))
+        .unwrap_or_else(|error| panic!("the own group of {}: {error}", dir.path().display()));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|error| panic!("the mode 0700 of {}: {error}", dir.path().display()));
+    dir
 }
 
 /// A new temporary directory of the test, mode 0700, below `/tmp`: a short path, so that each socket path of a shard

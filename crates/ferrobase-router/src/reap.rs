@@ -151,7 +151,8 @@ pub(crate) struct Candidate {
     pid: Option<u32>,
     /// The start time of the shard, when its pid file gives it.
     start: Option<u64>,
-    shard_dir: OwnedFd,
+    /// The descriptor of `run/<shard>/`: one for all the pid files of that directory (fix round 1, M1).
+    shard_dir: Arc<OwnedFd>,
     generation_dir: Option<OwnedFd>,
 }
 
@@ -184,6 +185,7 @@ fn shard_candidates(run: &OwnedFd, shard: &str, ids: &UidMap, stats: Option<&Rea
     if !fsat::facts_of(&shard_dir).is_ok_and(|found| found.uid == ids.router_uid) {
         return;
     }
+    let shard_dir = Arc::new(shard_dir);
     let read = fsat::for_each_name(&shard_dir, stats, |name| -> std::io::Result<()> {
         let name = fsat::text_of(&name);
         // A7: the temp file of a pid file that a crash cut before its rename; no router writes one now (the reap runs
@@ -208,8 +210,7 @@ fn shard_candidates(run: &OwnedFd, shard: &str, ids: &UidMap, stats: Option<&Rea
         let generation_dir = fsat::open_dir(&shard_dir, OsStr::new(&generation.to_string()))
             .ok()
             .filter(|dir| fsat::facts_of(dir).is_ok_and(|found| found.kind == Kind::Dir && ids.may_run_child(found.uid)));
-        let Ok(shard_dir) = shard_dir.try_clone() else { return Ok(()) };
-        out.push(Candidate { shard: shard.to_string(), generation, pid, start, shard_dir, generation_dir });
+        out.push(Candidate { shard: shard.to_string(), generation, pid, start, shard_dir: Arc::clone(&shard_dir), generation_dir });
         Ok(())
     });
     if let Err(error) = read {

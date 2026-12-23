@@ -201,7 +201,10 @@ pub(crate) fn reap(root: &OwnedFd, stats: Option<&ReadStats>) -> Vec<Killed> {
         }
     };
     // Ruling 36 of plan 9-3: batches of at most LIST_BATCH names from one stream; each file goes after its read, and
-    // a file that cannot go does not stop the read.
+    // a file that cannot go does not stop the read. The files go while the stream is open: POSIX `readdir` leaves it
+    // open whether a name that is removed or added after the `opendir` comes, and gives each other name once. A name
+    // that this loop removed was read already, and a file that the router adds now (no router runs jobs during the
+    // start) is reaped at the next start.
     let read = fsat::for_each_name(&jobs, stats, |name| -> io::Result<()> {
         let name = fsat::text_of(&name);
         match read_file(&jobs, &name) {

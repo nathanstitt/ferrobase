@@ -374,7 +374,7 @@ impl Engine {
         if max_mb > MAX_SEAL_MB {
             return Err(PrivError::Code(Code::Limit));
         }
-        let bounds = SealBounds::of(max_mb, self.seal_entries());
+        let bounds = SealBounds::of(max_mb, self.seal_entries(), self.read_stats());
         // The slot of the build is busy for the whole seal: no job starts on it and opens a file of a part that is not
         // locked yet (fix round 2, N2).
         let slot = {
@@ -497,8 +497,8 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
     // Each directory is locked (of root, 0555; the top 0755 until its rename) before its entries are listed: a process
     // of the job can then add no entry to a part that is sealed (security review, fix 4). A refused tree stays locked;
     // `DeleteBuild` removes it.
-    let mut entries = Vec::new();
-    seal_tree(&dir, owner, 0, b"", &mut entries, &mut bounds)?;
+    let mut hash = TreeHash::new();
+    seal_tree(&dir, owner, 0, b"", &mut hash, &mut bounds)?;
     let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(PrivError::Code(Code::BadName)),
@@ -512,7 +512,7 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
     let inputs = manifest.get("inputs").cloned().unwrap_or(Value::Null);
     // The job wrote `build.json`, so its `buildId` is a claim only: the key names the sealed bytes (the carried finding
     // of the Task 3b review). An equal key is then an equal tree, and the drop of the new copy below loses nothing.
-    let key = BuildKey::of(&tree_id(&mut entries), &inputs).ok_or(PrivError::Code(Code::BadName))?;
+    let key = BuildKey::of(&hash.finish(), &inputs).ok_or(PrivError::Code(Code::BadName))?;
     let exists = fsat::facts_at(&builds, OsStr::new(key.as_str())).map_err(|error| io_code("sealBuild", &error))?.is_some();
     if !exists {
         nix::fcntl::renameat(&tmp, BUILD_OUT, &builds, key.as_str()).map_err(|errno| io_code("sealBuild", &fsat::io_error(errno)))?;
@@ -537,31 +537,50 @@ fn opened_dir(dir: &OwnedFd, name: &OsStr, found: &Facts) -> Result<OwnedFd, Pri
     Ok(child)
 }
 
-/// One entry of a sealed tree: its path below the tree, with `/`, and for a file its size and the SHA-256 of its bytes.
-struct TreeEntry {
-    path: Vec<u8>,
-    file: Option<(u64, [u8; 32])>,
-}
-
 /// The first bytes of the hash of a tree: a change of the form of the hash gives other ids.
 const TREE_ID_TAG: &[u8] = b"ferrobase-router sealed tree 1\0";
 
-/// The id of a sealed tree: the lower hex SHA-256 of each entry in the order of its path, each as a kind byte (`d` or
-/// `f`), the length and the bytes of its path, and for a file its size and its SHA-256. `build.json` is an entry too.
-fn tree_id(entries: &mut [TreeEntry]) -> String {
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut hasher = Sha256::new();
-    hasher.update(TREE_ID_TAG);
-    for entry in entries.iter() {
-        hasher.update(if entry.file.is_some() { b"f" } else { b"d" });
-        hasher.update(u64::try_from(entry.path.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(&entry.path);
-        if let Some((size, digest)) = &entry.file {
-            hasher.update(size.to_be_bytes());
-            hasher.update(digest);
+/// The id of a sealed tree while the seal walks it: the lower hex SHA-256 of each entry in the order of its whole path
+/// (bytes), each as a kind byte (`d` or `f`), the length and the bytes of its path, and for a file its size and its
+/// SHA-256. `build.json` is an entry too. The walk gives the entries in that order ([`seal_tree`]), so the hash holds
+/// no list of the tree (ruling 36 of plan 9-3); the id is the same as that of a sort of all the paths.
+struct TreeHash(Sha256);
+
+impl TreeHash {
+    /// The hash of a tree with no entry yet.
+    fn new() -> TreeHash {
+        let mut hasher = Sha256::new();
+        hasher.update(TREE_ID_TAG);
+        TreeHash(hasher)
+    }
+
+    /// Adds the entry `path`: a directory (`None`), or a file of its size and SHA-256.
+    fn add(&mut self, path: &[u8], file: Option<(u64, [u8; 32])>) {
+        self.0.update(if file.is_some() { b"f" } else { b"d" });
+        self.0.update(u64::try_from(path.len()).unwrap_or(u64::MAX).to_be_bytes());
+        self.0.update(path);
+        if let Some((size, digest)) = file {
+            self.0.update(size.to_be_bytes());
+            self.0.update(digest);
         }
     }
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+
+    /// The id: lower hex.
+    fn finish(self) -> String {
+        self.0.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// One step of the walk of a directory of the seal, in the order of the hash: the entry `name` itself, or (`tree`) the
+/// tree below the directory `name`.
+struct SealStep {
+    /// The bytes that order the step: the name, and for the tree below a directory the name and `/`. Each path of the
+    /// tree below `n` starts with `n/`, and no other name of the directory does, so this order of the steps is the
+    /// order of the whole paths (`a` < `a-c` < `a/b`, as `-` is below `/`).
+    order: Vec<u8>,
+    name: std::ffi::CString,
+    found: Facts,
+    tree: bool,
 }
 
 /// The bounds of one seal (fix round 1, I1): the sum of the file sizes, from the `fstat` of each file after its lock,
@@ -573,23 +592,36 @@ struct SealBounds {
     max_entries: usize,
     /// The names that the listings of the tree gave so far (each entry of the tree once, at its listing).
     listed: usize,
+    /// The counts of the directory reads, which a test owns.
+    stats: Option<Arc<ReadStats>>,
 }
 
 impl SealBounds {
-    /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries.
-    fn of(max_mb: u64, max_entries: usize) -> SealBounds {
-        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries, listed: 0 }
+    /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries; `stats` gets the counts
+    /// of the directory reads.
+    fn of(max_mb: u64, max_entries: usize, stats: Option<Arc<ReadStats>>) -> SealBounds {
+        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries, listed: 0, stats }
     }
 
-    /// The names of the directory `dir`, read with the room that the entry bound leaves for the whole tree; `limit` when
-    /// the directory has more. The read stops at the bound, so no listing holds more names than the bound.
+    /// The names of the directory `dir`, read in batches of at most [`fsat::LIST_BATCH`] names (ruling 36 of plan 9-3)
+    /// with the room that the entry bound leaves for the whole tree; `limit` when the directory has more. The read
+    /// stops at the bound, so the names that the open levels of the walk hold are never more than the bound.
     fn list(&mut self, dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, PrivError> {
-        let room = self.max_entries.saturating_sub(self.listed);
-        let Some(names) = fsat::names_at_most(dir, room).map_err(|error| io_code("sealBuild", &error))? else {
-            return Err(PrivError::Code(Code::Limit));
-        };
-        self.listed = self.listed.saturating_add(names.len());
-        Ok(names)
+        let read = |error: io::Error| io_code("sealBuild", &error);
+        let mut batches = fsat::Batches::open(dir, self.stats.as_deref()).map_err(read)?;
+        let mut names = Vec::new();
+        loop {
+            let room = self.max_entries.saturating_sub(self.listed);
+            let batch = batches.next_at_most(room.saturating_add(1)).map_err(read)?;
+            if batch.is_empty() {
+                return Ok(names);
+            }
+            if batch.len() > room {
+                return Err(PrivError::Code(Code::Limit));
+            }
+            self.listed = self.listed.saturating_add(batch.len());
+            names.extend(batch);
+        }
     }
 
     /// Adds a file of `size` bytes; `limit` when the sum passes the bound.
@@ -635,14 +667,16 @@ fn joined_path(prefix: &[u8], name: &OsStr) -> Vec<u8> {
 /// Makes `dir` and the tree below it read-only of `owner`: `dir` first (0555, before its entries are listed), then each
 /// file 0444 and each directory the same way. A link, a hard-linked file or a special file is `bad_path`. Each file is
 /// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again; after the lock its
-/// bytes are hashed through that descriptor into `entries` (with the path below `prefix`), each directory too. A tree
-/// over `bounds` (its bytes or its entries) is `limit`.
+/// bytes are hashed through that descriptor into `hash` (with the path below `prefix`), each directory too. The names
+/// of one directory are read in batches, then put in the order of the whole paths ([`SealStep`]), so the hash takes
+/// each entry in that order and no list of the tree is kept. A tree over `bounds` (its bytes or its entries) is
+/// `limit`.
 fn seal_tree(
     dir: &OwnedFd,
     owner: (u32, u32),
     depth: usize,
     prefix: &[u8],
-    entries: &mut Vec<TreeEntry>,
+    hash: &mut TreeHash,
     bounds: &mut SealBounds,
 ) -> Result<(), PrivError> {
     if depth >= MAX_DEPTH {
@@ -655,15 +689,29 @@ fn seal_tree(
     fsat::chmod_fd(dir, mode).map_err(|error| io_code("sealBuild", &error))?;
     // The bound counts the names of the whole tree, also those of the directories above that are not done yet (fix
     // round 3): a tree of many levels cannot hold the bound at each level.
+    let mut steps = Vec::new();
     for name in bounds.list(dir)? {
+        let Some(found) = fsat::facts_at(dir, fsat::os(&name)).map_err(|error| io_code("sealBuild", &error))? else { continue };
+        let order = name.to_bytes().to_vec();
+        if found.kind == Kind::Dir {
+            let mut below = order.clone();
+            below.push(b'/');
+            steps.push(SealStep { order: below, name: name.clone(), found, tree: true });
+        }
+        steps.push(SealStep { order, name, found, tree: false });
+    }
+    steps.sort_by(|a, b| a.order.cmp(&b.order));
+    for SealStep { name, found, tree, .. } in steps {
         let name = fsat::os(&name);
-        let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };
         let path = joined_path(prefix, name);
+        if tree {
+            let child = opened_dir(dir, name, &found)?;
+            seal_tree(&child, owner, depth + 1, &path, hash, bounds)?;
+            continue;
+        }
         let (fd, mode) = match found.kind {
             Kind::Dir => {
-                let child = opened_dir(dir, name, &found)?;
-                seal_tree(&child, owner, depth + 1, &path, entries, bounds)?;
-                entries.push(TreeEntry { path, file: None });
+                hash.add(&path, None);
                 continue;
             }
             Kind::File if found.nlink == 1 => {
@@ -683,7 +731,7 @@ fn seal_tree(
         fsat::chown_fd(&fd, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
         fsat::chmod_fd(&fd, mode).map_err(|error| io_code("sealBuild", &error))?;
         let file = file_digest(fd, found.id, bounds)?;
-        entries.push(TreeEntry { path, file: Some(file) });
+        hash.add(&path, Some(file));
     }
     Ok(())
 }

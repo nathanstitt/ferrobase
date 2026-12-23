@@ -2704,6 +2704,14 @@ async fn p1_a_root_below_a_link_is_refused_with_the_name_of_the_link() {
     assert!(names_link(&cgroup_below, &base.join("via")), "the cgroup root: {cgroup_below:?}");
     let up = ferrobase_router::fsat::open_dir_path(&base.join("root/../root")).map(drop).map_err(|error| error.to_string());
     assert!(up.as_ref().is_err_and(|text| text.contains("`..`")), "{up:?}");
+    let relative = ferrobase_router::fsat::open_dir_path(Path::new("root")).map(drop).map_err(|error| error.to_string());
+    assert!(relative.as_ref().is_err_and(|text| text.contains("is not absolute")), "{relative:?}");
+    // A component that is not a directory at its open is named (fix round 1, M4).
+    std::fs::write(base.join("root/file"), "x").unwrap();
+    let through = ferrobase_router::fsat::open_dir_path(&base.join("root/file/x")).map(drop).map_err(|error| error.to_string());
+    let named = format!("{} is not a directory", base.join("root/file").display());
+    assert!(through.as_ref().is_err_and(|text| text.contains(&named)), "{through:?}");
+    std::fs::remove_file(base.join("root/file")).unwrap();
     let config = HelperConfig::for_test(&base.join("via/root"), bin);
     let served = tokio::time::timeout(HANG_GUARD, helper::serve(config, clock())).await.expect("the start ends");
     let served = served.map_err(|error| error.to_string());
@@ -2845,6 +2853,86 @@ fn g40_give_applies_each_directory_before_the_next() {
     });
     assert_eq!(refused.map(|_| ()), Err(PrivError::Code(Code::BadPath)));
     assert_eq!(seen, Vec::<String>::new(), "no entry of a refused batch is changed");
+}
+
+/// The change time of `path` (with no follow of a link): a change of owner, also to the same owner, sets it.
+fn ctime_of(path: &Path) -> (i64, i64) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+/// G42 (fix round 1, I2): an entry that a slot uid swaps after the check of its batch and before its change is
+/// `bad_path`, and the file or link that took its name does not change. The seam swaps the checked file `f` for a hard
+/// link to a file of another org (another inode, two links), then the checked link `l` for another link. The twin:
+/// with no swap the give passes.
+#[test]
+fn g42_an_entry_swapped_after_its_check_is_bad_path_and_changes_nothing() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let data = root.join("orgs/a/data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("f"), "f").unwrap();
+    std::os::unix::fs::symlink("f", data.join("l")).unwrap();
+    std::fs::create_dir_all(root.join("orgs/b")).unwrap();
+    let other = root.join("orgs/b/y");
+    std::fs::write(&other, "y").unwrap();
+    let root_fd = ferrobase_router::privileged::open_root(&root).unwrap();
+    let target = GiveTarget::Org("a".into());
+    let twin = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |_| {});
+    assert_eq!(twin.map(|plan| plan.entries), Ok(3), "the twin: data, f and l");
+
+    let mut after_swap = None;
+    let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        if name == "f" {
+            std::fs::remove_file(data.join("f")).unwrap();
+            std::fs::hard_link(&other, data.join("f")).unwrap();
+            after_swap = Some(ctime_of(&other));
+        }
+    });
+    assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a file swapped for a hard link");
+    assert_eq!(Some(ctime_of(&other)), after_swap, "the file of the other org did not change");
+
+    std::fs::remove_file(data.join("f")).unwrap();
+    std::fs::write(data.join("f"), "f").unwrap();
+    let mut after_swap = None;
+    let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        if name == "l" {
+            std::fs::remove_file(data.join("l")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", data.join("l")).unwrap();
+            after_swap = Some(ctime_of(&data.join("l")));
+        }
+    });
+    assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a link swapped for another link");
+    assert_eq!(Some(ctime_of(&data.join("l"))), after_swap, "the new link did not change");
+}
+
+/// The key of the tree of S1 with the code of the seal before its read in batches (fix round 1, I3): the read in
+/// batches must give the same key for an equal tree.
+const S1_KEY: &str = "7899683f195a08174aee4e57f97c9d790152d99b4723b8d271044e4ed800bd26-5dca082aaa874b71";
+
+/// S1 (fix round 1, I3): the seal reads each directory in batches of at most LIST_BATCH names and gives the same key
+/// as before for an equal tree. The tree has a large directory, and the names `a/b` and `a-c`, whose order in the
+/// hash (the order of the whole paths: `-` is below `/`) is not the order of a walk that takes `a` and its tree first.
+#[tokio::test]
+async fn s1_the_seal_reads_in_batches_and_keeps_the_key() {
+    let stats = Arc::new(ReadStats::default());
+    let with = Arc::clone(&stats);
+    let running = Running::start(Some("exit 0"), move |config, _| config.with_read_stats(with)).await;
+    let builds = running.root.join("builds");
+    let (mut control, _) = running.session().await;
+    assert_eq!(control.ask(json!({"op": "makeBuildDir", "n": 1, "slot": 0})).await["answer"], "done");
+    let out = out_dir(&builds, 1);
+    write_build_json(&out, &json!({"schema": [1]}));
+    std::fs::create_dir(out.join("a")).unwrap();
+    std::fs::write(out.join("a/b"), "1").unwrap();
+    std::fs::write(out.join("a-c"), "2").unwrap();
+    files_in(&out.join("big"), &numbered("f", BIG, ""));
+    std::fs::write(out.join("z"), "z").unwrap();
+    let sealed = control.ask(json!({"op": "sealBuild", "n": 1, "maxMb": 2048})).await;
+    assert_eq!(sealed["answer"], "sealed", "{sealed}");
+    let key = sealed["key"].as_str().unwrap().to_string();
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names (the key: {key})");
+    assert_eq!(key, S1_KEY, "the key of the code before the read in batches");
 }
 
 /// G41 (ruling 36): the removal of the sockets of a give reads in batches and removes each socket of a large directory;

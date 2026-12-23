@@ -146,14 +146,30 @@ fn link_in_path(link: &std::path::Path, path: &std::path::Path) -> io::Error {
     )
 }
 
-/// Opens the directory `path` by descriptors: from `/` (from the current directory for a relative path), each
-/// component is opened from the descriptor of its parent with `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, so no
-/// component is followed as a link. A component that is a symbolic link gives an error that names it; `..` is
-/// refused. The caller keeps the descriptor and does not resolve the path again.
+/// The error of a component `part` of `path` that is not a directory at its open (a link or a file put in its place
+/// during the walk, or a file from the start): the error names the component.
+fn changed_in_walk(part: &std::path::Path, path: &std::path::Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} is not a directory or changed during the walk of {}; a path of directories with no link is needed",
+            part.display(),
+            path.display()
+        ),
+    )
+}
+
+/// Opens the directory `path` by descriptors: from `/`, each component is opened from the descriptor of its parent
+/// with `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, so no component is followed as a link. A component that is a
+/// symbolic link gives an error that names it; a component that changes during the walk gives an error that names it
+/// too; a relative path and `..` are refused. The caller keeps the descriptor and does not resolve the path again.
+///
+/// A known limit: on a system other than Linux the helper binds `helper/helper.sock` by the path of the root (there is
+/// no `/proc/self/fd` to bind through the descriptor of `helper/`), so that one step resolves the path again.
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a link in the path or a `..`; the error of the system.
+/// `InvalidInput` for a link in the path, a component that changed, a relative path or a `..`; the error of the system.
 pub fn open_dir_path(path: &std::path::Path) -> io::Result<OwnedFd> {
     open_path(path, None)
 }
@@ -181,10 +197,13 @@ fn open_path(path: &std::path::Path, make: Option<u32>) -> io::Result<OwnedFd> {
             }
         }
     }
-    let start = if path.is_absolute() { "/" } else { "." };
+    // Fix round 1, M5: each walk starts at `/`, never at the current directory.
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the path {} is not absolute", path.display())));
+    }
     let start_flags = if parts.is_empty() { LAST_FLAGS } else { ABOVE_FLAGS };
-    let mut current = nix::fcntl::open(start, start_flags.difference(OFlag::O_NOFOLLOW), Mode::empty()).map_err(io_error)?;
-    let mut walked = std::path::PathBuf::from(start);
+    let mut current = nix::fcntl::open("/", start_flags.difference(OFlag::O_NOFOLLOW), Mode::empty()).map_err(io_error)?;
+    let mut walked = std::path::PathBuf::from("/");
     for (index, name) in parts.iter().enumerate() {
         walked.push(name);
         let last = index + 1 == parts.len();
@@ -202,16 +221,18 @@ fn open_path(path: &std::path::Path, make: Option<u32>) -> io::Result<OwnedFd> {
         }
         let c_name = component(name)?;
         let flags = if last { LAST_FLAGS } else { ABOVE_FLAGS };
-        // A link that took the place of the directory after the check above is not followed: ELOOP, or (O_PATH) a
-        // descriptor of the link, which the kind check refuses.
+        // A link that took the place of the directory after the check above is not followed: ELOOP, ENOTDIR (Linux,
+        // O_DIRECTORY with O_NOFOLLOW on a link), or (O_PATH) a descriptor of the link, which the kind check refuses.
+        // Each of them names the component (fix round 1, M4).
         let next = openat(&current, c_name.as_c_str(), flags, Mode::empty()).map_err(|errno| match errno {
             Errno::ELOOP => link_in_path(&walked, path),
+            Errno::ENOTDIR => changed_in_walk(&walked, path),
             other => io_error(other),
         })?;
         match facts_of(&next)?.kind {
             Kind::Dir => current = next,
             Kind::Link => return Err(link_in_path(&walked, path)),
-            _ => return Err(io_error(Errno::ENOTDIR)),
+            _ => return Err(changed_in_walk(&walked, path)),
         }
     }
     Ok(current)
@@ -364,28 +385,6 @@ impl<'s> Batches<'s> {
     }
 }
 
-/// The names of the entries of the directory `fd` (not `.` and `..`), or `None` when it has more than `most`: the read
-/// stops at the first name over `most`, so a directory with very many entries takes no more memory than `most` names.
-///
-/// # Errors
-///
-/// The error of the system.
-pub fn names_at_most(fd: &OwnedFd, most: usize) -> io::Result<Option<Vec<CString>>> {
-    let mut dir = Dir::from_fd(fd.try_clone()?).map_err(io_error)?;
-    let mut out = Vec::new();
-    for entry in dir.iter() {
-        let entry = entry.map_err(io_error)?;
-        let name = entry.file_name();
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            if out.len() >= most {
-                return Ok(None);
-            }
-            out.push(name.to_owned());
-        }
-    }
-    Ok(Some(out))
-}
-
 /// The first names (at most `most`) of the entries of the directory `fd` (not `.` and `..`): the read stops there, so a
 /// directory with very many entries takes no more memory than `most` names (A8).
 ///
@@ -431,6 +430,43 @@ pub fn os(name: &CString) -> &OsStr {
 /// The error of the system.
 pub fn chown_fd(fd: impl AsFd, uid: u32, gid: u32) -> io::Result<()> {
     fchown(fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(io_error)
+}
+
+/// The flags of [`open_entry`] on Linux: `O_PATH` opens no file (a FIFO or a device is not opened), and with
+/// `O_NOFOLLOW` a link gives a descriptor of the link itself.
+#[cfg(target_os = "linux")]
+const ENTRY_FLAGS: OFlag = OFlag::O_PATH.union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+
+/// The flags of [`open_entry`] on another system: a link fails with `ELOOP`, and a FIFO does not wait for a writer.
+#[cfg(not(target_os = "linux"))]
+const ENTRY_FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_NOFOLLOW).union(OFlag::O_NONBLOCK).union(OFlag::O_CLOEXEC);
+
+/// Opens the entry `name` of `dir` (a file or, on Linux, a link) with no follow of a link, for a check of its facts
+/// and a change of its owner through the descriptor ([`chown_entry`]).
+///
+/// # Errors
+///
+/// The error of the system (`ELOOP` for a link on a system other than Linux).
+pub fn open_entry(dir: impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let name = component(name)?;
+    openat(dir, name.as_c_str(), ENTRY_FLAGS, Mode::empty()).map_err(io_error)
+}
+
+/// Changes the owner of the entry that [`open_entry`] opened: on Linux `fchownat(fd, "", AT_EMPTY_PATH)` (an `O_PATH`
+/// descriptor, also of a link, whose own owner changes), else `fchown`.
+///
+/// # Errors
+///
+/// The error of the system.
+pub fn chown_entry(fd: &OwnedFd, uid: u32, gid: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        fchownat(fd, c"", Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)), AtFlags::AT_EMPTY_PATH).map_err(io_error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        chown_fd(fd, uid, gid)
+    }
 }
 
 /// Changes the owner of the entry `name` of `dir` with no follow of a link (a file or a link of the walk).
