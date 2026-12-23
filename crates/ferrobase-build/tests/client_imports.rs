@@ -838,7 +838,68 @@ async fn an_absent_optional_peer_is_undefined() {
         let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, false, true, &[]);
         let text = built_with(mode, root, client, imports).await;
         assert!(text.contains("MARKER_NONE"), "{mode:?}: no MARKER_NONE");
-        assert!(!text.contains("MARKER_USED"), "{mode:?}: the absent peer is in the output");
+        assert!(!text.contains("MARKER_USED") && !text.contains("@t/cal"), "{mode:?}: the absent peer is in the output");
+    }
+}
+
+/// Spec 14.4.3 and 14.4.2 (review I2): a plain import of an absent optional peer is `package_import_optional`, never a
+/// package of `node_modules` with its npm name (a dev dependency); in the shell, of a package of `optionalPackages`.
+#[tokio::test]
+async fn a_plain_import_of_an_absent_optional_peer_is_refused() {
+    let plain = "import { used } from '@t/cal/api'\nexport default function E() { return used() }\n";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "node_modules/@t/cal/package.json", "{\"name\": \"@t/cal\", \"exports\": {\"./api\": \"./api.js\"}}");
+        write(root, "node_modules/@t/cal/api.js", "export const used = () => 'MARKER_USED'\n");
+        let (client, imports) = optional_cal(root, plain, false, true, &[]);
+        let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
+        assert_first(mode, &errors, "package_import_optional", &["packages/extra/routes/index.tsx", "@t/cal/api"]);
+
+        write(root, "app/index.tsx", "import { used } from '@t/cal/api'\nexport default function Page() { return used() }\n");
+        let (client, imports) = optional_cal(root, "export default function E() { return 'E' }\n", false, true, &[("cal", "@t/cal")]);
+        // No good build first: the shell's own home is refused.
+        let Err(errors) = run_with(mode, root, client, imports, "").await else { panic!("{mode:?}: the shell took the import") };
+        assert!(!format!("{errors:?}").contains("MARKER_USED"), "{mode:?}: {errors:#?}");
+        assert_first(mode, &errors, "package_import_optional", &["app/index.tsx", "@t/cal/api"]);
+    }
+}
+
+/// Review item 4: a `?optional` import of a package that is no peer, of a required peer, and from a package file that
+/// the map does not know is `package_import_unknown`; a relative path or a link with `?optional` stays refused.
+#[tokio::test]
+async fn the_refusals_of_an_optional_client_import() {
+    let rows = [("@t/lone/x?optional", "MARKER_LONE_X"), ("@t/notes/ui/card?optional", "MARKER_CARD")];
+    for mode in WITH_DEV {
+        for (import, marker) in rows {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/ui/card.tsx", "export default 'MARKER_CARD'\n");
+            let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("x", import)]));
+            let errors = refused_with(mode, root, client, imports, marker).await;
+            assert_first(mode, &errors, "package_import_unknown", &["packages/extra/routes/index.tsx", import]);
+        }
+
+        // A package file that the map does not know.
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, _) = peers(root, json!(null), &route_of(&[("x", "@t/cal/api?optional")]));
+        let map = vec![importing(root, "cal", "@t/cal", json!({"./api": "./api"}), &[], &[], &[])];
+        let errors = refused_with(mode, root, client, PackageImports::new(map, BTreeMap::new()).unwrap(), "MARKER_CAL_API").await;
+        assert_first(mode, &errors, "package_import_unknown", &["packages/extra/routes/index.tsx", "@t/cal/api?optional"]);
+
+        // A relative path, and a link into another package, with `?optional`.
+        for import in ["../../notes/ui/card?optional", "../card?optional"] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/ui/card.tsx", "export default 'MARKER_CARD'\n");
+            let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("x", import)]));
+            std::os::unix::fs::symlink(root.join("packages/notes/ui/card.tsx"), root.join("packages/extra/card.tsx")).unwrap();
+            let errors = refused_with(mode, root, client, imports, "MARKER_CARD").await;
+            let first = &errors[0];
+            assert!(["client_cross_package_import", "unsupported_import"].contains(&first.code.as_str()), "{mode:?} {import}: {errors:#?}");
+            assert!(first.message.contains(import), "{mode:?} {import}: {}", first.message);
+        }
     }
 }
 

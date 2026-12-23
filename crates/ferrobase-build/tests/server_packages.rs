@@ -730,8 +730,19 @@ async fn a_reach_through_an_npm_file_stays_refused() {
     );
 }
 
+/// A dev dependency `node_modules/@t/c` with the entry `./api` (`used` gives `MARKER_USED`).
+fn dev_dependency_c(app: &Path) {
+    write(app, "node_modules/@t/c/package.json", r#"{"name":"@t/c","version":"1.0.0","exports":{"./api":"./api.js"}}"#);
+    write(app, "node_modules/@t/c/api.js", "export const used = () => 'MARKER_USED'\n");
+}
+
 /// `b` with the optional peer `c` (source `@t/c`), and `c` (`@t/c`, the entry `./api`) when `c_installed`.
 fn b_with_optional_c(app: &Path, c_installed: bool) -> PackageImports {
+    b_with_optional_c_and_shell(app, c_installed, &[])
+}
+
+/// As [`b_with_optional_c`], with the shell's `optionalPackages` `shell`.
+fn b_with_optional_c_and_shell(app: &Path, c_installed: bool, shell: &[(&str, &str)]) -> PackageImports {
     let mut b = map_package(app, "b", &[], &["c"]);
     b.peer_sources = BTreeMap::from([("c".to_string(), "@t/c".to_string())]);
     let mut packages = vec![b];
@@ -740,7 +751,8 @@ fn b_with_optional_c(app: &Path, c_installed: bool) -> PackageImports {
         c.exports = parse_exports(&serde_json::json!({"./api": "./api"})).unwrap();
         packages.push(c);
     }
-    PackageImports::new(packages, BTreeMap::new()).unwrap()
+    let shell = shell.iter().map(|(name, npm)| ((*name).to_string(), (*npm).to_string())).collect();
+    PackageImports::new(packages, shell).unwrap()
 }
 
 /// Spec 14.4.4 on the server: an absent optional peer is `undefined`; an installed pure one is its namespace; an
@@ -748,7 +760,9 @@ fn b_with_optional_c(app: &Path, c_installed: bool) -> PackageImports {
 #[tokio::test]
 async fn an_optional_server_import() {
     let index = "import { hooks } from 'ferrobase:server'\nimport c from '@t/c/api?optional'\nhooks.use(c ? c.used() : 'MARKER_NONE')\n";
+    // Review Focus 5: a dev dependency with the npm name of the absent peer stays out.
     let dir = app(&[("packages/b/server/index.ts", index)]);
+    dev_dependency_c(dir.path());
     let bundle = built_imports(dir.path(), &["b"], &b_with_optional_c(dir.path(), false)).await;
     assert!(code_of(&bundle, "server/b.js").contains("MARKER_NONE"));
     assert!(bundle.modules.iter().all(|module| !module.code.contains("@t/c") && !module.code.contains("MARKER_USED")), "the absent c");
@@ -773,4 +787,65 @@ async fn a_type_only_server_import_needs_no_optional() {
     let bundle = built_imports(dir.path(), &["b"], &b_with_optional_c(dir.path(), false)).await;
     assert!(code_of(&bundle, "server/b.js").contains("MARKER_TYPES"));
     assert!(bundle.modules.iter().all(|module| !module.code.contains("@t/c")), "no text of c");
+}
+
+/// Review I1, spec 14.4.5: a server file of the app outside `packages/` (the shell) judges its `?optional` imports by
+/// `optionalPackages`, never by `node_modules`, and drops its type-only imports of a package of the map.
+#[tokio::test]
+async fn an_optional_import_in_a_server_shell_file() {
+    let lib = "import c from '@t/c/api?optional'\nexport const mark = (): string => (c ? c.used() : 'MARKER_NONE')\n";
+    let index = "import { hooks } from 'ferrobase:server'\nimport { mark } from '../../../lib/x.ts'\nhooks.use(mark())\n";
+    let api = "export const used = (): string => 'MARKER_USED'\n";
+
+    // Not in `optionalPackages`: unknown, installed or not.
+    for installed in [false, true] {
+        let dir = app(&[("lib/x.ts", lib), ("packages/b/server/index.ts", index), ("packages/c/api.ts", api)]);
+        dev_dependency_c(dir.path());
+        let error = refused_imports(dir.path(), &["b"], &b_with_optional_c(dir.path(), installed)).await;
+        assert_eq!(error.code(), "package_import_unknown", "installed {installed}: {error}");
+        assert!(error.to_string().contains("lib/x.ts"), "{error}");
+    }
+
+    // Declared and absent: `undefined`, and the dev dependency stays out.
+    let dir = app(&[("lib/x.ts", lib), ("packages/b/server/index.ts", index)]);
+    dev_dependency_c(dir.path());
+    let bundle = built_imports(dir.path(), &["b"], &b_with_optional_c_and_shell(dir.path(), false, &[("c", "@t/c")])).await;
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NONE"));
+    assert!(bundle.modules.iter().all(|module| !module.code.contains("MARKER_USED") && !module.code.contains("@t/c")), "the absent c");
+
+    // Declared and installed: the entry of c.
+    let dir = app(&[("lib/x.ts", lib), ("packages/b/server/index.ts", index), ("packages/c/api.ts", api)]);
+    let bundle = built_imports(dir.path(), &["b"], &b_with_optional_c_and_shell(dir.path(), true, &[("c", "@t/c")])).await;
+    assert!(!files_with(&bundle, "MARKER_USED").is_empty(), "the installed c is in the output");
+
+    // Type-only imports of the absent c, with a dev dependency of its name.
+    let types = "import type { Ev } from '@t/c/api'\nimport { type Ev2 } from '@t/c/api'\nexport const mark = (): string => { const a: Ev | undefined = undefined; const b: Ev2 | undefined = undefined; return String(a) + String(b) + 'MARKER_TYPES' }\n";
+    let dir = app(&[("lib/x.ts", types), ("packages/b/server/index.ts", index)]);
+    dev_dependency_c(dir.path());
+    let bundle = built_imports(dir.path(), &["b"], &b_with_optional_c_and_shell(dir.path(), false, &[("c", "@t/c")])).await;
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_TYPES"));
+    assert!(bundle.modules.iter().all(|module| !module.code.contains("@t/c") && !module.code.contains("MARKER_USED")), "no text of c");
+}
+
+/// Review I2: a plain server import of an absent optional peer is `package_import_optional`, never the dev dependency of
+/// its name; review item 4: a `?optional` import of a package that is no peer, or of a required peer, is unknown.
+#[tokio::test]
+async fn the_optional_server_refusals() {
+    let dir = app(&[("packages/b/server/index.ts", &uses_norm("@t/c/api"))]);
+    dev_dependency_c(dir.path());
+    let error = refused_imports(dir.path(), &["b"], &b_with_optional_c(dir.path(), false)).await;
+    assert_eq!(error.code(), "package_import_optional", "{error}");
+    assert!(error.to_string().contains("packages/b/server/index.ts"), "{error}");
+
+    let optional =
+        "import { hooks } from 'ferrobase:server'\nimport a from '@t/a/lib/norm?optional'\nhooks.use(a ? a.norm('x') : 'none')\n";
+    for required in [&[][..], &["a"][..]] {
+        let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", optional)]);
+        let imports =
+            PackageImports::new(vec![map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", required, &[])], BTreeMap::new())
+                .unwrap();
+        let error = refused_imports(dir.path(), &["b"], &imports).await;
+        assert_eq!(error.code(), "package_import_unknown", "required {required:?}: {error}");
+        assert!(error.to_string().contains("packages/b/server/index.ts"), "{error}");
+    }
 }

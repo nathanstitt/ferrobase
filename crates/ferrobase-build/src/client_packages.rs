@@ -458,7 +458,7 @@ impl ClientOwners {
         };
         // A plain import of a name that no package of the map has is judged by no rule of the map: no read of the disk.
         let npm = crate::sources::package_name(bare)?;
-        if !specifier.ends_with("?optional") && self.imports.by_npm(npm).is_none() {
+        if !specifier.ends_with("?optional") && !self.imports.names_package(npm) {
             return None;
         }
         let canonical = Path::new(crate::web::split_query(importer).0).canonicalize().ok()?;
@@ -567,7 +567,8 @@ pub(crate) fn optional_step(
     let mut label = None;
     with(&mut |owners| label = owners.optional_label(id, code));
     let Some(label) = label else { return Ok(None) };
-    match optional::rewrite(id, &label, code, &LentOwners { with, importer: id }) {
+    let Some(source_type) = crate::syntax::source_type(crate::web::split_query(id).0) else { return Ok(None) };
+    match optional::rewrite(source_type, &label, code, &LentOwners { with, importer: id }) {
         Ok(rewritten) => Ok(rewritten.map(|rewritten| rewritten.code)),
         Err(error) => Err((label, error)),
     }

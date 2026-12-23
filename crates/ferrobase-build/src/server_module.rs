@@ -630,9 +630,10 @@ impl ServerModulePlugin {
     }
 
     /// Spec 14.4.3 for an import by npm name in a server file, before the resolve: the entry of a required peer, or a
-    /// file of the importer's own package (ruling 7). `None`: the import names no package of the map, or the importer is
-    /// no file of a package (an npm module, a file of the app), and it resolves as before (ruling 6); the walk after the
-    /// build refuses a reach into a file of a package from there.
+    /// file of the importer's own package (ruling 7). A file of the app outside the packages is the shell: only its
+    /// `?optional` imports and its plain imports of a package of `optionalPackages` are judged (spec 14.4.5). `None`: the
+    /// import names no package of the map, or the importer is an npm module or a plain import of the shell, and it
+    /// resolves as before (ruling 6); the walk after the build refuses a reach into a file of a package from there.
     ///
     /// The importer's package is its owner in `Owners`, the one that the walk after the build judges it as; a file that
     /// no owner has is no package importer, also when a map package that `Owners::new` left out holds it. A file of a
@@ -660,19 +661,33 @@ impl ServerModulePlugin {
         let optional = specifier.ends_with("?optional");
         let (bare, query) = if optional { (specifier, "") } else { split_query(specifier) };
         let npm = crate::sources::package_name(bare)?;
-        if !optional && self.imports.by_npm(npm).is_none() {
+        if !optional && !self.imports.names_package(npm) {
             return None;
         }
-        // The importer's package is the one of the walk and the cross refusal (`Owners`); the map must name the same.
-        let index = importer_package?;
         let canonical = Path::new(split_query(importer).0).canonicalize().ok()?;
         let label = self.owners.name(&canonical);
+        // The importer's package is the one of the walk and the cross refusal (`Owners`); the map must name the same. A
+        // file of the app outside the packages is the shell (spec 14.4.5, review I1); an npm file is judged by no rule of
+        // the map.
+        let Some(index) = importer_package else {
+            if !self.is_shell_file(&canonical) {
+                return None;
+            }
+            let judged = self.imports.judge(Importer::Shell { label: &label }, bare, Side::Server)?;
+            return Some((label, query, judged));
+        };
         let mapped = self.imports.owner_of(&canonical).filter(|package| package.package().name == self.owners.packages[index].name);
         let judged = match mapped {
             Some(package) => self.imports.judge(Importer::Package { package, label: &label }, bare, Side::Server)?,
             None => Err(self.unknown_importer(index, &label, bare)?),
         };
         Some((label, query, judged))
+    }
+
+    /// Whether the canonical file `canonical` is a file of the app outside every package, with no `node_modules` part
+    /// below the app: a file of the shell.
+    fn is_shell_file(&self, canonical: &Path) -> bool {
+        self.owners.owner_of(canonical).is_none() && in_package_source(&self.owners.app, canonical)
     }
 
     /// The refusal of an import by npm name in a file of the package at `index`, which the map does not know: `None` when
@@ -934,7 +949,7 @@ impl Plugin for ServerModulePlugin {
         Some(PluginHookMeta { order: Some(PluginOrder::Pre) })
     }
 
-    /// The `?optional` step (ruling 10) on a file of a package, before TypeScript is removed: the import becomes the
+    /// The `?optional` step (ruling 10) on a file of a package or of the shell, before TypeScript is removed: the import becomes the
     /// namespace of the entry or `undefined`, and a type-only import of a package of the map is blanked, which the
     /// option `only_remove_type_imports` would keep as a bare import (ruling 18). The lines stay where they are, so the
     /// map of the module is kept.
@@ -942,11 +957,18 @@ impl Plugin for ServerModulePlugin {
         if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code) {
             return Ok(None);
         }
-        let Some(index) = self.package_of(args.id) else { return Ok(None) };
         let file = Path::new(split_query(args.id).0);
-        let label = self.owners.name(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf()));
-        let judge = ServerJudge { plugin: self, importer: args.id, importer_package: Some(index) };
-        match optional::rewrite(args.id, &label, args.code, &judge) {
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        // A file of a package, or of the shell (review I1); an npm file gets no step.
+        let importer_package = self.owners.owner_of(&canonical);
+        if importer_package.is_none() && !self.is_shell_file(&canonical) {
+            return Ok(None);
+        }
+        let label = self.owners.name(&canonical);
+        let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
+        // The syntax of the server's own parse: `.js` with no JSX.
+        let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
+        match optional::rewrite(source_type, &label, args.code, &judge) {
             Ok(rewritten) => Ok(rewritten.map(|rewritten| HookTransformOutput {
                 code: Some(rewritten.code),
                 map: HookTransformOutputMap::Null,

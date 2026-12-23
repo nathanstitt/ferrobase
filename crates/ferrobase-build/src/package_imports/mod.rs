@@ -203,7 +203,10 @@ impl PackageImports {
         match importer {
             Importer::Shell { .. } => {
                 if !optional {
-                    return None;
+                    // A package of `optionalPackages` is imported with `?optional` only, installed or not: a plain
+                    // import would resolve a package of `node_modules` with its npm name (review I2).
+                    let (name, _) = self.shell_optional.iter().find(|(_, listed)| listed.as_str() == npm)?;
+                    return Some(Err(BuildError::PackageImportOptional(Box::new(ask.facts("the app", name)))));
                 }
                 let Some((name, _)) = self.shell_optional.iter().find(|(_, listed)| listed.as_str() == npm) else {
                     return Some(Err(ask.unknown("the app", npm)));
@@ -220,6 +223,13 @@ impl PackageImports {
                 }
                 if me.npm.as_deref() == Some(npm) {
                     return Some(ask.own_file(me));
+                }
+                // An optional peer by its `peerSources` name, installed or not: an absent one would otherwise resolve a
+                // package of `node_modules` with its npm name, a dev dependency (review I2).
+                let optional_peer =
+                    me.optional_peers.iter().find(|peer| me.peer_sources.get(peer.as_str()).is_some_and(|source| source == npm));
+                if let Some(peer) = optional_peer {
+                    return Some(Err(BuildError::PackageImportOptional(Box::new(ask.facts(name, peer)))));
                 }
                 let peer = self.packages.iter().find(|package| package.npm.as_deref() == Some(npm))?;
                 if me.required_peers.contains(&peer.name) {

@@ -22,12 +22,11 @@ use oxc::{
     ast_visit::{Visit, walk},
     parser::Parser,
     semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolId},
-    span::{GetSpan, Span},
-    syntax::operator::UnaryOperator,
+    span::{GetSpan, SourceType, Span},
+    syntax::operator::{LogicalOperator, UnaryOperator},
 };
 
 use crate::error::{BuildError, OptionalForm, OptionalUse};
-use crate::web::split_query;
 
 /// The query of an optional import.
 pub(crate) const QUERY: &str = "?optional";
@@ -65,18 +64,32 @@ pub(crate) trait OptionalJudge {
     fn names_package(&self, npm: &str) -> bool;
 }
 
-/// The step on the module text `code` of the file `id` (`label` in an error). `None`: nothing to change.
+/// The step on the module text `code` (`label` in an error), read with `source_type`: the syntax that the build's
+/// bundler reads the file with. `None`: nothing to change.
 ///
 /// # Errors
 ///
 /// The refusal of the import rule, `PackageImportOptionalForm` or `PackageImportOptionalUse`.
-pub(crate) fn rewrite(id: &str, label: &str, code: &str, judge: &dyn OptionalJudge) -> Result<Option<Rewritten>, BuildError> {
-    let Some(source_type) = crate::syntax::source_type(split_query(id).0) else { return Ok(None) };
+pub(crate) fn rewrite(
+    source_type: SourceType,
+    label: &str,
+    code: &str,
+    judge: &dyn OptionalJudge,
+) -> Result<Option<Rewritten>, BuildError> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, source_type).parse();
     // Rolldown parses the module again and reports the error itself.
-    if !parsed.diagnostics.is_empty() {
-        return Ok(None);
+    if let Some(diagnostic) = parsed.diagnostics.first() {
+        // With no `?optional` import the bundler reports the syntax error itself. With one, the import must not reach the
+        // resolve step unchecked, whatever the bundler then reads (fail closed).
+        if !code.contains(QUERY) {
+            return Ok(None);
+        }
+        return Err(BuildError::UnsupportedImport {
+            importer: label.to_string(),
+            import: QUERY.to_string(),
+            reason: format!("the file does not parse ({}), so the build cannot check its ?optional imports", diagnostic.message),
+        });
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
     let step = Step { label, code, judge };
@@ -169,7 +182,14 @@ impl Step<'_> {
             Some([ImportDeclarationSpecifier::ImportDefaultSpecifier(default)]) => default,
             other => return Err(self.form_error(specifier, import.source.span, form_of(other))),
         };
-        let Some(symbol) = default.local.symbol_id.get() else { return Ok(()) };
+        // The semantic builder gives each binding a symbol; with none, the uses cannot be checked (fail closed).
+        let Some(symbol) = default.local.symbol_id.get() else {
+            return Err(BuildError::UnsupportedImport {
+                importer: self.label.to_string(),
+                import: specifier.to_string(),
+                reason: "the build cannot follow the binding of this ?optional import".to_string(),
+            });
+        };
         let name = default.local.name.to_string();
         if installed {
             edits.push(Edit { start: default.local.span.start, end: default.local.span.end, text: format!("* as {name}") });
@@ -303,7 +323,8 @@ fn classify(nodes: &AstNodes<'_>, node: NodeId, span: Span) -> Use {
         AstKind::DoWhileStatement(statement) if is(&statement.test) => Use::Presence,
         AstKind::ForStatement(statement) if statement.test.as_ref().is_some_and(is) => Use::Presence,
         AstKind::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => Use::Presence,
-        AstKind::LogicalExpression(logical) if is(&logical.left) => Use::Presence,
+        // Only `&&`: the value of `x || y` and `x ?? y` is `x` itself when it is present, not a boolean.
+        AstKind::LogicalExpression(logical) if logical.operator == LogicalOperator::And && is(&logical.left) => Use::Presence,
         AstKind::BinaryExpression(binary) if binary.operator.is_equality() => {
             let other = if is(&binary.left) { &binary.right } else { &binary.left };
             if other.without_parentheses().is_null_or_undefined() { Use::Presence } else { Use::Other(binary.span) }
@@ -354,7 +375,7 @@ mod tests {
 
     use super::*;
 
-    const ID: &str = "/app/packages/extra/routes/index.tsx";
+    const ID: SourceType = SourceType::tsx();
     const LABEL: &str = "packages/extra/routes/index.tsx";
 
     /// `@t/cal` is a package of the map; a `?optional` import of it is `installed`; `@t/gone` is refused.
@@ -393,7 +414,6 @@ mod tests {
             if (x) {}\n\
             export const n = !x\n\
             x && x.b()\n\
-            export const o = x || 1\n\
             export const u = x === undefined\n\
             export const v = x != null\n\
             export const c = x?.c\n\
@@ -410,7 +430,7 @@ mod tests {
         assert_eq!(members, BTreeSet::from(["a", "b", "c", "d", "Picker", "Row", "Cell"]));
         assert!(rewritten.members.iter().all(|used| used.binding == "x" && used.specifier == "@t/cal/api?optional"));
         let picker = rewritten.members.iter().find(|used| used.member == "Picker").unwrap();
-        assert_eq!((picker.line, picker.column), (11, 19));
+        assert_eq!((picker.line, picker.column), (10, 19));
         assert_eq!(lines(&rewritten.code), lines(code));
     }
 
@@ -432,6 +452,10 @@ mod tests {
     fn each_other_use_is_refused() {
         let rows = [
             ("const { a } = x", 15),
+            // The value of `x || y` and `x ?? y` is `x` itself, so neither is a presence test.
+            ("x || 1", 1),
+            ("x ?? 1", 1),
+            ("const m = x || stub", 11),
             ("x[name]", 1),
             ("f(x)", 3),
             ("export { x }", 10),
@@ -516,5 +540,16 @@ mod tests {
         assert_eq!(error.code(), "unsupported_import");
         // A file with no `?optional` import and no type-only import of the map: nothing to change.
         assert_eq!(rewrite(ID, LABEL, "import { a } from '@t/cal/api'\nexport const b = a\n", &INSTALLED).unwrap(), None);
+    }
+
+    /// M2: a file with a `?optional` import that the step cannot parse is refused (no unchecked import gets through);
+    /// with no `?optional` import, the bundler reports the syntax error itself.
+    #[test]
+    fn a_parse_failure_with_an_optional_import_is_an_error() {
+        let code = "import x from '@t/cal/api?optional'\nexport const y = <x.Row />\n";
+        let error = rewrite(SourceType::mjs(), LABEL, code, &INSTALLED).unwrap_err();
+        assert_eq!(error.code(), "unsupported_import", "{error}");
+        assert!(error.to_string().contains(LABEL), "{error}");
+        assert_eq!(rewrite(SourceType::mjs(), LABEL, "export const y = <div />\n", &INSTALLED).unwrap(), None);
     }
 }

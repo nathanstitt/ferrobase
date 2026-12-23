@@ -425,7 +425,7 @@ pub enum BuildError {
     /// A use of the binding of a `?optional` import that is neither a member with a fixed name nor a presence test
     /// (spec 14.4.4).
     #[error(
-        "package_import_optional_use: {}:{}:{}: `{}` uses {}, the binding of {}; use only a member with a fixed name ({b}.name, {b}?.name, <{b}.Name />) or a presence test ({b} ? … : …, if ({b}), !{b}, {b} && …, {b} || …, {b} ?? …, {b} === undefined, {b} != null)",
+        "package_import_optional_use: {}:{}:{}: `{}` uses {}, the binding of {}; use only a member with a fixed name ({b}.name, {b}?.name, <{b}.Name />) or a presence test ({b} ? … : …, if ({b}), !{b}, {b} && …, {b} === undefined, {b} != null)",
         .0.importer, .0.line, .0.column, .0.form, .0.binding, .0.import, b = .0.binding
     )]
     PackageImportOptionalUse(Box<OptionalUse>),
