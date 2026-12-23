@@ -1017,6 +1017,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `impersonation.stop` | `actor`, `target`, `reason` |
 | `token.cli` | `session` |
 | `session.package_start` | `package`, `reason`, `proof` |
+| `user.created` | `package`, `email` |
 
 For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org setting with no subject), `provider.changed`, `provider.removed`, `key.rotated`, `key.master_rotated`, `secrets.reset`, `secret.set`, `secret.removed`, `setup.completed`, `setup.locked`, `mail.failed`, `mail.dropped`.
 
@@ -1066,6 +1067,7 @@ For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org s
 | `setup.locked` | 5 wrong setup tokens from one client address | |
 | `token.cli` | `ferrobase auth token` | The session |
 | `session.package_start` | The route of a package starts a session of the kind `package` (plan `docs/plans/2026-12-23-package-sessions-1.md`) | The package, the reason, the proof (`email` or `demo`) |
+| `user.created` | `ctx.auth.users.ensure` of the route of a package makes a user for an email that the call proved. The actor is `package:<name>` | The package, the email |
 | `user.demo_set` | The demo marker `users.demo_package` of a user is set: `ferrobase auth set-demo`, R43 `demoPackage`, a seed with `demo: true`. A superuser reads it | The package |
 | `user.demo_cleared` | The demo marker of a user is cleared or changed to another package (then `user.demo_set` follows). A superuser reads it | The old package |
 | `mail.failed` | The mailer refused a mail (section 15.1) | The kind of the mail; no address |

@@ -2,7 +2,8 @@
 //! the fixture app `tests/fixtures/package_sessions` calls `codes.issue` with `proof: 'email'`, the server checks the
 //! email and mails the code through the app mail (the capture transport), and the answer has the id only. A redeem of
 //! the code in a route call fills the proof of that call with the normal form of the email, and of no other call. A
-//! wrong redeem of an email-proof code counts in class T of the client address.
+//! wrong redeem of an email-proof code counts in class T of the client address. `ctx.auth.users.ensure` (Task 7) uses
+//! that proof in the same route call.
 //!
 //! Test rules: no sleep, no bound on elapsed time. A request waits for its answer; `HANG_GUARD` is a failure path only.
 use crate::{log_lines, server_code};
@@ -19,6 +20,7 @@ use ferrobase::package_sessions_service::PackageSessionsService;
 use ferrobase::routes_http::{AuthRouteCaller, MasterTokenKey, RouteService, RouteSettings, router};
 use ferrobase_auth::mail::AUTH_TEMPLATES;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
+use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{FrozenTimer, PackageName, Schema};
 use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_mail::templates::Templates;
@@ -45,7 +47,7 @@ async fn compiled_schema(app: &std::path::Path) -> String {
 struct Scene {
     auth: TestAuth,
     router: Router,
-    _pool: Arc<Pool>,
+    pool: Arc<Pool>,
     data: tempfile::TempDir,
     _app: tempfile::TempDir,
 }
@@ -63,11 +65,29 @@ fn proof_options(email: &str) -> Value {
 }
 
 impl Scene {
+    /// The scene of a package `demo` with no grant `sessions`.
     async fn start() -> Scene {
+        Scene::with_sessions(None).await
+    }
+
+    /// The scene of a package `demo` with the grant `sessions` `grant`. `admin` is the one manager role and `owner` the
+    /// first role, so `guest` is a role that the grant can give.
+    async fn with_sessions(grant: Option<SessionsGrant>) -> Scene {
         let app = server_code::fixture_copy("package_sessions");
-        let bundle = server_code::built_bundle(app.path()).await;
+        let mut bundle = server_code::built_bundle(app.path()).await;
+        if let Some(grant) = grant {
+            let demo = PackageName::parse("demo").unwrap();
+            let mut grants = bundle.grants.of(&demo).cloned().unwrap_or_default();
+            grants.sessions = Some(grant);
+            bundle.grants.set(demo, grants);
+        }
         let schema_json = compiled_schema(app.path()).await;
-        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json)).await;
+        let patch = SettingsPatch::default()
+            .app_schema(&schema_json)
+            .set("auth.roles", "owner,admin,member,guest")
+            .set("auth.managerRoles", "admin")
+            .set("auth.firstRole", "owner");
+        let auth = TestAuth::start(patch).await;
         let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
@@ -102,7 +122,7 @@ impl Scene {
             auth.auth().settings().public_origin(),
             Arc::new(auth.clock().clone()),
         ));
-        Scene { auth, router: router(service), _pool: pool, data, _app: app }
+        Scene { auth, router: router(service), pool, data, _app: app }
     }
 
     /// One request to a route of the app from a loopback peer with no bearer; the answer must be 200 (each route
@@ -325,4 +345,74 @@ async fn a_failed_proof_redeem_counts_in_class_t() {
     let (id, code) = &ids[6];
     let limited = scene.redeem(id, code).await;
     assert_eq!(limited["code"], "rate_limited", "the 31st redeem from the address: {limited}");
+}
+
+/// The grant `sessions` of the ensure tests: sessions of `guest`, and new users of `guest`.
+fn guest_grant() -> SessionsGrant {
+    SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None }
+}
+
+impl Scene {
+    /// The body of a route that redeems a new email-proof code of `proved` and then calls `ensure` of `email`.
+    async fn proved_body(&self, proved: &str, email: &str) -> Value {
+        let id = self.issue_proof(proved).await;
+        json!({ "id": id, "code": self.last_code(), "email": email })
+    }
+
+    /// `demo.ensure` of `email` in an rpc call of a member.
+    async fn rpc_ensure(&self, email: &str) -> Value {
+        let found = self.pool.find_function("demo.ensure").expect("the function");
+        let identity = ferrobase_js::RouteIdentity {
+            user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
+            scopes: None,
+            mark: None,
+            recheck: None,
+        };
+        let request = ferrobase_js::rpc::RpcRequest {
+            args: json!({ "email": email }),
+            call_id: "call-1".to_string(),
+            request_id: "request-rpc".to_string(),
+            identity,
+        };
+        let limits =
+            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
+    }
+}
+
+/// A route that redeems an email-proof code and then calls `ctx.auth.users.ensure` with the email in another case
+/// form makes the user (`created: true`, the normal form); the same again finds it (`created: false`). An rpc call and a
+/// call inside `ctx.admin.db.transaction` are `unavailable_here`; a package with no grant `sessions` is
+/// `capability_missing`.
+#[tokio::test]
+async fn ensure_after_redeem_in_one_route() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let body = scene.proved_body("ann@example.com", "ANN@example.com").await;
+    let made = scene.call("POST", "/ensure-after-redeem", &body).await;
+    let user = &made["ok"]["user"];
+    assert_eq!(made["ok"]["created"], true, "{made}");
+    assert_eq!(
+        (user["email"].as_str(), user["role"].as_str(), user["name"].as_str()),
+        (Some("ann@example.com"), Some("guest"), Some("ann"))
+    );
+    let id = user["id"].as_str().unwrap_or_else(|| panic!("an id: {made}")).to_string();
+    let body = scene.proved_body("ann@example.com", "ann@example.com").await;
+    let again = scene.call("POST", "/ensure-after-redeem", &body).await;
+    assert_eq!((again["ok"]["created"].as_bool(), again["ok"]["user"]["id"].as_str()), (Some(false), Some(id.as_str())), "{again}");
+    let events: Vec<_> = scene.auth.events().into_iter().filter(|event| event.event == "user.created").collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].actor.as_deref(), Some("package:demo"));
+
+    let other = scene.proved_body("bea@example.com", "cid@example.com").await;
+    let refused = scene.call("POST", "/ensure-after-redeem", &other).await;
+    assert_eq!(refused["code"], "proof_required", "a proof of another email: {refused}");
+    let in_transaction = scene.proved_body("bea@example.com", "bea@example.com").await;
+    let refused = scene.call("POST", "/ensure-in-transaction", &in_transaction).await;
+    assert_eq!(refused["code"], "unavailable_here", "in a transaction: {refused}");
+    assert_eq!(scene.rpc_ensure("ann@example.com").await, json!({ "code": "unavailable_here" }), "in an rpc call");
+
+    let bare = Scene::start().await;
+    let body = bare.proved_body("ann@example.com", "ann@example.com").await;
+    let refused = bare.call("POST", "/ensure-after-redeem", &body).await;
+    assert_eq!(refused["code"], "capability_missing", "no grant: {refused}");
 }

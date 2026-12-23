@@ -4,15 +4,20 @@
 //! user with no proof.
 use std::net::IpAddr;
 
-use ferrobase_data::{Op, PackageName, Row, Value as DataValue};
-use rusqlite::{OptionalExtension as _, Transaction};
+use ferrobase_data::grants::SessionsGrant;
+use ferrobase_data::{Op, PackageName, Row, SeatActor, SeatCause, SeatKind, Value as DataValue};
+use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde_json::json;
 
 use crate::{
     AuthError, AuthResult,
+    account::check_name,
     events::Source,
+    http::address::{limit_key, stored},
     manage::{Refusal, actor_in},
-    ops::{map_guard, not_found, note_from, users},
+    names,
+    ops::{map_guard, no_check, not_found, note_from, users},
+    random,
     secrets::MacLabel,
     service::{Actor, Auth},
     sessions::storage,
@@ -59,6 +64,76 @@ pub fn check_reason(text: &str) -> AuthResult<()> {
         ));
     }
     Ok(())
+}
+
+/// An email that a code of `package` proved in the route call (the proof slot of the call, R7).
+#[derive(Debug, Clone, Copy)]
+pub struct ProvedEmail<'a> {
+    /// The package whose code it was.
+    pub package: &'a PackageName,
+    /// The normal form of the email, as the code stored it.
+    pub email: &'a str,
+}
+
+/// The arguments of [`Auth::package_ensure`] (`ctx.auth.users.ensure`, R12).
+#[derive(Debug, Clone, Copy)]
+pub struct EnsureArgs<'a> {
+    /// The package of the route call.
+    pub package: &'a PackageName,
+    /// The grant `sessions` of the package.
+    pub grant: &'a SessionsGrant,
+    /// The email proof of the call, if any.
+    pub proof: Option<ProvedEmail<'a>>,
+    /// The email of the user, as server code gave it.
+    pub email: &'a str,
+    /// The name of a new user; `None` gives the local part of the email.
+    pub name: Option<&'a str>,
+    /// The client address of the route request.
+    pub ip: IpAddr,
+}
+
+/// The answer of [`Auth::package_ensure`]: the user, and true when the call made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ensured {
+    /// The id of the user.
+    pub id: String,
+    /// The role of the user.
+    pub role: String,
+    /// The shown name of the user.
+    pub name: String,
+    /// The email of the user (the normal form).
+    pub email: String,
+    /// True when this call made the user.
+    pub created: bool,
+}
+
+impl Ensured {
+    /// The answer as server code gets it: `{ user: { id, role, name, email }, created }`.
+    #[must_use]
+    pub fn answer(&self) -> serde_json::Value {
+        json!({
+            "user": { "id": self.id, "role": self.role, "name": self.name, "email": self.email },
+            "created": self.created,
+        })
+    }
+}
+
+/// `proof_required` (403): the call has no email proof of this package for this email (R9).
+fn proof_required() -> AuthError {
+    AuthError::new("proof_required", 403, "redeem an email-proof code of this email in this route call first")
+}
+
+/// The user of the normal-form email `email` that is not deleted, as `ensure` gives it.
+fn ensured_in(conn: &rusqlite::Connection, email: &str) -> rusqlite::Result<Option<Ensured>> {
+    conn.query_row("SELECT id, role, name, email FROM users WHERE email = ?1 AND deleted = 0", [email], |row| {
+        Ok(Ensured { id: row.get(0)?, role: row.get(1)?, name: row.get(2)?, email: row.get(3)?, created: false })
+    })
+    .optional()
+}
+
+/// The local part of a normal-form email: the text before its last `@`.
+fn local_part(email: &str) -> &str {
+    email.rsplit_once('@').map_or(email, |(local, _)| local)
 }
 
 /// `invalid_target` (422): a superuser, a manager and a user of `auth.firstRole` never hold the demo marker (R10).
@@ -156,6 +231,87 @@ impl Auth {
         self.throttle.check(LimitClass::K, &ThrottleKey::Address(crate::http::address::limit_key(ip)))?;
         let key = self.master().mac_key(MacLabel::Throttle).mac(&[b"package_code", email_norm.as_bytes()]);
         self.throttle.check(LimitClass::K, &ThrottleKey::Name(key))
+    }
+
+    /// `ctx.auth.users.ensure` (R12): the user of the email that the call proved, or a new one. A user that is found (by
+    /// the normal form, not deleted) comes back as it is, with no change (Q4). A new user is one seated system write: the
+    /// `users` row (a new ULID, the role `create` of the grant, `email_verified` true, the given name or the local part
+    /// of the email), its `_credentials` row with no password and the mark `package_made_at` (so it is no pending
+    /// invite), and the event `user.created` with the actor `package:<name>`. The seat check of the app sees the kind
+    /// `create` and the package as the actor. Of two calls for one email at once, the loser of the unique index of
+    /// `_credentials.email` reads the winner and answers `created: false`. Call it on a blocking thread.
+    ///
+    /// The checks, in order: a `create` role (`invalid_request`), the email (`invalid_email`) and the name
+    /// (`invalid_request`), the proof (`proof_required`: a proof of this package for the normal form of this email), the
+    /// roles of the grant with the settings of now (`invalid_target`), and class K by the client address
+    /// (`rate_limited`).
+    ///
+    /// # Errors
+    ///
+    /// The refusals above, `seat_refused` (402), `seat_check_failed` (503), `conflict` (the email is taken outside the
+    /// users of the runtime), `busy`, `storage`.
+    pub fn package_ensure(&self, args: EnsureArgs<'_>) -> AuthResult<Ensured> {
+        let Some(role) = args.grant.create.clone() else {
+            return Err(AuthError::new("invalid_request", 400, "the grant has no create role: add sessions.create to the manifest"));
+        };
+        let email = names::email(args.email)?;
+        if let Some(name) = args.name {
+            check_name(name)?;
+        }
+        // Only the email that a code of this package proved in this call: never an email that the request names alone.
+        if !args.proof.is_some_and(|proof| proof.package == args.package && proof.email == email) {
+            return Err(proof_required());
+        }
+        let settings = &self.settings;
+        if let Some(problem) = args.grant.role_problem(&settings.roles, &settings.manager_roles, &settings.first_role) {
+            return Err(AuthError::new("invalid_target", 422, problem));
+        }
+        self.throttle.check(LimitClass::K, &ThrottleKey::Address(limit_key(args.ip)))?;
+        let found = || -> AuthResult<Option<Ensured>> {
+            let email = email.clone();
+            self.db.auth_read(move |conn| ensured_in(conn, &email)).map_err(storage)
+        };
+        if let Some(user) = found()? {
+            return Ok(user);
+        }
+        let name = args.name.unwrap_or_else(|| local_part(&email)).to_string();
+        check_name(&name)?;
+        let now = self.timer.now_ms();
+        let id = random::ulid(now)?;
+        let row: Row = [
+            ("id".to_string(), DataValue::Text(id.clone())),
+            ("email".to_string(), DataValue::Text(email.clone())),
+            ("name".to_string(), DataValue::Text(name.clone())),
+            ("role".to_string(), DataValue::Text(role.clone())),
+            ("superuser".to_string(), DataValue::Bool(false)),
+            ("disabled".to_string(), DataValue::Bool(false)),
+            ("email_verified".to_string(), DataValue::Bool(true)),
+        ]
+        .into_iter()
+        .collect();
+        let cause = SeatCause { kind: SeatKind::Create, actor: SeatActor::Package(args.package.clone()) };
+        let actor = Actor::Package { name: args.package.as_str().to_string() };
+        let source = Source { ip: stored(args.ip), user_agent: String::new() };
+        let detail = json!({"package": args.package.as_str(), "email": email});
+        let (target, address) = (id.clone(), email.clone());
+        let written = self
+            .db
+            .system_write_seated(cause, no_check, vec![Op::Insert { collection: users()?, row }], move |tx| {
+                // `password_at` is 0 for no password, as for an invite.
+                tx.execute(
+                    "INSERT INTO _credentials (user, email, username, password, password_at, package_made_at) \
+                     VALUES (?1, ?2, NULL, NULL, 0, ?3)",
+                    params![target, address, now],
+                )?;
+                note_from(tx, "user.created", Some(&target), &actor, now, detail, &source)
+            })
+            .map_err(map_guard);
+        match written {
+            Ok(_) => Ok(Ensured { id, role, name, email, created: true }),
+            // The loser of a race for one email: the winner committed first, so a new read finds it.
+            Err(error) if error.code == "conflict" => found()?.ok_or(error),
+            Err(error) => Err(error),
+        }
     }
 
     /// The check of a new demo user of `role`: `invalid_target` for a superuser, a manager role or `auth.firstRole`.

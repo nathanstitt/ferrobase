@@ -6,11 +6,12 @@ use std::collections::BTreeSet;
 use ferrobase_auth::{
     AuthResult,
     http::{LimitedKinds, ROUTES, StepUp, guard::BODY_LIMIT},
-    package_sessions::{Proof, check_reason},
+    package_sessions::{EnsureArgs, Ensured, Proof, ProvedEmail, check_reason},
     service::{Actor, SessionAnswer},
     test_support::{HttpClient, Reply, SettingsPatch, TestAuth, TestUser},
 };
 use ferrobase_data::PackageName;
+use ferrobase_data::grants::SessionsGrant;
 use serde_json::{Value, json};
 
 /// The error code of `reply`; empty for an answer with no JSON error (such as 204).
@@ -550,4 +551,225 @@ async fn codes_per_email_and_address() {
     let refused = auth.auth().package_code_check("other@y.example", one).expect_err("the 31st of one address");
     assert_eq!(refused.code, "rate_limited");
     auth.auth().package_code_check("other@y.example", std::net::IpAddr::from([198, 51, 100, 2])).expect("another address");
+}
+
+/// The grant `sessions` of the ensure tests: sessions of `guest`, and new users of `guest`.
+fn guest_grant() -> SessionsGrant {
+    SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None }
+}
+
+/// One call of `ensure`: the package, the grant, the proof as (package, email), the email and the name.
+struct EnsureCall {
+    package: &'static str,
+    grant: SessionsGrant,
+    proof: Option<(&'static str, String)>,
+    email: String,
+    name: Option<String>,
+    ip: std::net::IpAddr,
+}
+
+impl EnsureCall {
+    /// A call of `demo` with the guest grant and a proof of `email` by `demo`.
+    fn proved(email: &str) -> EnsureCall {
+        let proof = ferrobase_auth::names::email(email).expect("an email");
+        EnsureCall {
+            package: "demo",
+            grant: guest_grant(),
+            proof: Some(("demo", proof)),
+            email: email.to_string(),
+            name: None,
+            ip: std::net::IpAddr::from([192, 0, 2, 1]),
+        }
+    }
+
+    /// [`ferrobase_auth::service::Auth::package_ensure`] of this call, on the current thread.
+    fn run(&self, auth: &ferrobase_auth::Auth) -> AuthResult<Ensured> {
+        let package = PackageName::parse(self.package).expect("a package name");
+        let proof_package = self.proof.as_ref().map(|(name, _)| PackageName::parse(name).expect("a package name"));
+        let proof = match (&self.proof, &proof_package) {
+            (Some((_, email)), Some(package)) => Some(ProvedEmail { package, email }),
+            _ => None,
+        };
+        let args = EnsureArgs { package: &package, grant: &self.grant, proof, email: &self.email, name: self.name.as_deref(), ip: self.ip };
+        auth.package_ensure(args)
+    }
+
+    /// This call on a blocking thread.
+    async fn on(self, auth: &TestAuth) -> AuthResult<Ensured> {
+        let service = auth.auth().clone();
+        ferrobase_spawn::spawn_blocking(move || self.run(&service)).await.expect("the call ends")
+    }
+}
+
+/// The ids of the users that are not deleted with the email `email`.
+fn ids_of_email(auth: &TestAuth, email: &str) -> BTreeSet<String> {
+    let email = email.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            let mut statement = conn.prepare("SELECT id FROM users WHERE email = ?1 AND deleted = 0")?;
+            statement.query_map([&email], |row| row.get(0))?.collect()
+        })
+        .expect("the users")
+}
+
+/// The `user.created` events, as (user, actor, detail).
+fn created_events(auth: &TestAuth) -> Vec<(Option<String>, Option<String>, Value)> {
+    auth.events().into_iter().filter(|event| event.event == "user.created").map(|event| (event.user, event.actor, event.detail)).collect()
+}
+
+/// Two threads that call `ensure` for one email at once make one user: both answers have its id, and one of them has
+/// `created` true (the unique index of `_credentials.email`; the loser reads the winner).
+#[tokio::test]
+async fn ensure_creates_once() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let calls = (0..2).map(|_| {
+        let (service, barrier) = (auth.auth().clone(), barrier.clone());
+        ferrobase_spawn::spawn_blocking(move || {
+            barrier.wait();
+            EnsureCall::proved("ann@example.com").run(&service)
+        })
+    });
+    let mut answers = Vec::new();
+    for call in calls.collect::<Vec<_>>() {
+        answers.push(call.await.expect("the call ends").expect("an answer"));
+    }
+    let ids = ids_of_email(&auth, "ann@example.com");
+    assert_eq!(ids.len(), 1, "one user: {ids:?}");
+    let created: BTreeSet<bool> = answers.iter().map(|answer| answer.created).collect();
+    assert_eq!(created, BTreeSet::from([true, false]), "{answers:?}");
+    let answered: BTreeSet<String> = answers.iter().map(|answer| answer.id.clone()).collect();
+    assert_eq!(answered, ids, "both answers have the one id");
+    assert_eq!(created_events(&auth).len(), 1, "one event");
+}
+
+/// A new user of `ensure` has the role of `create`, a verified email, the local part as its name, a `_credentials` row
+/// with the email, no password and the mark `package_made_at`; it is active (R41 is `conflict`); one event
+/// `user.created` with the actor `package:demo`. A given name is kept.
+#[tokio::test]
+async fn ensure_makes_an_active_guest() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let made = EnsureCall::proved("Ann@Example.com").on(&auth).await.expect("a new user");
+    assert!(made.created);
+    assert_eq!((made.role.as_str(), made.name.as_str(), made.email.as_str()), ("guest", "ann", "ann@example.com"));
+    assert_eq!(
+        made.answer(),
+        json!({"user": {"id": made.id, "role": "guest", "name": "ann", "email": "ann@example.com"}, "created": true})
+    );
+    let id = made.id.clone();
+    let (verified, email, password, password_at, mark): (bool, Option<String>, Option<String>, i64, Option<i64>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT u.email_verified, c.email, c.password, c.password_at, c.package_made_at \
+                 FROM users u JOIN _credentials c ON c.user = u.id WHERE u.id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+        })
+        .expect("the rows");
+    assert!(verified, "email_verified");
+    assert_eq!((email.as_deref(), password, password_at), (Some("ann@example.com"), None, 0));
+    assert!(mark.is_some(), "the mark package_made_at");
+    assert_eq!(
+        created_events(&auth),
+        [(Some(made.id.clone()), Some("package:demo".to_string()), json!({"package": "demo", "email": "ann@example.com"}))]
+    );
+    let manager = auth.make_user("admin").await;
+    let token = auth.sign_in(&manager).await.access_token;
+    let again = auth.http().with_bearer(&token).post(&format!("/api/auth/admin/users/{}/invite", made.id), &json!({})).await;
+    assert_eq!((again.status, code(&again).as_str()), (409, "conflict"), "the user is active: {again:?}");
+    let named = EnsureCall { name: Some("Bea B".to_string()), ..EnsureCall::proved("bea@example.com") };
+    assert_eq!(named.on(&auth).await.expect("a named user").name, "Bea B");
+}
+
+/// The values of the user `id` that `ensure` must not change, and its credential.
+fn user_state(auth: &TestAuth, id: &str) -> String {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT u.name, u.email, u.role, u.email_verified, u.disabled, u.superuser, u.demo_package, \
+                 c.email, c.password, c.password_at, c.package_made_at FROM users u JOIN _credentials c ON c.user = u.id WHERE u.id = ?1",
+                [&id],
+                |row| (0..11).map(|index| row.get_ref(index).map(|value| format!("{value:?}"))).collect::<Result<Vec<_>, _>>(),
+            )
+        })
+        .expect("the rows")
+        .join("|")
+}
+
+/// Q4: `ensure` of the email of an existing member answers that member as it is (its role, `created` false) and
+/// changes nothing, also its `email_verified` 0; it writes no event.
+#[tokio::test]
+async fn ensure_changes_no_existing_user() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let member = auth.make_user("member").await;
+    let id = member.id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET email_verified = 0 WHERE id = ?1", [&id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("email_verified 0");
+    let before = user_state(&auth, &member.id);
+    let found = EnsureCall::proved(&member.email).on(&auth).await.expect("the member");
+    assert_eq!((found.id.as_str(), found.role.as_str(), found.created), (member.id.as_str(), "member", false));
+    assert_eq!(user_state(&auth, &member.id), before, "the row is unchanged");
+    assert!(created_events(&auth).is_empty(), "no event");
+}
+
+/// The refusals of `ensure`, in order: a grant with no `create` and a bad name (`invalid_request`) and a bad email
+/// (`invalid_email`) before the proof; no proof, a proof of another email and a proof of package `other`
+/// (`proof_required`); a grant whose roles break the bounds of now (`invalid_target`); then class K by the address (30
+/// in 15 minutes; a refusal before it does not count). No refusal writes a user.
+#[tokio::test]
+async fn ensure_refusals_in_order() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let held = &auth;
+    let refused = move |call: EnsureCall| async move { call.on(held).await.expect_err("refused") };
+    let good = || EnsureCall::proved("ann@example.com");
+    let no_create = EnsureCall { grant: SessionsGrant { create: None, ..guest_grant() }, proof: None, ..good() };
+    assert_eq!(refused(no_create).await.code, "invalid_request", "no create role, before the proof");
+    let long_name = EnsureCall { name: Some("n".repeat(201)), proof: None, ..good() };
+    assert_eq!(refused(long_name).await.code, "invalid_request", "a name of 201 bytes, before the proof");
+    let bad_email = EnsureCall { email: "not an email".to_string(), proof: None, ..good() };
+    assert_eq!(refused(bad_email).await.code, "invalid_email", "before the proof");
+    let no_proof = refused(EnsureCall { proof: None, ..good() }).await;
+    assert_eq!((no_proof.code, no_proof.status), ("proof_required", 403));
+    let other_email = EnsureCall { proof: Some(("demo", "bea@example.com".to_string())), ..good() };
+    assert_eq!(refused(other_email).await.code, "proof_required", "a proof of another email");
+    let other_package = EnsureCall { proof: Some(("other", "ann@example.com".to_string())), ..good() };
+    assert_eq!(refused(other_package).await.code, "proof_required", "a proof of another package");
+    let admin = SessionsGrant { start: vec!["admin".to_string()], create: Some("admin".to_string()), demo: None };
+    let manager = refused(EnsureCall { grant: admin, ..good() }).await;
+    assert_eq!((manager.code, manager.status), ("invalid_target", 422), "admin is a manager role: {}", manager.message);
+    assert!(ids_of_email(&auth, "ann@example.com").is_empty(), "no refusal wrote a user");
+    // Class K by the address: the refusals above did not count, so 30 calls pass and the 31st is `rate_limited`.
+    let member = auth.make_user("member").await;
+    for n in 0..30 {
+        EnsureCall::proved(&member.email).on(&auth).await.unwrap_or_else(|error| panic!("call {n}: {error:?}"));
+    }
+    let limited = refused(EnsureCall::proved(&member.email)).await;
+    assert_eq!((limited.code, limited.status), ("rate_limited", 429));
+    let other = EnsureCall { ip: std::net::IpAddr::from([192, 0, 2, 2]), ..EnsureCall::proved(&member.email) };
+    assert!(other.on(&auth).await.is_ok(), "another address passes");
+}
+
+/// A `_credentials` row with the email and no user (data written outside the runtime): the insert loses on the unique
+/// index, the new read finds no user, and the answer is `conflict` with nothing written.
+#[tokio::test]
+async fn ensure_of_a_taken_sign_in_name_is_conflict() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let ghost = ferrobase_data::test_id("ghost");
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _credentials (user, email, password_at) VALUES (?1, 'taken@example.test', 1)", [&ghost])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a row written outside the runtime");
+    let refused = EnsureCall::proved("taken@example.test").on(&auth).await.expect_err("a taken sign-in name");
+    assert_eq!((refused.code, refused.status), ("conflict", 409), "{}", refused.message);
+    assert!(ids_of_email(&auth, "taken@example.test").is_empty(), "no user row");
+    assert!(created_events(&auth).is_empty(), "no event");
 }

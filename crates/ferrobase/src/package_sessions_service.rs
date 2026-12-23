@@ -4,13 +4,15 @@
 //! An email-proof code gets the auth normal form of its email (`invalid_email` otherwise) and the class K counts of auth
 //! before the pool makes it; the pool then stores it and this service mails it with the app mail (`mail.sendsPerMinute`
 //! applies). A redeem in a route call checks class T of the client address first, and a wrong code of an email-proof code
-//! counts there. `ensure` and `start` come in later tasks; until then they are `unavailable_here`.
+//! counts there. `ensure` hands the request to the auth service on a blocking thread, with the proof of the call. `start`
+//! comes in a later task; until then it is `unavailable_here`.
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::package_sessions::{EnsureArgs, ProvedEmail};
 use ferrobase_auth::sessions::Which;
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_auth::{Actor, Auth, AuthError};
@@ -36,12 +38,13 @@ impl PackageSessionsService {
     }
 
     fn auth(&self) -> Result<Arc<Auth>, SessionsRefusal> {
-        self.auth.upgrade().ok_or_else(|| SessionsRefusal {
-            code: "server_busy",
-            status: 503,
-            message: "the server is stopping".to_string(),
-        })
+        self.auth.upgrade().ok_or_else(stopping)
     }
+}
+
+/// The refusal while the server stops: the auth service is gone.
+fn stopping() -> SessionsRefusal {
+    SessionsRefusal { code: "server_busy", status: 503, message: "the server is stopping".to_string() }
 }
 
 /// The refusal of an auth error. A fault of the server (a status of 500 or more but `server_busy` and `read_only`) gets a
@@ -91,8 +94,35 @@ impl AppSessions for PackageSessionsService {
         })
     }
 
-    fn ensure(&self, _request: EnsureRequest) -> SessionsFuture {
-        not_yet("ctx.auth.users.ensure")
+    fn ensure(&self, request: EnsureRequest) -> SessionsFuture {
+        let auth = self.auth.clone();
+        Box::pin(async move {
+            let Some(grant) = request.grant.clone() else {
+                let message = format!("ctx.auth.users.ensure needs the capability sessions of the package {}", request.package);
+                return Err(SessionsRefusal { code: "capability_missing", status: 403, message });
+            };
+            let auth = auth.upgrade().ok_or_else(stopping)?;
+            let ensured = ferrobase_log::spawn_blocking(move || {
+                let proof = request.proof.as_ref().map(|proof| ProvedEmail { package: &proof.package, email: &proof.email });
+                auth.package_ensure(EnsureArgs {
+                    package: &request.package,
+                    grant: &grant,
+                    proof,
+                    email: &request.email,
+                    name: request.name.as_deref(),
+                    ip: request.client.ip,
+                })
+            })
+            .await;
+            match ensured {
+                Ok(Ok(ensured)) => Ok(ensured.answer()),
+                Ok(Err(error)) => Err(refusal_of(error)),
+                Err(error) => {
+                    tracing::error!(%error, "an ensure of server code did not run");
+                    Err(SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() })
+                }
+            }
+        })
     }
 
     fn start(&self, _request: StartRequest) -> SessionsFuture {

@@ -15,6 +15,8 @@ use ferrobase_data::PackageName;
 use ferrobase_data::grants::SessionsGrant;
 use zeroize::Zeroizing;
 
+use crate::side::{SideContext, Taken, error_message, unavailable_here};
+
 /// The client of a route request, as the HTTP side read it (Rust, never the text of a request).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteClient {
@@ -145,7 +147,6 @@ impl ProofSlot {
     }
 
     /// The proof of the attempt, if any.
-    #[cfg_attr(not(any(test, feature = "test-support")), expect(dead_code, reason = "the side kinds of Tasks 7 and 8 read it"))]
     pub(crate) fn get(&self) -> Option<EmailProof> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -301,6 +302,67 @@ pub(crate) fn mail_problem(mail: &CodeMail) -> Option<&'static str> {
         return Some("the html of the mail must hold {code} one time, in at most 1 MiB");
     }
     None
+}
+
+/// The work that answers a side request of the service: the answer text.
+pub(crate) type SideWork = Pin<Box<dyn Future<Output = String> + Send>>;
+
+/// The names that a request of `auth.users.ensure` may have.
+const ENSURE_NAMES: [&str; 4] = ["op", "h", "email", "name"];
+
+/// The text field `field` of an ensure request: `None` when absent or null.
+fn ensure_text(json: &serde_json::Map<String, serde_json::Value>, field: &str) -> Result<Option<String>, String> {
+    match json.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(error_message("invalid_request", &format!("ctx.auth.users.ensure: {field} must be a string"))),
+    }
+}
+
+/// The checks of `ctx.auth.users.ensure` (side kind `auth.users.ensure`) that need no service, in order: a route call
+/// that is not a listener call or a seed (`unavailable_here`; the side requests refuse a transaction and a hook before
+/// this), a sessions service (`unavailable_here`), the grant `sessions` of the package of the call
+/// (`capability_missing`), and the names and types of the request (`invalid_request`). The package, the client, the grant
+/// and the email proof come from the call, never from the text of the request. The service checks the rest.
+pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) -> Result<SideWork, String> {
+    let name = "ctx.auth.users.ensure";
+    let route = context.route.as_ref().filter(|_| context.listener.is_none() && context.seed.is_none());
+    let Some((route, http)) = route.and_then(|route| route.http.as_ref().map(|http| (route, http))) else {
+        return Err(unavailable_here(format!("{name} works only in a route call")));
+    };
+    let Some(service) = context.sessions.clone() else {
+        return Err(unavailable_here(format!("{name} needs a server")));
+    };
+    let Some(package) = context.fetch.package.clone() else {
+        return Err(unavailable_here(format!("{name} works only in the call of a package")));
+    };
+    let Some(grant) = context.fetch.grants.sessions.clone() else {
+        return Err(error_message("capability_missing", &format!("{name} needs the capability sessions of the package {package}")));
+    };
+    let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+        return Err(error_message("invalid_request", &format!("a request of {name} is a JSON object")));
+    };
+    if let Some(field) = json.keys().find(|field| !ENSURE_NAMES.contains(&field.as_str())) {
+        let cut: String = field.chars().take(64).collect();
+        return Err(error_message("invalid_request", &format!("{cut} is not an option of {name}")));
+    }
+    let Some(email) = ensure_text(&json, "email")? else {
+        return Err(error_message("invalid_request", &format!("{name}: email must be a string")));
+    };
+    let user_name = ensure_text(&json, "name")?;
+    let permit = taken.ok_or_else(|| {
+        error_message("limit_exceeded", &format!("a call has too many requests in flight: wait for one to end before {name}"))
+    })?;
+    let request =
+        EnsureRequest { package, client: http.client().clone(), grant: Some(grant), proof: route.proof.get(), email, name: user_name };
+    let work = service.ensure(request);
+    Ok(Box::pin(async move {
+        let _held = permit;
+        match work.await {
+            Ok(answer) => answer.to_string(),
+            Err(refusal) => error_message(refusal.code, &refusal.message),
+        }
+    }))
 }
 
 #[cfg(test)]

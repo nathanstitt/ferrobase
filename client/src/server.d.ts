@@ -418,6 +418,27 @@ declare module 'ferrobase:server' {
          * that has no caller, or a server with no auth service).
          */
         events(filter?: EventFilter): Promise<EventPage>
+        /** The users of the package (the capability `sessions`). */
+        readonly users: {
+            /**
+             * The user of `email`, or a new one. The route call must first redeem an email-proof code of this package for
+             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. A user that is found (not deleted) comes
+             * back as it is, with no change, and `created` is false. A new user gets the role `create` of the capability
+             * `sessions`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
+             * the seat check of the app (`hooks.beforeSeat`) sees the actor `package`. The event is `user.created`.
+             *
+             * It works only in a route call, outside a transaction (else `unavailable_here`). Other codes:
+             * `capability_missing` (no capability `sessions`), `invalid_request` (a capability with no `create` role, a bad
+             * name, an unknown option), `invalid_email`, `invalid_target` (the roles of the capability break the role bounds
+             * of the settings now), `rate_limited` (class K of the client address), `seat_refused` (402, the message of the
+             * app) and `conflict` (the email is taken outside the users of the server). Options that are not a plain object,
+             * and an `email` or a `name` that is not a string, throw a `TypeError` (no code).
+             */
+            ensure(options: { readonly email: string; readonly name?: string }): Promise<{
+                user: { id: string; role: string; name: string; email: string }
+                created: boolean
+            }>
+        }
     }
 
     /**

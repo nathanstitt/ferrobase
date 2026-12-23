@@ -2,7 +2,7 @@
 // or with the code and the message of the throw.
 // `__test` is the object of the test build of the engine; the server code of a release build has no such global.
 // This file is built, not type-checked: the fixture has no `package.json`.
-import { codes, routes } from 'ferrobase:server'
+import { codes, routes, rpc } from 'ferrobase:server'
 
 declare const __test: {
     proof(): Promise<{ package: string; email: string } | null>
@@ -34,3 +34,30 @@ routes.post('/redeem', async (request) => {
 
 // The proof of a call that redeems nothing.
 routes.get('/proof', async () => answer(() => __test.proof()), { public: true })
+
+// A redeem, then `ctx.auth.users.ensure` of `email` in the same call.
+routes.post('/ensure-after-redeem', async (request, ctx) => {
+    const { id, code, email } = await request.json()
+    return answer(async () => {
+        await codes.redeem({ id, code, purpose: 'signin' })
+        return await ctx.auth.users.ensure({ email })
+    })
+}, { public: true })
+
+// A redeem, then `ctx.auth.users.ensure` inside a transaction of `ctx.admin.db`.
+routes.post('/ensure-in-transaction', async (request, ctx) => {
+    const { id, code, email } = await request.json()
+    return answer(async () => {
+        await codes.redeem({ id, code, purpose: 'signin' })
+        return await ctx.admin.db.transaction(async () => ctx.auth.users.ensure({ email }))
+    })
+}, { public: true })
+
+// `ctx.auth.users.ensure` in an rpc call: the code of the throw, or the answer.
+rpc.define('demo.ensure', async (args: { email: string }, ctx) => {
+    try {
+        return { ok: await ctx.auth.users.ensure({ email: args.email }) }
+    } catch (error) {
+        return { code: (error as { code?: string }).code }
+    }
+})

@@ -58,6 +58,7 @@ export type AuthEventName =
     | 'mail.failed'
     | 'mail.dropped'
     | 'session.package_start'
+    | 'user.created'
     | 'user.demo_set'
     | 'user.demo_cleared'
 

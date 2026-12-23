@@ -643,6 +643,25 @@ async fn scripted_run() -> (TestAuth, Seen) {
     // The demo marker of the package (user.demo_set, user.demo_cleared), set and cleared with the CLI op.
     seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": "demo"})).await;
     seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": null})).await;
+    // A user that the route of a package makes for a proved email (user.created).
+    let service = auth.auth().clone();
+    let ensured = ferrobase_spawn::spawn_blocking(move || {
+        let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+        let grant = ferrobase_data::grants::SessionsGrant { start: vec!["member".into()], create: Some("member".into()), demo: None };
+        let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
+            package: &package,
+            grant: &grant,
+            proof,
+            email: "made@example.test",
+            name: None,
+            ip,
+        })
+    })
+    .await
+    .expect("the call ends");
+    assert!(ensured.is_ok_and(|ensured| ensured.created), "a user made by a package");
 
     // A provider with a stored client secret (provider.changed), a link (identity.linked), its removal
     // (identity.unlinked), and the removal of the provider (provider.removed).

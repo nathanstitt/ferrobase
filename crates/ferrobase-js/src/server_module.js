@@ -951,9 +951,45 @@ async function authEvents(P, filter) {
     return { events: answer.events, next: answer.next }
 }
 
+// `ctx.auth.users.ensure({ email, name? })` (the package-sessions design, R12): the side request `auth.users.ensure`.
+// Rust serves it only in a route call, outside a transaction, with the grant `sessions` of the package and the email
+// proof of the call: the package, the grant and the proof come from the call, never from this request. This half checks
+// that the options are a plain object of `email` and `name` with string values; Rust checks them again.
+const ENSURE_OPTIONS = ObjectFreeze(['email', 'name'])
+
+function isEnsureOption(key) {
+    for (let i = 0; i < ENSURE_OPTIONS.length; i++) if (ENSURE_OPTIONS[i] === key) return true
+    return false
+}
+
+async function authEnsure(P, options) {
+    const name = 'ctx.auth.users.ensure'
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isEnsureOption(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not an option of ${name}`)
+        }
+    }
+    const fields = {}
+    const email = ownOption(name, options, 'email')
+    if (typeof email !== 'string') throw typeError(name, 'email must be a string')
+    defineValue(fields, 'email', email)
+    const userName = ownOption(name, options, 'name')
+    if (userName !== undefined && userName !== null) {
+        if (typeof userName !== 'string') throw typeError(name, 'name must be a string')
+        defineValue(fields, 'name', userName)
+    }
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.users.ensure', newSideHandle(), fields))
+    const user = answer.user
+    return { user: { id: user.id, role: user.role, name: user.name, email: user.email }, created: answer.created }
+}
+
 /** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the audit log (ruling 7). */
 function authOf(P) {
-    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+    const users = ObjectFreeze({ __proto__: null, ensure: (options) => authEnsure(P, options) })
+    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter), users })
 }
 
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */

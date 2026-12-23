@@ -73,6 +73,9 @@ pub(crate) enum SideKind {
     /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
     /// call. Served only in a route call with a caller and in a call of `rpc.define`.
     AuthEvents,
+    /// `ctx.auth.users.ensure` (the package-sessions design, R12): the user of an email that the call proved, or a new
+    /// one. Served only in a route call, outside a transaction.
+    AuthUsersEnsure,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -125,6 +128,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "listener.authenticate" => Some(SideKind::ListenerAuthenticate),
         "listener.frame" => Some(SideKind::ListenerFrame),
         "auth.events" => Some(SideKind::AuthEvents),
+        "auth.users.ensure" => Some(SideKind::AuthUsersEnsure),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -167,6 +171,7 @@ impl SideKind {
             SideKind::ListenerAuthenticate => "listener.authenticate",
             SideKind::ListenerFrame => "listener.frame",
             SideKind::AuthEvents => "auth.events",
+            SideKind::AuthUsersEnsure => "auth.users.ensure",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -203,6 +208,7 @@ impl SideKind {
                 | SideKind::ListenerAuthenticate
                 | SideKind::ListenerFrame
                 | SideKind::AuthEvents
+                | SideKind::AuthUsersEnsure
         )
     }
 
@@ -210,13 +216,14 @@ impl SideKind {
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
     /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
-    /// park an unbounded number of reads on the blocking pool.
+    /// park an unbounded number of reads on the blocking pool; so does an ensure.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
             self,
             SideKind::Fetch
                 | SideKind::MailSend
                 | SideKind::AuthEvents
+                | SideKind::AuthUsersEnsure
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -256,6 +263,8 @@ impl SideKind {
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
+            // An ensure writes through the single writer, which an open transaction of the call holds (R11).
+            SideKind::AuthUsersEnsure => true,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing | SideKind::TestProof => false,
         }
@@ -562,7 +571,6 @@ pub(crate) struct SideContext {
     /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
     /// The sessions service of `ctx.auth` (the package-sessions design); `None` when none is attached to the pool.
-    #[expect(dead_code, reason = "the side kinds of Tasks 7 and 8 read it")]
     pub(crate) sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
 }
 
@@ -653,6 +661,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthUsersEnsure) => match crate::package_sessions::prepare_ensure(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },

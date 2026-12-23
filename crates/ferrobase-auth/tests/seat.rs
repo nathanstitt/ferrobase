@@ -13,9 +13,11 @@ use std::{
 
 use ferrobase_auth::{
     ops::{SeedDemoUser, SeedUserValues, UserCreate, seed_demo_user_create, seed_user_reset, user_create_as},
+    package_sessions::{EnsureArgs, ProvedEmail},
     service::Actor,
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
 };
+use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{HookError, SeatActor, SeatInput, SeatKind, SeatScript, UserId, test_id};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -325,6 +327,36 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
     assert!(!disabled(&auth, &seeded.id));
     let once = [(SeatKind::Seed, SeatActor::System), (SeatKind::Enable, SeatActor::System)];
     assert_eq!(kinds_and_actors(&script), [once.clone(), once].concat());
+}
+
+/// `ctx.auth.users.ensure` (the package-sessions plan, Task 7; ruling 7 of the seat refusal): the insert of a new user
+/// gives the kind `create` and the package as the actor. A refusal is `seat_refused` (402) with the app's message and
+/// writes nothing; with a free seat the user is made.
+#[tokio::test]
+async fn an_ensure_is_checked_with_the_package_actor() {
+    let auth = TestAuth::start(tinycld()).await;
+    let (script, refuse) = switch();
+    auth.database().attach_seat_code(script.source());
+    let ensure = || {
+        let service = auth.auth().clone();
+        ferrobase_spawn::spawn_blocking(move || {
+            let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+            let grant = SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None };
+            let proof = Some(ProvedEmail { package: &package, email: "ann@example.com" });
+            let ip = std::net::IpAddr::from([192, 0, 2, 1]);
+            service.package_ensure(EnsureArgs { package: &package, grant: &grant, proof, email: "ann@example.com", name: None, ip })
+        })
+    };
+    let before = snapshot(&auth);
+    let error = ensure().await.expect("the call ends").expect_err("refused");
+    assert_eq!((error.code, error.status, error.message.as_str()), ("seat_refused", 402, PLAN_FULL));
+    assert_eq!(snapshot(&auth), before, "a refused ensure writes nothing");
+    refuse.store(false, Ordering::SeqCst);
+    let made = ensure().await.expect("the call ends").expect("a free seat");
+    assert!(made.created);
+    let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+    let once = (SeatKind::Create, SeatActor::Package(package));
+    assert_eq!(kinds_and_actors(&script), [once.clone(), once]);
 }
 
 /// A seed demo user with no password (the package-sessions plan, Task 5; ruling 7 of the seat refusal): the insert gives

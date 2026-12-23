@@ -494,6 +494,7 @@ const DESIGN_TABLE: &[(&str, &[&str])] = &[
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
     ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// No kind of a superuser-only prefix is listed, nor `user.superuser_changed`; each listed kind is in `EVENTS`, once;
@@ -898,6 +899,25 @@ async fn manager_payloads_hold_no_secret() {
     // session.package_start: the route of a package starts a session of x (the package-sessions design).
     let package = auth.package_session(&x, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
     secrets.of(&serde_json::to_value(&package).expect("the answer as JSON"));
+    // user.created: `ctx.auth.users.ensure` of a package makes a guest for a proved email.
+    let service = auth.auth().clone();
+    let ensured = ferrobase_spawn::spawn_blocking(move || {
+        let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+        let grant = ferrobase_data::grants::SessionsGrant { start: vec!["guest".into()], create: Some("guest".into()), demo: None };
+        let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
+            package: &package,
+            grant: &grant,
+            proof,
+            email: "made@example.test",
+            name: None,
+            ip,
+        })
+    })
+    .await
+    .expect("the call ends");
+    assert!(ensured.is_ok_and(|ensured| ensured.created), "a user made by a package");
 
     // mfa.enabled: an enrolment in a session.
     let signed = auth.sign_in(&x).await;
