@@ -5,7 +5,9 @@
 //! (`crate::react_compiler`; not on a module that the build reads as Flow), as in the web build. Then
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
-//! run-time path for most core components), then strips Flow types from React Native's source, then
+//! run-time path for most core components), then strips Flow types (from React Native's source, a
+//! file with a `@flow` comment, and a script of `node_modules` whose Flow parse finds Flow types; a
+//! plain script of `node_modules` instead loses its class fields with no value, as under Metro's Babel), then
 //! runs the Reanimated worklets transform (only when the app has `react-native-worklets`; on app code and
 //! on each package that ships worklets, not on React, React Native or a Flow spec), and in the final
 //! chunk (`render_chunk`) it lowers async functions and generators, because Hermes has no async
@@ -1476,7 +1478,8 @@ fn needs_worklets(id: &str, code: &str, is_spec: bool, flow: bool) -> bool {
 /// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip, then the
 /// worklets transform (with the plugin version). A Flow spec gets the codegen and the strip in one
 /// pass (`swc::codegen_and_strip_flow`) and no worklets transform. After the strip, the worklets step reads
-/// a `.js` Flow file as ES and JSX: no types are left. `file` is the module as the app shows it.
+/// a `.js` Flow file as ES and JSX: no types are left. `flow` is the decision of [`reads_as_flow`], which also takes a
+/// script of `node_modules` with no `@flow` comment whose Flow parse finds Flow. `file` is the module as the app shows it.
 pub(crate) fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
     match (is_spec, flow, worklets) {
         (true, true, _) => swc::codegen_and_strip_flow(file, code),
