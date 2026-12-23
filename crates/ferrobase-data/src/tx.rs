@@ -259,9 +259,12 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let now = self.w.clock.now_ms();
         match crate::kv::apply_on(self.w.conn, op, now) {
             Ok(answer) => {
-                // A set that did not set and a delete that found no live row changed nothing: they are no change of the
-                // transaction.
-                if matches!(answer, crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true)) {
+                // A set that did not set, a delete that found no live row and a limit hit that was refused changed nothing:
+                // they are no change of the transaction. A limit hit that counted is a change, so the transaction commits it.
+                if matches!(
+                    answer,
+                    crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true) | crate::kv::KvAnswer::Limit { allowed: true, .. }
+                ) {
                     self.w.batch.kv_written += 1;
                 }
                 TxReply::Kv(answer)

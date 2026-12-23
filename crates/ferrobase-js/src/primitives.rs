@@ -1723,6 +1723,9 @@ fn kv_answer(answer: &KvAnswer) -> Value {
         KvAnswer::Set(done) => json!({ "set": done }),
         KvAnswer::Deleted(done) => json!({ "deleted": done }),
         KvAnswer::Keys { rows, more } => json!({ "keys": rows, "more": more }),
+        KvAnswer::Limit { allowed, remaining, retry_after_ms } => {
+            json!({ "limit": { "allowed": allowed, "remaining": remaining, "retryAfterMs": retry_after_ms } })
+        }
     }
 }
 
