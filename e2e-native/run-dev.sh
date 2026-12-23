@@ -80,6 +80,8 @@ source "$HERE/lib/fixture.sh"
 source "$HERE/lib/record.sh"
 # shellcheck source=lib/dev-port.sh
 source "$HERE/lib/dev-port.sh"
+# shellcheck source=lib/second-client.sh
+source "$HERE/lib/second-client.sh"
 
 # A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
 # this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
@@ -617,7 +619,7 @@ flow_server() {
     maestro dev-server.yaml reloaded
     local url
     url=$(jq -r '.url' <<< "$READY_LINE")
-    if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
+    if second_client "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
         record ok "server: a second client wrote a note: $(cat "$D/second.json")"
     else
         record FAIL "server: the second client failed: $(cat "$D/second.json")"
