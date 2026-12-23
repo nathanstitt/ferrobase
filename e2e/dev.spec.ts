@@ -24,7 +24,7 @@ const BROKEN_LINE = '    const [count, setCount] = useState(0'
 let server: DevServer
 
 test.beforeAll(async () => {
-    server = await startDev(base + 10, [])
+    server = await startDev('fixture-dev', base + 10, [])
 })
 
 test.afterAll(async () => {
@@ -40,7 +40,7 @@ test.afterEach(async () => {
 })
 
 async function startOwn(port: number, flags: string[], change?: (app: string) => void): Promise<DevServer> {
-    const own = await startDev(port, flags, change)
+    const own = await startDev('fixture-dev', port, flags, change)
     ownServers.push(own)
     return own
 }
