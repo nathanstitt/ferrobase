@@ -813,10 +813,10 @@ async fn a_second_failure_after_the_fix_shows_in_logbox() {
 #[tokio::test]
 async fn reload_goes_to_message_only_when_the_platform_has_no_dev_socket() {
     let mut h = native().await;
-    // iOS runs its JavaScript: a dev socket, and its `/message`. Android shows a red screen: `/message` only.
+    // iOS runs its JavaScript: a dev socket, and its `/message`. Android has `/message` only (no bundle request is in its
+    // start: an app whose good bundle did not say `hello` gets no reload by `/message`, G81).
     let (mut phone, _, _) = h.phone("ios").await;
     let ios_message = h.stock_socket("/message?role=ios").await;
-    assert_eq!(h.get_with(&format!("/index.bundle?platform=android&app={APP_ID}"), None).await.status(), StatusCode::OK);
     let android = h.stock_socket(&android_message(APP_ID)).await;
     // Another app on the same emulator (fact N1) and a socket whose query names no platform.
     let other_app = h.stock_socket(&android_message("org.other.app")).await;
@@ -877,6 +877,67 @@ async fn a_starting_android_app_gets_no_reload_by_message() {
 #[tokio::test]
 async fn a_starting_ios_app_gets_no_reload_by_message() {
     a_started_app_gets_no_reload_by_message(Platform::Ios, "/message?role=ios").await;
+}
+
+/// The answer of the router of `h` to a GET of `path`, from a copy of the router: the caller can read the events of
+/// `h` while the request waits.
+fn get_on_copy(h: &Harness, path: &str) -> impl Future<Output = Response> + use<> {
+    let (router, port) = (h.router.clone(), h.port);
+    let mut request = Request::get(path).body(Body::empty()).unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50_000))));
+    request.headers_mut().insert("host", format!("localhost:{port}").parse().unwrap());
+    async move { tokio::time::timeout(HANG_GUARD, router.oneshot(request)).await.expect("no answer within the hang guard").unwrap() }
+}
+
+/// G81, fix round 1: the bundle request of a start is in flight (it took its build, and its lowering step waits) when
+/// a change task ends with a reload. The app gets no reload by `/message`: it is in its start from its request on.
+#[tokio::test]
+async fn an_app_whose_bundle_request_is_in_flight_gets_no_reload_by_message() {
+    let mut h = Harness::start_native(&[Platform::Android], &[], |_| {}).await;
+    h.web_only = true;
+    let message = h.stock_socket(&android_message(APP_ID)).await;
+    h.stock.until_message_sockets(1).await;
+    let (reached, release) = h.native_hooks.hold_next_bundle(Platform::Android).await;
+    let request = get_on_copy(&h, &format!("/index.bundle?platform=android&dev=true&minify=false&app={APP_ID}"));
+    let during = async {
+        tokio::time::timeout(HANG_GUARD, reached).await.expect("the request was not held").unwrap();
+        h.send_one(new_route(&h));
+        let events = h.engine_events(2).await;
+        assert!(events.iter().all(|event| matches!(event, Event::Built { action: Action::Reload, .. })), "{events:?}");
+        let _ = release.send(());
+    };
+    let (response, ()) = tokio::join!(request, during);
+    assert_eq!(response.status(), StatusCode::OK);
+    let head = head_of(&body(response).await);
+    let (_phone, first) = h.phone_hello(&head, head["build"].as_u64().unwrap()).await;
+    assert_eq!(first["t"], "reload", "the dev socket of the old build got no reload: {first}");
+    assert_eq!(message.close_and_read().await, Vec::<String>::new(), "an app in its start got a reload by /message");
+    h.stop().await;
+}
+
+/// G81, fix round 1: a bundle request that ends with no answer (the binary dropped the connection while the request
+/// waited for a task) ends the start, so the app gets the reload by `/message` (ruling R13).
+#[tokio::test]
+async fn a_dropped_bundle_request_ends_the_start() {
+    let mut h = ios().await;
+    let message = h.stock_socket("/message?role=ios").await;
+    h.stock.until_message_sockets(1).await;
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(new_route(&h));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the task was not held").unwrap();
+    let (response, ticks) = multipart_request(&h).await;
+    let boundary = boundary_of(&response);
+    let mut chunks = Chunks::of(response);
+    let mut read = String::new();
+    // A progress part comes only while the request waits.
+    ticks.send(()).await.unwrap();
+    chunks.until(&mut read, &progress(&boundary)).await;
+    drop(chunks);
+    let _ = release.send(());
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { action: Action::Reload, .. })), "{events:?}");
+    assert_eq!(message.close_and_read().await, [RELOAD_FRAME], "an app with no bundle got no reload");
+    h.stop().await;
 }
 
 /// R13 stays: an app whose dev socket was open and closed (its JavaScript is gone) gets the reload by `/message`.

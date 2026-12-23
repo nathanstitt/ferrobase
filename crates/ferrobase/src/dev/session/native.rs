@@ -41,7 +41,7 @@ use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, JsUpdate, ServerF
 use crate::dev::missing::{self, CaseRule};
 use crate::dev::multipart::{PROGRESS_INTERVAL, boundary, multipart};
 use crate::dev::native::{BundleAnswer, BundleErrorBody, STATUS_BODY, is_bundle_path, is_refused_path, plain, query_platform};
-use crate::dev::native_sockets::StockSockets;
+use crate::dev::native_sockets::{StartMark, StockSockets};
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
 use crate::dev::site::DevSite;
@@ -397,9 +397,12 @@ impl NativeRoutes {
         for pair in query.unwrap_or_default().split('&') {
             if let Some(value) = pair.strip_prefix("app=") {
                 self.stock.bundle_asked(platform, value);
-                app.get_or_insert_with(|| value.to_string());
+                app.get_or_insert(value);
             }
         }
+        // G81: the app is in its start from its request on, also while the request waits for a task. The mark ends the
+        // start when the answer is an error, or when the request ends with no whole answer (the mark is dropped).
+        let mark = Arc::new(self.stock.bundle_requested(platform, app));
         let started = Instant::now();
         let sent: Sent = Arc::default();
         let is_multipart =
@@ -407,13 +410,15 @@ impl NativeRoutes {
         let answer = {
             let routes = self.clone();
             let sent = sent.clone();
-            async move { routes.bundle_answer(&gate, platform, app.as_deref(), &sent).await }
+            let mark = mark.clone();
+            async move { routes.bundle_answer(&gate, platform, &mark, &sent).await }
         };
-        let response = if is_multipart { self.multipart_answer(answer) } else { plain(answer.await) };
+        let response = if is_multipart { self.multipart_answer(answer, mark.clone()) } else { plain(answer.await) };
         let events = self.events.clone();
         let maps = self.maps.clone();
         let authority = headers.get(header::HOST).and_then(|host| host.to_str().ok()).unwrap_or_default().to_string();
         on_body_end(response, move || {
+            mark.sent();
             let taken = sent.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(SentBundle { build, bytes, map }) = taken {
                 if let Some(map) = map {
@@ -427,8 +432,9 @@ impl NativeRoutes {
     }
 
     /// The multipart form of a bundle answer: the boundary, the ticks, and the check that the bundle does not hold the
-    /// boundary (a part that held it would end early for React Native's reader).
-    fn multipart_answer(&self, answer: impl Future<Output = BundleAnswer> + Send + 'static) -> Response {
+    /// boundary (a part that held it would end early for React Native's reader). Each error answer of its own ends the
+    /// start of `mark`, as an error of the build does.
+    fn multipart_answer(&self, answer: impl Future<Output = BundleAnswer> + Send + 'static, mark: Arc<StartMark>) -> Response {
         #[cfg(feature = "test-support")]
         let (test_boundary, test_ticks) = (self.hooks.take_boundary(), self.hooks.take_ticks());
         #[cfg(not(feature = "test-support"))]
@@ -437,14 +443,17 @@ impl NativeRoutes {
             Ok(drawn) => drawn,
             Err(error) => {
                 tracing::error!(%error, "no multipart boundary: the random source failed");
+                mark.failed();
                 return finish(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         };
         let checked = {
             let drawn = drawn.clone();
+            let mark = mark.clone();
             async move {
                 match answer.await {
                     BundleAnswer::Code { head, text } if text.contains(&drawn) || head.contains(&drawn) => {
+                        mark.failed();
                         let body = BundleErrorBody {
                             kind: "bundle_boundary".into(),
                             message: "The bundle text holds the boundary of its answer: load the bundle again".into(),
@@ -462,16 +471,17 @@ impl NativeRoutes {
         };
         made.unwrap_or_else(|error| {
             tracing::error!(%error, "the multipart answer was not made");
+            mark.failed();
             finish(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         })
     }
 
     /// The bundle of the last good build of the engine of `gate`, after the task that runs: the head line of a new
-    /// client, then the lowered text; else the JSON error with 500. The app `app` of the request is in its start after
-    /// a good answer, and not after an error (G81, [`StockSockets::started`]).
-    async fn bundle_answer(&self, gate: &NativeGate, platform: Platform, app: Option<&str>, sent: &Sent) -> BundleAnswer {
+    /// client, then the lowered text; else the JSON error with 500. A good answer gives the start of `mark` its client;
+    /// an error ends the start (G81, [`StockSockets::bundle_requested`]).
+    async fn bundle_answer(&self, gate: &NativeGate, platform: Platform, mark: &StartMark, sent: &Sent) -> BundleAnswer {
         let failed = |errors: &[Diagnostic]| {
-            self.stock.bundle_failed(platform, app);
+            mark.failed();
             BundleAnswer::Error { status: StatusCode::INTERNAL_SERVER_ERROR, body: BundleErrorBody::build_failed(errors, &self.app) }
         };
         // Review 15, item 3: the lock of the engine is held only to take a handle of the engine and its offset. A task
@@ -499,7 +509,7 @@ impl NativeRoutes {
         let head = head_line(&self.session, &numbered, platform, &client, self.secret.expose());
         let bytes = (head.len() + numbered.build_text.len()) as u64;
         *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(SentBundle { build: numbered.build, bytes, map: numbered.map.clone() });
-        self.stock.started(platform, app, &client);
+        mark.served(&client);
         BundleAnswer::Code { head, text: numbered.build_text }
     }
 
