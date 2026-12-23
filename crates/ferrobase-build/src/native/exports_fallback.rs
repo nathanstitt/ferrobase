@@ -75,8 +75,8 @@ impl ExportsFallback {
             ResolveError::NotFound(_) => None,
             _ => return None,
         };
-        let found = self.resolver.resolve(Some(origin), specifier, kind, false).ok()?;
-        let file = Path::new(found.path.as_str()).canonicalize().ok()?;
+        // The package first: for `NotFound` its guard is cheaper than the resolve, and fails for every import of an
+        // absent package (a library's `try { require('optional') }`).
         let package = match named {
             Some(path) => {
                 let dir =
@@ -95,6 +95,8 @@ impl ExportsFallback {
                 dir
             }
         };
+        let found = self.resolver.resolve(Some(origin), specifier, kind, false).ok()?;
+        let file = Path::new(found.path.as_str()).canonicalize().ok()?;
         crate::sources::in_package_source(&package, &file).then_some(found)
     }
 
