@@ -293,3 +293,28 @@ async fn a_commit_of_another_registered_collection_does_not_query_the_sub_again(
     carol.apply_until_commit(&mut held, users).await;
     assert_eq!(server.hub.feed_counts().full_queries, before + 2, "a commit of users queries it in full");
 }
+
+/// Design 4.4: a client `write` of `audit` (insert, update or delete) is refused with `audit_read_only`, also for a
+/// superuser, and the rows stay as they were.
+#[tokio::test]
+async fn a_client_write_of_audit_is_refused() {
+    let server = serve().await;
+    let mut held = Held::default();
+    let mut dave = Client::connect(server.port, &test_id("dave")).await;
+    let snapshot = subscribe(&mut dave, &mut held, "d", &of(SHARED)).await;
+    assert_eq!(rows(&snapshot), [row("create", "s1")]);
+    let id = snapshot["rows"][0]["id"].as_str().expect("the id of the audit row").to_string();
+    let forged = json!({"op": "insert", "collection": AUDIT, "row": {"id": test_id("forged"), "at": 1, "op": "create",
+        "collection": SHARED, "record": test_id("s1"), "actor_kind": "system", "changes": {}}});
+    let update = json!({"op": "update", "collection": AUDIT, "id": id, "set": {"op": "delete"}});
+    let delete = json!({"op": "delete", "collection": AUDIT, "id": id});
+    let mut carol = Client::connect(server.port, &test_id("carol")).await;
+    for (who, client) in [("carol", &mut carol), ("dave", &mut dave)] {
+        for ops in [&forged, &update, &delete] {
+            let result = client.write("w", json!([ops])).await;
+            let answer = (result["ok"].as_bool(), result["error"]["code"].as_str());
+            assert_eq!(answer, (Some(false), Some("audit_read_only")), "{who}: {result}");
+        }
+    }
+    assert_eq!(rows(&subscribe(&mut carol, &mut held, "c", &of(SHARED)).await), [row("create", "s1")]);
+}

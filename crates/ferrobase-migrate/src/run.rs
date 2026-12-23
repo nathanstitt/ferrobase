@@ -577,6 +577,20 @@ pub enum RunError {
         /// The name of the object.
         object: String,
     },
+    /// A package's migration made or changed a trigger whose SQL names `audit` (design 4.4 of the audit log, plan risk R7):
+    /// only the core writes the audit log.
+    #[error(
+        "migration_audit_trigger: the migration {} makes the trigger {trigger}, whose SQL names audit; only the core writes the audit log, so a package trigger may not use the name audit (also not for a column)",
+        file_path(.package, .file)
+    )]
+    AuditTrigger {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the trigger.
+        trigger: String,
+    },
     /// A file step that does not fit the package of its file or the tables after the SQL of its section.
     #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
     FileStep {
@@ -760,6 +774,7 @@ impl RunError {
             RunError::ObjectNotOwned { .. } => "object_not_owned",
             RunError::PrivateTableUndeclared { .. } => "private_table_undeclared",
             RunError::TempObject { .. } => "temp_object",
+            RunError::AuditTrigger { .. } => "audit_trigger",
             RunError::FileStep { .. } => "file_step",
             RunError::StepShape(_) => "step_shape",
             RunError::CoreShape(_) => "core_shape",
@@ -1265,6 +1280,10 @@ fn first_violation(
         if row.temp && added {
             return Some(RunError::TempObject { package: package.clone(), file: file.to_string(), object: row.name.clone() });
         }
+        // The authorizer of the writer refuses such a trigger's write when it fires; this refuses it at the migration.
+        if row.kind == "trigger" && *change != Change::Removed && row.sql.as_deref().is_some_and(names_audit) {
+            return Some(RunError::AuditTrigger { package: package.clone(), file: file.to_string(), trigger: row.name.clone() });
+        }
         let name = plain_name(&row.name);
         if name.starts_with("sqlite_") {
             continue;
@@ -1307,6 +1326,63 @@ fn first_violation(
         }
     }
     None
+}
+
+/// True when the SQL text `sql` names `audit` (the built-in table of the audit log) as an identifier in any letter case:
+/// a bare word, or one quoted with `"`, `` ` `` or `[]`. Text in a string literal or in a comment does not count. A column
+/// or an alias named `audit` counts too: the check reads words, not the grammar, and refuses rather than misses.
+fn names_audit(sql: &str) -> bool {
+    let audit = ferrobase_data::audit::AUDIT_COLLECTION;
+    let bytes = sql.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80;
+    // The end of a quoted run that starts at `start` with `quote` and ends at `close`, where a doubled close is a close
+    // inside the run, and its text.
+    let quoted = |start: usize, close: u8| -> (usize, String) {
+        let mut text = Vec::new();
+        let mut at = start + 1;
+        while at < bytes.len() {
+            if bytes[at] == close {
+                if close != b']' && bytes.get(at + 1) == Some(&close) {
+                    text.push(close);
+                    at += 2;
+                    continue;
+                }
+                return (at + 1, String::from_utf8_lossy(&text).into_owned());
+            }
+            text.push(bytes[at]);
+            at += 1;
+        }
+        (bytes.len(), String::from_utf8_lossy(&text).into_owned())
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\'' => at = quoted(at, b'\'').0,
+            b'"' | b'`' | b'[' => {
+                let close = if bytes[at] == b'[' { b']' } else { bytes[at] };
+                let (end, text) = quoted(at, close);
+                if text.eq_ignore_ascii_case(audit) {
+                    return true;
+                }
+                at = end;
+            }
+            b'-' if bytes.get(at + 1) == Some(&b'-') => {
+                at = bytes[at..].iter().position(|byte| *byte == b'\n').map_or(bytes.len(), |offset| at + offset);
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = sql[at + 2..].find("*/").map_or(bytes.len(), |offset| at + 2 + offset + 2);
+            }
+            byte if word(byte) => {
+                let end = bytes[at..].iter().position(|byte| !word(*byte)).map_or(bytes.len(), |offset| at + offset);
+                if sql.get(at..end).is_some_and(|text| text.eq_ignore_ascii_case(audit)) {
+                    return true;
+                }
+                at = end;
+            }
+            _ => at += 1,
+        }
+    }
+    false
 }
 
 /// The table that a rebuild's temporary table `_new_<table>` stands for (see `generate`): the rebuild fills it, renames

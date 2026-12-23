@@ -966,6 +966,11 @@ pub enum WriteError {
     /// row is disabled. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
     #[error("the actor \"{0}\" of this write is not an enabled user")]
     UnknownActor(String),
+    /// A write of the core collection `audit` by anything but the core (design 4.4): a client, a record write of server
+    /// code with full authority, raw SQL, the SQL of a package, or a trigger. The whole write rolls back. Its code is
+    /// `audit_read_only`.
+    #[error("{}", crate::audit::READ_ONLY_MESSAGE)]
+    AuditReadOnly,
 }
 
 impl WriteError {
@@ -991,6 +996,7 @@ impl WriteError {
             WriteError::Stored { code, .. } => code,
             WriteError::ReadOnly => "read_only",
             WriteError::UnknownActor(_) => "unknown_actor",
+            WriteError::AuditReadOnly => crate::audit::AUDIT_READ_ONLY,
         }
     }
 
@@ -1055,7 +1061,8 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 7] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale"];
+const STORED_CODES: [&str; 8] =
+    ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale", crate::audit::AUDIT_READ_ONLY];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -1305,7 +1312,11 @@ fn chain_text(error: &dyn std::error::Error) -> String {
 /// when the guard refused the statement.
 impl From<rusqlite::Error> for WriteError {
     fn from(error: rusqlite::Error) -> WriteError {
-        write_storage(crate::guard::explain(error))
+        match crate::guard::explain(error) {
+            // A statement of an `also` step, or one that a trigger runs, that wrote the audit log (design 4.4).
+            rusqlite::Error::SqliteFailure(_, Some(message)) if crate::audit::is_read_only_refusal(&message) => WriteError::AuditReadOnly,
+            other => write_storage(other),
+        }
     }
 }
 
@@ -1624,6 +1635,10 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
         return WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}"));
     };
     let detail = || message.clone().unwrap_or_else(|| "a constraint failed".into());
+    // A trigger of the written table that writes the audit log (design 4.4, plan risk R7).
+    if message.as_deref().is_some_and(crate::audit::is_read_only_refusal) {
+        return WriteError::AuditReadOnly;
+    }
     match failure.extended_code {
         rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => WriteError::Conflict { collection: name.clone(), id: id.clone() },
         rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => unique_failure(name, id, spec, message.as_deref()),
@@ -2150,6 +2165,13 @@ pub(crate) fn apply(
     op: Op,
     expect: Option<i64>,
 ) -> Result<Option<Row>, WriteError> {
+    // Only the core writes the audit log, for each authority (design 4.4): before any rule, guard or hook.
+    let target = match &op {
+        Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
+    };
+    if crate::audit::is_audit(target) {
+        return Err(WriteError::AuditReadOnly);
+    }
     let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
     // The deadline of this op's hooks, set at its first hook call: the record limit covers them together.
     let mut deadline = None;

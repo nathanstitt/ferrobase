@@ -253,6 +253,9 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: 
         if feed.columns.get(name).is_none_or(|columns| !columns.iter().any(|column| column == SEQ)) {
             return Err(WriteError::Storage(format!("collection \"{name}\": the table has no {SEQ} column; run its migrations")));
         }
+        // The rows of the audit log that this commit wrote: only the core writes that table, and only this fixed statement
+        // runs while the pass lives.
+        let _pass = crate::audit::is_audit(name).then(crate::audit::AuditPass::enter);
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
         let changed = match version {
             None => {

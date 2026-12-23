@@ -381,6 +381,8 @@ export type ServerErrorCode =
     | 'invalid_expression'
     | 'invalid_order'
     | 'rule_denied'
+    // A write of the built-in collection `audit`: only the server core writes the audit log.
+    | 'audit_read_only'
     | 'invalid_row'
     | 'rejected'
     | 'server_error'

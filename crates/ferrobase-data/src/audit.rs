@@ -1,9 +1,14 @@
 //! The record audit log (design `docs/specs/2026-12-22-audit-core-design.md`): the collections that packages register
 //! ([`AuditSet`]), and the rows of the core collection `audit` that each commit writes for them, in its own transaction.
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 
-use rusqlite::Connection;
+use rusqlite::{
+    Connection,
+    hooks::{AuthAction, AuthContext},
+};
 
 use crate::{
     database::{Feed, WriteError, write_storage},
@@ -134,6 +139,100 @@ pub const AUDIT_COLLECTION: &str = "audit";
 #[must_use]
 pub fn is_audit(name: &CollectionName) -> bool {
     name.package().is_none() && name.short() == AUDIT_COLLECTION
+}
+
+/// The code of a refused write of `audit` (design 4.4): only the core writes the audit log. The whole write rolls back.
+pub const AUDIT_READ_ONLY: &str = "audit_read_only";
+
+/// The message of a refused write of `audit`. It starts with [`AUDIT_READ_ONLY`]: each path that reads the text of a
+/// refusal of the authorizer (raw SQL, the SQL of a Rust package) gives that code ([`is_read_only_refusal`]).
+pub(crate) const READ_ONLY_MESSAGE: &str =
+    "audit_read_only: only the core writes the audit log; a client, server code and a package read it and never write it";
+
+/// True when `message` is the text of a refused write of `audit`.
+pub(crate) fn is_read_only_refusal(message: &str) -> bool {
+    message.starts_with(AUDIT_READ_ONLY)
+}
+
+thread_local! {
+    /// The number of live [`AuditPass`] values of this thread. Only the writer connection writes rows, on its own thread,
+    /// and SQLite asks the authorizer on the thread that prepares the statement.
+    static PASSES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// While it lives, the authorizer of each connection lets a statement that this thread prepares write `audit`. Only the
+/// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of the audit rows of
+/// a commit, and one step of the retention trim ([`trim_step`]); the uninstall of a package will take one around its
+/// delete of the rows of the package. No statement of a caller (raw SQL, an `also` step, a package, a hook) runs while
+/// one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass when a cache holds
+/// it: each holder prepares only its own fixed text, which no other code runs.
+pub(crate) struct AuditPass {
+    // The count is of this thread: the value must be dropped on it.
+    _thread: PhantomData<*const ()>,
+}
+
+impl AuditPass {
+    pub(crate) fn enter() -> AuditPass {
+        PASSES.with(|passes| passes.set(passes.get().saturating_add(1)));
+        AuditPass { _thread: PhantomData }
+    }
+}
+
+impl Drop for AuditPass {
+    fn drop(&mut self) {
+        PASSES.with(|passes| passes.set(passes.get().saturating_sub(1)));
+    }
+}
+
+/// The layer of the authorizer chain of each connection ([`crate::authorizer::install`]) that keeps the audit log
+/// read-only (design 4.4): with no [`AuditPass`] on the thread, it refuses each insert, update and delete of a table
+/// named `audit` in any database and any letter case, also inside a trigger (a trigger that a package migration made
+/// on its own table, plan risk R7) and inside a foreign-key action. It refuses nothing else.
+///
+/// `DROP TABLE` reports a delete of the dropped table right after the drop: that delete is the drop, not a write of rows,
+/// and the other layers judge the drop itself (raw SQL and a package change no schema).
+pub(crate) fn read_only_layer() -> crate::authorizer::Layer {
+    let mut dropping = false;
+    Box::new(move |context: &AuthContext<'_>| {
+        let audit = |table: &str| table.eq_ignore_ascii_case(AUDIT_COLLECTION);
+        let was_dropping = std::mem::replace(&mut dropping, false);
+        match context.action {
+            AuthAction::DropTable { table_name } | AuthAction::DropTempTable { table_name } if audit(table_name) => {
+                dropping = true;
+                Ok(())
+            }
+            AuthAction::Delete { table_name } if audit(table_name) && was_dropping => Ok(()),
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if audit(table_name) && PASSES.with(Cell::get) == 0 =>
+            {
+                Err(READ_ONLY_MESSAGE.to_string())
+            }
+            _ => Ok(()),
+        }
+    })
+}
+
+/// The statement of one step of the retention trim (design 6): at most `?3` rows, oldest first, of those older than `?1`
+/// (ms) or past the newest `?2` rows of their record. The table is a constant.
+const TRIM: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
+    SELECT \"id\" FROM (
+        SELECT \"id\", \"at\", row_number() OVER (PARTITION BY \"collection\", \"record\" ORDER BY \"at\" DESC, \"id\" DESC) AS \"n\"
+        FROM \"audit\"
+    ) WHERE \"at\" < ?1 OR \"n\" > ?2 ORDER BY \"at\", \"id\" LIMIT ?3
+)";
+
+/// One step of the retention trim of the audit log, for the `also` step of a [`crate::Database::system_write`] (design
+/// 6): it deletes at most `limit` rows, oldest first, of those older than `before` (ms) or past the newest
+/// `max_per_record` rows of their record, and gives the count. The deletes are captured, so each subscriber drops the
+/// rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove audit rows: a
+/// fixed statement under an [`AuditPass`], with its values bound.
+///
+/// # Errors
+///
+/// `storage` when the statement fails.
+pub fn trim_step(tx: &rusqlite::Transaction<'_>, before: i64, max_per_record: u32, limit: u32) -> Result<usize, WriteError> {
+    let _pass = AuditPass::enter();
+    tx.execute(TRIM, rusqlite::params![before, max_per_record, limit]).map_err(|e| write_storage(format!("a trim step of audit: {e}")))
 }
 
 /// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.
@@ -376,6 +475,8 @@ pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit
         return Ok(());
     }
     let _raw = feed.capture.raw_mark();
+    // Only this fixed insert runs while the pass lives.
+    let _pass = AuditPass::enter();
     let (kind, actor) = (commit.actor.kind.as_str(), commit.actor.user.as_deref());
     for row in rows {
         let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);

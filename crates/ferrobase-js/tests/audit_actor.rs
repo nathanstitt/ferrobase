@@ -217,3 +217,29 @@ async fn a_write_of_with_actor_records_the_user_with_full_authority() {
     let own = || row("notes/results", "create", "job", None);
     assert_eq!(server.audited(), [locked("create"), locked("update"), locked("update"), own(), own(), own()]);
 }
+
+/// J4 (design 4.4): server code with full authority cannot write `audit`: `db.sql` insert, update and delete, `tx.sql`
+/// in a transaction, and `db.create('audit', …)` each fail with `audit_read_only`, and no audit row changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_code_cannot_write_the_audit_log() {
+    let code = "jobs.define('forge', async () => {
+    await db.create('notes/results', { name: 'seed' })
+    const codes = []
+    const attempt = async (run) => { try { await run(); codes.push('ok') } catch (error) { codes.push(error.code) } }
+    await attempt(() => db.sql`INSERT INTO audit (id, at, op, collection, record, actor_kind, changes) VALUES ('x', 1, 'create', 'notes/results', 'x', 'system', '{}')`)
+    await attempt(() => db.sql`UPDATE audit SET op = 'delete'`)
+    await attempt(() => db.sql`DELETE FROM audit`)
+    await attempt(() => db.transaction(async (tx) => { await tx.sql`DELETE FROM audit` }))
+    await attempt(() => db.create('audit', { at: 1, op: 'create', collection: 'notes/results', record: 'x', actor_kind: 'system', changes: {} }))
+    await db.create('notes/results', { name: codes.join(' ') })
+})
+";
+    let server = server(code);
+    server.enqueue("forge", "{}");
+    server.idle().await;
+
+    let refused = ["audit_read_only"; 5].join(" ");
+    assert_eq!(server.results(), [refused.as_str(), "seed"]);
+    let own = || row("notes/results", "create", "job", None);
+    assert_eq!(server.audited(), [own(), own()]);
+}

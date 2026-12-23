@@ -353,8 +353,12 @@ fn refused(code: &'static str, message: String, field: Option<String>) -> RawFai
     RawFailure::Refused(DbError { code, message, field, reason: None })
 }
 
+/// The refusal of an action of the allow-list or of a layer of the connection: `audit_read_only` for a write of the audit
+/// log, else `forbidden_sql`.
 fn forbidden(message: impl Into<String>) -> RawFailure {
-    refused("forbidden_sql", message.into(), None)
+    let message = message.into();
+    let code = if crate::audit::is_read_only_refusal(&message) { crate::audit::AUDIT_READ_ONLY } else { "forbidden_sql" };
+    refused(code, message, None)
 }
 
 /// What the authorizer saw while a statement was prepared.
@@ -382,6 +386,11 @@ struct Seen {
 /// private tables of the auth crate through its triggers only (see [`auth_trigger`]). A refused write that a trigger
 /// does names that trigger: the statement of server code does not name the table.
 fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool, auth_triggers: &[&str]) -> Result<(), String> {
+    // The audit log is a table of core, which the peer check lets through: only the core writes it (design 4.4), also from
+    // a trigger that the statement runs.
+    if table.eq_ignore_ascii_case(crate::audit::AUDIT_COLLECTION) {
+        return Err(crate::audit::READ_ONLY_MESSAGE.to_string());
+    }
     if database != Some("main") {
         return Err(format!("raw SQL cannot write the table \"{table}\": it is not in the main database"));
     }

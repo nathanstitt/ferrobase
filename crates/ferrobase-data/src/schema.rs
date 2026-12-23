@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Deserializer};
 
 use crate::{
-    audit::{AuditSet, is_audit},
+    audit::{AUDIT_COLLECTION, AuditSet, is_audit},
     authority::Authority,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
@@ -1453,13 +1453,31 @@ impl Schema {
                 if let Some(refusal) = self.peer_refusal(name, target) {
                     return Err(refusal);
                 }
+                // An `expand` would reach `audit` through it, and the read rule of `audit` reads the registered
+                // collections (design 4.4).
+                if is_audit(target) {
+                    return Err(invalid(format!(
+                        "a relation cannot target the built-in collection {AUDIT_COLLECTION}: only the core reads and writes it"
+                    )));
+                }
                 if !self.collections.contains_key(target) {
                     return Err(invalid(format!("the relation target \"{target}\" does not exist")));
                 }
             }
-            for (_, rule) in collection.rules.named() {
+            for (rule_name, rule) in collection.rules.named() {
                 if let Some(refusal) = rule.dependencies().iter().find_map(|target| self.peer_refusal(name, target)) {
                     return Err(refusal);
+                }
+                // The compile of `_auditTarget` puts the read rule of each registered collection in the rule of `audit`:
+                // a rule that reads `audit` would make it recurse (design 4.4).
+                if rule.dependencies().iter().any(is_audit) {
+                    return Err(SchemaError::Invalid {
+                        collection: name.to_string(),
+                        field: None,
+                        message: format!(
+                            "rule \"{rule_name}\": an \"_exists\" or a \"_through\" cannot name the built-in collection {AUDIT_COLLECTION}"
+                        ),
+                    });
                 }
             }
             check_exists_targets(&self.collections, name, collection, |_| true)?;

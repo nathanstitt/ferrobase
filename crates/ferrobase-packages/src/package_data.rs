@@ -154,6 +154,10 @@ pub enum DataError {
     /// The actor that [`PackageData::with_actor`] named is not an enabled user: the write did not run (`unknown_actor`).
     #[error("the actor of this write is not an enabled user")]
     UnknownActor,
+    /// The write named the core collection `audit`, which only the core writes (`audit_read_only`): nothing was written.
+    /// An HTTP answer is 403.
+    #[error("only the core writes the audit log")]
+    AuditReadOnly,
     /// The handle of a route caller whose API token has no `write` scope refused a write (`insufficient_scope`); an HTTP
     /// answer is 403.
     #[error("the token of this caller may not write")]
@@ -178,6 +182,7 @@ impl DataError {
             DataError::Storage(_) => "storage",
             DataError::ReadOnly => "read_only",
             DataError::UnknownActor => "unknown_actor",
+            DataError::AuditReadOnly => "audit_read_only",
             DataError::Scope => "insufficient_scope",
         }
     }
@@ -199,6 +204,7 @@ fn write_error(error: WriteError) -> DataError {
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
         "unknown_actor" => DataError::UnknownActor,
+        "audit_read_only" => DataError::AuditReadOnly,
         _ => DataError::Storage(error.to_string()),
     }
 }

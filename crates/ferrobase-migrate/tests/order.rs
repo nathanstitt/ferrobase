@@ -199,6 +199,44 @@ fn refused_change(change: &str) -> RunError {
     error
 }
 
+/// The core with the table of the audit log, as its migration `0007_audit.sql` makes it (the columns that the tests read).
+fn core_with_audit() -> PackageMigrations {
+    let mut core = core_with_private();
+    core.files.push(MigrationFile::new(
+        "0003_audit.sql",
+        format!("{HEADER}-- up\nCREATE TABLE audit (id TEXT PRIMARY KEY, record TEXT, _version INTEGER NOT NULL DEFAULT 1) STRICT;\n"),
+    ));
+    core
+}
+
+/// Plan risk R7 of the audit log (design 4.4): a trigger that a package migration makes on its own table and whose SQL
+/// names the table `audit` (bare, quoted, in any letter case, also only to read it) is refused at the migration, and
+/// nothing of the run stays. The twin: the word in a string literal and in a longer name passes.
+#[test]
+fn a_package_trigger_that_names_audit_is_refused() {
+    for change in [
+        "CREATE TRIGGER crm_a AFTER INSERT ON crm_deals BEGIN DELETE FROM audit; END;",
+        "CREATE TRIGGER crm_a AFTER UPDATE ON crm_deals BEGIN UPDATE \"AUDIT\" SET record = NEW.id; END;",
+        "CREATE TRIGGER crm_a AFTER UPDATE ON crm_deals BEGIN SELECT count(*) FROM main.audit; END;",
+        "CREATE TRIGGER crm_a AFTER DELETE ON crm_deals BEGIN INSERT INTO [audit] (id) VALUES (OLD.id); END;",
+        "CREATE TRIGGER crm_a AFTER INSERT ON crm_deals BEGIN INSERT INTO `Audit` (id) SELECT NEW.id; END;",
+    ] {
+        let mut conn = open();
+        let error = up(&mut conn, &[core_with_audit(), notes(), crm_with(change)]).expect_err(change);
+        assert!(
+            matches!(&error, RunError::AuditTrigger { package, trigger, .. } if package.as_str() == "crm" && trigger == "crm_a"),
+            "{change}: {error:?}"
+        );
+        assert_eq!(error.code(), "audit_trigger");
+        assert!(error.to_string().starts_with("migration_audit_trigger:"), "{error}");
+        assert!(ledger(&conn).is_empty(), "{change}");
+    }
+    let mut conn = open();
+    let twin =
+        "CREATE TRIGGER crm_a AFTER INSERT ON crm_deals BEGIN UPDATE crm_deals SET title = 'audit audit_note' WHERE id = NEW.id; END;";
+    up(&mut conn, &[core_with_audit(), notes(), crm_with(twin)]).expect("a literal passes");
+}
+
 /// The names of a table are SQLite identifiers: case does not matter, and `main.` names the same table.
 #[test]
 fn the_owner_checks_ignore_case_and_the_schema_prefix() {
