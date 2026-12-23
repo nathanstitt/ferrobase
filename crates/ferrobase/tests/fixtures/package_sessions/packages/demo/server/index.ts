@@ -162,6 +162,27 @@ routes.post('/start-no-wait', async (request, ctx) => {
     return Response.json('answered')
 }, { public: true })
 
+// A start of the user of the query in a GET route (and in its HEAD): the answer, or the code and the message of the
+// throw. The header `x-start` has the code too, for the HEAD, which has no body.
+routes.get('/start-get', async (request, ctx) => {
+    const user = new URL(request.url).searchParams.get('user') ?? ''
+    try {
+        return Response.json({ ok: await ctx.auth.sessions.start(user, { reason: 'r' }) }, { headers: { 'x-start': 'started' } })
+    } catch (error) {
+        const { code, message } = error as { code?: string; message?: string }
+        return Response.json({ code, message }, { headers: { 'x-start': `${code}` } })
+    }
+}, { public: true })
+
+// A redeem and a start, then a write of `ctx.admin.db`: a test holds that write and drops the request meanwhile.
+routes.post('/start-then-write', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    const started = await ctx.auth.sessions.start(user, { reason: 'r' })
+    await ctx.admin.db.create('demo/notes', { title: 'after the start' })
+    return Response.json(started)
+}, { public: true })
+
 // `ctx.auth.sessions.start` in an rpc call: the code of the throw, or the answer.
 rpc.define('demo.start', async (args: { user: string }, ctx) => {
     try {

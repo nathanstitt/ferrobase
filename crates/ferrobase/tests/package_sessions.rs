@@ -518,6 +518,8 @@ async fn start_is_refused_outside_a_route() {
 struct Sent {
     status: u16,
     cookies: Vec<String>,
+    /// The header `x-start` of a route that sets it: the code of its start.
+    start: Option<String>,
     body: String,
 }
 
@@ -535,19 +537,34 @@ impl Sent {
 impl Scene {
     /// One request to a route of the app from a loopback peer with no bearer and the headers `headers`; any status.
     async fn send(&self, path: &str, body: &Value, headers: &[(&str, &str)]) -> Sent {
-        let mut builder =
-            axum::http::Request::builder().method("POST").uri(format!("/api/demo{path}")).header("content-type", "application/json");
+        self.send_method("POST", path, Some(body), headers).await
+    }
+
+    /// A request of `method` to a route of the app, as [`Scene::send`]; `None` sends no body.
+    fn route_request(method: &str, path: &str, body: Option<&Value>, headers: &[(&str, &str)]) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().method(method).uri(format!("/api/demo{path}"));
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        let mut request = builder.body(axum::body::Body::from(body.to_string())).unwrap();
+        let body = body.map_or_else(axum::body::Body::empty, |body| axum::body::Body::from(body.to_string()));
+        let mut request = builder.body(body).unwrap();
         request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+        request
+    }
+
+    /// [`Scene::send`] with the method `method`.
+    async fn send_method(&self, method: &str, path: &str, body: Option<&Value>, headers: &[(&str, &str)]) -> Sent {
+        let request = Scene::route_request(method, path, body, headers);
         let response = guard("a request", tower::ServiceExt::oneshot(self.router.clone(), request)).await.unwrap();
         let status = response.status().as_u16();
         let cookies =
             response.headers().get_all(axum::http::header::SET_COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
+        let start = response.headers().get("x-start").map(|value| value.to_str().unwrap().to_string());
         let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
-        Sent { status, cookies, body: String::from_utf8_lossy(&bytes).into_owned() }
+        Sent { status, cookies, start, body: String::from_utf8_lossy(&bytes).into_owned() }
     }
 
     /// The `Max-Age` of the refresh cookie: `auth.sessionIdleDays` in seconds.
@@ -555,13 +572,17 @@ impl Scene {
         u64::from(self.auth.auth().settings().session_idle_days) * 24 * 60 * 60
     }
 
-    /// Waits until each write that is in the queue of the writer now has committed: one empty system write after them.
-    async fn writes_settled(&self) {
-        let database = self.auth.database().clone();
-        guard("an empty write", ferrobase_log::spawn_blocking(move || database.system_write(Vec::new(), |_| Ok(()))))
-            .await
-            .unwrap()
-            .unwrap_or_else(|error| panic!("{error:?}"));
+    /// The package sessions of the user `id` once there is at least one and each has ended: the rows are read again at
+    /// each end of sessions of the auth service.
+    async fn ended_rows(&self, id: &str) -> Vec<(String, Option<String>)> {
+        let mut ends = self.auth.auth().session_ends_for_tests();
+        loop {
+            let rows = self.package_rows(id);
+            if !rows.is_empty() && rows.iter().all(|(_, reason)| reason.is_some()) {
+                return rows;
+            }
+            guard("an end of sessions", ends.changed()).await.unwrap();
+        }
     }
 }
 
@@ -661,12 +682,59 @@ async fn a_start_that_finishes_after_the_answer_is_ended() {
     assert!(sent.cookies.is_empty(), "{:?}", sent.cookies);
     guard("the write of the start", held).await.unwrap();
     assert!(scene.package_rows(&user.id).is_empty(), "the start waits");
-    let (ended, release_end) = scene.auth.database().hold_next_write_for_tests("system");
     drop(release);
-    guard("the write of the end", ended).await.unwrap();
-    drop(release_end);
-    scene.writes_settled().await;
-    let rows = scene.package_rows(&user.id);
+    let rows = scene.ended_rows(&user.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1.as_deref(), Some("route_failed"), "{rows:?}");
+}
+
+/// Ruling of the review of Task 9: a session starts only in a route of a method that writes. A start in a GET route, and
+/// in the HEAD of that route, throws `invalid_request` and writes no session.
+#[tokio::test]
+async fn a_get_or_head_route_cannot_start() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let path = format!("/start-get?user={}", user.id);
+    let got = scene.send_method("GET", &path, None, &[]).await;
+    assert_eq!((got.status, got.json()["code"].as_str()), (200, Some("invalid_request")), "{}", got.body);
+    assert!(got.json()["message"].as_str().is_some_and(|text| text.contains("POST, PUT, PATCH or DELETE")), "{}", got.body);
+    let head = scene.send_method("HEAD", &path, None, &[]).await;
+    assert_eq!(head.start.as_deref(), Some("invalid_request"), "HEAD");
+    assert!(scene.package_rows(&user.id).is_empty(), "no session");
+}
+
+/// Ruling of the review of Task 9: a request with a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header is a browser too, so
+/// with no `Origin` its start is `origin_refused` (403), with no session and no cookie.
+#[tokio::test]
+async fn a_fetch_metadata_header_marks_a_browser() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    for header in [("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")] {
+        let body = scene.start_body(&user).await;
+        let sent = scene.send("/start", &body, &[header]).await;
+        assert_eq!((sent.status, sent.json()["error"]["code"].as_str()), (403, Some("origin_refused")), "{header:?}: {}", sent.body);
+        assert!(sent.cookies.is_empty(), "{header:?}: {:?}", sent.cookies);
+    }
+    assert!(scene.package_rows(&user.id).is_empty(), "no session");
+}
+
+/// A request that the client drops after its route started a session (the route waits on a held write) ends that
+/// session with the reason `route_failed`: the drop of the request closes the slot.
+#[tokio::test]
+async fn a_dropped_request_ends_its_session() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let (held, release) = scene.auth.database().hold_next_write_for_tests("write");
+    let request = Scene::route_request("POST", "/start-then-write", Some(&body), &[("origin", TEST_PUBLIC_URL)]);
+    let answer = tower::ServiceExt::oneshot(scene.router.clone(), request);
+    tokio::select! {
+        answered = answer => panic!("the route answered while its write was held: {answered:?}"),
+        reached = guard("the write after the start", held) => reached.unwrap(),
+    }
+    let live = scene.package_rows(&user.id);
+    assert_eq!(live.len(), 1, "{live:?}");
+    drop(release);
+    let rows = scene.ended_rows(&user.id).await;
+    assert_eq!(rows, [(live[0].0.clone(), Some("route_failed".to_string()))]);
 }

@@ -368,6 +368,9 @@ pub struct Auth {
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
+    /// The count of the ends of sessions (`after_end`), for a test that waits for an end that it cannot hold.
+    #[cfg(feature = "test-support")]
+    pub(crate) session_ends: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for Auth {
@@ -562,11 +565,21 @@ impl Auth {
             otp_steps: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            session_ends: tokio::sync::watch::Sender::new(0),
         });
         crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
         auth.start_timers()?;
         Ok(auth)
+    }
+
+    /// A watch that moves after each commit that ended sessions, once their ids are in the ended-session set (a test
+    /// reads the rows again at each move).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn session_ends_for_tests(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.session_ends.subscribe()
     }
 
     /// The reports of the three timers of [`Auth::open`]: the trim, the write of `last_used_at`, and the reload of

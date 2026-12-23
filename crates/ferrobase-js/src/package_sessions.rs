@@ -24,19 +24,24 @@ pub struct RouteClient {
     pub ip: IpAddr,
     /// The user agent, cut as the auth routes cut it.
     pub user_agent: String,
-    /// True when the request has an `Origin` (a browser).
+    /// True when the request has an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header (a browser).
     pub browser: bool,
+    /// True when the method of the request is POST, PUT, PATCH or DELETE: a session starts only in such a request.
+    pub start_method: bool,
     /// True when the request has one `Origin`, the server allows it (the rule of the auth guard), and its
     /// `Sec-Fetch-Site` is absent, `same-origin` or `none`. A browser start needs it (checklist 7).
     pub origin_allowed: bool,
 }
 
-/// A session that a route call started: its id, and the refresh cookie that Rust appends to the answer of a browser.
+/// A session that a route call started: its id, and the refresh token of the cookie that Rust appends to the answer of a
+/// browser.
 pub struct StartedSession {
     /// The id of the session row.
     pub id: String,
-    /// The value of the `Set-Cookie` header of the refresh token, for a browser start.
+    /// The refresh token of the cookie, for a browser start; `None` for another client (the token is in the body).
     pub cookie: Option<Zeroizing<String>>,
+    /// `auth.sessionIdleDays` at the start: the `Max-Age` of the cookie.
+    pub idle_days: u32,
 }
 
 impl std::fmt::Debug for StartedSession {
@@ -394,13 +399,17 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
     }))
 }
 
+/// The message of a start in a request whose method is not one that writes.
+pub const START_METHODS: &str = "a session starts only in a POST, PUT, PATCH or DELETE route";
+
 /// The names that a request of `auth.sessions.start` may have.
 const START_NAMES: [&str; 5] = ["op", "h", "user", "reason", "ttlMs"];
 
 /// The checks of `ctx.auth.sessions.start` (side kind `auth.sessions.start`, R13) in the host, in order:
 /// `unavailable_here` (not a route call, a listener call or a seed, no session slot, the head of the answer went out
 /// already, or no sessions service; the side requests refuse a transaction and a hook before this), the grant
-/// `sessions` of the package of the call (`capability_missing`), the names and types of the request and the checks of
+/// `sessions` of the package of the call (`capability_missing`), a request whose method is not POST, PUT, PATCH or
+/// DELETE (`invalid_request`, [`START_METHODS`]), the names and types of the request and the checks of
 /// [`AppSessions::start_check`] (`invalid_request`), a browser request of an origin that the server does not allow
 /// (`origin_refused`), then the session slot of the call (`conflict` for a second start).
 /// The package, the client, the grant and the email proof come from the call, never from the text of the request.
@@ -423,6 +432,10 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         return Err(error_message("capability_missing", &format!("{name} needs the capability sessions of the package {package}")));
     };
     let invalid = |message: &str| error_message("invalid_request", &format!("{name}: {message}"));
+    // A GET or a HEAD is safe to send from another site (a link, an image), so it never starts a session.
+    if !http.client().start_method {
+        return Err(invalid(START_METHODS));
+    }
     let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
         return Err(invalid("a request is a JSON object"));
     };
@@ -480,11 +493,17 @@ mod tests {
     use super::*;
 
     fn client() -> RouteClient {
-        RouteClient { ip: IpAddr::from([127, 0, 0, 1]), user_agent: String::new(), browser: false, origin_allowed: false }
+        RouteClient {
+            ip: IpAddr::from([127, 0, 0, 1]),
+            user_agent: String::new(),
+            browser: false,
+            start_method: true,
+            origin_allowed: false,
+        }
     }
 
     fn started(id: &str) -> StartedSession {
-        StartedSession { id: id.to_string(), cookie: None }
+        StartedSession { id: id.to_string(), cookie: None, idle_days: 30 }
     }
 
     #[test]

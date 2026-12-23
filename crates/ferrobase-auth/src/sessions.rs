@@ -632,6 +632,8 @@ impl Auth {
         let ids: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
         self.ended.add(ended.into_iter().map(|session| (session.id, session.forget_after)), self.timer.now_ms());
         self.sockets.end_sessions(&ids);
+        #[cfg(feature = "test-support")]
+        self.session_ends.send_modify(|count| *count += 1);
     }
 
     /// Ends the sessions of `which` with `reason` (spec 9.4), and writes the event of `note` in the same transaction:

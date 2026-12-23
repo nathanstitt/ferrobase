@@ -190,6 +190,7 @@ impl Server {
                 ip: std::net::IpAddr::from([192, 0, 2, 7]),
                 user_agent: String::new(),
                 browser: false,
+                start_method: matches!(method, "POST" | "PUT" | "PATCH" | "DELETE"),
                 origin_allowed: false,
             })),
         }
@@ -1233,7 +1234,7 @@ fn start_is_refused_in_an_after_run_and_a_job() {
             await ctx.admin.db.create('notes/notes', { title: 'kept' })
             return Response.json('kept')
         }, { public: true })
-        routes.get('/start', async (_request, ctx) => Response.json(await attempt(ctx.auth)), { public: true })
+        routes.post('/start', async (_request, ctx) => Response.json(await attempt(ctx.auth)), { public: true })
         hooks.after('notes/notes', 'create', async (ctx) => { __test.mark(`after:${await seen(ctx)}`) })
         jobs.define('job', async (ctx) => seen(ctx))
     ";
@@ -1251,6 +1252,6 @@ fn start_is_refused_in_an_after_run_and_a_job() {
     assert_eq!(after, vec!["mark:after:undefined:unavailable_here".to_string()], "an after run");
     assert_eq!(server.run("job", &json!({})), "undefined:unavailable_here", "a job");
     assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 0, "no start reached the service");
-    assert_eq!(server.body(server.route(server.request("GET", "/start"))), "started", "the twin: a route call");
+    assert_eq!(server.body(server.route(server.request("POST", "/start"))), "started", "the twin: a route call");
     assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

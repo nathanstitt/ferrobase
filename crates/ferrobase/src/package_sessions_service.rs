@@ -12,7 +12,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use ferrobase_auth::http::address::limit_key;
-use ferrobase_auth::http::session_routes::refresh_cookie;
 use ferrobase_auth::package_sessions::{EnsureArgs, ProvedEmail, StartArgs};
 use ferrobase_auth::service::Request;
 use ferrobase_auth::sessions::Which;
@@ -22,7 +21,7 @@ use ferrobase_data::PackageName;
 use ferrobase_data::grants::SessionsGrant;
 use ferrobase_js::mail::{AppMail, AppMailContent, AppMailRefusal, AppMailRequest};
 use ferrobase_js::package_sessions::{
-    AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, SessionsFuture, SessionsRefusal, StartRequest, StartedSession,
+    AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, START_METHODS, SessionsFuture, SessionsRefusal, StartRequest, StartedSession,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -87,24 +86,14 @@ fn start_in_slot(auth: &Auth, request: &StartRequest, grant: &SessionsGrant) -> 
         })
         .map_err(refusal_of)?;
     let id = answer.session.id.clone();
-    let token = if client.browser { answer.refresh_token.take().map(Zeroizing::new) } else { None };
-    let cookie = match token {
-        None => Ok(None),
-        Some(token) => refresh_cookie(&token, auth.settings().session_idle_days)
-            .and_then(|value| value.to_str().ok().map(|text| Some(Zeroizing::new(text.to_string()))))
-            .ok_or("the refresh cookie is not a header value"),
+    let cookie = if client.browser { answer.refresh_token.take().map(Zeroizing::new) } else { None };
+    let Ok(body) = serde_json::to_value(&answer) else {
+        tracing::error!("the answer of a start of server code is not JSON: its session ends");
+        end_route_failed(auth, &id);
+        return Err(server_error());
     };
-    let body = serde_json::to_value(&answer).map_err(|_| "the answer is not JSON");
-    let ready = cookie.and_then(|cookie| body.map(|body| (cookie, body)));
-    let (cookie, body) = match ready {
-        Ok(ready) => ready,
-        Err(fault) => {
-            tracing::error!(fault, "a start of server code has no answer: its session ends");
-            end_route_failed(auth, &id);
-            return Err(server_error());
-        }
-    };
-    match request.slot.finish(StartedSession { id, cookie }) {
+    let idle_days = auth.settings().session_idle_days;
+    match request.slot.finish(StartedSession { id, cookie, idle_days }) {
         Ok(()) => Ok(body),
         // The answer of the route went out before the start ended: no answer carries the session, so it ends.
         Err(back) => {
@@ -201,7 +190,11 @@ impl AppSessions for PackageSessionsService {
             let message = format!("ctx.auth.sessions.start needs the capability sessions of the package {}", request.package);
             return Box::pin(std::future::ready(Err(SessionsRefusal { code: "capability_missing", status: 403, message })));
         };
-        // The host refuses a browser of another origin before the slot; this check fails closed when it did not.
+        // The host refuses these before the slot; the checks fail closed when it did not.
+        if !request.client.start_method {
+            let message = format!("ctx.auth.sessions.start: {START_METHODS}");
+            return Box::pin(std::future::ready(Err(SessionsRefusal { code: "invalid_request", status: 400, message })));
+        }
         if request.client.browser && !request.client.origin_allowed {
             let message = "ctx.auth.sessions.start: the origin of the request is not allowed".to_string();
             return Box::pin(std::future::ready(Err(SessionsRefusal { code: "origin_refused", status: 403, message })));

@@ -26,6 +26,7 @@ use bytes::Bytes;
 use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::http::address::{client_address, limit_key};
 use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, USER_AGENT_CHARS, forwarded_for};
+use ferrobase_auth::http::session_routes::refresh_cookie;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
@@ -914,16 +915,21 @@ fn finish_unread_body(service: &Arc<RouteService>, body: Option<Body>, response:
 
 /// The client of a route request, as the auth routes read it: the client address of `client_address` (through the
 /// trusted proxies of the caller of `service`), the user agent cut to [`USER_AGENT_CHARS`] characters with no control
-/// character, whether the request has an `Origin`, and whether that origin may start a browser session
-/// ([`origin_allowed`]).
-fn route_client(service: &RouteService, headers: &HeaderMap, peer: IpAddr) -> RouteClient {
+/// character, whether the request comes from a browser (an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode`), whether
+/// its method may start a session, and whether its origin may start a browser session ([`origin_allowed`]).
+fn route_client(service: &RouteService, method: &Method, headers: &HeaderMap, peer: IpAddr) -> RouteClient {
     let user_agent = headers.get(axum::http::header::USER_AGENT).map_or_else(String::new, |value| {
         String::from_utf8_lossy(value.as_bytes()).chars().filter(|c| !c.is_control()).take(USER_AGENT_CHARS).collect()
     });
+    // A browser sends the fetch metadata headers also when it sends no `Origin` (a same-origin GET): each marks one.
+    let browser = [ORIGIN, HeaderName::from_static("sec-fetch-site"), HeaderName::from_static("sec-fetch-mode")]
+        .iter()
+        .any(|name| headers.contains_key(name));
     RouteClient {
         ip: service.caller.client(peer, forwarded_for(headers).as_deref()),
         user_agent,
-        browser: headers.contains_key(ORIGIN),
+        browser,
+        start_method: [Method::POST, Method::PUT, Method::PATCH, Method::DELETE].contains(method),
         origin_allowed: origin_allowed(headers, service.origins.as_ref()),
     }
 }
@@ -961,13 +967,13 @@ impl SessionClose {
         let started = self.slot.close()?;
         let carried = matches!(answer, RouteResponse::Head { status, .. } if (200..500).contains(status));
         if carried {
-            match started.cookie.as_deref().map(|cookie| HeaderValue::from_str(cookie)) {
+            match started.cookie.as_deref().map(|token| refresh_cookie(token, started.idle_days)) {
                 None => return None,
-                Some(Ok(mut cookie)) => {
+                Some(Some(mut cookie)) => {
                     cookie.set_sensitive(true);
                     return Some(cookie);
                 }
-                Some(Err(_)) => tracing::error!("the refresh cookie of a route start is not a header value: the session ends"),
+                Some(None) => tracing::error!("the refresh cookie of a route start is not a header value: the session ends"),
             }
         }
         match &self.sessions {
@@ -988,7 +994,10 @@ impl Drop for SessionClose {
             (Some(sessions), Ok(handle)) => {
                 ferrobase_log::spawn_on(&handle, sessions.end_started(started.id));
             }
-            _ => tracing::error!("the session of a dropped route request cannot be ended: it ends at its limits"),
+            (None, _) => {
+                tracing::warn!("a dropped route request started a session, and no sessions service ends it: it ends at its limits");
+            }
+            (Some(_), Err(_)) => tracing::warn!("a dropped route request started a session, and no runtime ends it: it ends at its limits"),
         }
     }
 }
@@ -1036,7 +1045,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         Err(refusal) => return *refusal,
     };
     let path_and_query = parts.uri.path_and_query().map_or(parts.uri.path(), |path| path.as_str());
-    let slot = RouteSessionSlot::new(route_client(service, &parts.headers, peer));
+    let slot = RouteSessionSlot::new(route_client(service, &parts.method, &parts.headers, peer));
     let session = SessionClose { slot: slot.clone(), sessions: pool.sessions(), closed: false };
     let route = RouteRequest {
         matched,
