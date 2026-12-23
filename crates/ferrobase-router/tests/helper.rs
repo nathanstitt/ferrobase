@@ -181,6 +181,24 @@ impl Conn {
         self.0.write_all(&frame).await.unwrap();
     }
 
+    /// Sends `value` on a connection that the helper may have closed already (a close at accept): true when the frame
+    /// went out, false when the write met that close (`BrokenPipe` or `ConnectionReset`). The caller then checks the
+    /// close with [`Conn::closed`].
+    ///
+    /// # Panics
+    ///
+    /// On any other error of the write.
+    pub(crate) async fn send_or_closed(&mut self, value: &Value) -> bool {
+        let body = serde_json::to_vec(value).unwrap();
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        match self.0.write_all(&frame).await {
+            Ok(()) => true,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => false,
+            Err(error) => panic!("the write of {value}: {error}"),
+        }
+    }
+
     /// The next frame of the helper, or the error of its read.
     pub(crate) async fn try_recv(&mut self) -> Result<Value, ReadError> {
         let frame = tokio::time::timeout(HANG_GUARD, read_frame(&mut self.0, MAX_HELPER_FRAME, None)).await.expect("a frame or an end");
@@ -1197,6 +1215,8 @@ async fn h10_limits() {
     }
     let mut fifth = running.connect().await;
     assert!(fifth.closed().await, "connection uidRange + 3 is closed");
+    // A write after a close at accept meets the close; `send_or_closed` reports it (the root test RH2 needs this).
+    assert!(!fifth.send_or_closed(&json!({"op": "hello"})).await, "the write meets the close");
     let mut control = conns.pop().unwrap();
     let hello = control.ask(json!({"op": "hello"})).await;
     assert_eq!(hello["answer"], "hello", "the twin: connection uidRange + 2 is served");
