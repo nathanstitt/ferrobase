@@ -166,12 +166,23 @@ fn an_async_generic_arrow_is_flow() {
     }
 }
 
-/// Type arguments of a call, a `new`, a tagged template or a JSX element in a Flow file with no `@flow` comment:
-/// SWC's strip would keep a call, Babel reads comparisons (or fails), so no output is right and the build fails with
-/// the file and the place.
+/// `a?.<T>(x)` is no plain JavaScript: Babel's Flow plugin reads `?.<` as type arguments with no `@flow` comment
+/// (`@babel/parser` `parseSubscript`), so a file with it and no `@flow` comment gets the strip.
+#[test]
+fn an_optional_call_with_type_arguments_after_the_dot_is_flow() {
+    let out = native_module_for_tests("/a/node_modules/optcall/a.js", "const a = null;\nmodule.exports = a?.<T>(1);\n", None).unwrap();
+    let out = out.expect("the type arguments are stripped");
+    assert!(!out.contains("<T>"), "{out}");
+    assert!(out.contains("a?.(1)"), "{out}");
+}
+
+/// Type arguments of a call, an optional call, a `new`, a tagged template, a JSX element or an instantiation before a
+/// line break (`x = a < b >\n c`) in a Flow file with no `@flow` comment: SWC's strip would keep a call (or `a`),
+/// Babel reads comparisons (or fails), so no output is right and the build fails with the file and the place.
 #[test]
 fn type_arguments_in_a_flow_file_with_no_flow_comment_fail() {
     for code in [
+        "const n: number = 1;\nx = a < b >\n c;\n",
         "const n: number = 1;\nmodule.exports = f<T>(n);\n",
         "const n: number = 1;\nmodule.exports = new Map<string, number>();\n",
         "const n: number = 1;\nmodule.exports = tag<T>`s`;\n",

@@ -397,7 +397,7 @@ pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
 
 /// The message of type arguments that make a Flow file with no `@flow` comment fail ([`needs_flow_strip_by_parse`]).
 const AMBIGUOUS_TYPE_ARGUMENTS: &str =
-    "type arguments of a call in a file with Flow types and no `@flow` comment: Metro's Babel reads them as comparisons";
+    "type arguments in a file with Flow types and no `@flow` comment: Metro's Babel reads them as comparisons";
 
 /// Whether a script of `node_modules` that [`needs_flow_strip`] does not take gets the Flow strip, as Metro gives it:
 /// Metro's Babel preset (`@react-native/babel-preset` main.js:259-264) runs `@babel/plugin-transform-flow-strip-types`
@@ -412,7 +412,8 @@ const AMBIGUOUS_TYPE_ARGUMENTS: &str =
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `flow-strip` and the place, when the file has Flow types and also
-/// type arguments of a call, a `new`, a tagged template or a JSX element ([`FlowFinding::AmbiguousTypeArguments`]):
+/// type arguments of a call, an optional call, a `new`, a tagged template, a JSX element or an instantiation before a
+/// line break ([`FlowFinding::AmbiguousTypeArguments`]):
 /// SWC's strip would give a call where Babel reads comparisons (or fails), so no output is right.
 pub(crate) fn needs_flow_strip_by_parse(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
     let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
@@ -453,6 +454,8 @@ pub(crate) enum FlowFinding {
 ///   rules for them need the pragma). They do not count as Flow; in a file with Flow they are an error
 ///   ([`needs_flow_strip_by_parse`]). The type arguments of a JSX element (`<C<T> />`, which Babel refuses with no
 ///   pragma) are treated the same way.
+/// - `a?.<T>(x)`: type arguments to both (Babel reads `?.<` with no pragma), so it counts as Flow.
+/// - `x = a < b >` then a line break: an instantiation to SWC, comparisons to Babel; treated as type arguments above.
 /// - `async <T>(x) => y`: a generic arrow to both.
 /// - `a ? (b) : c => d`: a conditional to both.
 /// - `type`/`declare` alone on a line before a declaration, and a class member `declare` alone on a line before a
@@ -461,6 +464,8 @@ pub(crate) enum FlowFinding {
 ///
 /// Known gaps: SWC's parser lowers Flow's `match` and a `component` declaration to JavaScript, so a file whose only
 /// Flow is one of them (a component with no typed parameter) finds no Flow node and goes to Rolldown, which fails on it.
+/// `x = a < b > as` then a line break and `c` (where `as` is a variable) parses as an `as` cast of an instantiation, so
+/// the file counts as Flow and is stripped; plain JavaScript reads `x = (a < b) > as; c;`.
 pub(crate) fn flow_finding(id: &str, code: &str) -> FlowFinding {
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Lrc::default();
@@ -488,7 +493,7 @@ pub(crate) fn flow_finding(id: &str, code: &str) -> FlowFinding {
 /// The visitor of [`flow_finding`]: `flow` when a node that only Flow has is found (a type annotation, a type
 /// parameter declaration, type arguments other than those below, a type alias, interface, enum, `declare module`,
 /// a type cast, `import type`/`typeof`, a type-only specifier, `export type`, a `declare` declaration or class field,
-/// an optional binding, `implements`, a `this` parameter); `type_arguments` is the first place of the
+/// an optional binding, `implements`, a `this` parameter, type arguments right after `?.`); `type_arguments` is the first place of the
 /// type arguments of a call (also an optional-chain call), a `new`, a tagged template, a JSX element or an
 /// instantiation, which do not count.
 #[derive(Default)]
@@ -586,8 +591,19 @@ impl swc_ecma_visit::Visit for FlowNodes {
         node.callee.visit_with(self);
         node.args.visit_with(self);
     }
-    // An optional-chain call (`a?.b<T>(x)` is `(a?.b < T) > x` in plain JavaScript). `a?.<T>(x)`, which is no plain
-    // JavaScript, is recorded the same way: alone, it goes to Rolldown, which fails on it.
+    // `a?.<T>(x)` is no plain JavaScript: Babel's Flow plugin reads `?.<` as type arguments with no `@flow` comment
+    // (`@babel/parser` `parseSubscript`). Only that form gives an optional `OptCall` with type arguments.
+    fn visit_opt_chain_expr(&mut self, node: &swc_ecma_ast::OptChainExpr) {
+        match &*node.base {
+            swc_ecma_ast::OptChainBase::Call(call) if node.optional && call.type_args.is_some() => {
+                self.flow = true;
+                call.callee.visit_with(self);
+                call.args.visit_with(self);
+            }
+            _ => node.visit_children_with(self),
+        }
+    }
+    // An optional-chain call (`a?.b<T>(x)` is `(a?.b < T) > x` in plain JavaScript).
     fn visit_opt_call(&mut self, node: &swc_ecma_ast::OptCall) {
         self.type_arguments(node.type_args.as_deref());
         node.callee.visit_with(self);
@@ -1373,14 +1389,16 @@ mod tests {
             "const b = (a: any);\n",
             "enum E {A, B}\n",
             "component Foo(x: number) { return x }\n",
+            "const r = a?.<T>(x);\n",
         ] {
             assert_eq!(flow_finding("a.js", code), FlowFinding::Flow, "{code}");
         }
     }
 
-    /// Type arguments of a call, a `new`, an `async` call, a tagged template and a JSX element are no Flow (plain
-    /// JavaScript to Babel with no `@flow` comment), nor is plain JavaScript, a failed parse, a `component` with no
-    /// typed parameter, or a `match` with no type.
+    /// Type arguments of a call, an optional call (`a?.b<T>(x)`), a `new`, an `async` call, a tagged template, a JSX
+    /// element and an instantiation before a line break (`x = a < b >\n c`) are no Flow (plain JavaScript to Babel
+    /// with no `@flow` comment), nor is plain JavaScript, a failed parse, a `component` with no typed parameter, or a
+    /// `match` with no type.
     #[test]
     fn plain_javascript_and_ambiguous_type_arguments_are_no_flow() {
         for code in [
@@ -1393,7 +1411,6 @@ mod tests {
             "const r = <C<T> />;\n",
             "const r = a?.b<T>(x);\n",
             "const r = a?.b.c<T>(x);\n",
-            "const r = a?.<T>(x);\n",
             "var a = 1, b = 2, c = 3, x;\nx = a < b >\n c;\n",
             "const r = a ? (b) : c => c;\n",
             "const = ;\n",
@@ -1415,6 +1432,7 @@ mod tests {
                 .unwrap_err();
         let text = error.to_string();
         assert!(text.contains("node_modules/p/a.js") && text.contains("line 2, column 2") && text.contains("comparisons"), "{text}");
+        assert!(text.contains("column 2: type arguments in a file"), "{text}");
     }
 
     /// The scope of the parse decision: a script of `node_modules` (the query left out) that the name-and-comment test
