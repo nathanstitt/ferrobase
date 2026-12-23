@@ -411,6 +411,8 @@ pub(crate) struct ServeTarget {
     pub(crate) hub: Weak<Hub>,
     /// The rows of the app packages (their grants) that a reload records.
     pub(crate) database: Weak<ferrobase_data::Database>,
+    /// The auth service: a reload sets the packages with `sessions` in force (R19).
+    pub(crate) auth: Weak<ferrobase_auth::Auth>,
 }
 
 impl ServeTarget {
@@ -427,6 +429,18 @@ impl ServeTarget {
             Err(error) => {
                 tracing::warn!(event = "reload_record_failed", %error, "reload_record_failed: the rows of the app packages were not written");
             }
+        }
+    }
+}
+
+impl ServeTarget {
+    /// R19: the packages of the reloaded app with `sessions` in force become the set of the auth service, and the live
+    /// sessions of each other package end (a manifest that dropped `sessions`). The code serves already, so a failure is
+    /// shown and does not undo the reload; the next start ends the sessions.
+    fn set_session_packages(&self, app: Option<&App>) {
+        let (Some(app), Some(auth)) = (app, self.auth.upgrade()) else { return };
+        if let Err(error) = auth.set_session_packages(&app.session_packages()) {
+            tracing::error!(event = "package_sessions_not_ended", error = %error.message, "package_sessions_not_ended: the reload serves; the next start ends the sessions");
         }
     }
 }
@@ -461,6 +475,7 @@ impl Target for ServeTarget {
         hub.set_generation(current.schema_version.clone(), client_build_id);
         hub.close_stale();
         self.record_app_rows(app.as_deref());
+        self.set_session_packages(app.as_deref());
         Ok(())
     }
 }

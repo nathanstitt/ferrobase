@@ -694,6 +694,40 @@ async fn a_call_in_flight_keeps_the_old_grant() {
     drop(serving);
 }
 
+/// R19, review I2: a route call of the old pool that starts a session after a revoke of `sessions` is refused
+/// (`capability_missing`) and writes no row. The call of `waiter` waits on a fetch that the test holds until the revoke
+/// answered, then starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_in_flight_across_a_revoke_is_refused() {
+    let fixture = Fixture::new();
+    copy_dir(&Path::new(FIXTURE).join("waiter-1.0.0"), &fixture.root.path().join("waiter-1.0.0"));
+    common::write_session_roles(fixture.data());
+    drop(start_once(&fixture));
+    let fixture = Arc::new(fixture);
+    let serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("waiter-1.0.0"), "--grant-all"]).await.done();
+    let data = fixture.data().to_path_buf();
+    let user = ferrobase_log::spawn_blocking(move || common::demo_user(&data, "waiter", "wta")).await.unwrap();
+    let (port, arrived, release) = held_listener();
+    let held = ferrobase_log::spawn_blocking({
+        let (url, body) = (serving.url(), json!({"user": user}).to_string());
+        move || {
+            let answer = ureq::post(&format!("{url}/api/waiter/start-held?port={port}"))
+                .set("content-type", "application/json")
+                .send_string(&body)
+                .unwrap();
+            serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()
+        }
+    });
+    ferrobase_log::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the call reached its fetch");
+    fixture.grants_op_async(&["revoke", "waiter:sessions"]).await.ok();
+    release.send(()).unwrap();
+    let answer = held.await.unwrap();
+    assert_eq!(answer["code"], "capability_missing", "{answer}");
+    assert_eq!(common::package_sessions_of(fixture.data(), &user), Vec::<String>::new(), "no row");
+    drop(serving);
+}
+
 /// A revoke of `fetch` on a running server is seen by the next call (`Place::side_context` reads the generation that the
 /// swap made), and a grant gives it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

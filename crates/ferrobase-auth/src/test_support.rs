@@ -104,6 +104,9 @@ impl Drop for HashHold {
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
 
+/// The packages whose `sessions` grant is in force in a [`TestAuth`]: a start of another package is `capability_missing`.
+pub const TEST_SESSION_PACKAGES: [&str; 2] = ["demo", "other"];
+
 /// The start-time settings of a test server, as flags: (key, value), and the variables of its process environment.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsPatch {
@@ -570,6 +573,9 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
+        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force.
+        let packages = TEST_SESSION_PACKAGES.iter().map(ToString::to_string).collect();
+        auth.set_session_packages(&packages).expect("the packages of package sessions");
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
         // authenticator of the auth service.
         hub.attach(database.clone(), TEST_SCHEMA_VERSION.to_string());

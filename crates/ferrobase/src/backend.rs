@@ -1043,11 +1043,13 @@ pub(crate) fn finish_backend(
             convert: convert.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
-        // R19, once for each start and before the hub takes a request: a package session lives only while its package is
-        // in the app with `sessions` in force. This covers a package that left between two starts, a manifest that
-        // dropped `sessions`, and an uninstall or a revoke by the CLI with no server, none of which had an `Auth`.
+        // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
+        // open of a seed run) and before the hub takes a request: the packages of the app with `sessions` in force are
+        // the only ones that can start a session, and a live package session of another package ends. This covers a
+        // package that left between two starts, a manifest that dropped `sessions`, and an uninstall or a revoke by the
+        // CLI with no server, none of which had an `Auth`.
         let ended = service
-            .end_package_sessions_not_in(&inputs.app.session_packages())
+            .set_session_packages(&inputs.app.session_packages())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
         if ended > 0 {
             tracing::info!(

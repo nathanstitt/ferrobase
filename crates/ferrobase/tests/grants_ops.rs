@@ -506,7 +506,9 @@ async fn uninstall_ends_the_package_sessions() {
 }
 
 /// R19: a live upgrade that keeps the same `sessions` keeps the live sessions of the package; an upgrade whose manifest
-/// has no `sessions` ends them with the reason `package_revoked`.
+/// has no `sessions` ends them with the reason `package_revoked`: the refresh token and the access token of the R3
+/// after the first upgrade are refused (`invalid_refresh`, `session_ended`), and the socket of the session closes with
+/// 4003.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upgrade_without_sessions_ends_them() {
     let (fixture, serving) = serving_starter().await;
@@ -514,11 +516,34 @@ async fn an_upgrade_without_sessions_ends_them() {
 
     fixture.op_async(&["upgrade", &fixture.spec("starter-1.1.0")]).await.done();
     assert_eq!(common::session_end(fixture.data(), &session), None, "the same sessions keep the session");
-    let (status, code) = refresh_code(&serving, &refresh).await;
-    assert_eq!(status, 200, "{code}");
+    let (url, old) = (serving.server.url.clone(), refresh.clone());
+    let (status, renewed) = ferrobase_log::spawn_blocking(move || common::refresh_answer(&url, &old)).await.unwrap();
+    assert_eq!(status, 200, "{renewed}");
+    let access = renewed["accessToken"].as_str().unwrap_or_else(|| panic!("no access token: {renewed}")).to_string();
+    let refresh = renewed["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {renewed}")).to_string();
+    let (mut client, ready) = Client::connect_with_token_resuming(serving.port(), &access, None).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
 
     fixture.op_async(&["upgrade", &fixture.spec("starter-1.2.0")]).await.done();
     assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
+    assert_eq!(refresh_code(&serving, &refresh).await, (401, "invalid_refresh".to_string()));
+    let (url, token) = (serving.server.url.clone(), access.clone());
+    let me = ferrobase_log::spawn_blocking(move || common::bearer_code(&url, "/api/auth/me", &token)).await.unwrap();
+    assert_eq!(me, (401, "session_ended".to_string()));
+    assert_eq!(client.close_before_pong().await, Some(4003), "the socket of the session closes");
+}
+
+/// Review M1: a restart keeps the live session of an operator package whose `sessions` is in force: the row stays live
+/// and R3 answers 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_a_session_in_force() {
+    let (fixture, serving) = serving_starter().await;
+    let (session, refresh) = starter_session(&fixture, &serving, "rsa").await;
+    drop(serving);
+    let serving = fixture.serving();
+    assert_eq!(common::session_end(fixture.data(), &session), None, "the start sweep keeps the session");
+    let (status, code) = refresh_code(&serving, &refresh).await;
+    assert_eq!(status, 200, "{code}");
 }
 
 /// The roles of the settings of a sessions test: `admin` is a manager role, `owner` the first role.

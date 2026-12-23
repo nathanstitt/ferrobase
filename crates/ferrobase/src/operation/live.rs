@@ -485,9 +485,11 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     // new grants (the stored time of change is not read by any consumer of the generation).
     live.replace_grants(bundle, ferrobase_data::PackageRow { grants: new.to_json(), ..old_row }, &new);
     tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
-    // R19: the grant in force after the swap decides. The swap refuses new starts already; this ends the sessions that
-    // started before it. A failure leaves them for the sweep of the next start, and the answer says so.
-    if !keeps_sessions && let Err(error) = auth.end_package_sessions(&spec.package, "package_revoked") {
+    // R19: the grant in force after the swap decides. A revoke takes the package out of the set of the auth service
+    // first, so a route call of the old pool that starts later is refused in its write, then ends the sessions that
+    // started before. A grant puts the package in the set. A failure of the end leaves the sessions for the sweep of the
+    // next start, and the answer says so.
+    if let Err(error) = auth.set_session_grant(&spec.package, keeps_sessions) {
         tracing::error!(event = "package_sessions_not_ended", package = %spec.package, error = %error.message, "package_sessions_not_ended: the grant is in force; the next start ends the sessions");
         return Err(GrantFailure::Failed(AuthError::new(
             "sessions_not_ended",
@@ -1318,12 +1320,14 @@ impl Operations {
                 Some(step_error("writer", "migrate", &error.to_string()))
             }
         };
-        // R19: the commit stands, so an uninstalled package and a package that lost `sessions` end their live sessions.
-        // The hold has no `Auth`, so the end comes here, as soon as the hold ends. A failure leaves them for the sweep of
-        // the next start, and the operation is done with errors.
+        // R19: the commit stands, so the packages of the new set with `sessions` become the set of the auth service, and
+        // an uninstalled package and a package that lost `sessions` end their live sessions. The hold has no `Auth`, so
+        // this comes as soon as the hold ends; a start of the old pool between the swap and here is ended by it, and one
+        // after it is refused in its write. A failure leaves the sessions for the sweep of the next start, and the
+        // operation is done with errors.
         let committed = {
             let auth = context.auth.clone();
-            match blocking(move || auth.end_package_sessions_not_in(&session_packages)).await {
+            match blocking(move || auth.set_session_packages(&session_packages)).await {
                 Ok(Ok(_)) => committed,
                 Ok(Err(error)) | Err(error) => {
                     tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");

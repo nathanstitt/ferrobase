@@ -2123,6 +2123,7 @@ async fn start(
         site: site.clone(),
         hub: Arc::downgrade(&hub),
         database: Arc::downgrade(&database),
+        auth: Arc::downgrade(&auth),
     });
     let reloader = reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run);
     // A build of the app source with another base set or schema runs as a `base_set` operation (Task 13 of plan 4c);

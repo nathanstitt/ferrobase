@@ -4,6 +4,7 @@
 //! user with no proof.
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use ferrobase_data::grants::SessionsGrant;
@@ -203,6 +204,15 @@ impl Ensured {
             "created": self.created,
         })
     }
+}
+
+/// The refusal of a start of a package whose `sessions` grant is not in force (R19).
+fn capability_missing(package: &str) -> AuthError {
+    AuthError::new(
+        "capability_missing",
+        403,
+        format!("a start needs the capability sessions of the package {package}, and it is not in force"),
+    )
 }
 
 /// `proof_required` (403): the call has no email proof of this package for this email (R9).
@@ -466,6 +476,11 @@ impl Auth {
         let (_, outcome) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<StartOutcome, WriteError> {
+                // R19, in the write: an end of the package's sessions sets the set before its own write, so a start
+                // that comes after that end is refused here, also from a route call of the old pool.
+                if !auth.session_grant_in_force(&package) {
+                    return Ok(StartOutcome::Refused(capability_missing(&package)));
+                }
                 let request = Request { ip, user_agent: &user_agent, browser };
                 let proof = match auth.start_checks_in(tx, &target, &package, &grant, proof_email.as_deref(), &request) {
                     Ok(proof) => proof,
@@ -617,25 +632,45 @@ impl Auth {
         self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str()))
     }
 
-    /// Ends each live session of `package` with `reason` (R19: a removal of the package, or a revoke of its `sessions`
-    /// grant), and closes their sockets. Returns how many sessions ended.
+    /// Sets whether the `sessions` grant of `package` is in force (R19: a live grant or revoke). A revoke takes the
+    /// package out of the set first and then ends each live session of it with the reason `package_revoked`, so a start
+    /// after the end is refused; a grant only adds it. Before the server set the packages
+    /// ([`Auth::set_session_packages`]) a grant adds nothing: each start stays refused. Returns how many sessions ended.
     ///
     /// # Errors
     ///
-    /// `storage`; nothing ended then.
-    pub fn end_package_sessions(&self, package: &str, reason: &str) -> AuthResult<usize> {
-        self.end_sessions(Which::PackageSessionsOf(package), reason, &Actor::System, None)
+    /// `storage`; nothing ended then, and the package is out of the set.
+    pub fn set_session_grant(&self, package: &str, in_force: bool) -> AuthResult<usize> {
+        if let Some(set) = self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            if in_force {
+                set.insert(package.to_string());
+            } else {
+                set.remove(package);
+            }
+        }
+        if in_force {
+            return Ok(0);
+        }
+        self.end_sessions(Which::PackageSessionsOf(package), "package_revoked", &Actor::System, None)
     }
 
-    /// The sweep of a start (R19): in one write, ends with the reason `package_revoked` each live package session whose
-    /// package is not in `keep` (the packages of the app now whose grant in force has `sessions`). It covers a package
-    /// that left the app between two starts, a manifest that dropped `sessions`, and an uninstall or a revoke by the CLI
-    /// with no server. Returns how many sessions ended.
+    /// True when the `sessions` grant of `package` is in force (see [`Auth::set_session_packages`]).
+    fn session_grant_in_force(&self, package: &str) -> bool {
+        self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|set| set.contains(package))
+    }
+
+    /// Sets the packages whose `sessions` grant is in force to `keep` (R19), then, in one write, ends with the reason
+    /// `package_revoked` each live package session of another package. The set comes first: a start whose write runs
+    /// after the end reads the new set in its write and is refused, and a start whose write ran before it is ended by
+    /// it. The start, an operation and a reload call it with the packages of their app. It covers a package that left
+    /// the app, a manifest that dropped `sessions`, and an uninstall or a revoke by the CLI with no server. Returns how
+    /// many sessions ended.
     ///
     /// # Errors
     ///
-    /// `storage`; nothing ended then.
-    pub fn end_package_sessions_not_in(&self, keep: &BTreeSet<String>) -> AuthResult<usize> {
+    /// `storage`; nothing ended then, and the new set is in force.
+    pub fn set_session_packages(&self, keep: &BTreeSet<String>) -> AuthResult<usize> {
+        *self.session_packages.lock().unwrap_or_else(PoisonError::into_inner) = Some(keep.clone());
         let (auth, keep, now) = (self.arc()?, keep.clone(), self.timer.now_ms());
         let (_, ended) = self
             .db

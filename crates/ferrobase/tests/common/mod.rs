@@ -256,6 +256,19 @@ pub fn write_session_roles(data: &Path) {
 /// (with the roles of [`write_session_roles`]): `create-user`, `set-demo`, then the route `POST /api/<package>/start`
 /// of the package starts the session. Returns the session id and the refresh token.
 pub fn demo_session(url: &str, data: &Path, package: &str, name: &str) -> (String, String) {
+    let id = demo_user(data, package, name);
+    let body = serde_json::json!({"user": id}).to_string();
+    let answer = ureq::post(&format!("{url}/api/{package}/start")).set("content-type", "application/json").send_string(&body);
+    let text = answer.unwrap_or_else(|error| panic!("the start of {package}: {error}")).into_string().unwrap();
+    let started: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+    let session = started["session"]["id"].as_str().unwrap_or_else(|| panic!("no session: {started}")).to_string();
+    let refresh = started["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {started}")).to_string();
+    (session, refresh)
+}
+
+/// A new `guest` with the test id of `name` and the demo marker of `package`, in `data` (with the roles of
+/// [`write_session_roles`]): `create-user`, then `set-demo`. Returns the id.
+pub fn demo_user(data: &Path, package: &str, name: &str) -> String {
     let id = test_id(name);
     let email = format!("{name}@example.test");
     let created = auth_json(
@@ -266,13 +279,15 @@ pub fn demo_session(url: &str, data: &Path, package: &str, name: &str) -> (Strin
     assert_eq!(created["ok"], true, "{created}");
     let marked = auth_json(data, &["set-demo", "--user", &id, "--package", package], "");
     assert_eq!(marked["ok"], true, "{marked}");
-    let body = serde_json::json!({"user": id}).to_string();
-    let answer = ureq::post(&format!("{url}/api/{package}/start")).set("content-type", "application/json").send_string(&body);
-    let text = answer.unwrap_or_else(|error| panic!("the start of {package}: {error}")).into_string().unwrap();
-    let started: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
-    let session = started["session"]["id"].as_str().unwrap_or_else(|| panic!("no session: {started}")).to_string();
-    let refresh = started["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {started}")).to_string();
-    (session, refresh)
+    id
+}
+
+/// The ids of the package sessions of the user `user` in the database of `data`, live or ended.
+pub fn package_sessions_of(data: &Path, user: &str) -> Vec<String> {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut statement = conn.prepare("SELECT id FROM _sessions WHERE user = ?1 AND kind = 'package'").unwrap();
+    statement.query_map([user], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
 }
 
 /// The `ended_reason` of the session row `id` in the database of `data`; `None` while the session is live.
@@ -284,12 +299,29 @@ pub fn session_end(data: &Path, id: &str) -> Option<String> {
 
 /// The status and the error code of R3 (`POST /api/auth/refresh`) of `refresh` on the server at `url`.
 pub fn refresh_code(url: &str, refresh: &str) -> (u16, String) {
+    let (status, value) = refresh_answer(url, refresh);
+    (status, value["error"]["code"].as_str().unwrap_or_default().to_string())
+}
+
+/// The status and the JSON body of R3 (`POST /api/auth/refresh`) of `refresh` on the server at `url`.
+pub fn refresh_answer(url: &str, refresh: &str) -> (u16, serde_json::Value) {
     let body = serde_json::json!({"refreshToken": refresh}).to_string();
     let answer = ureq::post(&format!("{url}/api/auth/refresh")).set("content-type", "application/json").send_string(&body);
     let (status, text) = match answer {
         Ok(response) => (response.status(), response.into_string().unwrap()),
         Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap()),
         Err(error) => panic!("R3: {error}"),
+    };
+    (status, serde_json::from_str(&text).unwrap_or_default())
+}
+
+/// The status and the error code of a `GET` of `path` with the bearer `token` on the server at `url`.
+pub fn bearer_code(url: &str, path: &str, token: &str) -> (u16, String) {
+    let answer = ureq::get(&format!("{url}{path}")).set("authorization", &format!("Bearer {token}")).call();
+    let (status, text) = match answer {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap()),
+        Err(error) => panic!("{path}: {error}"),
     };
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     (status, value["error"]["code"].as_str().unwrap_or_default().to_string())

@@ -1174,6 +1174,33 @@ async fn limits_of_class_k() {
     assert_eq!(limited.code, "rate_limited");
 }
 
+/// R19, review I2: the check of the grant in force is in the write. A start of a package that is not in the set is
+/// `capability_missing` (403) and writes no row. A revoke takes the package out of the set and ends its live session
+/// (`package_revoked`); a start after it is refused; a grant gives the start back.
+#[tokio::test]
+async fn a_start_needs_the_grant_in_force() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let user = auth.make_user("guest").await;
+    let live = StartCall::proved(&user).on(&auth).await.expect("a start of demo").session.id;
+    let ghost = StartCall { package: "ghost", ..StartCall::proved(&user) }.on(&auth).await.expect_err("ghost is not in force");
+    assert_eq!((ghost.code, ghost.status), ("capability_missing", 403), "{}", ghost.message);
+
+    let set = |in_force: bool| {
+        let service = auth.auth().clone();
+        ferrobase_spawn::spawn_blocking(move || service.set_session_grant("demo", in_force))
+    };
+    assert_eq!(set(false).await.expect("the call ends").expect("a revoke"), 1, "one session ended");
+    assert_eq!(package_rows(&auth, &user.id), [(live.clone(), Some("package_revoked".to_string()))]);
+    let refused = StartCall::proved(&user).on(&auth).await.expect_err("a start after the revoke");
+    assert_eq!(refused.code, "capability_missing");
+    assert_eq!(package_rows(&auth, &user.id).len(), 1, "a refused start writes no row");
+
+    assert_eq!(set(true).await.expect("the call ends").expect("a grant"), 0);
+    let back = StartCall::proved(&user).on(&auth).await.expect("a start after the grant").session.id;
+    let ids: BTreeSet<String> = package_rows(&auth, &user.id).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, BTreeSet::from([live, back]));
+}
+
 /// Two threads that start for one user at once make two sessions: two rows, two ids.
 #[tokio::test]
 async fn parallel_starts_are_separate() {
