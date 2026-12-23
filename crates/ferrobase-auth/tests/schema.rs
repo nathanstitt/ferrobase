@@ -641,15 +641,17 @@ fn covers_each_table_that_points_at_a_session(trigger: &str) {
 }
 
 /// The columns of the row of `gone` that a test of [`deleted_is_final_on_each_path`] reads: `deleted`, `disabled`,
-/// `superuser`, `role`, `email`, `username`, `name`.
-type GoneRow = (bool, bool, bool, String, Option<String>, Option<String>, String);
+/// `superuser`, `role`, `email`, `username`, `name`, `email_verified`.
+type GoneRow = (bool, bool, bool, String, Option<String>, Option<String>, String, bool);
 
 fn gone_row(db: &Database) -> GoneRow {
     let gone = id("gone");
     db.auth_read(move |conn| {
-        conn.query_row("SELECT deleted, disabled, superuser, role, email, username, name FROM users WHERE id = ?1", [gone], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-        })
+        conn.query_row(
+            "SELECT deleted, disabled, superuser, role, email, username, name, email_verified FROM users WHERE id = ?1",
+            [gone],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
     })
     .expect("read")
 }
@@ -681,8 +683,9 @@ fn the_deleted_change_comes_once() {
 }
 
 /// Spec 6a, "Deleted is final": the trigger `users_deleted_final` refuses each change of `deleted`, `disabled`,
-/// `superuser`, `role`, `email` and `username` of a deleted row, in the auth scope and outside it (where the guard
-/// refuses the guarded columns first). `name` still changes. The change of the delete op (each of these columns at once,
+/// `superuser`, `role`, `email`, `username` and `email_verified` of a deleted row, in the auth scope and outside it
+/// (where the guard refuses the guarded columns first; `email_verified` is not a guarded column, so the trigger refuses
+/// it). `name` still changes. The change of the delete op (each of these columns at once,
 /// from a row that is not deleted) passes.
 #[test]
 fn deleted_is_final_on_each_path() {
@@ -698,7 +701,7 @@ fn deleted_is_final_on_each_path() {
     .expect("the change of the delete op");
     changes.lock().expect("lock").clear();
     let before = gone_row(&db);
-    assert_eq!(before, (true, true, false, String::new(), None, None, String::new()));
+    assert_eq!(before, (true, true, false, String::new(), None, None, String::new(), false));
     for (what, sql) in [
         ("deleted", "UPDATE users SET deleted = 0 WHERE id = ?1"),
         ("disabled", "UPDATE users SET disabled = 0 WHERE id = ?1"),
@@ -706,6 +709,7 @@ fn deleted_is_final_on_each_path() {
         ("role", "UPDATE users SET role = 'member' WHERE id = ?1"),
         ("email", "UPDATE users SET email = 'back@x.test' WHERE id = ?1"),
         ("username", "UPDATE users SET username = 'back' WHERE id = ?1"),
+        ("email_verified", "UPDATE users SET email_verified = 1 WHERE id = ?1"),
         ("email and name", "UPDATE users SET email = 'back@x.test', name = 'Back' WHERE id = ?1"),
     ] {
         let error = in_scope(&db, sql).expect_err(what);
@@ -720,6 +724,7 @@ fn deleted_is_final_on_each_path() {
         ("role", Value::Text("member".into())),
         ("email", Value::Text("back@x.test".into())),
         ("username", Value::Text("back".into())),
+        ("email_verified", Value::Bool(true)),
     ] {
         let error = system(&db, vec![update("gone", field, value)]).expect_err(field);
         assert!(error.to_string().contains("user_deleted"), "a system write of {field}: {error}");
@@ -733,6 +738,7 @@ fn deleted_is_final_on_each_path() {
         ("users.email", "UPDATE users SET email = 'back@x.test' WHERE id = ?1"),
         ("users.username", "UPDATE users SET username = 'back' WHERE id = ?1"),
         ("user_deleted", "UPDATE users SET role = 'member' WHERE id = ?1"),
+        ("user_deleted", "UPDATE users SET email_verified = 1 WHERE id = ?1"),
     ] {
         let error = raw_for(&db, sql, "gone").expect_err(sql);
         assert!(error.contains(refusal), "outside the scope, {sql}: {error}");

@@ -688,15 +688,10 @@ async fn a_delete_between_the_read_and_the_join_refuses_the_hello() {
     auth.user_changes_settled().await;
     assert_eq!(open.close_before_pong().await, Some(4003), "the open socket");
     drop(gate);
-    let answer = client.next_or_close().await;
-    match answer {
-        Ok(refused) => {
-            assert_eq!(refused["t"], "error", "{refused}");
-            assert!(["session_ended", "user_disabled"].contains(&refused["code"].as_str().unwrap_or_default()), "{refused}");
-            assert_eq!(client.close_code().await, Some(4003));
-        }
-        Err(code) => assert_eq!(code, Some(4003)),
-    }
+    // The delete settled before the gate opened, so the `hello` reads the ended session again: one outcome only.
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("session_ended")), "{answer}");
+    assert_eq!(client.close_code().await, Some(4003));
     assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 

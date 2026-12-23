@@ -279,13 +279,13 @@ BEGIN
 END"#,
     ),
     // Deleted is final (spec 6a), on each path, the auth scope included: a deleted row never gets its power, its
-    // address or its sign-in name back. Only `name` and the app's extra fields change.
+    // address, its sign-in name or a verified mark back. Only `name` and the app's extra fields change.
     (
         "users_deleted_final",
         r#"CREATE TRIGGER "users_deleted_final" BEFORE UPDATE ON "users"
 WHEN OLD."deleted" = 1 AND (NEW."deleted" IS NOT OLD."deleted" OR NEW."disabled" IS NOT OLD."disabled"
  OR NEW."superuser" IS NOT OLD."superuser" OR NEW."role" IS NOT OLD."role" OR NEW."email" IS NOT OLD."email"
- OR NEW."username" IS NOT OLD."username")
+ OR NEW."username" IS NOT OLD."username" OR NEW."email_verified" IS NOT OLD."email_verified")
 BEGIN SELECT RAISE(ABORT, 'user_deleted'); END"#,
     ),
     // Outside the auth scope no statement removes a `users` row (spec 6a, Q3): a delete is the state "deleted", and only
