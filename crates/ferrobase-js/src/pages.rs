@@ -13,7 +13,7 @@ pub const MAX_FRAME_ORIGINS: usize = 32;
 /// The most bytes of the JSON text of an answer.
 pub const MAX_FRAME_ANSWER_BYTES: usize = 16_384;
 
-/// The most characters of an entry that an error text shows.
+/// The most bytes of an entry that an error text shows.
 const MAX_ECHO_CHARS: usize = 120;
 
 /// The `frame-ancestors` sources of a page.
@@ -172,6 +172,12 @@ mod tests {
             "https://a.example//",
             "*",
             "'self'",
+            "https://a.example.",
+            "https://exämple.com",
+            "https://a.example;x",
+            "https://a.example,https://b.example",
+            "https://a.example:1:2",
+            "https://:443",
         ] {
             assert_eq!(web_origin(bad, &http), None, "{bad:?}");
         }
