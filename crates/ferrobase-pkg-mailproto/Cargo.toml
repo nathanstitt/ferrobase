@@ -63,6 +63,8 @@ data-encoding.workspace = true
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).
 mail-parser.workspace = true
+# The auth checks of an inbound message (spec 12.4, mail-3 ruling 2).
+mail-auth.workspace = true
 # The sanitizer of the HTML body (spec 10.5, ruling 18) and the text of an HTML body (ruling 20).
 ammonia.workspace = true
 # The answer body of a part, of a raw blob and of the HTML cache: the decoded chunks, one frame at a time, with the blob
@@ -95,6 +97,9 @@ ferrobase-spawn = { path = "../ferrobase-spawn" }
 tower.workspace = true
 # The frames of an answer body, one at a time (tests/http.rs).
 http-body.workspace = true
+# The DER form of an RSA key of the DKIM fixtures, for the signer of `mail-auth` (tests/auth_spike.rs). In Cargo.lock already,
+# through `mail-auth` and `rustls`.
+rustls-pki-types.workspace = true
 
 [[test]]
 name = "integration"

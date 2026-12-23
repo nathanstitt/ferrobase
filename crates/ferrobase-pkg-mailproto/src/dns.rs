@@ -413,7 +413,8 @@ mod fake {
     /// "aaaa": {…}, "txt": {"<name>": ["v=spf1 -all"]}, "ptr": {"192.0.2.1": ["mx.example.test"]}, "tlsa": {"<name>":
     /// {"secure": true, "records": [[3, 1, 1, "<hex>"]]}}, "fail": {"<name>": "timeout"}}`. Each key is optional. A name
     /// with no entry is `NxDomain`; a name of the table with no entry of the kind, and an empty list, are `NoRecords`. A
-    /// `fail` entry (`timeout`, `nxdomain`, `no_records` or `failed`) is the answer of each kind of the name.
+    /// `fail` entry is the answer of each kind of the name: `timeout`, `nxdomain`, `no_records`, `failed`
+    /// (`Failed("fake")`), `dnssec_bogus` (`Failed("dns_dnssec_bogus")`) or `nsec` (`Failed("dns_nsec")`).
     #[derive(Debug)]
     pub struct FakeDns {
         answers: BTreeMap<(&'static str, String), Answer>,
@@ -442,7 +443,8 @@ mod fake {
                     let key = match kind {
                         "ptr" => name.parse::<IpAddr>().map_err(|_| at("is not an IP address"))?.to_string(),
                         "fail" => {
-                            let error = fail_of(value).ok_or_else(|| at("is not timeout, nxdomain, no_records or failed"))?;
+                            let error =
+                                fail_of(value).ok_or_else(|| at("is not timeout, nxdomain, no_records, failed, dnssec_bogus or nsec"))?;
                             fails.insert(normal_name(name), error);
                             continue;
                         }
@@ -485,6 +487,10 @@ mod fake {
             "nxdomain" => Some(DnsError::NxDomain),
             "no_records" => Some(DnsError::NoRecords),
             "failed" => Some(DnsError::Failed("fake".to_string())),
+            // The two failures of a validating resolver (`outboundDane`, carry of mail-2): a bogus DNSSEC answer, and a
+            // proof of absence that does not validate.
+            "dnssec_bogus" => Some(DnsError::Failed("dns_dnssec_bogus".to_string())),
+            "nsec" => Some(DnsError::Failed("dns_nsec".to_string())),
             _ => None,
         }
     }
