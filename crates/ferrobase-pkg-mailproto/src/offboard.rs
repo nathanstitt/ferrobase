@@ -62,7 +62,7 @@ const PERSONAL_MAILBOX: &str =
 
 /// The direct member row of the user ?2 in the mailbox ?1 (the unique index allows one).
 const DIRECT_ROW: &str =
-    "SELECT \"id\", \"role\" FROM \"mailproto_members\" WHERE \"mailbox\" = ?1 AND \"user\" = ?2 AND \"group_id\" IS NULL LIMIT 1";
+    "SELECT \"id\" FROM \"mailproto_members\" WHERE \"mailbox\" = ?1 AND \"user\" = ?2 AND \"group_id\" IS NULL LIMIT 1";
 
 /// What the reads found for the leaver.
 struct Found {
@@ -82,8 +82,8 @@ struct Heir {
     id: String,
     /// The personal mailbox of the new owner.
     personal: Option<String>,
-    /// For each sole-owned mailbox, the direct member row of the new owner (id and role), when it has one.
-    rows: Vec<(String, Option<(String, String)>)>,
+    /// For each sole-owned mailbox, the id of the direct member row of the new owner, when it has one.
+    rows: Vec<(String, Option<String>)>,
 }
 
 /// The step: see the module text. `ids` gives the id of a new member row.
@@ -144,7 +144,7 @@ fn heir_of(conn: &Connection, heir: &str, sole_owned: &[String]) -> rusqlite::Re
     let mut statement = conn.prepare(DIRECT_ROW)?;
     let mut rows = Vec::new();
     for mailbox in sole_owned {
-        let mut found = statement.query_map(params![mailbox, heir], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut found = statement.query_map(params![mailbox, heir], |row| row.get::<_, String>(0))?;
         let direct = found.next().transpose()?;
         rows.push((mailbox.clone(), direct));
     }
@@ -184,10 +184,10 @@ fn ops_of(found: &Found, heir: Option<&Heir>, ids: &dyn RowIds) -> Result<(Vec<O
     let mut handed_over = 0;
     let rows = heir.map(|heir| heir.rows.iter().map(move |row| (heir, row))).into_iter().flatten();
     for (heir, (mailbox, direct)) in rows {
+        // The heir is no guest (refused above) and not deleted (core), so a direct row of the heir is never `owner` here:
+        // that row would count as another owner. A group row is never changed: only the heir's direct row.
         match direct {
-            Some((_, role)) if role == MemberRole::Owner.as_str() => continue,
-            // A group row is never changed: only the heir's direct row becomes `owner`.
-            Some((id, _)) => {
+            Some(id) => {
                 let set = [("role".to_string(), Value::Text(MemberRole::Owner.as_str().to_string()))].into_iter().collect();
                 ops.push(Op::Update { collection: members.clone(), id: RowId::from(id.clone()), set });
             }

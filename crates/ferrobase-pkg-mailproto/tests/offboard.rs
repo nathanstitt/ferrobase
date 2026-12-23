@@ -18,12 +18,14 @@
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` on each delete: a step that
 //! called back to the writer would wait for itself. A refused delete changes no row.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_auth::AuthError;
 use ferrobase_auth::ops::{DeleteAnswer, DeleteRequest};
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
+use ferrobase_packages::rust_package::RustPackage;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::route::{Recipient, RouteError, resolve};
@@ -31,7 +33,7 @@ use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
-use ferrobase_pkg_mailproto::{MailSettings, TARGET_GUEST, TARGET_NO_MAILBOX};
+use ferrobase_pkg_mailproto::{Mail, MailSettings, TARGET_GUEST, TARGET_NO_MAILBOX};
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
@@ -156,8 +158,21 @@ impl Fx {
 
     /// The delete of lea with `to` as the new owner, under the hang guard.
     async fn delete_lea(&self, to: Option<&str>, dry_run: bool) -> Result<DeleteAnswer, AuthError> {
+        self.delete(&self.lea, to, dry_run).await
+    }
+
+    /// The delete of `leaver` with `to` as the new owner, under the hang guard.
+    async fn delete(&self, leaver: &str, to: Option<&str>, dry_run: bool) -> Result<DeleteAnswer, AuthError> {
         let request = DeleteRequest { transfer_to: to.map(str::to_string), dry_run, ..DeleteRequest::default() };
-        tokio::time::timeout(HANG_GUARD, self.h.delete_user_to(&self.lea, request)).await.expect("the delete does not hang")
+        tokio::time::timeout(HANG_GUARD, self.h.delete_user_to(leaver, request)).await.expect("the delete does not hang")
+    }
+
+    /// The user `rob` with a personal mailbox that has only the `rule` address `rob@`, and no shared mailbox.
+    fn rob(&self) -> String {
+        let rob = self.h.make_user_with("rob", "member", Some("rob@corp.test"), None);
+        self.personal("rob", &rob);
+        self.address_row("rob", &test_id("box-rob"), "rule");
+        rob
     }
 
     /// Makes the personal mailbox `box-<name>` of `user` with its owner row.
@@ -370,6 +385,58 @@ async fn a_target_with_no_personal_mailbox_is_refused() {
     assert_eq!((detail["package"].as_str(), detail["reason"].as_str()), (Some("mailproto"), Some(TARGET_NO_MAILBOX)), "{detail}");
     assert!(!fx.is_deleted(&fx.lea));
     assert_eq!(fx.snapshot(), before);
+}
+
+/// D6 (ruling of the controller): a guest as the new owner is not refused when the step gives the guest nothing: rob has
+/// no `manual` address and no sole-owned shared mailbox. The rule address still goes, and the guest gets no row.
+#[tokio::test]
+async fn a_guest_target_with_nothing_to_receive_is_not_refused() {
+    let fx = fixture().await;
+    let rob = fx.rob();
+    let guest_rows = |fx: &Fx| (fx.rows(MEMBERS, eq("user", &fx.gus)).len(), fx.rows(ADDRESSES, eq("mailbox", &test_id("box-gus"))).len());
+    let before = guest_rows(&fx);
+    let answer = fx.delete(&rob, Some(&fx.gus), false).await.expect("not refused");
+    assert_eq!(answer.packages, counts(&[("addressesClosed", 1)]));
+    assert!(fx.is_deleted(&rob));
+    assert_eq!(guest_rows(&fx), before, "the guest gets no row");
+}
+
+/// D6 (ruling of the controller): a new owner with no personal mailbox is not refused when no `manual` address must
+/// move. The new owner still becomes the owner of rob's sole-owned shared mailbox: that needs no personal mailbox.
+#[tokio::test]
+async fn a_target_with_no_mailbox_and_no_manual_address_is_not_refused() {
+    let fx = fixture().await;
+    let rob = fx.rob();
+    let robs = shared("robs");
+    fx.insert(MAILBOXES, &[("id", text(&robs)), ("kind", text("shared")), ("name", text("robs"))]);
+    fx.member_row("rob-robs", &robs, ("user", &rob), "owner");
+    let answer = fx.delete(&rob, Some(&fx.nob), false).await.expect("not refused");
+    assert_eq!(answer.packages, counts(&[("addressesClosed", 1), ("mailboxesHandedOver", 1)]));
+    let pair = |who: &str| (format!("u:{who}"), "owner".to_string());
+    assert_eq!(fx.members_of(&robs), BTreeSet::from([pair(&rob), pair(&fx.nob)]));
+}
+
+/// The hold of the instance (fix round 1): after the stop of the package the `Mail` holds its instance only weakly, so
+/// the instance and its context (which holds the auth service) can go when the package does not start again. While
+/// the routes of the router still hold the instance, a new start gets the same instance. The twin: while the package
+/// runs, the `Mail` holds it.
+///
+/// The test does not wait for the instance to go: a reconcile run that the stop does not wait for (the run reads the
+/// stop before each step) can hold it for a short time after the stop.
+#[tokio::test]
+async fn a_stopped_package_holds_its_instance_weakly() {
+    let h = MailHarness::with_convert(&[]).await;
+    let mail = Mail::default();
+    let _router = mail.router(h.cx());
+    let handle = mail.start(Arc::clone(h.cx())).await.expect("the start");
+    assert!(mail.holds_instance(), "the twin: the running package holds its instance");
+    let instance = mail.made_instance().expect("the instance");
+    handle.stop().await;
+    assert!(!mail.holds_instance(), "the stopped package holds its instance weakly");
+    let handle = mail.start(Arc::clone(h.cx())).await.expect("the second start");
+    assert!(Arc::ptr_eq(&instance, &mail.made_instance().expect("the instance")), "a new start gets the same instance");
+    assert!(mail.holds_instance());
+    handle.stop().await;
 }
 
 /// D6.2: the old mail of lea's personal mailbox stays, and hal reads none of it after the transfer. The twin: lea read
