@@ -13,5 +13,5 @@
             "@playwright/test/*": ["./node_modules/@playwright/test/*"]
         }
     },
-    "include": ["*.ts"]
+    "include": ["*.ts", "../fixture/**/*.ts"]
 }

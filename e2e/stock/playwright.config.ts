@@ -13,7 +13,10 @@ process.env.FERROBASE_E2E_STOCK_TSCONFIG = tsconfig
 // the real path of the spec, which is e2e/node_modules (Flashwright); the `paths` of tsconfig.json here map it, and its
 // subpaths (`@playwright/test/cli` of orphans.spec.ts), to the stock package of e2e/stock/node_modules. Playwright applies
 // the `tsconfig` of the config to every file that it loads, imports and `require.resolve` too. A spec that still loaded
-// Flashwright beside the stock runner would fail: Playwright refuses a `test` of a second copy of itself.
+// Flashwright beside the stock runner would fail: Playwright refuses a `test` of a second copy of itself. The run maps
+// `@playwright/test` to the ES module file (index.mjs): Node does not see the named exports of its CommonJS main. tsc
+// finds no types for that file, so `tsc -p tsconfig.typecheck.json` maps it to the package directory instead; that
+// check reads the fixture specs and `@ferrobase/playwright` with the types of stock Playwright.
 export default {
     ...fixture,
     tsconfig,

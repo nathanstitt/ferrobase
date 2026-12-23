@@ -8,6 +8,8 @@
     },
     "devDependencies": {
         "@ferrobase/playwright": "link:../../playwright",
-        "@playwright/test": "1.65.1"
+        "@playwright/test": "1.65.1",
+        "@types/node": "^22.20.7",
+        "typescript": "^5.8.0"
     }
 }
