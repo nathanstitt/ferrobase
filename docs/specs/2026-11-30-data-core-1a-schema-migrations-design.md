@@ -91,6 +91,7 @@ Field options:
 - `required: true` gives `NOT NULL`. A field that is not required and has no default can hold `null`, and its TypeScript type includes `null`.
 - `default` is a literal of the field's type. It becomes the column `DEFAULT`, and the server uses it when an insert leaves the field out. The schema check applies to it the rules of a row value: the int and date ranges, the enum values, the json depth, and text without a NUL character. A field with a default is `NOT NULL` and can never hold `null`, also when it is not required.
 - `unique: true` gives a unique index on that one field.
+- An index in `indexes` can name `id` only as its last field, in a plain (not unique) index of two or more fields, such as `['mailbox', 'id']`: a read with equalities on the other fields then reads in `id` order from the index (a keyset read by `id`). The schema check refuses `id` as the first field, in the middle, alone, or in a unique index: the primary key indexes `id` already.
 - `relation` has `onDelete`: `restrict` (the default), `cascade` or `setNull`. `setNull` is refused on a required field.
 
 Every collection gets two columns that `schema.ts` does not declare: `id TEXT PRIMARY KEY`, which the client generates, and `_version INTEGER NOT NULL DEFAULT 1`. There are no automatic `created` or `updated` columns. (The write path sets `_version` on each insert: 1 for a new id, and 1 above the version of the deleted row for an id that the server remembers as deleted; spec 2b, section 11.4.)
@@ -282,6 +283,7 @@ Each line states what differs from the text above, or a detail that the text lef
 - The runner turns foreign keys off before its transaction and runs `foreign_key_check` before the commit; it does not use `defer_foreign_keys` (section 12, risk 3).
 - The table rebuild creates the temporary table `_new_<t>`, copies the rows, drops the old table and renames `_new_<t>`. A collection rename is always a rebuild.
 - An index name is `ix_<table>:<fields>`. Index names, `CHECK` names and column order are not compared.
+- A plain index can end with `id` (plan mail-2, Task 15): a keyset read in `id` order within an equality prefix. `id` first, in the middle, alone, or in a unique index is refused (section 4, "Field types").
 - The compiled JSON keeps the declaration order of collections and fields, always has `required`, and compiles a field's `unique: true` to an index. `InferInsert` is added beside `InferRow`. The collection names `compiled` and `collections` are refused.
 - The server bundle keys hooks by address `<package>/<collection>`, so the hooks of one package never run for a collection of another package with the same short name.
 - A change whose old row cannot be read is `OldRow::Unreadable { id }`: the change feed keeps the `id` and sends a delete.

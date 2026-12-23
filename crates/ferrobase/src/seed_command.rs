@@ -33,7 +33,7 @@ use crate::{
     migrate::Outcome,
     push_settings::PushSettings,
     seed_run::{FreshRun, RunKind, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
-    seed_settings::{seed_env_of, seed_limit_of, seed_start_of},
+    seed_settings::{seed_env_of, seed_limit_of, seed_start_of, seed_utc_offset_of},
     serve_settings,
 };
 
@@ -57,18 +57,20 @@ pub struct SeedArgs {
     pub limit: Option<Duration>,
 }
 
-/// The environment, the call limit and the first time of the seed clock of one run (rulings 13, 18, 46).
+/// The environment, the call limit, the first time of the seed clock and the offset of the seed's local midnight of one
+/// run (rulings 13, 18, 46).
 pub(crate) struct Plan {
     pub env: SeedEnv,
     pub limit: Duration,
     pub start_ms: i64,
+    pub utc_offset_minutes: i16,
 }
 
 /// The plan of a run from the flags and the settings of `layers`.
 ///
 /// # Errors
 ///
-/// `seed_env_name`, `invalid_config`: a name, a clock or a limit that the settings refuse.
+/// `seed_env_name`, `invalid_config`: a name, a clock, an offset or a limit that the settings refuse.
 pub(crate) fn plan_of(layers: &Layers, registry: &Registry, env: Option<&str>, limit_ms: Option<u64>) -> anyhow::Result<Plan> {
     let env = seed_env_of(env, layers, registry, DEFAULT_ENV)?;
     let limit = seed_limit_of(limit_ms, layers, registry)?;
@@ -76,7 +78,8 @@ pub(crate) fn plan_of(layers: &Layers, registry: &Registry, env: Option<&str>, l
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the system clock is before 1970")?;
     let now = i64::try_from(since.as_millis()).context("the system clock is too far in the future")?;
     let start_ms = seed_start_of(layers, registry)?.start_ms(now);
-    Ok(Plan { env, limit, start_ms })
+    let utc_offset_minutes = seed_utc_offset_of(layers, registry)?;
+    Ok(Plan { env, limit, start_ms, utc_offset_minutes })
 }
 
 /// `ferrobase seed` (rulings 17, 19, 29).
@@ -100,7 +103,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
             serde_json::to_value(done?).context("the report does not serialize")?
         }
         Ok(Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => bail!("{}: {}", error.code, error.message),
@@ -111,7 +114,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
 
 /// `seeded <n> packages for the environment <env> (run <r>): <names>; deleted <d> rows`.
 fn text_of(report: &Value) -> String {
-    let names: Vec<&str> = report["seeded"].as_array().map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names: Vec<&str> = report["seeded"].as_array().map_or_default(|names| names.iter().filter_map(Value::as_str).collect());
     format!(
         "seeded {} packages for the environment {} (run {}): {}; deleted {} rows\n",
         names.len(),
@@ -270,6 +273,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         kind: RunKind::InPlace(started.live_handles()),
         env: plan.env,
         start_ms: plan.start_ms,
+        utc_offset_minutes: plan.utc_offset_minutes,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
         counts,
@@ -312,6 +316,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         kind,
         env: plan.env,
         start_ms: plan.start_ms,
+        utc_offset_minutes: plan.utc_offset_minutes,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
         // A fresh run with no server: its seed pool has counts of its own.

@@ -812,6 +812,7 @@ fn the_readme_has_a_files_section() {
     for needle in [
         "POST /api/files",
         "/api/files/sign",
+        "GET /api/files/limits",
         "files.maxUploadMb",
         "files.urlMinutes",
         "files.unattachedHours",

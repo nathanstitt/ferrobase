@@ -68,7 +68,7 @@ fn convert_in(value: &mut Value, rule: Option<&str>) -> Result<(), NpmFormError>
                 Ok(Some(replacement)) => *value = replacement,
                 Ok(None) => {}
                 Err(NpmFormError::Unsupported(node)) => {
-                    let place = rule.map(|rule| format!(" (in the rule {rule})")).unwrap_or_default();
+                    let place = rule.map_or_default(|rule| format!(" (in the rule {rule})"));
                     return Err(NpmFormError::Unsupported(format!("{node}{place}")));
                 }
                 Err(other) => return Err(other),

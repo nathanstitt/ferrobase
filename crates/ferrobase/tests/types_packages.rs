@@ -14,7 +14,7 @@ const TSCONFIG: &str = "{
 ";
 
 fn schema_of(collection: &str, peer: Option<&str>) -> String {
-    let relation = peer.map(|address| format!(", other: relation('{address}')")).unwrap_or_default();
+    let relation = peer.map_or_default(|address| format!(", other: relation('{address}')"));
     format!(
         "import {{ collection, defineSchema, relation, text }} from '@ferrobase/client/schema'\n\nexport default defineSchema({{\n    {collection}: collection({{ fields: {{ title: text(){relation} }}, rules: {{}} }}),\n}})\n"
     )

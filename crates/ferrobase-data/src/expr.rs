@@ -799,11 +799,25 @@ impl Expr {
             Expr::Lte(a, b) => ordered(a, b, "<="),
             Expr::Gt(a, b) => ordered(a, b, ">"),
             Expr::Gte(a, b) => ordered(a, b, ">="),
-            // Not SQL's `IN`: the `eq` of each literal, joined by OR, has the kind guard of `eq`. An empty list is
+            // In general not SQL's `IN`: the `eq` of each literal, joined by OR, has the kind guard of `eq`. An empty list is
             // unknown on a null field (decision D8), else false.
             Expr::In(a, literals) if literals.is_empty() => {
                 let operand = a.operand_sql(user, columns);
                 Sql::new(format!("(CASE WHEN {} IS NULL THEN NULL ELSE 0 END)", operand.text), operand.params)
+            }
+            // Only text literals: the kind guard of each `eq` is the one test that the operand is text, so the list is
+            // one guard and SQL's `IN`, with the same result. SQLite searches a composite index with an `IN` and the
+            // other equalities of the filter (`user = ? AND message IN (..)` on the index (message, user)); with an OR
+            // of guarded equalities it cannot, and it searches an index of the other equalities alone, which can hold
+            // many more rows.
+            Expr::In(a, literals) if literals.iter().all(|literal| matches!(literal, Scalar::Text(_))) => {
+                let operand = a.operand_sql(user, columns);
+                let (kind, value) = (operand.kind(), operand.binary());
+                let marks = vec!["?"; literals.len()].join(", ");
+                Sql::new(
+                    format!("({} = 'text' AND {} IN ({marks}))", kind.text, value.text),
+                    [kind.params, value.params, literals.clone()].concat(),
+                )
             }
             Expr::In(a, literals) => {
                 let parts: Vec<Sql> = literals.iter().map(|literal| equal(a, &Expr::Value(literal.clone()))).collect();

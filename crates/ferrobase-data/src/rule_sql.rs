@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, RowId},
-    rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
+    rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
     scalar::{Row, Scalar, User},
     schema::{Collection, Field, FieldType, Schema},
 };
@@ -44,8 +44,10 @@ impl RowRule {
     /// table can tell the row from the rows that it scans.
     ///
     /// Each `exists` is `(EXISTS (SELECT 1 FROM "<other table>" AS o<N> WHERE <pair> AND ...))`, with
-    /// `N` from 0 in tree order. The other collection's read rule is not applied. The user's id and role
-    /// and every literal are bound values.
+    /// `N` from 0 in tree order. An `exists` with a join step adds `JOIN "<join table>" AS o<N+1> ON <pairs with
+    /// _other>`, and its other pairs go in the `WHERE`; each pair of the step is null-safe as a pair of `_on`. The other
+    /// collection's read rule is not applied, nor the join collection's. The user's id and role and every literal are
+    /// bound values.
     ///
     /// The tables must be `STRICT`, as the migrations make them: a pair whose two sides have one storage
     /// class compiles to a plain `IS` (see the module documentation).
@@ -53,7 +55,9 @@ impl RowRule {
     /// A rule that `Schema::validate` would refuse fails closed and gives `(0)`: a `collection` that the
     /// schema lacks, a condition that `Expr::check` refuses for its shape or size, too many nodes or
     /// `exists`, an `exists` with no pair or too many, or a pair with a field (of either collection) that
-    /// the schema lacks or that is a `json` field.
+    /// the schema lacks or that is a `json` field; for a join step, a join collection that the schema lacks or that is
+    /// `collection`, no pair or too many, no pair with `_other`, or a field of a pair that the schema lacks or that is a
+    /// `json` field.
     #[must_use]
     pub fn to_sql(&self, schema: &Schema, collection: &CollectionName, user: &User) -> (String, Vec<Scalar>) {
         self.sql(schema, collection, user, &Columns::Alias(ROW_ALIAS), None)
@@ -104,7 +108,7 @@ impl RowRule {
             RowRule::WithExists(tree) => {
                 let mut names: BTreeSet<&str> = tree.conditions().into_iter().flat_map(Expr::row_fields).collect();
                 for exists in tree.exists_nodes() {
-                    names.extend(exists.pairs.iter().filter_map(|(_, operand)| match operand {
+                    names.extend(exists.operands().filter_map(|operand| match operand {
                         Operand::Field(name) => Some(name.as_str()),
                         Operand::User(_) | Operand::Value(_) => None,
                     }));
@@ -125,7 +129,7 @@ impl RowRule {
         let Some(own) = schema.collections.get(collection) else { return fails_closed() };
         let sql = match self {
             RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(Some(user), columns),
-            RowRule::WithExists(tree) if compiles(tree, schema, own) => {
+            RowRule::WithExists(tree) if compiles(tree, schema, own, collection) => {
                 let context = Context { schema, own, own_name: collection, user, columns, exclude };
                 tree_sql(tree, &context, &mut 0)
             }
@@ -141,20 +145,37 @@ fn comparable(fields: &std::collections::BTreeMap<String, Field>, name: &str) ->
 }
 
 /// True when the tree has the shape that `RowRule::check` and `check_targets` accept against `schema`,
-/// for the collection `own`.
-fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection) -> bool {
+/// for the collection `own` (named `own_name`).
+fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &CollectionName) -> bool {
     let nodes = tree.exists_nodes();
+    let operand_ok = |operand: &Operand| {
+        !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
+            && !matches!(operand, Operand::Value(value) if is_nan(value))
+    };
     tree.node_count() <= MAX_NODES
-        && nodes.len() <= MAX_EXISTS
+        && tree.exists_count() <= MAX_EXISTS
         && tree.conditions().into_iter().all(|condition| condition.check_shape().is_ok())
         && nodes.into_iter().all(|exists| {
             let Some(other) = schema.collections.get(&exists.collection) else { return false };
+            let step_ok = exists.through.as_ref().is_none_or(|through| {
+                let Some(join) = schema.collections.get(&through.collection) else { return false };
+                through.collection != *own_name
+                    && (1..=MAX_PAIRS).contains(&through.pairs.len())
+                    && through.pairs.iter().any(|(_, operand)| matches!(operand, ThroughOperand::Other(_)))
+                    && through.pairs.iter().all(|(name, operand)| {
+                        comparable(&join.fields, name)
+                            && match operand {
+                                ThroughOperand::Other(field) => {
+                                    comparable(&other.fields, field)
+                                        && (cannot_be_null(&join.fields, name) || cannot_be_null(&other.fields, field))
+                                }
+                                ThroughOperand::Operand(operand) => operand_ok(operand),
+                            }
+                    })
+            });
             (1..=MAX_PAIRS).contains(&exists.pairs.len())
-                && exists.pairs.iter().all(|(name, operand)| {
-                    comparable(&other.fields, name)
-                        && !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
-                        && !matches!(operand, Operand::Value(value) if is_nan(value))
-                })
+                && exists.pairs.iter().all(|(name, operand)| comparable(&other.fields, name) && operand_ok(operand))
+                && step_ok
         })
 }
 
@@ -259,28 +280,68 @@ fn plain(other: &Sql, value: &Sql) -> Sql {
     Sql::new(format!("({} COLLATE BINARY IS {})", other.text, value.text), [other.params.clone(), value.params.clone()].concat())
 }
 
-/// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> WHERE <pair> AND ...))`. `next` is the number of the next alias.
+/// The class of the column `name` of `collection`; `None` when the schema lacks it or it is a `json` field.
+fn class_of(schema: &Schema, collection: &CollectionName, name: &str) -> Option<Class> {
+    schema.collections.get(collection).and_then(|collection| collection.fields.get(name)).and_then(|field| column_class(&field.field_type))
+}
+
+/// A pair of two columns, a column of the join table and a column of the `exists` table: plain `IS` when the two have
+/// one class, else guarded. Both are null-safe.
+fn columns_pair_sql(join: &Sql, join_class: Option<Class>, other: &Sql, other_class: Option<Class>) -> Sql {
+    match (join_class, other_class) {
+        (Some(a), Some(b)) if a == b => plain(join, other),
+        _ => pair_equal_sql(join, other),
+    }
+}
+
+/// The parts of SQL glued with `glue`, and their values in the same order.
+fn joined(parts: Vec<Sql>, glue: &str) -> Sql {
+    let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(glue);
+    Sql::new(text, parts.into_iter().flat_map(|part| part.params).collect())
+}
+
+/// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> WHERE <pair> AND ...))`. With a join step:
+/// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> JOIN "<join table>" AS o<N+1> ON <pairs with _other> WHERE <pairs of _on>
+/// AND <other pairs of the step>))`. `next` is the number of the next alias.
 fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
     let alias = format!("o{next}");
     *next += 1;
     let other = Columns::Alias(&alias);
-    let fields = context.schema.collections.get(&exists.collection).map(|collection| &collection.fields);
     let mut pairs: Vec<Sql> = exists
         .pairs
         .iter()
-        .map(|(name, operand)| {
-            let class = fields.and_then(|fields| fields.get(name)).and_then(|field| column_class(&field.field_type));
-            pair_sql(&other.field(name), class, operand, context)
-        })
+        .map(|(name, operand)| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
         .collect();
     if let Some(id) = context.exclude.filter(|_| exists.collection == *context.own_name) {
         let column = other.field("id");
         pairs.push(Sql::new(format!("{} IS NOT ?", column.text), [column.params, vec![Scalar::Text(id.to_string())]].concat()));
     }
-    let condition = pairs.iter().map(|pair| pair.text.as_str()).collect::<Vec<_>>().join(" AND ");
+    let mut join_text = String::new();
+    let mut join_params = Vec::new();
+    if let Some(through) = &exists.through {
+        let join_alias = format!("o{next}");
+        *next += 1;
+        let join = Columns::Alias(&join_alias);
+        let mut on = Vec::new();
+        for (name, operand) in &through.pairs {
+            let column = join.field(name);
+            let class = class_of(context.schema, &through.collection, name);
+            match operand {
+                ThroughOperand::Other(field) => {
+                    on.push(columns_pair_sql(&column, class, &other.field(field), class_of(context.schema, &exists.collection, field)));
+                }
+                ThroughOperand::Operand(operand) => pairs.push(pair_sql(&column, class, operand, context)),
+            }
+        }
+        let on = joined(on, " AND ");
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        join_text = format!(" JOIN \"{}\" AS {join_alias} ON {}", through.collection.table(), on.text);
+        join_params = on.params;
+    }
+    let condition = joined(pairs, " AND ");
     // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-    let text = format!("(EXISTS (SELECT 1 FROM \"{}\" AS {alias} WHERE {condition}))", exists.collection.table());
-    Sql::new(text, pairs.into_iter().flat_map(|pair| pair.params).collect())
+    let text = format!("(EXISTS (SELECT 1 FROM \"{}\" AS {alias}{join_text} WHERE {}))", exists.collection.table(), condition.text);
+    Sql::new(text, [join_params, condition.params].concat())
 }
 
 fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {

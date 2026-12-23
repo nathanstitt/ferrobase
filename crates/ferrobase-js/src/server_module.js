@@ -30,6 +30,10 @@
 // - inCall(): true while the JS of a call runs (false at the load).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
+// The functions of `ctx.clock` of a seed (plan seed dates, ruling 9). The module `ferrobase:seed-clock` is the file
+// `client/src/seed-clock.js`; only this module can import it (`resolver.rs`). It reads no global when a function runs.
+import { at as seedClockAt, dayAt as seedClockDayAt } from 'ferrobase:seed-clock'
+
 const native = globalThis.__ferrobaseNative
 delete globalThis.__ferrobaseNative
 
@@ -48,6 +52,8 @@ const MapConstructor = Map
 const ErrorConstructor = Error
 const TypeErrorConstructor = TypeError
 const RangeErrorConstructor = RangeError
+const TypeErrorPrototype = TypeError.prototype
+const RangeErrorPrototype = RangeError.prototype
 const DOMExceptionConstructor = DOMException
 const Uint8ArrayConstructor = Uint8Array
 const ArrayBufferIsView = ArrayBuffer.isView
@@ -1924,8 +1930,47 @@ async function seedPut(P, collection, row) {
 }
 
 /**
- * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `id`, `put`, `db`, `files`, `log`, `newId`, `users` and
- * `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`).
+ * The result of `work()`. A `RangeError` or a `TypeError` (the errors of `ferrobase:seed-clock`) is thrown again as
+ * `FerrobaseError('invalid_seed_date', message)`, so a failed seed has a stable code (plan seed dates, ruling 8). Each other
+ * thrown value is thrown again as it is.
+ */
+function seedDate(work) {
+    try {
+        return work()
+    } catch (error) {
+        const prototype = error !== null && typeof error === 'object' ? ReflectGetPrototypeOf(error) : null
+        if (prototype === RangeErrorPrototype || prototype === TypeErrorPrototype) {
+            throw new FerrobaseError('invalid_seed_date', StringConstructor(error.message))
+        }
+        throw error
+    }
+}
+
+/**
+ * `ctx.clock` of a seed (plan seed dates, ruling 9): a frozen object with the anchor of the run (`clock` of the context, which
+ * Rust gives from `SeedRunInfo`), `at(interval, day?)` and `dayAt(spec)`. The day of `at` replaces the anchor day; the offset
+ * stays. The object does not change during the run: it does not follow `Date`.
+ */
+function seedClockOf(clock) {
+    const day = clock.day
+    const utcOffsetMinutes = clock.utcOffsetMinutes
+    const anchor = ObjectFreeze({ __proto__: null, day, utcOffsetMinutes })
+    return ObjectFreeze({
+        day,
+        utcOffsetMinutes,
+        at(interval, otherDay) {
+            const from = otherDay === undefined ? anchor : { __proto__: null, day: otherDay, utcOffsetMinutes }
+            return seedDate(() => seedClockAt(interval, from))
+        },
+        dayAt(spec) {
+            return seedDate(() => seedClockDayAt(spec, anchor))
+        },
+    })
+}
+
+/**
+ * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `clock`, `id`, `put`, `db`, `files`, `log`, `newId`, `users`
+ * and `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`).
  */
 async function runSeed(entry, context) {
     const P = entry.P
@@ -1933,6 +1978,7 @@ async function runSeed(entry, context) {
     const files = filesOf(P)
     const ctx = ObjectFreeze({
         env,
+        clock: seedClockOf(context.clock),
         id(key) {
             const id = typeof key === 'string' ? P.seedRowId(env, key) : null
             if (typeof id !== 'string') {

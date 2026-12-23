@@ -135,6 +135,26 @@ fn hidden_when_has_one_form_only() {
     }
 }
 
+/// Ruling 2 of plan mail-2: `hiddenWhen` takes a dotted key. Each refused form has a twin that passes.
+#[test]
+fn hidden_when_takes_a_dotted_key() {
+    let cases = [
+        ("pkg.mailproto.a..b", "pkg.mailproto.a.b"),
+        ("pkg.mailproto.relay.", "pkg.mailproto.relay"),
+        ("pkg.mailproto.a.b.c.d", "!pkg.mailproto.a.b.c"),
+        ("pkg.mailproto.relay.Host", "pkg.mailproto.relay.host"),
+    ];
+    assert!(!cases.is_empty());
+    for (bad, good) in cases {
+        let text = front(&format!("title: A\nsummary: B\nhiddenWhen: '{good}'\n"));
+        let parsed = parse_topic("a", &text).unwrap_or_else(|reason| panic!("{good}: {reason}"));
+        assert_eq!(parsed.hidden_when.as_deref(), Some(good));
+        let text = front(&format!("title: A\nsummary: B\nhiddenWhen: '{bad}'\n"));
+        let reason = parse_topic("a", &text).unwrap_err();
+        assert!(reason.contains("hiddenWhen must be"), "{bad}: {reason}");
+    }
+}
+
 #[test]
 fn links_outside_code_are_found_in_text_order() {
     let body = "[b](help://notes:b) and `[x](help://notes:in-span)`\n```\n[y](help://notes:in-fence)\n```\n[c](help://other:c) [web](https://x.test)\n";

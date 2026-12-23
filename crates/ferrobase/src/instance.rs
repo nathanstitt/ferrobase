@@ -72,8 +72,8 @@ pub struct Opened {
     /// The open instance. Close it with [`Instance::close`].
     pub instance: Instance,
     /// The ready value: `{"event":"ready","seq":...,"buildId":...}`, and with `Standalone` the `url` of the listener and
-    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day` and `startMs`) when the start
-    /// seeded.
+    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day`, `startMs`,
+    /// `utcOffsetMinutes`) when the start seeded.
     pub ready: serde_json::Value,
 }
 
@@ -298,12 +298,13 @@ impl Instance {
             reloader,
             ota,
             updates,
-            seed_start_ms,
+            seed_start,
             auth,
             files,
             mailer,
             push,
             convert,
+            convert_background,
             backup,
             control,
             tls,
@@ -355,8 +356,9 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
-        if let Some(start_ms) = seed_start_ms {
-            ready["seed"] = serde_json::json!({"day": ferrobase_data::seed::day_text(start_ms), "startMs": start_ms});
+        if let Some((start_ms, utc_offset_minutes)) = seed_start {
+            let day = ferrobase_data::seed::day_text(start_ms);
+            ready["seed"] = serde_json::json!({"day": day, "startMs": start_ms, "utcOffsetMinutes": utc_offset_minutes});
         }
         // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
         // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly
@@ -412,7 +414,7 @@ impl Instance {
         // installs is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
         let rust_source: rust_runtime::RoutesSource = {
             let live = Arc::downgrade(&live);
-            Arc::new(move || live.upgrade().map(|live| live.current().rust_routes.clone()).unwrap_or_default())
+            Arc::new(move || live.upgrade().map_or_default(|live| live.current().rust_routes.clone()))
         };
         // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is
         // the one of the live generation (fact C30).
@@ -462,8 +464,11 @@ impl Instance {
         #[cfg(feature = "test-support")]
         let routes = routes
             .merge(live::test_router(Arc::downgrade(&live)))
-            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert)))
+            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert), convert_background))
             .merge(log_test_router());
+        // The Rust packages hold their own clones of the org gate; only the test routes keep this one.
+        #[cfg(not(feature = "test-support"))]
+        drop(convert_background);
         let routes = match harness_control {
             Some(control) => routes.merge(control),
             None => routes,

@@ -558,10 +558,21 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     Ok(sources)
 }
 
-/// `^[a-z][a-zA-Z0-9]{0,47}$`
+/// The most parts of a setting key (ruling 2 of plan mail-2).
+const MAX_KEY_PARTS: usize = 3;
+/// The most bytes of a setting key.
+const MAX_KEY_BYTES: usize = 48;
+
+/// 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`, `queue.perDomain`). The same form is
+/// in `is_package_key` of `ferrobase-config` (the registry) and in `is_setting_key` of `ferrobase-build` (help): neither
+/// crate depends on this one, so a change of the form changes all three.
 fn is_setting_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    key.len() <= 48 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+    key.len() <= MAX_KEY_BYTES
+        && key.split('.').count() <= MAX_KEY_PARTS
+        && key.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
@@ -569,7 +580,14 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
         if is_setting_key(key) {
             return Ok(());
         }
-        Err(ctx.err("manifest_key", section, format!("the key \"{}\" must match ^[a-z][a-zA-Z0-9]{{0,47}}$", clip(key))))
+        Err(ctx.err(
+            "manifest_key",
+            section,
+            format!(
+                "the key \"{}\" must be 1 to {MAX_KEY_PARTS} parts of [a-z][a-zA-Z0-9]* joined by \".\", at most {MAX_KEY_BYTES} bytes",
+                clip(key)
+            ),
+        ))
     };
     for (section, count) in [("config", config.len()), ("secrets", secrets.len())] {
         if count > MAX_ENTRIES {
@@ -603,6 +621,16 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
     }
     if let Some(key) = config.keys().find(|key| secrets.contains_key(*key)) {
         return Err(ctx.err("manifest_key", &format!("secrets.{key}"), "a key is in config and in secrets"));
+    }
+    // The registry refuses this at the start too; the check here shows it at build time (ruling 2 of plan mail-2).
+    let keys: Vec<(&str, &String)> = config.keys().map(|key| ("config", key)).chain(secrets.keys().map(|key| ("secrets", key))).collect();
+    for (section, inner) in &keys {
+        if let Some((_, outer)) =
+            keys.iter().find(|(_, outer)| inner.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with('.')))
+        {
+            let message = format!("the key \"{}\" is below the key \"{}\", which holds a value", clip(inner), clip(outer));
+            return Err(ctx.err("manifest_key", &format!("{section}.{inner}"), message));
+        }
     }
     Ok(())
 }

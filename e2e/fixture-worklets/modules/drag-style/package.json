@@ -1,0 +1,8 @@
+{
+    "name": "drag-style",
+    "version": "0.0.0",
+    "type": "module",
+    "main": "lib/module/index.js",
+    "module": "lib/module/index.js",
+    "exports": { ".": "./lib/module/index.js" }
+}
