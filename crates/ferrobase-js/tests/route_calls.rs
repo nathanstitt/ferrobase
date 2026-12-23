@@ -39,6 +39,19 @@ const SCHEMA: &str = r#"{
                 "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         },
+        "invoices": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "total": { "type": "int", "required": false, "write": { "_or": [] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
         "vault": {
             "fields": { "title": { "type": "text", "required": false } },
             "indexes": [],
@@ -1682,6 +1695,88 @@ fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
         let title = server.row_text("notes/notes", body["id"].as_str().unwrap(), "title").unwrap();
         assert_eq!((title, server.vault_titles()), expected(before, commit, "server"), "{path}");
     }
+}
+
+/// The code of the README example of a field that server code computes ("Rules"): `total` of `notes/invoices` has the
+/// write rule `or()`. A `before` hook sets it for a create titled `before`; a `beforeCommit` hook writes it through its
+/// `db` for a create titled `commit`. The route `/total/:id` writes it through `ctx.db`, then through `ctx.admin.db`.
+const COMPUTED_FIELD: &str =
+    "hooks.before('notes/invoices', 'create', (ctx) => { if (ctx.record.title === 'before') ctx.record.total = 7 })
+hooks.beforeCommit('notes/invoices', async (ctx) => {
+    for (const change of ctx.changes) {
+        if (change.record !== null && change.record.title === 'commit' && change.record.total !== 9) {
+            await ctx.db.update('notes/invoices', change.id, { total: 9 })
+        }
+    }
+})
+const attempt = async (run) => { try { await run(); return 'ok' } catch (error) { return `${error.code} ${error.message}` } }
+routes.post('/total/:id', async (request, ctx) => Response.json({
+    user: await attempt(() => ctx.db.update('notes/invoices', ctx.params.id, { total: 5 })),
+    admin: await attempt(() => ctx.admin.db.update('notes/invoices', ctx.params.id, { total: 6 })),
+}))
+";
+
+impl Server {
+    /// The integer of the field `field` of the row `id`, or `None` for no row or no integer.
+    fn row_int(&self, name: &str, id: &str, field: &str) -> Option<i64> {
+        let row = self.db.get_record(&Authority::Full, &collection(name), &RowId::from(id)).unwrap()?;
+        match row.get(field) {
+            Some(Value::Int(number)) => Some(*number),
+            _ => None,
+        }
+    }
+}
+
+/// A row of `notes/invoices` of alice with the title `title` and, when given, the total `total`.
+fn invoice(id: &str, title: &str, total: Option<i64>) -> Row {
+    let mut row: Row = [
+        ("id".to_string(), Value::Text(test_id(id))),
+        ("owner".to_string(), Value::Text(alice_id())),
+        ("title".to_string(), Value::Text(title.to_string())),
+    ]
+    .into();
+    if let Some(total) = total {
+        row.insert("total".to_string(), Value::Int(total));
+    }
+    row
+}
+
+/// The claims of the README for a field that server code computes: a client write of `total` is `rule_denied` and names
+/// the field, a client create that leaves it out passes; `ctx.db` of a route is refused and `ctx.admin.db` passes; a
+/// `before` hook that sets `record.total` in a client write and a `beforeCommit` hook that writes it through its `db` pass.
+#[test]
+fn a_field_that_server_code_computes_is_refused_to_a_client_and_to_ctx_db_and_written_by_hooks_and_admin_db() {
+    let server = server(COMPUTED_FIELD);
+    let invoices = collection("notes/invoices");
+    let user = alice().user;
+
+    let denied = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i1", "client", Some(3)) }]);
+    let Err(error) = denied else { panic!("a client create that sets total passed") };
+    assert_eq!(error.code(), "rule_denied", "{error}");
+    assert!(error.to_string().contains("\"total\""), "the message names the field: {error}");
+    assert!(server.row_text("notes/invoices", &test_id("i1"), "title").is_none());
+
+    let created = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i2", "client", None) }]);
+    assert_eq!(created, Ok(()), "a client create that leaves total out passes");
+    let set: Row = [("total".to_string(), Value::Int(4))].into();
+    let denied = server.client_write(&user, vec![Op::Update { collection: invoices.clone(), id: RowId::from(test_id("i2")), set }]);
+    let Err(error) = denied else { panic!("a client update of total passed") };
+    assert_eq!(error.code(), "rule_denied", "{error}");
+    assert!(error.to_string().contains("\"total\""), "{error}");
+
+    let body = json_of(&server, server.route("POST", &format!("/total/{}", test_id("i2")), Some(alice())), 200);
+    let refused = body["user"].as_str().unwrap();
+    assert!(refused.starts_with("rule_denied ") && refused.contains("total"), "ctx.db is refused and names the field: {body}");
+    assert_eq!(body["admin"], "ok", "ctx.admin.db writes total: {body}");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i2"), "total"), Some(6));
+
+    let hooked = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i3", "before", None) }]);
+    assert_eq!(hooked, Ok(()), "a before hook sets total in a client write");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i3"), "total"), Some(7));
+
+    let committed = server.client_write(&user, vec![Op::Insert { collection: invoices, row: invoice("i4", "commit", None) }]);
+    assert_eq!(committed, Ok(()), "a beforeCommit hook writes total through its db");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i4"), "total"), Some(9));
 }
 
 /// The routes of the tests of `ctx.client`: the client as the route sees it, and the sorted names of the request headers.
