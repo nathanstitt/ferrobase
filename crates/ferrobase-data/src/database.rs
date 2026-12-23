@@ -3352,7 +3352,7 @@ fn offboard_batch(
     conn: &mut Connection,
     schema: &Schema,
     feed: &Feed<'_>,
-    (tools, scope, kind): (Tools<'_>, &ScopeFlag, ActorKind),
+    (tools, scope, actor): (Tools<'_>, &ScopeFlag, AuditActor),
     (first, plan, ops, also, at): (PartiesJob, OffboardPlan, Vec<Op>, ReportJob, i64),
 ) -> Result<OffboardEnd, WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
@@ -3362,7 +3362,8 @@ fn offboard_batch(
     };
     let parties = first(&tx)?;
     let dry_run = parties.dry_run;
-    let origin = Origin { kind, ..plain_origin(None) };
+    // The actor of the audit rows is `actor`, not one of the origin: the origin has no caller, so the steps run as before.
+    let origin = plain_origin(None);
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let staged = {
         tx.flush_prepared_statement_cache();
@@ -3394,7 +3395,6 @@ fn offboard_batch(
         let current = u64::try_from(seq - 1).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
         return Ok(OffboardEnd::Unchanged(current));
     }
-    let actor = AuditActor::of(&origin);
     let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
     tools.wake_jobs(batch.jobs_added);
     tracing::debug!(seq, "offboard commit");
@@ -3733,8 +3733,8 @@ pub(crate) enum WriterCommand {
     },
     /// A user delete with its offboard (`offboard_batch`): a system write whose middle stage runs outside the auth scope.
     Offboard {
-        /// The actor kind of the audit rows of the write: `cli` for a delete of the control socket, else `system`.
-        kind: ActorKind,
+        /// The actor of the audit rows of the write (`Database::offboard_write_as`).
+        actor: AuditActor,
         first: PartiesJob,
         plan: OffboardPlan,
         ops: Vec<Op>,
@@ -5240,7 +5240,7 @@ fn writer_loop(
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
                 let _ = reply.send(answer);
             }
-            WriterCommand::Offboard { kind, first, plan, ops, also, span, reply } => {
+            WriterCommand::Offboard { actor, first, plan, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -5262,7 +5262,7 @@ fn writer_loop(
                 let ran = {
                     let _scope = scope.enter();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, kind), (first, plan, ops, also, now))
+                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, actor), (first, plan, ops, also, now))
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -7555,7 +7555,7 @@ impl Database {
     /// and the value of `also`.
     ///
     /// The commit writes the audit rows of each change of a registered collection: the reassign, the writes of the steps
-    /// and the ops. Their actor kind is `system`; [`Database::offboard_write_as`] gives another. A dry run writes none.
+    /// and the ops. Their actor is `system`; [`Database::offboard_write_as`] gives another. A dry run writes none.
     ///
     /// # Errors
     ///
@@ -7569,18 +7569,22 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(Option<u64>, T), WriteError> {
-        self.offboard_write_as(ActorKind::System, first, plan, ops, also)
+        let system = AuditActor { kind: ActorKind::System, user: None, named: false };
+        self.offboard_write_as(system, first, plan, ops, also)
     }
 
-    /// [`Database::offboard_write`] whose audit rows record the actor kind `kind`: `cli` for a delete of the control
-    /// socket. A kind of `user` is recorded as `system`, as in [`Database::system_write_as`].
+    /// [`Database::offboard_write`] whose audit rows record `actor`: the kind `cli` for a delete of the control socket,
+    /// and a user for a delete that a user started. When `actor.named` is true, the commit checks the user against
+    /// `users` and refuses a disabled or deleted one (`unknown_actor`), as for `Origin::actor`. When it is false, the
+    /// commit records the user with no check, as it records the caller of a session.
     ///
     /// # Errors
     ///
-    /// The errors of [`Database::offboard_write`].
+    /// The errors of [`Database::offboard_write`]; `unknown_actor` for a named actor that is not an enabled, not-deleted
+    /// user.
     pub fn offboard_write_as<T: Send + 'static>(
         &self,
-        kind: ActorKind,
+        actor: AuditActor,
         first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
         plan: OffboardPlan,
         ops: Vec<Op>,
@@ -7595,7 +7599,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         let span = crate::TraceContext::capture();
-        let command = WriterCommand::Offboard { kind, first: Box::new(first), plan, ops, also, span, reply };
+        let command = WriterCommand::Offboard { actor, first: Box::new(first), plan, ops, also, span, reply };
         self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the offboard write gave no value".into()))?;

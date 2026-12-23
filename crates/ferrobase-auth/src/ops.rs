@@ -1451,18 +1451,28 @@ fn delete_with(auth: &Auth, deleter: &Deleter, id: &str, request: &DeleteRequest
             Ok((ended, answer))
         }
     };
-    // The audit rows of the delete record `cli` for an op of the control socket, as the other admin writes do.
-    let kind = match deleter {
-        Deleter::Admin(actor) => actor.audit_kind(),
-        Deleter::Server { .. } | Deleter::Own { .. } => ferrobase_data::ActorKind::System,
-    };
     let (seq, (ended, answer)) =
-        auth.db.offboard_write_as(kind, first, plan, vec![op], also).map_err(|error| refusal.or(error, map_guard))?;
+        auth.db.offboard_write_as(audit_actor(deleter, id), first, plan, vec![op], also).map_err(|error| refusal.or(error, map_guard))?;
     // A dry run rolled the end of the sessions back: no socket closes.
     if seq.is_some() {
         auth.after_end(ended);
     }
     Ok(answer)
+}
+
+/// The actor of the audit rows of the delete of `leaver` by `deleter`. An admin op records its kind (`cli` for the control
+/// socket), as the other admin writes do. A delete that a user started names that user:
+/// - Server code: the user of the route, named, so the commit checks that it is an enabled, not-deleted user.
+/// - A self-delete: the leaver, not named. The commit makes the leaver deleted before its audit rows, so the check of a
+///   named actor would refuse it. The check of the deleter in the write (`deleter_in`) has read the session of the
+///   leaver in this transaction, as a client write has its caller, which the commit also records with no check.
+fn audit_actor(deleter: &Deleter, leaver: &str) -> ferrobase_data::AuditActor {
+    use ferrobase_data::{ActorKind, AuditActor};
+    match deleter {
+        Deleter::Admin(actor) => AuditActor { kind: actor.audit_kind(), user: None, named: false },
+        Deleter::Server { user, .. } => AuditActor { kind: ActorKind::User, user: Some(user.as_str().to_string()), named: true },
+        Deleter::Own { .. } => AuditActor { kind: ActorKind::User, user: Some(leaver.to_string()), named: false },
+    }
 }
 
 /// The fields of the state "deleted" (spec 6a): `deleted` and `disabled` true, no power (`superuser` false, `role` the

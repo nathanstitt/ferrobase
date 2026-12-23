@@ -12,11 +12,11 @@ use std::{
 };
 
 use ferrobase_data::{
-    ActorKind, AuditEntry, AuditSet, AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError, HookInput,
-    HookKind, HookReply, HookSession, HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput, OffboardParties,
-    OffboardPhase, OffboardPlan, OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess, PackageName, Peers,
-    Row, RustStep, Schema, TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied, package_scope::PackageScope,
-    test_id,
+    ActorKind, AuditActor, AuditEntry, AuditSet, AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError,
+    HookInput, HookKind, HookReply, HookSession, HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput,
+    OffboardParties, OffboardPhase, OffboardPlan, OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess,
+    PackageName, Peers, Row, RustStep, Schema, TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied,
+    package_scope::PackageScope, test_id,
 };
 
 /// The private tables of auth and the guarded `users` columns: `role` and `deleted` are guarded, as in the auth crate.
@@ -782,6 +782,55 @@ fn audit_rows(fx: &Fx, seq: Option<u64>) -> BTreeSet<(String, String, String, St
         .unwrap()
 }
 
+/// The actor of a delete of the control socket.
+fn cli() -> AuditActor {
+    AuditActor { kind: ActorKind::Cli, user: None, named: false }
+}
+
+/// Nothing in a user delete can change the audit log, also when it ignores the refusal; each case leaves the audit log
+/// as it was. No collection row changes, so a delete that passes takes the path of a commit with no new number.
+/// - A raw statement of a step (`read`) is out of the package's reach (`package_scope`): the delete fails
+///   (`offboard_failed`).
+/// - An op of a step (`write`) is refused before it runs (`audit_read_only`, a decided refusal, as for a record write of
+///   server code): the step can go on, and the delete commits with no change of the audit log.
+/// - A statement of `also` that the read-only layer refuses: the commit sees the refusal that `also` ignored, and the
+///   delete fails with `audit_read_only`.
+#[test]
+fn a_write_of_the_audit_log_in_a_user_delete_changes_no_audit_row() {
+    let fx = open_audited();
+    let before = audit_rows(&fx, None);
+    let ignored: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (raw_seen, op_seen) = (ignored.clone(), ignored.clone());
+    let raw = step("a", move |tx, _| {
+        let refused = tx.read(|conn| conn.execute("DELETE FROM audit", [])).unwrap_err();
+        raw_seen.lock().unwrap().push(refused.code().to_string());
+        Ok(OffboardCounts::new())
+    });
+    let op = step("a", move |tx, _| {
+        let row = row(&[("id", text(&id("a1")))]);
+        let refused = tx.write(vec![Op::Insert { collection: CollectionName::parse("audit").unwrap(), row }]).unwrap_err();
+        op_seen.lock().unwrap().push(refused.code().to_string());
+        Ok(OffboardCounts::new())
+    });
+    let mut ends = Vec::new();
+    for step in [raw, op] {
+        let end = offboard(&fx, parties(None), rust_plan(vec![step]), Vec::new());
+        ends.push(end.map_or_else(|error| error.code().to_string(), |_| "committed".to_string()));
+        assert_eq!(audit_rows(&fx, None), before);
+    }
+    let also = |tx: &rusqlite::Transaction<'_>, _: &OffboardReport| {
+        // The error of the statement is ignored: the commit must still see the refusal.
+        let _ = tx.execute("DELETE FROM audit", []);
+        Ok(())
+    };
+    let error = fx.db.offboard_write(|_| Ok(parties(None)), OffboardPlan::default(), Vec::new(), also).unwrap_err();
+    ends.push(error.code().to_string());
+    assert_eq!(audit_rows(&fx, None), before);
+    let ignored = ignored.lock().unwrap().clone();
+    assert_eq!(ignored, ["package_scope", "audit_read_only"], "the errors that the steps ignored");
+    assert_eq!(ends, ["offboard_failed", "committed", "audit_read_only"]);
+}
+
 /// The audit log records the writes of a user delete as it records each system write: the core reassign and the write
 /// of a step, with the actor kind of the delete. A dry run records nothing.
 #[test]
@@ -796,12 +845,11 @@ fn the_audit_log_records_the_offboard_and_a_dry_run_records_nothing() {
     };
     let dry = OffboardParties { dry_run: true, ..parties(Some("heir")) };
     let also = |_: &rusqlite::Transaction<'_>, _: &OffboardReport| Ok(());
-    let (seq, ()) = fx.db.offboard_write_as(ActorKind::Cli, move |_| Ok(dry), rust_plan(vec![add()]), state_change(), also).unwrap();
+    let (seq, ()) = fx.db.offboard_write_as(cli(), move |_| Ok(dry), rust_plan(vec![add()]), state_change(), also).unwrap();
     assert_eq!(seq, None);
     assert_eq!(audit_rows(&fx, None), before);
 
-    let (seq, ()) =
-        fx.db.offboard_write_as(ActorKind::Cli, |_| Ok(parties(Some("heir"))), rust_plan(vec![add()]), state_change(), also).unwrap();
+    let (seq, ()) = fx.db.offboard_write_as(cli(), |_| Ok(parties(Some("heir"))), rust_plan(vec![add()]), state_change(), also).unwrap();
     let row = |op: &str, collection: &str, record: &str| (op.to_string(), collection.to_string(), id(record), "cli".to_string());
     let expected = BTreeSet::from([
         row("update", "notes/notes", "n1"),
