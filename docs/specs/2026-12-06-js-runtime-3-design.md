@@ -329,7 +329,7 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 - `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
   values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call
   (`Outside::memory_bytes`): 16 MiB by default (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a
-  route call (see "The memory of a route call" below). Rust counts the bytes of the JSON text, with its escapes, before
+  route call or an `rpc.define` call (see "The memory of a route call" below). Rust counts the bytes of the JSON text, with its escapes, before
   it copies a value; the size of the rows in the JS heap is not counted and can be larger. `SQLITE_LIMIT_LENGTH` of the
   read has the same bound. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that
   alone is larger than this bound is `too_many_rows` too.
@@ -352,8 +352,9 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 **The memory of a route call** (ruling 16 of plan `user-sql-read`, Option A).
 
 - The manifest field `routeMemoryMb` (a whole number of MiB, at least 1) is the memory limit of the runtime of each
-  route call of the package. It is not for the other calls: jobs, `after` hooks, registry functions, listeners,
-  functions of `rpc.define` and function rules of channels have `--shared-call-memory-mb`.
+  call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route
+  does). Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call
+  (`--shared-call-memory-mb`).
 - The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
   is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
   `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given

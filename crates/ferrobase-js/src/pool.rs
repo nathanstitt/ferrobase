@@ -65,9 +65,9 @@ pub struct PoolSettings {
     pub shared_call_memory_bytes: usize,
     /// The total of the call runtimes of one shared thread: 2 GiB.
     pub shared_thread_memory_bytes: usize,
-    /// The most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest,
-    /// `--call-memory-max-mb`): 256 MiB. The pool cuts a larger value of the bundle to it, and to
-    /// `shared_thread_memory_bytes`, with an `error` log (ruling 16 of plan user-sql-read).
+    /// The most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of
+    /// its manifest, `--call-memory-max-mb`): 256 MiB. The pool cuts a larger value of the bundle to it, and to the
+    /// whole places of a thread, with an `error` log (ruling 16 of plan user-sql-read).
     pub call_memory_max_bytes: usize,
     /// The longest time that the JS of one call on a shared thread runs with no wait: 1 s.
     pub turn_limit: Duration,
@@ -594,7 +594,7 @@ fn cut_route_memory(bundle: &mut Bundle, settings: &PoolSettings) {
                 package = %package,
                 asked_bytes = *memory,
                 given_bytes = ceiling,
-                "route_memory_cut: the package asks more memory for the calls of its routes than --call-memory-max-mb allows; its route calls get the maximum"
+                "route_memory_cut: the package asks more memory for the calls of its routes and rpc functions than --call-memory-max-mb allows; those calls get the maximum"
             );
             *memory = ceiling;
         }
@@ -1718,7 +1718,8 @@ impl Pool {
         shared::place_of_memory(&self.shared, class, generation, memory).await
     }
 
-    /// The memory limit of a route call of the registration `index` in the generation `generation`: the route memory of
+    /// The memory limit of a route call or an `rpc.define` call of the registration `index` in the generation
+    /// `generation`: the route memory of
     /// its package (`Bundle::route_memory`, which the pool cut), or `None` for a package with none (the memory of a
     /// place). A generation that is gone has no thread either: the wait for the place then ends with no place.
     pub(crate) fn route_memory_of(&self, generation: u64, index: usize) -> Option<usize> {

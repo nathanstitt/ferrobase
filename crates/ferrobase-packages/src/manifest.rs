@@ -222,7 +222,8 @@ pub struct CompiledManifest {
     pub client: ClientParts,
     /// The native modules of the client.
     pub native_modules: Vec<String>,
-    /// The memory limit of the call of each route of the package, in MiB (`routeMemoryMb`); `None` keeps the memory of a
+    /// The memory limit of the call of each route and `rpc.define` function of the package, in MiB (`routeMemoryMb`);
+    /// `None` keeps the memory of a
     /// call of a shared thread (`--shared-call-memory-mb`). The only key that a manifest with no value leaves out, so that
     /// it stores the JSON of an older binary (ruling 26 of user-sql-read).
     #[serde(default, skip_serializing_if = "Option::is_none")]

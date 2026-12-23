@@ -1108,8 +1108,9 @@ impl App {
         )
     }
 
-    /// The memory limit in bytes of the route calls of each JS package whose manifest gives `routeMemoryMb`, as the
-    /// manifest asks: the pool cuts it to the operator maximum (`Bundle::route_memory`, ruling 16 of user-sql-read).
+    /// The memory limit in bytes of the route and `rpc.define` calls of each JS package whose manifest gives
+    /// `routeMemoryMb`, as the manifest asks: the pool cuts it to the operator maximum (`Bundle::route_memory`, ruling 16
+    /// of user-sql-read).
     #[must_use]
     pub fn route_memory(&self) -> BTreeMap<PackageName, usize> {
         self.packages

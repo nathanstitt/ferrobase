@@ -142,9 +142,9 @@ pub struct CallStart {
     /// call of a pool with `PoolSettings::seed_turn_limit` (plan 4d, ruling 46). `None` keeps the one of the thread.
     pub turn_limit: Option<std::time::Duration>,
     /// The memory limit of the runtime of this call on a shared thread, when it is not the one of the thread
-    /// (`RuntimeKind::Shared::call_memory_bytes`): a route call of a package with `routeMemoryMb` (ruling 16 of
-    /// user-sql-read). It is also the limit of the bytes that Rust holds for the call. The pool gave the call its places
-    /// for it. `None` keeps the one of the thread; a write runtime does not read it.
+    /// (`RuntimeKind::Shared::call_memory_bytes`): a route call or an `rpc.define` call of a package with
+    /// `routeMemoryMb` (ruling 16 of user-sql-read). It is also the limit of the bytes that Rust holds for the call. The
+    /// pool gave the call its places for it. `None` keeps the one of the thread; a write runtime does not read it.
     pub memory_bytes: Option<usize>,
 }
 

@@ -70,7 +70,7 @@ pub struct ServerCodeSettings {
     pub shared_call_memory_mb: usize,
     /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
     pub shared_thread_memory_mb: usize,
-    /// `--call-memory-max-mb`: the most memory that a package can give the call of one of its routes (`routeMemoryMb`),
+    /// `--call-memory-max-mb`: the most memory that a package can give a route call or an `rpc.define` call (`routeMemoryMb`),
     /// 256; at least `--shared-call-memory-mb`, at most the whole places of a thread (`floor(thread / call) * call`).
     pub call_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
@@ -414,8 +414,9 @@ pub struct ServerCodeFlags {
     /// --shared-call-memory-mb, it gives the calls at one time on a thread; it cannot be below it.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub shared_thread_memory_mb: Option<usize>,
-    /// The most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest), in MiB
-    /// (default 256, or the nearest value from --shared-call-memory-mb to --shared-thread-memory-mb). A package
+    /// The most memory that a package can give the call of one of its routes or `rpc.define` functions (`routeMemoryMb`
+    /// of its manifest), in MiB (default 256, or the nearest value from --shared-call-memory-mb to the whole places of a
+    /// thread, floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb). A package
     /// operation that asks for more is refused; at start, a stored package that asks for more gets this value.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub call_memory_max_mb: Option<usize>,

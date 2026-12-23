@@ -150,9 +150,9 @@ pub(crate) struct Outside {
     /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
     /// other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
-    /// The memory limit of the runtime of the call: the route memory of its package for a route call of a package with
-    /// `routeMemoryMb`, else the memory of a call on a shared thread (`PoolSettings::shared_call_memory_bytes`). It is
-    /// the cap of a `read.all` of the call (ruling 17 of user-sql-read).
+    /// The memory limit of the runtime of the call: the route memory of its package for a route call or an `rpc.define`
+    /// call of a package with `routeMemoryMb`, else the memory of a call on a shared thread
+    /// (`PoolSettings::shared_call_memory_bytes`). It is the cap of a `read.all` of the call (ruling 17 of user-sql-read).
     pub(crate) memory_bytes: usize,
 }
 

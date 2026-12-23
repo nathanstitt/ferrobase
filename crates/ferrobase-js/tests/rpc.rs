@@ -90,9 +90,13 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_on(bundle(&format!("{PRELUDE}{code}")), settings)
+}
+
+fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -247,6 +251,21 @@ rpc.define('notes.ping', () => 'pong')",
     assert_eq!((answer.value, answer.seq), (json!({ "n": 1 }), None));
     wait_for(&server.pool, |counts| counts.shared_calls == 0);
     assert_eq!(server.ok("notes.ping", Json::Null).value, json!("pong"));
+}
+
+/// Ruling 16 of user-sql-read: a function of `rpc.define` reads with `ctx.db.read` as a route does, so it has the route
+/// memory of its package (`routeMemoryMb`): its runtime and its `read.all` cap are 64 MiB in a package with
+/// `routeMemoryMb: 64`. A function of a package with no value has the memory of a call (16 MiB).
+#[test]
+fn a_function_has_the_route_memory_of_its_package() {
+    const MEMORY: &str =
+        "rpc.define('notes.memory', async () => JSON.parse(await __test.request(JSON.stringify({ op: 'test.memory' }))).memoryBytes)";
+    let mut raised = bundle(&format!("{PRELUDE}{MEMORY}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 64 * 1024 * 1024);
+    let raised = server_on(raised, settings());
+    assert_eq!(raised.ok("notes.memory", Json::Null).value, json!(64 * 1024 * 1024), "a function of a package with routeMemoryMb: 64");
+    let normal = server(MEMORY);
+    assert_eq!(normal.ok("notes.memory", Json::Null).value, json!(support::CALL_MEMORY), "a function of a package with no routeMemoryMb");
 }
 
 /// P2: the context has the caller, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.

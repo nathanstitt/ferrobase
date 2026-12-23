@@ -246,8 +246,10 @@ impl Pool {
         if self.is_retired() {
             return Err(refusal("pool_retired", "this generation of the server code has ended; send the call again"));
         }
-        // `routeMemoryMb` is of the routes of a package only: a function has the memory of a place.
-        let Some(place) = self.route_place(limits.wait, generation, false, None).await else {
+        // A function reads with `ctx.db.read` as a route does, so it has the route memory of its package in the generation
+        // that `found` held (`routeMemoryMb`, ruling 16 of user-sql-read).
+        let memory = self.route_memory_of(generation, entry.index);
+        let Some(place) = self.route_place(limits.wait, generation, false, memory).await else {
             return Err(refusal("server_busy", "the server is busy; send the call again"));
         };
         // The place keeps the thread of the generation from here on.
