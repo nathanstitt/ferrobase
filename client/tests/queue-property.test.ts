@@ -422,6 +422,14 @@ function logOf(seed: number, options: RunOptions): { file: string; replay: strin
     return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
 }
 
+/** The first letter of the ids of a run: one for each kind of run, so that two runs of one seed share no row. */
+function runLetter(options: RunOptions): string {
+    if (options.newKeys === true) return 'k'
+    if (options.design === 'wait') return 'w'
+    if (options.heldMark === true) return 'h'
+    return 'q'
+}
+
 describe('the property of the offline queue against the real server', () => {
     let server: TestServer
     const connections: Connection[] = []
@@ -456,7 +464,11 @@ describe('the property of the offline queue against the real server', () => {
         const design = options.design ?? 'queue'
         const counts = noCounts()
         const steps: string[] = []
-        const ids =(user: string) => Array.from({ length: POOL }, (_, index) => testId(`q${seed}${user[0]}${index}`))
+        // The ids of a run are its own: a meta-test runs a seed that the file ran before against the same server. With the
+        // rows of that run in place, an update can set the title that the row has already: no change, so no add, and a later
+        // wait for an add never ends (the time-out of CI at "the stop of alice"). The model also starts with no row while
+        // the server has some, so a run with no defect failed check 1 or 2, and the meta-test passed with or without its defect.
+        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${runLetter(options)}${seed}${user[0]}${index}`))
         const allIds = [...ids('alice'), ...ids('bob')]
         let titles = 0
         let violation: string | null = null
