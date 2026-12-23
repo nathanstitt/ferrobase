@@ -203,7 +203,7 @@ jobs:
                   cargo doc --workspace --no-deps --document-private-items
                   features=$(printf '%s/test-support,' ferrobase ferrobase-auth ferrobase-backup ferrobase-build \
                       ferrobase-config ferrobase-convert ferrobase-data ferrobase-js ferrobase-listen ferrobase-log \
-                      ferrobase-mail ferrobase-packages ferrobase-pkg-dav ferrobase-pkg-mailproto ferrobase-push \
+                      ferrobase-mail ferrobase-packages ferrobase-pkg-dav ferrobase-pkg-fbtest ferrobase-pkg-mailproto ferrobase-push \
                       ferrobase-react-compiler ferrobase-router ferrobase-s3 ferrobase-sync ferrobase-tls)
                   cargo doc --workspace --no-deps --document-private-items --features "${features%,}"
             # A release build of the router has no `test-support`: its test seams (the gates of a copy, a restore and an
