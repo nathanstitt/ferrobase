@@ -150,7 +150,6 @@ pub struct Clients {
     #[cfg(feature = "test-support")]
     frames_held: watch::Sender<bool>,
     /// The lazy requests that wait for the `hello` of their client id ([`Clients::wait_for_page`]), by client id.
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the hold of the next commit reads it"))]
     held: watch::Sender<BTreeMap<String, Held>>,
     /// Raised by a test: each lazy request that waits ends as at [`LAZY_HOLD_LIMIT`].
     #[cfg(feature = "test-support")]
@@ -159,7 +158,6 @@ pub struct Clients {
 
 /// The lazy requests of one client id that wait for its `hello`.
 #[derive(Debug, Default)]
-#[expect(dead_code, reason = "the hold of the next commit makes and reads it")]
 struct Held {
     /// The number of requests that wait.
     count: usize,
@@ -227,6 +225,43 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.sockets.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// One place of a lazy request that waits for a `hello` ([`Clients::wait_for_page`]), given back when the wait ends or
+/// its future is dropped (a connection that closed).
+struct Hold<'a> {
+    clients: &'a Clients,
+    client: &'a str,
+}
+
+impl<'a> Hold<'a> {
+    /// A place for one more request of `client`; `None` over [`MAX_HELD_LAZY`] or [`MAX_HELD_LAZY_PER_PAGE`].
+    fn take(clients: &'a Clients, client: &'a str) -> Option<Hold<'a>> {
+        let taken = clients.held.send_if_modified(|held| {
+            let all: usize = held.values().map(|page| page.count).sum();
+            let mine = held.get(client).map_or(0, |page| page.count);
+            let free = all < MAX_HELD_LAZY && mine < MAX_HELD_LAZY_PER_PAGE;
+            if free {
+                held.entry(client.to_string()).or_default().count += 1;
+            }
+            free
+        });
+        // Lazy: a guard made for a refused place would give back a place of another request when it drops.
+        taken.then(|| Hold { clients, client })
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.clients.held.send_modify(|held| {
+            if let Some(page) = held.get_mut(self.client) {
+                page.count = page.count.saturating_sub(1);
+                if page.count == 0 {
+                    held.remove(self.client);
+                }
+            }
+        });
     }
 }
 
@@ -387,13 +422,73 @@ impl Clients {
         let _ = self.sockets.subscribe().wait_for(|open| *open == count).await;
     }
 
-    /// What a lazy request of the client id `client` may do: [`PageWait::Joined`] when the page of the id said `hello`
-    /// and joined (the loop then judges the request), else [`PageWait::Full`]: 404, as before the hold.
-    ///
-    /// The next commit holds the request until the `hello` of the id: at most [`LAZY_HOLD_LIMIT`], at most
-    /// [`MAX_HELD_LAZY_PER_PAGE`] requests of one id and [`MAX_HELD_LAZY`] in all.
+    /// What a lazy request of the client id `client` may do. A reloaded page imports its first route before its socket
+    /// says `hello`, so a request of an id with no page waits for the `hello` of that id (NB-3):
+    /// - [`PageWait::Joined`]: the page of the id joined, at once or during the wait. Its `Joined` is then in the queue
+    ///   of the loop, and each select of the loop takes the events of the sockets before the lazy requests: the loop
+    ///   knows the page when it judges the request.
+    /// - [`PageWait::Refused`]: a `hello` of the id was refused; the page reloads with another id.
+    /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`].
+    /// - [`PageWait::Full`]: [`MAX_HELD_LAZY_PER_PAGE`] requests of the id, or [`MAX_HELD_LAZY`] in all, wait already.
+    /// - [`PageWait::Closed`]: the session ended.
     pub async fn wait_for_page(&self, client: &str) -> PageWait {
-        if self.lock_pages().contains_key(client) { PageWait::Joined } else { PageWait::Full }
+        if self.lock_pages().contains_key(client) {
+            return PageWait::Joined;
+        }
+        let Some(_hold) = Hold::take(self, client) else {
+            return PageWait::Full;
+        };
+        let mark = self.lazy_hold_mark();
+        // The place is taken before the first check: `serve` changes `held` after it inserts the page or refuses the
+        // `hello`, and `wait_for` checks the current value first, so no `hello` is missed. The check takes the lock of
+        // `pages` under the read lock of `held`; `serve` never changes `held` under the lock of `pages`.
+        let mut held = self.held.subscribe();
+        let page_open = || self.lock_pages().contains_key(client);
+        tokio::select! {
+            biased;
+            () = self.closed() => PageWait::Closed,
+            ended = held.wait_for(|held| page_open() || held.get(client).is_some_and(|page| page.refused)) => {
+                // The sender lives as long as `self`.
+                let refused = ended.is_ok_and(|held| held.get(client).is_some_and(|page| page.refused));
+                if refused && !page_open() { PageWait::Refused } else { PageWait::Joined }
+            }
+            () = self.lazy_hold_limit(mark) => PageWait::Limit,
+        }
+    }
+
+    /// Ends each wait of a lazy request of `client` ([`Clients::wait_for_page`]): a `hello` of the id was refused.
+    fn refuse_held(&self, client: &str) {
+        self.held.send_if_modified(|held| {
+            let Some(page) = held.get_mut(client) else { return false };
+            page.refused = true;
+            true
+        });
+    }
+
+    /// The mark of the time of the start of a wait, for [`Clients::lazy_hold_limit`].
+    fn lazy_hold_mark(&self) -> u64 {
+        #[cfg(feature = "test-support")]
+        return *self.lazy_hold_fired.borrow();
+        #[cfg(not(feature = "test-support"))]
+        0
+    }
+
+    /// The end of the wait of a lazy request that began with the mark `mark`.
+    async fn lazy_hold_limit(&self, mark: u64) {
+        #[cfg(feature = "test-support")]
+        {
+            let mut fired = self.lazy_hold_fired.subscribe();
+            tokio::select! {
+                () = tokio::time::sleep(LAZY_HOLD_LIMIT) => {}
+                // The sender lives as long as `self`.
+                _ = fired.wait_for(|fired| *fired > mark) => {}
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mark;
+            tokio::time::sleep(LAZY_HOLD_LIMIT).await;
+        }
     }
 
     /// Ends the wait of each lazy request that waits for a `hello` and began before this call, as the end of
@@ -454,11 +549,14 @@ impl Clients {
         // (in the same time for each wrong value); else the socket closes with 4003 and no frame, and nothing is
         // registered. A platform with no engine cannot come from a bundle of this session either.
         let native = platform != ClientPlatform::Web;
+        // Each refused `hello` ends the waits of the lazy requests of its id (NB-3): no page of that id comes.
         if phones_only && !native {
+            self.refuse_held(&client);
             close_with(socket, CLOSE_SECRET, "the LAN listener serves phones only").await;
             return;
         }
         if native && !secret.is_some_and(|secret| self.secret.matches(secret.expose())) {
+            self.refuse_held(&client);
             close_with(socket, CLOSE_SECRET, "no session secret").await;
             return;
         }
@@ -466,6 +564,7 @@ impl Clients {
             Ok(state) => state,
             Err(HelloRefused::Reload(current)) => PageState { build: current, error: None, route_errors: BTreeMap::new() },
             Err(HelloRefused::NoEngine) => {
+                self.refuse_held(&client);
                 close_with(socket, CLOSE_SECRET, "no engine of the platform").await;
                 return;
             }
@@ -480,6 +579,7 @@ impl Clients {
             None
         };
         if let Some(reason) = refused {
+            self.refuse_held(&client);
             if let Some(reason) = reason {
                 let _ = send(&mut socket, &ServerFrame::Reload { build: state.build, reason: reason.to_string() }).await;
             }
@@ -504,6 +604,11 @@ impl Clients {
                 true
             }
         };
+        // After the lock of `pages` is dropped: the lazy requests of the id that wait see the page
+        // ([`Clients::wait_for_page`]). A second socket of an open id adds nothing, and its waits saw the page already.
+        if added {
+            self.held.send_if_modified(|held| held.contains_key(&client));
+        }
         if !added {
             close(socket).await;
             return;
