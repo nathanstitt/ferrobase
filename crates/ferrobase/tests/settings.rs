@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 34] = [
+const FLAGS: [&str; 35] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -35,6 +35,7 @@ const FLAGS: [&str; 34] = [
     "--hook-limit-ms",
     "--before-commit-limit-ms",
     "--transaction-hook-limit-ms",
+    "--hook-wall-limit-ms",
     "--guard-limit-ms",
     "--call-limit-ms",
     "--transaction-limit-ms",
@@ -104,6 +105,7 @@ fn the_defaults_are_those_of_the_spec() {
         hook_limit,
         before_commit_limit,
         transaction_hook_limit,
+        hook_wall_limit,
         guard_limit,
         call_limit,
         transaction_limit,
@@ -143,6 +145,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(hook_limit, ms(100));
     assert_eq!(before_commit_limit, ms(100));
     assert_eq!(transaction_hook_limit, ms(5000));
+    assert_eq!(hook_wall_limit, ms(5000));
     assert_eq!(guard_limit, ms(100));
     assert_eq!(call_limit, ms(10_000));
     assert_eq!(transaction_limit, ms(1000));
@@ -179,6 +182,66 @@ fn a_default_follows_the_flags_that_are_given() {
     assert_eq!(settings_of(&["--shared-threads", "4", "--job-concurrency", "3"]).job_concurrency, 3);
     assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "64"]).after_hook_concurrency, 4 * 4 / 2);
     assert_eq!(settings_of(&["--write-runtimes", "9"]).server_sessions, 4);
+}
+
+/// Ruling 5 of lane hook-limit-cpu (owner decision 2026-12-22): the wall limit for hooks follows the transaction limit
+/// for hooks when it is not given, so that the worst hold of the writer does not grow; a given value wins. It reaches
+/// the hooks of the writer and the guards.
+#[test]
+fn the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
+    let followed = settings_of(&["--transaction-hook-limit-ms", "7000"]);
+    assert_eq!(followed.hook_wall_limit, ms(7000));
+    let given = settings_of(&["--transaction-hook-limit-ms", "7000", "--hook-wall-limit-ms", "9000"]);
+    assert_eq!(given.hook_wall_limit, ms(9000));
+    assert_eq!(given.hooks().wall, ms(9000));
+    assert_eq!(given.hooks().transaction, ms(7000));
+    assert_eq!(given.pool_of(&[]).guard_limits.wall, ms(9000));
+}
+
+/// Ruling 5 of lane hook-limit-cpu: a given wall limit for hooks below the transaction limit for hooks refuses the
+/// start, with a message that names both. The twin: an equal value passes.
+#[test]
+fn a_wall_limit_for_hooks_below_the_transaction_limit_for_hooks_is_refused() {
+    let below_default = parse(&["--hook-wall-limit-ms", "4999"]).unwrap();
+    let error = format!("{:#}", below_default.settings().unwrap_err());
+    assert!(error.contains("--hook-wall-limit-ms (4999)") && error.contains("--transaction-hook-limit-ms (5000)"), "{error}");
+    let below_given = parse(&["--transaction-hook-limit-ms", "300", "--hook-wall-limit-ms", "299"]).unwrap();
+    let error = format!("{:#}", below_given.settings().unwrap_err());
+    assert!(error.contains("--hook-wall-limit-ms (299)") && error.contains("--transaction-hook-limit-ms (300)"), "{error}");
+    let equal = settings_of(&["--transaction-hook-limit-ms", "300", "--hook-wall-limit-ms", "300"]);
+    assert_eq!((equal.transaction_hook_limit, equal.hook_wall_limit), (ms(300), ms(300)));
+}
+
+/// A start whose data directory holds `ferrobase.toml` with `text`: the settings of server code, or the error.
+fn code_of_file(text: &str) -> anyhow::Result<ServerCodeSettings> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = ferrobase_testlog::private_tempdir();
+    let path = dir.path().join("ferrobase.toml");
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let start = ferrobase::AuthStart { flags: vec![("http.publicUrl".into(), PUBLIC_URL.into())], ..Default::default() };
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let layers = ferrobase::serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    ferrobase::serve_settings::check(&layers, &registry).unwrap();
+    let mut flags = ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry)?;
+    flags.settings_with_sources(&filled)
+}
+
+/// The key `serverCode.hookWallLimitMs` of the configuration file sets the wall limit for hooks; the default follows
+/// `serverCode.transactionHookLimitMs` of the file; a value of the file below the transaction limit for hooks refuses
+/// the start, and the message names both settings and the file.
+#[test]
+fn the_config_key_sets_the_wall_limit_for_hooks() {
+    let given = code_of_file("[serverCode]\nhookWallLimitMs = 8000\n").unwrap();
+    assert_eq!(given.hook_wall_limit, ms(8000));
+    let followed = code_of_file("[serverCode]\ntransactionHookLimitMs = 6000\n").unwrap();
+    assert_eq!(followed.hook_wall_limit, ms(6000));
+    let error = format!("{:#}", code_of_file("[serverCode]\ntransactionHookLimitMs = 6000\nhookWallLimitMs = 5999\n").unwrap_err());
+    assert!(
+        error.contains("--hook-wall-limit-ms") && error.contains("--transaction-hook-limit-ms") && error.contains("ferrobase.toml"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -337,6 +400,7 @@ fn each_flag_sets_its_field() {
         "19",
         "21",
         "23",
+        "6001",
         "25",
         "27",
         "29",
@@ -377,6 +441,7 @@ fn each_flag_sets_its_field() {
         hook_limit: ms(19),
         before_commit_limit: ms(21),
         transaction_hook_limit: ms(23),
+        hook_wall_limit: ms(6001),
         guard_limit: ms(25),
         call_limit: ms(27),
         transaction_limit: ms(29),
@@ -474,6 +539,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         hook_limit: ms(15),
         before_commit_limit: ms(17),
         transaction_hook_limit: ms(19),
+        hook_wall_limit: ms(26),
         guard_limit: ms(21),
         call_limit: ms(23),
         transaction_limit: ms(25),
@@ -554,8 +620,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(settings.egress().allow, settings.fetch_allow_cidr);
     let hooks = settings.hooks();
     assert_eq!(
-        (hooks.record, hooks.commit, hooks.transaction, hooks.db_transaction, hooks.guard, hooks.depth),
-        (ms(15), ms(17), ms(19), ms(25), ms(21), 3)
+        (hooks.record, hooks.commit, hooks.transaction, hooks.wall, hooks.db_transaction, hooks.guard, hooks.depth),
+        (ms(15), ms(17), ms(19), ms(26), ms(25), ms(21), 3)
     );
     let jobs = settings.jobs();
     assert_eq!(
@@ -744,10 +810,12 @@ fn note(id: &str, title: &str) -> serde_json::Value {
 fn the_start_logs_the_hook_limit_of_the_flag() {
     let app = example_with_looping_hook();
     let data = ferrobase_testlog::private_tempdir();
-    let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--hook-limit-ms", "20", "--log-format", "json"], "ferrobase=info");
+    let more = ["--hook-limit-ms", "20", "--hook-wall-limit-ms", "6002", "--log-format", "json"];
+    let (_server, stderr) = spawn_serve(app.path(), data.path(), &more, "ferrobase=info");
     let started = line_where(stderr, |line| line.contains("server_code_settings"));
     let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
     assert_eq!(started["fields"]["hook_limit_ms"], 20, "{started}");
+    assert_eq!(started["fields"]["hook_wall_limit_ms"], 6002, "{started}");
 }
 
 #[tokio::test]

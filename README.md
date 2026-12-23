@@ -4675,6 +4675,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | `before` hooks of one record | 100 ms | `--hook-limit-ms` |
 | `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
 | All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Wall time of all hooks of one transaction, and of all guards of one batch | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | Guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
