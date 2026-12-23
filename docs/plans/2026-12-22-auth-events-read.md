@@ -117,6 +117,7 @@ R48 takes `user`, `event`, `since`, `until`, `before`, `limit` (each at most one
 6. An older `_auth_events` stops the start (not live; no upgrade path). Cost if wrong: a dev data directory must be made again.
 7. The server call: route and rpc callers only, no API tokens, no full-authority read, class G by user id. Cost if wrong: a later plan opens one more path.
 8. A `user` filter outside the view is an empty page, not `forbidden`.
+10. A deleted user with any row of `subject_superuser` = 1 is a deleted superuser: each row about that user is out of the manager view (a fourth term of the view). Reason: the change worker can write rows about a user after the delete commits and `_auth_changes` is drained (for example `app_password.revoked`); then the user has `superuser` 0 and the empty role. Cost if wrong: once the trim removes the marked rows (365 days), the later rows show.
 9. A user promoted to superuser after events about the user exist: the earlier rows are hidden at read time by the superuser flag of now (term 2), not by a write at the promotion. Reason: one check, no rewrite of old rows, and it holds on each promotion path. Cost if wrong: none for security; a read joins `users`.
 
 ## Global Constraints (each task)
