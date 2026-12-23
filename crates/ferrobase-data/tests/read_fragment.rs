@@ -35,6 +35,8 @@ fn text(required: bool) -> String {
 
 /// The compiled ledger schema of package `books`. `accounts.company` is required (the column form with no null); the
 /// company of `lines` and `entries` is required when `required` is set (as in the bench), else it can be null.
+/// `members.notice` is a relation to `notices`, whose rule is pure (null in the random data), for the expanded deltas of
+/// `optimize_plans`.
 pub(crate) fn ledger_json(required: bool) -> String {
     let t = text(false);
     let company = text(required);
@@ -55,7 +57,8 @@ pub(crate) fn ledger_json(required: bool) -> String {
         "collections": {{
             "companies": {{ "fields": {{ "name": {t} }}, "indexes": [], "rules": {{ "read": {companies} }} }},
             "members": {{
-                "fields": {{ "company": {t}, "user": {t}, "role": {t} }},
+                "fields": {{ "company": {t}, "user": {t}, "role": {t},
+                    "notice": {{ "type": "relation", "target": "notices", "onDelete": "setNull", "required": false }} }},
                 "indexes": [{{ "fields": ["user", "company"], "unique": false }}, {{ "fields": ["company", "user"], "unique": false }}],
                 "rules": {{ "read": {members} }}
             }},

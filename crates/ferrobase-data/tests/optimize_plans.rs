@@ -3,16 +3,16 @@
 //! once [`OPTIMIZE_INTERVAL`] has passed, and then re-analyzes a table that grew. A reader of the pool that holds older
 //! statistics is closed, so the next read plans with the new ones. With statistics present, the read statements of sync
 //! and of the rule compiler keep their index plans (the condition of the controller): a subscription snapshot and a delta,
-//! a window and its delta, an aggregate, the rows of ids, a key read and its delta, a find and a get, each on `lines`,
-//! whose read rule has an `exists` on `members`.
+//! a window and its delta, an aggregate, the rows of ids, a key read and its delta, the expanded forms of the two
+//! deltas, a find and a get, each on `lines`, whose read rule has an `exists` on `members` (the deltas on `members`).
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    AggregateQuery, Authority, Database, Expr, Extent, OPTIMIZE_INTERVAL, Op, Options, OrderTerm, PackageName, Row, Schema, SqlValue,
-    TestClock, User, Value, Window, WindowEnd, test_id,
+    AggregateQuery, Authority, Database, ExpandLimits, Expr, Extent, OPTIMIZE_INTERVAL, Op, Options, OrderTerm, PackageName, Row, Schema,
+    SqlValue, TestClock, User, Value, Window, WindowEnd, test_id,
 };
 use rusqlite::trace::TraceEvent;
 
@@ -78,6 +78,11 @@ fn window() -> Window {
     Window { order: order(r#"[{"field":"role","direction":"asc","nulls":"last"}]"#), end: WindowEnd::Open }
 }
 
+/// The expand plan of `members` with its relation `notice` (to `notices`, whose rule is pure).
+fn notice_plan(db: &Database) -> ferrobase_data::ExpandPlan {
+    db.schema().expand_plan(&name("members"), &["notice".to_string()]).unwrap()
+}
+
 /// A delta that the read served (not a refusal), so that its statements ran.
 fn assert_delta(resume: ferrobase_data::Resume) {
     assert!(matches!(resume, ferrobase_data::Resume::Delta(_)), "the delta was refused: {resume:?}");
@@ -110,6 +115,19 @@ fn shapes() -> Vec<(&'static str, Shape)> {
         ("keys delta", |c| {
             let key = c.db.schema().key_field(&name("members"), "id").unwrap();
             assert_delta(c.db.query_keys_delta(c.user, &key, &member_ids(), c.since).unwrap());
+        }),
+        // The expanded forms of the two deltas (a subscription with `expand`): the written members have a `notice`, so
+        // the node read of `notices` runs too.
+        ("subscription delta expanded", |c| {
+            let plan = notice_plan(c.db);
+            let read = (&plan, ExpandLimits::default());
+            assert_delta(c.db.query_delta_expanded(c.user, &name("members"), Some(&filter(COMPANY)), None, c.since, read).unwrap());
+        }),
+        ("keys delta expanded", |c| {
+            let key = c.db.schema().key_field(&name("members"), "id").unwrap();
+            let plan = notice_plan(c.db);
+            let resume = c.db.query_keys_delta_expanded(c.user, &key, &member_ids(), c.since, &plan, ExpandLimits::default()).unwrap();
+            assert_delta(resume);
         }),
         ("aggregate", |c| {
             let query = AggregateQuery {
@@ -257,10 +275,27 @@ fn line(id: &str) -> Op {
     Op::Insert { collection: name("lines"), row }
 }
 
+/// The notice of the written members: its audience is the role of the reader.
+fn notice_id() -> String {
+    test_id("notice1")
+}
+
+/// The notice that the written members point to, written through the write path.
+fn notice() -> Op {
+    let row = row_of(&[("id", Value::Text(notice_id())), ("audience", Value::Text("member".into())), ("body", Value::Null)]);
+    Op::Insert { collection: name("notices"), row }
+}
+
 /// A member row of the reader `u000` in `c00`, written through the write path.
 fn member(id: &str) -> Op {
     let text = |value: &str| Value::Text(value.into());
-    let row = row_of(&[("id", text(id)), ("company", text("c00")), ("user", text("u000")), ("role", text("member"))]);
+    let row = row_of(&[
+        ("id", text(id)),
+        ("company", text("c00")),
+        ("user", text("u000")),
+        ("role", text("member")),
+        ("notice", Value::Text(notice_id())),
+    ]);
     Op::Insert { collection: name("members"), row }
 }
 
@@ -271,6 +306,7 @@ fn sync_and_rule_shapes_keep_their_index_plans_with_statistics() {
     fill(&db);
     let since = db.seq().unwrap();
     let mut ops: Vec<Op> = written().iter().map(|id| line(id)).collect();
+    ops.push(notice());
     ops.extend(member_ids().into_iter().map(|id| member(id.as_str())));
     db.write_as(&Authority::Full, ops).unwrap();
     // not an admin: the rule of `lines` is the `exists` on `members`
@@ -289,6 +325,10 @@ fn sync_and_rule_shapes_keep_their_index_plans_with_statistics() {
         assert!(
             plans.iter().any(|(sql, _)| sql.contains("\"books_lines\"") || sql.contains("\"books_members\"")),
             "{shape}: no statement reads lines or members: {plans:#?}"
+        );
+        assert!(
+            !shape.ends_with("expanded") || plans.iter().any(|(sql, _)| sql.contains("\"books_notices\"")),
+            "{shape}: the node read of `notice` did not run: {plans:#?}"
         );
         for (sql, lines) in &plans {
             for fault in index_faults(sql, lines) {
