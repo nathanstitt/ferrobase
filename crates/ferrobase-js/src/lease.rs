@@ -123,10 +123,17 @@ impl Lease {
         }
     }
 
-    /// `serve`, and the charge of the serve (ruling 2 of the plan of hook limits that count CPU time): the CPU time of
-    /// the serving thread in it, on the clock of the pool's timer, less what the serves nested in it charged. A failed
-    /// read of the CPU clock counts the wall time of the serve (fail closed).
-    fn serve_charged(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope, package: &PackageName) -> (String, Duration) {
+    /// `serve`, the charge of the serve (ruling 2 of the plan of hook limits that count CPU time): the CPU time of the
+    /// serving thread in it, on the clock of the pool's timer, less what the serves nested in it charged; and the
+    /// charges that the serves nested in it sent (the requests of the nested calls). A failed read of the CPU clock
+    /// counts the wall time of the serve (fail closed).
+    fn serve_charged(
+        &mut self,
+        text: &str,
+        tx: &mut dyn TxServer,
+        scope: &CallScope,
+        package: &PackageName,
+    ) -> (String, Duration, Duration) {
         let timer = self.shared.timer.clone();
         let (wall, cpu) = (timer.now(), timer.thread_cpu());
         self.charges.push(Duration::ZERO);
@@ -139,10 +146,16 @@ impl Lease {
         if let Some(outer) = self.charges.last_mut() {
             *outer = outer.saturating_add(charge.saturating_add(nested));
         }
-        (reply, charge)
+        (reply, charge, nested)
     }
 
     /// Waits for the end of the call `id`, and serves its requests, until `deadline` on the real clock.
+    ///
+    /// The CPU time of an end is the runtime CPU time that the engine sent (`CallEvent::Used`) and the sum of the
+    /// charges that this wait sent for the call and its nested calls. The engine drops the answer of a request of a
+    /// call that ended (a `Floating` end: the call settled while a serve ran; an end at a limit during a serve) with its
+    /// charge, so its budget does not see that charge; the call has ended then. The sum here still counts it, so the
+    /// writer's CPU sums of the transaction miss no serve.
     fn run(
         &mut self,
         id: u64,
@@ -154,7 +167,7 @@ impl Lease {
         // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
         // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
-        let mut used = None;
+        let (mut used, mut sent) = (None, Duration::ZERO);
         loop {
             let event = if held {
                 events.recv_timeout(HELD_HANG_GUARD)
@@ -172,12 +185,13 @@ impl Lease {
                     // no more of its requests is served.
                 }
                 Ok(CallEvent::Request { request, text, package, .. }) => {
-                    let (reply, charge) = self.serve_charged(&text, tx, scope, package.as_ref().unwrap_or(call_package));
+                    let (reply, charge, nested) = self.serve_charged(&text, tx, scope, package.as_ref().unwrap_or(call_package));
+                    sent = sent.saturating_add(charge).saturating_add(nested);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer_with_charge(id, request, reply, charge));
                 }
                 Ok(CallEvent::Used { cpu }) => used = Some(cpu),
-                Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used),
+                Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -204,9 +218,9 @@ impl HookSession for Lease {
     ///
     /// The engine ends the call at its CPU budget (`HookError::Timeout(Cpu)`) or at its wall end (`Timeout(Wall)`). The
     /// wait of the lease ends at the wall end too: the call is then cut, and the reply is `Timeout(Wall)`, with no wait
-    /// for the JS to stop. The CPU time of the outcome is what the engine counted (ruling 2); when the engine sent none
-    /// (the call did not end in the engine), it is the wall time of the call on the clock of the pool's timer (fail
-    /// closed).
+    /// for the JS to stop. The CPU time of the outcome is the runtime CPU time that the engine counted and the charges
+    /// that the lease sent (ruling 2, `Lease::run`); when the engine sent none (the call did not end in the engine), it
+    /// is the wall time of the call on the clock of the pool's timer (fail closed).
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome {
         let span = self.span_of(&call);
         let started = Instant::now();
@@ -286,7 +300,7 @@ impl Lease {
     }
 
     /// The call, the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
-    /// thread that ended), and the CPU time that the engine counted for it.
+    /// thread that ended), and its CPU time (`Lease::run`).
     fn call_now(
         &mut self,
         call: HookCall,
@@ -399,7 +413,7 @@ impl Lease {
 }
 
 /// What `Lease::drive` gives: the end of the call, the outcome of its span when the result alone does not give it, and
-/// the CPU time that the engine counted for the call (`None` when it sent none).
+/// the CPU time of the call (`Lease::run`; `None` when the engine sent none).
 struct Drove {
     ended: Result<CallEnd, HookError>,
     outcome: Option<Outcome>,

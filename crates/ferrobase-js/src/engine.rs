@@ -819,16 +819,20 @@ impl Call {
         Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
     }
 
-    /// The CPU time that the call used, with the thread CPU clock `read` and the clock of the ends `now` of now: the CPU
-    /// time of the runtime thread since its first turn (its turns and the turns of its nested calls), and its charges.
-    /// A failed read counts the wall time since the first turn (fail closed).
-    fn used(&self, read: Option<Duration>, now: Instant) -> Duration {
-        let ran = match (self.meter, read) {
+    /// The CPU time of the runtime thread that the call used, with the thread CPU clock `read` and the clock of the ends
+    /// `now` of now: since its first turn (its turns and the turns of its nested calls). A failed read counts the wall
+    /// time since the first turn (fail closed). The value of `CallEvent::Used`.
+    fn ran(&self, read: Option<Duration>, now: Instant) -> Duration {
+        match (self.meter, read) {
             (None, _) => Duration::ZERO,
             (Some(Meter { cpu: Some(start), .. }), Some(read)) => read.saturating_sub(start),
             (Some(Meter { wall, .. }), _) => now.saturating_duration_since(wall),
-        };
-        ran.saturating_add(self.charged)
+        }
+    }
+
+    /// The CPU time that the call used against its budget (`ran`), and the charges of the answers that reached it.
+    fn used(&self, read: Option<Duration>, now: Instant) -> Duration {
+        self.ran(read, now).saturating_add(self.charged)
     }
 
     /// The rest of the CPU budget of the call (`CallStart::cpu`) at `read` and `now` (as for `used`); `None` with no
@@ -1300,9 +1304,7 @@ impl Engine {
             // poll the interrupt past it ends at its budget, also when it settled (ruling 8).
             let now = timer.now();
             let rest = self.calls.get(&top).and_then(|call| call.rest(timer.thread_cpu(), now));
-            if fired.is_none()
-                && let Some(of) = past_end(rest, deadline, now)
-            {
+            if let Some(of) = past_end_of_turn(rest, deadline, now, fired.is_some() || ran.failed.is_some()) {
                 return self.finish(id, CallEnd::Timeout(of)).await;
             }
         }
@@ -1410,7 +1412,8 @@ impl Engine {
             tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
         }
         let timer = &self.start.timer;
-        let used = call.begun.cpu.map(|_| call.used(timer.thread_cpu(), timer.now()));
+        // The runtime CPU only: the lease adds the charges that it sent, also those whose answers this engine dropped.
+        let used = call.begun.cpu.map(|_| call.ran(timer.thread_cpu(), timer.now()));
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
@@ -1545,6 +1548,17 @@ fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<T
     (deadline <= now).then_some(TimeoutOf::Call)
 }
 
+/// The end of a call on a write runtime that is past at the end of a turn (`past_end`), only for a call with a CPU
+/// budget (`rest` is `Some`) whose turn did not end it already (`ended`: an interrupt fired, or the first step failed
+/// with an error that JS cannot catch; that end is the call's). A call with no budget (the data step of a migration)
+/// ends at its deadline in the interrupt handler only, as before the hook limits counted CPU time.
+fn past_end_of_turn(rest: Option<Duration>, deadline: Instant, now: Instant, ended: bool) -> Option<TimeoutOf> {
+    if ended || rest.is_none() {
+        return None;
+    }
+    past_end(rest, deadline, now)
+}
+
 /// The name of a kind for the log.
 fn kind_name(kind: RuntimeKind) -> &'static str {
     match kind {
@@ -1615,6 +1629,34 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod turn_end_tests {
+    use std::time::{Duration, Instant};
+
+    use super::past_end_of_turn;
+    use crate::TimeoutOf;
+
+    /// Final review item 4: a turn that ended its call by itself (a step that failed with an error that JS cannot catch,
+    /// or an interrupt) keeps that end past the deadline; only a turn that did not end its call ends at the deadline.
+    /// A runtime test cannot reach the failed step past a deadline: the entry function is async, so a throw of a hook
+    /// is a rejection, not a failed step.
+    #[test]
+    fn a_turn_that_ended_its_call_keeps_its_end_past_the_deadline() {
+        let (now, hour) = (Instant::now(), Duration::from_secs(3600));
+        assert_eq!(past_end_of_turn(Some(hour), now, now, true), None);
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now, now, true), None);
+        assert_eq!(past_end_of_turn(Some(hour), now, now, false), Some(TimeoutOf::Call));
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now + hour, now, false), Some(TimeoutOf::Cpu));
+    }
+
+    /// Final review item 4: a call with no CPU budget (the data step of a migration) gets no check at the end of a turn.
+    #[test]
+    fn a_call_with_no_cpu_budget_gets_no_check_at_the_end_of_a_turn() {
+        let now = Instant::now();
+        assert_eq!(past_end_of_turn(None, now, now, false), None);
     }
 }
 

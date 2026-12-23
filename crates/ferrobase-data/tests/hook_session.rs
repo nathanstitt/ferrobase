@@ -786,6 +786,26 @@ fn a_hook_whose_cpu_time_reaches_the_record_limit_fails_with_the_record_limit() 
     assert_eq!(state(&fx), start);
 }
 
+/// The hooks of one op share its record limit: when the first hook reports CPU time equal to the record limit and ends
+/// `Ok`, the second hook of the op is refused before its call (fail closed: a zero budget never reaches a session).
+#[test]
+fn a_hook_after_its_op_used_the_record_limit_is_refused_before_its_call() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), Duration::from_secs(5)));
+    let start = state(&fx);
+    let mover = timer.clone();
+    let uses_all = script(move |call, _, _, _| {
+        mover.advance_writer(ms(100));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let table = before(&[("notes", Operation::Create, &[0, 1])]);
+    let (session, seen) = Scripted::timed(table, vec![uses_all, keeps()], timer.clone());
+    let error = write(&fx, vec![note("a", "a")], session).err();
+    assert_eq!(error, Some(WriteError::HookTimeout { limit: Limit::Record }));
+    assert_eq!(seen.count(), 1, "the second hook of the op was called");
+    assert_eq!(state(&fx), start);
+}
+
 /// The transaction limit for hooks is a sum of the CPU time of the outermost calls of the batch: each op's hook gets the
 /// smaller of the record limit and the rest of it.
 #[test]

@@ -207,9 +207,9 @@ pub enum CallEvent {
         /// package of the registration of its target).
         package: Option<ferrobase_data::PackageName>,
     },
-    /// The CPU time that the call used: the CPU time of the runtime thread in the turns of the call and of its nested
-    /// calls, and the charges that came with the answers to their requests. Sent just before `Ended`, only for a call
-    /// with a CPU budget (`CallStart::cpu`).
+    /// The CPU time of the runtime thread that the call used: in the turns of the call and of its nested calls. The
+    /// charges that came with the answers are not in it: the caller that sent them adds them, also those of answers
+    /// that the engine dropped. Sent just before `Ended`, only for a call with a CPU budget (`CallStart::cpu`).
     Used {
         /// The CPU time.
         cpu: Duration,

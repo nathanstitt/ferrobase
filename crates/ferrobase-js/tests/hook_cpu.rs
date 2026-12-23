@@ -70,6 +70,19 @@ fn a_hook_that_runs_on_the_cpu_ends_at_its_cpu_budget() {
     assert!(outcome.cpu >= budget, "the call used {:?} of CPU time, less than its budget", outcome.cpu);
 }
 
+/// A zero CPU budget refuses the call before it starts (fail closed): the runtime gets no call, so it is not made
+/// again. A call that the engine started would end at its budget at the start of its first turn, and its runtime
+/// would be made again.
+#[test]
+fn a_call_with_a_zero_cpu_budget_is_refused_before_it_starts() {
+    let (pool, timer) = pool_timed("hooks.before('notes/notes', 'create', () => {})\n", pool_settings(1));
+    let recreations = pool.counts().write_recreations;
+    let deadline = HookDeadline { cpu: Some(Duration::ZERO), wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_create(note("n", "x")), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Cpu)));
+    assert_eq!(pool.counts().write_recreations, recreations, "the runtime got the call");
+}
+
 #[test]
 fn a_hook_that_waits_off_the_cpu_past_its_cpu_budget_ends_ok() {
     let (pool, timer) = pool_timed("hooks.before('notes/notes', 'create', async () => { await __test.wait('g') })\n", pool_settings(1));
@@ -115,6 +128,33 @@ fn a_call_that_settles_past_its_cpu_budget_ends_at_its_budget() {
     assert_eq!(driver.ended(1), ferrobase_js::CallEnd::Timeout(ferrobase_js::TimeoutOf::Cpu));
 }
 
+/// A call with no CPU budget (the data step of a migration) that settles in a turn that ran past its wall end, with no
+/// poll of the interrupt handler past it, ends with its result: the check at the end of a turn is for calls with a CPU
+/// budget only, so the data step keeps the end it had before the hook limits counted CPU time.
+#[test]
+fn a_call_with_no_cpu_budget_that_settles_past_its_wall_end_ends_with_its_result() {
+    let timer = TestTimer::new();
+    let thread = support::start(
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'create', () => { __test.block('b') })\n",
+        ferrobase_js::RuntimeKind::Write,
+        timer.clone(),
+    );
+    let gate = support::Gate::new(&thread, "b");
+    let mut driver = support::Driver::new(timer.clone());
+    let wall = Duration::from_secs(1);
+    let target = ferrobase_js::CallTarget::Hook { kind: ferrobase_data::HookKind::Before, index: 0 };
+    let call = driver.call(1, None, target, "{\"record\":{}}", timer.now() + wall);
+    assert_eq!(call.cpu, None);
+    assert!(thread.begin(call).is_ok());
+    driver.started(1);
+    assert_eq!(driver.request(1).1, "block:b");
+    // The turn is held in JS while the wall clock passes the end.
+    timer.advance_wall(wall);
+    gate.open();
+    let end = driver.ended(1);
+    assert!(matches!(end, ferrobase_js::CallEnd::Done { .. }), "the call did not end with its result: {end:?}");
+}
+
 #[test]
 fn a_hook_that_waits_past_its_wall_end_ends_with_the_wall_end() {
     let (pool, timer) =
@@ -148,6 +188,30 @@ fn the_cpu_time_of_a_serve_is_charged_to_the_call() {
     assert_eq!(outcome.cpu, SHORT);
     // The start of the turn of the answer checks the budget before any JS.
     assert!(!pool.requests_for_tests().contains(&"mark:ran".to_string()), "JS of the call ran after its CPU budget");
+}
+
+/// The call sends two requests in one turn and settles on the answer of the first while the lease serves the second
+/// (a `Floating` end, which is `Ok`). The engine drops the answer of the second with its charge; the CPU time of the
+/// call still counts that serve, because the lease adds the charges that it sent.
+#[test]
+fn the_charge_of_a_serve_whose_answer_is_dropped_counts_in_the_cpu_time_of_the_call() {
+    let (pool, timer) = pool_timed(
+        "hooks.before('notes/notes', 'create', async () => { const first = __test.wait('first'); __test.wait('second'); await first })\n",
+        pool_settings(1),
+    );
+    pool.gate_hooks_for_tests("first");
+    pool.gate_hooks_for_tests("second");
+    let deadline = HookDeadline { cpu: Some(WALL), wall: timer.now() + WALL };
+    let running = call_serving(lease(&pool), before_create(note("n", "x")), MemoryTx::default(), deadline);
+    seen(&pool, "wait:first");
+    pool.open_for_tests("first");
+    // The serve of the second request holds the serving thread: its CPU clock moves while the call settles.
+    seen(&pool, "wait:second");
+    timer.advance_cpu_of(SERVING, SHORT);
+    pool.open_for_tests("second");
+    let (outcome, _) = within_guard(&running, "the end of the call");
+    assert!(matches!(outcome.reply, Ok(HookReply::Record(_))), "{:?}", outcome.reply);
+    assert_eq!(outcome.cpu, SHORT);
 }
 
 /// The outer `before` hook of a create (index 0) waits for the nested call; the nested `before` hook of an update
@@ -307,6 +371,40 @@ hooks.guard('notes/notes', 'create', async () => { await __test.wait('second') }
     assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
 }
 
+/// A session with the table of `inner` that answers each call `Done` at once and reports `cpu` of CPU time for it.
+struct Spender {
+    inner: Lease,
+    cpu: Duration,
+    calls: usize,
+}
+
+impl HookSession for Spender {
+    fn table(&self) -> &ferrobase_data::HookTable {
+        self.inner.table()
+    }
+
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn ferrobase_data::TxServer, _deadline: HookDeadline) -> HookOutcome {
+        self.calls += 1;
+        HookOutcome { reply: Ok(HookReply::Done), cpu: self.cpu }
+    }
+}
+
+/// The guards of one op share the guard limit: when the first guard reports CPU time equal to the limit and ends `Ok`,
+/// the second guard of the op is refused before its call (fail closed: a zero budget never reaches a session).
+#[test]
+fn a_guard_after_its_op_used_the_guard_limit_is_refused_before_its_call() {
+    let limits = HookLimits { guard: SHORT, transaction: WALL, wall: WALL, ..HookLimits::default() };
+    let pool = support::pool_with(
+        "hooks.guard('notes/notes', 'create', () => {})\nhooks.guard('notes/notes', 'create', () => {})\n",
+        PoolSettings { guard_limits: limits, ..pool_settings(1) },
+    );
+    let mut session = Spender { inner: lease(&pool), cpu: SHORT, calls: 0 };
+    let op = Op::Insert { collection: notes(), row: note("n", "x") };
+    let result = pool.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]);
+    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(session.calls, 1, "the second guard of the op was called");
+}
+
 /// A guard call gets the CPU budget of its op and the wall end of its batch.
 #[test]
 fn a_guard_call_gets_a_cpu_budget_and_a_wall_end() {
@@ -400,6 +498,33 @@ fn the_guards_of_a_batch_share_the_wall_limit() {
     pool.open_for_tests("first");
     seen(&pool, "wait:second");
     timer.advance_wall(wall * 6 / 10);
+    pool.open_for_tests("second");
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+}
+
+/// The guards of a batch sum their wall time on the clock of the pool's timer, as the writer does, also when the timer
+/// is not held (the wall ends of the sessions are then on the real clock): each op's guard waits 60% of the wall limit
+/// on the timer, so the guard of op 2 ends at the rest. The wall limit is 1 h, so the real clock never reaches it.
+#[test]
+fn the_guards_of_a_batch_sum_their_wall_time_on_the_clock_of_the_pool() {
+    let timer = TestTimer::new();
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    let settings = PoolSettings {
+        guard_limits: HookLimits { guard: WALL, transaction: WALL, wall: WALL, ..HookLimits::default() },
+        ..pool_settings(1)
+    };
+    let pool = match Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{GATED_GUARD}")), Arc::new(pool_schema()), settings, clock) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    pool.gate_hooks_for_tests("first");
+    pool.gate_hooks_for_tests("second");
+    let running = two_ops_serving(&pool, None);
+    seen(&pool, "wait:first");
+    timer.advance_wall(WALL * 6 / 10);
+    pool.open_for_tests("first");
+    seen(&pool, "wait:second");
+    timer.advance_wall(WALL * 6 / 10);
     pool.open_for_tests("second");
     assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
 }

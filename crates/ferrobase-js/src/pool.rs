@@ -2073,7 +2073,9 @@ impl Pool {
             };
             let stored = old.get(place).cloned().flatten();
             for index in indexes {
-                let now = self.session_now();
+                // The wall end of the session is on the clock of `session_now`; the wall sum of the batch is on the
+                // pool's timer, as the writer sums the wall time of the hooks on its hook timer.
+                let (now, started) = (self.session_now(), self.shared.timer.now());
                 let (cpu, cpu_limit) = guard_budget(limits.guard.saturating_sub(op_cpu), limits.transaction.saturating_sub(batch_cpu));
                 let (wall, wall_limit) = guard_wall_end(now, limits.wall.saturating_sub(batch_wall), call_end);
                 let used_up = if cpu.is_zero() { Some(cpu_limit) } else { (now >= wall).then_some(wall_limit) };
@@ -2092,7 +2094,7 @@ impl Pool {
                 let outcome = session.call(call, &mut reader, HookDeadline { cpu: Some(cpu), wall });
                 op_cpu = op_cpu.saturating_add(outcome.cpu);
                 batch_cpu = batch_cpu.saturating_add(outcome.cpu);
-                batch_wall = batch_wall.saturating_add(self.session_now().saturating_duration_since(now));
+                batch_wall = batch_wall.saturating_add(self.shared.timer.now().saturating_duration_since(started));
                 match outcome.reply {
                     Ok(HookReply::Done) => {}
                     Ok(HookReply::Record(_)) => {
