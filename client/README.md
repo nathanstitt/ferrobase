@@ -402,9 +402,17 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 The server captures its mail and its push, and sends none:
 
 - `server.mail({ to?, kind?, settle? })` gives the captured mails, the oldest first: `{ to, kind, subject, text, html, link, replyTo }`. `kind` is `app` for a mail of server code, and `invite`, `reset`, `verify`, `email_change` (and the other kinds of auth) for a mail of auth. The server keeps the last 1,000 mails. `server.reset()` empties them. A mail of auth goes through a queue after the request that caused it. With `settle: true` (the default), the server first waits until that queue is empty and no mail of it is in progress, then reads the mails. The wait ends when the queue drains: it does not wait for a mail that no request queued. With `settle: false` it reads at once. A mail of server code is there when `mail.send` has answered.
+- `server.droppedMail({ to?, kind?, settle? })` gives the mails that auth did not send and that no error reports, the oldest first, with the same filters and settle: `{ to, kind, reason }`. `to` is the address in lower case (`null` when the request named no valid address). `reason` is `throttled` (a limit of class M stopped it; only when the throttles count, see below) or `unknown_target` (a password reset or a sign-in code for an address that no user can take: the route sends no mail, and its answer does not show it). A test reads this list, so it does not wait for a mail that will not come. The server keeps the last 1,000. `server.reset()` empties them.
 - `server.push()` gives the last 100 captured pushes: `{ at, device, user, platform, environment, bundle, payload }`, with no device token.
 
-`server.stats()` gives `{ openSockets }`, the number of open sync sockets.
+`server.stats()` gives `{ openSockets, droppedMails }`: the number of open sync sockets, and the number of mails that auth dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).
+
+The auth throttles (the limits of spec 14.2: sign-in failures, mail requests, requests of each client address) are held by default. One test worker is one client address, and a long suite on one worker passes the limits of one address: 30 mail requests in 15 minutes, 3 mails to one address in an hour, 600 requests in 5 minutes. With the throttles held, each request passes and nothing counts. The limits of the connections of package listeners, and the database counters of the wrong codes of a second factor, still apply. A test of a limit turns the throttles on:
+
+- `startServer({ app, throttles: true })` counts them from the start (`--set test.throttles=on`).
+- `server.reset({ throttles: true })` counts them in the new database only. The next `server.reset()` goes back to the value of the start.
+
+`serve` and `dev` always count their throttles, and refuse the key `test.throttles`.
 
 `server.records` reads and writes records with full authority, as server code does. Validation, the constraints and the hooks of the server code apply. The rules do not apply. `get(collection, id)` gives the record or `null`. `create(collection, data)` gives the stored record, with a new id when `data` has none. `update(collection, id, data)` changes the fields of `data`. `delete(collection, id)` deletes the record. A refusal rejects with the code of the server (`invalid_row`, `rejected`, `not_found`, …). The auth tables are protected: an update of `users` that sets `superuser`, `disabled`, `email` or `username` is refused with 403 `forbidden`, a create in `users` is refused with 403 `forbidden`, and a private table (a name that starts with `_`, such as `_credentials`) cannot be named (400 `bad_request`). Make users with `server.signIn()` or a seed.
 
@@ -412,7 +420,7 @@ The server has a data directory of its own that it removes at its end. The contr
 
 `server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the setting `seed.utcOffsetMinutes`, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.
 
-`server.reset()` puts the server back at its start under the same URL: the seed snapshot (or an empty database), and a new setup token. Open sync sockets close with 1012. It gives `{ seed, setupToken }` of the new database, and `server.seed` and `server.setupToken` give them from then on:
+`server.reset()` puts the server back at its start under the same URL: the seed snapshot (or an empty database), and a new setup token. Open sync sockets close with 1012. `server.reset({ throttles: true })` also counts the auth throttles in the new database (see above). It gives `{ seed, setupToken }` of the new database, and `server.seed` and `server.setupToken` give them from then on:
 
 ```ts
 afterEach(async () => {

@@ -30,9 +30,11 @@ export interface TestServer {
     /**
      * Puts the server back at its start under the same URL: the seed snapshot (or an empty database), the clock at the seed
      * start (or the real time), a new setup token. Open sync sockets close with 1012. The result is the seed and the setup
-     * token of the new database, which `seed` and `setupToken` give from then on.
+     * token of the new database, which `seed` and `setupToken` give from then on. `throttles: true` makes the new database
+     * count the auth throttles (spec 14.2), `false` holds them; left out, they are as `startServer` set them (held by
+     * default). A test of a limit resets with `{ throttles: true }`; the next `reset()` holds them again.
      */
-    reset(): Promise<ResetAnswer>
+    reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
@@ -80,10 +82,21 @@ export interface TestServer {
      * request queued. `settle: false` reads at once.
      */
     mail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<CapturedMail[]>
+    /**
+     * The mails that auth did not send and that no error reports, the oldest first, with the filters and the settle of
+     * `mail()` (the same answer of the server). `reason` is `throttled` (a limit of spec 14.2, only when the throttles count)
+     * or `unknown_target` (a password reset or a sign-in code for an address that no user can take: the route sends no mail
+     * and its answer does not show it). A test checks here instead of waiting for a mail that will not come. The server keeps
+     * the last 1,000; `reset()` empties them.
+     */
+    droppedMail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<DroppedMail[]>
     /** The pushes that the server captured (it sends none), the oldest first: the last 100. */
     push(): Promise<CapturedPush[]>
-    /** Numbers of the server now: `openSockets` is the sync sockets that are open. */
-    stats(): Promise<{ openSockets: number }>
+    /**
+     * Numbers of the server now: `openSockets` is the sync sockets that are open, `droppedMails` the mails that auth
+     * dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).
+     */
+    stats(): Promise<{ openSockets: number; droppedMails: number }>
     /**
      * Reads and writes records with full authority, as server code does: validation, the constraints and the hooks of the
      * server code apply, the rules do not. `get` gives `null` for no record. `create` gives the stored record (a new id
@@ -150,6 +163,15 @@ export interface CapturedMail {
     /** The link of a mail of auth (`auth.urls.*`), else `null`. */
     readonly link: string | null
     readonly replyTo: string | null
+}
+
+/** A mail that auth did not send, and no error reports it. */
+export interface DroppedMail {
+    /** The address in its normal form (lower case), or `null` when the request named no valid one. */
+    readonly to: string | null
+    /** What the mail was for: `reset`, `otp`, `invite`, `verify`, `email_change`, ... */
+    readonly kind: string
+    readonly reason: 'throttled' | 'unknown_target'
 }
 
 /** A push that the server captured: one device of one send. It holds no device token. */
@@ -414,6 +436,25 @@ function isMail(value: unknown): value is CapturedMail {
     )
 }
 
+function isDroppedMail(value: unknown): value is DroppedMail {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        isTextOrNull(value.to) &&
+        'kind' in value &&
+        typeof value.kind === 'string' &&
+        'reason' in value &&
+        (value.reason === 'throttled' || value.reason === 'unknown_target')
+    )
+}
+
+/** The answer of `/_test/mail`: both lists, each item checked; another answer throws. */
+function mailAnswerOf(answer: unknown): { mails: CapturedMail[]; dropped: DroppedMail[] } {
+    const path = '/_test/mail'
+    return { mails: itemsOf(path, listOf(path, answer, 'mails'), isMail), dropped: itemsOf(path, listOf(path, answer, 'dropped'), isDroppedMail) }
+}
+
 function isPush(value: unknown): value is CapturedPush {
     return (
         typeof value === 'object' &&
@@ -462,13 +503,16 @@ function recordOf(answer: unknown): StoredRecord {
  * environment. `settings` are settings of the server, each one passed as `--set <key>=<value>` (`mail.*`, `push.*`,
  * `tls.*`, `http.publicUrl` and `listeners.*` are the server's own and are refused). In a link template
  * (`auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup`, `oauthReturn`) a leading `{origin}` is the origin of the
- * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`.
+ * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`. The auth
+ * throttles (spec 14.2) are held by default, since one test worker is one client address; `throttles: true` counts them
+ * as `serve` does (`--set test.throttles=on`), for the tests of a limit.
  */
 export async function startServer(options: {
     app: string
     prebuilt?: string
     env?: string
     settings?: Readonly<Record<string, string>>
+    throttles?: boolean
     binary?: string
 }): Promise<TestServer> {
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
@@ -476,6 +520,7 @@ export async function startServer(options: {
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
     for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
+    if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
     const launched = await launch(binary, args)
     const { child, url, listeners, exited, stderr } = launched
     // Each control call sends the control token of the ready line; a reset keeps it.
@@ -498,8 +543,8 @@ export async function startServer(options: {
         get setupToken() {
             return current.setupToken
         },
-        async reset() {
-            const answer = await control(target, '/_test/reset', {})
+        async reset(options) {
+            const answer = await control(target, '/_test/reset', { throttles: options?.throttles })
             if (typeof answer !== 'object' || answer === null) throw new Error(`/_test/reset answered ${JSON.stringify(answer)}`)
             current = { seed: seedOf(answer), setupToken: setupTokenOf(answer) }
             return current
@@ -534,17 +579,28 @@ export async function startServer(options: {
         },
         async mail(filter) {
             const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })
-            return itemsOf('/_test/mail', listOf('/_test/mail', answer, 'mails'), isMail)
+            return mailAnswerOf(answer).mails
+        },
+        async droppedMail(filter) {
+            const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })
+            return mailAnswerOf(answer).dropped
         },
         async push() {
             return itemsOf('/_test/push', listOf('/_test/push', await control(target, '/_test/push', {}), 'pushes'), isPush)
         },
         async stats() {
             const answer = await control(target, '/_test/stats', {})
-            if (typeof answer !== 'object' || answer === null || !('openSockets' in answer) || typeof answer.openSockets !== 'number') {
+            if (
+                typeof answer !== 'object' ||
+                answer === null ||
+                !('openSockets' in answer) ||
+                typeof answer.openSockets !== 'number' ||
+                !('droppedMails' in answer) ||
+                typeof answer.droppedMails !== 'number'
+            ) {
                 throw new Error(`/_test/stats answered ${JSON.stringify(answer)}`)
             }
-            return { openSockets: answer.openSockets }
+            return { openSockets: answer.openSockets, droppedMails: answer.droppedMails }
         },
         records: {
             async get(collection, id) {

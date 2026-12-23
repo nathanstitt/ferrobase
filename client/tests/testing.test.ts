@@ -323,7 +323,7 @@ it('mail, push, stats, records and a browser session', async () => {
     const toA = await server.mail({ to: 'a@example.test', kind: 'app' })
     expect(toA).toEqual([{ to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null }])
     expect(await server.mail({ kind: 'invite' })).toEqual([])
-    expect(await server.stats()).toEqual({ openSockets: 0 })
+    expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 0 })
 
     const member = await server.signIn()
     const card = await server.records.create('kinds/cards', { title: 'one', owner: member.id })
@@ -363,6 +363,42 @@ it('mail, push, stats, records and a browser session', async () => {
 
     await server.reset()
     expect(await server.mail()).toEqual([])
+})
+
+/** R13 (a password reset by mail) for `email`; the route answers 202 also when it sends no mail. */
+async function requestReset(server: TestServer, email: string): Promise<void> {
+    const requested = await server.fetch('/api/auth/password/reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+    })
+    expect(requested.status, await requested.clone().text()).toBe(202)
+}
+
+// Task 5c of plan test-e2e: the auth throttles are held by default (one worker is one client address), a mail that auth
+// does not send is in `droppedMail()` and counted in `stats()`, and `reset({ throttles: true })` counts the throttles in the
+// new database only.
+it('held throttles, dropped mails and a reset that counts the throttles', async () => {
+    const server = await start()
+    const member = await server.signIn()
+    const email = `${member.id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, email)
+    expect(await server.mail({ to: email, kind: 'reset' })).toHaveLength(4)
+    await requestReset(server, 'Nobody@Example.test')
+    expect(await server.droppedMail()).toEqual([{ to: 'nobody@example.test', kind: 'reset', reason: 'unknown_target' }])
+    expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 1 })
+
+    await server.reset({ throttles: true })
+    expect(await server.droppedMail()).toEqual([])
+    const counted = `${(await server.signIn()).id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, counted)
+    expect(await server.mail({ to: counted })).toHaveLength(3)
+    expect(await server.droppedMail({ to: counted })).toEqual([{ to: counted, kind: 'reset', reason: 'throttled' }])
+
+    await server.reset()
+    const held = `${(await server.signIn()).id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, held)
+    expect(await server.mail({ to: held })).toHaveLength(4)
 })
 
 it('stop ends the child', async () => {
