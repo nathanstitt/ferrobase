@@ -187,9 +187,15 @@ stop round.
 - **Sizes.** Text from server code: at most 512 KiB; the made statement: at most 2 MiB (`SQLITE_LIMIT_SQL_LENGTH`).
   Bound values: at most 32,766 in one statement, the fragment values included (`SQLITE_LIMIT_VARIABLE_NUMBER`).
   `read.all`: no fixed row count (owner: no artificial limits for reports). Its JSON answer is at most the memory limit
-  of the call (else `too_many_rows`, with a message that names `read.stream`). The memory limit of a call becomes a
-  setting: a package can raise it for its routes in its manifest, up to a server maximum that the operator sets (default
-  maximum 256 MiB; the default of a call stays 16 MiB). 50,000 rows of 7 columns take 23 MiB of JS heap, so a large
+  of the call (else `too_many_rows`, with a message that names `read.stream`); `SQLITE_LIMIT_LENGTH` of the read has
+  the same bound. The memory limit of a call becomes a setting: the manifest field `routeMemoryMb` (a whole number of
+  MiB, at least 1) raises it for each route call of the package, up to the operator maximum `--call-memory-max-mb`
+  (`serverCode.callMemoryMaxMb`, default 256 MiB, clamped to the range from `--shared-call-memory-mb` to
+  `--shared-thread-memory-mb`). The default of a call stays 16 MiB, and jobs, `after` hooks, registry functions and
+  listeners keep it. A raised call takes `ceil(routeMemoryMb / call memory)` places of its shared thread. A package
+  operation above the maximum is refused (`route_memory_above_maximum`); at the start a stored value above it is cut,
+  with one `error` line (`route_memory_cut`). The full rules are in section 6.5a of
+  `docs/specs/2026-12-06-js-runtime-3-design.md`. 50,000 rows of 7 columns take 23 MiB of JS heap, so a large
   result streams or raises the limit of its route. `read.stream`: no row limit; a batch has at most `batch` rows (1 to 1,000,
   default 500) and at most 1 MiB.
 - **The crossing.** Rows cross as JSON (the `db.sql` form) in this plan. Native assembly of rows in Rust (G76) is the
