@@ -387,6 +387,17 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 
+`server.session(email, { cookie: true })` gives the same, and `setCookie`: the `Set-Cookie` of the refresh token, as a browser sign-in gives it (`__Host-fb_refresh=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=…`). The refresh token is only in that value. A browser test puts the cookie in the jar of its browser context. At its start, the web client refreshes the session with the cookie.
+
+The server captures its mail and its push, and sends none:
+
+- `server.mail({ to?, kind? })` gives the captured mails, the oldest first: `{ to, kind, subject, text, html, link, replyTo }`. `kind` is `app` for a mail of server code, and `invite`, `reset`, `verify`, `email_change` (and the other kinds of auth) for a mail of auth. The server keeps the last 1,000 mails. `server.reset()` empties them. A mail of auth goes through a queue, so it can come a short time after the request that caused it. A mail of server code is there when `mail.send` has answered.
+- `server.push()` gives the last 100 captured pushes: `{ at, device, user, platform, environment, bundle, payload }`, with no device token.
+
+`server.stats()` gives `{ openSockets }`, the number of open sync sockets.
+
+`server.records` reads and writes records with full authority, as server code does. Validation, the constraints and the hooks of the server code apply. The rules do not apply. `get(collection, id)` gives the record or `null`. `create(collection, data)` gives the stored record, with a new id when `data` has none. `update(collection, id, data)` changes the fields of `data`. `delete(collection, id)` deletes the record. A refusal rejects with the code of the server (`invalid_row`, `rejected`, `not_found`, …). A write to an auth table is refused, as for server code.
+
 The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
 
 `server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the setting `seed.utcOffsetMinutes`, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.

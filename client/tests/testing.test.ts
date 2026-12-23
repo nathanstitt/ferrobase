@@ -286,6 +286,49 @@ it('serve has no /_test/user', async () => {
     }
 })
 
+// Task 5 of plan test-e2e: `mail()` gives the mails of server code by `to` and `kind`, `push()` the captured push of a
+// device, `stats()` the open sockets, `records` reads and writes with full authority through the `before` hook of the
+// fixture, `session(email, { cookie: true })` gives the refresh cookie of a browser, and `reset()` empties the mails.
+it('mail, push, stats, records and a browser session', async () => {
+    const server = await start()
+    for (const to of ['a@example.test', 'b@example.test']) {
+        const sent = await server.fetch(`/api/notes/mail/${to}`, { method: 'POST' })
+        expect(await sent.json()).toEqual({ transport: 'capture', code: null })
+    }
+    expect((await server.mail()).map((mail) => mail.to)).toEqual(['a@example.test', 'b@example.test'])
+    const toA = await server.mail({ to: 'a@example.test', kind: 'app' })
+    expect(toA).toEqual([{ to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null }])
+    expect(await server.mail({ kind: 'invite' })).toEqual([])
+    expect(await server.stats()).toEqual({ openSockets: 0 })
+
+    const member = await server.signIn()
+    const card = await server.records.create('kinds/cards', { title: 'one', owner: member.id })
+    expect(card.note).toBe('before:one')
+    expect((await server.records.get('kinds/cards', card.id))?.title).toBe('one')
+    expect((await server.records.update('kinds/cards', card.id, { title: 'two' })).title).toBe('two')
+    await server.records.delete('kinds/cards', card.id)
+    expect(await server.records.get('kinds/cards', card.id)).toBeNull()
+    await expect(server.records.create('kinds/cards', { owner: member.id })).rejects.toThrow(/answered 400.*invalid_row/s)
+
+    const device = await member.fetch('/api/push/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: 'android', token: 'tok-harness-1', bundle: 'org.example.app', environment: 'production' }),
+    })
+    expect(device.status, await device.clone().text()).toBe(200)
+    const pushed = await member.fetch('/api/notes/push', { method: 'POST' })
+    expect(await pushed.json()).toEqual({ sent: 1, failed: 0, disabled: 0 })
+    const pushes = await server.push()
+    expect(pushes.map((push) => [push.user, push.platform])).toEqual([[member.id, 'android']])
+
+    const browser = await server.session(`${member.id.toLowerCase()}@example.test`, { cookie: true })
+    expect(browser.id).toBe(member.id)
+    expect(browser.setCookie).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=\d+$/)
+
+    await server.reset()
+    expect(await server.mail()).toEqual([])
+})
+
 it('stop ends the child', async () => {
     const server = await start()
     await server.stop()

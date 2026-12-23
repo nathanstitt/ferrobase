@@ -65,6 +65,34 @@ export interface TestServer {
      * email, and with `invalid_email` when the text is no email.
      */
     signInAs(email: string): Promise<SignedIn>
+    /**
+     * As `signInAs`, for a browser: the session also has a refresh token, which is only in `setCookie`, the `Set-Cookie`
+     * value of the answer (`__Host-fb_refresh=...; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=...`, the cookie of a
+     * browser sign-in). A Playwright test posts it into the cookie jar of its browser context; at its start the web client
+     * refreshes the session with it. Rejects as `signInAs` does.
+     */
+    session(email: string, options: { cookie: true }): Promise<BrowserSession>
+    /**
+     * The mails that the server captured (it sends none), the oldest first, only those to `to` and of `kind` when they are
+     * given. The server keeps the last 1,000; `reset()` empties them. A mail of auth (an invite, a reset link) goes through a
+     * queue, so it can come a moment after the request that caused it.
+     */
+    mail(filter?: { to?: string; kind?: string }): Promise<CapturedMail[]>
+    /** The pushes that the server captured (it sends none), the oldest first: the last 100. */
+    push(): Promise<CapturedPush[]>
+    /** Numbers of the server now: `openSockets` is the sync sockets that are open. */
+    stats(): Promise<{ openSockets: number }>
+    /**
+     * Reads and writes records with full authority, as server code does: validation, the constraints and the hooks of the
+     * server code apply, the rules do not. `get` gives `null` for no record. `create` gives the stored record (a new id
+     * when `data` has none). A refusal rejects with the code of the server (`invalid_row`, `not_found`, ...).
+     */
+    readonly records: {
+        get(collection: string, id: string): Promise<StoredRecord | null>
+        create(collection: string, data: Readonly<Record<string, unknown>>): Promise<StoredRecord>
+        update(collection: string, id: string, data: Readonly<Record<string, unknown>>): Promise<StoredRecord>
+        delete(collection: string, id: string): Promise<void>
+    }
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
     stop(): Promise<void>
 }
@@ -102,6 +130,41 @@ export interface SignedIn {
     /** `fetch` of `path` against the server, as this user. */
     fetch(path: string, init?: RequestInit): Promise<Response>
 }
+
+/** A session of `TestServer.session` with `cookie: true`. */
+export interface BrowserSession extends SignedIn {
+    /** The `Set-Cookie` value of the refresh token of the session. */
+    readonly setCookie: string
+}
+
+/** A mail that the server captured. */
+export interface CapturedMail {
+    readonly to: string
+    /** What the mail is for: `app` (server code), `invite`, `reset`, `verify`, `email_change`, ... */
+    readonly kind: string
+    readonly subject: string
+    readonly text: string
+    readonly html: string | null
+    /** The link of a mail of auth (`auth.urls.*`), else `null`. */
+    readonly link: string | null
+    readonly replyTo: string | null
+}
+
+/** A push that the server captured: one device of one send. It holds no device token. */
+export interface CapturedPush {
+    /** The time of the send, on the clock of the server. */
+    readonly at: number
+    readonly device: string
+    readonly user: string
+    readonly platform: 'ios' | 'android'
+    readonly environment: 'production' | 'sandbox'
+    readonly bundle: string
+    /** iOS: `{headers, body}`. Android: the FCM `message` with no `token`. */
+    readonly payload: unknown
+}
+
+/** A record as the server stored it. */
+export type StoredRecord = Readonly<Record<string, unknown>> & { readonly id: string }
 
 // A test run must not leave a server behind. SIGTERM is its orderly stop: the server closes its database and removes its
 // temporary data directory (SIGKILL would leave the directory).
@@ -270,16 +333,82 @@ function signedIn(url: string, path: string, answer: unknown): SignedIn {
     }
 }
 
-async function control(url: string, path: string, body: unknown): Promise<unknown> {
+/** `POST` of a control route: the answer as it came. */
+function post(url: string, path: string, body: unknown): Promise<Response> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
-    const response = await fetch(new URL(path, url), {
+    return fetch(new URL(path, url), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Host: new URL(url).host },
         body: JSON.stringify(body),
     })
+}
+
+/** The JSON body of an answer of a control route; an answer that is not 2xx throws with its status and text. */
+async function bodyOf(path: string, response: Response): Promise<unknown> {
     const text = await response.text()
     if (!response.ok) throw new Error(`${path} answered ${response.status}: ${text}`)
     return JSON.parse(text)
+}
+
+async function control(url: string, path: string, body: unknown): Promise<unknown> {
+    return bodyOf(path, await post(url, path, body))
+}
+
+/** The array `key` of an answer of `path`; another answer throws. */
+function listOf(path: string, answer: unknown, key: string): unknown[] {
+    if (typeof answer !== 'object' || answer === null || !(key in answer)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
+    const list: unknown = Reflect.get(answer, key)
+    if (!Array.isArray(list)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
+    return list
+}
+
+function isMail(value: unknown): value is CapturedMail {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        typeof value.to === 'string' &&
+        'kind' in value &&
+        typeof value.kind === 'string' &&
+        'subject' in value &&
+        typeof value.subject === 'string' &&
+        'text' in value &&
+        typeof value.text === 'string'
+    )
+}
+
+function isPush(value: unknown): value is CapturedPush {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'at' in value &&
+        typeof value.at === 'number' &&
+        'device' in value &&
+        typeof value.device === 'string' &&
+        'user' in value &&
+        typeof value.user === 'string'
+    )
+}
+
+/** Each item of `list` when each one passes `check`; else it throws. */
+function itemsOf<T>(path: string, list: unknown[], check: (value: unknown) => value is T): T[] {
+    const items: T[] = []
+    for (const item of list) {
+        if (!check(item)) throw new Error(`${path} answered an item of another shape: ${JSON.stringify(item)}`)
+        items.push(item)
+    }
+    return items
+}
+
+function isStoredRecord(value: unknown): value is StoredRecord {
+    return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string'
+}
+
+/** The `record` of an answer of `/_test/record`; another answer throws. */
+function recordOf(answer: unknown): StoredRecord {
+    const record = typeof answer === 'object' && answer !== null && 'record' in answer ? answer.record : undefined
+    if (!isStoredRecord(record)) throw new Error(`/_test/record answered ${JSON.stringify(answer)}`)
+    return record
 }
 
 /**
@@ -349,6 +478,46 @@ export async function startServer(options: {
         },
         async signInAs(email) {
             return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }))
+        },
+        async session(email, options) {
+            const response = await post(url, '/_test/session', { email, cookie: options.cookie })
+            const setCookie = response.headers.get('set-cookie')
+            const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response))
+            if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
+            return { ...user, setCookie }
+        },
+        async mail(filter) {
+            const answer = await control(url, '/_test/mail', { to: filter?.to, kind: filter?.kind })
+            return itemsOf('/_test/mail', listOf('/_test/mail', answer, 'mails'), isMail)
+        },
+        async push() {
+            return itemsOf('/_test/push', listOf('/_test/push', await control(url, '/_test/push', {}), 'pushes'), isPush)
+        },
+        async stats() {
+            const answer = await control(url, '/_test/stats', {})
+            if (typeof answer !== 'object' || answer === null || !('openSockets' in answer) || typeof answer.openSockets !== 'number') {
+                throw new Error(`/_test/stats answered ${JSON.stringify(answer)}`)
+            }
+            return { openSockets: answer.openSockets }
+        },
+        records: {
+            async get(collection, id) {
+                const response = await post(url, '/_test/record', { op: 'get', collection, id })
+                if (response.status === 404) {
+                    await response.body?.cancel()
+                    return null
+                }
+                return recordOf(await bodyOf('/_test/record', response))
+            },
+            async create(collection, data) {
+                return recordOf(await control(url, '/_test/record', { op: 'create', collection, data }))
+            },
+            async update(collection, id, data) {
+                return recordOf(await control(url, '/_test/record', { op: 'update', collection, id, data }))
+            },
+            async delete(collection, id) {
+                await control(url, '/_test/record', { op: 'delete', collection, id })
+            },
         },
         async stop() {
             child.stdin?.end()
