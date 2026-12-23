@@ -245,7 +245,9 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: 
     let mut stamped = 0;
     for (key, present) in &touched.present {
         let (name, id) = key;
-        if present.seq == Some(seq) && !present.raw {
+        // An audit row with the number of the commit is one that the audit writer inserted in this commit with its final
+        // `_seq` and `_version` (`audit::write_rows`): only the core writes that table, and no core path changes a row.
+        if present.seq == Some(seq) && (!present.raw || crate::audit::is_audit(name)) {
             continue;
         }
         past(end)?;

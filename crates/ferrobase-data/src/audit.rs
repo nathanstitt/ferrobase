@@ -372,10 +372,14 @@ fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: 
 /// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.
 pub const MAX_VALUE_BYTES: usize = 1024;
 
-/// The statement that writes one audit row. The table is the core collection `audit`: a constant, never a value. It
-/// leaves `_seq` and `_version` to their defaults: the stamping pass of the commit sets both, as for any raw insert.
+/// The statement that writes one audit row. The tables are constants, never values. It writes the final `_seq` (`?10`,
+/// the number of the commit) and `_version` at once, so the stamping pass of the commit has nothing to do for the row
+/// (`stamp::stamp`): the `_version` is the one that the pass gives a row that a raw insert made, one above the version
+/// of a tombstone of the same id in the collection `?11`, else 1. This saves an update of the row and of its `_seq`
+/// index, and a tombstone read in its own statement, in each commit that writes an audit row.
 const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"parent\", \"actor_kind\", \"actor\", \
-                      \"changes\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+                      \"changes\", \"_seq\", \"_version\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
+                      coalesce((SELECT \"version\" FROM \"_tombstones\" WHERE \"collection\" = ?11 AND \"id\" = ?1), 0) + 1)";
 
 /// What the audit log records of one registered collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,15 +589,15 @@ struct AuditRow {
 }
 
 /// Writes the audit rows of the commit at the time `at` in the open transaction on `conn`: one row for each record
-/// of a registered collection that the transaction left changed in a registered field. The inserts run under the raw
-/// mark of the capture, so no hook sees them as record changes; the stamping pass after this gives them their `_seq`,
-/// and they reach the subscribers with the commit.
+/// of a registered collection that the transaction left changed in a registered field, with the `_seq` of the commit
+/// `seq`. The inserts run under the raw mark of the capture, so no hook sees them as record changes; they reach the
+/// subscribers with the commit.
 ///
 /// # Errors
 ///
 /// `storage` when an insert fails or a value does not convert to JSON text; `storage` with `audit_unrecordable` when a
 /// changed row of a registered collection cannot be read (`capture::audit_changes`).
-pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, at: i64) -> Result<(), WriteError> {
+pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
     if feed.audit.is_empty() {
         return Ok(());
     }
@@ -609,14 +613,18 @@ pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit
         return Ok(());
     }
     let _raw = feed.capture.raw_mark();
-    // Only this fixed insert runs while the pass lives.
+    // Only this fixed insert runs while the pass lives. It is prepared once for the rows of the commit and never cached:
+    // a cached statement keeps the pass that it was prepared with, and later code that prepares the same text would find
+    // it and pass the authorizer.
     let _pass = AuditPass::enter();
+    let mut insert = conn.prepare(INSERT).map_err(|e| write_storage(format!("the audit insert cannot be prepared: {e}")))?;
     let (kind, actor) = (commit.actor.kind.as_str(), commit.actor.user.as_deref());
     for row in rows {
         let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
         let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
-        conn.execute(INSERT, rusqlite::params![id, at, row.op.as_str(), row.collection, row.record, row.parent, kind, actor, changes])
-            .map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+        let params =
+            rusqlite::params![id, at, row.op.as_str(), row.collection, row.record, row.parent, kind, actor, changes, seq, AUDIT_COLLECTION];
+        insert.execute(params).map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
     }
     Ok(())
 }

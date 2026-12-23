@@ -111,6 +111,56 @@ fn the_audit_row_goes_out_with_its_commit() {
     assert_eq!(rows, [(format!("{:?}|{:?}", Some(Value::Text("create".into())), Some(Value::Text(test_id("i1")))), false)]);
 }
 
+/// A database with the seed `env`, whose ids repeat at each open: the audit row of its first write has the same id each
+/// time.
+fn open_seeded(env: &str) -> Fx {
+    events::start();
+    let dir = ferrobase_testlog::private_tempdir();
+    let seed = Arc::new(ferrobase_data::seed::SeedSource::new(ferrobase_data::seed::SEED_EPOCH_MS, env));
+    let options = Options { clock: seed.clock(), seed: Some(seed), durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Fx { db, commits: Arc::new(Mutex::new(Vec::new())), _dir: dir }
+}
+
+/// The `(id, _seq, _version)` of each stored audit row.
+fn versions(db: &Database) -> Vec<(String, i64, i64)> {
+    db.with_writer(|conn| {
+        let mut statement = conn.prepare("SELECT id, _seq, _version FROM audit ORDER BY _seq").unwrap();
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    })
+    .unwrap()
+}
+
+/// The audit writer gives its row the `_seq` of the commit and the `_version` that the stamping pass gives a row that a
+/// raw insert made: 1, or one above a tombstone of the same id, so a client that holds the tombstone takes the row.
+#[test]
+fn an_audit_row_gets_the_number_of_its_commit_and_a_version_above_a_tombstone_of_its_id() {
+    let first = open_seeded("audit-version");
+    let seq = first.db.write_as(&Authority::Full, vec![insert("i1", "first")]).unwrap();
+    let [(id, stored_seq, version)] = versions(&first.db).try_into().expect("one audit row");
+    assert_eq!((stored_seq, version), (i64::try_from(seq).unwrap(), 1));
+
+    let second = open_seeded("audit-version");
+    let tombstone = id.clone();
+    // The time of the tombstone is the time of the seed clock, so the retention of tombstones keeps it.
+    let at = second.db.clock().now_ms();
+    second
+        .db
+        .with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO _tombstones (collection, id, seq, at, version) VALUES ('audit', ?1, 0, ?2, 7)",
+                rusqlite::params![tombstone, at],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let seq = second.db.write_as(&Authority::Full, vec![insert("i1", "first")]).unwrap();
+
+    assert_eq!(versions(&second.db), [(id, i64::try_from(seq).unwrap(), 8)]);
+}
+
 /// D2 (fail closed): a raw statement that changes a row of a registered collection whose stored value its field cannot
 /// hold (text that is not UTF-8, written outside server code) is refused with `storage`, the log names
 /// `audit_unrecordable` with the record, and nothing of the statement stays.
