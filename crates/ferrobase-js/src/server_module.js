@@ -82,6 +82,11 @@ function freezeBuild(parsed) {
     })
 }
 
+// `set_natives` always gives the text. A host without it is a fault of the glue: the load fails here and says so, and
+// never gives server code a made-up identity.
+if (typeof native.buildJson !== 'string') {
+    throw new ErrorConstructor('ferrobase:runtime: the natives have no buildJson (the JSON text of the build identity)')
+}
 const buildIdentity = freezeBuild(JSONParse(native.buildJson))
 
 /** `fn` as a function that takes its receiver as the first argument. */
