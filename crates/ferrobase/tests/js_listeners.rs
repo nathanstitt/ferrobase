@@ -941,8 +941,10 @@ fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
     command.env("TMPDIR", tmp.path());
     let server = Lines::start(command);
     let hang_url = format!("{}/api/fbtest/hang", server.server.url);
-    // The answer does not matter: the end of the process ends the connection.
-    let hang = ferrobase_log::spawn_thread(move || drop(ureq::get(&hang_url).call()));
+    // The answer does not matter: the end of the process ends the connection. HANG_GUARD bounds the request, so that the
+    // join below cannot hang on a connection that stays open.
+    let agent = ureq::AgentBuilder::new().timeout(HANG_GUARD).build();
+    let hang = ferrobase_log::spawn_thread(move || drop(agent.get(&hang_url).call()));
     server.lines_until(&["fbtest_hang_begun"]);
     let (status, log) = server.stop_with_status();
     assert!(status.success(), "the stop ends in order: {status}\n{log}");
