@@ -329,6 +329,51 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
     assert_eq!(kinds_and_actors(&script), [once.clone(), once].concat());
 }
 
+/// `ensure` of `ann@example.com` by the package `demo`, with a proof of it and a grant of guests, on this thread.
+fn ensure_ann(service: &ferrobase_auth::Auth) -> ferrobase_auth::AuthResult<ferrobase_auth::package_sessions::Ensured> {
+    let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+    let grant = SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None };
+    let proof = Some(ProvedEmail { package: &package, email: "ann@example.com" });
+    let ip = std::net::IpAddr::from([192, 0, 2, 1]);
+    let args = EnsureArgs { package: &package, grant: &grant, proof, email: "ann@example.com", name: None, ip, user_agent: "" };
+    service.package_ensure(args)
+}
+
+/// Review of Task 7, item 1: two parallel ensures of one email with a plan of one free seat. The loser finds the email
+/// inside its write, before the seat check, so it never gets `seat_refused` for a user that exists: both answers have the
+/// one user, one with `created` true. The seat hook runs once.
+#[tokio::test]
+async fn a_parallel_ensure_with_one_free_seat_answers_the_winner() {
+    let auth = TestAuth::start(tinycld()).await;
+    let free = Arc::new(AtomicBool::new(true));
+    let script = SeatScript::new(move |_| {
+        if free.swap(false, Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(HookError::Rejected { reason: "plan_full".into(), message: PLAN_FULL.into(), field: None })
+        }
+    });
+    auth.database().attach_seat_code(script.source());
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let (service, barrier) = (auth.auth().clone(), barrier.clone());
+            ferrobase_spawn::spawn_blocking(move || {
+                barrier.wait();
+                ensure_ann(&service)
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for call in calls {
+        answers.push(call.await.expect("the call ends").unwrap_or_else(|error| panic!("{error:?}")));
+    }
+    let ids: BTreeSet<String> = answers.iter().map(|answer| answer.id.clone()).collect();
+    let created: BTreeSet<bool> = answers.iter().map(|answer| answer.created).collect();
+    assert_eq!((ids.len(), created), (1, BTreeSet::from([true, false])), "{answers:?}");
+    assert_eq!(kinds_and_actors(&script).len(), 1, "the loser reached no seat check");
+}
+
 /// `ctx.auth.users.ensure` (the package-sessions plan, Task 7; ruling 7 of the seat refusal): the insert of a new user
 /// gives the kind `create` and the package as the actor. A refusal is `seat_refused` (402) with the app's message and
 /// writes nothing; with a free seat the user is made.
@@ -339,13 +384,7 @@ async fn an_ensure_is_checked_with_the_package_actor() {
     auth.database().attach_seat_code(script.source());
     let ensure = || {
         let service = auth.auth().clone();
-        ferrobase_spawn::spawn_blocking(move || {
-            let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
-            let grant = SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None };
-            let proof = Some(ProvedEmail { package: &package, email: "ann@example.com" });
-            let ip = std::net::IpAddr::from([192, 0, 2, 1]);
-            service.package_ensure(EnsureArgs { package: &package, grant: &grant, proof, email: "ann@example.com", name: None, ip })
-        })
+        ferrobase_spawn::spawn_blocking(move || ensure_ann(&service))
     };
     let before = snapshot(&auth);
     let error = ensure().await.expect("the call ends").expect_err("refused");

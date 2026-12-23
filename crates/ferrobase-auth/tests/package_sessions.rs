@@ -590,7 +590,15 @@ impl EnsureCall {
             (Some((_, email)), Some(package)) => Some(ProvedEmail { package, email }),
             _ => None,
         };
-        let args = EnsureArgs { package: &package, grant: &self.grant, proof, email: &self.email, name: self.name.as_deref(), ip: self.ip };
+        let args = EnsureArgs {
+            package: &package,
+            grant: &self.grant,
+            proof,
+            email: &self.email,
+            name: self.name.as_deref(),
+            ip: self.ip,
+            user_agent: "ensure-browser/1.0",
+        };
         auth.package_ensure(args)
     }
 
@@ -671,6 +679,9 @@ async fn ensure_makes_an_active_guest() {
     assert!(verified, "email_verified");
     assert_eq!((email.as_deref(), password, password_at), (Some("ann@example.com"), None, 0));
     assert!(mark.is_some(), "the mark package_made_at");
+    let sources: Vec<(String, String)> =
+        auth.events().into_iter().filter(|event| event.event == "user.created").map(|event| (event.ip, event.user_agent)).collect();
+    assert_eq!(sources, [("192.0.2.0/24".to_string(), "ensure-browser/1.0".to_string())], "the source of the route request");
     assert_eq!(
         created_events(&auth),
         [(Some(made.id.clone()), Some("package:demo".to_string()), json!({"package": "demo", "email": "ann@example.com"}))]
@@ -742,6 +753,8 @@ async fn ensure_refusals_in_order() {
     let other_package = EnsureCall { proof: Some(("other", "ann@example.com".to_string())), ..good() };
     assert_eq!(refused(other_package).await.code, "proof_required", "a proof of another package");
     let admin = SessionsGrant { start: vec!["admin".to_string()], create: Some("admin".to_string()), demo: None };
+    let unproved = refused(EnsureCall { grant: admin.clone(), proof: None, ..good() }).await;
+    assert_eq!(unproved.code, "proof_required", "no proof and a bad grant: the proof first");
     let manager = refused(EnsureCall { grant: admin, ..good() }).await;
     assert_eq!((manager.code, manager.status), ("invalid_target", 422), "admin is a manager role: {}", manager.message);
     assert!(ids_of_email(&auth, "ann@example.com").is_empty(), "no refusal wrote a user");

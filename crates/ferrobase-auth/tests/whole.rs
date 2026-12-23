@@ -657,6 +657,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
             email: "made@example.test",
             name: None,
             ip,
+            user_agent: "a browser",
         })
     })
     .await

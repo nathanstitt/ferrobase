@@ -111,6 +111,7 @@ impl AppSessions for PackageSessionsService {
                     email: &request.email,
                     name: request.name.as_deref(),
                     ip: request.client.ip,
+                    user_agent: &request.client.user_agent,
                 })
             })
             .await;

@@ -913,6 +913,7 @@ async fn manager_payloads_hold_no_secret() {
             email: "made@example.test",
             name: None,
             ip,
+            user_agent: "a browser",
         })
     })
     .await

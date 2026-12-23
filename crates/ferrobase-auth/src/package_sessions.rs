@@ -16,7 +16,7 @@ use crate::{
     http::address::{limit_key, stored},
     manage::{Refusal, actor_in},
     names,
-    ops::{map_guard, no_check, not_found, note_from, users},
+    ops::{map_guard, not_found, note_from, users},
     random,
     secrets::MacLabel,
     service::{Actor, Auth},
@@ -90,6 +90,8 @@ pub struct EnsureArgs<'a> {
     pub name: Option<&'a str>,
     /// The client address of the route request.
     pub ip: IpAddr,
+    /// The user agent of the route request, for the event (cut to 256 characters).
+    pub user_agent: &'a str,
 }
 
 /// The answer of [`Auth::package_ensure`]: the user, and true when the call made it.
@@ -238,8 +240,9 @@ impl Auth {
     /// `users` row (a new ULID, the role `create` of the grant, `email_verified` true, the given name or the local part
     /// of the email), its `_credentials` row with no password and the mark `package_made_at` (so it is no pending
     /// invite), and the event `user.created` with the actor `package:<name>`. The seat check of the app sees the kind
-    /// `create` and the package as the actor. Of two calls for one email at once, the loser of the unique index of
-    /// `_credentials.email` reads the winner and answers `created: false`. Call it on a blocking thread.
+    /// `create` and the package as the actor. Of two calls for one email at once, the loser finds the email inside its
+    /// write (before the seat check) or loses on the unique index of `_credentials.email`; it reads the winner and
+    /// answers `created: false`. Call it on a blocking thread.
     ///
     /// The checks, in order: a `create` role (`invalid_request`), the email (`invalid_email`) and the name
     /// (`invalid_request`), the proof (`proof_required`: a proof of this package for the normal form of this email), the
@@ -291,12 +294,28 @@ impl Auth {
         .collect();
         let cause = SeatCause { kind: SeatKind::Create, actor: SeatActor::Package(args.package.clone()) };
         let actor = Actor::Package { name: args.package.as_str().to_string() };
-        let source = Source { ip: stored(args.ip), user_agent: String::new() };
+        let source = Source { ip: stored(args.ip), user_agent: args.user_agent.chars().take(256).collect() };
         let detail = json!({"package": args.package.as_str(), "email": email});
         let (target, address) = (id.clone(), email.clone());
+        // The email again inside the write, before the insert and its seat check (review of Task 7, item 1): of two calls
+        // for one email at once, the loser must not reach the seat check of the app (a full plan would refuse it with
+        // `seat_refused` for a user that exists). It gets `conflict`, and a new read below finds the winner.
+        let refusal = Refusal::default();
+        let first = {
+            let (kept, taken) = (refusal.clone(), email.clone());
+            move |tx: &Transaction<'_>| {
+                let in_use: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1 AND deleted = 0) \
+                     OR EXISTS (SELECT 1 FROM _credentials WHERE email = ?1)",
+                    [&taken],
+                    |row| row.get(0),
+                )?;
+                if in_use { Err(kept.refuse(AuthError::new("conflict", 409, "the email is in use"))) } else { Ok(()) }
+            }
+        };
         let written = self
             .db
-            .system_write_seated(cause, no_check, vec![Op::Insert { collection: users()?, row }], move |tx| {
+            .system_write_seated(cause, first, vec![Op::Insert { collection: users()?, row }], move |tx| {
                 // `password_at` is 0 for no password, as for an invite.
                 tx.execute(
                     "INSERT INTO _credentials (user, email, username, password, password_at, package_made_at) \
@@ -305,7 +324,7 @@ impl Auth {
                 )?;
                 note_from(tx, "user.created", Some(&target), &actor, now, detail, &source)
             })
-            .map_err(map_guard);
+            .map_err(|error| refusal.or(error, map_guard));
         match written {
             Ok(_) => Ok(Ensured { id, role, name, email, created: true }),
             // The loser of a race for one email: the winner committed first, so a new read finds it.
