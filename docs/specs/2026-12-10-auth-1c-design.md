@@ -602,6 +602,8 @@ An API token can call these routes only with the scope `admin`, and never a rout
 
 There are 53 routes.
 
+**The user of a write of R40 to R47** (plan small-fixes-6, Task 3). Each of these routes writes as a system write (full authority, no rule), and the write carries the signed-in caller of the route: the user of its session or of its API token, with the session values `kind` and `mfa`. The caller comes from the session of the route, never from the body. An `after` hook of the write gets this user as `user` (`authority` stays `full`, `origin` stays `server`), the audit rows record the kind `user` with its id, and a seat check with no cause names it. The CLI and each other path have no caller: `user` is null and the audit kind is `cli` or `system`.
+
 ## 13. Passwords
 
 - **Hash (D15).** Argon2id, version 0x13: 19 MiB of memory (`m=19456`), 2 iterations, 1 lane, a salt of 16 random bytes, an output of 32 bytes. The stored value is the PHC text. The three parameters are settings. OWASP's Password Storage Cheat Sheet names this set as one of its minimum sets.
@@ -1614,3 +1616,4 @@ Each line is one ruling of the build that changed the first text of this spec. T
 | Task 37 | Each hash slot keeps its memory and uses it again: without this, 40 sign-ins at once took the server above 1 GiB | 13 |
 | Plan of 2026-12-14 (plain HTTP rule) | `serve` takes a session over plain HTTP only from loopback or a trusted proxy (`http.trustedProxy`); `PlainHttpPeers::Any` is removed and each router refuses by default; the rule covers `/api/auth`, a bearer on the routes and the files (also next to a signed URL), and `/ws` | 4, 11 |
 | Plan of 2026-12-22 (read of the audit log by managers) | A manager reads the manager view of the log through R48 and `ctx.auth.events`; R48 takes `since` and `until`; `_auth_events` gets `subject_superuser` and `impersonation`, and an older table stops the start | 5.2, 12.7, 14.2, 23, 25 |
+| Plan small-fixes-6, Task 3 | A write of R40 to R47 carries the signed-in caller: its `after` hooks get that user, and its audit rows record it | 12.7 |

@@ -441,6 +441,16 @@ const ENTRIES: &[(&str, Bound)] = &[
             "`system_write_checked` with the cause of the seat check (the kind and the actor of a seat): a full-authority system write in the auth scope; no row rule, only the seat hooks",
         ),
     ),
+    // Plan small-fixes-6, Task 3: the caller of an admin route goes in the origin only (the audit actor, the `user` of an
+    // `after` hook); the authority stays full.
+    (
+        "database::Database::system_write_checked_by",
+        Bound::Unruled("`system_write_checked_as` with the signed-in user who caused it as the caller of its origin; no row rule"),
+    ),
+    (
+        "database::Database::system_write_seated_by",
+        Bound::Unruled("`system_write_seated` with the signed-in user who caused it as the caller of its origin; no row rule"),
+    ),
     // The seat check (TinyCld gap G62): it keeps the code source of the seat hooks; it reads and writes no row.
     ("database::Database::attach_seat_code", Bound::NoRows),
     (

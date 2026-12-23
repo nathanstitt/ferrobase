@@ -1,6 +1,7 @@
 //! The actor of an audit row on the auth paths (design `docs/specs/2026-12-22-audit-core-design.md`, section 4.3): a
 //! write of an impersonation session records the target user, and the real actor stays in the mark of the same commit;
-//! an op of the control socket records `cli`; the same op of a superuser (an admin op, `Actor::User`) records `system`;
+//! an op of the control socket records `cli`; the same op through an admin route records the signed-in superuser (kind
+//! `user`), and outside the routes (`Actor::User` with no signed-in caller) `system`;
 //! the delete of a user changes no audit row of that user.
 //!
 //! Test rules: no sleep, no time bound. The server's clock is a `TestClock`.
@@ -88,10 +89,11 @@ fn owned(short: &str, owner: &TestUser) -> Op {
 /// AU2: a change that the delete of a user makes in a package table, in the same transaction, has the actor kind of the
 /// op. A delete keeps the `users` row (the state "deleted", spec 6a), so no foreign key acts; the trigger of this test
 /// stands for such a change: it deletes the user's `demo/owned` row when the state "deleted" is set. Through the control
-/// socket (`Actor::Cli`, `ferrobase auth delete-user`) the delete row is `cli`; the same op of a superuser
-/// (`Actor::User`, the admin path) is `system`. Neither has an actor.
+/// socket (`Actor::Cli`, `ferrobase auth delete-user`) the delete row is `cli` with no actor; through R44 of a signed-in
+/// superuser it is `user` with the superuser's id (plan small-fixes-6, Task 3); the op of a superuser outside the admin
+/// routes (`ops::user_delete`, no signed-in caller) is `system` with no actor.
 #[tokio::test]
-async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_system() {
+async fn a_delete_of_the_control_socket_records_cli_and_of_an_admin_route_records_the_superuser() {
     let auth = TestAuth::start(patch()).await;
     let (first, second) = (auth.make_user("member").await, auth.make_user("member").await);
     let root = auth.make_superuser().await;
@@ -117,6 +119,13 @@ async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_s
         serde_json::from_value(json!({"v": control::VERSION, "op": "user.delete", "args": {"user": first.id}})).expect("a request");
     let answer = control::dispatch(auth.auth(), &Actor::Cli { uid: control::own_uid() }, request).await;
     assert_eq!(answer["ok"], true, "{answer}");
+    let path = format!("/api/auth/admin/users/{}", second.id);
+    let reply = auth.http().with_bearer(&signed.access_token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+    // The same op of a superuser outside the admin routes (`Actor::User`, no signed-in caller) has no user: `system`.
+    let third = auth.make_user("member").await;
+    let (database, ops) = (auth.database().clone(), vec![owned("o3", &third)]);
+    ferrobase_spawn::spawn_blocking(move || database.system_write(ops, |_| Ok(()))).await.expect("the write ends").expect("the row");
     let superuser = Actor::User {
         id: root.id.clone().into(),
         session: signed.session.clone(),
@@ -124,7 +133,7 @@ async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_s
         role: "member".into(),
         api_token: false,
     };
-    let (service, id) = (auth.auth().clone(), second.id.clone());
+    let (service, id) = (auth.auth().clone(), third.id.clone());
     ferrobase_spawn::spawn_blocking(move || ops::user_delete(&service, &superuser, &id)).await.expect("the op ends").expect("the delete");
 
     let deletes: Vec<(String, String, Option<String>)> = audited(&auth)
@@ -132,7 +141,13 @@ async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_s
         .filter(|(_, op, ..)| op == "delete")
         .map(|(_, _, _, record, kind, actor)| (record, kind, actor))
         .collect();
-    assert_eq!(deletes, [(test_id("o1"), "cli".to_string(), None), (test_id("o2"), "system".to_string(), None)]);
+    let want: std::collections::BTreeSet<(String, String, Option<String>)> = [
+        (test_id("o1"), "cli".to_string(), None),
+        (test_id("o2"), "user".to_string(), Some(root.id.clone())),
+        (test_id("o3"), "system".to_string(), None),
+    ]
+    .into();
+    assert_eq!(deletes.into_iter().collect::<std::collections::BTreeSet<_>>(), want);
 }
 
 /// Each column of each audit row, in commit order: a change of any of them shows.

@@ -739,11 +739,19 @@ impl Auth {
     /// `not_found`, `forbidden`, `conflict` (the user is invited), `invalid_email`, `session_ended`, `user_disabled`,
     /// `storage`.
     pub fn password_reset_link(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
-        self.password_reset_link_from(actor, user, send, &Source::default())
+        self.password_reset_link_from(actor, None, user, send, &Source::default())
     }
 
-    /// [`Auth::password_reset_link`] with the source of the request in the event.
-    pub(crate) fn password_reset_link_from(&self, actor: &Actor, user: &str, send: SendMail, source: &Source) -> AuthResult<IssuedToken> {
+    /// [`Auth::password_reset_link`] with the source of the request in the event, and `by`, the signed-in user who
+    /// causes the write (R45, [`Auth::admin_writer`]).
+    pub(crate) fn password_reset_link_from(
+        &self,
+        actor: &Actor,
+        by: Option<ferrobase_data::User>,
+        user: &str,
+        send: SendMail,
+        source: &Source,
+    ) -> AuthResult<IssuedToken> {
         let send_to = send.send_to.as_deref().map(names::email).transpose()?;
         self.permit(actor, user, Act::ResetPassword)?;
         let view = self.user_view(user)?;
@@ -770,7 +778,7 @@ impl Auth {
         self.admin_write_step();
         let (_, issued) = self
             .db
-            .system_write_checked(first, Vec::new(), move |tx| {
+            .system_write_checked_by(ferrobase_data::ActorKind::System, by, first, Vec::new(), move |tx| {
                 // A reset by a manager is an admin act for a user who may have lost the account, so it changes the
                 // trust in the account: each other open mail token goes (review 22, item 1; review 23, item 0), so
                 // that an email change of a thief does not outlive it.
