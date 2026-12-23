@@ -961,6 +961,9 @@ impl UserRead {
 impl Drop for UserRead {
     fn drop(&mut self) {
         self.cancel.0.dropped.store(true, Ordering::SeqCst);
+        // A statement that works now stops (`aborted`): the end of a call during `all` or a stream gives its reader back
+        // at once, not at the end of the work budget.
+        self.cancel.cancel();
         // A full queue: the task sees `dropped` at its next message.
         let _ = self.tx.try_send(ReadMsg::End(None));
     }

@@ -1360,10 +1360,12 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
     };
     // A read while the call holds a transaction is refused, also a request of a read that opened before it (ruling 4).
+    // The end of a read and the close of its stream only give resources back, so they are served in a transaction too.
     if let Request::Read(read) = request {
+        let releases = matches!(read.kind, ReadKind::End { .. } | ReadKind::Close { .. });
         let answer = match in_transaction {
-            Some(_) => Err(unavailable(&name, NO_READ_IN_A_TRANSACTION)),
-            None => serve_read(reads, outside, &name, view, read).await,
+            Some(_) if !releases => Err(unavailable(&name, NO_READ_IN_A_TRANSACTION)),
+            _ => serve_read(reads, outside, &name, view, read).await,
         };
         return Answer::Text(answer.map_or_else(|refusal| error_text(&refusal), |value| value.to_string()));
     }
@@ -1445,8 +1447,10 @@ fn read_collections(read: &UserRead) -> Vec<String> {
 /// `ctx.db` of a route; `db.as(user)` and `ctx.admin.db.as(user)` name it. Full authority has no read. A request names
 /// its read by its number, and only a read of this call that the same package began as the same user answers.
 async fn serve_read(reads: &mut UserReads, outside: &Outside, name: &str, view: View, read: ReadRequest) -> Result<Value, DbError> {
-    if matches!(view, View::Context | View::Transaction) {
-        return Err(unavailable(name, NO_READ_IN_A_LEASE));
+    match view {
+        View::Context => return Err(unavailable(name, NO_READ_IN_A_LEASE)),
+        View::Transaction => return Err(unavailable(name, NO_READ_IN_A_TRANSACTION)),
+        _ => {}
     }
     let Authority::User(user) = read.authority else { return Err(unavailable(name, NO_READ_WITH_FULL_AUTHORITY)) };
     #[cfg(feature = "test-support")]

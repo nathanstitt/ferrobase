@@ -1585,8 +1585,9 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                    let asker = asker.unwrap_or_else(|| call_package.clone());
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
                                 }
                                 Some(event) => later.push_back(event),
                                 None => closed = true,
@@ -1612,9 +1613,10 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes, .. }) => {
+                Some(CallEvent::Request { request, text, bytes, package }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                    let package = package.unwrap_or_else(|| call_package.clone());
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &package));
                 }
                 // Only a call with a CPU budget sends it, and this call has none.
                 Some(CallEvent::Used { .. }) => {}
@@ -1666,7 +1668,7 @@ impl Place {
         side: &mut Side,
         context: &SideContext,
         in_transaction: bool,
-        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+        (request, text, bytes, package): (u64, String, Option<bytes::Bytes>, &PackageName),
     ) {
         // The test server records each side request (a `test.echo` is recorded by `serve`), but for the op of an
         // `authenticate`: its text holds a token, which no list of the server keeps.
@@ -1704,6 +1706,8 @@ impl Place {
                 side.answer_now(request, crate::seed::refused_in_a_seed(kind));
             }
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            // The package of the request, which the loop knows and the text does not say, must be the package of the read.
+            Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }

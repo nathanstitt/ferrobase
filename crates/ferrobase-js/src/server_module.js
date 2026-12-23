@@ -1681,10 +1681,11 @@ function invalidRequest(name, why) {
 
 /** Throws `unavailable_here` where a read has no place: a guard, a hook, a data step, full authority, a transaction. */
 function checkReadPlace(name, view, as) {
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     const inALease = callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'migrationStep'
-    if (inALease || view === 'ctx' || view === 'tx') throw unavailable(name, NO_READ_IN_A_LEASE)
+    if (inALease || view === 'ctx') throw unavailable(name, NO_READ_IN_A_LEASE)
+    if (view === 'tx' || openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
     if (as === null && view !== 'route') throw unavailable(name, NO_READ_WITH_FULL_AUTHORITY)
-    if (openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
 }
 
 /** The `holdMs` of the options of `db.read`, or undefined: 1 to the operator's maximum (ruling 30). */
@@ -1798,18 +1799,21 @@ function statementOptions(name, options, stream) {
     return out
 }
 
-/** The side request that interrupts the statement of the read `read` that works now (ruling 2). */
-async function cancelRead(P, read) {
+/**
+ * The side request that interrupts the statement of the read `read` that works now (ruling 2). Rust cancels only a read
+ * that the package of the request began as the user `as`.
+ */
+async function cancelRead(P, read, as) {
     try {
-        await P.request(JSONStringify(sideRequest('read.cancel', newSideHandle(), { read })))
+        await P.request(JSONStringify(sideRequest('read.cancel', newSideHandle(), { read, as: { id: as.id } })))
     } catch {}
 }
 
 /**
- * The `read` object of one read: `send(fields)` sends a request of the read `id` through its view. The read ends when the
- * function of `db.read` settles (`state.ended`); each later use is `invalid_request`.
+ * The `read` object of one read: `send(fields)` sends a request of the read `id` through its view, which reads as the
+ * user `as`. The read ends when the function of `db.read` settles (`state.ended`); each later use is `invalid_request`.
  */
-function newReadSession(P, id, send) {
+function newReadSession(P, id, as, send) {
     const state = { ended: false, collections: [] }
     const live = (name) => {
         if (state.ended) throw invalidRequest(name, 'the read has ended: a read ends when the function of db.read settles')
@@ -1820,7 +1824,7 @@ function newReadSession(P, id, send) {
         if (signal === null) return send(fields)
         const record = signalState(signal, 'read')
         const onAbort = () => {
-            cancelRead(P, id)
+            cancelRead(P, id, as)
         }
         addListener(signal, 'abort', onAbort, false, false, undefined)
         let answer
@@ -2032,14 +2036,15 @@ function makeView(P, view, as, prefix, actor = null) {
             return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
         },
         async read(fn, options) {
-            checkScope(name('read'), view)
+            // The place first, so that a read in a transaction gets the text of a read, not the text of the module's db.
             checkReadPlace(name('read'), view, as)
+            checkScope(name('read'), view)
             if (typeof fn !== 'function') throw typeError(name('read'), 'the argument must be a function: db.read(async (read) => ...)')
             const hold = readHoldOption(P, name('read'), options)
             const begin = { kind: 'begin' }
             if (hold !== undefined) defineValue(begin, 'holdMs', hold)
             const id = (await request('read', 'read', begin)).read
-            const session = newReadSession(P, id, (fields) => request('read', 'read', fields))
+            const session = newReadSession(P, id, as, (fields) => request('read', 'read', fields))
             try {
                 return await fn(session.api)
             } finally {

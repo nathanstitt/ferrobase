@@ -566,6 +566,24 @@ pub(crate) struct SideContext {
     pub(crate) reads: crate::user_reads::ReadCancels,
 }
 
+/// Serves `{ op: 'read.cancel', h, read, as: { id } }` of the package `package` (ruling 2 of plan user-sql-read): the
+/// read is a read of this call that `package` began as that user. A read that is not open, a read of another package or
+/// another user, and a read that runs no statement, are not an error: nothing stops. The answer is `{ done: true }`.
+pub(crate) fn serve_read_cancel(text: &str, package: &ferrobase_data::PackageName, context: &SideContext) -> String {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
+        return unavailable_here("a read.cancel request is a JSON object".to_string());
+    };
+    let read = message.get("read").and_then(serde_json::Value::as_u64);
+    let user = message.get("as").and_then(|user| user.get("id")).and_then(serde_json::Value::as_str);
+    match (read, user.map(ferrobase_data::UserId::from)) {
+        (Some(read), Some(user)) => {
+            context.reads.cancel(read, package, &user);
+            DONE.to_string()
+        }
+        _ => unavailable_here("a read.cancel request has an integer read and the user of the read".to_string()),
+    }
+}
+
 /// A side request in flight: the request that it answers, and its answer.
 type Flying = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
 
@@ -628,15 +646,10 @@ impl Side {
     pub(crate) fn start_taken(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         match side_kind(text) {
             Some(SideKind::Cancel) => self.cancel(request, text, context),
-            // `{ op: 'read.cancel', h, read }`: the read is a read of this call (`context.reads`); a read that is not open,
-            // or that runs no statement, is not an error.
-            Some(SideKind::ReadCancel) => match id_field(text, "read") {
-                Some(read) => {
-                    context.reads.cancel(read);
-                    self.answer_now(request, DONE.to_string());
-                }
-                None => self.answer_now(request, unavailable_here("a read.cancel request has an integer read".to_string())),
-            },
+            // The loop of the call serves `read.cancel` (`serve_read_cancel`): it knows the package of the request.
+            Some(SideKind::ReadCancel) => {
+                self.answer_now(request, unavailable_here("read.cancel is served by the loop of its call".to_string()));
+            }
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),

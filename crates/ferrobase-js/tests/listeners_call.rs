@@ -464,6 +464,29 @@ fn authenticate_then_db_reads_with_the_rules() {
     assert_eq!(conn.written(), format!(r#"OK {bob}{{"user":{{"id":"{bob}","role":"member"}},"read":"bob note"}}"#, bob = test_id("bob")));
 }
 
+/// `ctx.db.read` of a listener call (ruling 25 of plan user-sql-read): with no user it is `unavailable_here`; after
+/// `authenticate` it reads with SQL as the user, with the rules of the user.
+#[test]
+fn a_listener_call_with_a_user_reads_with_sql() {
+    let server = server(&on_frame(
+        "if (line.startsWith('AUTH ')) { await ctx.authenticate(line.slice(5)); return }
+let read
+try {
+    read = (await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} AS n ORDER BY title`)))
+        .map((row) => row.title).join(',')
+} catch (error) { read = error.code }
+await ctx.write(read)",
+    ));
+    server.insert("a1", "alice note", &test_id("alice"));
+    server.insert("b1", "bob note", &test_id("bob"));
+    let mut conn = server.conn();
+    server.call(&mut conn, "SQL").unwrap();
+    assert_eq!(conn.written(), "unavailable_here");
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    server.call(&mut conn, "SQL").unwrap();
+    assert_eq!(conn.written(), "alice note");
+}
+
 /// D4b (spec 8.8): a token that may not write gets `insufficient_scope` for a write of `ctx.db`; the twin writes.
 #[test]
 fn a_read_only_token_cannot_write() {

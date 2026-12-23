@@ -163,6 +163,15 @@ struct Server {
     _events: support::Events,
 }
 
+impl Drop for Server {
+    /// The shutdown ends each read that is still open (a failed test can leave one), before the runtime and the pool go:
+    /// the task of a read holds the database, so without it the drop of the runtime waits for the read, and a failed
+    /// test hangs.
+    fn drop(&mut self) {
+        let _ = self.db.shutdown();
+    }
+}
+
 fn bundle(code: &str) -> Bundle {
     let mut bundle = Bundle::single(package("books"), format!("{PRELUDE}{code}"), None, "engine-test");
     bundle.access = PackageAccess::new([(package("books"), Peers::default()), (package("crm"), Peers::default())].into());
@@ -511,6 +520,100 @@ fn a_signal_abort_mid_statement_rejects_with_the_reason() {
     let text = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, job).await }).expect("the job ends").unwrap().unwrap();
     assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), json!(["reason", 1]));
     assert!(server.pool.requests_for_tests().iter().any(|text| text.starts_with(r#"{"op":"read.cancel""#)), "the abort sent a cancel");
+}
+
+/// The statement of a read runs until the progress handler has read the clock 20,000 times on one thread.
+fn wait_until_the_statement_runs(timer: &TickTimer) {
+    timer.clear();
+    let started = Instant::now();
+    while timer.most() < 20_000 {
+        assert!(started.elapsed() < HANG_GUARD, "the statement did not run in {HANG_GUARD:?}");
+        std::thread::yield_now();
+    }
+}
+
+/// `read.cancel` stops only a read that the package of the request began as the user that the request names: a cancel
+/// by hand that names bob for the read of alice stops nothing, and the abort of the signal then stops the statement.
+#[test]
+fn a_cancel_of_another_user_stops_nothing() {
+    let timer = TickTimer::new();
+    let server = server_timed(
+        "jobs.define('other', async ({ payload }) => db.as(payload.alice).read(async (read) => {
+    const controller = new AbortController()
+    __test.echoBytes(undefined, { hold: 'go' }).then(() => controller.abort('stop'))
+    const running = read.all(read.sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c`,
+        { signal: controller.signal })
+    await __test.echoBytes(undefined, { hold: 'bob' })
+    // The read of this call is read 1.
+    await __test.request(JSON.stringify({ op: 'read.cancel', h: 9001, read: 1, as: { id: payload.bob.id } }))
+    __test.mark('sent')
+    try {
+        await running
+        return 'ended'
+    } catch (error) {
+        return error === 'stop' ? 'reason' : error.code
+    }
+}))",
+        shared_settings(1, 8),
+        timer.clone(),
+    );
+    let (pool, payload) = (server.pool.clone(), payload());
+    let job = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.run_for_tests("other", &payload).await });
+    wait_until_the_statement_runs(&timer);
+    server.pool.open_for_tests("bob");
+    support::seen(&server.pool, "mark:sent");
+    wait_until_the_statement_runs(&timer);
+    server.pool.open_for_tests("go");
+    let text = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, job).await }).expect("the job ends").unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Json>(&text).unwrap(), json!("reason"), "the cancel as bob stopped nothing");
+}
+
+/// `fn` settles while a transaction that it did not await is open: the end of the read is served in the transaction, so
+/// the read ends (four reads open after it).
+#[test]
+fn a_read_ends_while_a_transaction_is_open() {
+    let server = server(
+        "jobs.define('open_tx', async ({ payload }) => {
+    const alice = payload.alice
+    let opened
+    let release
+    const isOpen = new Promise((resolve) => { opened = resolve })
+    const gate = new Promise((resolve) => { release = resolve })
+    let tx
+    await db.as(alice).read(async (read) => {
+        await read.all(read.sql`SELECT 1 AS one`)
+        tx = db.transaction(async () => { opened(); await gate })
+        await isOpen
+    })
+    release()
+    await tx
+    const four = (depth) => db.as(alice).read(async () => (depth < 4 ? four(depth + 1) : 'four'))
+    return four(1)
+})",
+    );
+    assert_eq!(server.ran("open_tx"), json!("four"));
+}
+
+/// A read in a transaction gets the text of a read in a transaction, from each view.
+#[test]
+fn a_read_in_a_transaction_names_the_transaction() {
+    let server = server(
+        "jobs.define('tx_text', async ({ payload }) => {
+    const out = []
+    await db.transaction(async (tx) => {
+        for (const view of [db.as(payload.alice), tx]) {
+            try { await view.read(async () => 1) } catch (error) { out.push(error.message) }
+        }
+    })
+    return out
+})",
+    );
+    let messages = server.ran("tx_text");
+    let messages = messages.as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for message in messages {
+        assert!(message.as_str().unwrap().contains("while a transaction is open: a transaction reads on the writer"), "{message}");
+    }
 }
 
 /// A read that the code leaves open ends with its call: the reader goes back to the pool.

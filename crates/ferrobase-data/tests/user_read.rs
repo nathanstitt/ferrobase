@@ -207,9 +207,11 @@ impl Fx {
 }
 
 impl Drop for Fx {
-    /// The tasks of the reads of a test end before the runtime and the directory go.
+    /// The tasks of the reads of a test end before the runtime and the directory go. The shutdown ends a read that a
+    /// failed test left running, so that the drop of the runtime does not wait for it: the test fails and does not hang.
     fn drop(&mut self) {
         let _ = self.db.wait_readers_free_for_tests(HANG_GUARD);
+        let _ = self.db.shutdown();
     }
 }
 
@@ -311,6 +313,28 @@ fn a_drop_mid_stream_rolls_back_and_returns_the_reader() {
     fx.write_note();
     let next = fx.begin();
     assert_eq!(fx.count(&next), 1, "a new read sees the new commit");
+}
+
+/// A drop of the handle while a statement runs stops the statement: the reader comes back to the pool at once, not at
+/// the end of the work budget. The timer is held, so only the cancel of the drop can end the statement.
+#[test]
+fn a_drop_mid_statement_stops_the_statement_and_returns_the_reader() {
+    let fx = open();
+    let idle = fx.db.idle_readers_for_tests();
+    let read = fx.begin();
+    let ticked = fx.timer.ticks();
+    // The task owns the handle: its abort drops the request and then the handle, as the end of a call does.
+    let running = ferrobase_spawn::spawn_on(fx.rt.handle(), async move { read.all(vec![text(FOR_EVER)], vec![], long()).await });
+    for _ in 0..8 {
+        ticked.recv_timeout(HANG_GUARD).expect("the statement runs");
+    }
+    drop(ticked);
+    running.abort();
+    assert!(fx.run(running).unwrap_err().is_cancelled());
+    fx.wait_for_the_readers();
+    assert_eq!(fx.db.idle_readers_for_tests(), idle, "the reader is back in the pool");
+    let next = fx.begin();
+    assert_eq!(fx.count(&next), 0, "a new read works");
 }
 
 /// The events of a stop round of `fx` that found one read.

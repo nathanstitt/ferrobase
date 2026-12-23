@@ -89,19 +89,28 @@ impl SchemaNames {
 /// The cancels of the open reads of one call, by the number of the read. The side request `read.cancel` uses it at once,
 /// also while a request of the read waits (ruling 2); `UserReads` adds and removes the entries.
 #[derive(Clone, Default)]
-pub(crate) struct ReadCancels(Arc<Mutex<HashMap<u64, ReadCancel>>>);
+pub(crate) struct ReadCancels(Arc<Mutex<HashMap<u64, ReadCanceller>>>);
+
+/// The cancel of one open read, with the package and the user of the read (as `UserReads::get` checks them).
+#[derive(Clone)]
+struct ReadCanceller {
+    package: PackageName,
+    user: UserId,
+    cancel: ReadCancel,
+}
 
 impl ReadCancels {
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, ReadCancel>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, ReadCanceller>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Interrupts the statement of the read `read` that works now. A read that is not open, and a read with no statement
-    /// that works, are not an error: nothing stops.
-    pub(crate) fn cancel(&self, read: u64) {
-        let cancel = self.lock().get(&read).cloned();
-        if let Some(cancel) = cancel {
-            cancel.cancel();
+    /// Interrupts the statement of the read `read` that works now, when `package` began the read as `user`. A read that
+    /// is not open, a read of another package or another user, and a read with no statement that works, are not an
+    /// error: nothing stops.
+    pub(crate) fn cancel(&self, read: u64, package: &PackageName, user: &UserId) {
+        let found = self.lock().get(&read).cloned();
+        if let Some(found) = found.filter(|found| &found.package == package && &found.user == user) {
+            found.cancel.cancel();
         }
     }
 }
@@ -139,7 +148,8 @@ impl UserReads {
     pub(crate) fn add(&mut self, read: UserRead, package: PackageName, user: UserId) -> u64 {
         let number = self.next;
         self.next += 1;
-        self.cancels.lock().insert(number, read.canceller());
+        let canceller = ReadCanceller { package: package.clone(), user: user.clone(), cancel: read.canceller() };
+        self.cancels.lock().insert(number, canceller);
         self.open.insert(number, OpenRead { read, package, user });
         number
     }
