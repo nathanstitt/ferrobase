@@ -72,6 +72,7 @@ mod dav_cal_multiget;
 mod dav_cal_put;
 mod dav_cal_query;
 mod dav_cal_sync;
+mod dav_card_example;
 mod dav_copymove;
 mod dav_example;
 mod dav_files;

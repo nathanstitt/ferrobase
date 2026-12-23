@@ -215,9 +215,10 @@ async fn each_failure_of_the_set_is_in_the_message() {
 async fn the_example_loads() {
     let app = common::example_copy();
     let loaded = App::load(app.path(), &[], rust()).await.unwrap();
-    // `calendar` needs the Rust package `dav`; `drive` needs `dav` and the package `notes`, so both come before it.
+    // `calendar` and `contacts` need the Rust package `dav`; `drive` needs `dav` and the package `notes`, so both come
+    // before it.
     let names: Vec<&str> = loaded.packages.iter().map(|package| package.name.as_str()).collect();
-    assert_eq!(names, ["dav", "calendar", "notes", "drive"]);
+    assert_eq!(names, ["dav", "calendar", "contacts", "notes", "drive"]);
     let notes = loaded.packages.iter().find(|package| package.name.as_str() == "notes").unwrap();
     assert_eq!(notes.manifest.version, "1.0.0");
 }
@@ -275,10 +276,11 @@ async fn a_schema_names_a_collection_of_a_peer_only_when_the_peer_is_required() 
     let message = error_of(optional.path()).await;
     assert!(message.contains("optional_peer_reference") && message.contains("notes/notes"), "{message}");
 
-    // The twin: the same schema with `notes` as a required peer loads, with `notes` before `crm` (the packages `dav` and
-    // `calendar` of the example come first; `drive`, which also needs `notes`, comes after `crm` in name order).
+    // The twin: the same schema with `notes` as a required peer loads, with `notes` before `crm` (the packages `dav`,
+    // `calendar` and `contacts` of the example come first; `drive`, which also needs `notes`, comes after `crm` in name
+    // order).
     let required = crm_app(&crm_manifest(", notes: '^1.0'", ""));
-    assert_eq!(names_of(required.path()).await, ["dav", "calendar", "notes", "crm", "drive"]);
+    assert_eq!(names_of(required.path()).await, ["dav", "calendar", "contacts", "notes", "crm", "drive"]);
 }
 
 /// An app with the local packages `notes` and `extra`, and the npm package `cal` of the base set in

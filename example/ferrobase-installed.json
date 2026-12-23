@@ -9,6 +9,7 @@
     "scopes": {
         ".": {},
         "packages/calendar": {},
+        "packages/contacts": {},
         "packages/drive": {},
         "packages/notes": {}
     }

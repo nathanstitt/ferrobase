@@ -46,10 +46,30 @@ pub struct Seeded {
     pub dst_series: String,
     /// The VTODO of `Work`, with a DUE.
     pub todo: String,
+    /// Ann's address book `Ann`.
+    pub ann_book: String,
+    /// Bob's address book `Bob`.
+    pub bob_book: String,
+    /// Ann's address book `Shared`, with a `reader` membership of Bob.
+    pub shared_book: String,
+    /// The 4.0 group `Team` of `Ann`, whose two `MEMBER` lines name `card_pref` and `zoe_card`.
+    pub ann_group: String,
+    /// The 4.0 card of `Ann` with three emails (`PREF=1` on the second) and a `PHOTO`.
+    pub card_pref: String,
+    /// The 3.0 card of `Ann` from Apple, with `type=pref` on its second email.
+    pub apple_card: String,
+    /// The card `Zoë Ångström` of `Ann`.
+    pub zoe_card: String,
+    /// The card of `Shared`.
+    pub shared_card: String,
+    /// The card of `Bob`.
+    pub bob_card: String,
+    /// The 3.0 Apple group of `Bob` (`X-ADDRESSBOOKSERVER-KIND:group`), whose member is `bob_card`.
+    pub bob_group: String,
 }
 
 impl Seeded {
-    /// The ids of the seeds of `drive` and `calendar` in the environment [`SEED_ENV`].
+    /// The ids of the seeds of `drive`, `calendar` and `contacts` in the environment [`SEED_ENV`].
     pub fn ids() -> Seeded {
         let row = |package: &str, key: &str| {
             seed_row_id(package, SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key} of {package}"))
@@ -68,6 +88,16 @@ impl Seeded {
             allday: row("calendar", "allday"),
             dst_series: row("calendar", "dst_series"),
             todo: row("calendar", "todo"),
+            ann_book: row("contacts", "ann_book"),
+            bob_book: row("contacts", "bob_book"),
+            shared_book: row("contacts", "shared_book"),
+            ann_group: row("contacts", "ann_group"),
+            card_pref: row("contacts", "card_pref"),
+            apple_card: row("contacts", "apple_card"),
+            zoe_card: row("contacts", "zoe_card"),
+            shared_card: row("contacts", "shared_card"),
+            bob_card: row("contacts", "bob_card"),
+            bob_group: row("contacts", "bob_group"),
         }
     }
 }
