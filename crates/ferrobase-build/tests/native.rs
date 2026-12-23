@@ -1,4 +1,5 @@
 //! The native bundle of the generated proof app, for iOS and Android, built in process.
+use crate::flow_package::TYPED_INDEX;
 use crate::generate_app;
 
 use std::path::{Path, PathBuf};
@@ -268,9 +269,6 @@ async fn native_bundle_is_the_same_twice_and_in_another_directory() {
         assert!(!a.contains(&part), "the bundle has the path {part}");
     }
 }
-
-/// The package's entry, with Flow types and no `@flow` comment (as `react-native-blob-util` 0.25.1 ships).
-const TYPED_INDEX: &str = "import type { T } from './t'\nexport function addCode(code: string, error: Error): Error { error.code = code; return error }\nexport const MARKER_TYPED: string = 'MARKER_TYPED'\n";
 
 /// Metro's Babel strips Flow types from every file of `node_modules`, with or without a `@flow` comment, so the build
 /// does too. This reverses the 5b rule (docs/plans/2026-12-05-build-5b-native-bundles.md:40) that such a file fails

@@ -1,5 +1,6 @@
 //! The native dev engine of the product (`DevNative`): its env files, its React Compiler cache, its bundle with the
 //! lowering step, its errors and its stub of React Native's HMR client (spec 8 of part 5e).
+use crate::flow_package::TYPED_INDEX;
 use crate::native_app;
 
 use std::collections::BTreeSet;
@@ -192,10 +193,7 @@ async fn a_change_with_no_bundle_request_runs_no_lowering() {
 async fn a_flow_package_without_a_flow_comment_loads_in_dev() {
     let app = App::new();
     app.write("node_modules/typed-dev/package.json", "{\"name\": \"typed-dev\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
-    app.write(
-        "node_modules/typed-dev/index.js",
-        "import type { T } from './t'\nexport function addCode(code: string, error: Error): Error { error.code = code; return error }\nexport const MARKER_TYPED: string = 'MARKER_TYPED'\n",
-    );
+    app.write("node_modules/typed-dev/index.js", TYPED_INDEX);
     app.write("node_modules/typed-dev/t.js", "export type T = string\n");
     let index = app.read("app/index.tsx");
     app.write(
