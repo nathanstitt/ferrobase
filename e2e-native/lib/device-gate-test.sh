@@ -7,6 +7,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+E2E="$HERE/.."
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-device-gate-test.XXXXXX")
 PASSED=0
 FAILED=0
@@ -261,6 +262,109 @@ out=$(
 )
 check "on Android system_dialog_windows asks adb of the device for its windows ($out)" \
     "$([ "$out" = 'adb -s emulator-5554 shell dumpsys window windows' ] && echo 0)"
+
+# --- the static check of the runners: every device step has a gate before it. A device line is a non-comment line
+# that starts a boot, an install, an app launch or a Maestro flow, and is no function definition. Scanning back from
+# it, a `load_gate`/`device_gate` command (at the start of its line, so not in a subshell) must come before another
+# device line or the start of its function (an if/else with a device line in each branch has a gate in each branch).
+RUNNERS=(run.sh run-dev.sh trust-check.sh lib/ota.sh)
+scan_runner() { # scan_runner <file>: prints `gated|ungated<TAB><file>:<trimmed device line>` for each device line
+    awk -v file="$1" '
+        function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        function is_func(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ }
+        function is_device(t) {
+            if (t ~ /^#/ || is_func(t)) return 0
+            return t ~ /(^|[^A-Za-z0-9_])(device_start|install_clean|app_launch|maestro_on_device)([^A-Za-z0-9_]|$)/ \
+                || t ~ /xcrun simctl (install|launch)( |$)/ || t ~ /adb_device (install|shell am start|shell monkey)( |$)/
+        }
+        function is_gate(t) { return t ~ /^(load_gate|device_gate) / }
+        { line[NR] = trim($0) }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (!is_device(line[i])) continue
+                gated = 0
+                for (j = i - 1; j >= 1; j--) {
+                    t = line[j]
+                    if (t == "" || t ~ /^#/) continue
+                    if (is_gate(t)) { gated = 1; break }
+                    if (is_device(t) || is_func(t)) break
+                }
+                print (gated ? "gated" : "ungated") "\t" file ":" line[i]
+            }
+        }' "$E2E/$1"
+}
+: > "$WORK/scan.txt"
+for f in "${RUNNERS[@]}"; do scan_runner "$f" >> "$WORK/scan.txt" || check "the scan of $f runs" 1; done
+# The device lines of the runners (file:trimmed line). A new device step gets a gate and a line here.
+cat > "$WORK/want-keys.txt" << 'TXT'
+lib/ota.sh:(cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
+lib/ota.sh:device_start
+lib/ota.sh:if app_launch; then
+lib/ota.sh:install_clean "$RUN/copy" > "$RUN/install.log" 2>&1 || fail_setup "the install of the copy failed (see $RUN/install.log)"
+run-dev.sh:adb_device install -g "$DEBUG_BINARY" > /dev/null
+run-dev.sh:adb_device shell am start -W -n "$APP_ID/.MainActivity" > /dev/null
+run-dev.sh:device_start
+run-dev.sh:if (cd "$D" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
+run-dev.sh:install_clean "$RUN/copy"
+run-dev.sh:xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
+run.sh:device_start
+run.sh:if ! install_clean "$RUN/copy-off" > "$RUN/install-off.log" 2>&1; then
+run.sh:if ! install_clean "$RUN/copy" > "$RUN/install-on.log" 2>&1; then
+run.sh:if (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
+run.sh:install_clean "$RUN/copy"
+trust-check.sh:adb_device install -g "$DEBUG_BINARY" > /dev/null
+trust-check.sh:adb_device shell am start -W -n "$APP_ID/.MainActivity" > /dev/null
+trust-check.sh:device_start
+trust-check.sh:if ! (cd "$RUN" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test \
+trust-check.sh:install_clean "$RUN/copy"
+trust-check.sh:xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
+TXT
+cut -f2 "$WORK/scan.txt" | LC_ALL=C sort -u > "$WORK/got-keys.txt"
+LC_ALL=C sort -u -o "$WORK/want-keys.txt" "$WORK/want-keys.txt"
+while IFS= read -r key; do
+    check "a new device step: add a gate before it and add it here: $key" 1
+done < <(LC_ALL=C comm -23 "$WORK/got-keys.txt" "$WORK/want-keys.txt")
+while IFS= read -r key; do
+    check "a recorded device step is gone: remove it here: $key" 1
+done < <(LC_ALL=C comm -13 "$WORK/got-keys.txt" "$WORK/want-keys.txt")
+check "the device lines of the runners are the recorded set ($(wc -l < "$WORK/got-keys.txt" | tr -d ' ') lines)" \
+    "$(cmp -s "$WORK/got-keys.txt" "$WORK/want-keys.txt" && echo 0)"
+while IFS="$(printf '\t')" read -r state key; do
+    check "a gate comes before the device line $key" "$([ "$state" = gated ] && echo 0)"
+done < "$WORK/scan.txt"
+
+# No gate runs in a subshell or a command substitution: its exit would not stop the runner.
+inner=$(cd "$E2E" && grep -nE '[($`|&] *(load_gate|device_gate|device_dialog_check)([^A-Za-z0-9_]|$)' "${RUNNERS[@]}")
+check "no gate is in a subshell, a substitution or a pipeline (${inner:-none})" "$([ -z "$inner" ] && echo 0)"
+
+# After a failed Maestro flow the runner checks for a system dialog, so that the failure is named.
+cat > "$WORK/want-dialog.txt" << 'TXT'
+lib/ota.sh:device_dialog_check "$STEP $flow"
+lib/ota.sh:ota_maestro ota-damage || { damage_ok=0; device_dialog_check "$STEP ota-damage"; }
+run-dev.sh:device_dialog_check "$FLOW $step"
+run.sh:device_dialog_check "$name"
+trust-check.sh:device_dialog_check "dev-tls $1"
+TXT
+for f in "${RUNNERS[@]}"; do
+    grep -E '(^|[^A-Za-z0-9_])device_dialog_check ' "$E2E/$f" | grep -vE '^[[:space:]]*#' \
+        | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sed "s|^|$f:|"
+done | LC_ALL=C sort -u > "$WORK/got-dialog.txt"
+LC_ALL=C sort -u -o "$WORK/want-dialog.txt" "$WORK/want-dialog.txt"
+check "the dialog checks after a failed flow are the recorded set ($(tr '\n' ';' < "$WORK/got-dialog.txt"))" \
+    "$(cmp -s "$WORK/got-dialog.txt" "$WORK/want-dialog.txt" && echo 0)"
+
+# ota_killed_step: the gate of the launch comes before the reader of the live log starts (the wait of the hang line
+# must not include the gate's wait).
+order=$(awk '/^ota_killed_step\(\) \{/ { f = 1 } f && /device_gate "\$STEP launch"/ { g = NR }
+    f && /log_wait_start/ { w = NR; exit } END { print (g && w && g < w) ? "ok" : "bad" }' "$E2E/lib/ota.sh")
+check "in ota_killed_step the gate comes before log_wait_start ($order)" "$([ "$order" = ok ] && echo 0)"
+
+# Each runner sources the gates and checks the limit in its `== tools` section (a bad override stops the setup).
+for f in run.sh run-dev.sh trust-check.sh; do
+    grep -qx "source \"\$HERE/lib/device-gate.sh\"" "$E2E/$f" \
+        && grep -qx 'load_max > /dev/null || fail_setup "the load gate has no limit (see the line above)"' "$E2E/$f"
+    check "$f sources lib/device-gate.sh and checks load_max" $?
+done
 
 if [ "$FAILED" != 0 ]; then
     echo "device-gate-test: $PASSED checks ok, $FAILED failed"
