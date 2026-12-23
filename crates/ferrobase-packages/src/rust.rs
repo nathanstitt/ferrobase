@@ -6,9 +6,9 @@ use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageNam
 use ferrobase_js::Catalogue;
 
 use crate::manifest::{
-    ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, HelpTokenSource, MANIFEST_FORMAT, ManifestError, Nav, PackageKind,
-    SecretKey, SettingsScreen, capabilities_of, check_client, check_description, check_name, check_native_modules, check_settings, clip,
-    is_listener_name, is_native_module, is_plain_relative,
+    ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, HelpTokenSource, MANIFEST_FORMAT, ManifestCsp, ManifestError, Nav,
+    PackageKind, SecretKey, SettingsScreen, capabilities_of, check_client, check_description, check_name, check_native_modules,
+    check_settings, clip, is_listener_name, is_native_module, is_plain_relative,
 };
 use crate::version::{PackageVersion, VersionRange};
 
@@ -266,6 +266,8 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
         config,
         secrets,
         capabilities,
+        // A Rust package adds no origin to the policy of the app HTML (ruling 11).
+        csp: ManifestCsp::default(),
         client,
         native_modules,
     })

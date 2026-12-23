@@ -1025,7 +1025,7 @@ mod tests {
 
     /// A JS package `name` of `origin` whose directory is `dir`.
     fn js_package(name: &str, origin: Origin, dir: &str) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let manifest = CompiledManifest {
             format_version: MANIFEST_FORMAT,
             kind: PackageKind::Js,
@@ -1042,6 +1042,7 @@ mod tests {
             config: BTreeMap::new(),
             secrets: BTreeMap::new(),
             capabilities: Capabilities::default(),
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
         };

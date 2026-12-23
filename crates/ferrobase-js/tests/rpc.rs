@@ -66,7 +66,7 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
@@ -931,6 +931,22 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
         ferrobase_js::CallEnd::LoadFailed("registration_differs".to_string()),
         "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
     );
+}
+
+/// `ctx.db.read` of a function (plan user-sql-read): a read with SQL as the caller, with the read rule of the caller. The
+/// twin: `ctx.admin.db` sees both notes.
+#[test]
+fn a_function_reads_with_sql_as_its_caller() {
+    let server = server(
+        "rpc.define('notes.titles', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { title: 'mine', owner: ctx.user.id })
+    await ctx.admin.db.create('notes/notes', { title: 'theirs', owner: args.other })
+    const own = await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} ORDER BY title`))
+    return { own: own.map((row) => row.title), all: (await ctx.admin.db.find('notes/notes', {})).length }
+})",
+    );
+    let answer = server.ok("notes.titles", json!({ "other": test_id("bob") }));
+    assert_eq!(answer.value, json!({ "own": ["mine"], "all": 2 }));
 }
 
 /// The hooks of the test of the hook context of `rpc.define`, as `CONTEXT_HOOKS` of `route_calls.rs`: the `before` hook of

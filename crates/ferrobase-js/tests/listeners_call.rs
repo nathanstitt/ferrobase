@@ -90,7 +90,7 @@ impl CallerCheck for Switch {
         if self.gone.load(Ordering::SeqCst) {
             return Err(CallerGone::Ended);
         }
-        Ok(RouteIdentity { user: self.user.clone(), scopes: self.scopes, mark: None, recheck: None })
+        Ok(RouteIdentity { user: self.user.clone(), scopes: self.scopes, mark: None, session: None, recheck: None })
     }
 }
 
@@ -462,6 +462,35 @@ fn authenticate_then_db_reads_with_the_rules() {
     server.call(&mut conn, "AUTH bob-token").unwrap();
     server.call(&mut conn, "WHO").unwrap();
     assert_eq!(conn.written(), format!(r#"OK {bob}{{"user":{{"id":"{bob}","role":"member"}},"read":"bob note"}}"#, bob = test_id("bob")));
+}
+
+/// `ctx.db.read` of a listener call (ruling 25 of plan user-sql-read): with no user it is `unavailable_here`, also in the
+/// call of the authenticate (its context has no user yet); after
+/// `authenticate` it reads with SQL as the user, with the rules of the user.
+#[test]
+fn a_listener_call_with_a_user_reads_with_sql() {
+    let server = server(&on_frame(
+        "if (line.startsWith('AUTH ')) {
+    await ctx.authenticate(line.slice(5))
+    try { await ctx.db.read(async () => 'read'); await ctx.write('read') } catch (error) { await ctx.write('same call: ' + error.code) }
+    return
+}
+let read
+try {
+    read = (await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} AS n ORDER BY title`)))
+        .map((row) => row.title).join(',')
+} catch (error) { read = error.code }
+await ctx.write(read)",
+    ));
+    server.insert("a1", "alice note", &test_id("alice"));
+    server.insert("b1", "bob note", &test_id("bob"));
+    let mut conn = server.conn();
+    server.call(&mut conn, "SQL").unwrap();
+    assert_eq!(conn.written(), "unavailable_here");
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    assert_eq!(conn.written(), "same call: unavailable_here", "ctx.db of the call of the authenticate has no user");
+    server.call(&mut conn, "SQL").unwrap();
+    assert_eq!(conn.written(), "alice note");
 }
 
 /// D4b (spec 8.8): a token that may not write gets `insufficient_scope` for a write of `ctx.db`; the twin writes.

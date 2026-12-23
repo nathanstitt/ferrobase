@@ -39,7 +39,8 @@ export default function Layout() {
     const pathname = usePathname()
     const userId = useShownUser()
     const signingOut = useSyncExternalStore(auth.subscribe, isSigningOut)
-    if (OPEN_PATHS.has(pathname)) return <Slot />
+    // A form that another site frames runs signed out (no cookie crosses sites).
+    if (OPEN_PATHS.has(pathname) || pathname.startsWith('/p/forms/')) return <Slot />
     if (signingOut) return <SigningOut />
     if (userId === null) return <SignIn />
     return <SignedIn db={dbFor(userId)} />

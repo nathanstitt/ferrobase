@@ -1,0 +1,28 @@
+{
+  "values": {
+    "uid": "r1@example.test",
+    "summary": "Team \"A\" meeting",
+    "start": 1767686400000,
+    "allDay": false,
+    "recurrenceEnd": null,
+    "organizer": "ann@example.test"
+  },
+  "valuesOtherOrder": {
+    "organizer": "ann@example.test",
+    "recurrenceEnd": null,
+    "allDay": false,
+    "start": 1767686400000,
+    "summary": "Team \"A\" meeting",
+    "uid": "r1@example.test"
+  },
+  "mapped": ["uid", "summary", "start", "allDay", "recurrenceEnd", "tz"],
+  "mappedOtherOrder": ["tz", "recurrenceEnd", "allDay", "start", "summary", "uid"],
+  "canonical": "{\"allDay\":false,\"recurrenceEnd\":null,\"start\":1767686400000,\"summary\":\"Team \\\"A\\\" meeting\",\"tz\":null,\"uid\":\"r1@example.test\"}",
+  "changedSummary": "Team B meeting",
+  "rrule": {
+    "mapped": ["uid", "rrule"],
+    "written": "byday=TU;FREQ=WEEKLY;COUNT=4",
+    "canonical": "FREQ=WEEKLY;COUNT=4;BYDAY=TU",
+    "unread": "FREQ=NEVERLY"
+  }
+}

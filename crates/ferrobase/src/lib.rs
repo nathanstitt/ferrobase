@@ -8,6 +8,7 @@ mod app_users;
 pub mod audit_settings;
 pub mod audit_trim;
 pub mod auth_command;
+pub mod auth_delete_service;
 pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
@@ -51,6 +52,7 @@ pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
 pub mod npm_source;
+mod offboard;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
@@ -58,6 +60,7 @@ mod outer_route;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
+pub mod page_frames;
 mod prebuilt_inputs;
 mod private_temp;
 pub mod push_command;
@@ -961,11 +964,20 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     let grants = app.grants();
+    let package_connect: Vec<static_files::PackageConnect> = app
+        .packages
+        .iter()
+        .map(|package| static_files::PackageConnect {
+            package: package.name.to_string(),
+            origins: package.manifest.csp.connect_src.clone(),
+        })
+        .collect();
     ferrobase_log::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
-        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        let headers = static_files::html_headers(&settings, site.script_hashes(), &package_connect)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
         let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
@@ -1777,6 +1789,7 @@ async fn start(
         js_listeners: _,
         rust_functions,
         rust_channels,
+        started_packages,
         commit,
         channels,
         // `serve` builds its call service below, on the live generation.
@@ -1821,6 +1834,8 @@ async fn start(
     // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
     // `finish_backend`.
     seat_code::attach_live(&database, server_code.clone(), &live);
+    // The JS offboard hooks of a user delete follow the live generation too (plan offboard, F11).
+    auth.set_offboard(Arc::new(offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), server_code.clone())));
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
@@ -1983,6 +1998,7 @@ async fn start(
             throttle: conn_throttle,
             functions: rust_functions,
             channels: rust_channels,
+            started: started_packages,
             publisher: channels.clone(),
             convert: convert.clone(),
             convert_background: convert_background.clone(),

@@ -61,9 +61,10 @@ fn build_json_holds_the_env_commit_the_time_and_each_package() {
     assert_eq!(build["app"], json!({"builtAt": 1_700_000_000_000u64, "commit": A}), "{build}");
     assert_eq!(build["server"], json!({"version": env!("CARGO_PKG_VERSION")}), "{build}");
     let keys: BTreeSet<&str> = build["packages"].as_object().unwrap().keys().map(String::as_str).collect();
-    // The example's `packages/` holds `drive` and `notes`; its `package.json` names no npm package; `drive` needs the
-    // Rust package `dav` of the binary, which the set adds as a peer. Each package of the set is a key.
-    assert_eq!(keys, BTreeSet::from(["dav", "drive", "notes"]), "{build}");
+    // The example's `packages/` holds `calendar`, `drive` and `notes`; its `package.json` names no npm package;
+    // `calendar` and `drive` need the Rust package `dav` of the binary, which the set adds as a peer. Each package of the
+    // set is a key.
+    assert_eq!(keys, BTreeSet::from(["calendar", "dav", "drive", "notes"]), "{build}");
     assert_eq!(build["packages"]["notes"], json!({"commit": null, "version": NOTES_VERSION}), "{build}");
     // A Rust package of the binary has no commit; its version is the binary's.
     assert_eq!(build["packages"]["dav"], json!({"commit": null, "version": env!("CARGO_PKG_VERSION")}), "{build}");

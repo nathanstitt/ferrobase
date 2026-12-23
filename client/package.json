@@ -28,6 +28,7 @@
         "./seed": "./src/seed.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./testing": "./src/testing.ts",
+        "./text": "./src/text.ts",
         "./updates": {
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"

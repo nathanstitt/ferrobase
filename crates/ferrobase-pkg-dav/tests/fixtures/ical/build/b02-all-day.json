@@ -1,0 +1,17 @@
+{
+    "uid": "b02-all-day@example.test",
+    "component": "VEVENT",
+    "summary": "Labour Day",
+    "description": null,
+    "location": null,
+    "start": 1777593600000,
+    "end": 1777680000000,
+    "allDay": true,
+    "tz": null,
+    "rrule": null,
+    "recurrenceEnd": null,
+    "status": null,
+    "due": null,
+    "transp": "TRANSPARENT",
+    "organizer": null
+}

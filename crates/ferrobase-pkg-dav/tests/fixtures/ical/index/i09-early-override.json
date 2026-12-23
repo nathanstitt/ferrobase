@@ -1,0 +1,17 @@
+{
+  "uid": "i9@example.test",
+  "component": "VEVENT",
+  "summary": "Four weeks",
+  "description": null,
+  "location": null,
+  "start": 1780902000000,
+  "end": 1780905600000,
+  "allDay": false,
+  "tz": null,
+  "rrule": "FREQ=WEEKLY;COUNT=4",
+  "recurrenceEnd": 1782900000000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

@@ -22,7 +22,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-build.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-build.ts', 'bad-offboard.ts', 'bad-read.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -73,12 +73,12 @@ function check(file: string): Check {
     return { status: result.status, diagnostics, files, paths, output }
 }
 
-/** The line (from 1) of the one mark in a fixture file of `server/`. */
-function markedLine(file: string): number {
+/** The lines (from 1) of the marks in a fixture file of `server/`: one or more, one error on each. */
+function markedLines(file: string): number[] {
     const lines = readFileSync(join(fixture, 'packages/notes/server', file), 'utf8').split('\n')
     const marked = lines.flatMap((text, index) => (text.includes(MARK) ? [index + 1] : []))
-    expect(marked, `${file} has one mark`).toHaveLength(1)
-    return marked[0] ?? 0
+    expect(marked.length, `${file} has a mark`).toBeGreaterThan(0)
+    return marked
 }
 
 describe('the declarations of ferrobase:server', () => {
@@ -146,17 +146,22 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-auth-event.ts', 'TS2322', `Type '"note.opened"' is not assignable to type 'AuthEventName | undefined'`],
         // The build identity is read-only.
         ['bad-build.ts', 'TS2540', "Cannot assign to 'commit' because it is a read-only property"],
+        // The new owner of an offboard hook is null in Keep mode.
+        ['bad-offboard.ts', 'TS18047', `'ctx.to' is possibly 'null'`],
+        // `db.read` acts for a user outside a transaction: full authority (`db`), a transaction (`tx`, `tx.as(user)`) and
+        // a guard have no `read`. Each of the four marked lines has this error.
+        ['bad-read.ts', 'TS2339', `Property 'read' does not exist on type`],
     ]
     for (const [file, code, reason] of refusals) {
-        it(`S2 refuses ${file} on its marked line with ${code}`, () => {
+        it(`S2 refuses ${file} on its marked lines with ${code}`, () => {
             const result = check(file)
-            const line = markedLine(file)
+            const lines = markedLines(file)
             expect(result.files, result.output).toContain(file)
             expect(
                 result.diagnostics.map((item) => ({ at: `${item.file}:${item.line}`, code: item.code })),
                 result.output
-            ).toEqual([{ at: `${file}:${line}`, code }])
-            expect(result.diagnostics[0]?.message, result.output).toContain(reason)
+            ).toEqual(lines.map((line) => ({ at: `${file}:${line}`, code })))
+            for (const item of result.diagnostics) expect(item.message, result.output).toContain(reason)
             expect(result.status).not.toBe(0)
         })
     }

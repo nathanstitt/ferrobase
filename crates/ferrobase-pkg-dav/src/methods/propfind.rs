@@ -60,7 +60,7 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     // One memo of folder rows for the request: the members of a listing share the chain of their folder.
     let mut walker = Walker::default();
     for (path, resource) in &targets {
-        let propstats = prop_values(state, user, root, path, resource, &request, &mut walker).await?;
+        let propstats = prop_values(target, path, resource, &request, &mut walker).await?;
         responses.push(MsResponse::Props { href: href_of(root, path, resource), propstats });
     }
     walker.report("PROPFIND", &crate::locks::lock_path(path));

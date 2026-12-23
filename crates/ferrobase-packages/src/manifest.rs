@@ -73,6 +73,47 @@ pub struct Capabilities {
     pub listen: Vec<String>,
 }
 
+/// The most origins of `csp.connectSrc` (plan G73).
+pub const MAX_CONNECT_SRC: usize = 16;
+
+/// The schemes of an origin of `csp.connectSrc`.
+pub const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
+
+/// What a package adds to the Content Security Policy of the app HTML (plan G73).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestCsp {
+    /// The origins that join `connect-src`: `scheme://host[:port]` in lowercase, each once, at most
+    /// [`MAX_CONNECT_SRC`].
+    ///
+    /// A stored manifest reads this list without a check: one bad row must not stop `serve` or block its own
+    /// uninstall, and the origins of a policy come from the manifest compiled again at start.
+    #[serde(default)]
+    pub connect_src: Vec<String>,
+}
+
+/// The origins of `list` in lowercase, in their order: at most [`MAX_CONNECT_SRC`], each a strict origin of
+/// [`CONNECT_SCHEMES`], each once. The error is the message of the first wrong entry.
+fn connect_origins(list: &[String]) -> Result<Vec<String>, String> {
+    if list.len() > MAX_CONNECT_SRC {
+        return Err(format!("more than {MAX_CONNECT_SRC} entries"));
+    }
+    let mut origins = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(origin) = ferrobase_js::pages::web_origin(entry, &CONNECT_SCHEMES) else {
+            return Err(format!(
+                "\"{}\" is not an origin: use https, wss, http or ws, a host and an optional port, with no path",
+                clip(entry)
+            ));
+        };
+        if origins.contains(&origin) {
+            return Err(format!("\"{}\" is given two times", clip(entry)));
+        }
+        origins.push(origin);
+    }
+    Ok(origins)
+}
+
 /// One entry of the app's navigation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -217,6 +258,10 @@ pub struct CompiledManifest {
     pub secrets: BTreeMap<String, SecretKey>,
     /// What the package asks for.
     pub capabilities: Capabilities,
+    /// The origins that the package adds to the policy of the app HTML. A stored manifest with no `csp` adds none
+    /// (ruling C2).
+    #[serde(default)]
+    pub csp: ManifestCsp,
     /// The client parts.
     pub client: ClientParts,
     /// The native modules of the client.
@@ -289,6 +334,7 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let secrets = raw.secrets.unwrap_or_default();
     check_settings(&ctx, &config, &secrets)?;
     let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
+    let csp = check_csp(&ctx, raw.csp.unwrap_or_default())?;
     check_client(&ctx, &client, &config)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
 
@@ -308,6 +354,7 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
         config,
         secrets,
         capabilities,
+        csp,
         client,
         native_modules,
     })
@@ -337,6 +384,8 @@ struct RawManifest {
     config: Option<BTreeMap<String, ConfigKey>>,
     secrets: Option<BTreeMap<String, SecretKey>>,
     capabilities: Option<RawCapabilities>,
+    #[serde(default)]
+    csp: Option<RawCsp>,
     client: Option<ClientParts>,
     native_modules: Option<Vec<String>>,
 }
@@ -350,6 +399,14 @@ struct RawCapabilities {
     sql: Option<bool>,
     #[serde(default)]
     listen: Vec<String>,
+}
+
+/// `csp` as given; each origin is checked by `check_csp`.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCsp {
+    #[serde(default)]
+    connect_src: Vec<String>,
 }
 
 type Checked<T> = Result<T, ManifestError>;
@@ -714,6 +771,12 @@ fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> 
         }
     }
     Ok(Capabilities { fetch: raw.fetch, sql: raw.sql.unwrap_or(false), listen: raw.listen })
+}
+
+/// `csp` (plan G73): the origins of `connectSrc` in lowercase, each once.
+fn check_csp(ctx: &Ctx, raw: RawCsp) -> Checked<ManifestCsp> {
+    let connect_src = connect_origins(&raw.connect_src).map_err(|message| ctx.err("manifest_csp", "csp.connectSrc", message))?;
+    Ok(ManifestCsp { connect_src })
 }
 
 fn is_label(text: &str) -> bool {

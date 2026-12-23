@@ -1680,3 +1680,11 @@ fn the_down_of_search_added_gives_the_plain_layout_back() {
     assert_eq!(read_shape(&conn).expect("read"), shape);
     assert_eq!(table_rows(&conn, "notes_notes"), before);
 }
+
+#[test]
+fn the_offboard_option_needs_no_migration() {
+    let plain = r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#;
+    let reassign = r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false, "offboard": "reassign"}"#;
+    let conn = database(&notes(plain, ""), "");
+    assert_eq!(generated(&conn, &notes(reassign, ""), &[]).expect("generate"), None, "the option is not a column");
+}

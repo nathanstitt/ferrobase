@@ -333,7 +333,7 @@ impl Unit {
         let ends = Arc::new(Mutex::new(Ends::default()));
         let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
-        let state = Rc::new(State::new(control.clone(), start.package_config.clone(), start.seed.clone()));
+        let state = Rc::new(State::new(control.clone(), start.package_config.clone(), start.seed.clone(), start.schema_names.clone()));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
         Ok(Unit {
@@ -783,6 +783,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Before => "before",
         RegistrationKind::BeforeCommit => "beforeCommit",
         RegistrationKind::Seat => "seat",
+        RegistrationKind::Offboard => "offboard",
         RegistrationKind::After => "after",
         RegistrationKind::Job => "job",
         RegistrationKind::Cron => "cron",
@@ -794,6 +795,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Channel => "channel",
         RegistrationKind::ChannelRule => "channelRule",
         RegistrationKind::Listener => "listener",
+        RegistrationKind::FrameAncestors => "frameAncestors",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));
