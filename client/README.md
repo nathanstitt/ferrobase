@@ -397,7 +397,7 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 
-`server.session(email, { cookie: true })` gives the same, and `setCookie`: the `Set-Cookie` of the refresh token, as a browser sign-in gives it (`__Host-fb_refresh=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=…`). The refresh token is only in that value. A browser test puts the cookie in the jar of its browser context. At its start, the web client refreshes the session with the cookie.
+`server.session(email, { cookie: true })` gives the same, and `setCookie`: the `Set-Cookie` of the refresh token, as a browser sign-in gives it (`__Host-fb_refresh=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=…`). The refresh token is only in that value. A browser test puts the cookie in the jar of its browser context. At its start, the web client refreshes the session with the cookie, but only when its localStorage names a last user and has no sign-out mark. `webSessionKeys(url)` gives these two keys for the server URL of the web client: `user` (put the user id there) and `signedOut`. `@ferrobase/playwright` does both steps in `signInPage`.
 
 The server captures its mail and its push, and sends none:
 

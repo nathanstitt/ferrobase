@@ -8,6 +8,7 @@ import { authLinkOf } from '../src/auth/link.ts'
 import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError, memoryQueue } from '../src/index.ts'
+import { webSessionKeys } from '../src/testing.ts'
 import { memoryStorage } from './auth-server.ts'
 import { FakeSocket, ready } from './fake-socket.ts'
 import { insert, untilEntries, writeFrames } from './queue-kit.ts'
@@ -827,5 +828,36 @@ describe('a store write that lands late (review of Task 20)', () => {
         await storage.control.landed.promise
         await settle()
         expect([...storage.values.values()]).toContain('fb_rt_s1_2')
+    })
+})
+
+// `webSessionKeys` of `@ferrobase/client/testing` names the keys that the start of a web client reads (a browser test puts
+// a session cookie into a context with no form, and the user id under `user`). The URL may end with a slash, as for
+// `createAuth`.
+describe('webSessionKeys', () => {
+    const start = async (values: Record<string, string>) => {
+        const plainStorage = memoryStorage()
+        for (const [key, value] of Object.entries(values)) await plainStorage.set(key, value)
+        const fake = fakeFetch({ '/api/auth/refresh': () => json(answer('A', 'sA')) })
+        const auth = createAuth({ url: URL, plainStorage, fetch: fake.fetcher })
+        await auth.start()
+        return { auth, refreshes: fake.count('/api/auth/refresh') }
+    }
+
+    it('with no user key the start makes no refresh: the control', async () => {
+        expect((await start({})).refreshes).toBe(0)
+    })
+
+    it('with the user key the start refreshes and signs in', async () => {
+        const { auth, refreshes } = await start({ [webSessionKeys(`${URL}/`).user]: 'A' })
+        expect(refreshes).toBe(1)
+        expect(auth.state).toBe('signedIn')
+    })
+
+    it('with the sign-out mark too the start makes no refresh', async () => {
+        const keys = webSessionKeys(URL)
+        const { auth, refreshes } = await start({ [keys.user]: 'A', [keys.signedOut]: '1' })
+        expect(refreshes).toBe(0)
+        expect(auth.state).toBe('signedOut')
     })
 })

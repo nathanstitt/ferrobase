@@ -3,6 +3,18 @@
 // own, a clock that the test moves and the control routes below `/_test/`.
 import { type ChildProcess, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { keysOf, signedOutKeyOf } from './auth/storage.ts'
+
+/**
+ * The localStorage keys of the web client (`createAuth({ url })`) for the server at `url`: `user` holds the id of the last
+ * signed-in user, and `signedOut` is the mark of a local sign-out. At its start the web client refreshes with the cookie
+ * only when `user` is there and `signedOut` is not, so a browser test that puts a session cookie into a context with no
+ * form also puts the user id under `user` (`@ferrobase/playwright` does both).
+ */
+export function webSessionKeys(url: string): { readonly user: string; readonly signedOut: string } {
+    const base = url.replace(/\/+$/, '')
+    return { user: keysOf(base).user, signedOut: signedOutKeyOf(base) }
+}
 
 /** A running `ferrobase test-server`. */
 export interface TestServer {
