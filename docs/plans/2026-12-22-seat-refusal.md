@@ -213,6 +213,21 @@ Each ruling: the choice, why, and the cost if wrong.
   and `update`, and exports `SEAT_CODES` / `isSeatRefused(error)`. README and the spec give the codes of R40, R41
   (no: R41 sends a new invite token for an existing row, not seat-granting), R43, and the CLI.
 
+As built (where the final code differs from the rulings above):
+
+- R1/R8: the seat session for a write with no session is taken on the caller's thread in `Database::enqueue` and
+  the system write (`SeatSlot`), not only in `system_write_job`. A write with its own session never asks the source.
+- R5: `hook-limit-cpu` merged first. The seat rules of one op share one CPU budget of the record limit (`Limit::Seat`),
+  within the rest of the transaction limit and the wall limit for hooks; a nested write uses its hook's deadline.
+- R6: `seat_refused` is a decided code and is in `STORED_CODES`; `seat_check_failed` is not stored.
+- R8 (direct CLI): the CLI learns of a seat rule from the `_meta` key `seat_rule`, which the server writes at each
+  backend start, generation change and orderly stop (not from the build). It can be old after a crash right after a
+  code swap, and missing for a build that was never started; an unreadable mark prints the line.
+- R9: `Database::package_write` and `PackageDb::write` take raw SQL (no ops), so they fall under the raw-SQL exception.
+  `PackageDb::write_for_user` is checked; its actor is the user, not the package. Migrations and their data steps
+  (also `migrate down`) are not checked (trusted code).
+- R2/R3: setup checks "a superuser exists" in `first`, so a late R21 is `not_found` before any seat check.
+
 ## Security checklist (each implementer brief carries it; each review checks it)
 
 1. Threads and races: the count and the write share one transaction on the writer thread; no read of the count outside
