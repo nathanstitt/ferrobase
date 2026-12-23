@@ -1461,7 +1461,10 @@ async fn serve_read(reads: &mut UserReads, outside: &Outside, name: &str, view: 
             reads.check_room(name)?;
             let database = outside.database.clone();
             let scope = SqlScope { package: package.clone(), access: outside.access.clone() };
-            let options = ReadOptions { hold: hold.unwrap_or(DEFAULT_READ_HOLD), cap_bytes: outside.pool.call_memory_bytes() };
+            let options = ReadOptions {
+                hold: hold.unwrap_or_else(|| outside.pool.read_hold(DEFAULT_READ_HOLD)),
+                cap_bytes: outside.pool.call_memory_bytes(),
+            };
             let id = user.id.clone();
             // A new read can open a reader connection: not on an async worker.
             let begun = blocking(move || database.begin_user_read(user, scope, options)).await?;

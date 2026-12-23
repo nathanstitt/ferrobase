@@ -12,7 +12,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{Database, Durability, HookTimer, Options, PackageAccess, PackageName, Peers, Schema, User, test_id};
+use ferrobase_data::{Database, Durability, HookLimits, HookTimer, Options, PackageAccess, PackageName, Peers, Schema, User, test_id};
 use ferrobase_js::{
     Bundle, Pool, PoolDataSteps, PoolSettings, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
 };
@@ -183,14 +183,25 @@ fn server(code: &str) -> Server {
 }
 
 fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
+    server_with(code, settings, timer, HookLimits::default())
+}
+
+/// A server whose pool has `settings` and whose database has the hook limits `limits` (the server gives both the same
+/// limits).
+fn server_with(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>, limits: HookLimits) -> Server {
     let events = collect_events();
     let pool = match Pool::start_with_timer(bundle(code), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options =
-        Options { durability: Durability::Off, hook_timer: timer, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer,
+        hook_limits: limits,
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     let rows = rows();
@@ -297,6 +308,55 @@ fn a_route_reads_a_join_as_its_caller() {
         json!({ "rows": [{ "code": "200", "total": 7 }], "collections": collections })
     );
     assert!(server.readers_free(), "each read gave its reader back");
+}
+
+/// A streamed route body (the pattern of the README): the `fn` of `db.read` stays pending while a `ReadableStream` pulls
+/// the batches of `read.stream`, one batch for each pull, and ends after the last batch. The result has more rows than one
+/// batch, and the read gives its reader back.
+#[test]
+fn a_route_streams_its_body_from_read_stream() {
+    let server = server(
+        "routes.get('/streamed', async (request, ctx) => {
+    let iterator = null
+    let failure = null
+    let opened
+    const isOpen = new Promise((resolve) => { opened = resolve })
+    let finish
+    const finished = new Promise((resolve) => { finish = resolve })
+    const reading = ctx.db.read(async (read) => {
+        const q = read.sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ${10})
+            SELECT c.x AS x, l.amount AS amount FROM c CROSS JOIN ${read.table('books/lines')} AS l ORDER BY c.x, l.amount`
+        iterator = read.stream(q, { batch: 3 })[Symbol.asyncIterator]()
+        opened()
+        await finished
+    }).catch((error) => { failure = error; opened() })
+    const encoder = new TextEncoder()
+    let batches = 0
+    const body = new ReadableStream({
+        async pull(controller) {
+            await isOpen
+            if (failure !== null) throw failure
+            const step = await iterator.next()
+            if (step.done) {
+                finish()
+                await reading
+                if (failure !== null) throw failure
+                controller.enqueue(encoder.encode((batches === 0 ? '[' : ',') + JSON.stringify({ batches }) + ']'))
+                controller.close()
+                return
+            }
+            controller.enqueue(encoder.encode((batches === 0 ? '[' : ',') + JSON.stringify(step.value).slice(1, -1)))
+            batches += 1
+        },
+        cancel() { finish() },
+    })
+    return new Response(body, { headers: { 'content-type': 'application/json' } })
+})",
+    );
+    let mut expected: Vec<Json> = (1..=10).flat_map(|x| [json!({ "x": x, "amount": 5 }), json!({ "x": x, "amount": 10 })]).collect();
+    expected.push(json!({ "batches": 7 }));
+    assert_eq!(server.route("/streamed", identity("alice", "member")), Json::Array(expected), "20 rows of alice in batches of 3");
+    assert!(server.readers_free(), "the read gave its reader back after the last batch");
 }
 
 /// An unknown collection, field or alias, and a collection of a package that is no peer, throw at once, in the turn of
@@ -710,6 +770,27 @@ fn a_hold_out_of_range_is_invalid_request() {
         server.ran("hold"),
         json!(["invalid_request", "invalid_request", "invalid_request", "invalid_request", "invalid_request", "held"])
     );
+}
+
+/// With a `--read-hold-max-ms` below the default hold (120 s), a read that names no `holdMs` works: its hold is the
+/// operator's maximum. A `holdMs` above that maximum is still `invalid_request`.
+#[test]
+fn a_low_hold_maximum_is_the_default_hold() {
+    let limits = HookLimits { read_hold_max: Duration::from_secs(60), ..HookLimits::default() };
+    let mut settings = shared_settings(1, 8);
+    settings.guard_limits = limits.clone();
+    let server = server_with(
+        "jobs.define('hold', async ({ payload }) => {
+    const plain = await db.as(payload.alice).read(async () => 'read')
+    let above
+    try { await db.as(payload.alice).read(async () => 1, { holdMs: 60001 }); above = 'worked' } catch (error) { above = error.code }
+    return [plain, above, await db.as(payload.alice).read(async () => 'held', { holdMs: 60000 })]
+})",
+        settings,
+        TestTimer::held(),
+        limits,
+    );
+    assert_eq!(server.ran("hold"), json!(["read", "invalid_request", "held"]));
 }
 
 /// A field of `users` that a field rule hides is null through the API (the real core schema): a member reads only its own

@@ -1875,6 +1875,12 @@ impl Pool {
         self.settings.shared_call_memory_bytes
     }
 
+    /// The hold of a read as a user with no `holdMs`: `default`, at most the operator's longest hold
+    /// (`HookLimits::read_hold_max`), so a lower `--read-hold-max-ms` never refuses a read that names no hold.
+    pub(crate) fn read_hold(&self, default: Duration) -> Duration {
+        default.min(self.guard_limits.read_hold_max)
+    }
+
     /// The default work budget of a statement of a read as a user (`HookLimits::read_statement`).
     pub(crate) fn read_statement(&self) -> Duration {
         self.guard_limits.read_statement
