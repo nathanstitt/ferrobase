@@ -226,13 +226,16 @@ fn a_declare_field_in_a_flow_file_with_no_flow_comment_fails() {
 /// A record of SWC's Flow parse, not of Babel: `type` or `declare` alone on a line before a declaration, and a class
 /// member `declare` alone on a line before a field. Babel with no `@flow` comment reads a Flow declaration (and
 /// refuses `declare var x = 2` and the `declare` field). SWC reads two statements (or two fields), or fails on
-/// `declare\nvar x = 2`, so the build finds no Flow and the file keeps its bytes. A known difference; no real package
+/// `declare\nvar x = 2`, so the build finds no Flow and the file keeps its bytes; the class's field `declare` has no
+/// value, so the class-field rule of a plain script of `node_modules` removes it. A known difference; no real package
 /// writes a keyword alone on a line.
 #[test]
 fn keyword_statements_on_two_lines_follow_the_swc_flow_parse() {
-    for code in ["var type = 1, T;\ntype\nT = 1;\n", "var declare = 1, x;\ndeclare\nvar x = 2;\n", "class A { declare\n x = 1 }\n"] {
+    for code in ["var type = 1, T;\ntype\nT = 1;\n", "var declare = 1, x;\ndeclare\nvar x = 2;\n"] {
         assert_eq!(native_module_for_tests("/a/node_modules/keywords/a.js", code, None).unwrap(), None, "{code}");
     }
+    let class = native_module_for_tests("/a/node_modules/keywords/a.js", "class A { declare\n x = 1 }\n", None).unwrap();
+    assert_eq!(class.as_deref(), Some("class A {\n    x = 1;\n}\n"));
 }
 
 /// App source keeps the rule of a `@flow` comment: Rolldown reports the file.
@@ -1097,6 +1100,81 @@ fn the_production_text_of_each_step_is_unchanged() {
     let (text, _) = native_step_texts_for_tests("flow-worklets", "app/f.js", flow_worklet, WORKLETS_VERSION).unwrap();
     assert!(text.contains("__workletHash") && !text.contains(": number"), "{text}");
     same("flow-worklets", "app/f.js", flow_worklet);
+}
+
+/// The value of `module.exports` after `code` runs as CommonJS in QuickJS, as JSON.
+fn run_commonjs(code: &str) -> String {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{code}\nJSON.stringify(module.exports)");
+    context.with(|ctx| ctx.eval::<String, _>(script)).unwrap_or_else(|e| panic!("{e:?}: {code}"))
+}
+
+/// A class whose parent sets `x`, and a field `x;` with no value in the child.
+const PARENT_SET_FIELD: &str =
+    "class B { constructor() { this.x = 1 } }\nclass A extends B { x; }\nmodule.exports = [new A().x, Object.keys(new A())];\n";
+
+/// Metro's Babel removes a class field with no value in every file (`metro-field-check.md`: plain JS, `// @flow` and
+/// `.ts`), so a value that the parent sets survives. The build matches it for a plain script of `node_modules` (with
+/// the class-field rule of the Flow strip); app source keeps the standard field.
+#[test]
+fn a_field_with_no_value_in_a_node_modules_script_is_removed() {
+    let out = native_module_for_tests("/a/node_modules/cls/a.js", PARENT_SET_FIELD, None).unwrap();
+    let out = out.unwrap_or_else(|| PARENT_SET_FIELD.to_string());
+    assert_eq!(run_commonjs(&out), "[1,[\"x\"]]", "{out}");
+    assert!(out.contains("this.x = 1"), "{out}");
+    for id in ["/a/node_modules/cls/a.mjs", "/a/node_modules/cls/a.cjs", "/a/node_modules/cls/a.jsx"] {
+        let out = native_module_for_tests(id, PARENT_SET_FIELD, None).unwrap();
+        assert!(out.as_deref().is_some_and(|out| !out.contains("x;")), "{id}: {out:?}");
+    }
+}
+
+/// App source keeps a field with no value, with its bytes; so does a TypeScript file of `node_modules` (Rolldown's
+/// TypeScript transform reads it).
+#[test]
+fn a_field_with_no_value_outside_a_node_modules_script_keeps_its_bytes() {
+    for id in ["/a/app/a.js", "/a/packages/p/a.js", "/a/node_modules/cls/a.ts"] {
+        assert_eq!(native_module_for_tests(id, PARENT_SET_FIELD, None).unwrap(), None, "{id}");
+    }
+}
+
+/// A field with a value (also `undefined`) stays, as in Metro: the file keeps its bytes.
+#[test]
+fn a_field_with_a_value_stays_in_a_node_modules_script() {
+    let code = "class B { constructor() { this.x = 1 } }\nclass A extends B { x = undefined; }\nmodule.exports = new A().x;\n";
+    assert_eq!(native_module_for_tests("/a/node_modules/cls/u.js", code, None).unwrap(), None);
+}
+
+/// A static field with no value goes too (Babel's `ClassProperty` visitor); a private field stays (not a
+/// `ClassProperty`).
+#[test]
+fn a_static_field_goes_and_a_private_field_stays_in_a_node_modules_script() {
+    let code = "class A { static y; #z; w; has(o) { return #z in o } }\nmodule.exports = [Object.hasOwn(A, 'y'), Object.keys(new A()), new A().has(new A())];\n";
+    let out = native_module_for_tests("/a/node_modules/cls/s.js", code, None).unwrap().unwrap_or_else(|| code.to_string());
+    assert_eq!(run_commonjs(&out), "[false,[],true]", "{out}");
+    assert!(out.contains("#z;"), "{out}");
+}
+
+/// A plain script of `node_modules` with no field to remove keeps its bytes.
+#[test]
+fn a_node_modules_script_with_no_field_to_remove_keeps_its_bytes() {
+    for code in [
+        "class A { m() { return 1 } }\nmodule.exports = A;\n",
+        "class A { #p; static q = 1; r = 2; }\nmodule.exports = A;\n",
+        "export const klass = 'class'\n",
+        "module.exports = class extends Object {}\n",
+    ] {
+        assert_eq!(native_module_for_tests("/a/node_modules/plain/k.js", code, None).unwrap(), None, "{code}");
+    }
+}
+
+/// The form of the build that gives a map has the same text.
+#[test]
+fn the_field_removal_has_the_same_text_with_a_map() {
+    let (text, mapped) =
+        native_step_texts_for_tests("class-fields", "/a/node_modules/cls/a.js", PARENT_SET_FIELD, WORKLETS_VERSION).unwrap();
+    assert_eq!(text, mapped);
+    assert!(!text.contains("x;"), "{text}");
 }
 
 /// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not

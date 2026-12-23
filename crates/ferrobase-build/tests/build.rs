@@ -294,6 +294,29 @@ async fn a_flow_package_without_a_flow_comment_builds_on_the_web() {
     assert!(!js.contains("code: string"), "{js}");
 }
 
+/// Expo's web build runs Metro's Babel preset, which removes a class field with no value in every file: the web build
+/// matches it for a plain script of `node_modules`, so the value that the parent sets survives. App source keeps it.
+#[tokio::test]
+async fn a_field_with_no_value_in_a_package_script_is_removed_on_the_web() {
+    let index = "class B { constructor() { this['marker' + 'Field'] = 1 } }\nexport class A extends B { markerField; }\n";
+    let app = web_app_with_package("fields", index, "A");
+    write_file(app.path(), "app/local.js", "export class L { appField; }\n");
+    write_file(
+        app.path(),
+        "app/index.tsx",
+        "import { A } from 'fields'\nimport { L } from './local'\nexport default function Page() { return String([A, L]) }\n",
+    );
+    let out = ferrobase_testlog::private_tempdir();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    let js = js_text(out.path());
+    let has_field = |name: &str| js.lines().any(|line| line.trim() == format!("{name};"));
+    assert!(js.contains("this[\"markerField\"] = 1") || js.contains("this['markerField'] = 1"), "{js}");
+    assert!(!has_field("markerField"), "{js}");
+    assert!(has_field("appField"), "{js}");
+}
+
 /// A Flow package with no `@flow` comment and type arguments of a call fails on the web, as on native (Metro's Babel
 /// reads them as comparisons), with the web step's error and the file's name.
 #[tokio::test]

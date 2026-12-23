@@ -463,6 +463,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 25: `ClientPackage` has slot types, slot entries and optional peers (G32): a test literal of react_compiler.rs
     // changed; the step is the same.
     (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
+    // 26: a plain script of `node_modules` loses its class fields with no value, as under Metro's Babel (nb-g38
+    // Task 6); the step's own files are the same.
+    (26, "b29eacdefc0e39f3e8dc3bdf8b2e61d43ef2f1adabacabbf76a7833c1170fbc3"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

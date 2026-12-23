@@ -41,6 +41,7 @@ const FLOW_STRIP: &str = "flow-strip";
 const BLOCK_SCOPING: &str = "block-scoping";
 const WORKLETS: &str = "worklets";
 const WORKLET_DIRECTIVES: &str = "worklet-directives";
+const CLASS_FIELDS: &str = "class-fields";
 
 /// The name of the final chunk in an error of the block-scoping step.
 const BUNDLE_NAME: &str = "bundle.js";
@@ -755,9 +756,69 @@ impl swc_ecma_visit::VisitMut for BabelFlowClassFields {
                 HANDLER.with(|handler| handler.struct_span_err(prop.span, DECLARE_FIELD).emit());
             }
         }
-        members.retain(|member| !matches!(member, ClassMember::ClassProp(prop) if prop.value.is_none() && prop.decorators.is_empty()));
+        members.retain(|member| !is_untyped_field(member));
         members.visit_mut_children_with(self);
     }
+}
+
+/// Whether a class member is a field that [`BabelFlowClassFields`] removes: no value and no decorator.
+fn is_untyped_field(member: &swc_ecma_ast::ClassMember) -> bool {
+    matches!(member, swc_ecma_ast::ClassMember::ClassProp(prop) if prop.value.is_none() && prop.decorators.is_empty())
+}
+
+/// Finds a field that [`BabelFlowClassFields`] removes, in any class.
+#[derive(Default)]
+struct UntypedFields {
+    found: bool,
+}
+
+impl swc_ecma_visit::Visit for UntypedFields {
+    fn visit_class_members(&mut self, members: &[swc_ecma_ast::ClassMember]) {
+        self.found |= members.iter().any(is_untyped_field);
+        if !self.found {
+            members.visit_children_with(self);
+        }
+    }
+}
+
+/// The class-field rule of Metro's Babel on a plain script of `node_modules` that the Flow strip does not take: a
+/// class field with no value and no decorator is removed (the rule of the Flow strip, [`BabelFlowClassFields`]), so a
+/// value that a parent class sets survives. Metro's Babel removes such a field in every file, also with no Flow
+/// (checked with `@react-native/babel-preset` 0.88.0: `class A extends B { x; }` keeps the `x` that `B` sets; a field
+/// `x = undefined;` stays). The scope is an id with a `/node_modules/` part (the query left out) and the extension
+/// `.js .jsx .mjs .cjs`: app and package source keep the standard field, and Rolldown's TypeScript transform reads a
+/// `.ts` file. `None`, with no reprint, when the file has no such field or does not parse as JavaScript with JSX (then
+/// Rolldown reports its own error). `file` is the module as the app shows it; with `maps`, the map of the step.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `class-fields` when the pass fails.
+pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool) -> Result<Option<Stepped>, BuildError> {
+    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
+    let in_scope = path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext));
+    if !in_scope || !code.contains("class") || !has_untyped_field(id, code) {
+        return Ok(None);
+    }
+    let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
+    run_mapped(CLASS_FIELDS, file, code, syntax, false, maps, |_, _, _| Box::new(swc_ecma_visit::visit_mut_pass(BabelFlowClassFields)))
+        .map(Some)
+}
+
+/// Whether `code` parses as JavaScript with JSX with no recovered error and has a field that [`BabelFlowClassFields`]
+/// removes.
+fn has_untyped_field(id: &str, code: &str) -> bool {
+    GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Lrc::default();
+        let source = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
+        let mut recovered = Vec::new();
+        let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
+        let Ok(program) = parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered) else {
+            return false;
+        };
+        let mut fields = UntypedFields::default();
+        program.visit_with(&mut fields);
+        recovered.is_empty() && fields.found
+    })
 }
 
 /// Removes the imports that Babel's Flow strip removes (its `ImportDeclaration` visitor and `Flow` node removal).

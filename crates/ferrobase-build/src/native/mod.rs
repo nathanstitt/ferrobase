@@ -1324,10 +1324,12 @@ pub(crate) fn compile_marked(
 
 /// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
 /// `None` when none changed it: the Flow strip for a module with a `@flow` comment or a script of `node_modules` whose
-/// Flow parse finds Flow (`swc::needs_flow_strip_on_web`), which React Compiler then skips (`Step::flow`), or else React Compiler (`step`, when the setting is on) with the
-/// `'worklet'` directives ([`compile_marked`]); then the worklets transform for the web (`swc::web_worklets`) when
-/// `worklets_version` is given and the gate takes the module (`swc::needs_worklets`, as in the native build). With
-/// `maps`, the map of the first step joined with the map of the worklets transform. The web build has no codegen; a
+/// Flow parse finds Flow (`swc::needs_flow_strip_on_web`), which React Compiler then skips (`Step::flow`), or else
+/// the class-field rule of Metro's Babel on a script of `node_modules` (`swc::strip_untyped_fields`) and React
+/// Compiler (`step`, when the setting is on) with the `'worklet'` directives ([`compile_marked`]); then the worklets
+/// transform for the web (`swc::web_worklets`) when `worklets_version` is given and the gate takes the module
+/// (`swc::needs_worklets`, as in the native build). With `maps`, the join of the maps of the steps. The web build has
+/// no codegen; a
 /// module of app source with types and no `@flow` comment that the gate takes fails, as SWC cannot read it. Each error
 /// of an SWC step is a [`BuildError::WebTransform`].
 ///
@@ -1354,10 +1356,16 @@ pub(crate) fn web_transforms(
             step.flow(id);
         }
         Some(strip_flow_for_web(&file(), code, maps).map_err(on_web)?)
-    } else if let Some(step) = step {
-        compile_marked(step, id, code, worklets_version, file).map_err(on_web)?.map(|module| Stepped { code: module.code, map: module.map })
     } else {
-        None
+        let fields = swc::strip_untyped_fields(id, &file(), code, maps).map_err(on_web)?;
+        let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
+        let compiled = match step {
+            Some(step) => compile_marked(step, id, code, worklets_version, file)
+                .map_err(on_web)?
+                .map(|module| Stepped { code: module.code, map: module.map }),
+            None => None,
+        };
+        then(fields, compiled)
     };
     let code = first.as_ref().map_or(code, |stepped| stepped.code.as_str());
     let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
@@ -1410,8 +1418,9 @@ fn reads_as_flow(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<
 }
 
 /// The SWC transforms that the native build runs on the module `id` (after One's patches and React
-/// Compiler), or `None` when none applies: the view-config codegen of a spec, the Flow strip, the worklets
-/// transform when `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+/// Compiler), or `None` when none applies: the class-field rule of Metro's Babel on a script of `node_modules` that
+/// is not Flow ([`untyped_fields`]), the view-config codegen of a spec, the Flow strip, the worklets transform when
+/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
 ///
 /// # Errors
 ///
@@ -1427,11 +1436,33 @@ pub(crate) fn module_transforms(
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
     let flow = reads_as_flow(id, code, || file.clone())?;
+    let fields = untyped_fields(id, &file, code, flow, false)?;
+    let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
-        return Ok(None);
+        return Ok(fields.map(|fields| fields.code));
     }
     native_transforms(&file, code, is_spec, flow, worklets).map(Some)
+}
+
+/// The class-field rule of Metro's Babel on a script of `node_modules` that the Flow strip does not take
+/// (`swc::strip_untyped_fields`; a Flow file gets the rule in the strip). The native build and the web build run it
+/// before their other steps. `None`: no field to remove, or `flow`.
+///
+/// # Errors
+///
+/// The error of `swc::strip_untyped_fields`.
+fn untyped_fields(id: &str, file: &str, code: &str, flow: bool, maps: bool) -> Result<Option<Stepped>, BuildError> {
+    if flow { Ok(None) } else { swc::strip_untyped_fields(id, file, code, maps) }
+}
+
+/// `first`, then `second` on its text: the text of the last step that ran, with the join of the maps.
+fn then(first: Option<Stepped>, second: Option<Stepped>) -> Option<Stepped> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(Stepped { map: maps::join(first.map.as_ref(), second.map.as_ref()), code: second.code }),
+        (first, None) => first,
+        (None, second) => second,
+    }
 }
 
 /// Whether the module `id` gets the worklets pass (when the app has `react-native-worklets`): the gate
@@ -1498,17 +1529,18 @@ fn source_transforms_mapped(
     file: impl FnOnce() -> String,
 ) -> Result<Option<Stepped>, BuildError> {
     let file = std::cell::LazyCell::new(file);
-    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?.map(|module| Stepped { code: module.code, map: module.map });
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     let is_spec = swc::is_codegen_spec(id, code);
     let flow = reads_as_flow(id, code, || file.clone())?;
+    let fields = untyped_fields(id, &file, code, flow, true)?;
+    let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
-        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+        return Ok(then(compiled, fields));
     }
     let stepped = native_transforms_mapped(&file, code, is_spec, flow, worklets)?;
-    let compiler_map = compiled.and_then(|module| module.map);
-    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+    Ok(then(then(compiled, fields), Some(stepped)))
 }
 
 /// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
@@ -1869,12 +1901,13 @@ mod tests {
         assert!(error.contains("ios") && error.contains("android"), "{error}");
     }
 
-    /// G41 scope: a plain `.js` file outside React Native with no `@flow` comment is not Flow, so a field with no value
-    /// stays (the class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field.
+    /// G41 scope: a plain `.js` file of the app with no `@flow` comment is not Flow, so a field with no value stays (the
+    /// class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field. (A plain
+    /// script of `node_modules` loses it too: `untyped_fields`.)
     #[test]
     fn a_field_with_no_value_stays_in_a_file_that_is_not_flow() {
         let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        let id = "/a/node_modules/other/x.js";
+        let id = "/a/app/x.js";
         let code = "class A { x }\nexport default A;\n";
         let kept = module_transforms(id, code, None, || id.to_string()).unwrap().unwrap_or_else(|| code.to_string());
         assert!(compact(&kept).contains("classA{x"), "{kept}");
