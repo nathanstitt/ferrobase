@@ -416,9 +416,35 @@ const AMBIGUOUS_TYPE_ARGUMENTS: &str =
 /// line break ([`FlowFinding::AmbiguousTypeArguments`]):
 /// SWC's strip would give a call where Babel reads comparisons (or fails), so no output is right.
 pub(crate) fn needs_flow_strip_by_parse(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    if needs_flow_strip(id, code) {
+        return Ok(false);
+    }
+    flow_parse_decision(id, code, file)
+}
+
+/// Whether the web build strips Flow types from a module: babel-preset-expo runs `@react-native/babel-preset` on the
+/// web too, so the rule is the native build's, with one difference: a file of React Native's own packages with no
+/// `@flow` comment gets the Flow parse ([`needs_flow_strip_by_parse`]'s rule) instead of the strip by its path. On the
+/// web such a file comes from `react-native-web`, which ships plain JavaScript under `@react-native/*` (its copy of
+/// `normalize-colors`, `@noflow`): a strip would reprint it for nothing.
+///
+/// # Errors
+///
+/// As [`needs_flow_strip_by_parse`].
+pub(crate) fn needs_flow_strip_on_web(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    let path = id.replace('\\', "/");
+    if (path.ends_with(".js") || path.ends_with(".jsx")) && code.contains("@flow") {
+        return Ok(true);
+    }
+    flow_parse_decision(id, code, file)
+}
+
+/// The decision of [`needs_flow_strip_by_parse`] after the test of the path and comment: the scope, then
+/// [`flow_finding`].
+fn flow_parse_decision(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
     let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
     let in_scope = path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext));
-    if !in_scope || needs_flow_strip(id, code) {
+    if !in_scope {
         return Ok(false);
     }
     match flow_finding(id, code) {

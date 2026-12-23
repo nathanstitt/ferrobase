@@ -1302,7 +1302,7 @@ pub(crate) fn compile(
 /// React Compiler on the module `id`, with a `'worklet'` directive in each function of an auto-worklet position
 /// first when the build writes them ([`Build::worklet_directives`](crate::react_compiler::Build::worklet_directives))
 /// and the worklets transform reads the module after the compiler (see [`compile`]). The native build and the web
-/// build share it; only the native build skips a Flow module before it.
+/// build share it; each skips a Flow module before it ([`compile`], [`web_transforms`]).
 ///
 /// # Errors
 ///
@@ -1323,16 +1323,19 @@ pub(crate) fn compile_marked(
 }
 
 /// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
-/// `None` when none changed it: React Compiler (`step`, when the setting is on) with the `'worklet'` directives
-/// ([`compile_marked`]), then the worklets transform for the web (`swc::web_worklets`) when `worklets_version` is
-/// given and the gate takes the module (`swc::needs_worklets`, as in the native build). With `maps`, the map of the
-/// compiler joined with the map of the worklets transform. The web build has no codegen and no Flow strip: a module
-/// that the gate takes and SWC cannot read fails. Each error of an SWC step is a [`BuildError::WebTransform`].
+/// `None` when none changed it: the Flow strip for a module with a `@flow` comment or a script of `node_modules` whose
+/// Flow parse finds Flow (`swc::needs_flow_strip_on_web`), which React Compiler then skips (`Step::flow`), or else React Compiler (`step`, when the setting is on) with the
+/// `'worklet'` directives ([`compile_marked`]); then the worklets transform for the web (`swc::web_worklets`) when
+/// `worklets_version` is given and the gate takes the module (`swc::needs_worklets`, as in the native build). With
+/// `maps`, the map of the first step joined with the map of the worklets transform. The web build has no codegen; a
+/// module of app source with types and no `@flow` comment that the gate takes fails, as SWC cannot read it. Each error
+/// of an SWC step is a [`BuildError::WebTransform`].
 ///
 /// # Errors
 ///
-/// A [`BuildError::WebTransform`] of the directive step or of the worklets transform, a module of Reanimated or
-/// worklets in an app with no `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
+/// A [`BuildError::WebTransform`] of the Flow strip (also type arguments in a Flow file with no `@flow` comment), of
+/// the directive step or of the worklets transform, a module of Reanimated or worklets in an app with no
+/// `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
 pub(crate) fn web_transforms(
     app: &Path,
     step: Option<&Step>,
@@ -1345,17 +1348,29 @@ pub(crate) fn web_transforms(
     if worklets_version.is_none() && is_worklets_package_code(id) {
         return Err(on_web(worklets_missing(app, file())));
     }
-    let compiled = match step {
-        Some(step) => compile_marked(step, id, code, worklets_version, file).map_err(on_web)?,
-        None => None,
+    let flow = swc::needs_flow_strip_on_web(id, code, file).map_err(on_web)?;
+    let first = if flow {
+        if let Some(step) = step {
+            step.flow(id);
+        }
+        Some(strip_flow_for_web(&file(), code, maps).map_err(on_web)?)
+    } else if let Some(step) = step {
+        compile_marked(step, id, code, worklets_version, file).map_err(on_web)?.map(|module| Stepped { code: module.code, map: module.map })
+    } else {
+        None
     };
-    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let code = first.as_ref().map_or(code, |stepped| stepped.code.as_str());
     let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
-        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+        return Ok(first);
     };
     let stepped = swc::web_worklets(&file(), code, version, maps).map_err(on_web)?;
-    let compiler_map = compiled.and_then(|module| module.map);
-    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+    let first_map = first.and_then(|first| first.map);
+    Ok(Some(Stepped { map: maps::join(first_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
+/// The Flow strip of the web build, with its map when `maps` is on.
+fn strip_flow_for_web(file: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    if maps { swc::strip_flow_mapped(file, code) } else { swc::strip_flow(file, code).map(|code| Stepped { code, map: None }) }
 }
 
 /// The `version` of the app's `react-native-worklets` for the web build: as [`worklets_version`], with the web

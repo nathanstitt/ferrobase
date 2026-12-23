@@ -267,3 +267,44 @@ async fn safe_area_listed_keeps_its_copy_on_the_web() {
     assert!(js.contains("MARKER_NPM_SAFE_AREA"), "the npm copy is in the bundle");
     assert!(!js.contains("MARKER_ONE_SAFE_AREA"), "One's copy is not in the bundle");
 }
+
+/// The tiny web app with the package `name` (entry `index.js` = `index`, and `t.js` = `export type T = string`), and a
+/// route that imports `names` from it.
+fn web_app_with_package(name: &str, index: &str, names: &str) -> tempfile::TempDir {
+    let route = format!("import {{ {names} }} from '{name}'\nexport default function Page() {{ return String([{names}]) }}\n");
+    let app = tiny_web_app(&route);
+    write_file(app.path(), &format!("node_modules/{name}/package.json"), &format!("{{\"name\": \"{name}\", \"main\": \"index.js\"}}"));
+    write_file(app.path(), &format!("node_modules/{name}/index.js"), index);
+    write_file(app.path(), &format!("node_modules/{name}/t.js"), "export type T = string\n");
+    app
+}
+
+/// Expo's web build runs the same Babel preset as Metro, which strips Flow types from every file of `node_modules`
+/// with or without a `@flow` comment, so the web build does too (`react-native-blob-util` 0.25.1 ships Flow with no
+/// comment).
+#[tokio::test]
+async fn a_flow_package_without_a_flow_comment_builds_on_the_web() {
+    let app = web_app_with_package("typed", crate::flow_package::TYPED_INDEX, "addCode, MARKER_TYPED");
+    let out = ferrobase_testlog::private_tempdir();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    let js = js_text(out.path());
+    assert!(js.contains("MARKER_TYPED"), "{js}");
+    assert!(!js.contains("code: string"), "{js}");
+}
+
+/// A Flow package with no `@flow` comment and type arguments of a call fails on the web, as on native (Metro's Babel
+/// reads them as comparisons), with the web step's error and the file's name.
+#[tokio::test]
+async fn a_flow_package_with_type_arguments_fails_on_the_web() {
+    let index = "export const n: number = 1\nexport const m = new Map<string, number>()\n";
+    let app = web_app_with_package("typed-args", index, "n, m");
+    let out = ferrobase_testlog::private_tempdir();
+    let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "web_transform", "{error}");
+    let ferrobase_build::BuildError::WebTransform { step, file, .. } = &error else { panic!("{error:?}") };
+    assert_eq!((*step, file.as_str()), ("flow-strip", "node_modules/typed-args/index.js"), "{error}");
+}
