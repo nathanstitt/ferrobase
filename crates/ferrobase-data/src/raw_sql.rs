@@ -130,6 +130,8 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // write of a user is judged by them.
     "ferrobase_owner_role",
     "first_value",
+    // The case fold of `crate::text_keys`: a pure function of its argument.
+    "fold",
     "format",
     "fts5_get_locale",
     "fts5_insttoken",
@@ -186,6 +188,8 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "matchinfo",
     "max",
     "min",
+    // The natural sort key of `crate::text_keys`: a pure function of its argument.
+    "natural",
     "nth_value",
     "ntile",
     "nullif",

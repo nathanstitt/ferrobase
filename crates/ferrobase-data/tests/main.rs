@@ -104,6 +104,7 @@ mod sqlite_facts;
 mod strict_quotes;
 mod system_write;
 mod test_id_literals;
+mod text_keys;
 mod thread_cpu;
 mod transaction;
 mod uninstall;

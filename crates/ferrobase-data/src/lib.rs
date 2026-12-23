@@ -42,6 +42,7 @@ mod server_read;
 mod session;
 mod shifted_clock;
 mod stamp;
+pub mod text_keys;
 mod trace;
 mod tx;
 pub mod uninstall;
