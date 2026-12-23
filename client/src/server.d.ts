@@ -407,6 +407,16 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The client address of a request, as the server computes it. `address` is the address in canonical form (an IPv4
+     * address in IPv6 form is the IPv4 address). `network` is the range of the address for a limit: the address with `/32`
+     * for IPv4, its `/64` for IPv6 (as `2001:db8:1:2::/64`).
+     */
+    export interface ClientAddress {
+        readonly address: string
+        readonly network: string
+    }
+
+    /**
      * `ctx.auth` of a route and of a function of `rpc.define`. It acts for the caller: the server reads the caller's session
      * again at each call. Jobs, hooks, `after`, cron, seeds, data steps, listeners and channel rules have no `ctx.auth`, and
      * `ctx.admin` has no read of the auth event log. The auth event log (`_auth_events`) is not the record audit log
@@ -443,6 +453,14 @@ declare module 'ferrobase:server' {
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
+        /**
+         * The client address of the request; frozen. The server gives the client address by its rule: the socket peer, or,
+         * behind a trusted proxy, the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
+         * `True-Client-IP` or `CF-Connecting-IP`. `null` for a request with no peer address (mostly in a test).
+         */
+        readonly client: ClientAddress | null
+        /** `kv.limit` of the package (the same function): for example, a limit for each `client.network`. */
+        readonly limit: typeof kv.limit
     }
     /** A route function: it answers with a WinterTC `Response`; any other result is a server error (500). */
     export type RouteFunction<Public extends boolean = false> = (request: Request, ctx: RouteContext<Public>) => Response | Promise<Response>
@@ -483,6 +501,15 @@ declare module 'ferrobase:server' {
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
+        /**
+         * The client address of the call; frozen. The server computes it one time by its rule (the socket peer, or, behind a
+         * trusted proxy, the forwarded client): at the upgrade of the sync socket, or for the request of the data API. No
+         * later message changes it. `null` for a socket or a request with no peer address (mostly in a test). The `ctx` of
+         * a job, a hook or a cron task has no `client`.
+         */
+        readonly client: ClientAddress | null
+        /** `kv.limit` of the package (the same function). */
+        readonly limit: typeof kv.limit
     }
 
     /**
@@ -686,7 +713,7 @@ declare module 'ferrobase:server' {
 
     /**
      * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
-     * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
+     * in `db.transaction` a set, a delete or a hit of `limit` is part of the transaction; outside, it is its own small write. A guard cannot
      * use it (`unavailable_here`).
      */
     export const kv: {
@@ -709,6 +736,26 @@ declare module 'ferrobase:server' {
             readonly after?: string
             readonly limit?: number
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
+        /**
+         * One hit on the fixed-window counter `key` of the package. `key` is 1 to 512 bytes of UTF-8, `max` a whole number
+         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days; a value out of its range is a
+         * `TypeError`. The first hit starts a window of `windowMs`; a hit counts only when the window has fewer than `max`
+         * hits, and a refused hit does not count. When the window ends, the next hit starts a new one. Parallel hits never
+         * count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it
+         * back: for an abuse limit, call it outside `db.transaction`. Also `ctx.limit` of a route and of an RPC function.
+         */
+        limit(options: { readonly key: string; readonly max: number; readonly windowMs: number }): Promise<LimitAnswer>
+    }
+
+    /**
+     * The answer of `kv.limit`. `allowed` is true when the hit counted. `remaining` is the hits that the window still
+     * allows (0 for a refusal). `retryAfterMs` is, for a refusal, the milliseconds until the window ends; 0 when the hit
+     * counted.
+     */
+    export interface LimitAnswer {
+        readonly allowed: boolean
+        readonly remaining: number
+        readonly retryAfterMs: number
     }
 
     /** A file that the files service of the server stores. */

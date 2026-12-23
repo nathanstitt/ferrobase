@@ -207,6 +207,13 @@ Over plain HTTP, `serve` takes a session only from this host or from a trusted p
 - A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
 - A range that holds each address of its family (`0.0.0.0/0` for IPv4, `::/0` for IPv6) lets each client of that family set its own address and send a token over plain HTTP. The start logs a warning for it.
 - The proxy must redirect plain HTTP to HTTPS on its front side. The server cannot see how a client reached the proxy.
+- `ferrobase test-server --trusted-proxy <CIDR>` has the same flag, and it can repeat. `startServer({ trustProxy: true })` of `@ferrobase/client/testing` gives `--trusted-proxy 127.0.0.1/32`, so a test can set the client address with `fetchFrom`.
+
+**The client address of server code.** A route and a function of `rpc.define` read the client address as `ctx.client` (see "The exports of `ferrobase:server`"). The server computes it one time for each request, with the rule of the auth limits: the socket peer, or, when the peer is in a trusted range, the right-most address of `X-Forwarded-For` that is not in a trusted range. The class-R limit of the request and `ctx.client` get the same value. For a call of `rpc.define`, the server computes it at the upgrade of the sync socket, or for each request of the data API.
+
+- Without `--trusted-proxy`, a server behind a proxy on another address sees the address of the proxy for each client. All clients then share one `ctx.client` and one budget of each limit.
+- A JS route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`: the server removes them, as it removes `Authorization` and `Cookie`. An untrusted peer can write each of them. Use `ctx.client`.
+- In shard mode (see "Shard mode"), each org trusts `127.0.0.1/32` and the supervisor writes one `X-Forwarded-For` with the real client. So `ctx.client` of an org is the real client.
 
 `ferrobase dev` keeps its own rule (see "Develop: `ferrobase dev`").
 
@@ -1590,7 +1597,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 
 ### Uninstall
 
-An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
 
 An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
 
@@ -1983,7 +1990,7 @@ There is no `--dry-run`: a re-run of an environment is the check, because it cha
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env`, and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -2122,6 +2129,8 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - *Dot segments.* The server removes the dot segments `.` and `..` (also `%2e`) from the path before it matches a declared path, a claim or a route of `/api/<package>/`. The package gets the path without them. A path that climbs above the root, or above the root of the package, is not given to the package. An encoded `/` (`%2f`) stays encoded, so `%2e%2e%2f` is a plain segment.
 - *Panics.* A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. After a panic in a predicate, that claim sends each later request of the generation to the web shell with no run of the predicate. The panic hook of the process still prints the panic and sends it to Sentry.
 
+**The client address.** Before a route of `/api/<package>/`, a top-level path or a shared path gets its request, the server inserts `ferrobase_js::ClientAddress` (`address`, `network`) into the request extensions. A route reads it with `request.extensions().get::<ClientAddress>()`. It is the address of the class-R limit of that request, with the rule of "Behind a reverse proxy". A Rust package must never read `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP` itself to find the client: an untrusted peer can write each of them. The server does not remove these headers from the request of a Rust package, because a Rust package is compiled-in code that the server trusts.
+
 **The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
@@ -2143,6 +2152,7 @@ fn functions(&self) -> Vec<RustFunction> {
 }
 ```
 
+- **`RustCall::client()`** gives the client address of the call as `Option<&ClientAddress>` (`ctx.client` of a JS function). It is `None` for a request or a socket with no peer address.
 - **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
 - **`RustCall::db()`** reads and writes as the caller. `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token. A write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does.
 - **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function.
@@ -5073,6 +5083,37 @@ export async function addNote(owner: string): Promise<void> {
 }
 ```
 
+`ctx.client` of a route and of a function of `rpc.define` is the client address: `{ address, network }`, or `null`. The object is frozen.
+
+- `address` is the address in canonical form. An IPv4 address in IPv6 form (`::ffff:192.0.2.7`) is the IPv4 address (`192.0.2.7`).
+- `network` is the range of the address for a limit: the address with `/32` for IPv4 (`192.0.2.7/32`), its `/64` for IPv6 (`2001:db8:1:2::/64`). Use it as the key of a limit, because one IPv6 client can have each address of its `/64`.
+- The server computes the address with the rule of "Behind a reverse proxy": the socket peer, or, behind a trusted proxy (`--trusted-proxy`, `http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`), the forwarded client. The class-R limit of the request uses the same value.
+- It is `null` for a request or a socket with no peer address. Mostly, this is a direct call of the pool in a Rust test. A route and a function start only from an HTTP request or the sync socket. The `ctx` of a job, a hook or a cron task has no `client`.
+- A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. Do not try to find the client from a header.
+- A route of a Rust package reads the same address from the request extension `ferrobase_js::ClientAddress`. It must never read one of these headers itself (see "Rust packages", "The client address").
+
+`kv.limit({ key, max, windowMs })` counts one hit on the fixed-window counter `key` of the package. `ctx.limit` of a route and of a function of `rpc.define` is the same function. It works in a call only (not at load, and not in a guard: `unavailable_here`).
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.post('/contact', async (request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+    if (!hit.allowed) return Response.json(hit, { status: 429, headers: { 'Retry-After': String(Math.ceil(hit.retryAfterMs / 1000)) } })
+    // Store the form.
+    return Response.json({ ok: true })
+}, { public: true })
+```
+
+- **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the window has fewer than `max` hits. A refused hit does not count, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of 1.
+- **The answer** is `{ allowed, remaining, retryAfterMs }`. A counted hit gives `allowed: true`, `remaining` = `max` minus the count after the hit, and `retryAfterMs: 0`. A refused hit gives `allowed: false`, `remaining: 0`, and `retryAfterMs` = the milliseconds to the end of the window (at least 1).
+- **The bounds.** `key` is 1 to 512 bytes of UTF-8. `max` is a whole number from 1 to 1,000,000. `windowMs` is a whole number of milliseconds from 1 to 30 days. A value out of its range is a `TypeError`, and no request goes to the server.
+- **One key, another `max`.** A lower `max` on a window whose count is already at or above it refuses at once, and the count does not grow.
+- **Parallel hits.** Each hit is one statement under the single writer. Parallel hits on one key never count more than `max`.
+- **In a transaction.** In a hook or in `db.transaction`, a hit is part of the transaction. A rollback takes the hit back. For an abuse limit, call `kv.limit` outside `db.transaction`, so that a failed write still counts.
+- **The storage.** The counters are in the table `_kv_limits`, not in `_kv`: `kv.get`, `kv.list` and `kv.set` do not see them. A counter survives a restart. The trim of the writer deletes a counter whose window ended. An uninstall of the package deletes its counters.
+
 `convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
 
 `rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
@@ -5088,7 +5129,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
@@ -5512,7 +5553,7 @@ Flags of `serve`:
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
-The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+The auth API, the class-R limit of routes and `kv.limit` limit by the client address (see "Behind a reverse proxy"). Put each other limit for each client address in the reverse proxy in front of the server.
 
 The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 

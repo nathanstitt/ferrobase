@@ -151,6 +151,8 @@ function packageContext(natives) {
         hookDb: null,
         stepSql: null,
         adminDb: null,
+        // The `kv` of the package (`kvOf`), made by `bind`: `ctx.limit` of a route and of an RPC function is its `limit`.
+        kv: null,
     }
 }
 
@@ -859,15 +861,17 @@ async function enqueue(P, name, payload, options) {
     return (await askIn(P, message)).enqueued
 }
 
-// `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set
-// or a delete is part of it; outside, it is its own small write. A guard and the load get `unavailable_here`. The
-// request has no prototype and only primitive values, so that no `toJSON` of `Object.prototype` or `Array.prototype`
-// can rewrite it: the value goes as JSON text of `plainValue`'s copy, and the package is not in the request (Rust adds it).
-// Rust checks each limit again.
+// `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set,
+// a delete or a hit of `kv.limit` is part of it; outside, it is its own small write. A guard and the load get
+// `unavailable_here`. The request has no prototype and only primitive values, so that no `toJSON` of `Object.prototype`
+// or `Array.prototype` can rewrite it: the value goes as JSON text of `plainValue`'s copy, and the package is not in the
+// request (Rust adds it). Rust checks each limit again. `kv.limit` (G19) counts in its own table, `_kv_limits`; it is
+// also `ctx.limit` of a route and of an RPC function (the same function object).
 const MAX_KV_KEY_BYTES = 512
 const MAX_KV_VALUE_BYTES = 64 * 1024
 const MAX_KV_LIST = 1000
 const MAX_KV_TTL = 30 * 86_400_000
+const MAX_KV_LIMIT = 1_000_000
 // Deeper than this is refused as a value that cannot be stored (it also stops a cycle).
 const MAX_VALUE_DEPTH = 64
 const NumberIsInteger = Number.isInteger
@@ -879,6 +883,7 @@ function kvOf(P) {
         set: inCallOnly('kv.set', (key, value, options) => kvSet(P, key, value, options)),
         delete: inCallOnly('kv.delete', (key) => kvDelete(P, key)),
         list: inCallOnly('kv.list', (options) => kvList(P, options)),
+        limit: inCallOnly('kv.limit', (options) => kvLimit(P, options)),
     })
 }
 
@@ -1083,6 +1088,25 @@ async function kvList(P, options) {
     ReflectDefineProperty(rows, 'more', { __proto__: null, value: answer.more === true, enumerable: false })
     ReflectDefineProperty(rows, 'cursor', { __proto__: null, value: cursor, enumerable: false })
     return rows
+}
+
+/**
+ * `kv.limit({ key, max, windowMs })`: one hit on the fixed-window counter `key` of the package. The hit counts only when
+ * the window has fewer than `max` hits; a refused hit does not count. The answer is `{ allowed, remaining, retryAfterMs }`.
+ * Each option out of its range is a `TypeError` (ruling 5), also a bad key, and no request goes to Rust.
+ */
+async function kvLimit(P, options) {
+    if (options === null || typeof options !== 'object') throw typeError('kv.limit', 'the options must be an object')
+    const { key, max, windowMs } = options
+    if (!kvTextOk(key) || key.length === 0) throw typeError('kv.limit', `the key must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`)
+    if (typeof max !== 'number' || !NumberIsInteger(max) || max < 1 || max > MAX_KV_LIMIT) {
+        throw typeError('kv.limit', `max must be a whole number from 1 to ${MAX_KV_LIMIT}`)
+    }
+    if (typeof windowMs !== 'number' || !NumberIsInteger(windowMs) || windowMs < 1 || windowMs > MAX_KV_TTL) {
+        throw typeError('kv.limit', `windowMs must be a whole number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
+    }
+    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs }))).limit
+    return { allowed: answer.allowed, remaining: answer.remaining, retryAfterMs: answer.retryAfterMs }
 }
 
 // `tokens` and `codes` (plan 3b, ruling 23): signed tokens that need no table, and one-time codes that a table holds as keyed
@@ -2228,6 +2252,7 @@ export function bind() {
     }
     const P = packageContext(natives)
     makeViews(P)
+    P.kv = kvOf(P)
     return ObjectFreeze({
         __proto__: null,
         hooks: hooksOf(P),
@@ -2238,7 +2263,7 @@ export function bind() {
         rpc: rpcOf(P),
         channels: channelsOf(P),
         listeners: listenerApiOf(P),
-        kv: kvOf(P),
+        kv: P.kv,
         files: filesOf(P),
         mail: mailOf(P),
         push: pushOf(P),

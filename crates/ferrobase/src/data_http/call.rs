@@ -6,6 +6,8 @@
 //! of the functions of the server. A function of the scope `read` then needs `read`, and a function of the scope
 //! `write` needs `read` and `write`: the value of each function is data (ruling 30). The call runs in a task that holds
 //! the place of the credential until the call ends, also when the client goes away.
+use std::net::IpAddr;
+
 use bytes::Bytes;
 use ferrobase_js::ScopeNeed;
 use ferrobase_sync::auth::Identity;
@@ -54,9 +56,10 @@ pub fn need_of(scope: FunctionScope) -> ScopeNeed {
     }
 }
 
-/// The call of `name` with `args` by the caller `identity`. The request id is also the id of the call.
+/// The call of `name` with `args` by the caller `identity` from the address `client`. The request id is also the id of
+/// the call.
 #[must_use]
-pub fn request_of(name: String, args: Value, request_id: &str, identity: Identity) -> CallRequest {
+pub fn request_of(name: String, args: Value, request_id: &str, identity: Identity, client: IpAddr) -> CallRequest {
     CallRequest {
         name,
         args,
@@ -66,6 +69,7 @@ pub fn request_of(name: String, args: Value, request_id: &str, identity: Identit
         scopes: identity.scopes,
         mark: identity.mark,
         binding: identity.binding,
+        client: Some(client),
     }
 }
 
