@@ -221,8 +221,9 @@ As built (where the final code differs from the rulings above):
   within the rest of the transaction limit and the wall limit for hooks; a nested write uses its hook's deadline.
 - R6: `seat_refused` is a decided code and is in `STORED_CODES`; `seat_check_failed` is not stored.
 - R8 (direct CLI): the CLI learns of a seat rule from the `_meta` key `seat_rule`, which the server writes at each
-  backend start, generation change and orderly stop (not from the build). It can be old after a crash right after a
-  code swap, and missing for a build that was never started; an unreadable mark prints the line.
+  backend start, and under `serve` at each generation change and orderly stop (not from the build). It can be old
+  after a crash right after a code swap. It is missing for a build that was never started, so no line is printed; an
+  unreadable mark prints the line.
 - R9: `Database::package_write` and `PackageDb::write` take raw SQL (no ops), so they fall under the raw-SQL exception.
   `PackageDb::write_for_user` is checked; its actor is the user, not the package. Migrations and their data steps
   (also `migrate down`) are not checked (trusted code).

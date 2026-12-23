@@ -45,8 +45,11 @@ function fieldOf(body: unknown, name: string): Record<string, unknown> {
  */
 export const SEAT_CODES: ReadonlySet<string> = new Set(['seat_refused', 'seat_check_failed'])
 
-/** True when `error` is a FerrobaseError with the code `seat_refused`: the app's seat rule refused the seat. */
-export function isSeatRefused(error: unknown): error is FerrobaseError {
+/**
+ * True when `error` is a FerrobaseError with the code `seat_refused`: the app's seat rule refused the seat. It narrows
+ * only to that code, so a FerrobaseError keeps its type when the answer is false.
+ */
+export function isSeatRefused(error: unknown): error is FerrobaseError & { readonly code: 'seat_refused' } {
     return error instanceof FerrobaseError && error.code === 'seat_refused'
 }
 

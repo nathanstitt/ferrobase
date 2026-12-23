@@ -156,11 +156,11 @@ The spec is section 8.1 of `docs/specs/2026-12-17-dav-package-design.md`.
 
 ### The seat rule
 
-The spec is section 6b of `docs/specs/2026-12-10-auth-1c-design.md`. An app declares its seat rule in server code with `hooks.beforeSeat(run)` (see "Server code", "The seat rule"). With no seat rule, nothing is checked.
+The spec is section 6b of `docs/specs/2026-12-10-auth-1c-design.md`. An app declares its seat rule in server code with `hooks.beforeSeat(run)` (see "Server code", "The seat rule"). With no seat rule, nothing is checked. While the server code is being replaced, a write that gives a seat can get `seat_check_failed`; send it again.
 
 - **A live row** is a `users` row that is not deleted and not disabled. An invited user is live.
 - **A write gives a seat** when the row is live after the write, and one of these is true: there was no row; the row was not live; the role changed (in either direction, because only the app knows which roles take a seat); `superuser` went from false to true. A rename, a disable, a delete, the removal of `superuser` and an invite accept never give a seat, and never call the rule.
-- **Each path is checked.** The check runs in the data layer before each insert or update of `users`, whatever writes it: an invite (R40, `create-user --invite`), a create (`create-user`, the control op `user.create`), the first-run setup (R21), a seed, R43 (enable, role, superuser), the control ops `user.set_role`, `user.set_superuser` and `user.enable`, a write of server code (`db`, `ctx.admin.db`, a hook's `db`, a job), a write of a package and a client write. R41 sends a new invite token for an existing row: it gives no seat.
+- **Each path is checked.** The check runs in the data layer before each insert or update of `users`, whatever writes it: an invite (R40, `create-user --invite`), a create (`create-user`, the control op `user.create`), the first-run setup (R21), a seed, R43 (enable, role, superuser), the control ops `user.set_role`, `user.set_superuser` and `user.enable`, a write of server code (`db`, `ctx.admin.db`, a hook's `db`, a job), a package write for a user (`PackageDb::write_for_user`) and a client write. R41 sends a new invite token for an existing row: it gives no seat.
 - **The kind** of the check (`ctx.kind`): `invite`, `create`, `setup` or `seed` for an insert (a write that names no cause gives `create`); for an update the first that matches of `enable`, `role` and `superuser`.
 - **Fail closed.** `throw reject(code, message)` refuses the seat: the write gets `seat_refused` (HTTP 402) with the app's message, capped at 8,192 bytes. The app's code goes to the log only. Each other throw, a timeout, the memory limit, no free runtime or a failed count refuses the write with `seat_check_failed` (HTTP 503), and the log gets one `error` line with the kind, the user id and the cause (no email). In both cases the transaction rolls back: no `users` row, no credential, no token, no event, no mail.
 - **Race.** The count and the write are in one transaction on the one writer. Two invites at the same time cannot both take the last seat.
@@ -170,8 +170,10 @@ The codes:
 
 | Code | Status | Where |
 |---|---|---|
-| `seat_refused` | 402 | R21, R40, R43; the control ops `user.create`, `user.set_role`, `user.set_superuser`, `user.enable` (the CLI prints `error: seat_refused: <message>` and exits with 1); a seed run; a write of server code. The message is the app's |
-| `seat_check_failed` | 503 | The same places. The message is fixed |
+| `seat_refused` | 402 | R21, R40, R43. The message is the app's |
+| `seat_check_failed` | 503 | R21, R40, R43. The message is fixed |
+
+The control ops `user.create`, `user.set_role`, `user.set_superuser` and `user.enable` answer the same codes; the CLI prints `error: seat_refused: <message>` and exits with 1. A seed run fails with the code. In server code, a refused `db` write throws `seat_refused` (or `seat_check_failed`). If the route or the call does not catch it, the client gets `server_error`.
 
 `@ferrobase/client/auth` exports `SEAT_CODES` and `isSeatRefused(error)`, so an admin screen can show the app's message.
 
@@ -181,7 +183,7 @@ The codes:
 seat rule not checked: server not running
 ```
 
-The CLI knows this from a mark (the `_meta` key `seat_rule`) that the server writes at each backend start, each change of the server code and each orderly stop. So the mark can be old: after a crash right after a code change, it can tell the rule of the code before; for a build that was never started, it is missing. A mark that cannot be read gives the line. With a running server, the CLI goes through the control socket, and the rule is checked.
+The CLI knows this from a mark (the `_meta` key `seat_rule`) that the server writes at each backend start, and under `serve` at each change of the server code and at an orderly stop. So the mark can be old: after a crash right after a code change, it can tell the rule of the code before. For a build that was never started, it is missing, so the command prints no line. A mark that cannot be read gives the line. With a running server, the CLI goes through the control socket, and the rule is checked.
 
 ### Behind a reverse proxy
 
@@ -4862,8 +4864,8 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 - `throw reject(code, message)` refuses: the write gets `seat_refused` with `message`. `code` goes to the log only. Each other throw, a timeout, the memory limit or no free runtime gives `seat_check_failed`. The value that `run` returns is ignored, and a change of `ctx` changes nothing: the rule cannot change the row.
 - The rule is pure. Each `db` call (`ctx.db` and the module's `db`, also `db.as`, `db.sql` and `db.transaction`), `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers throw `unavailable_here`. `config` and `log` work. A rule that needs a limit from the database gets it from a setting.
 - The rules of all packages run in the order of their registration. The first refusal stops the rest.
-- The seat rules of one op share one CPU budget of `--hook-limit-ms` (100 ms by default; the limit name is `seat`), within the rest of the transaction limit for hooks and the wall limit for hooks. In a write of a hook they use the deadline of that hook.
-- A write of server code that gives a seat is checked too: a hook's `db.update('users', id, { role })`, `ctx.admin.db` in a route, a job. Over the cap it gets the error `seat_refused`, and a hook can catch it. A raw SQL write (`db.sql`) is not checked.
+- The seat rules of one op share one CPU budget of `--hook-limit-ms` (100 ms by default), within the rest of the transaction limit for hooks and the wall limit for hooks. In a write of a hook they use the deadline of that hook. A time-out gives `seat_check_failed`, not `hook_timeout`.
+- A write of server code that gives a seat is checked too: a hook's `db.update('users', id, { role })`, `ctx.admin.db` in a route, a job. Over the cap it gets the error `seat_refused`, and the code can catch it. If a route or a call does not catch it, the client gets `server_error`; if a hook does not catch it, the client write ends with `server_error`. A raw SQL write (`db.sql`) is not checked.
 - While a seat rule runs inside the write of a `before` or `beforeCommit` hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
 - A bundle with a seat rule gives a write runtime to each `db.transaction` and to each write of `users`, as a bundle with a `guard` or a `before` hook does.
 - A Rust package cannot register a seat rule yet (a later item). Its writes of `users` through the data layer are checked against the JS seat rule.
