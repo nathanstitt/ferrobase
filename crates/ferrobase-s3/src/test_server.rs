@@ -1,7 +1,7 @@
 //! An S3 service in the process, for the tests (feature `test-support`; never in a release build).
 //!
 //! The server is path style only. It keeps its objects in memory, checks each request with
-//! [`verify_presigned`](crate::sigv4::verify_presigned) (the key, the current secret, the region and the clock of the
+//! [`verify_presigned`] (the key, the current secret, the region and the clock of the
 //! test), and has the tools of a test: held steps, failures, a stalled body and a record of each request. The record
 //! holds the names of the query and never its values, so a test cannot print a signature by mistake.
 

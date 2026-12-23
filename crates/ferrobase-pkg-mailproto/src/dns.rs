@@ -1,5 +1,5 @@
 //! The DNS lookups of the package (spec 12.6). Each lookup goes through the trait [`Dns`]: production uses
-//! [`HickoryDns`] (`hickory-resolver`, with the system resolvers or `dns.servers`); the tests use [`FakeDns`], a fixed
+//! [`HickoryDns`] (`hickory-resolver`, with the system resolvers or `dns.servers`); the tests use `FakeDns`, a fixed
 //! table (feature `test-support`, plan ruling 33). No test sends a DNS query.
 //!
 //! Each answer holds at most [`MAX_RECORDS`] records, and each lookup of [`HickoryDns`] has the time limit of the

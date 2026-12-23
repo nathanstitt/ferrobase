@@ -1,4 +1,4 @@
-//! The module tree of the npm packages: `<data>/packages/modules/` (ruling 16). **[hard]**
+//! The module tree of the npm packages: `<data>/packages/modules/` (ruling 16). **\[hard\]**
 //!
 //! `modules/<dir>@<version>/node_modules/<name>/` holds a hard link of each regular file of the store entry of a lock
 //! row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the store entry is made

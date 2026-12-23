@@ -176,7 +176,7 @@ impl Default for ThreadHooks {
 
 impl BackendThreads {
     /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
-    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// it as the final stop, within `STOP_LIMIT`. The lock of the data directory is free after it (when the session
     /// holds it no more).
     ///
     /// # Errors
@@ -3024,12 +3024,12 @@ impl DevSession {
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
-    /// [`BackendHooks::fire_stop_limit`]).
+    /// `BackendHooks::fire_stop_limit`).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
         backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
-    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// The end of [`STOP_LIMIT`] from now, or the test hook `BackendHooks::fire_stop_limit`. The future holds no
     /// borrow of the session (see `start_with`).
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
         self.stop_limit.start()

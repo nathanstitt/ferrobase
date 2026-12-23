@@ -322,7 +322,7 @@ pub(crate) struct UniwindRun {
     package: PathBuf,
     /// `extraThemes` of the app's options, in order.
     extra_themes: Vec<String>,
-    /// How [`Self::tailwind`] compiles, and which version `__tailwindDependencies` compiles as.
+    /// How `Self::tailwind` compiles, and which version `__tailwindDependencies` compiles as.
     settings: TailwindSettings,
 }
 
