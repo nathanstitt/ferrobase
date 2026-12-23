@@ -1738,7 +1738,7 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
-- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed: `ferrobase dev --app <app> --data <data>` for a database with the dev mark, else `ferrobase serve --app <app> --data <data>` (only a start of `serve` makes the pre-migration backup). Start it once, stop it, then run the seed again.
 
 There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
 
