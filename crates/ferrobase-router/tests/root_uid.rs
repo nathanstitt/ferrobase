@@ -287,6 +287,19 @@ impl RootHelper {
         dir
     }
 
+    /// Makes `orgs/<slug>/` with `runtime/`, `tmp/` and `data/`, each 0700 of the router's uid, as `OrgFiles::write`
+    /// makes them in production (`orgs/` is 0711), and gives the path of `runtime/`.
+    fn org_dirs(&self, slug: &str) -> PathBuf {
+        self.router_dir("orgs");
+        let org = self.root.join("orgs").join(slug);
+        for dir in [org.clone(), org.join("runtime"), org.join("tmp"), org.join("data")] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            chown(&dir, ROUTER_UID, ROUTER_GID);
+        }
+        org.join("runtime")
+    }
+
     /// Makes the directories of the shard [`SHARD`] and gives them to `slot` (Task 4 does these steps in production);
     /// then spawns the shard on a child connection and waits for its ready line: the connection and the pid.
     async fn shard(&mut self, control: &mut Conn, session: u64, slot: u32) -> (Conn, u32) {
@@ -819,6 +832,25 @@ async fn ru3_a_shard_uid_cannot_read_another_org() {
     child.child.child.kill().await.unwrap();
 }
 
+/// Gives each directory of the tree `dir` (of root) the mode 0755 and each file the bits `go+r` (and `go+x` where the
+/// owner has `x`), with no write bit for the group or others, as `tests/root-cgroup-check.sh` does for its app. The
+/// helper of a root test sets the umask of the test's process to 077 (`helper::serve`), so a copy made after its start
+/// is 0700 and a slot uid cannot reach the app (`data_dir_invalid: … Permission denied`).
+fn readable_by_all(dir: &Path) {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            readable_by_all(&entry.path());
+        } else if kind.is_file() {
+            let mode = entry.metadata().unwrap().mode() & 0o777;
+            let exec = if mode & 0o100 == 0 { 0 } else { 0o011 };
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode((mode & 0o755) | 0o044 | exec)).unwrap();
+        }
+    }
+}
+
 /// RU8 (the root run of the cgroup check; the twin: B18 of `tests/builds.rs`): a real first build through the helper as
 /// root runs with the uid of its slot, writes only inside the `builds/tmp-<n>/` that `makeBuildDir` gave to the slot
 /// (`builds/` is of root, 0711), and its output seals into `builds/<key>/` of root, read-only, with `build.json` at the
@@ -832,10 +864,8 @@ async fn ru8_a_real_build_of_a_slot_uid_writes_only_its_tmp_dir_and_seals() {
     crate::builds::copy_tree(Path::new(crate::builds::FIXTURE), &fixture);
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, fixture.join("app/node_modules")).unwrap();
-    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
-    world.router_dir("orgs/acme/data");
-    world.router_dir("orgs/acme/tmp");
-    let runtime = world.router_dir("orgs/acme/runtime");
+    readable_by_all(&fixture);
+    let runtime = world.org_dirs("acme");
     let env_file = runtime.join("operator.env");
     std::fs::write(&env_file, "FERROBASE_TEST_VALUE=1\n").unwrap();
     std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
