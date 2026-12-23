@@ -1870,7 +1870,9 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, options.watch.package_imports())?));
+    let build = options.watch.build_identity();
+    let entry_code =
+        Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, &build, options.watch.package_imports())?));
     let worklets_version = worklets_version(app)?;
     let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;

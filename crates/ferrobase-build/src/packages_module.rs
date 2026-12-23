@@ -49,7 +49,11 @@ fn json(text: &str) -> String {
 }
 
 /// The source of `ferrobase:packages` (ruling 9). The same inputs give the same text; it holds no absolute path.
-pub(crate) fn packages_module(packages: &[ClientPackage], topics: &BTreeMap<String, Vec<HelpTopic>>) -> String {
+pub(crate) fn packages_module(
+    packages: &[ClientPackage],
+    topics: &BTreeMap<String, Vec<HelpTopic>>,
+    build: &ferrobase_data::BuildIdentity,
+) -> String {
     // Ruling 9: a package with routes, nav, a settings screen or a help topic; a help directory with no topic
     // (`help_empty`) lists nothing.
     let has_topic = |package: &ClientPackage| topics.get(&package.name).is_some_and(|found| !found.is_empty());
@@ -112,7 +116,29 @@ pub(crate) fn packages_module(packages: &[ClientPackage], topics: &BTreeMap<Stri
         code.push_str("  ]),\n");
     }
     code.push_str("}))\nexport function slot(name) {\n  return Object.hasOwn(slots, name) ? slots[name] : []\n}\n");
+    code.push_str(&build_export(build));
     code.push_str("export default packages\n");
+    code
+}
+
+/// The export `build` of `ferrobase:packages` (G85 ruling 8): the build identity, each object frozen, `packages` with a
+/// null prototype as `slots`, so a package name of data (`__proto__`) is an own key.
+fn build_export(build: &ferrobase_data::BuildIdentity) -> String {
+    let or_null = |text: Option<&str>| text.map_or_else(|| "null".to_string(), json);
+    let built_at = build.app.built_at.map_or_else(|| "null".to_string(), |at| at.to_string());
+    let mut code = String::from("export const build = Object.freeze({\n");
+    code.push_str(&format!("  app: Object.freeze({{ commit: {}, builtAt: {built_at} }}),\n", or_null(build.app.commit.as_deref())));
+    code.push_str(&format!("  server: Object.freeze({{ version: {} }}),\n", json(&build.server.version)));
+    code.push_str("  packages: Object.freeze(Object.assign(Object.create(null), {\n");
+    for (name, package) in &build.packages {
+        code.push_str(&format!(
+            "    {}: Object.freeze({{ version: {}, commit: {} }}),\n",
+            json(name),
+            json(&package.version),
+            or_null(package.commit.as_deref())
+        ));
+    }
+    code.push_str("  })),\n})\n");
     code
 }
 
@@ -347,7 +373,7 @@ impl PackagesModules {
     ///
     /// # Errors
     /// The errors of [`read_help_topics`], `check_help_links`, `check_help_tokens` and `check_help_conditions`.
-    pub(crate) fn of(app: &Path, client: &[ClientPackage]) -> Result<Self, BuildError> {
+    pub(crate) fn of(app: &Path, client: &[ClientPackage], build: &ferrobase_data::BuildIdentity) -> Result<Self, BuildError> {
         let mut sorted: Vec<&ClientPackage> = client.iter().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
         let mut topics: BTreeMap<String, Vec<HelpTopic>> = BTreeMap::new();
@@ -395,7 +421,7 @@ impl PackagesModules {
             })
             .collect();
         let ids = PackageIds { packages, help: help.keys().cloned().collect() };
-        Ok(PackagesModules { code: packages_module(client, &topics), schemas: schemas_module(&sorted), help, warnings, ids })
+        Ok(PackagesModules { code: packages_module(client, &topics, build), schemas: schemas_module(&sorted), help, warnings, ids })
     }
 }
 

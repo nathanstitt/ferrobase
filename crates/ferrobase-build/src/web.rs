@@ -1455,7 +1455,7 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Result<Bundled, BuildError> {
     let app = inputs.app;
     // One route table for both runs: it reads the help topics of the packages once, and their warnings join once.
-    let routes = RouteState::of(app, inputs.scan, inputs.client, inputs.watch.package_imports())?;
+    let routes = RouteState::of(app, inputs.scan, inputs.client, inputs.build, inputs.watch.package_imports())?;
     collected.warnings.extend(routes.help_warnings.iter().cloned());
     let bundled = match bundle(inputs, &routes, false, collected).await? {
         Ok(bundled) => bundled,
@@ -1566,6 +1566,8 @@ pub(crate) struct BuildInputs<'a> {
     pub(crate) scan: &'a RouteScan,
     /// The client packages that the scan read, from the watch at the start of the build.
     pub(crate) client: &'a [ClientPackage],
+    /// The build identity, from the watch at the start of the build: one value for `ferrobase:packages` and `build.json`.
+    pub(crate) build: &'a ferrobase_data::BuildIdentity,
     pub(crate) tsconfig: Option<&'a Tsconfig>,
     pub(crate) public: &'a PublicEnv,
     pub(crate) uniwind: Option<&'a Uniwind>,
@@ -1617,14 +1619,20 @@ pub(crate) struct RouteState {
 }
 
 impl RouteState {
-    /// The route table of the routes of `scan`, in the app `app`, for the packages `client`, with the map of the imports
-    /// by npm name `imports`.
+    /// The route table of the routes of `scan`, in the app `app`, for the packages `client` and the build identity
+    /// `build`, with the map of the imports by npm name `imports`.
     ///
     /// # Errors
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
-    pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage], imports: crate::PackageImports) -> Result<Self, BuildError> {
-        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client)?;
+    pub(crate) fn of(
+        app: &Path,
+        scan: &RouteScan,
+        client: &[ClientPackage],
+        build: &ferrobase_data::BuildIdentity,
+        imports: crate::PackageImports,
+    ) -> Result<Self, BuildError> {
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, build)?;
         Ok(Self {
             packages_code: code,
             schemas_code: schemas,
@@ -1984,6 +1992,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let client = watch.client_packages();
+    let build = watch.build_identity();
     // The server build that this build makes itself (its caller gave none) resolves peer entries by the same map.
     let imports = watch.package_imports();
     check_client_packages(app, &client)?;
@@ -2012,6 +2021,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         source_maps,
         scan: &scan,
         client: &client,
+        build: &build,
         tsconfig: tsconfig.as_ref(),
         public: &public,
         uniwind: uniwind.as_ref(),
@@ -2085,6 +2095,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         out,
         ManifestParts {
             options,
+            build: &build,
             public_env: &public_env,
             entry: format!("assets/{entry}"),
             styles: stylesheets.clone(),
@@ -2393,7 +2404,9 @@ mod tests {
         };
         let packages = [notes];
         let scan = crate::routes::scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
-        let state = RouteState::of(app.path(), &scan, &packages, crate::PackageImports::default()).unwrap();
+        let state =
+            RouteState::of(app.path(), &scan, &packages, &ferrobase_data::BuildIdentity::unknown(), crate::PackageImports::default())
+                .unwrap();
         let proxy = |id: &str| format!("{id}{}", rolldown_common::LAZY_PROXY_QUERY);
 
         let shell = app.path().join("app/index.tsx").display().to_string();

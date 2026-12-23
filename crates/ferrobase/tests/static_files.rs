@@ -534,7 +534,7 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = ferrobase_testlog::private_tempdir();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    for value in [5, 1] {
+    for value in [6, 1] {
         let version = prebuilt_copy();
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);

@@ -63,9 +63,9 @@ pub const PIPELINE_VERSION: u32 = 4;
 
 /// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
 /// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8); version
-/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c). A build
-/// of format 1, 2 or 3 is refused.
-pub const FORMAT_VERSION: u32 = 4;
+/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c); version
+/// 5: `build.json` holds the build identity (`build`, G85). A build of format 1, 2, 3 or 4 is refused.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
 /// of `files` is under it.
@@ -360,6 +360,9 @@ impl ServerFiles {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildManifest {
+    /// The build identity (G85): the commit and build time of the app, the version and commit of each package, and the
+    /// version of the server binary. Both ids cover it.
+    pub build: ferrobase_data::BuildIdentity,
     /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
     /// A hash of the client files, the public env and the schema version, with no part of the server bundle: a change of
@@ -433,7 +436,7 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
 /// Starts a hash with everything that the client part of a build depends on: the pipeline, the options, the public env,
 /// the schema version and the client files. The two ids of a build start with it, under their own tag.
 fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> Sha256 {
-    let ManifestParts { options, public_env, react_compiler, schema_version, .. } = *parts;
+    let ManifestParts { options, build, public_env, react_compiler, schema_version, .. } = *parts;
     let mut hasher = Sha256::new();
     put(&mut hasher, tag);
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -462,6 +465,10 @@ fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, 
         }
         None => put(&mut hasher, "no schema version"),
     }
+    // The identity is in the files only where code imports `ferrobase:packages`; as a field of its own, both ids name it
+    // also when the bundler shook it out, so `build.json` never differs under one id.
+    put(&mut hasher, "build identity");
+    put(&mut hasher, &build.to_json());
     put(&mut hasher, &files.len().to_string());
     for (path, entry) in files {
         put(&mut hasher, path);
@@ -499,6 +506,8 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
 /// What `write_manifest` needs from the build besides the files.
 pub(crate) struct ManifestParts<'a> {
     pub(crate) options: &'a BuildOptions,
+    /// The build identity that the client code was built with (`BuildInputs::build`).
+    pub(crate) build: &'a ferrobase_data::BuildIdentity,
     pub(crate) public_env: &'a [(String, String)],
     pub(crate) entry: String,
     pub(crate) styles: Vec<String>,
@@ -516,6 +525,7 @@ pub(crate) struct ManifestParts<'a> {
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
     let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
+        build: parts.build.clone(),
         build_id: build_id(&parts, &files, &server),
         client_build_id: client_build_id(&parts, &files),
         entry: parts.entry,
