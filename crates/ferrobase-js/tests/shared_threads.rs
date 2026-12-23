@@ -204,7 +204,8 @@ const ALLOC: &str = "routes.get('/alloc', () => { const held = new Uint8Array(30
                      return new Response(String(held.length)) }, { public: true })";
 
 /// A raised route call has the heap limit of its route memory: 30 MiB fit in a route of 48 MiB, and not in a route of
-/// a package with no `routeMemoryMb` (16 MiB), which runs out of memory.
+/// a package with no `routeMemoryMb` (16 MiB), which runs out of memory: the answer is 500 `server_error`, and the
+/// span of the call has the outcome `out_of_memory` (the span of the raised call has `ok`).
 #[test]
 fn a_raised_call_has_its_heap_limit() {
     let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, ALLOC);
@@ -215,4 +216,15 @@ fn a_raised_call_has_its_heap_limit() {
         ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "server_error")),
         ferrobase_js::RouteResponse::Head { status, .. } => panic!("30 MiB in a route of 16 MiB must run out of memory; it gave {status}"),
     }
+    let captured = routes.events.captured();
+    let outcome_of = |package: &str| -> Vec<String> {
+        captured
+            .spans_named("ferrobase.route")
+            .into_iter()
+            .filter(|span| span.fields.get("package").map(String::as_str) == Some(package))
+            .map(|span| span.fields.get("outcome").cloned().unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(outcome_of("crm"), ["out_of_memory"], "the span of the route call of 16 MiB");
+    assert_eq!(outcome_of("notes"), ["ok"], "the span of the route call of 48 MiB");
 }

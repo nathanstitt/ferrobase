@@ -861,10 +861,12 @@ pub const HOUR: Duration = Duration::from_secs(3600);
 /// A pool for the tests of the memory of a call (ruling 16 of user-sql-read): one shared thread of `places` places of
 /// 16 MiB, a held timer and no idle runtime. Each package has the route memory that the test gives (its
 /// `routeMemoryMb`), the route `GET /big/:gate`, which waits at its gate, and the job `hold`, which waits at the gate
-/// `job`; a body of the test follows in the entry of each package.
+/// `job`; a body of the test follows in the entry of each package. The log of the pool and of its calls goes to
+/// `events`.
 pub struct RoutePool {
     pub pool: Arc<Pool>,
     pub runtime: tokio::runtime::Runtime,
+    pub events: Events,
 }
 
 impl RoutePool {
@@ -902,9 +904,11 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
                 .filter_map(|(name, (_, memory))| memory.map(|memory| (name.clone(), memory)))
                 .collect(),
         };
+        let events = collect_events();
         let pool = Pool::start_with_timer(bundle, Arc::new(pool_schema()), settings, TestTimer::held())
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
-        RoutePool { pool, runtime: tokio_runtime() }
+        let runtime = tokio_runtime_with(&events);
+        RoutePool { pool, runtime, events }
     }
 
     /// The route call `GET path` of the package `package` as a task. It waits for its place with no bound (a held
