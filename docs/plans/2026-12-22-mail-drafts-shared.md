@@ -35,7 +35,8 @@ the README, and the text of the later mail plans (`docs/plans/2026-12-18-mail-4.
 5. Duplicate check (`store/deliver.rs`): a draft copy is a duplicate only of a draft of the same mailbox (any author);
    a copy that is not a draft only of a row that is not a draft.
 6. A new draft still needs `sent_by` (`author_of` / `StoreError::Draft` stays as the "who wrote it" check). When the
-   author's user row is deleted, `sent_by` goes null and the draft stays, shared.
+   author is deleted (core spec 6a), the user row stays and `sent_by` keeps its id; when a seed purges the user row,
+   `sent_by` goes null. In both cases the draft stays, shared.
 7. IMAP is not built yet (mail-7). The Drafts UID map becomes one per mailbox: the map key is the Drafts folder id, as
    for each real folder. Change the migration comment, spec 18.3/18.4 and rulings 24-25, and the mail-7 plan text
    (remove the F7 "Drafts step filters user = U" carry; add test "IMAP Drafts lists every draft of the mailbox for each
@@ -90,7 +91,8 @@ Do design items 1, 2, 3, 5, 6. Tests (red first):
 - D4 a writer cannot move a draft out of Drafts; a writer cannot move a non-draft into Drafts; a folder of another
   mailbox is refused (keep or adapt the existing tests).
 - D5 duplicate: a draft stored by another author with the same Message-ID and bytes in the same mailbox is a duplicate.
-- D6 the author's user row is deleted: the draft's message and state row stay and a writer still reads them.
+- D6 the author's user row is purged (`sent_by` null), and D6b the author is deleted (`sent_by` kept): in both, the
+  draft's message and state row stay and a writer still reads them.
 - D7 invariant: after storing an `in`, an `out` and a `draft` copy (and running the seed), every state row has
   `thread IS NULL` exactly when its message has `direction = 'draft'` (compare sets of ids).
 - Tests `a_draft_and_a_guest_member_read_nothing` (`tests/http.rs`, `mailproto_reads.rs`) and
