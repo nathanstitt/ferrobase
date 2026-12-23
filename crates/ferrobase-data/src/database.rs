@@ -2603,6 +2603,9 @@ fn call_hook(
             let thrown = error.thrown();
             let error = write_error(error, deadline.limits(), &collection);
             match (&error, thrown) {
+                // A fatal `hook_timeout` of a nested request was logged where it was found (one event for one stop);
+                // the call fails with it below.
+                (WriteError::HookTimeout { .. }, _) if matches!(w.batch.fatal, Some(WriteError::HookTimeout { .. })) => {}
                 (WriteError::HookTimeout { limit }, _) => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
                 }

@@ -1009,3 +1009,80 @@ fn the_end_of_db_transaction_stops_a_find_with_an_expand_that_runs() {
     let reply = tx.request(find);
     assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-expand");
 }
+
+/// What the statement trace of the writer thread of `the_end_of_db_transaction_stops_the_expand_statement_that_runs`
+/// does: when `armed` is set, it keeps the text of each statement that starts, and at the first statement on `authors`
+/// it moves `timer` past the end of `db.transaction`.
+struct ExpandMove {
+    timer: Arc<TestTimer>,
+    armed: Arc<AtomicBool>,
+    started: Arc<Mutex<Vec<String>>>,
+}
+
+thread_local! {
+    static EXPAND_MOVE: std::cell::RefCell<Option<ExpandMove>> = const { std::cell::RefCell::new(None) };
+}
+
+fn move_at_the_expand(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else { return };
+    EXPAND_MOVE.with(|slot| {
+        let slot = slot.borrow();
+        let Some(mover) = slot.as_ref().filter(|mover| mover.armed.load(Ordering::SeqCst)) else { return };
+        mover.started.lock().unwrap().push(sql.to_string());
+        if sql.contains("authors") {
+            mover.armed.store(false, Ordering::SeqCst);
+            mover.timer.advance(Duration::from_secs(3601));
+        }
+    });
+}
+
+/// The end of `db.transaction` stops the expand statement of a find (G93): the timer passes the end when the expand
+/// statement starts, after the find statement ended. 1,000 notes, each with its own author: the read of the 1,000
+/// authors runs many more SQLite instructions than one step of the progress handler (1,000).
+#[test]
+fn the_end_of_db_transaction_stops_the_expand_statement_that_runs() {
+    let timer = Arc::new(TestTimer::default());
+    let fx = open_options(Options { hook_limits: long_limits(), hook_timer: timer.clone(), ..Options::default() });
+    fx.db.write_as(&Authority::Full, (0..1000).map(|index| author(&format!("a{index}"))).collect()).unwrap();
+    let notes = (0..1000)
+        .map(|index| Op::Insert {
+            collection: name("notes"),
+            row: row(&[
+                ("id", text(&test_id(&format!("n{index}")))),
+                ("title", text("many")),
+                ("author", text(&test_id(&format!("a{index}")))),
+            ]),
+        })
+        .collect();
+    fx.db.write_as(&Authority::Full, notes).unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mover = ExpandMove { timer, armed: armed.clone(), started: started.clone() };
+    fx.db
+        .with_writer(move |conn| {
+            EXPAND_MOVE.with(|slot| *slot.borrow_mut() = Some(mover));
+            conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(move_at_the_expand));
+        })
+        .unwrap();
+    let before = state(&fx);
+    let tx = begin(&fx, "stopped-expand-statement");
+    written(tx.request(full_write(vec![author("a")])));
+    armed.store(true, Ordering::SeqCst);
+    let expand = schema().expand_plan(&name("notes"), &["author".to_string()]).unwrap();
+    let find = TxRequest::Find {
+        authority: Authority::Full,
+        collection: name("notes"),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        expand: Some(expand),
+    };
+    let reply = tx.request(find);
+    let started = started.lock().unwrap().clone();
+    assert!(!armed.load(Ordering::SeqCst), "the expand statement started: {started:?}");
+    assert!(
+        started.first().is_some_and(|sql| sql.contains("notes") && !sql.contains("authors")),
+        "the find statement ran first: {started:?}"
+    );
+    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-expand-statement");
+}

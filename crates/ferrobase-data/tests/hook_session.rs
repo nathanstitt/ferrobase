@@ -16,7 +16,7 @@ use std::{
 use ferrobase_data::{
     AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput,
     HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName,
-    RequestFault, Row, Schema, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
+    RequestFault, Row, Schema, TimeoutKind, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
@@ -1202,23 +1202,20 @@ fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
     assert_writer_serves(&fx, "next");
 }
 
-/// The worst path after a stop (G93): a nested write of a hook is stopped in its statement, which can make SQLite roll
-/// back the whole transaction of the batch. After it the hook asks for one more write, and then its op writes its own
-/// row. No statement after the stop may run outside a transaction and commit by itself: the later write of the hook
-/// runs nothing, the op of the hook fails, and the batch leaves nothing.
-#[test]
-fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
-    let timer = Arc::new(TestTimer::default());
-    let mover = timer.clone();
-    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
-        if matches!(request, TxRequest::Write { ops, .. } if ops.iter().any(|op| matches!(op, Op::Delete { .. }))) {
-            mover.advance_wall(Duration::from_secs(3601));
-        }
-        None
-    });
-    let fx = open_options(Options { hook_timer: timer, request_fault: Some(fault), ..Options::default() });
-    // The delete of the author sets `author` to null on 2,000 notes in one statement: many more SQLite instructions than
-    // one step of the progress handler (1,000).
+/// The message of the event of a statement that the end of its time stopped (`dispatch_in_time`), not of a request that
+/// came after the end (`past_end`).
+const STATEMENT_STOPPED: &str = "a statement of server code ran past the end of its time; it is stopped and its transaction fails";
+
+/// A note hook whose nested write deletes the author `ann` of 2,000 notes. The `before` hook of the delete moves the wall
+/// clock past the wall end of hooks, after the check of the end before the op: the end comes while the delete statement
+/// sets `author` to null on the 2,000 notes (many more SQLite instructions than one step of the progress handler,
+/// 1,000). After the stop the note hook asks for one more write (the author `bob`), keeps the two replies, and then
+/// ends with `end`. Gives the state before the write, the result of the write, and the two replies.
+fn stopped_nested_write(
+    request_id: &str,
+    end: fn(&HookCall) -> Result<HookReply, HookError>,
+) -> (Fx, State, Result<Written, WriteError>, Vec<TxReply>) {
+    let (fx, timer) = open_timed(HookLimits::default());
     fx.db.write_as(&Authority::Full, vec![author("ann")]).unwrap();
     let notes = (0..2000)
         .map(|index| Op::Insert {
@@ -1230,7 +1227,7 @@ fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
     let start = state(&fx);
     let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
     let slot = replies.clone();
-    let hook = script(move |call, tx, session, _| {
+    let note_hook = script(move |call, tx, session, _| {
         let delete = TxRequest::Write {
             authority: Authority::Full,
             ops: vec![Op::Delete { collection: name("authors"), id: test_id("ann").into() }],
@@ -1238,16 +1235,49 @@ fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
         let stopped = tx.serve(delete, session);
         let later = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("bob")] }, session);
         slot.lock().unwrap().extend([stopped, later]);
-        Ok(HookReply::Record(record_of(call).unwrap()))
+        end(call)
     });
-    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
-    let error = write(&fx, vec![note("x", "x")], session).unwrap_err();
-    assert_eq!(seen.count(), 1);
+    let mover = timer.clone();
+    let delete_hook = script(move |_, _, _, _| {
+        mover.advance_wall(Duration::from_secs(3601));
+        Ok(HookReply::Done)
+    });
+    let table = before(&[("notes", Operation::Create, &[0]), ("authors", Operation::Delete, &[1])]);
+    let (session, seen) = Scripted::boxed(table, vec![note_hook, delete_hook]);
+    let result = fx.db.write_keyed_with(&as_alice(), origin(request_id), None, vec![note("x", "x")], Some(session));
+    assert_eq!(seen.count(), 2, "the note hook and the delete hook");
     let replies = replies.lock().unwrap().clone();
+    (fx, start, result, replies)
+}
+
+/// The worst path after a stop (G93): a nested write of a hook is stopped in its statement, which can make SQLite roll
+/// back the whole transaction of the batch. After it the hook asks for one more write, and then its op writes its own
+/// row. No statement after the stop may run outside a transaction and commit by itself: the later write of the hook
+/// runs nothing, the op of the hook fails, and the batch leaves nothing.
+#[test]
+fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
+    let (fx, start, result, replies) = stopped_nested_write("stopped-nested", |call| Ok(HookReply::Record(record_of(call).unwrap())));
+    let logged = limit_events("stopped-nested", "hook_timeout");
+    assert_eq!(logged.len(), 1, "one event for the one stop: {logged:?}");
+    assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED), "the delete statement is stopped");
     let timed_out = |reply: &TxReply| matches!(reply, TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. }) if reason == "hook_wall");
     assert!(replies.len() == 2 && replies.iter().all(timed_out), "the nested write is stopped and the later one runs nothing: {replies:?}");
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
     assert_eq!(state(&fx), start, "no note x, no author bob, and ann with her 2,000 notes as they were");
+    assert_writer_serves(&fx, "next");
+}
+
+/// A hook whose call ends at the wall end of hooks after its nested write was stopped there: the engine gives
+/// `HookError::Timeout(Wall)` for it. One stop is one `hook_timeout` event, not one of the stop and one of the call.
+#[test]
+fn a_hook_that_times_out_after_a_stopped_nested_write_logs_the_stop_once() {
+    let (fx, start, result, replies) = stopped_nested_write("stopped-twice", |_| Err(HookError::Timeout(TimeoutKind::Wall)));
+    let logged = limit_events("stopped-twice", "hook_timeout");
+    assert_eq!(logged.len(), 1, "one event for the one stop: {logged:?}");
+    assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED));
+    assert_eq!(replies.len(), 2);
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "next");
 }
 
