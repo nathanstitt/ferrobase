@@ -437,6 +437,26 @@ pub(crate) enum EntryRefusal {
     Outside(String),
 }
 
+/// The identity of a real file: its device and inode on unix, so a file by two names (a link, a hard link, or one
+/// directory by two names on a file system that folds case) is one file whatever `realpath` gives (M1 of the review of
+/// Task 2 of plan package-mounts). Other targets compare the canonical path.
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = PathBuf;
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    path.canonicalize()
+}
+
 impl RouteMounts {
     /// The mounts of the package route files in `routes`.
     ///
@@ -478,13 +498,14 @@ impl RouteMounts {
                 );
             }
         }
-        // Fail closed (M2 of the review of Task 1 of plan package-mounts): a file that is in two mounts by its real path (a
-        // directory that is a link to the other, or one directory by two names on a file system that folds case) would be
-        // checked against only one of them. A file that cannot be made canonical now is refused by `check` at its import.
-        let mut real: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        // Fail closed (M2 of the review of Task 1 of plan package-mounts): a file that is in two mounts as one real file (a
+        // directory that is a link to the other, a hard link, or one directory by two names on a file system that folds
+        // case) would be checked against only one of them. A file that cannot be read now is refused by `check` at its
+        // import.
+        let mut real: BTreeMap<FileIdentity, &str> = BTreeMap::new();
         for file in files.keys() {
-            let Ok(canonical) = route_source(app, &outside, Path::new(file)).canonicalize() else { continue };
-            if let Some(first) = real.insert(canonical, file) {
+            let Ok(identity) = file_identity(&route_source(app, &outside, Path::new(file))) else { continue };
+            if let Some(first) = real.insert(identity, file) {
                 return Err(BuildError::InvalidRouteFile {
                     file: file.clone(),
                     reason: format!(
@@ -1789,6 +1810,34 @@ mod tests {
         let packages = [notes_with_public(app.path())];
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
         RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap();
+    }
+
+    /// M1 of the review of Task 2: the real file is compared by its device and inode, not by its canonical path. A hard
+    /// link has two canonical paths but is one file; so is one directory by two names on a file system that folds case
+    /// (that row runs only where the file system of the tempdir folds case).
+    #[test]
+    fn one_file_by_two_names_is_in_one_mount() {
+        let app = app_with(&["packages/notes/routes/x.tsx"]);
+        std::fs::create_dir_all(app.path().join("packages/notes/public")).unwrap();
+        std::fs::hard_link(app.path().join("packages/notes/routes/x.tsx"), app.path().join("packages/notes/public/x.tsx")).unwrap();
+        with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
+        let packages = [ClientPackage { public_routes: Some("public".into()), ..package(app.path(), "notes", Some("routes")) }];
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::InvalidRouteFile { file, reason }
+                if file == "packages/notes/routes/x.tsx" && reason.contains("packages/notes/public/x.tsx")),
+            "{error:?}"
+        );
+        // Case: `Routes` is `routes` where the file system folds case.
+        let app = app_with(&["packages/notes/routes/x.tsx"]);
+        if app.path().join("packages/notes/Routes").exists() {
+            with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
+            let packages = [ClientPackage { public_routes: Some("Routes".into()), ..package(app.path(), "notes", Some("routes")) }];
+            let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+            let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
+            assert_eq!(error.code(), "invalid_route_file", "{error:?}");
+        }
     }
 
     /// The mounts of the routes of `app` for the packages `packages`.

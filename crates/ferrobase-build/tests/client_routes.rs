@@ -147,8 +147,16 @@ async fn native_build(app: &Path, packages: Vec<ClientPackage>, dir: &Path) -> R
 }
 
 async fn native_bundle(app: &Path, packages: Vec<ClientPackage>) -> Result<String, BuildError> {
+    native_bundle_on(Platform::Ios, app, packages).await
+}
+
+/// The plain JavaScript of the native build of `app` for `platform`, or its error.
+async fn native_bundle_on(platform: Platform, app: &Path, packages: Vec<ClientPackage>) -> Result<String, BuildError> {
     let out = ferrobase_testlog::private_tempdir();
-    native_build(app, packages, &out.path().join("native")).await
+    let dir = out.path().join("native");
+    let options = NativeOptions { platform, ..native_options(CompileWatch::default().with_client_packages(packages)) };
+    build_native(app, &dir, &options).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
 }
 
 /// A good build of `app` with no package into `dir` (so the output is not empty), then the refused build with `packages`
@@ -567,15 +575,30 @@ fn mounted_notes(app: &Path) -> ClientPackage {
 }
 
 /// A build of a mount test: the text of its route table (the entry, or the native bundle), and the text of the module of
-/// each layout of [`MOUNT_LAYOUTS`] that the build has, by its key (the whole bundle of a native build).
+/// each layout of [`MOUNT_LAYOUTS`] that the build has, by its key.
 struct MountBuild {
     table: String,
     layouts: BTreeMap<String, String>,
 }
 
-async fn mount_build(mode: Mode, app: &Path, packages: Vec<ClientPackage>) -> MountBuild {
+/// The modules of the layouts of [`MOUNT_LAYOUTS`] in the native bundle `bundle`, by the key that its route table maps to
+/// each (M3 of the review of Task 2): the table entry `"/<key>": () => … (init_x(), x_exports)` names the module, whose
+/// text runs from `var x_exports =` to `var init_x =`. A key that the table does not have is left out.
+fn native_layouts(bundle: &str) -> BTreeMap<String, String> {
+    let module = |key: &str| -> Option<String> {
+        let line = bundle.lines().find(|line| line.trim_start().starts_with(&format!("\"/{key}\":")))?;
+        let call = &line[line.rfind("(init_")? + 1..];
+        let (init, rest) = call.split_once("(),")?;
+        let exports = rest.trim_start().split(')').next()?;
+        let start = bundle.find(&format!("var {exports} ="))?;
+        let end = start + bundle[start..].find(&format!("var {init} ="))?;
+        Some(bundle[start..end].to_string())
+    };
+    MOUNT_LAYOUTS.iter().filter_map(|(key, _)| Some(((*key).to_string(), module(key)?))).collect()
+}
+
+async fn mount_build(mode: Mode, platform: Platform, app: &Path, packages: Vec<ClientPackage>) -> MountBuild {
     let watch = CompileWatch::default().with_client_packages(packages.clone());
-    let every_layout = |text: &str| MOUNT_LAYOUTS.iter().map(|(key, _)| ((*key).to_string(), text.to_string())).collect();
     match mode {
         Mode::Web => {
             let out = ferrobase_testlog::private_tempdir();
@@ -596,8 +619,8 @@ async fn mount_build(mode: Mode, app: &Path, packages: Vec<ClientPackage>) -> Mo
             MountBuild { table, layouts }
         }
         Mode::Native => {
-            let bundle = native_bundle(app, packages).await.unwrap_or_else(|error| panic!("native: {error:#}"));
-            MountBuild { layouts: every_layout(&bundle), table: bundle }
+            let bundle = native_bundle_on(platform, app, packages).await.unwrap_or_else(|error| panic!("native {platform}: {error:#}"));
+            MountBuild { layouts: native_layouts(&bundle), table: bundle }
         }
         Mode::DevWeb => {
             let (dev, first) = DevWeb::start(app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
@@ -618,11 +641,11 @@ async fn mount_build(mode: Mode, app: &Path, packages: Vec<ClientPackage>) -> Mo
             MountBuild { table, layouts }
         }
         Mode::DevNative => {
-            let (dev, first) = DevNative::start(app, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
-            let table = first.build.as_ref().unwrap_or_else(|errors| panic!("dev native: {errors:#?}")).chunk.to_string();
-            let text = dev.bundle().await.unwrap().build_text.to_string();
+            let (dev, first) = DevNative::start(app, ferrobase_build::NativeDevOptions { watch, ..options(platform) }).await.unwrap();
+            // The first chunk holds the route table and the modules.
+            let table = first.build.as_ref().unwrap_or_else(|errors| panic!("dev native {platform}: {errors:#?}")).chunk.to_string();
             dev.close().await.unwrap();
-            MountBuild { table, layouts: every_layout(&text) }
+            MountBuild { layouts: native_layouts(&table), table }
         }
     }
 }
@@ -648,14 +671,19 @@ fn chain(keys: &BTreeSet<String>, page: &str) -> Vec<String> {
 /// shell, on each platform and in dev.
 #[tokio::test]
 async fn a_package_mounts_below_the_app_dir() {
-    for mode in WITH_DEV {
+    // Each mode, and the native modes for Android too (M4 of the review of Task 2).
+    let cases = WITH_DEV
+        .map(|mode| (mode, Platform::Ios))
+        .into_iter()
+        .chain([(Mode::Native, Platform::Android), (Mode::DevNative, Platform::Android)]);
+    for (mode, platform) in cases {
         let app = mounted_app(mode, true);
-        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let built = mount_build(mode, platform, &app.root, vec![mounted_notes(&app.root)]).await;
         let keys = table_keys(&built.table);
         for key in ["app/a/(app)/notes/x.tsx", "app/p/notes/share/[id].tsx"] {
-            assert!(keys.contains(key), "{mode:?}: no key {key} in {keys:?}");
+            assert!(keys.contains(key), "{mode:?} {platform}: no key {key} in {keys:?}");
         }
-        assert!(!keys.iter().any(|key| key.starts_with("app/notes/")), "{mode:?}: the old mount is in {keys:?}");
+        assert!(!keys.iter().any(|key| key.starts_with("app/notes/")), "{mode:?} {platform}: the old mount is in {keys:?}");
     }
 }
 
@@ -666,7 +694,7 @@ async fn the_app_layouts_wrap_a_package_page() {
     let app_chain = ["app/_layout.tsx", "app/a/_layout.tsx", "app/a/(app)/_layout.tsx"].map(String::from);
     for mode in WITH_DEV {
         let app = mounted_app(mode, true);
-        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let built = mount_build(mode, Platform::Ios, &app.root, vec![mounted_notes(&app.root)]).await;
         let keys = table_keys(&built.table);
         for page in ["app/a/(app)/notes/x.tsx", "app/a/(app)/home.tsx", "app/p/notes/share/[id].tsx"] {
             assert!(keys.contains(page), "{mode:?}: no page {page} in {keys:?}");
@@ -677,11 +705,15 @@ async fn the_app_layouts_wrap_a_package_page() {
         for (layout, marker) in MOUNT_LAYOUTS {
             let text = built.layouts.get(layout).unwrap_or_else(|| panic!("{mode:?}: no module of {layout}"));
             assert!(text.contains(marker), "{mode:?}: the module of {layout} has no {marker}");
+            // The text is the module of that layout only, not the whole bundle.
+            for (other, other_marker) in MOUNT_LAYOUTS.iter().filter(|(other, _)| *other != layout) {
+                assert!(!text.contains(other_marker), "{mode:?}: the module of {layout} has {other_marker} of {other}");
+            }
         }
 
         // With no `app/p/_layout.tsx`, the root layout alone wraps the public page.
         let app = mounted_app(mode, false);
-        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let built = mount_build(mode, Platform::Ios, &app.root, vec![mounted_notes(&app.root)]).await;
         let keys = table_keys(&built.table);
         assert!(keys.contains("app/p/notes/share/[id].tsx"), "{mode:?}: no public page in {keys:?}");
         assert_eq!(chain(&keys, "app/p/notes/share/[id].tsx"), ["app/_layout.tsx"], "{mode:?}: {keys:?}");
