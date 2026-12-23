@@ -1417,7 +1417,38 @@ fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages, imports: &fer
     layout.set_links(app)?;
     layout.client = client_dirs_of(client, imports);
     layout.companions = companion_roots(app, client);
+    layout.fallback_targets = fallback_targets_of(app, imports);
     Ok(layout)
+}
+
+/// The targets of each key with more than one target (`Layout::fallback_targets`): of the `exports` of each package of
+/// `imports`, relative to its directory, and of the tsconfig `paths` of `app` (canonical), relative to the app.
+fn fallback_targets_of(app: &Path, imports: &ferrobase_build::PackageImports) -> Vec<(PathBuf, String)> {
+    let mut targets: Vec<(PathBuf, String)> = imports
+        .packages()
+        .iter()
+        .flat_map(|package| {
+            let several = package.exports.entries.iter().filter(|(_, targets)| targets.len() > 1);
+            several.flat_map(move |(_, targets)| targets.iter().map(move |target| (package.dir.clone(), target.clone())))
+        })
+        .collect();
+    let paths = match ferrobase_build::app_tsconfig_paths(app) {
+        Ok(paths) => paths,
+        Err(error) => {
+            // The builds read the same tsconfig and report the error; a tsconfig change is a Server and a Config path.
+            tracing::debug!(error = %printable(&error.to_string()), "the tsconfig paths are not read for the classes");
+            Vec::new()
+        }
+    };
+    for (_, several) in paths.into_iter().filter(|(_, targets)| targets.len() > 1) {
+        for target in several {
+            // A target outside the app is refused at the load of the tsconfig.
+            if let Ok(relative) = target.strip_prefix(app) {
+                targets.push((app.to_path_buf(), relative.to_string_lossy().replace('\\', "/")));
+            }
+        }
+    }
+    targets
 }
 
 /// The client directories of each package of `client` (ruling 16), with the targets of its `exports` in `imports`
@@ -2694,6 +2725,7 @@ impl DevSession {
         };
         self.layout.server_read.clone_from(&new.read);
         self.layout.backend_failed = false;
+        self.layout.fallback_targets = fallback_targets_of(&self.layout.app, &new.app.package_imports());
         let entries = crate::backend::server_entries_of(&new.app);
         if entries != self.watch.server_entries() {
             self.watch.set_server_entries(entries);

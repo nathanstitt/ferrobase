@@ -1348,3 +1348,42 @@ async fn a_new_file_of_the_export_of_a_peer_with_no_client_part_restarts_the_bac
     ];
     a_create_that_changes_a_server_resolution(&added, "/api/uses/resolution", "packages/pure/shared/y.ts", &[]).await;
 }
+
+/// Final review M1: an `exports` array whose first target is absent (`["./shared/a.ts", "./shared/b.ts"]`, only `b.ts`
+/// exists). A Create of `a.ts` changes the file of the import, as the build tries each target in turn. The control: a new
+/// file in the same directory that no target names.
+#[tokio::test]
+async fn a_new_first_target_of_an_exports_array_restarts_the_backend() {
+    let pure_server =
+        "import { routes } from 'ferrobase:server'\nroutes.get('/ping', async () => new Response('pong'), { public: true })\n";
+    let uses_server = resolution_route("@t/pure/shared/y", "/resolution");
+    let added = [
+        (
+            "packages/pure/manifest.ts",
+            "export default { name: 'pure', version: '1.0.0', description: 'Test package pure', peerVersions: { ferrobase: '*' } }\n",
+        ),
+        ("packages/pure/package.json", r#"{"name": "@t/pure", "exports": {"./shared/y": ["./shared/a.ts", "./shared/b.ts"]}}"#),
+        ("packages/pure/server/index.ts", pure_server),
+        ("packages/pure/shared/b.ts", FROM_DIRECTORY),
+        (
+            "packages/uses/manifest.ts",
+            "export default { name: 'uses', version: '1.0.0', description: 'Test package uses', peerVersions: { ferrobase: '*', pure: '*' } }\n",
+        ),
+        ("packages/uses/server/index.ts", uses_server.as_str()),
+    ];
+    let controls = ["packages/pure/shared/c.ts"];
+    a_create_that_changes_a_server_resolution(&added, "/api/uses/resolution", "packages/pure/shared/a.ts", &controls).await;
+}
+
+/// The same for a tsconfig `paths` array of the app whose first target is absent.
+#[tokio::test]
+async fn a_new_first_target_of_a_tsconfig_paths_array_restarts_the_backend() {
+    let tsconfig = std::fs::read_to_string(example().join("tsconfig.json")).unwrap().replace(
+        "\"~/*\": [\"./*\"],",
+        "\"~/*\": [\"./*\"], \"@res\": [\"./packages/notes/lib/res-a.ts\", \"./packages/notes/lib/res-b.ts\"],",
+    );
+    let server = example_with(SERVER, &resolution_route("@res", "/resolution"));
+    let added = [("tsconfig.json", tsconfig.as_str()), ("packages/notes/lib/res-b.ts", FROM_DIRECTORY), (SERVER, server.as_str())];
+    let controls = ["packages/notes/lib/res-c.ts"];
+    a_create_that_changes_a_server_resolution(&added, "/api/notes/resolution", "packages/notes/lib/res-a.ts", &controls).await;
+}

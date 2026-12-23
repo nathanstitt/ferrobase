@@ -72,6 +72,11 @@ pub struct Layout {
     /// The last load of the backend failed. A Create under `packages/` or beside a file of `server_read` is then
     /// `server` too: it can be the file that an import by a package name or an alias did not find.
     pub backend_failed: bool,
+    /// Each target of a key with more than one target: an `exports` key of a package of the map (an array, or conditions)
+    /// and a tsconfig `paths` key of the app. Each is a directory (canonical) and the target relative to it. The builds
+    /// try the targets in turn and take the first file that exists, so a new file of an earlier target changes the file of
+    /// the import (final review M1 of plan package-imports).
+    pub fallback_targets: Vec<(PathBuf, String)>,
 }
 
 /// The work that a change asks for (spec 7). A path can be in more than one class.
@@ -346,6 +351,9 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // Also while the last load passed, a new file can change the file of an import that it resolved (Task 10a of plan
     // package-imports).
     let new_resolution = change.kind == ChangeKind::Create && changes_a_resolution(&layout.server_read, &change.path);
+    // A new file of a target of a key with more than one target can come before the file that the builds took: the
+    // server and the client builds resolve again (a full build).
+    let new_fallback = change.kind == ChangeKind::Create && is_fallback_target(&layout.fallback_targets, &change.path);
     // The mail templates of the app (plan 1e-3, fact B9): a file that changed is in `server_read`; a file that comes or
     // goes is not there yet (or no more), and it changes the templates that the backend loads.
     let mail = top == "mail";
@@ -358,7 +366,8 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
         || (resolves && (parts.len() == 1 || package))
         || server_read
         || fix_of_failed_load
-        || new_resolution;
+        || new_resolution
+        || new_fallback;
     // The web build never reads a config file of the root, the server code (its guard refuses an import of it) or a
     // migration. A public file can be a module that web code imports: the engine ignores a path that is no module of
     // its graph.
@@ -369,7 +378,15 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let client =
         if package && parts.len() >= 3 { client_effect(layout, parts[1], &parts[2..], change.kind) } else { ClientEffect::default() };
     let style = (web && scanned && !client.help_only) || style_read;
-    Classes { config, routes: routes || client.routes, public, server, web, style }
+    Classes { config, routes: routes || client.routes || new_fallback, public, server, web, style }
+}
+
+/// Whether `path` can be the file of a target of `targets` (see [`Layout::fallback_targets`]), by the rule of
+/// [`export_matches`]: the path below the directory of the target, as the file system compares names.
+fn is_fallback_target(targets: &[(PathBuf, String)], path: &Path) -> bool {
+    targets.iter().any(|(dir, target)| {
+        strip_fs_prefix(path, dir).is_some_and(|rest| export_matches(&rest.iter().map(|part| fold(part)).collect::<Vec<_>>().join("/"), target))
+    })
 }
 
 /// Whether a new file at `path` can change the file of an import that the server build resolved to a file of `read`
@@ -465,6 +482,7 @@ mod tests {
             style_read: ["/w/app/lib/part.css"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         }
     }
 
@@ -656,6 +674,7 @@ mod tests {
             style_read: ["/w/app/public/bg.png", "/w/app/.fonts/a.woff2"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages", "/w/app/shared/notes"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         };
         let rows: &[(&str, ChangeKind, &str)] = &[
             // Production's route walk reads dot directories and dot files under `app/` (`routes.rs`).
@@ -714,6 +733,7 @@ mod tests {
             style_read: ["/w/app/public/bg.png"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         }
     }
 
