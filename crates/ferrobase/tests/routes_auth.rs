@@ -709,6 +709,23 @@ async fn ctx_client_of_a_route_is_the_peer_and_a_spoofed_header_has_no_effect() 
     assert_eq!(body, json!({ "client": { "address": "127.0.0.1", "network": "127.0.0.1/32" }, "frozen": true }));
 }
 
+/// G19, R2 (security checklist 1): with no trusted proxy, one request with a spoofed `X-Forwarded-For` gets the peer as
+/// `ctx.client` and counts in class R for the peer. The two values come from one computation.
+#[tokio::test]
+async fn a_spoofed_forwarded_for_from_an_untrusted_peer_changes_neither_ctx_client_nor_the_limit_key() {
+    let scene = Scene::start().await;
+    let throttle = scene.auth.auth().throttle();
+    let peer = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let spoofed = ThrottleKey::Address(limit_key("203.0.113.9".parse::<IpAddr>().unwrap()));
+    let before = throttle.count_for_tests(LimitClass::R, &peer);
+    let request = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "203.0.113.9");
+    let (status, body) = json_of(guard("a GET", request.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "127.0.0.1", "network": "127.0.0.1/32" }));
+    assert_eq!(throttle.count_for_tests(LimitClass::R, &peer), before + 1, "the request counts for the peer");
+    assert_eq!(throttle.count_for_tests(LimitClass::R, &spoofed), 0, "the spoofed address has no count");
+}
+
 /// G19, R1 and Review Focus 1: behind a trusted proxy, `ctx.client` is the forwarded client with its `/64`; an IPv4 peer
 /// in IPv6 form that is not trusted is the IPv4 address with its `/32`.
 #[tokio::test]
