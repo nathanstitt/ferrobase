@@ -204,7 +204,8 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
     Ok(Identity {
         user: session_user(UserId::from(row.user), role, kind, row.mfa, row.package, row.reason),
         kind,
-        mfa: row.mfa,
+        // A package session never proves a second factor, whatever its row holds (as the hub and `session_user` do).
+        mfa: row.mfa && kind != SessionKind::Package,
         scopes: None,
         binding: Binding::Session(sid.to_string()),
         expires_at,

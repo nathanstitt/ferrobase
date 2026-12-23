@@ -151,10 +151,10 @@ pub const CLOSE_TRY_AGAIN: u16 = 1013;
 pub const CLOSE_IDLE: u16 = 4000;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
-pub const SESSION_TAG: &[u8] = b"ferrobase-session-2";
+pub const SESSION_TAG: &[u8] = b"ferrobase-session-3";
 
 /// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
-/// the bytes of `"ferrobase-session-2"`, the database id (8 bytes, big endian), then the schema version, the
+/// the bytes of `"ferrobase-session-3"`, the database id (8 bytes, big endian), then the schema version, the
 /// user id, the user's role, the kind of the session (`user`, `api_token`, `impersonation` or `package`), its MFA
 /// state (`1` or `0`), and the package and the reason of the session values (empty text for none), each as its length
 /// in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The lengths keep the fields apart:

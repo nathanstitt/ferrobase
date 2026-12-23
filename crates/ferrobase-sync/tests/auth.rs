@@ -134,7 +134,7 @@ async fn hello_needs_token() {
     }
 }
 
-/// Spec 9.2: the fingerprint has the tag `ferrobase-session-2` and the kind and the MFA state after the role. A
+/// Spec 9.2: the fingerprint has the tag `ferrobase-session-3` and the kind and the MFA state after the role. A
 /// reconnect with another MFA state or another kind is not resumed; the same values are (the positive control).
 #[tokio::test]
 async fn fingerprint_has_kind_and_mfa() {

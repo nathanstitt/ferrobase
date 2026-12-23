@@ -723,6 +723,16 @@ async fn a_package_row_gives_the_kind_package() {
     let token = access_of_kind(&auth, &user.id, &session, "user");
     let refused = AuthAuthenticator::new(auth.auth().clone()).authenticate(&token).map(|identity| identity.kind);
     assert_eq!(refused, Err(AuthRefusal::InvalidToken), "a token of kind user on a package row");
+    // A package session never has MFA, also when its row says that a second factor was proved.
+    let id = session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET mfa_at = 1 WHERE id = ?1", [id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the mfa mark");
+    let rechecked = AuthAuthenticator::new(auth.auth().clone()).recheck(&Binding::Session(session)).expect("the recheck");
+    assert_eq!((rechecked.mfa, rechecked.user.session.mfa), (false, false), "a package row with mfa_at");
 }
 
 /// The package-sessions plan, Task 1, and Global Constraint 5: the kind, the package and the reason are in the row, so
