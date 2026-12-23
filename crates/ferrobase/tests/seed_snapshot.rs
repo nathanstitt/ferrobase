@@ -23,19 +23,10 @@ use serde_json::Value;
 
 const EXTRA_SEED: &str = "packages/extra/seed.ts";
 
-/// `ferrobase-test seed-snapshot --app <app> --data <data> --env <env> --test-held-limits <more>`, with `info` lines on
-/// stderr. The limits are held, as for `common::seed::seed_command`.
+/// `ferrobase-test seed-snapshot --app <app> --data <data> --env <env> <more>`, with `info` lines on stderr. The limits
+/// are the real ones, as for `common::seed::seed_command`.
 fn snapshot_command(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
-    let mut command = ferrobase_test(&[
-        "seed-snapshot",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.to_str().unwrap(),
-        "--env",
-        env,
-        "--test-held-limits",
-    ]);
+    let mut command = ferrobase_test(&["seed-snapshot", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--env", env]);
     command.args(more).env("RUST_LOG", "info");
     command
 }

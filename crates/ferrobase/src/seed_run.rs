@@ -143,7 +143,7 @@ pub(crate) struct FreshRun<'a> {
     pub push: PushSettings,
     /// The timer of the hook limits of the caller's start (`crate::hook_timer` of its settings): the seed pool and the
     /// writer of the run share it, as an in-place run shares the timer of its backend. It is the real clock, except in a
-    /// start of the tests with `--test-held-limits`, where a hook of the run ends by its work, never by the speed of the
+    /// start of the tests with `serve --test-held-limits`, where a hook of the run ends by its work, never by the speed of the
     /// machine.
     pub timer: Arc<dyn HookTimer>,
 }
@@ -1241,8 +1241,6 @@ pub struct SeedForTests {
     pub limit_on_signal: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
-    /// `--test-held-limits`: the hook limits, call limits and turn limits of the run are held (`TestSeams::held_limits`).
-    pub held_limits: bool,
 }
 
 /// Runs the seeds as the hidden command does, and gives the report as JSON text (feature `test-support`).
@@ -1253,7 +1251,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb, held_limits } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -1265,7 +1263,6 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     if let Some(memory) = runtime_memory_mb {
         settings.server_code.runtime_memory_mb = memory;
     }
-    settings.test.held_limits = held_limits;
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     // The operator packages of the data directory are in the set (ruling 36 of plan 4c). No repair of the npm tree here
@@ -1287,8 +1284,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // This command is one start: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
     let report = if in_place {
-        let mut defaults = Settings::default();
-        defaults.test.held_limits = held_limits;
+        let defaults = Settings::default();
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
         let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
         let started =
@@ -1344,9 +1340,14 @@ mod tests {
         }
     }
 
+    /// A record limit of 1 ns: it ends any hook whose limit counts time on the real clock.
+    fn record_limit_of_1_ns() -> ServerCodeSettings {
+        ServerCodeSettings { hook_limit: Duration::from_nanos(1), ..ServerCodeSettings::default() }
+    }
+
     /// A fresh run of the fixture `tests/fixtures/seed` (its `before` hook of `demo/notes` runs at each put) with the hook
-    /// timer `timer` and a record limit of 1 ns, which ends any hook on the real clock.
-    async fn fresh_run_with(timer: Arc<dyn HookTimer>) -> anyhow::Result<SeedReport> {
+    /// timer `timer` and the server code settings `server_code`.
+    async fn fresh_run_with(timer: Arc<dyn HookTimer>, server_code: ServerCodeSettings) -> anyhow::Result<SeedReport> {
         let app = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), app.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
@@ -1372,7 +1373,6 @@ mod tests {
             push: defaults.push,
             timer,
         }));
-        let server_code = ServerCodeSettings { hook_limit: Duration::from_nanos(1), ..ServerCodeSettings::default() };
         let run = SeedRun {
             inputs: &inputs,
             kind,
@@ -1386,11 +1386,11 @@ mod tests {
         run_seeds(run).await
     }
 
-    /// The hooks of a fresh run are on the timer of its caller: with a held timer (`--test-held-limits`) a hook ends by
-    /// its work, never by the speed of the machine, so a record limit of 1 ns does not end it.
+    /// The hooks of a fresh run are on the timer of its caller: with a held timer (`serve --test-held-limits`) a hook ends
+    /// by its work, never by the speed of the machine, so a record limit of 1 ns does not end it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fresh_run_keeps_the_held_timer_of_its_caller() {
-        let report = fresh_run_with(Arc::new(ferrobase_data::FrozenTimer::new())).await;
+        let report = fresh_run_with(Arc::new(ferrobase_data::FrozenTimer::new()), record_limit_of_1_ns()).await;
         let report = report.map_err(|error| format!("{error:#}"));
         assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
     }
@@ -1399,8 +1399,37 @@ mod tests {
     /// hook, so the held timer of the twin is what lets its run pass.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fresh_run_on_the_real_clock_ends_at_the_record_limit() {
-        let report = fresh_run_with(Arc::new(ferrobase_data::SystemTimer)).await;
+        let report = fresh_run_with(Arc::new(ferrobase_data::SystemTimer), record_limit_of_1_ns()).await;
         let error = report.map(|report| report.seeded).map_err(|error| format!("{error:#}"));
         assert!(error.as_ref().is_err_and(|text| text.contains("hook_timeout")), "{error:?}");
+    }
+
+    /// The clock of a machine so loaded that each thread only waits for the OS scheduler: the wall clock is the real
+    /// one, and the CPU clock of each thread never moves. Its limits are not held, so the call limits, the turn limits
+    /// and the wall limit for hooks run on the real clock.
+    struct Starved;
+
+    impl HookTimer for Starved {
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+
+    /// A seed on a loaded machine passes without held limits: the record limit counts the CPU time of the hook, not the
+    /// time in which its threads wait for the scheduler (spec 8.7 of js-runtime-3). On `Starved` all the wall time of a
+    /// hook is such a wait, so a record limit of 1 ns, which each hook passes on the real wall clock, does not end it.
+    /// The wall limit for hooks (the backstop) is far, so that the load of the machine cannot change the result; the
+    /// backstop has its own tests. Mutation: the record limit on wall time, or a fresh run on a timer of its own, gives
+    /// `hook_timeout`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_whose_hooks_wait_for_the_scheduler_past_the_record_limit_passes() {
+        let server_code = ServerCodeSettings { hook_wall_limit: Duration::from_secs(24 * 3600), ..record_limit_of_1_ns() };
+        let report = fresh_run_with(Arc::new(Starved), server_code).await;
+        let report = report.map_err(|error| format!("{error:#}"));
+        assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
     }
 }

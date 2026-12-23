@@ -797,8 +797,6 @@ pub struct SnapshotForTests {
     pub hold_restore: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
-    /// `--test-held-limits`: the hook limits, call limits and turn limits of the make are held (`TestSeams::held_limits`).
-    pub held_limits: bool,
 }
 
 /// Runs [`start_seed`] as the hidden command does and gives `{"key","made","inPlace"}` as JSON text (feature
@@ -809,7 +807,7 @@ pub struct SnapshotForTests {
 /// The errors of the settings, of the load of the app and of [`start_seed`].
 #[cfg(feature = "test-support")]
 pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String> {
-    let SnapshotForTests { app, data, env, hold_make, hold_restore, runtime_memory_mb, held_limits } = args;
+    let SnapshotForTests { app, data, env, hold_make, hold_restore, runtime_memory_mb } = args;
     let _lock = crate::lock_data_dir(&data)?;
     let mut registry = crate::serve_settings::registry()?;
     let start = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
@@ -818,7 +816,6 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     if let Some(memory) = runtime_memory_mb {
         settings.server_code.runtime_memory_mb = memory;
     }
-    settings.test.held_limits = held_limits;
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     // Before the master key loads: a key that the environment gives is refused by its presence, and not by its form.

@@ -21,12 +21,10 @@ pub fn fixture_app() -> tempfile::TempDir {
     app
 }
 
-/// `ferrobase-test seed-run --app <app> --dir <dir> --env <env> --test-held-limits <more>`, with `info` lines on stderr. The
-/// limits are held, as for `common::serve`: a hook of a seed ends by its work, never by the speed of the machine (a seed
-/// failed with `hook_timeout` on a loaded machine). The limit of a Rust seed (`--seed-limit-ms`) is not held.
+/// `ferrobase-test seed-run --app <app> --dir <dir> --env <env> <more>`, with `info` lines on stderr. The limits are the
+/// real ones: the hook limits count CPU time, so the load of the machine does not end a hook of a seed.
 pub fn seed_command(app: &Path, dir: &Path, env: &str, more: &[&str]) -> Command {
-    let mut command =
-        ferrobase_test(&["seed-run", "--app", app.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--env", env, "--test-held-limits"]);
+    let mut command = ferrobase_test(&["seed-run", "--app", app.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--env", env]);
     command.args(more).env("RUST_LOG", "info");
     command
 }
