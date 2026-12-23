@@ -49,14 +49,21 @@ struct AggregateBody {
     measures: Vec<Measure>,
 }
 
-/// The address of a body, for the log line, before the body is checked: `None` when the body has none.
+/// The collection of a body, for the log line: only a name that [`CollectionName::parse`] accepts, so no other text of
+/// the body reaches the log (ruling 23). `None` when the body has no such name.
 #[must_use]
 pub fn collection_of(body: &Bytes) -> Option<String> {
     #[derive(Deserialize)]
     struct Named {
         collection: String,
     }
-    serde_json::from_slice::<Named>(body).ok().map(|named| named.collection)
+    serde_json::from_slice::<Named>(body).ok().and_then(|named| address_name(&named.collection))
+}
+
+/// The name of `address` for the log line, when [`CollectionName::parse`] accepts it; `None` else.
+#[must_use]
+pub fn address_name(address: &str) -> Option<String> {
+    CollectionName::parse(address).ok().map(|name| name.to_string())
 }
 
 /// The collection of `address`; an address that does not parse is `unknown_collection`, as on the socket.
@@ -168,4 +175,20 @@ pub fn aggregate(database: &Database, user: &User, body: &Bytes) -> Read {
     let query = AggregateQuery { group_by: body.group_by.unwrap_or_default(), measures: body.measures };
     let snapshot = database.query_aggregate(user, &name, filter.as_ref(), &query).map_err(|error| of_query(&error))?;
     Ok(json!({"groups": snapshot.groups, "seq": snapshot.seq}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// I2: the log line gets only a name that `CollectionName::parse` accepts; other text of a body gives `None`.
+    #[test]
+    fn the_log_gets_only_a_checked_collection() {
+        let bad = format!(r#"{{"collection": "{}", "where": {{"title": {{"_eq": "x"}}}}}}"#, "zq-text ".repeat(1000));
+        assert_eq!(collection_of(&Bytes::from(bad)), None);
+        assert_eq!(collection_of(&Bytes::from_static(b"not json")), None);
+        assert_eq!(collection_of(&Bytes::from_static(br#"{"collection": "rmt/boards"}"#)).as_deref(), Some("rmt/boards"));
+        assert_eq!(address_name("users").as_deref(), Some("users"));
+        assert_eq!(address_name("a b/c"), None);
+    }
 }

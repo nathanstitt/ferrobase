@@ -41,6 +41,20 @@ async fn each_user_reads_only_its_own_rows() {
     assert_eq!(own.status.code(), Some(0), "get of an own row: {}", String::from_utf8_lossy(&own.stderr));
     assert_eq!(document(&own)["record"]["id"], theirs.as_str(), "{}", document(&own));
     assert!(document(&own)["record"].get("secret").is_none(), "a field that no user reads is not in the record");
+
+    // `--fields` keeps `id` and the named fields; a field that the user cannot read stays out; an unknown name is refused.
+    let some = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--fields", "title,secret", "--json"]));
+    assert_eq!(some.status.code(), Some(0), "list --fields: {}", String::from_utf8_lossy(&some.stderr));
+    let doc = document(&some);
+    let records = doc["records"].as_array().unwrap_or_else(|| panic!("no records: {doc}"));
+    assert_eq!(records.len(), ann_items.len(), "{doc}");
+    for record in records {
+        let keys: BTreeSet<&str> = record.as_object().expect("a record is an object").keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["id", "title"]), "{record}");
+    }
+    let unknown = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--fields", "title,nope", "--json"]));
+    assert_eq!(unknown.status.code(), Some(7), "an unknown field: {}", String::from_utf8_lossy(&unknown.stderr));
+    assert_eq!(document(&unknown)["error"]["code"], "invalid_request", "{}", document(&unknown));
 }
 
 /// Q7: a query body over 1 MiB is 413 `too_large` (B12, the code of the body limit of the routes); `--limit 1001` is

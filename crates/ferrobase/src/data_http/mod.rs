@@ -3,7 +3,7 @@
 //!
 //! Each request runs in this order (rulings 21, 23 and 30): the throttle of 1c and the rule of plain HTTP
 //! (`admit_request`); the caller check with the route's own scope need (`api_caller`; the method never sets it); the
-//! limit of the credential, whose place is held to the end of the answer; the body (at most 1 MiB); the work on a
+//! limit of the credential, whose place is held until both the answer and the work have ended; the body (at most 1 MiB); the work on a
 //! blocking thread; and one log line. Each answer has `X-Request-Id` and the headers of `routes_http::finish`. An
 //! unknown path below the prefix is the 404 JSON `not_found`, after the caller check.
 pub mod cursor;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderValue;
 use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::response::Response;
@@ -31,10 +31,11 @@ use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
 use futures_util::StreamExt;
 use http_body_util::BodyStream;
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use self::errors::ApiError;
-use self::limit::{CredentialLimits, LimitSettings};
+use self::limit::{CredentialLimits, InFlight, LimitSettings};
 use ferrobase_packages::package_auth::BearerRefusal;
 use zeroize::Zeroizing;
 
@@ -98,6 +99,13 @@ impl DataApi {
         }
     }
 
+    /// The API with the limit numbers `settings` in place of those of ruling 21 (for a test of the limit wiring).
+    #[must_use]
+    pub fn with_limits(mut self, settings: LimitSettings) -> DataApi {
+        self.limits = CredentialLimits::new(settings);
+        self
+    }
+
     /// The id of the next request, as `api-1`.
     fn request_id(&self) -> String {
         format!("api-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
@@ -115,8 +123,8 @@ pub fn router(api: Arc<DataApi>) -> Router {
     Router::new()
         .route(&format!("{PREFIX}/records/query"), post(query).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/aggregate"), post(aggregate).fallback(other_method_post))
-        .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_one).fallback(other_method_get))
-        .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_two).fallback(other_method_get))
+        .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_record).fallback(other_method_get))
+        .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(PREFIX, any(unknown))
         .route(&format!("{PREFIX}/"), any(unknown))
         .route(&rest, any(unknown))
@@ -177,62 +185,72 @@ struct Logged {
     collection: Option<String>,
 }
 
-/// The work of a route after the checks: it gets the backend, the user and the body, and runs on a blocking thread.
-type Work = Box<dyn FnOnce(&Database, &User, &Bytes) -> records::Read + Send>;
+/// The work of a route after the checks: it gets the database and the user, and runs on a blocking thread.
+type Work = Box<dyn FnOnce(&Database, &User) -> records::Read + Send>;
 
 async fn query(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    let work: Work = Box::new(records::query);
-    serve(&api, Route::Query, peer, request, Some(work)).await
+    serve(&api, Route::Query, peer, request).await
 }
 
 async fn aggregate(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    let work: Work = Box::new(records::aggregate);
-    serve(&api, Route::Aggregate, peer, request, Some(work)).await
+    serve(&api, Route::Aggregate, peer, request).await
 }
 
-async fn get_one(
-    State(api): State<Arc<DataApi>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path((address, id)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    get_record(&api, peer, address, id, request).await
-}
-
-async fn get_two(
-    State(api): State<Arc<DataApi>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path((package, short, id)): Path<(String, String, String)>,
-    request: Request,
-) -> Response {
-    get_record(&api, peer, format!("{package}/{short}"), id, request).await
-}
-
-async fn get_record(api: &Arc<DataApi>, peer: SocketAddr, address: String, id: String, request: Request) -> Response {
-    let work: Work = Box::new(move |database, user, _body| records::get(database, user, &address, &id));
-    serve(api, Route::Get, peer, request, Some(work)).await
+/// `GET records/{a}/{id}` and `GET records/{a}/{b}/{id}`: `serve` decodes the path after the caller check, so a path
+/// that does not decode is a JSON answer with a request id, as each other answer.
+async fn get_record(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, Route::Get, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    serve(&api, Route::Unknown, peer, request, None).await
+    serve(&api, Route::Unknown, peer, request).await
 }
 
 async fn other_method_post(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    serve(&api, Route::Method("POST"), peer, request, None).await
+    serve(&api, Route::Method("POST"), peer, request).await
 }
 
 async fn other_method_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    serve(&api, Route::Method("GET, HEAD"), peer, request, None).await
+    serve(&api, Route::Method("GET, HEAD"), peer, request).await
+}
+
+/// The address and the id of a `GET records/...` path, each segment percent-decoded.
+///
+/// # Errors
+///
+/// `invalid_request` for a segment that is not UTF-8 after the decode, and for a path of another form.
+fn record_target(path: &str) -> Result<(String, String), ApiError> {
+    let invalid = || ApiError::invalid_request("the path is not records/<address>/<id> in UTF-8");
+    let rest = path.strip_prefix(PREFIX).and_then(|rest| rest.strip_prefix("/records/")).ok_or_else(invalid)?;
+    let segments = rest
+        .split('/')
+        .map(|segment| percent_decode_str(segment).decode_utf8().map(std::borrow::Cow::into_owned).map_err(|_| invalid()))
+        .collect::<Result<Vec<String>, ApiError>>()?;
+    match segments.as_slice() {
+        [address, id] => Ok((address.clone(), id.clone())),
+        [package, short, id] => Ok((format!("{package}/{short}"), id.clone())),
+        _ => Err(invalid()),
+    }
+}
+
+/// Runs `job` on a blocking thread and holds `place` until the job ends: an answer that the client drops (a closed
+/// connection drops the handler) does not give the place back while the work still runs (ruling 21).
+async fn run_held<T: Send + 'static>(place: InFlight, job: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    ferrobase_log::spawn_blocking(move || {
+        let _held = place;
+        job()
+    })
+    .await
 }
 
 /// One request: the checks in order, the work, the request id and the log line.
-async fn serve(api: &Arc<DataApi>, route: Route, peer: SocketAddr, request: Request, work: Option<Work>) -> Response {
+async fn serve(api: &Arc<DataApi>, route: Route, peer: SocketAddr, request: Request) -> Response {
     let started = Instant::now();
     let request_id = api.request_id();
     let mut logged = Logged::default();
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
-    let response = checked(api, route, &parts, peer, &mut body, work, &mut logged).await.unwrap_or_else(|refusal| *refusal);
+    let response = checked(api, route, &parts, peer, &mut body, &mut logged).await.unwrap_or_else(|refusal| *refusal);
     let mut response = finish_unread(api, body, response);
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(REQUEST_ID, value);
@@ -263,7 +281,6 @@ async fn checked(
     parts: &axum::http::request::Parts,
     peer: SocketAddr,
     body: &mut Option<Body>,
-    work: Option<Work>,
     logged: &mut Logged,
 ) -> Result<Response, Refusal> {
     if let Some(refusal) = admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip()) {
@@ -273,16 +290,26 @@ async fn checked(
     let credential = credential_of(&identity);
     logged.user = Some(identity.user.id.as_str().to_owned());
     logged.credential = Some(credential.clone());
-    let _in_flight = api.limits.admit(&credential, api.now()).map_err(|_| Box::new(rate_limited()))?;
-    let Some(work) = work else { return Err(Box::new(no_route(route))) };
-    let bytes = match route {
-        Route::Query | Route::Aggregate => read_body(api, &parts.headers, body).await?,
-        Route::Get | Route::Unknown | Route::Method(_) => Bytes::new(),
+    let place = api.limits.admit(&credential, api.now()).map_err(|_| Box::new(rate_limited()))?;
+    // The log line names only a collection that `CollectionName::parse` accepted: no other text of a request.
+    let work: Work = match route {
+        Route::Query | Route::Aggregate => {
+            let bytes = read_body(api, &parts.headers, body).await?;
+            logged.collection = records::collection_of(&bytes);
+            let read: fn(&Database, &User, &Bytes) -> records::Read =
+                if matches!(route, Route::Query) { records::query } else { records::aggregate };
+            Box::new(move |database, user| read(database, user, &bytes))
+        }
+        Route::Get => {
+            let (address, id) = record_target(parts.uri.path()).map_err(|error| Box::new(error.response()))?;
+            logged.collection = records::address_name(&address);
+            Box::new(move |database, user| records::get(database, user, &address, &id))
+        }
+        Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
-    logged.collection = records::collection_of(&bytes);
     let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
     let user = identity.user;
-    let joined = ferrobase_log::spawn_blocking(move || work(&backend.database, &user, &bytes)).await;
+    let joined = run_held(place, move || work(&backend.database, &user)).await;
     match joined {
         Ok(Ok(answer)) => Ok(json_answer(&answer)),
         Ok(Err(error)) => Ok(error.response()),
@@ -387,4 +414,153 @@ fn log_line(request_id: &str, route: Route, logged: &Logged, response: &Response
 /// The code of an error answer, which `routes_http::error_answer` keeps on the answer (a code of the server).
 fn error_code(response: &Response) -> Option<&str> {
     response.extensions().get::<AnswerCode>().map(|code| code.0.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
+    use ferrobase_data::TestClock;
+    use ferrobase_sync::auth::{Scopes, SessionKind, session_user};
+    use ferrobase_sync::test_support::HANG_GUARD;
+    use tower::ServiceExt as _;
+
+    use super::limit::LimitRefusal;
+    use super::*;
+    use ferrobase_js::RouteIdentity;
+
+    use crate::routes_http::{CallerRefusal, NoCallers};
+
+    /// A caller source that gives one API token with the scope `read` for each bearer.
+    struct OneToken;
+
+    impl RouteCaller for OneToken {
+        fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+            NoCallers.caller(token)
+        }
+
+        fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
+            let kind = SessionKind::ApiToken;
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
+            let scopes = Some(Scopes { read: true, write: false, admin: false });
+            let binding = Binding::ApiToken("t1".to_owned());
+            Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None }) })
+        }
+    }
+
+    /// An API with no backend (each request that passes the checks is `503 server_busy`), the limit `settings` and `clock`.
+    fn api_of(settings: LimitSettings, clock: TestClock) -> Arc<DataApi> {
+        let backend: BackendSource = Arc::new(|| None);
+        Arc::new(DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock)).with_limits(settings))
+    }
+
+    /// A request from a loopback peer with a bearer.
+    fn request(method: &str, path: &str, body: Body) -> Request {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(AUTHORIZATION, "Bearer any")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+        request
+    }
+
+    /// The status, the error code and the `Retry-After` of an answer; the answer has `X-Request-Id`.
+    async fn answer_of(api: &Arc<DataApi>, request: Request) -> (u16, Option<String>, Option<String>) {
+        let response = tokio::time::timeout(HANG_GUARD, router(api.clone()).oneshot(request)).await.unwrap().unwrap();
+        assert!(response.headers().contains_key(REQUEST_ID), "the answer has X-Request-Id");
+        let status = response.status().as_u16();
+        let retry = response.headers().get(RETRY_AFTER).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body["error"]["code"].as_str().map(str::to_owned), retry)
+    }
+
+    fn query() -> Request {
+        request("POST", "/api/ferrobase/v1/records/query", Body::from(r#"{"collection": "users"}"#))
+    }
+
+    /// I3: the router counts each request in the limit of its credential. With a burst of 1 and no refill, the first
+    /// request passes the limit (503: no backend) and the second is 429 `rate_limited` with `Retry-After: 1`; with no
+    /// place in flight, the first is 429. The time never moves, so the result does not depend on it.
+    #[tokio::test]
+    async fn the_router_counts_each_request_in_the_limit() {
+        let one = LimitSettings { rate_per_second: 0, burst: 1, ..LimitSettings::STANDARD };
+        let api = api_of(one, TestClock::at(0));
+        assert_eq!(answer_of(&api, query()).await, (503, Some("server_busy".to_owned()), Some("1".to_owned())));
+        assert_eq!(answer_of(&api, query()).await, (429, Some("rate_limited".to_owned()), Some("1".to_owned())));
+
+        let none = LimitSettings { in_flight: 0, ..LimitSettings::STANDARD };
+        let api = api_of(none, TestClock::at(0));
+        assert_eq!(answer_of(&api, query()).await, (429, Some("rate_limited".to_owned()), Some("1".to_owned())));
+    }
+
+    /// M2: a GET path that does not decode to UTF-8 is the JSON `invalid_request`, after the caller check.
+    #[tokio::test]
+    async fn a_path_that_does_not_decode_is_invalid_request() {
+        let api = api_of(LimitSettings::STANDARD, TestClock::at(0));
+        let answer = answer_of(&api, request("GET", "/api/ferrobase/v1/records/%FF/x", Body::empty())).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (400, Some("invalid_request")));
+        let answer = answer_of(&api, request("GET", "/api/ferrobase/v1/records/users/x", Body::empty())).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "the twin path decodes");
+        let mut anonymous = request("GET", "/api/ferrobase/v1/records/%FF/x", Body::empty());
+        anonymous.headers_mut().remove(AUTHORIZATION);
+        let answer = answer_of(&api, anonymous).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (401, Some("unauthenticated")), "the caller check comes first");
+    }
+
+    /// M3: a body that does not arrive in time is 408 (the clock moves when the body is first read, after the wait has
+    /// started); a cut body is 400 `invalid_request`; a chunked body of 1 MiB + 1 byte is 413 `too_large`.
+    #[tokio::test]
+    async fn the_refusals_of_a_body() {
+        let clock = TestClock::at(0);
+        let api = api_of(LimitSettings::STANDARD, clock.clone());
+        let mut moved = false;
+        let late = futures_util::stream::poll_fn(move |_| {
+            if !moved {
+                moved = true;
+                clock.advance(BODY_WAIT + Duration::from_secs(1));
+            }
+            Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
+        });
+        let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(late))).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (408, Some("request_timeout")));
+
+        let cut = futures_util::stream::iter([Ok(Bytes::from_static(b"{\"coll")), Err(std::io::Error::other("cut"))]);
+        let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(cut))).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (400, Some("invalid_request")));
+
+        let limit = usize::try_from(BODY_LIMIT).unwrap();
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit])), Ok(Bytes::from_static(b" "))]);
+        let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(chunks))).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (413, Some("too_large")));
+        let whole = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit - 30])),
+            Ok(Bytes::from_static(br#"{"collection": "users"}"#)),
+        ]);
+        let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(whole))).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "the twin of 1 MiB passes");
+    }
+
+    /// I1: the place of a request is held while its work runs, also when the answer is dropped (a closed connection).
+    #[tokio::test]
+    async fn a_dropped_answer_keeps_its_place_until_the_work_ends() {
+        let limits = CredentialLimits::new(LimitSettings { in_flight: 1, ..LimitSettings::STANDARD });
+        let place = limits.admit("token:t1", Duration::ZERO).unwrap();
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let answer = ferrobase_log::spawn(run_held(place, move || {
+            let _ = started.send(());
+            let _ = released.recv_timeout(HANG_GUARD);
+        }));
+        tokio::time::timeout(HANG_GUARD, has_started).await.unwrap().unwrap();
+        answer.abort();
+        assert!(answer.await.is_err_and(|error| error.is_cancelled()), "the answer is dropped");
+        assert_eq!(limits.admit("token:t1", Duration::ZERO).err(), Some(LimitRefusal::InFlight), "the work still holds the place");
+        release.send(()).unwrap();
+    }
 }

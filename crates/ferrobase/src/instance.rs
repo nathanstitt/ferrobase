@@ -463,14 +463,14 @@ impl Instance {
             plain_http: http::serve_plain_http(&mail),
         }));
         // The v1 data API (plan remote-cli-1, Task 13): the database, the pool of the live generation and the call service
-        // of the hub, with the caller source and the rule of plain HTTP of the other routes. It holds the live value and
-        // the database weakly, as the other sources of the routes do.
+        // of the hub, with the caller source and the rule of plain HTTP of the other routes. It holds the live value, the
+        // database and the call service weakly, as the other sources of the routes do (the hub holds the call service).
         let data_backend: data_http::BackendSource = {
-            let (live, database) = (Arc::downgrade(&live), Arc::downgrade(&database));
+            let (live, database, calls) = (Arc::downgrade(&live), Arc::downgrade(&database), Arc::downgrade(&calls));
             Arc::new(move || {
-                let (live, database) = (live.upgrade()?, database.upgrade()?);
+                let (live, database, calls) = (live.upgrade()?, database.upgrade()?, calls.upgrade()?);
                 let code: Arc<dyn ferrobase_data::ServerCode> = live.current().pool.clone();
-                Some(data_http::ApiBackend { database, code, calls: calls.clone() })
+                Some(data_http::ApiBackend { database, code, calls })
             })
         };
         let data_routes = data_http::router(Arc::new(data_http::DataApi::new(
