@@ -62,8 +62,9 @@ const rows = await ctx.db.read(async (read) => {
 
 - **`natural` (replaces section 8's definition).** A plain text key with no tie-break: `fold(text)`, then each run of
   ASCII digits is written without its leading zeros as a two-digit length and then the digits (a run of more than 99
-  digits keeps its first 99); every other character stays. A run of only zeros is `0` (`010`; to confirm against the
-  Go code of TinyCld). `A-2` < `A-10`; `A-02` and `a-2` give one key, `a-012`. NULL gives NULL; `''` gives `''`.
+  digits keeps its first 99); every other character stays. A run of only zeros is the length `00` with no digit (the Go
+  `NaturalKey` of TinyCld: zeros trimmed, then `%02d%s`). Exact bytes: `A-0` → `a-00`; `A-000` → `a-00`; `A-007` →
+  `a-017`; `A-2` and `a-02` → `a-012`; `A-10` → `a-0210`; `''` → `''`; NULL → NULL. All are in the shared vector file.
 - **`fold`**: full Unicode case folding (statuses C and F), no locale. The client package exports `fold` and `natural`
   for JS too (a table made from the same Unicode data as `caseless`). One vector file of cases (JSON) is run by the Rust
   SQL tests and by the JS tests, so the two give the same bytes.
