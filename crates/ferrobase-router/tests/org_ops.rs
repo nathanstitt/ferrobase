@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use ferrobase_router::test_support::reap_counts_as_gone;
 use ferrobase_router::{
     admin::{Admin, AdminError, AdminHooks as _, AdminOp, PackageCommand},
     builds::{Builds, KILL_GRACE},
@@ -34,7 +36,6 @@ use ferrobase_router::{
     settings::{COPY_MAX_MB_FACTOR, PrivMode, RouterSettings},
     store::{NewOrg, OrgChange, OrgStatus, STORE_FILE, Store},
     supervise::Shards,
-    test_support::reap_counts_as_gone,
     uids::{GiveTarget, Owner},
 };
 use ferrobase_sync::{
