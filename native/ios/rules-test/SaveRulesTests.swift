@@ -104,6 +104,12 @@ private let cases: [(String, () -> Void)] = [
         // Only the end of the name counts.
         passes { try SaveRules.checkCanonicalPath("\(documents)/x.ferrobase-part.pdf", roots: roots) }
     }),
+    ("aPathOfADeletedFileFails", {
+        // Linux's /proc/self/fd gives this form for an open file whose name was removed. The rule is the same on both
+        // platforms.
+        failsWith(.invalidPath) { try SaveRules.checkCanonicalPath("\(cache)/a.pdf (deleted)", roots: roots) }
+        passes { try SaveRules.checkCanonicalPath("\(cache)/a (deleted).pdf", roots: roots) }
+    }),
     ("aRootWithAnEndSlashOrAnEmptyRootIsHandled", {
         passes { try SaveRules.checkCanonicalPath("\(cache)/a.pdf", roots: ["\(cache)/"]) }
         failsWith(.invalidPath) { try SaveRules.checkCanonicalPath("\(cache)/", roots: ["\(cache)/"]) }

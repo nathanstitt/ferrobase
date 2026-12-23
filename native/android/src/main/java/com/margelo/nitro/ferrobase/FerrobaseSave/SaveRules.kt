@@ -18,6 +18,7 @@ object SaveRules {
     const val MAX_MIME_CHARS = 127
     const val COPY_BLOCK_BYTES = 64 * 1024
     private const val PART_SUFFIX = ".ferrobase-part"
+    private const val DELETED_SUFFIX = " (deleted)"
 
     // RFC 6838 restricted-name: a letter or a digit, then letters, digits and `!#$&-^_.+`. ASCII only.
     private val MIME_TYPE = Regex("^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
@@ -50,6 +51,11 @@ object SaveRules {
         }
         if (canonical.substringAfterLast('/').endsWith(PART_SUFFIX)) {
             throw SaveException(ErrorCode.InvalidPath, "the path is a part file of a download")
+        }
+        // The module also checks the path of the open file (/proc/self/fd), which has this suffix when the name of
+        // the file was removed. A file name with this end also fails.
+        if (canonical.endsWith(DELETED_SUFFIX)) {
+            throw SaveException(ErrorCode.InvalidPath, "the file was deleted")
         }
     }
 

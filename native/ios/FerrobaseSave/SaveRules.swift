@@ -30,6 +30,7 @@ enum SaveRules {
     static let maxNameBytes = 255
     static let maxMimeChars = 127
     private static let partSuffix = ".ferrobase-part"
+    private static let deletedSuffix = " (deleted)"
 
     // The path from JS, before it is resolved: absolute, with no NUL and no `..` step. Then the module resolves it
     // (the symbolic links too, with realpath) and calls checkCanonicalPath.
@@ -66,6 +67,11 @@ enum SaveRules {
         let name = canonical.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
         if Array(name.utf8).reversed().starts(with: Array(partSuffix.utf8).reversed()) {
             throw SaveError(.invalidPath, "the path is a part file of a download")
+        }
+        // As SaveRules.kt: Android's /proc/self/fd gives this suffix when the name of the open file was removed. A
+        // file name with this end fails on both platforms.
+        if Array(canonical.utf8).reversed().starts(with: Array(deletedSuffix.utf8).reversed()) {
+            throw SaveError(.invalidPath, "the file was deleted")
         }
     }
 

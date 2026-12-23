@@ -254,7 +254,8 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
 
     // Resolves the path (the symbolic links too), checks it, and opens the file with O_NOFOLLOW: a link that the last
     // step got after the check fails. Then the open file must be a regular file, and the kernel's path of the open
-    // file (/proc/self/fd) must be the checked path: a link that a middle step got after the check fails too.
+    // file (/proc/self/fd) must pass the path rule too: a link that a middle step got after the check cannot take the
+    // open outside the roots.
     private fun openSource(path: String, context: ReactApplicationContext): ParcelFileDescriptor {
         val roots = listOf(context.cacheDir, context.filesDir).map { local("resolve ${it.name}") { it.canonicalPath } }
         val canonical = local("resolve the path") { File(path).canonicalPath }
@@ -285,12 +286,12 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
             if (!OsConstants.S_ISREG(stat.st_mode)) {
                 throw SaveException(ErrorCode.InvalidPath, "the path is not a regular file")
             }
-            // The kernel's path of the open file. When it is not the checked path, a step of the path changed to a
-            // link between the check and the open.
+            // The kernel's path of the open file must pass the same rule: then the open object is inside a root, also
+            // when a step of the path changed to a link between the check and the open. The rule is applied, not a
+            // compare with the checked path, because the kernel can give another form of a path that is inside a
+            // root. A removed file (" (deleted)") fails.
             val opened = local("read the path of the open file") { Os.readlink("/proc/self/fd/${source.fd}") }
-            if (opened != canonical) {
-                throw SaveException(ErrorCode.InvalidPath, "the path changed while it was checked")
-            }
+            SaveRules.checkCanonicalPath(opened, roots)
             return source
         } catch (error: Throwable) {
             closeQuietly(source)

@@ -68,15 +68,24 @@ private final class SaveState {
     }
 }
 
-// The picker of a save. It tells the dialog when it leaves the screen for good: a dismiss by app code of the picker,
-// of its presenter or of an ancestor calls no delegate method. The call is on the next turn of the main loop, so a
-// delegate method that comes in the same turn settles first (finish is idempotent).
+// The picker of a save. It tells the dialog when app code dismisses its presenter or an ancestor: then no delegate
+// method comes. When the user picks or cancels, the picker dismisses itself (the override below), and a delegate
+// method follows. For export, the picked URLs come back over XPC, so didPickDocumentsAt can come after
+// viewDidDisappear and after the next turn of the main loop. So onGone is not called after a dismiss by the picker
+// itself: it would resolve saved false for a file that the system saved. The async hop lets a delegate method that
+// comes in the same turn settle first (finish is idempotent). Task 8 logs the real order on a device.
 private final class SavePicker: UIDocumentPickerViewController {
     var onGone: (() -> Void)?
+    private var dismissingItself = false
+
+    override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+        dismissingItself = true
+        super.dismiss(animated: flag, completion: completion)
+    }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isBeingDismissed || presentingViewController == nil {
+        if !dismissingItself && (isBeingDismissed || presentingViewController == nil) {
             DispatchQueue.main.async { [weak self] in
                 self?.onGone?()
             }

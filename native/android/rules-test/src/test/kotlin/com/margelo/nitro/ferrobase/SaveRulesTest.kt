@@ -94,6 +94,13 @@ class SaveRulesTest {
     }
 
     @Test
+    fun aPathOfADeletedFileFails() {
+        // /proc/self/fd gives this form for an open file whose name was removed.
+        failsWith(ErrorCode.InvalidPath) { SaveRules.checkCanonicalPath("$CACHE/a.pdf (deleted)", ROOTS) }
+        SaveRules.checkCanonicalPath("$CACHE/a (deleted).pdf", ROOTS)
+    }
+
+    @Test
     fun aRootWithAnEndSlashOrAnEmptyRootIsHandled() {
         SaveRules.checkCanonicalPath("$CACHE/a.pdf", listOf("$CACHE/"))
         failsWith(ErrorCode.InvalidPath) { SaveRules.checkCanonicalPath("$CACHE/", listOf("$CACHE/")) }
