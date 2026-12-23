@@ -894,8 +894,8 @@ function mailOf(P) {
     return ObjectFreeze({ send: (options) => mailSend(P, options) })
 }
 
-// `ctx.auth` of a route call and of a call of `rpc.define` (the read of the audit log by managers, Task 4): `events` is the
-// side request `auth.events`. Rust serves it only in a call with a caller, for that caller (read again first), and never
+// `ctx.auth` of a route call and of a call of `rpc.define` (the read of the auth event log by managers, Task 4): `events`
+// is the side request `auth.events`. Rust serves it only in a call with a caller, for that caller (read again first), and never
 // for an API token; it takes the caller from the call, not from this request. This half checks that the filter is a plain
 // object of the six names with primitive values; Rust checks the names, the types and the values again.
 const AUTH_EVENT_TEXTS = ObjectFreeze(['user', 'event'])
@@ -941,7 +941,7 @@ async function authEvents(P, filter) {
     return { events: answer.events, next: answer.next }
 }
 
-/** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the audit log (ruling 7). */
+/** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the auth event log (ruling 7). */
 function authOf(P) {
     return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
 }
