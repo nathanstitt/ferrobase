@@ -224,10 +224,24 @@ declare module 'ferrobase:server' {
      */
     export type HookAuthority = 'user' | 'full'
 
-    /** A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`. */
+    /**
+     * Where a write came from: `client` for a batch of a client (the sync write path), `server` for a write of server
+     * code (a route, an RPC, a job, a cron run, a seed, a migration, the CLI, a registry, a listener, a channel) and for
+     * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
+     * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
+     * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
+     * `fieldRules`; `origin` is for a hook that must act differently for a client write.
+     */
+    export type HookOrigin = 'client' | 'server' | 'hook'
+
+    /**
+     * A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`.
+     * `origin` is that of the write of the op.
+     */
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
@@ -235,6 +249,7 @@ declare module 'ferrobase:server' {
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -243,17 +258,20 @@ declare module 'ferrobase:server' {
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
     /**
      * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
-     * own `db` is `full`, and its hooks keep the caller as `user`.
+     * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
+     * write of the hook's own `db` see `hook`.
      */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -262,6 +280,7 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
@@ -269,6 +288,7 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -282,23 +302,27 @@ declare module 'ferrobase:server' {
      * A `beforeCommit` hook. `authority` is the authority of the transaction (of its depth-0 write), not of each record:
      * one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client
      * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
-     * `full`, also when its writes use `tx.as(user)`.
+     * `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the
+     * transaction, so it is never `hook`: a record that a `before` hook wrote in a client transaction still shows `client`.
      */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly db: Tx
     }
     /**
-     * An `after` hook of a `create`. `user` and `authority` are those of the commit, as for `beforeCommit`: `authority`
-     * is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook wrote with
-     * full authority in a client transaction still shows `user`.
+     * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
+     * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
+     * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
+     * are a new transaction: their hooks see `server`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }
@@ -307,6 +331,7 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }
@@ -315,6 +340,7 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }

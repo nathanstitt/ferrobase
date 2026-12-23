@@ -2934,6 +2934,22 @@ A field that a field read rule names decides who can read the protected field, s
 - The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value. (A user who cannot read the row gets `not_found` before this check.)
 - Row rules and hooks see every field.
 
+A field that server code computes, such as the total of an invoice, gets a write rule that never passes (`or()` is false):
+
+<!-- test: readme-rules -->
+```ts
+const invoices = collection({
+    fields: { owner: relation('users', { required: true }), total: int() },
+    fieldRules: { total: { write: () => or() } },
+    rules: { read: (row) => eq(row.owner, user.id), create: (row) => eq(row.owner, user.id), update: (row) => eq(row.owner, user.id) },
+})
+```
+
+- Each client write that changes `total` is `rule_denied`.
+- Server code writes `total` in a `before` or a `beforeCommit` hook of the package, in the same transaction, or through `ctx.admin.db` (full authority). Field rules do not check the change that a hook makes to `record`, a write of full authority, or a write of a hook's `db`.
+- `ctx.db` of a route or of a function has the rules of the caller: a write of `total` through it is refused, as a client write is.
+- The field rule protects the field, not the hook. A hook context also has `origin` (`client`, `server` or `hook`, see "The exports of `ferrobase:server`"), for a hook that must act differently for a client write.
+
 Limits:
 
 - `exists` is one level deep: there is no `exists` inside an `exists` or inside its join step.
@@ -4996,6 +5012,8 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
     if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
 })
 ```
+
+Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook). `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
 
