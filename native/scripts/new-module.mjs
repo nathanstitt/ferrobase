@@ -7,9 +7,10 @@
 //   pnpm --dir native run new-module --check [--package <dir>]
 //
 // <Name> writes the spec, the Kotlin and Swift stubs, the nitro.json autolinking entry, the getter in src/index.ts, a
-// client stub pair with its exports entry, a fixture page and a Maestro flow stub, and runs nitrogen. It runs the
-// Nitro version rule (check-nitro.mjs) first, against the app (default e2e-native/fixture). It writes nothing when a
-// step fails.
+// fixture page that calls the getter and a Maestro flow stub, and runs nitrogen. It runs the Nitro version rule
+// (check-nitro.mjs) first, against the app (default e2e-native/fixture). It writes nothing when a step fails. It
+// writes no client file: the typed JS API of a module in @ferrobase/client is written by hand (as
+// client/src/files.native.ts), because its shape (errors, cancel, defaults) is a design step.
 // --regenerate writes nitrogen/generated again after a change of a spec. It runs the Nitro version rule first.
 // --check runs nitrogen into a private temporary directory and compares the result with nitrogen/generated. Exit 1
 // names each file that differs, is missing or is extra.
@@ -162,8 +163,6 @@ function planModule({ name, repo, pkg }) {
     const nitro = JSON.parse(readFileSync(nitroPath, 'utf8'))
     const indexPath = join(pkg, 'src', 'index.ts')
     const index = readFileSync(indexPath, 'utf8')
-    const clientPath = join(repo, 'client', 'package.json')
-    const client = JSON.parse(readFileSync(clientPath, 'utf8'))
     const nativePackage = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).name
 
     const kebab = name
@@ -180,16 +179,12 @@ function planModule({ name, repo, pkg }) {
         [join(pkg, 'src', 'specs', `${name}.nitro.ts`), fill('spec.nitro.ts.tmpl')],
         [join(kotlinDir, `Hybrid${name}.kt`), fill('Hybrid.kt.tmpl')],
         [join(pkg, 'ios', name, `Hybrid${name}.swift`), fill('Hybrid.swift.tmpl')],
-        [join(repo, 'client', 'src', `${kebab}.ts`), fill('client.ts.tmpl')],
-        [join(repo, 'client', 'src', `${kebab}.native.ts`), fill('client.native.ts.tmpl')],
         [join(repo, 'e2e-native', 'fixture', 'app', `${kebab}.tsx`), fill('fixture-page.tsx.tmpl')],
         [join(repo, 'e2e-native', 'maestro', `${kebab}.yaml`), fill('flow.yaml.tmpl')],
     ])
-    const exportKey = `./${kebab}`
     const exists = [
         ...[...created.keys()].map((path) => (existsSync(path) ? path : undefined)),
         nitro.autolinking?.[name] === undefined ? undefined : `${nitroPath} (autolinking.${name})`,
-        client.exports?.[exportKey] === undefined ? undefined : `${clientPath} (exports["${exportKey}"])`,
         index.includes(`get${name}(`) ? `${indexPath} (get${name})` : undefined,
     ]
 
@@ -198,15 +193,8 @@ function planModule({ name, repo, pkg }) {
         ...nitro.autolinking,
         [name]: { ios: { language: 'swift', ...implementation }, android: { language: 'kotlin', ...implementation } },
     }
-    client.exports = {
-        ...client.exports,
-        [exportKey]: { 'react-native': `./src/${kebab}.native.ts`, default: `./src/${kebab}.ts` },
-    }
     const files = new Map(created)
     files.set(nitroPath, jsonText(nitro))
-    files.set(clientPath, jsonText(client))
-    const tsconfigPath = join(repo, 'client', 'tsconfig.json')
-    files.set(tsconfigPath, addExclude(readFileSync(tsconfigPath, 'utf8'), `src/${kebab}.native.ts`, tsconfigPath))
     files.set(indexPath, addGetter(index, name, fill('getter.ts.tmpl')))
     return { files, exists }
 }
@@ -222,19 +210,6 @@ function render(templatePath, values) {
 
 function jsonText(value) {
     return `${JSON.stringify(value, null, 4)}\n`
-}
-
-// Adds a path to the "exclude" list of the client tsconfig.json. The client has no @ferrobase/native dependency, so
-// its tsc cannot check the native file (as src/updates.native.ts). The file has comments, so this is a text edit.
-function addExclude(tsconfig, path, shown) {
-    const list = /("exclude"\s*:\s*\[)([^\]]*)\]/
-    const match = tsconfig.match(list)
-    if (match === null) {
-        throw new Error(`${shown}: no "exclude" list. Add one ("exclude": [])`)
-    }
-    const items = match[2].trim()
-    const entry = JSON.stringify(path)
-    return tsconfig.replace(list, `$1${items === '' ? entry : `${match[2].replace(/\s+$/, '')}, ${entry}`}]`)
 }
 
 // Adds the imports of a module after the last import (or after the first comment lines) of src/index.ts, and its

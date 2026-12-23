@@ -31,7 +31,7 @@ Do this command at the root of the repository. The name is PascalCase ASCII, 2-4
 pnpm --dir native run new-module <Name> [--package <dir>] [--app <dir>]
 ```
 
-The generator runs the Nitro version rule first, against the app (`e2e-native/fixture` by default; install its packages first with `pnpm install --frozen-lockfile`). Then it writes the spec, the Kotlin and Swift stubs, the `nitro.json` entry, the getter in `src/index.ts`, a client stub pair (`client/src/<name>.ts` and `.native.ts`) with its `exports` entry (the client `tsconfig.json` excludes the `.native.ts` file: the client has no `@ferrobase/native` dependency), a fixture page and a Maestro flow stub, and runs nitrogen. Each method of a stub rejects with `Unsupported`. The templates are in `tools/native-module-templates/`.
+The generator runs the Nitro version rule first, against the app (`e2e-native/fixture` by default; install its packages first with `pnpm install --frozen-lockfile`). Then it writes the spec, the Kotlin and Swift stubs, the `nitro.json` entry, the getter in `src/index.ts`, a fixture page that calls the getter and a Maestro flow stub, and runs nitrogen. Each method of a stub rejects with `Unsupported`. The templates are in `tools/native-module-templates/`. The generator writes no client file: write the typed JS API in `@ferrobase/client` by hand, as `client/src/files.native.ts` (with its web file, its `exports` entry, and a tsconfig that checks the native file against this package, as `e2e-native/fixture/tsconfig.files.json`).
 
 After you change a spec, write `nitrogen/generated` again. The command runs the Nitro version rule first, as above:
 

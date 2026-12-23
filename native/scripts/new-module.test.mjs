@@ -28,7 +28,8 @@ let native
 let runs
 
 // A fake repository: native/ as a package with no module (the real package.json, and nitro.json with no autolinking
-// entry), the templates, and the client and e2e-native directories that the generator writes to.
+// entry), the templates, the e2e-native directories that the generator writes to, and a client directory that it must
+// not change.
 function makeRepo() {
     root = mkdtempSync(join(tmpdir(), 'new-module-test-'))
     assert.equal(statSync(root).mode & 0o777, 0o700)
@@ -121,8 +122,6 @@ describe('new-module', () => {
         generate('Probe')
         const { added, changed, removed } = changes(before, snapshot(repo))
         assert.deepEqual(added, [
-            'client/src/probe.native.ts',
-            'client/src/probe.ts',
             'e2e-native/fixture/app/probe.tsx',
             'e2e-native/maestro/probe.yaml',
             'native/android/src/main/java/com/margelo/nitro/ferrobase/Probe/HybridProbe.kt',
@@ -131,12 +130,8 @@ describe('new-module', () => {
             'native/nitrogen/generated/shared/c++/HybridProbeSpec.hpp',
             'native/src/specs/Probe.nitro.ts',
         ])
-        assert.deepEqual(changed, ['client/package.json', 'client/tsconfig.json', 'native/nitro.json', 'native/src/index.ts'])
-        // The client has no @ferrobase/native dependency, so its tsc leaves the native file out (as updates.native.ts).
-        assert.equal(
-            readFileSync(join(repo, 'client', 'tsconfig.json'), 'utf8'),
-            '{\n    "compilerOptions": { "strict": true },\n    // A comment [with brackets].\n    "exclude": ["tests/fixtures/server", "src/updates.native.ts", "src/probe.native.ts"]\n}\n'
-        )
+        // The typed JS API of a module is written by hand, so the client files of the repository do not change.
+        assert.deepEqual(changed, ['native/nitro.json', 'native/src/index.ts'])
         assert.deepEqual(removed, [])
 
         assert.equal(runs.length, 1)
@@ -173,12 +168,9 @@ describe('new-module', () => {
         assert.match(index, /^export function getProbe\(\): Probe \{$/m)
         assert.doesNotMatch(index, /^export \{\}$/m)
 
-        const client = JSON.parse(readFileSync(join(repo, 'client', 'package.json'), 'utf8'))
-        assert.deepEqual(client.exports['./probe'], {
-            'react-native': './src/probe.native.ts',
-            default: './src/probe.ts',
-        })
-        assert.match(readFileSync(join(repo, 'client', 'src', 'probe.native.ts'), 'utf8'), /from '@ferrobase\/native'/)
+        const page = readFileSync(join(repo, 'e2e-native', 'fixture', 'app', 'probe.tsx'), 'utf8')
+        assert.match(page, /^import \{ getProbe \} from '@ferrobase\/native'$/m)
+        assert.match(page, /await getProbe\(\)\.example\(\)/)
         for (const path of added.filter((p) => !p.startsWith('native/nitrogen/'))) {
             assert.doesNotMatch(readFileSync(join(repo, path), 'utf8'), /\{\{\w+\}\}/, `${path} has no placeholder left`)
         }
@@ -205,7 +197,7 @@ describe('new-module', () => {
         assert.equal(index.match(/from 'react-native-nitro-modules'/g).length, 1)
         assert.match(index, /export function getProbe\(\)/)
         assert.match(index, /export function getFerrobaseDownload\(\)/)
-        assert.ok(existsSync(join(repo, 'client', 'src', 'ferrobase-download.native.ts')))
+        assert.ok(existsSync(join(repo, 'e2e-native', 'fixture', 'app', 'ferrobase-download.tsx')))
         assert.deepEqual(readdirSync(join(native, 'nitrogen', 'generated', 'shared', 'c++')).sort(), [
             'HybridFerrobaseDownloadSpec.hpp',
             'HybridProbeSpec.hpp',
@@ -236,8 +228,8 @@ describe('new-module', () => {
         assert.equal(runs.length, 1)
     })
 
-    test('refuses a name whose client file exists', () => {
-        assert.throws(() => generate('Index'), /Index exists: .*client\/src\/index\.ts/)
+    test('refuses a name whose fixture page exists', () => {
+        assert.throws(() => generate('Index'), /Index exists: .*e2e-native\/fixture\/app\/index\.tsx/)
     })
 
     test('refuses when the Nitro version rule fails, before nitrogen and with no write', () => {
