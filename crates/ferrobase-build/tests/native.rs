@@ -471,6 +471,33 @@ async fn a_package_worklet_on_a_gesture_chain_gets_the_pass() {
     assert_eq!(factories(&code, "gesturelib_indexJs"), ["gesturelib_indexJs1Factory"], "{pan}");
 }
 
+/// R7: a package file with Flow types, a worklet and no `@flow` comment gets the Flow strip, then the worklets pass.
+#[tokio::test]
+async fn a_flow_package_with_worklets_gets_the_strip_then_the_worklets_pass() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    add_package(
+        &app,
+        "flow-worklets",
+        &[
+            ("package.json", "{\"name\": \"flow-worklets\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function pkgWorklet(x: number) {\n  'worklet';\n  return 'MARKER_PKG_WORKLET' + x;\n}\n"),
+        ],
+    );
+    let without = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    std::fs::write(
+        app.join("app/flowworklet.tsx"),
+        "import { pkgWorklet } from 'flow-worklets'\n\nexport default function FlowWorklet() { return String(pkgWorklet(1)) }\n",
+    )
+    .unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(code.contains("MARKER_PKG_WORKLET"), "the package is not in the bundle");
+    let near = code.find("MARKER_PKG_WORKLET").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
+    assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{near}");
+    assert!(!code.contains("x: number"), "{near}");
+}
+
 /// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
 /// workspace root), where the bundler also finds it. The worklets transform gets its version.
 #[tokio::test]

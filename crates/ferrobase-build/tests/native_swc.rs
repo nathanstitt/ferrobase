@@ -155,6 +155,16 @@ fn a_flow_mjs_and_cjs_in_node_modules_get_the_strip() {
     }
 }
 
+/// R7: a `node_modules` script with Flow, a worklet and no `@flow` comment gets the strip, then the worklets pass.
+#[test]
+fn a_flow_package_worklet_with_no_flow_comment_gets_the_strip_and_the_worklets_pass() {
+    let code = "export function w(x: number) {\n'worklet';\nreturn x;\n}\n";
+    let out = native_module_for_tests("/a/node_modules/fw/i.js", code, Some(WORKLETS_VERSION)).unwrap();
+    let out = out.expect("the module is transformed");
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(!out.contains(": number"), "{out}");
+}
+
 /// `async <T>(x) => x` is a generic arrow to Babel with no `@flow` comment too (its Flow plugin reads it ungated).
 #[test]
 fn an_async_generic_arrow_is_flow() {
