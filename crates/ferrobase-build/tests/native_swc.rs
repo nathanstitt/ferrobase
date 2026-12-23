@@ -1127,6 +1127,16 @@ fn a_field_with_no_value_in_a_node_modules_script_is_removed() {
         let out = native_module_for_tests(id, PARENT_SET_FIELD, None).unwrap();
         assert!(out.as_deref().is_some_and(|out| !out.contains("x;")), "{id}: {out:?}");
     }
+    // A computed key (Babel's `ClassProperty` too), a class expression, and a class inside a method of another class.
+    let parent = "class B { constructor() { this.x = 1 } }\nconst k = 'x';\n";
+    for (code, expected) in [
+        (format!("{parent}class A extends B {{ [k]; }}\nmodule.exports = new A().x;\n"), "1"),
+        (format!("{parent}const A = class extends B {{ x; }};\nmodule.exports = new A().x;\n"), "1"),
+        (format!("{parent}class O {{ make() {{ return new (class extends B {{ x; }})() }} }}\nmodule.exports = new O().make().x;\n"), "1"),
+    ] {
+        let out = native_module_for_tests("/a/node_modules/cls/k.js", &code, None).unwrap().unwrap_or_else(|| code.clone());
+        assert_eq!(run_commonjs(&out), expected, "{out}");
+    }
 }
 
 /// App source keeps a field with no value, with its bytes; so does a TypeScript file of `node_modules` (Rolldown's
