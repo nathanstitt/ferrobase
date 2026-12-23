@@ -2254,7 +2254,7 @@ mod tests {
 
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
@@ -2272,6 +2272,7 @@ mod tests {
             config: std::collections::BTreeMap::new(),
             secrets: std::collections::BTreeMap::new(),
             capabilities,
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
         };
