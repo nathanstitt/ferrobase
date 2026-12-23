@@ -45,11 +45,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, ClientDirs, Layout, app_path, classify, fold};
-use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
+use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, PageWait, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::lan::Lan;
+use super::missing::{self, CaseRule};
 use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
@@ -1973,9 +1974,11 @@ impl DevSession {
                 "/__ferrobase/dev/lazy",
                 get({
                     let lazy = shared.lazy.clone();
+                    let clients = shared.clients.clone();
                     move |Query(query): Query<LazyQuery>| {
                         let lazy = lazy.clone();
-                        async move { lazy_chunk(&lazy, query).await }
+                        let clients = clients.clone();
+                        async move { lazy_chunk(&clients, &lazy, query).await }
                     }
                 }),
             )
@@ -2980,27 +2983,28 @@ impl DevSession {
                 full = true;
                 Some(web.full_build().await.map_err(|error| error.diagnostics())?)
             } else {
-                // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
-                // file that no build read) is nothing for the engine: its build would scan the path as an entry and
-                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
-                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
-                // web build, which the production web build never does (`DevWeb::native_only`).
+                // As Metro's dev server, which builds only the files of its graph, the engine gets a path only when it
+                // is a module of the engine, or a path that a failed import of app code would have read (plan nb-g40,
+                // R1, `missing::pick`). The engine scans each other path as an entry: a file that no module uses would
+                // fail the build ("Cannot resolve entry module", a syntax error of a Markdown file) or join the web
+                // build, which production never does. A file of a native platform is never a web module
+                // (`DevWeb::native_only`, R9). A file of a package that comes from outside the app goes under the id
+                // that the engine has (its path through the link or its real path).
                 let modules = web.module_files();
-                // A file of a package that comes from outside the app is a module under its path through the link or
-                // under its real path: the change goes under the id that the engine has.
+                let missing = web.missing();
                 let links = self.layout.link_map();
-                let changes: Vec<FileChange> = classified
-                    .iter()
-                    .flat_map(|(change, c)| {
-                        links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
-                    })
-                    .filter(|(change, c)| {
-                        c.web
-                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
-                    })
-                    .map(|(change, _)| change)
-                    .collect();
-                if changes.is_empty() { None } else { Some(web.change(&changes).await) }
+                let candidates: Vec<FileChange> = classified.iter().filter(|(_, c)| c.web).map(|(change, _)| change.clone()).collect();
+                let mut picked = missing::pick(&candidates, &modules, &|_: &Path| false, &missing, &links, CaseRule::default());
+                let (kept, native): (Vec<FileChange>, Vec<FileChange>) =
+                    picked.kept.into_iter().partition(|change| modules.contains(&change.path) || !DevWeb::native_only(&change.path));
+                picked.kept = kept;
+                picked.dropped.extend(native);
+                // A dropped `Create`, `Delete` or `package.json` change can change a resolution: the engine clears its
+                // resolver cache before its next task (R10).
+                if picked.drops_a_resolution() {
+                    web.note_dropped();
+                }
+                if picked.kept.is_empty() { None } else { Some(web.change(&picked.kept).await) }
             }
         };
         let mut css_files_changed = false;
@@ -3446,10 +3450,18 @@ fn ca_certificate(ca_pem: Option<&str>) -> Response {
 /// ever, and the router shows no error of its own.
 const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
 
-/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
-async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
+/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID. A client id with no page waits for its `hello`
+/// ([`Clients::wait_for_page`]), here and not in the loop, so a request that waits holds up no turn and takes no place in
+/// the lazy queue: at most 5 s, at most 8 requests of one id and 64 in all; a refused `hello`, the limit or no place
+/// gives 404, the end of the session 503. Then the loop's answer (the loop checks the page again).
+async fn lazy_chunk(clients: &Clients, lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    match clients.wait_for_page(&query.client).await {
+        PageWait::Joined => {}
+        PageWait::Refused | PageWait::Limit | PageWait::Full => return StatusCode::NOT_FOUND.into_response(),
+        PageWait::Closed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let (answer, answered) = oneshot::channel();
     // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.

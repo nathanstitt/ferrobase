@@ -45,6 +45,11 @@ for file in "${FIXTURE_EDITED_FILES[@]}"; do
 done
 fixture_mark "$FIX" app/extra.tsx
 echo "route" > "$FIX/app/extra.tsx"
+fixture_mark "$FIX" native-lab/notes.md
+mkdir -p "$FIX/native-lab"
+echo "notes" > "$FIX/native-lab/notes.md"
+fixture_mark "$FIX" lib/fresh-value.ts
+echo "fresh" > "$FIX/lib/fresh-value.ts"
 echo "own change" > "$FIX/app/index.tsx"
 
 fixture_reset "$FIX" > /dev/null 2>&1
@@ -55,6 +60,9 @@ for file in "${FIXTURE_EDITED_FILES[@]}"; do
 done
 check "each marked file is as in git" "$RESTORED"
 check "the added route is gone" "$([ ! -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
+check "the added files of the flow unused are gone, with the directory native-lab" \
+    "$([ ! -e "$FIX/native-lab" ] && [ ! -e "$FIX/lib/fresh-value.ts" ] && echo 0 || echo 1)"
+check "a directory with other files stays" "$([ -f "$FIX/lib/dev-helper.ts" ] && echo 0 || echo 1)"
 check "a file that the runner does not edit keeps its change" "$([ "$(cat "$FIX/app/index.tsx")" = "own change" ] && echo 0 || echo 1)"
 check "the markers are gone after the reset" "$([ -z "$(ls "$(fixture_markers "$FIX")" 2> /dev/null)" ] && echo 0 || echo 1)"
 
@@ -106,6 +114,27 @@ git -C "$FIX" checkout -- app/dev.tsx
 fixture_unmark "$FIX" app/dev.tsx
 fixture_reset "$FIX" > /dev/null 2>&1
 check "a run that ended well leaves a clean reset" "$?"
+
+# The port of the dev server of run-dev.sh (lib/dev-port.sh): from the ready line that wait_event matched, never a guess.
+# shellcheck source=SCRIPTDIR/dev-port.sh
+source "$HERE/dev-port.sh" || { echo "  FAIL lib/dev-port.sh does not load"; exit 1; }
+check "the port of a ready line" \
+    "$([ "$(dev_ready_port '{"event":"ready","url":"http://127.0.0.1:53017","native":[]}')" = 53017 ] && echo 0 || echo 1)"
+check "the port of a ready line with a slash" \
+    "$([ "$(dev_ready_port '{"event":"ready","url":"http://127.0.0.1:53017/"}')" = 53017 ] && echo 0 || echo 1)"
+for line in '{"event":"building"}' '{"event":"ready"}' 'not json' ''; do
+    if dev_ready_port "$line" > /dev/null; then status=1; else status=0; fi
+    check "no port from the line '$line'" "$status"
+done
+for url in 'http://127.0.0.1:0/' 'http://127.0.0.1:65536/' 'http://127.0.0.1:08081/' 'http://127.0.0.1/' \
+    'http://10.0.0.2:8081/' 'http://127.0.0.1:80a/'; do
+    if dev_ready_port "{\"event\":\"ready\",\"url\":\"$url\"}" > /dev/null; then status=1; else status=0; fi
+    check "no port from the ready URL $url" "$status"
+done
+PREFS=$(android_dev_host_prefs localhost:53017)
+check "the preferences set debug_http_host" "$([[ "$PREFS" == *'<string name="debug_http_host">localhost:53017</string>'* ]] && echo 0 || echo 1)"
+if android_dev_host_prefs "localhost:1'</string>" > /dev/null; then status=1; else status=0; fi
+check "no preferences for a host with markup or quotes" "$status"
 
 if [ "$FAILED" != 0 ]; then
     echo "fixture-test: $PASSED checks ok, $FAILED failed"
