@@ -222,9 +222,10 @@ async fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only()
 }
 
 /// Plan Task 8: the uninstall of `notes` deletes its audit rows with no capture. The raise of the uninstall closes the
-/// superuser's connection with 1012; it resumes, and its `sub` with `since` gets a snapshot with none of the rows.
+/// connections of the superuser and of a member of the group with 1012; each resumes, and its `sub` with `since` gets a
+/// snapshot with none of the rows.
 #[tokio::test]
-async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_sub() {
+async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_and_a_member() {
     let server = serve().await;
     // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
     server
@@ -240,6 +241,12 @@ async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_sub() {
     let snapshot = subscribe(&mut dave, &mut held, "d", &of(SHARED)).await;
     assert_eq!(rows(&snapshot), [row("create", "s1")]);
     let since = snapshot["seq"].as_u64().unwrap();
+    // Carol is no superuser: she reads the rows as a member of the group.
+    let (mut carol, carol_ready) = Client::connect_resuming(server.port, &test_id("carol"), None).await;
+    let carol_session = carol_ready["session"].as_str().unwrap().to_string();
+    let carol_snapshot = subscribe(&mut carol, &mut held, "c", &of(SHARED)).await;
+    assert_eq!(rows(&carol_snapshot), [row("create", "s1")]);
+    let carol_since = carol_snapshot["seq"].as_u64().unwrap();
 
     let collections: Vec<_> =
         ["notes/shared", "notes/memo", "notes/loose"].map(|c| ferrobase_data::CollectionName::parse(c).unwrap()).into();
@@ -258,6 +265,13 @@ async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_sub() {
     let answer = dave.next().await;
     assert_eq!(answer["t"], "snapshot", "a cursor from before the uninstall gets a snapshot: {answer}");
     assert_eq!(rows(&answer), Vec::new(), "the rows of the package are gone");
+
+    assert_eq!(carol.close_before_pong().await, Some(1012), "the raise closes the connection of a member too");
+    let (mut carol, _) = Client::connect_resuming(server.port, &test_id("carol"), Some(&carol_session)).await;
+    carol.send(json!({"t": "sub", "id": "c2", "collection": AUDIT, "where": of(SHARED), "since": carol_since})).await;
+    let answer = carol.next().await;
+    assert_eq!(answer["t"], "snapshot", "a cursor from before the uninstall gets a snapshot: {answer}");
+    assert_eq!(rows(&answer), Vec::new(), "the member gets no row of the removed package");
 }
 
 /// A sub and an aggregate on `audit` need `collection` `_eq` a value in their `where`.

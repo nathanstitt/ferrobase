@@ -3,6 +3,8 @@
 
 #[path = "support/aggregate_model.rs"]
 mod aggregate_model;
+#[path = "support/audit_fixture.rs"]
+mod audit_fixture;
 #[path = "support/auth_fixture.rs"]
 mod auth_fixture;
 #[path = "support/before.rs"]

@@ -3,6 +3,7 @@
 //! the caller's transaction, and the rows of another package stay.
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
+use crate::audit_fixture;
 use crate::support;
 
 use ferrobase_data::{
@@ -10,12 +11,14 @@ use ferrobase_data::{
     uninstall::{owned_on, uninstall_on},
 };
 
-/// The core collection `audit`, as `crates/ferrobase/core/schema.compiled.json` has it (its read rule aside).
-const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
-
 /// One collection `items` with a field `title`; each user may write it.
 const ITEMS: &str = r#"{"formatVersion":6,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+
+/// `items` and `gone`, each with a field `title`; each user may write them.
+const ITEMS_AND_GONE: &str = r#"{"formatVersion":6,"collections":{
+    "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
+    "gone":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// `_secrets` as the auth crate makes it on a real server: `uninstall_on` deletes the package's secrets.
 const SECRETS: &str = r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#;
@@ -30,11 +33,18 @@ fn address(text: &str) -> CollectionName {
 
 /// `demo/items` and `other/items`, both registered with `title`.
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
-    schema.merge(Schema::from_compiled(&package("demo"), ITEMS).unwrap()).unwrap();
-    schema.merge(Schema::from_compiled(&package("other"), ITEMS).unwrap()).unwrap();
+    schema_of(&[("demo", ITEMS), ("other", ITEMS)], &["demo/items", "other/items"])
+}
+
+/// The core schema and each `(package, compiled schema)` of `packages`; each collection of `audited` is registered with
+/// `title`.
+fn schema_of(packages: &[(&str, &str)], audited: &[&str]) -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
+    for (name, compiled) in packages {
+        schema.merge(Schema::from_compiled(&package(name), compiled).unwrap()).unwrap();
+    }
     let entry = || AuditEntry { fields: vec!["title".into()], parent: None };
-    schema.set_audit(AuditSet::new([(address("demo/items"), entry()), (address("other/items"), entry())]));
+    schema.set_audit(AuditSet::new(audited.iter().map(|collection| (address(collection), entry()))));
     schema.validate().unwrap();
     schema
 }
@@ -46,19 +56,25 @@ struct Fx {
 
 /// Two audit rows of `demo/items` (a create and an update of `d1`) and one of `other/items` (a create of `o1`).
 fn open() -> Fx {
+    let fx = open_with(schema());
+    fx.db.write_as(&Authority::Full, vec![insert("demo/items", "d1", "one"), insert("other/items", "o1", "uno")]).unwrap();
+    let set: Row = [("title".to_string(), Value::Text("two".into()))].into();
+    fx.db.write_as(&Authority::Full, vec![Op::Update { collection: address("demo/items"), id: test_id("d1").into(), set }]).unwrap();
+    fx
+}
+
+/// A database of `schema` with its tables and `_secrets`, and no row.
+fn open_with(schema: Schema) -> Fx {
     let dir = ferrobase_testlog::private_tempdir();
     let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
-    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = support::ddl(&schema());
+    let ddl = support::ddl(&schema);
+    let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl)?;
         conn.execute_batch(SECRETS)
     })
     .unwrap()
     .unwrap();
-    db.write_as(&Authority::Full, vec![insert("demo/items", "d1", "one"), insert("other/items", "o1", "uno")]).unwrap();
-    let set: Row = [("title".to_string(), Value::Text("two".into()))].into();
-    db.write_as(&Authority::Full, vec![Op::Update { collection: address("demo/items"), id: test_id("d1").into(), set }]).unwrap();
     Fx { db, _dir: dir }
 }
 
@@ -122,4 +138,29 @@ fn a_rolled_back_uninstall_keeps_the_audit_rows() {
         .unwrap();
     assert_eq!(deleted, Some(2), "the uninstall deleted the rows in its transaction");
     assert_eq!(fx.audit_rows(), before, "the rollback keeps them");
+}
+
+/// The rows go by the address range of the package, not by its current collections: a row of `demo/gone` (a collection
+/// that an earlier version of `demo` dropped, so not in the list) is counted and goes, and a row of `demox/items` (a
+/// package whose name starts with `demo`) stays.
+#[test]
+fn an_uninstall_removes_the_rows_of_a_dropped_collection_and_keeps_another_package_with_the_prefix() {
+    let schema = schema_of(&[("demo", ITEMS_AND_GONE), ("demox", ITEMS)], &["demo/items", "demo/gone", "demox/items"]);
+    let fx = open_with(schema);
+    let writes = vec![insert("demo/items", "d1", "one"), insert("demo/gone", "g1", "gone"), insert("demox/items", "x1", "ex")];
+    fx.db.write_as(&Authority::Full, writes).unwrap();
+    let current = vec![address("demo/items")];
+    let owned = fx.db.read_for_tests(move |conn| Ok(owned_on(conn, &package("demo"), &current))).unwrap().unwrap();
+    assert_eq!(owned.core_rows.get("audit"), Some(&2), "{:?}", owned.core_rows);
+    let report = fx
+        .db
+        .with_writer(|conn| {
+            let tx = conn.transaction().unwrap();
+            let report = uninstall_on(&tx, &package("demo"), &[address("demo/items")], &[], 0).unwrap();
+            tx.commit().unwrap();
+            report
+        })
+        .unwrap();
+    assert_eq!(report.deleted.get("audit"), Some(&2), "{:?}", report.deleted);
+    assert_eq!(fx.audit_rows(), [row("demox/items", "create", "x1")], "only the row of `demox` stays");
 }

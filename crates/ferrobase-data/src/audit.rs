@@ -165,8 +165,8 @@ thread_local! {
 /// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of the audit rows of
 /// a commit, one step of the retention trim ([`trim_step`]), and the uninstall of a package (`uninstall::uninstall_on`),
 /// around its delete of the rows of the package. No statement of a caller (raw SQL, an `also` step, a package, a hook)
-/// runs while one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass, so no holder puts
-/// its statement in a statement cache: other code that prepared the same text would find it there.
+/// runs while one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass, so no
+/// holder puts its statement in a statement cache: other code that prepared the same text would find it there.
 pub(crate) struct AuditPass {
     // The count is of this thread: the value must be dropped on it.
     _thread: PhantomData<*const ()>,

@@ -4,6 +4,7 @@
 //! a relation, an `_exists` or a `_through`. The audit writer and the retention trim still write it.
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
+use crate::audit_fixture;
 use crate::events;
 use crate::support;
 
@@ -19,9 +20,6 @@ use ferrobase_data::{
     package_scope::{PackageDb, PackageScope},
     test_id, test_user,
 };
-
-/// The core collection `audit`, as `crates/ferrobase/core/schema.compiled.json` has it (its read rule aside).
-const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `demo/items`, registered with its field `title`; each user may write it.
 const DEMO: &str = r#"{"formatVersion":6,"collections":{
@@ -43,7 +41,7 @@ fn demo() -> PackageName {
 }
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
     schema.merge(Schema::from_compiled(&demo(), DEMO).unwrap()).unwrap();
     schema.set_audit(AuditSet::new([(items(), AuditEntry { fields: vec!["title".into()], parent: None })]));
     schema.validate().unwrap();
@@ -339,7 +337,7 @@ fn package_schema(fields: &str, read: &str) -> Result<(), String> {
     let json = format!(
         r#"{{"formatVersion":6,"collections":{{"items":{{"fields":{{"title":{{"type":"text","required":false}}{fields}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
     );
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).map_err(|e| e.to_string())?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).map_err(|e| e.to_string())?;
     schema.merge(Schema::from_compiled(&demo(), &json).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     schema.validate().map_err(|e| e.to_string())
 }

@@ -3,6 +3,7 @@
 //! the refusal of a commit whose changed row cannot be recorded.
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
+use crate::audit_fixture;
 use crate::events;
 use crate::scripted;
 use crate::support;
@@ -15,9 +16,6 @@ use ferrobase_data::{
 };
 use scripted::{Script, Scripted};
 use serde_json::json;
-
-/// The core collection `audit`, as `crates/ferrobase/core/schema.compiled.json` has it.
-const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `demo/items`, registered with its fields `title`, `body` and `project` (the parent), not `note`. An item goes with its
 /// project (`cascade`). `demo/projects` is not registered.
@@ -43,7 +41,7 @@ fn audit() -> CollectionName {
 }
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
     let entry = AuditEntry { fields: vec!["title".into(), "body".into(), "project".into()], parent: Some("project".into()) };
     schema.set_audit(AuditSet::new([(items(), entry)]));
