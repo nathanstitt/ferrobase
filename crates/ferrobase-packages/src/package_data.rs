@@ -600,16 +600,17 @@ impl PackageData {
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let request_id = format!("{}:{number}", self.reach.package);
+        // A write of server code (a Rust package): the source `Server`.
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
             // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
             // oracle), and `None` for an insert.
             let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
+            code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
         }
-        let origin =
-            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 

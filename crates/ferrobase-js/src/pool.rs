@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
-    HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest,
-    TxServer, User, WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
+    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
+    TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
@@ -451,6 +451,9 @@ pub(crate) struct Shared {
     pub(crate) after: Backlog,
     /// The HTTP client of `fetch` and its limits: one for the pool.
     pub(crate) egress: Arc<Egress>,
+    /// The pauses of the watchdog that a test asked for (`Pool::pause_watchdog_for_tests`).
+    #[cfg(feature = "test-support")]
+    pub(crate) watchdog_pause: Mutex<Option<Arc<watchdog::Pause>>>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -709,7 +712,7 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
-    /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
+    /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
@@ -802,6 +805,8 @@ impl Pool {
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
             egress,
+            #[cfg(feature = "test-support")]
+            watchdog_pause: Mutex::new(None),
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
@@ -1278,6 +1283,22 @@ impl Pool {
         self.shared.watch.notify_one();
     }
 
+    /// Stops the watchdog at each point of the abandonment of a write thread until the test lets it go on (see
+    /// [`WatchdogPauses`](crate::WatchdogPauses)). A drop of the value ends the pauses.
+    #[cfg(feature = "test-support")]
+    pub fn pause_watchdog_for_tests(&self) -> crate::WatchdogPauses {
+        let (pauses, pause) = crate::WatchdogPauses::new();
+        *self.shared.watchdog_pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(pause));
+        pauses
+    }
+
+    /// The count of the changes of the pool that wake the waits for the counts (`wait_for_counts`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn changes_for_tests(&self) -> u64 {
+        self.shared.changes.count()
+    }
+
     /// Blocks until the thread of the write runtime `slot` started `count` reloads of its runtime (the test event of
     /// `Engine::reload_write`): the end of the load is set, so the test can move the timer past the load limit.
     ///
@@ -1366,13 +1387,13 @@ impl Pool {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
     }
 
-    /// Gives the pool the read of the audit log of `ctx.auth.events` (the read of the audit log by managers, Task 4). With
+    /// Gives the pool the read of the auth event log of `ctx.auth.events` (the read of the auth event log by managers, Task 4). With
     /// none attached, `ctx.auth.events` throws `unavailable_here`.
     pub fn attach_auth_events(&self, events: Arc<dyn AppAuthEvents>) {
         *self.auth_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
     }
 
-    /// The attached read of the audit log.
+    /// The attached read of the auth event log.
     pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -2006,11 +2027,11 @@ impl ServerCode for Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &Origin,
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError> {
-        self.guard_ending(session, user, request_id, (ops, old), None)
+        self.guard_ending(session, user, origin, (ops, old), None)
     }
 }
 
@@ -2030,7 +2051,7 @@ impl Pool {
         old: &[Option<Row>],
         until: Instant,
     ) -> Result<(), WriteError> {
-        self.guard_until(session, user, "guard-until-test", ops, old, until)
+        self.guard_until(session, user, &Origin::new("guard-until-test".to_string(), Some(user.clone())), ops, old, until)
     }
 
     /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
@@ -2044,7 +2065,7 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &Origin,
         ops: &[Op],
         old: &[Option<Row>],
         until: Instant,
@@ -2052,10 +2073,10 @@ impl Pool {
         // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
         // from the pool's timer. With a held timer the two clocks are one.
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) {
-            return self.guard_ending(session, user, request_id, (ops, old), Some(until));
+            return self.guard_ending(session, user, origin, (ops, old), Some(until));
         }
         let rest = until.saturating_duration_since(self.shared.timer.now());
-        self.guard_ending(session, user, request_id, (ops, old), Instant::now().checked_add(rest))
+        self.guard_ending(session, user, origin, (ops, old), Instant::now().checked_add(rest))
     }
 
     /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
@@ -2086,7 +2107,7 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        write: &Origin,
         (ops, old): (&[Op], &[Option<Row>]),
         call_end: Option<Instant>,
     ) -> Result<(), WriteError> {
@@ -2094,7 +2115,8 @@ impl Pool {
         // The CPU time and the wall time of the guards of the batch so far.
         let (mut batch_cpu, mut batch_wall) = (Duration::ZERO, Duration::ZERO);
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin::new(request_id.to_string(), Some(user.clone()));
+        // The request id and the source of the write; `user` as the caller, as for each guard call before.
+        let origin = Origin { source: write.source, ..Origin::new(write.request_id.clone(), Some(user.clone())) };
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);
@@ -2127,6 +2149,8 @@ impl Pool {
                     operation: Some(operation),
                     input: HookInput::Guard { user: user.clone(), values: values.clone(), old: stored.clone() },
                     origin: origin.clone(),
+                    // A guard runs only for a user's op.
+                    authority: HookAuthority::User,
                 };
                 let outcome = session.call(call, &mut reader, HookDeadline { cpu: Some(cpu), wall });
                 op_cpu = op_cpu.saturating_add(outcome.cpu);

@@ -381,6 +381,27 @@ async fn plain_tailwind_compiles_the_classes_of_the_app_sources() {
     );
 }
 
+/// G83: the class scan does not read `.ferrobase` (the seed snapshots of the app), also when an `@source` names the
+/// app root; another dot directory is still read.
+#[tokio::test]
+async fn the_class_scan_does_not_read_the_ferrobase_directory() {
+    let files = [
+        ("package.json", "{\"name\": \"plain\", \"dependencies\": {\"tailwindcss\": \"4.3.5\"}}"),
+        ("app/_layout.tsx", LAYOUT_WITH_CSS),
+        ("app/index.tsx", "export default function P() { return 'bg-red-500' }\n"),
+        (".ferrobase/cache/seed/k/files/a.html", "<p class=\"italic\"></p>\n"),
+        (".other/b.html", "<p class=\"underline\"></p>\n"),
+        ("global.css", "@import 'tailwindcss';\n@source './';\n"),
+    ];
+    let dir = small_app(&files, false);
+    let (output, built, _out) = build(&app_of(&dir)).await.unwrap();
+    let css = stylesheet(&output, &built);
+    for class in [".bg-red-500", ".underline"] {
+        assert!(css.contains(class), "{class} is not in the CSS");
+    }
+    assert!(!css.contains(".italic"), "a class of a seed snapshot is in the CSS");
+}
+
 /// uniwind's build code reads only what the build grants: an `@import` of a file outside the app is
 /// refused (Tailwind's compile and uniwind's theme scan both read it).
 #[tokio::test]

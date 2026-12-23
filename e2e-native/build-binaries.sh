@@ -75,6 +75,8 @@ source "$HERE/lib/record.sh"
 source "$HERE/lib/ios-network-config.sh"
 # shellcheck source=lib/fixture-lock.sh
 source "$HERE/lib/fixture-lock.sh"
+# shellcheck source=lib/ios-prebuilt.sh
+source "$HERE/lib/ios-prebuilt.sh"
 # The script changes the fixture's node_modules in place (a clean install, One's prebuild, Gradle's directories):
 # it holds the lock of that tree from here to its end, and refuses to start while tools/ota-patch-check.sh or
 # another build uses it.
@@ -249,6 +251,10 @@ if [ "$PLATFORM" = ios ]; then
     # Clean rule: delete only the derived data of this build. Deleting all of ios/build also deletes files that
     # pod install wrote there.
     rm -rf "$FIXTURE/ios/build/dd"
+    # The prebuilt React Native pods can hold the files of the other configuration with no marker that says so (a
+    # copied release prebuild; the markers were gone in the NB-1 debug build, cause not found). A marker that is no
+    # configuration makes each pod's build phase extract the flavor of this build (lib/ios-prebuilt.sh).
+    ios_prebuilt_flavor_unknown "$FIXTURE/ios/Pods" || exit 1
     cd "$FIXTURE/ios"
     # SKIP_BUNDLING: React Native's bundle phase does not run Metro. A release binary gets the bundle of build-native
     # below; a debug binary gets its bundle from the dev server. xcodebuild and its child processes run with the

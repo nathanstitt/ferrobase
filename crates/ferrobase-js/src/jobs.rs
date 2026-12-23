@@ -100,9 +100,11 @@ struct Inner {
     clock: Arc<dyn Clock>,
     settings: JobSettings,
     permits: Arc<Semaphore>,
-    /// The runs that hold a claim: counted from before the claim to after the end of the row, so that a `running` row
-    /// is always counted.
-    running: AtomicUsize,
+    /// The claims of the runner: counted from before the claim to after the end of the row, so that a `running` row
+    /// is always counted (`idle` reads it). A claim that finds no due job is counted too, while it is in flight.
+    in_claim: AtomicUsize,
+    /// The runs of claimed jobs: counted from the claim that got a job to after the end of its row (`Jobs::running`).
+    runs: AtomicUsize,
     /// The runs that ended (their row was changed after the run).
     ended: AtomicU64,
     /// The claims that failed.
@@ -173,7 +175,8 @@ impl Jobs {
             database,
             settings,
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
-            running: AtomicUsize::new(0),
+            in_claim: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
             waits_for_after: AtomicU64::new(0),
@@ -195,10 +198,10 @@ impl Jobs {
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
-    /// The runs that hold a claim now.
+    /// The runs of claimed jobs now. A claim in flight that finds no due job is no run.
     #[must_use]
     pub fn running(&self) -> usize {
-        self.inner.running.load(Ordering::SeqCst)
+        self.inner.runs.load(Ordering::SeqCst)
     }
 
     /// The runs that hold a claim and run on `pool` (the drain of an old pool waits until it is 0).
@@ -236,7 +239,7 @@ impl Jobs {
                     move || database.next_job_at().map_err(|error| error.to_string())
                 })
                 .await;
-                let quiet = inner.running.load(Ordering::SeqCst) == 0;
+                let quiet = inner.in_claim.load(Ordering::SeqCst) == 0;
                 match next {
                     Ok(next) if quiet && next.is_none_or(|at| at > inner.clock.now_ms()) => return,
                     Ok(_) => {}
@@ -435,6 +438,7 @@ async fn run_loop(inner: Arc<Inner>) {
         match claimed {
             Ok(Some(job)) => {
                 backoff = None;
+                claim.got_job();
                 inner.bump_state();
                 #[cfg(feature = "test-support")]
                 inner.hold_claim().await;
@@ -527,17 +531,27 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
     }
 }
 
-/// A claim of the runner: counted as running from before the claim; its drop counts the end. After `on_pool`, the run is
-/// counted in `Inner::on_pools` too, from before the run to after the end of its row.
+/// A claim of the runner: counted in `Inner::in_claim` from before the claim; its drop counts the end. After `got_job`, it
+/// is counted in `Inner::runs` too; after `on_pool`, in `Inner::on_pools` too, from before the run to after the end of
+/// its row.
 struct Claim {
     inner: Arc<Inner>,
     pool: Option<PoolKey>,
+    run: bool,
 }
 
 impl Claim {
     fn new(inner: &Arc<Inner>) -> Claim {
-        inner.running.fetch_add(1, Ordering::SeqCst);
-        Claim { inner: inner.clone(), pool: None }
+        inner.in_claim.fetch_add(1, Ordering::SeqCst);
+        Claim { inner: inner.clone(), pool: None, run: false }
+    }
+
+    /// Counts the claim as a run: the claim got a job.
+    fn got_job(&mut self) {
+        if !self.run {
+            self.inner.runs.fetch_add(1, Ordering::SeqCst);
+            self.run = true;
+        }
     }
 
     /// Counts the run on the pool of the key `key`.
@@ -554,7 +568,8 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        // The count of the pool goes first: `idle` sees `running` at 0 only after the count of each pool is 0 too.
+        // The count of the pool and the run go first: `idle` sees `in_claim` at 0 only after the count of each pool and the
+        // runs are 0 too.
         if let Some(key) = self.pool {
             let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(index) = on_pools.iter().position(|(address, _)| *address == key) {
@@ -564,7 +579,10 @@ impl Drop for Claim {
                 }
             }
         }
-        self.inner.running.fetch_sub(1, Ordering::SeqCst);
+        if self.run {
+            self.inner.runs.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inner.in_claim.fetch_sub(1, Ordering::SeqCst);
         self.inner.bump_state();
     }
 }
