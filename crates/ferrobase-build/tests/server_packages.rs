@@ -578,6 +578,20 @@ async fn a_package_imports_its_own_server_files_by_its_npm_name() {
     assert!(code_of(&bundle, "server/core.js").contains("MARKER_PARSE"));
 }
 
+/// Task 8b, item 1: a folder target with no extension (TinyCld's map) gives the `index` file of a directory to a server
+/// file.
+#[tokio::test]
+async fn a_folder_target_gives_an_index_file_to_a_server_file() {
+    let by_name = uses_norm("@t/a/shared/baz");
+    let dir = app(&[("packages/a/shared/baz/index.ts", NORM), ("packages/b/server/index.ts", &by_name)]);
+    let mut a = map_package(dir.path(), "a", &[], &[]);
+    a.exports =
+        parse_exports(&serde_json::json!({"./client/*": "./client/*", "./server/*": "./server/*", "./shared/*": "./shared/*"})).unwrap();
+    let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new()).unwrap();
+    let bundle = built_imports(dir.path(), &["b"], &imports).await;
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+}
+
 /// Review Focus 2: an entry that re-exports a private file whose closure reaches `ferrobase:server` is not pure.
 #[tokio::test]
 async fn an_entry_that_reaches_the_instance_is_not_pure() {

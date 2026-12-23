@@ -180,6 +180,18 @@ async fn run_with(
     imports: PackageImports,
     marker: &str,
 ) -> Result<String, Vec<Diagnostic>> {
+    run_on(mode, Platform::Ios, root, packages, imports, marker).await
+}
+
+/// As [`run_with`], with the native `platform` of a native or dev native build (a web build has none).
+async fn run_on(
+    mode: Mode,
+    platform: Platform,
+    root: &Path,
+    packages: Vec<ClientPackage>,
+    imports: PackageImports,
+    marker: &str,
+) -> Result<String, Vec<Diagnostic>> {
     let watch = CompileWatch::default().with_client_packages(packages).with_package_imports(imports);
     match mode {
         Mode::Web => {
@@ -205,10 +217,10 @@ async fn run_with(
             let out = ferrobase_testlog::private_tempdir();
             let dir = out.path().join("native");
             if !marker.is_empty() {
-                build_native(root, &dir, &native_options(CompileWatch::default())).await.unwrap();
+                build_native(root, &dir, &NativeOptions { platform, ..native_options(CompileWatch::default()) }).await.unwrap();
                 assert!(!texts(&dir).is_empty());
             }
-            match build_native(root, &dir, &native_options(watch)).await {
+            match build_native(root, &dir, &NativeOptions { platform, ..native_options(watch) }).await {
                 Ok(_) => Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap()),
                 Err(error) => {
                     let errors = error.diagnostics();
@@ -241,7 +253,7 @@ async fn run_with(
             result
         }
         Mode::DevNative => {
-            let (dev, first) = DevNative::start(root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+            let (dev, first) = DevNative::start(root, ferrobase_build::NativeDevOptions { watch, ..options(platform) }).await.unwrap();
             let result = match first.build {
                 Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
                 Err(errors) => Err(errors),
@@ -522,6 +534,44 @@ async fn a_platform_file_of_an_entry_is_taken() {
             for marker in [other, "MARKER_PLAIN"] {
                 assert!(!text.contains(marker), "{mode:?} {target}: {marker} is in the output");
             }
+        }
+    }
+}
+
+/// The map of TinyCld's packages (Task 8b): one target with no extension for each folder.
+fn folders_map() -> serde_json::Value {
+    json!({"./client/*": "./client/*", "./server/*": "./server/*", "./shared/*": "./shared/*"})
+}
+
+/// Task 8b, item 1: a target with no extension takes the platform file of its stem (`foo.ios.tsx`, `foo.android.tsx`)
+/// and the platform `index` file of its directory (`bar/index.web.tsx`, `bar/index.native.tsx`), on each platform.
+#[tokio::test]
+async fn a_folder_target_takes_the_platform_and_index_files() {
+    let foo = ["MARKER_FOO_IOS", "MARKER_FOO_ANDROID", "MARKER_FOO_PLAIN"];
+    let bar = ["MARKER_BAR_WEB", "MARKER_BAR_NATIVE", "MARKER_BAR_PLAIN"];
+    let cases = [
+        (Mode::Web, Platform::Ios, "MARKER_FOO_PLAIN", "MARKER_BAR_WEB"),
+        (Mode::DevWeb, Platform::Ios, "MARKER_FOO_PLAIN", "MARKER_BAR_WEB"),
+        (Mode::Native, Platform::Ios, "MARKER_FOO_IOS", "MARKER_BAR_NATIVE"),
+        (Mode::DevNative, Platform::Ios, "MARKER_FOO_IOS", "MARKER_BAR_NATIVE"),
+        (Mode::Native, Platform::Android, "MARKER_FOO_ANDROID", "MARKER_BAR_NATIVE"),
+        (Mode::DevNative, Platform::Android, "MARKER_FOO_ANDROID", "MARKER_BAR_NATIVE"),
+    ];
+    for (mode, platform, own_foo, own_bar) in cases {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/client/foo.ios.tsx", "export default 'MARKER_FOO_IOS'\n");
+        write(root, "packages/notes/client/foo.android.tsx", "export default 'MARKER_FOO_ANDROID'\n");
+        write(root, "packages/notes/client/foo.tsx", "export default 'MARKER_FOO_PLAIN'\n");
+        write(root, "packages/notes/client/bar/index.web.tsx", "export default 'MARKER_BAR_WEB'\n");
+        write(root, "packages/notes/client/bar/index.native.tsx", "export default 'MARKER_BAR_NATIVE'\n");
+        write(root, "packages/notes/client/bar/index.tsx", "export default 'MARKER_BAR_PLAIN'\n");
+        let route = route_of(&[("foo", "@t/notes/client/foo"), ("bar", "@t/notes/client/bar")]);
+        let (client, imports) = peers(root, folders_map(), &route);
+        let text = run_on(mode, platform, root, client, imports, "").await.unwrap_or_else(|errors| panic!("{mode:?} {platform}: {errors:#?}"));
+        for marker in foo.iter().chain(&bar) {
+            let wanted = *marker == own_foo || *marker == own_bar;
+            assert_eq!(text.contains(marker), wanted, "{mode:?} {platform}: {marker}");
         }
     }
 }
