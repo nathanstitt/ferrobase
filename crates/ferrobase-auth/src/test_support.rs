@@ -1146,7 +1146,7 @@ fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<User
 /// The callback of a [`UserChanges`] cell and the hub's `on_commit`, for a server's database.
 type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>);
 
-/// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
+/// As `open_database`; with `server`, the changes also go to the cell and the commits to the hub.
 /// The compiled schema of the package `demo` of the test server: one collection, `notes`.
 pub const APP_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 

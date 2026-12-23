@@ -112,11 +112,12 @@ pub struct ConfigCommon {
     /// The public URL, as for `serve`.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
-    /// The .env file; the default is <data>/.env when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The .env file; the default is `<data>/.env` when it exists.
+    // `help` keeps the backticks of rustdoc out of `--help`; so below.
+    #[arg(long, value_name = "PATH", help = "The .env file; the default is <data>/.env when it exists")]
     pub env_file: Option<PathBuf>,
-    /// The configuration file; the default is <data>/ferrobase.toml when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The configuration file; the default is `<data>/ferrobase.toml` when it exists.
+    #[arg(long, value_name = "PATH", help = "The configuration file; the default is <data>/ferrobase.toml when it exists")]
     pub config: Option<PathBuf>,
 }
 

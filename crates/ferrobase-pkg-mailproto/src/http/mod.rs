@@ -132,7 +132,7 @@ pub(crate) fn refused(refusal: &BearerRefusal) -> Response {
     response
 }
 
-/// A step of the HTML read that a test can wait on ([`HttpProbe::set_html_hook`]).
+/// A step of the HTML read that a test can wait on (`HttpProbe::set_html_hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HtmlStep {
     /// The row has no cache of this sanitizer version; the read goes to the gate of the message next.

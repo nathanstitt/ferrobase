@@ -627,7 +627,7 @@ impl Backend {
 type ShutdownEnd = std::sync::mpsc::Receiver<Result<(), WriterPanicked>>;
 
 /// Stops `database` on a thread of its own and waits for it with `wait` ([`STOP_LIMIT`] in the product; a test gives a
-/// wait that it ends): the failure path of [`start_backend`], which is not async. At the limit the thread goes on, with no
+/// wait that it ends): the failure path of `start_backend`, which is not async. At the limit the thread goes on, with no
 /// one to wait for it.
 fn shutdown_within(
     database: Arc<Database>,
@@ -699,7 +699,7 @@ pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInpu
     start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &convert, |_| {})
 }
 
-/// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
+/// `start_backend` that gives the database to `opened` as soon as it is open, before its migrations: the dev session
 /// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
 /// It blocks (the load of the pool, the writer): the dev session runs it on a blocking thread, inside the runtime that
 /// runs the job runner. The pool gets the engine counts `counts` of the session or the command that starts it.

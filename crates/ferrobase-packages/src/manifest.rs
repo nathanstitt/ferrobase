@@ -9,7 +9,7 @@ use crate::npm::NpmName;
 use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
-/// The `formatVersion` of the compiled manifest (spec 5.1). **[hard]**
+/// The `formatVersion` of the compiled manifest (spec 5.1). **\[hard\]**
 pub const MANIFEST_FORMAT: u32 = 1;
 
 /// A JS package or a Rust package (spec 3).
@@ -221,7 +221,7 @@ pub struct HelpTokenSource {
     pub setting: String,
 }
 
-/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **\[hard\]** The keys are written in this order, each always
 /// but `routeMemoryMb`, which is written only when it has a value.
 ///
 /// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent

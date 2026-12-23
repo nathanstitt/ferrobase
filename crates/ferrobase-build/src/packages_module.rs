@@ -298,7 +298,7 @@ pub(crate) struct PackageIds {
     help: BTreeSet<String>,
 }
 
-/// What the plugin does with an import that this module family answers ([`PackagesModules::step`]).
+/// What the plugin does with an import that this module family answers (`PackagesModules::step`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// The id of a virtual module of the family.

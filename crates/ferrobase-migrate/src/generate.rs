@@ -4,7 +4,7 @@
 //! # Planning
 //!
 //! The generator compares the package's part of the current shape with the wanted shape
-//! ([`Shape::for_package`], [`crate::compare`]) and plans table by table:
+//! ([`Shape::for_package`], [`crate::compare`](fn@crate::compare)) and plans table by table:
 //!
 //! - A table that the schema wants and the database does not have: `CREATE TABLE` and its indexes.
 //! - A table that the database has and the schema does not: `DROP TABLE`, with `--allow-drop`.
