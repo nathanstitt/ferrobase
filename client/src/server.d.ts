@@ -369,7 +369,8 @@ declare module 'ferrobase:server' {
          * ignored: it cannot change the row. It is pure: each `db` call (also the module's `db`), `kv`, `jobs.enqueue`,
          * `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push` and the timers throw `unavailable_here`; `config` and
          * `log` work. The rules of all packages run in the order of their registration, and the first refusal wins. A
-         * raw SQL write (`db.sql`) is not checked.
+         * raw SQL write (`db.sql`) is not checked. While a seat rule runs inside the write of a `before` or `beforeCommit`
+         * hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
          */
         beforeSeat(run: Run<SeatContext>): void
         after<A extends Address>(collection: A, operation: 'create', run: Run<AfterCreateContext<NoInfer<A>>>): void

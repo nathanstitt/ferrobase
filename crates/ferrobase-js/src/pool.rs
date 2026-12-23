@@ -1936,7 +1936,7 @@ impl Drop for Pool {
 /// takes no second runtime for it (`ServerCode::seat_session`).
 pub(crate) fn needs_session(table: &HookTable, ops: &[Op]) -> bool {
     !table.before_commit.is_empty()
-        || (!table.seat.is_empty() && ops.iter().any(is_users_write))
+        || (!table.seat.is_empty() && ops.iter().any(ferrobase_data::is_seat_op))
         || ops.iter().any(|op| {
             let key = (collection_of(op).clone(), Operation::of(op));
             table.guard.contains_key(&key) || table.before.contains_key(&key)
@@ -1948,14 +1948,6 @@ pub(crate) fn needs_session(table: &HookTable, ops: &[Op]) -> bool {
 /// after the commit, with no session.
 pub(crate) fn transaction_needs_session(table: &HookTable) -> bool {
     !table.guard.is_empty() || !table.before.is_empty() || !table.before_commit.is_empty() || !table.seat.is_empty()
-}
-
-/// True for an insert or an update of the built-in collection `users`: an op that can grant a seat.
-fn is_users_write(op: &Op) -> bool {
-    match op {
-        Op::Insert { collection, .. } | Op::Update { collection, .. } => collection.package().is_none() && collection.short() == "users",
-        Op::Delete { .. } => false,
-    }
 }
 
 fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {

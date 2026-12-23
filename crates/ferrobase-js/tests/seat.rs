@@ -63,6 +63,7 @@ hooks.beforeSeat(async (ctx) => {
     if (ctx.user.name === 'shape') throw reject('shape', JSON.stringify({ ...ctx, db: typeof ctx.db.get }))
     if (ctx.user.name === 'boom') throw new Error('boom')
     if (ctx.user.name === 'loop') { __test.mark('loop'); for (;;) {} }
+    if (ctx.user.name === 'oom') { const a = []; for (;;) a.push({ i: a.length }) }
     if (ctx.user.name === 'both') throw reject('alpha_first', 'alpha refused')
     if (ctx.user.name === 'pure') {
         const codes = {}
@@ -191,16 +192,17 @@ struct Server {
 /// code of the database (a `Weak`, as the binary attaches it): the rows are not checked. The bundle has no hook but the
 /// seat rules.
 fn server(rows: Vec<Op>) -> Server {
-    server_with(rows, false)
+    server_with(rows, false, PoolSettings { write_runtimes: 2, ..PoolSettings::default() })
 }
 
-/// `server`, with `ALPHA_HOOK` in the bundle when `hooked`.
-fn server_with(rows: Vec<Op>, hooked: bool) -> Server {
+/// `server`, with `ALPHA_HOOK` in the bundle when `hooked`, and the number of write runtimes and the queue wait of `sizes`.
+fn server_with(rows: Vec<Op>, hooked: bool, sizes: PoolSettings) -> Server {
     let logs = Capturing::start();
     let timer = TestTimer::held();
     let config = PackageConfig::new(BTreeMap::from([(name("alpha"), BTreeMap::from([("cap".to_string(), Some(json!(2)))]))]));
     let settings = PoolSettings {
-        write_runtimes: 2,
+        write_runtimes: sizes.write_runtimes,
+        queue_wait: sizes.queue_wait,
         server_sessions: 1,
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
@@ -457,6 +459,35 @@ fn a_transaction_role_change_is_checked() {
     assert_eq!(server.role("g2").as_deref(), Some("guest"));
 }
 
+/// S11. With one free write runtime (the test holds the other) and no queue wait, a job's users write and a
+/// `db.transaction` users write pass under the cap: each is checked on the session that it holds. A second runtime for
+/// the seat (`seat_session`) would find none free and refuse the write with `seat_check_failed`.
+#[test]
+fn a_job_and_a_transaction_check_the_seat_on_their_own_runtime() {
+    let sizes = PoolSettings { write_runtimes: 2, queue_wait: Duration::ZERO, ..PoolSettings::default() };
+    let server = server_with(vec![insert(user("g1", "guest")), insert(user("g2", "guest"))], false, sizes);
+    let _held = server.pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"));
+    assert_eq!(server.pool.counts().free_write, 1, "one write runtime is free: the one that the job's write takes");
+    assert_eq!(server.run("role", &json!({ "id": test_id("g1"), "role": "member" })), json!("passed"));
+    assert_eq!(server.run("txrole", &json!({ "id": test_id("g2"), "role": "member" })), json!("passed"));
+    assert_eq!((server.role("g1").as_deref(), server.role("g2").as_deref()), (Some("member"), Some("member")));
+}
+
+/// S12. A seat rule that reaches the memory limit of its runtime fails the check closed: `seat_check_failed`, no row, and
+/// a new runtime serves the next seat rule.
+#[test]
+fn a_seat_rule_out_of_memory_fails_the_check() {
+    let server = server(Vec::new());
+    let mut row = user("m1", "member");
+    row.insert("name".to_string(), text("oom"));
+    let result = server.db.write_as(&Authority::Full, vec![insert(row)]);
+    assert!(matches!(result, Err(WriteError::SeatCheckFailed)), "{result:?}");
+    assert_eq!(server.role("m1"), None);
+    assert_eq!(server.pool.counts().write_recreations, 1, "the runtime that reached its limit was made again");
+    server.db.write_as(&Authority::Full, vec![insert(user("u1", "member"))]).unwrap();
+    assert_eq!(server.role("u1").as_deref(), Some("member"), "the next seat rule runs and passes");
+}
+
 /// S10. The sessions of the pool: a write of `users` gets its own session when the bundle has a seat rule (so it takes no
 /// second runtime for the seat), and `seat_session` takes no runtime when the bundle has none, and is `Busy` after the
 /// retire of the pool.
@@ -483,7 +514,11 @@ fn the_pool_gives_seat_sessions_only_for_a_bundle_with_a_seat_rule() {
 /// under the cap it passes, over it the hook catches `seat_refused`, and the role stays.
 #[test]
 fn a_hook_role_change_over_the_cap_is_refused_and_under_it_passes() {
-    let server = server_with(vec![insert(user("u1", "member")), insert(user("g1", "guest")), insert(user("g2", "guest"))], true);
+    let server = server_with(
+        vec![insert(user("u1", "member")), insert(user("g1", "guest")), insert(user("g2", "guest"))],
+        true,
+        PoolSettings { write_runtimes: 2, ..PoolSettings::default() },
+    );
     assert_eq!(server.run("item", &json!({ "id": test_id("g1") })), json!("passed"));
     assert_eq!(server.role("g1").as_deref(), Some("member"));
     assert_eq!(server.run("item", &json!({ "id": test_id("g2") })), json!("seat_refused:no free seat"));

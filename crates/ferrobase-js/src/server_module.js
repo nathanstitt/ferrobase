@@ -1201,7 +1201,9 @@ const IN_A_SEAT_RULE = 'a seat rule decides from its context only: it has no db,
 // The seat rules that run now (`hooks.beforeSeat`). A seat call can be nested in a `before` hook whose write changes
 // `users`, so it does not change `callKind`: it counts here, and the count goes back when the rule ends. While it is not
 // zero, each `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `can` and `authorize` call throws
-// `unavailable_here`. Rust refuses each request of a seat call too (`CallScope::Seat`).
+// `unavailable_here`. Rust refuses each request of a seat call too (`CallScope::Seat`). The count is of the runtime, not
+// of the call: while a seat rule runs inside the write of a `before` or `beforeCommit` hook, other pending work of that
+// hook that calls `db`, `kv` or a timer gets `unavailable_here` too (it can only refuse more).
 let seatRules = 0
 
 // The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is

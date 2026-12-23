@@ -173,7 +173,7 @@ impl SeatSlot {
     /// It logs nothing: `check_seat` logs the one line of a refused op, with its kind.
     pub(crate) fn take(source: Option<&SeatCodeSource>, ops: &[Op]) -> SeatSlot {
         let Some(source) = source else { return SeatSlot::Absent };
-        if !ops.iter().any(|op| matches!(op, Op::Insert { collection, .. } | Op::Update { collection, .. } if is_users(collection))) {
+        if !ops.iter().any(is_seat_op) {
             return SeatSlot::Absent;
         }
         let taken = std::panic::catch_unwind(AssertUnwindSafe(|| source().map(|code| code.seat_session())));
@@ -186,6 +186,14 @@ impl SeatSlot {
             }
         }
     }
+}
+
+/// True for an op that the seat check can see: an insert or an update of the built-in collection `users`. A session of
+/// server code must carry the seat rules for a write with such an op (`ServerCode::session`), and a write with no session
+/// takes a seat session for it (`ServerCode::seat_session`): both use this one test, so they cannot disagree.
+#[must_use]
+pub fn is_seat_op(op: &Op) -> bool {
+    matches!(op, Op::Insert { collection, .. } | Op::Update { collection, .. } if is_users(collection))
 }
 
 /// True for the built-in collection `users`.
