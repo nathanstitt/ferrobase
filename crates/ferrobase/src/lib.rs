@@ -78,6 +78,7 @@ pub mod shard;
 pub mod shard_settings;
 mod static_files;
 pub mod store_service;
+pub mod test_e2e_command;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(feature = "test-support")]

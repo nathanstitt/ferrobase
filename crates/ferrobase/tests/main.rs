@@ -190,6 +190,7 @@ mod shard_open;
 mod shard_settings;
 mod stack_traces;
 mod static_files;
+mod test_e2e;
 mod test_log_dispatch;
 mod test_server;
 mod text_log;

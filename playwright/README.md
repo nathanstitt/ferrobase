@@ -96,6 +96,8 @@ With `browserClock: 'server'` (the default), `signInPage` and `newContext` set t
 
 Without `FERROBASE_PREBUILT`, the global setup of `defineFerrobaseConfig` runs `ferrobase build` one time into a private temporary directory (mode 0700) and sets `FERROBASE_PREBUILT` for the workers. Each server then starts with `--prebuilt`. The teardown removes the directory. `ferrobase test e2e` sets `FERROBASE_PREBUILT` itself, and the global setup then does nothing.
 
+`ferrobase test e2e --app <app> -- <playwright args>` builds one time and then runs `<app>/node_modules/.bin/playwright test` with `FERROBASE_BIN`, `FERROBASE_APP` and `FERROBASE_PREBUILT` in env (see "Web e2e" in the README of the repository). It removes the build when Playwright has ended. It sends a SIGTERM on to Playwright. It sends no SIGINT: a Ctrl-C of a terminal reaches Playwright from the terminal. So a SIGINT to the pid of `ferrobase` alone does not stop the run: send it to the process group.
+
 A run builds one app: the global setup refuses projects with two apps or two binaries. A file that sets another app with `test.use` gets the build of the config's app.
 
 ## Isolation

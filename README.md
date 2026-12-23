@@ -1777,6 +1777,30 @@ A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
 
+## Web e2e: `ferrobase test e2e`
+
+```sh
+ferrobase test e2e --app . -- -c playwright.config.ts
+```
+
+The command builds the web app one time, then runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`. Node and Playwright are tools of the app project: install `@playwright/test` (or `flashwright-test`) there. Without `node_modules/.bin/playwright` the command exits with code 2 and says so. `--app` is `.` when you leave it out. Playwright runs in the current directory, with the stdin, stdout and stderr of the command, and with these values in its env:
+
+- `FERROBASE_BIN`: the path of the `ferrobase` binary that runs the command.
+- `FERROBASE_APP`: the app directory.
+- `FERROBASE_PREBUILT`: the build.
+
+The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
+
+The signals:
+
+- SIGTERM: the command sends SIGTERM to Playwright and waits for its end.
+- SIGINT: the command sends nothing and waits for Playwright. A Ctrl-C of a terminal goes to the whole process group, so Playwright gets it from the terminal and stops its run with its teardown. A second Ctrl-C stops Playwright at once, with no teardown. A SIGINT to the pid of `ferrobase` alone does not stop Playwright: send it to the process group (`kill -INT -<pgid>`), or send SIGTERM.
+- A signal during the build stops the build. No Playwright runs, and the exit code is 128 + the signal number.
+
+The exit code is the code of Playwright. When a signal ended Playwright, it is 128 + the signal number (143 for SIGTERM), as a shell gives it. A failed build exits with 1 and prints the errors as `ferrobase build` does.
+
+Playwright gets the environment of `ferrobase`, and that has `TZ=UTC`: when `TZ` has another value, the binary starts itself again with `TZ=UTC`, so that server JS runs on UTC. Playwright and its browsers then also get `TZ=UTC`. For a test in another zone, set `timezoneId` in the Playwright config.
+
 ## Rust packages
 
 A Rust package is compiled into the binary. A Cargo feature `pkg-<name>` adds it. The product builds add the features of their packages. The default build has `pkg-dav` (see "DAV"). A build with no such feature has no Rust package.

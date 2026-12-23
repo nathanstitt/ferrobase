@@ -745,7 +745,7 @@ fn failure_of(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
 /// warning, then the React Compiler lines ([`react_compiler_text`]). With `--json`: one JSON object on stdout: the
 /// manifest's fields, then `out`, `durationMs`, `peakMemoryBytes` (left out when the platform gives none),
 /// `warnings` and `reactCompiler` ([`react_compiler_json`]); stderr has the warnings.
-fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
+pub(crate) fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
     let mut stderr: String = report.warnings.iter().map(|w| diagnostic_line("warning", w)).collect();
     if !args.json {
         stderr.push_str(&react_compiler_text(&report.react_compiler));
