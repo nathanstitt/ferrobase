@@ -1,5 +1,5 @@
 //! The requests of server code on an open transaction (spec sections 6.4, 8.5 and 8.8): [`TxScope`] serves them on
-//! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction`]).
+//! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction_for`]).
 //! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
 //! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
 //! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
@@ -673,20 +673,14 @@ impl Database {
     /// until it commits. `session` runs the hooks of its record writes; their hook deadlines end no later than
     /// the limit of `db.transaction` (`HookLimits::db_transaction`, from "begun").
     ///
+    /// `authority` is how the transaction runs: `User` for one that is bound to its caller (`ctx.db.transaction` of a
+    /// route), whose every write has the rules of the caller; else `Full`. Its `beforeCommit` and `after` hooks get
+    /// `authority`. It changes no rule check: each request carries its own authority. The caller names it each time, so
+    /// that no transaction gets `Full` by default.
+    ///
     /// # Errors
     ///
     /// `server_busy` when the writer thread has stopped (part 1 fixes, M4); `storage` when the transaction cannot begin.
-    pub fn transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
-        self.transaction_for(origin, HookAuthority::Full, session)
-    }
-
-    /// As [`Database::transaction`], for a transaction that runs with `authority`: `User` for one that is bound to its
-    /// caller (`ctx.db.transaction` of a route), whose every write has the rules of the caller. Its `beforeCommit` and
-    /// `after` hooks get `authority`. It changes no rule check: each request carries its own authority.
-    ///
-    /// # Errors
-    ///
-    /// As for [`Database::transaction`].
     pub fn transaction_for(&self, origin: Origin, authority: HookAuthority, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
         let (requests, inbox) = mpsc::channel();
         let (begun, started) = mpsc::channel();
@@ -773,7 +767,7 @@ mod tests {
     }
 
     fn begin(db: &Database) -> TxHandle {
-        db.transaction(origin(), Box::new(EmptySession(HookTable::default()))).unwrap()
+        db.transaction_for(origin(), HookAuthority::Full, Box::new(EmptySession(HookTable::default()))).unwrap()
     }
 
     fn queued(db: &Database, id: &str) -> Receiver<Result<Written, WriteError>> {

@@ -644,7 +644,7 @@ fn a_panic_when_the_seat_session_is_taken_logs_once_with_the_kind() {
 fn an_explicit_transaction_write_over_the_cap_is_refused() {
     let fx = with_two();
     let script = SeatScript::cap(2);
-    let tx = fx.db.transaction(origin(), script.session_box()).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), script.session_box()).unwrap();
     let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("c", "member", &[])] });
     match reply {
         TxReply::Failed(error) => assert_eq!((error.code, error.message.as_str()), ("seat_refused", "no free seat")),

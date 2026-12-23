@@ -188,7 +188,7 @@ impl Fx {
     }
 
     fn transaction(&self) -> ferrobase_data::TxHandle {
-        self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+        crate::scripted::full_transaction(&self.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
 }
 
@@ -494,7 +494,7 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
     // The `beforeCommit` hook never ends: a call of it would fail the commit.
     let (session, seen) = hooked(never_ends());
     let version = fx.version("n1");
-    let tx = fx.db.transaction(origin(), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
     let reply = tx.request(sql("UPDATE demo_notes SET n = 5 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))]));
     assert_eq!(reply, TxReply::SqlRows(Vec::new()));
     let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
@@ -529,7 +529,7 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
 fn a_row_that_a_record_write_and_raw_sql_both_changed_is_a_record_change() {
     let fx = open();
     let (session, seen) = hooked(done());
-    let tx = fx.db.transaction(origin(), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
     let set: Row = [("n".to_string(), Value::Int(1))].into();
     let write = TxRequest::Write { authority: Authority::Full, ops: vec![Op::Update { collection: name("notes"), id: id("n1"), set }] };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
@@ -1051,7 +1051,7 @@ fn a_guard_cannot_run_raw_sql() {
         *sink.lock().unwrap() = Some(tx.serve(sql("SELECT 1 AS one", Vec::new()), session));
         Ok(HookReply::Done)
     });
-    let tx = fx.db.transaction(origin(), Scripted::boxed(table, vec![script]).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(table, vec![script]).0).unwrap();
     let write = TxRequest::Write { authority: Authority::User(alice()), ops: vec![note("n2", "two")] };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
     let Some(TxReply::Failed(error)) = seen.lock().unwrap().clone() else { panic!("the guard ran no statement") };

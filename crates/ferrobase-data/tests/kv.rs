@@ -103,7 +103,7 @@ impl Fx {
     }
 
     fn begin(&self) -> TxHandle {
-        self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+        crate::scripted::full_transaction(&self.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
 }
 
