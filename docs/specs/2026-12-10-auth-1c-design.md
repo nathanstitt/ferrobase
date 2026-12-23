@@ -266,7 +266,7 @@ Both phases get the same context. The leaver is still live while the hooks run, 
 
 **Which hooks run (F11).** The hooks of the Rust packages that are active and started, and the JS hooks of the current generation. The reassign covers each declared field of the writer's schema. A seed run starts no Rust package, so a seed delete runs no Rust step; its purge then removes the package rows by their `onDelete` action.
 
-**Scope (F1, F4, F9).** The hooks and the reassign run outside the auth scope. They cannot change the guarded `users` columns or read the private auth tables (section 5.5). A refused write of a guarded column fails the delete, also when the hook catches the error. The writer flushes its statement cache at each scope switch, in both directions, so a statement that it prepared in the scope never runs outside it. A write of `ctx.db` runs its guards and its `before` hooks. The delete transaction runs no `beforeCommit` hook and no `after` hook. A package that needs work after the commit follows `users` (`deleted` true).
+**Scope (F1, F4, F9).** The hooks and the reassign run outside the auth scope. They cannot change the guarded `users` columns or read the private auth tables (section 5.5). A refused write of a guarded column fails the delete, also when the hook catches the error. The writer flushes its statement cache at each scope switch, in both directions, so a statement that it prepared in the scope never runs outside it. A write of `ctx.db` runs its guards and its `before` hooks. The delete transaction runs no `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete. A package can also follow `users` (`deleted` true) for work after the commit.
 
 **Fail closed (D3).** A refusal or a failure rolls the whole transaction back: no reassign, no package write, no state change and no event.
 
@@ -292,7 +292,7 @@ Both phases get the same context. The leaver is still live while the hooks run, 
 
 | Path | Actor kind | Actor user |
 |---|---|---|
-| R44 | `system` | none, as each admin write |
+| R44 | `user` | the signed-in manager or superuser, not checked at the commit, as each admin route write (section 12.7) |
 | The control socket and the CLI | `cli` | none |
 | A seed | `system` | none |
 | `auth.admin.remove` | `user` | the user of the call, checked at the commit (named) |
@@ -664,6 +664,8 @@ An API token can call these routes only with the scope `admin`, and never a rout
 
 There are 54 routes: R1 to R53 and R57. R54 to R56 are routes of later specs (the DAV spec and the remote CLI spec).
 
+**The user of a write of R40 to R47** (plan small-fixes-6, Task 3). Each of these routes writes as a system write (full authority, no rule), and the write carries the signed-in caller of the route: the user of its session or of its API token, with the session values `kind` and `mfa`. The caller comes from the session of the route, never from the body. An `after` hook of the write gets this user as `user` (`authority` stays `full`, `origin` stays `server`), the audit rows record the kind `user` with its id, and a seat check with no cause names it. The CLI and each other path have no caller: `user` is null and the audit kind is `cli` or `system`.
+
 ## 13. Passwords
 
 - **Hash (D15).** Argon2id, version 0x13: 19 MiB of memory (`m=19456`), 2 iterations, 1 lane, a salt of 16 random bytes, an output of 32 bytes. The stored value is the PHC text. The three parameters are settings. OWASP's Password Storage Cheat Sheet names this set as one of its minimum sets.
@@ -1020,7 +1022,7 @@ This section is the auth event log (`_auth_events`). The record audit log of pac
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name. The exception: a wrong R23 code of the `_otp` row of an address of no user is a `sign_in.failed` row with no user, and its detail `name` is a keyed hash of the row's class A name (the log label), never the address (the ruling after Task 28: R23 does the same write for each address). Its bound is the bound below, counted by that hash.
 - A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot fill the log. The bound counts the rows in the database from the start of the window; a success or a restart does not clear it. Past the bound, one `sign_in.failed_suppressed` row of the window holds the count of the further failures, so no failure goes unrecorded.
-- A user reads the own events (R11). R48 and the server call `ctx.auth.events` read the log of other users: a superuser all rows, a manager the manager view (below; plan `docs/plans/2026-12-22-auth-events-read.md`, TinyCld's G68 and G71). The row keeps the cut IP and the user agent.
+- A user reads the own events (R11). R48 and the server call `ctx.auth.events` read the log of other users: a superuser all rows, a manager the manager view (below; plan `docs/plans/2026-12-22-auth-events-read.md`, TinyCld's G68 and G71; widened by the owner decision of 2026-12-23). The row keeps the cut IP and the user agent.
 - Rows are kept 1 year: 365 days (`auth.eventKeepDays`; the owner's answer).
 - A change through the control socket or by the CLI has the actor `cli`, and its detail holds the uid of the caller.
 
@@ -1034,7 +1036,7 @@ This section is the auth event log (`_auth_events`). The record audit log of pac
 - **The subject** of a row is its `user` column: the user that the event is about. The `actor` column is the user who did it. The read scope is by subject only.
 - **The manager view of manager M.** A row is in the view when each of these terms is true. One static SQL statement (`MANAGER_READ`) holds all the terms, with bound values:
   1. **Kind.** `event` is in `MANAGER_EVENTS` (below). This is an allowlist: each other kind, also a new kind, is for a superuser only.
-  2. **Subject.** `user` is not null, and `user` is M's id or the id of a `users` row with `superuser` 0 and a role strictly below M's role in `auth.roles`. A role that is not in the list, also the empty role of a deleted user, is below each listed role. This is the act-on rule of section 6. It is narrower than the owner's bound ("non-superuser users") on purpose: it matches section 6 and TinyCld's request G68 (the own events and the users of a lower role). A manager does not read the events of another manager of the same role or of a higher role.
+  2. **Subject.** `user` is not null, and `user` is M's id or the id of a `users` row with `superuser` 0. The role of the subject does not count: M reads the events of a user of a lower role, of the same role (a peer) and of a higher role (an owner). The owner decision of 2026-12-23 sets this rule. Before it, the term was the act-on rule of section 6 (a role strictly below M's role). The read rule is now wider than the act-on rule: section 6 still controls what M can change, and reading is not acting. So a manager reads the sign-in addresses and the browsers of the owner and of peers (the projection keeps the subject's own request fields).
   3. **No superuser time.** `subject_superuser` is 0.
   4. **No deleted superuser.** The subject is not a deleted user (`deleted` 1) with any row of `subject_superuser` 1. Reason: the change worker can write a row about a user after the delete commits and `_auth_changes` is empty (for example `app_password.revoked`); then the user has `superuser` 0 and the empty role.
   5. **The reader holds now.** M's own `users` row still has the role of the reader, `superuser` 0, `disabled` 0 and `deleted` 0 (one `EXISTS` with bound values). The reader is read before the page, so M can change between the two reads (a role change, a disable, a delete, a promotion). This term checks M again in the page statement. When it fails, the page is empty (not `forbidden`).
@@ -1083,7 +1085,7 @@ For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org s
 
 **The rulings of the plan (2026-12-22; the owner can veto):**
 
-1. A manager reads the own events and those of the users that it may act on (section 6). This is narrower than each non-superuser user, and equal to G68. If wrong: widen term 2.
+1. A manager reads the own events and those of the users that it may act on (section 6). This is narrower than each non-superuser user, and equal to G68. **Vetoed by the owner decision of 2026-12-23:** term 2 is now each non-superuser user, of any role. The act-on rule of section 6 does not change.
 2. The subject is the `user` column. A row with no subject is for a superuser only.
 3. A row with a superuser actor and a normal subject is in the view (G71 needs it), with the actor id, and with the request fields blank.
 4. The detail is an allowlist for each kind; a kind that is not listed is for a superuser only.
@@ -1677,3 +1679,4 @@ Each line is one ruling of the build that changed the first text of this spec. T
 | Task 37 | Each hash slot keeps its memory and uses it again: without this, 40 sign-ins at once took the server above 1 GiB | 13 |
 | Plan of 2026-12-14 (plain HTTP rule) | `serve` takes a session over plain HTTP only from loopback or a trusted proxy (`http.trustedProxy`); `PlainHttpPeers::Any` is removed and each router refuses by default; the rule covers `/api/auth`, a bearer on the routes and the files (also next to a signed URL), and `/ws` | 4, 11 |
 | Plan of 2026-12-22 (read of the audit log by managers) | A manager reads the manager view of the log through R48 and `ctx.auth.events`; R48 takes `since` and `until`; `_auth_events` gets `subject_superuser` and `impersonation`, and an older table stops the start | 5.2, 12.7, 14.2, 23, 25 |
+| Plan small-fixes-6, Task 3 | A write of R40 to R47 carries the signed-in caller: its `after` hooks get that user, and its audit rows record it | 12.7 |
