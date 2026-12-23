@@ -371,7 +371,7 @@ async fn checked(
             (Box::new(move |backend, user| write::write(backend, (user, mark), prepared, reads, request_id)), named)
         }
         Route::Call => return called(api, request_id, parts, body, (identity, place), logged).await,
-        Route::Upload | Route::Download => return filed(api, route, parts, peer, body, place).await,
+        Route::Upload | Route::Download => return filed(api, (route, request_id), parts, peer, body, place).await,
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
     let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
@@ -421,20 +421,23 @@ async fn called(
 /// its whole body before it answers, and a download holds the place in its body until the last byte or the drop.
 async fn filed(
     api: &Arc<DataApi>,
-    route: Route,
+    (route, request_id): (Route, &str),
     parts: &axum::http::request::Parts,
     peer: SocketAddr,
     body: &mut Option<Body>,
     place: InFlight,
 ) -> Result<Response, Refusal> {
+    use crate::files_http::{v1_download_answer, v1_upload_answer, with_request_id};
     let Some(files) = api.files.clone() else { return Err(Box::new(busy())) };
+    // An error body of the file service has the id of this request, as its `X-Request-Id` (ruling 20).
+    let id_of_request = request_id.to_owned();
     if matches!(route, Route::Upload) {
-        let response = crate::files_http::v1_upload_answer(&files, parts, peer.ip(), body.take()).await;
+        let response = with_request_id(id_of_request, v1_upload_answer(&files, parts, peer.ip(), body.take())).await;
         drop(place);
         return Ok(response);
     }
     let Some(id) = file_id(parts.uri.path()) else { return Err(Box::new(crate::files_http::not_found())) };
-    let response = crate::files_http::v1_download_answer(&files, parts, peer.ip(), &id).await;
+    let response = with_request_id(id_of_request, v1_download_answer(&files, parts, peer.ip(), &id)).await;
     Ok(held_to_end(response, place))
 }
 

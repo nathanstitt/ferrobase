@@ -86,6 +86,34 @@ async fn the_v1_file_paths_count_in_the_limit() {
     assert_eq!((status, code.as_deref(), id.is_some()), (405, Some("method_not_allowed"), true));
 }
 
+/// One id for each request (ruling 20): the 500 of a v1 download (a blob that is gone under its row) has in its body
+/// the id of its `X-Request-Id`. Twin: the 500 of `/api/files/{id}` keeps the id of the file service.
+#[tokio::test]
+async fn a_v1_file_error_has_the_id_of_its_header() {
+    let scene = Scene::start(FileSettings::default()).await;
+    let (_, token) = scene.member().await;
+    let (status, file) = scene.upload(&token, "gone.txt", "text/plain", b"gone").await;
+    assert_eq!(status, 200, "{file}");
+    let file_id = file["id"].as_str().unwrap().to_owned();
+    let hash = scene.files.get(&file_id).unwrap().unwrap().hash;
+    let blobs = ferrobase_data::files::LocalBlobs::at(&scene.auth.data_dir().join("files")).unwrap();
+    std::fs::remove_file(blobs.path_of(&hash).unwrap()).unwrap();
+
+    let v1 = scene.v1_router(LimitSettings::STANDARD);
+    let (status, code, header_id, bytes) = read(answer_of(&v1, download("GET", &token, &file_id)).await).await;
+    assert_eq!((status, code.as_deref()), (500, Some("server_error")));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let body_id = body["error"]["requestId"].as_str().map(str::to_owned);
+    assert!(header_id.is_some(), "the 500 has X-Request-Id");
+    assert_eq!(body_id, header_id, "the body and the header have one id: {body}");
+
+    let plain = Request::builder().uri(format!("/api/files/{file_id}")).header("authorization", format!("Bearer {token}"));
+    let (status, _, bytes) = files_scene::send_to(&scene.router, plain.body(Body::empty()).unwrap()).await;
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 500);
+    assert!(body["error"]["requestId"].as_str().is_some_and(|id| id.starts_with("download-")), "{body}");
+}
+
 /// With one place in flight, a download whose body is not read yet holds the place: the next request is 429. When the
 /// body ends, the place goes back and the next download passes with the bytes.
 #[tokio::test]

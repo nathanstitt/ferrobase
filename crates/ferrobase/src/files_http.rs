@@ -135,10 +135,23 @@ pub struct FileService {
     next_request: AtomicU64,
 }
 
+tokio::task_local! {
+    /// The request id of the v1 data API request whose answer this task makes (ruling 20: one id for each request). The
+    /// value belongs to one task and lives only while [`with_request_id`] runs its future.
+    static GIVEN_REQUEST_ID: String;
+}
+
+/// Runs `answer` with `id` as the request id of each error body that the file service gives in it, so that the body
+/// and the `X-Request-Id` of a v1 file path have the same id. Only the paths of `data_http` use it.
+pub(crate) async fn with_request_id<F: Future>(id: String, answer: F) -> F::Output {
+    GIVEN_REQUEST_ID.scope(id, answer).await
+}
+
 impl FileService {
-    /// The id of a request of this service for the route `route`, as `upload-1`: the answer of a 500 and its log line have it.
+    /// The id of a request of this service for the route `route`, as `upload-1`: the answer of a 500 and its log line have
+    /// it. In [`with_request_id`] it is the id given there.
     pub(crate) fn request_id(&self, route: &str) -> String {
-        format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
+        GIVEN_REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed)))
     }
 
     /// A service. `files` gives the files service of now; `clock` times the idle limit of an upload.
