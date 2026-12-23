@@ -54,12 +54,13 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/events", get(events))
 }
 
-/// The caller of the bearer route `route` (its id in [`ROUTES`](super::ROUTES)). An impersonation session may call
-/// only the routes with `impersonation` (R4, R6, R9; review 10, item 6): else `not_allowed`.
+/// The caller of the bearer route `route` (its id in [`ROUTES`](super::ROUTES)). An impersonation session or a package
+/// session may call only the routes whose column `limited` allows its kind (review 10, item 6; decision D5): else
+/// `not_allowed`. The guard checks the same column first; this is the second check.
 pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<Caller> {
     let caller = state.auth.bearer(bearer.0.as_ref().map(super::guard::BearerToken::expose)).await?;
-    if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
-        return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
+    if !super::LimitedKinds::of(route).allows(caller.kind) {
+        return Err(super::guard::kind_not_allowed(caller.kind));
     }
     match caller.scopes {
         Some(scopes) => super::api_token_allows(route, scopes)?,
@@ -71,11 +72,6 @@ pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> A
     let user = caller.user.clone();
     state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;
     Ok(caller)
-}
-
-/// True when [`ROUTES`](super::ROUTES) lets an impersonation session call `route`. An unknown id is false.
-fn impersonation_allowed(route: &str) -> bool {
-    super::ROUTES.iter().any(|info| info.id == route && info.impersonation)
 }
 
 /// The request of a route, as the service takes it.

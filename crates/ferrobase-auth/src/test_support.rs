@@ -891,6 +891,40 @@ impl TestAuth {
         Signed { access_token, refresh_token: String::new(), session, body: Value::Null }
     }
 
+    /// A package session of `user` for `package` with `reason` and `proof` (the package-sessions design), started
+    /// through the grant `PackageStart` with no other check: no grant of the package, no role bound and no proof slot.
+    /// The request is a native app on 127.0.0.1 with no user agent.
+    ///
+    /// # Panics
+    ///
+    /// When the session does not start.
+    pub async fn package_session(
+        &self,
+        user: &TestUser,
+        package: &str,
+        reason: &str,
+        proof: crate::package_sessions::Proof,
+    ) -> crate::service::SessionAnswer {
+        let auth = self.auth.clone();
+        let (user, package, reason) = (ferrobase_data::UserId::from(user.id.clone()), package.to_string(), reason.to_string());
+        ferrobase_spawn::spawn_blocking(move || {
+            let request = crate::service::Request { ip: std::net::IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+            let new = crate::sessions::NewSession {
+                user: &user,
+                kind: ferrobase_sync::auth::SessionKind::Package,
+                method: proof.as_str(),
+                mfa: false,
+                request: &request,
+                actor: None,
+                package: Some(crate::sessions::PackageStart { package: &package, reason: &reason, ttl_ms: None }),
+            };
+            auth.start_session(crate::sessions::Grant::PackageStart(proof), new)
+        })
+        .await
+        .expect("the start ends")
+        .unwrap_or_else(|error| panic!("the package session: {error:?}"))
+    }
+
     /// The stored password text of `user`, if any.
     ///
     /// # Panics

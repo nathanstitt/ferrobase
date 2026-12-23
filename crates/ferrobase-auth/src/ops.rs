@@ -229,7 +229,7 @@ const FORMAT_CHARS: &[(char, char)] = &[
 ];
 
 /// True for a control character (Cc) or a format character (Cf).
-fn is_control_or_format(c: char) -> bool {
+pub(crate) fn is_control_or_format(c: char) -> bool {
     c.is_control() || FORMAT_CHARS.iter().any(|(first, last)| (*first..=*last).contains(&c))
 }
 
@@ -1324,7 +1324,8 @@ pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: 
 pub fn session_token(auth: &Auth, actor: &Actor, user: &str, refresh: bool) -> AuthResult<SessionAnswer> {
     let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
     let request = cli_request();
-    let new = NewSession { user: &id, kind: SessionKind::User, method: "cli", mfa: false, request: &request, actor: Some(actor) };
+    let new =
+        NewSession { user: &id, kind: SessionKind::User, method: "cli", mfa: false, request: &request, actor: Some(actor), package: None };
     let mut answer =
         auth.start_session(Grant::Cli, new).map_err(|error| if error.code == "invalid_credentials" { not_found() } else { error })?;
     if !refresh {

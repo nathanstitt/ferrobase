@@ -82,8 +82,8 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     }
     let api_token = api_token_route(state, &request);
     api_token_policy(state, api_token).await?;
-    let closed = closed_to_impersonation(state, &request);
-    impersonation_policy(state, closed).await?;
+    let limited = limited_route(state, &request);
+    limited_kind_policy(state, limited).await?;
     if request.method() == Method::GET || request.method() == Method::HEAD {
         return Ok(request);
     }
@@ -146,28 +146,35 @@ async fn api_token_policy(state: &HttpState, found: Option<(Zeroizing<String>, &
     Ok(())
 }
 
-/// The column `impersonation` of [`ROUTES`] (spec 21): on each route of the table that does not open itself to an
-/// impersonation session, a bearer of one is `not_allowed`, whatever the route's kind (also a route with no caller
-/// check, so that no new route forgets it). Before the body is read. A bearer that does not verify is left to the
-/// route; an API token is left to [`api_token_policy`].
-async fn impersonation_policy(state: &HttpState, bearer: Option<Zeroizing<String>>) -> AuthResult<()> {
-    let Some(text) = bearer else { return Ok(()) };
-    if state.auth.bearer_kind(&text).await == Some(ferrobase_sync::auth::SessionKind::Impersonation) {
-        return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
+/// The column `limited` of [`ROUTES`] (spec 21, decision D5): on each route of the table, a bearer of an impersonation
+/// session or of a package session is `not_allowed` unless the column lets that kind call the route, whatever the
+/// route's kind (also a route with no caller check, so that no new route forgets it). Before the body is read. A bearer
+/// that does not verify is left to the route; an API token is left to [`api_token_policy`].
+async fn limited_kind_policy(state: &HttpState, found: Option<(Zeroizing<String>, super::LimitedKinds)>) -> AuthResult<()> {
+    let Some((text, limited)) = found else { return Ok(()) };
+    match state.auth.bearer_kind(&text).await {
+        Some(kind) if !limited.allows(kind) => Err(kind_not_allowed(kind)),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-/// The bearer of `request` (not an API token) when its route of [`ROUTES`] is closed to an impersonation session.
-fn closed_to_impersonation(state: &HttpState, request: &Request) -> Option<Zeroizing<String>> {
+/// The refusal of a session of `kind` on a route that its kind cannot call.
+pub(crate) fn kind_not_allowed(kind: ferrobase_sync::auth::SessionKind) -> AuthError {
+    AuthError::new("not_allowed", 403, format!("a session of the kind {} cannot call this route", kind.as_str()))
+}
+
+/// The bearer of `request` (not an API token) and the column `limited` of its route of [`ROUTES`].
+fn limited_route(state: &HttpState, request: &Request) -> Option<(Zeroizing<String>, super::LimitedKinds)> {
     let text = bearer_text(request.headers())?;
     if crate::api_tokens::parse(&state.settings.api_token_prefix, &text).is_some() {
         return None;
     }
     let matched = request.extensions().get::<MatchedPath>()?;
     let path = matched.as_str().strip_prefix("/api/auth").unwrap_or(matched.as_str());
-    let route = ROUTES.iter().find(|route| route.method == request.method() && route.path == path)?;
-    (!route.impersonation).then_some(text)
+    // Axum serves HEAD with the GET route, so HEAD has the column of that route.
+    let method = if request.method() == Method::HEAD { &Method::GET } else { request.method() };
+    let route = ROUTES.iter().find(|route| route.method == method && route.path == path)?;
+    Some((text, route.limited))
 }
 
 /// The API token of `request` and its route of [`ROUTES`] that reads a bearer, or `None`.

@@ -38,6 +38,7 @@ mod oidc;
 mod otp;
 mod owner_role_start;
 mod package_keys;
+mod package_sessions;
 mod package_users;
 mod password;
 mod plain_http_native;

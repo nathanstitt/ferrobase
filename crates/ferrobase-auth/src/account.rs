@@ -298,8 +298,12 @@ impl Auth {
                 .collect()
             })
             .map_err(storage)?;
-        // An impersonation session sees only its own row (spec 21; review 10, item 6).
-        let own_only = caller.kind == SessionKind::Impersonation;
+        // An impersonation session and a package session see only their own row (spec 21; review 10, item 6; the
+        // package-sessions design). Each kind has its arm, so that a new kind is a decision here.
+        let own_only = match caller.kind {
+            SessionKind::Impersonation | SessionKind::Package => true,
+            SessionKind::User | SessionKind::ApiToken => false,
+        };
         Ok(rows
             .into_iter()
             .filter(|(item, _)| !own_only || item.current)

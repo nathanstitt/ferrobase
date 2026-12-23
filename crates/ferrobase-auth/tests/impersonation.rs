@@ -153,10 +153,11 @@ async fn impersonation_route_list() {
     let token = token_of(&answer);
     let client = auth.http().with_bearer(&token);
     assert!(!ROUTES.is_empty());
-    let allowed: Vec<&str> = ROUTES.iter().filter(|route| route.impersonation).map(|route| route.id).collect();
+    let opens = |route: &&ferrobase_auth::http::RouteInfo| route.limited.allows(ferrobase_sync::auth::SessionKind::Impersonation);
+    let allowed: Vec<&str> = ROUTES.iter().filter(opens).map(|route| route.id).collect();
     assert_eq!(allowed, ["R4", "R6", "R9"]);
     assert!(ROUTES.iter().any(|route| route.id == "R33"), "R33 is a route");
-    for route in ROUTES.iter().filter(|route| !route.impersonation) {
+    for route in ROUTES.iter().filter(|route| !opens(route)) {
         let reply = call(&client, route.method.as_str(), route.path).await;
         assert_eq!((reply.status, code(&reply).as_str()), (403, "not_allowed"), "{} {}: {reply:?}", route.id, route.path);
     }

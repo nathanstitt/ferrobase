@@ -57,6 +57,10 @@ export type AuthEventName =
     | 'token.cli'
     | 'mail.failed'
     | 'mail.dropped'
+    | 'session.package_start'
+    | 'user.created'
+    | 'user.demo_set'
+    | 'user.demo_cleared'
 
 /**
  * One event of R11 and R48. In the manager view of R48, `detail` has only the keys that a manager may read, and `ip`,

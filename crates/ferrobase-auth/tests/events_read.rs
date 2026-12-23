@@ -449,6 +449,9 @@ const SUPERUSER_ONLY: &[&str] = &[
     "setup.locked",
     "mail.failed",
     "mail.dropped",
+    // Decision D10: superuser-only until the owner rules (fail closed).
+    "user.demo_set",
+    "user.demo_cleared",
 ];
 
 /// The table `MANAGER_EVENTS` of the design, written again here.
@@ -490,6 +493,8 @@ const DESIGN_TABLE: &[(&str, &[&str])] = &[
     ("impersonation.start", &["actor", "target"]),
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
+    ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// No kind of a superuser-only prefix is listed, nor `user.superuser_changed`; each listed kind is in `EVENTS`, once;
