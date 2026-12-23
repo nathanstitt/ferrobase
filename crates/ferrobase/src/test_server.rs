@@ -1621,10 +1621,12 @@ struct MailBody {
 /// the mails.
 ///
 /// `"dropped": [{to, kind, reason}]` (plan test-e2e, Task 5c) are the mails that auth did not send and that no error
-/// reports, the last [`MAIL_KEPT`], the oldest first, with the same filters: `reason` `throttled` (a limit of class M, only
-/// when the throttles count: `--set test.throttles=on` or a reset with `"throttles": true`) or `unknown_target` (R13 or
-/// R22 for an address that no user can take: the route sends no mail and its answer does not show it). `to` is the normal
-/// form of the address, or null when the request named no valid one. A reset empties them too.
+/// reports, the last [`MAIL_KEPT`], the oldest first, with the same filters. `reason` is `throttled` (a limit of class M,
+/// only when the throttles count: `--set test.throttles=on` or a reset with `"throttles": true`), `unknown_target` (R13
+/// or R22 for an address that no user can take, a request that named no valid address, or R15 of a user with no address:
+/// the route sends no mail and its answer does not show it), `queue_full`, `lookup_bound` (R22 got no task) or
+/// `render_failed` ([`ferrobase_auth::mail::DropReason`]). `to` is the normal form of the address, or null when there is
+/// none. A reset empties them too.
 async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody>) -> Response {
     let MailBody { to, kind, settle } = body;
     if [&to, &kind].into_iter().flatten().any(|filter| filter.len() > MAIL_FILTER_MAX) {

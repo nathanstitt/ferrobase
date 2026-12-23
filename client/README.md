@@ -402,7 +402,14 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 The server captures its mail and its push, and sends none:
 
 - `server.mail({ to?, kind?, settle? })` gives the captured mails, the oldest first: `{ to, kind, subject, text, html, link, replyTo }`. `kind` is `app` for a mail of server code, and `invite`, `reset`, `verify`, `email_change` (and the other kinds of auth) for a mail of auth. The server keeps the last 1,000 mails. `server.reset()` empties them. A mail of auth goes through a queue after the request that caused it. With `settle: true` (the default), the server first waits until that queue is empty and no mail of it is in progress, then reads the mails. The wait ends when the queue drains: it does not wait for a mail that no request queued. With `settle: false` it reads at once. A mail of server code is there when `mail.send` has answered.
-- `server.droppedMail({ to?, kind?, settle? })` gives the mails that auth did not send and that no error reports, the oldest first, with the same filters and settle: `{ to, kind, reason }`. `to` is the address in lower case (`null` when the request named no valid address). `reason` is `throttled` (a limit of class M stopped it; only when the throttles count, see below) or `unknown_target` (a password reset or a sign-in code for an address that no user can take: the route sends no mail, and its answer does not show it). A test reads this list, so it does not wait for a mail that will not come. The server keeps the last 1,000. `server.reset()` empties them.
+- `server.droppedMail({ to?, kind?, settle? })` gives the mails that auth did not send and that no error reports, the oldest first, with the same filters and settle: `{ to, kind, reason }`. `to` is the address in lower case (`null` when the request named no valid address, or for an email verification of a user with no address). `reason` is one of `DROP_REASONS`:
+  - `throttled`: a limit of class M stopped it. Only when the throttles count (see below).
+  - `unknown_target`: no user can take the mail. This is a password reset or a sign-in code for an address of no user, a request that named no valid address, or an email verification of a user with no address. The route sends no mail, and its answer does not show it.
+  - `queue_full`: the mail queue of auth was full.
+  - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
+  - `render_failed`: the mail templates did not render the mail.
+
+  A test reads this list, so it does not wait for a mail that will not come. The server keeps the last 1,000. `server.reset()` empties them.
 - `server.push()` gives the last 100 captured pushes: `{ at, device, user, platform, environment, bundle, payload }`, with no device token.
 
 `server.stats()` gives `{ openSockets, droppedMails }`: the number of open sync sockets, and the number of mails that auth dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).

@@ -84,10 +84,8 @@ export interface TestServer {
     mail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<CapturedMail[]>
     /**
      * The mails that auth did not send and that no error reports, the oldest first, with the filters and the settle of
-     * `mail()` (the same answer of the server). `reason` is `throttled` (a limit of spec 14.2, only when the throttles count)
-     * or `unknown_target` (a password reset or a sign-in code for an address that no user can take: the route sends no mail
-     * and its answer does not show it). A test checks here instead of waiting for a mail that will not come. The server keeps
-     * the last 1,000; `reset()` empties them.
+     * `mail()` (the same answer of the server). `reason` is one of {@link DROP_REASONS}. A test checks here instead of
+     * waiting for a mail that will not come. The server keeps the last 1,000; `reset()` empties them.
      */
     droppedMail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<DroppedMail[]>
     /** The pushes that the server captured (it sends none), the oldest first: the last 100. */
@@ -171,7 +169,26 @@ export interface DroppedMail {
     readonly to: string | null
     /** What the mail was for: `reset`, `otp`, `invite`, `verify`, `email_change`, ... */
     readonly kind: string
-    readonly reason: 'throttled' | 'unknown_target'
+    readonly reason: DropReason
+}
+
+/**
+ * Why auth did not send a mail:
+ * - `throttled`: a limit of class M (spec 14.2); only when the throttles count.
+ * - `unknown_target`: no user can take the mail. A password reset or a sign-in code for an address of no user, a request
+ *   that named no valid address, or an email verification of a user with no address (`to` is `null` for the last two).
+ *   The route sends no mail, and its answer does not show it.
+ * - `queue_full`: the mail queue of auth was full.
+ * - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
+ * - `render_failed`: the mail templates did not render the mail.
+ */
+export const DROP_REASONS = ['throttled', 'unknown_target', 'queue_full', 'lookup_bound', 'render_failed'] as const
+
+/** One of {@link DROP_REASONS}. */
+export type DropReason = (typeof DROP_REASONS)[number]
+
+function isDropReason(value: unknown): value is DropReason {
+    return DROP_REASONS.some((reason) => reason === value)
 }
 
 /** A push that the server captured: one device of one send. It holds no device token. */
@@ -445,7 +462,7 @@ function isDroppedMail(value: unknown): value is DroppedMail {
         'kind' in value &&
         typeof value.kind === 'string' &&
         'reason' in value &&
-        (value.reason === 'throttled' || value.reason === 'unknown_target')
+        isDropReason(value.reason)
     )
 }
 
