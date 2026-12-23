@@ -59,6 +59,8 @@ impl WebPages {
 /// The frame policy of the page `path` (the raw request path): `None` when no pool runs or no page pattern matches
 /// (the base headers stay); else the answer of the function. A match with no peer, a refused count in class R, no free
 /// permit of `calls`, or a failed call gives `Some(FrameAncestors::None)` and, except the count, calls no function.
+// Public only for the tests: production callers go through `WebPages`, whose `calls` is the cap of the instance.
+#[doc(hidden)]
 pub async fn frame_policy(
     service: &RouteService,
     calls: &Semaphore,
@@ -88,4 +90,26 @@ pub async fn frame_policy(
         wait: FRAME_PLACE_WAIT.min(service.settings.limits.wait),
     };
     Some(pool.frame_ancestors(matched, path, service.request_id("frame"), limits).await)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
+    use std::sync::Arc;
+
+    use super::{FRAME_CALL_PERMITS, WebPages};
+    use crate::static_files::{Site, StaticSite};
+
+    /// Ruling C1: the fallback of `app_router` clones `WebPages` for each request, so each clone must hold the one cap of
+    /// the instance. A cap of each clone would let each request run a frame call.
+    #[test]
+    fn the_clones_of_web_pages_share_one_cap() {
+        let a = WebPages::new(Arc::new(Site::new(Arc::new(StaticSite::empty()))), None);
+        let b = a.clone();
+        assert!(Arc::ptr_eq(&a.calls, &b.calls), "the two clones hold one semaphore");
+        let held = a.calls.try_acquire_many(u32::try_from(FRAME_CALL_PERMITS).unwrap()).unwrap();
+        assert_eq!(b.calls.available_permits(), 0, "each permit taken through one clone is taken for the other");
+        drop(held);
+        assert_eq!(b.calls.available_permits(), FRAME_CALL_PERMITS);
+    }
 }

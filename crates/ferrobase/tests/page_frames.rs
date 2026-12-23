@@ -11,9 +11,10 @@ use crate::static_files::{Reply, manifest_of, navigate, request, request_with_bo
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
-use std::thread::JoinHandle;
+use std::sync::mpsc;
 
 use common::{Server, example_copy, exit_output, ferrobase};
+use ferrobase_sync::test_support::HANG_GUARD;
 
 /// The imports of the server code of `forms`, and the fixed answers of some tokens.
 const FORMS_IMPORTS: &str = r#"import { pages, routes } from 'ferrobase:server'
@@ -84,9 +85,14 @@ fn example_with_forms() -> tempfile::TempDir {
 /// hold the server.
 struct Served {
     server: Option<Server>,
-    stderr: Option<JoinHandle<String>>,
+    stderr: Option<mpsc::Receiver<String>>,
     data: tempfile::TempDir,
     _app: tempfile::TempDir,
+}
+
+/// All that the server wrote to stderr, after its end. A reader that does not end in `HANG_GUARD` fails the test.
+fn stderr_text(stderr: &mpsc::Receiver<String>) -> String {
+    stderr.recv_timeout(HANG_GUARD).unwrap_or_else(|_| panic!("the stderr reader did not end in {HANG_GUARD:?}"))
 }
 
 impl Served {
@@ -94,14 +100,19 @@ impl Served {
         let data = ferrobase_testlog::private_tempdir();
         let mut child = common::serve_command(app.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut pipe = child.stderr.take().unwrap();
-        let stderr = ferrobase_log::spawn_thread(move || {
-            let mut text = String::new();
-            let _ = pipe.read_to_string(&mut text);
-            text
+        let (text, stderr) = mpsc::channel();
+        // The receiver, not a join, waits for the reader, so a pipe that stays open fails at the guard.
+        let _reader = ferrobase_log::spawn_thread(move || {
+            let mut all = String::new();
+            let _ = pipe.read_to_string(&mut all);
+            let _ = text.send(all);
         });
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+        let Ok(ready) = serde_json::from_str::<serde_json::Value>(&line) else {
+            drop(Server { child, url: String::new() });
+            panic!("no ready line: {line:?}\nstderr:\n{}", stderr_text(&stderr));
+        };
         assert_eq!(ready["event"], "ready");
         let url = ready["url"].as_str().unwrap().to_string();
         Served { server: Some(Server { child, url }), stderr: Some(stderr), data, _app: app }
@@ -114,7 +125,7 @@ impl Served {
     /// Stops the server and gives all that it wrote to stderr.
     fn stop(mut self) -> String {
         drop(self.server.take());
-        self.stderr.take().unwrap().join().unwrap()
+        stderr_text(&self.stderr.take().unwrap())
     }
 
     /// The path of the entry asset of the build at start.
