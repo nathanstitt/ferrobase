@@ -721,7 +721,9 @@ jobs:
         runs-on: ${{ matrix.os }}
         # On Linux the job runs in the Playwright image: it has the browsers and their system packages, so no step
         # downloads them (an apt download of 222 MB from a slow mirror stopped a run at the 10 minutes of its step). The
-        # tag is the Playwright version of e2e/pnpm-lock.yaml; the first step checks it. macOS has no containers.
+        # suites run under Flashwright (e2e/package.json), whose browser builds are those of a stock Playwright version;
+        # the tag is that version, and tools/check-playwright-image.sh checks it after the installs. macOS has no
+        # containers.
         container: ${{ startsWith(matrix.os, 'ubuntu') && 'mcr.microsoft.com/playwright:v1.65.1-noble' || '' }}
         timeout-minutes: 45
         env:
@@ -729,15 +731,6 @@ jobs:
             FERROBASE_E2E_GENERATE_APP: target/generate-app/generate_app
         steps:
             - uses: actions/checkout@v4
-            - name: The Playwright image has the version of the lock file
-              run: |
-                  lock="$(sed -n 's/^  playwright@\([0-9.]*\):$/\1/p' e2e/pnpm-lock.yaml | sort -u)"
-                  image="$(sed -n 's|.*mcr\.microsoft\.com/playwright:v\([0-9.]*\)-noble.*|\1|p' .github/workflows/ci.yml | sort -u)"
-                  echo "lock file: $lock; image: $image"
-                  if [ -z "$lock" ] || [ "$lock" != "$image" ]; then
-                      echo "error: set the tag of the Playwright image in ci.yml to the version of e2e/pnpm-lock.yaml" >&2
-                      exit 1
-                  fi
             # The image runs as root, but the runner sets HOME to /github/home, which the user of the runner owns; Firefox
             # refuses to start as root with a HOME that root does not own.
             - if: runner.os == 'Linux'
@@ -771,8 +764,16 @@ jobs:
             # `@ferrobase/playwright` (e2e links it) links the client from its own node_modules.
             - run: pnpm install --frozen-lockfile
               working-directory: playwright
+            # Flashwright (the npm alias of `@playwright/test`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # Stock `@playwright/test`, for the stock run of the fixture specs below: the way back to stock Playwright.
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e/stock
+            # The image tag, the stock version, the Flashwright version of e2e/ and playwright/, and the browser builds of
+            # Flashwright agree (the script says how).
+            - name: The Playwright image has the browser builds of Flashwright
+              run: tools/check-playwright-image.sh
             # uniwind and Tailwind for the browser test of the uniwind adapter, and Tailwind for e2e/dev.spec.ts (its
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
@@ -781,11 +782,18 @@ jobs:
             # this node_modules).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e-native/fixture
-            # macOS only (Linux has the image). Firefox and WebKit for the storage tests (playwright.storage.config.ts).
-            # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
+            # macOS only (Linux has the image). The browsers of Flashwright, Firefox and WebKit too for the storage tests
+            # (playwright.storage.config.ts). The download hung once for the 90 minutes of the job limit. A hang now
+            # fails after 10 minutes.
             - run: pnpm exec playwright install chromium firefox webkit
               if: runner.os == 'macOS'
               working-directory: e2e
+              timeout-minutes: 10
+            # The Chromium of stock Playwright for e2e/stock: the same build as that of Flashwright (the check above), so
+            # this finds it installed and downloads nothing.
+            - run: pnpm exec playwright install chromium
+              if: runner.os == 'macOS'
+              working-directory: e2e/stock
               timeout-minutes: 10
             # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
@@ -796,6 +804,9 @@ jobs:
             # The specs of `@ferrobase/playwright` on the example app: one test server for each of two workers.
             - run: pnpm exec playwright test -c playwright.fixture.config.ts
               working-directory: e2e
+            # The same specs under stock Playwright (e2e/stock/playwright.config.ts): the way back is tested.
+            - run: pnpm exec playwright test
+              working-directory: e2e/stock
             # No orphans: a killed worker or an interrupted runner of `@ferrobase/playwright` leaves no test server.
             - run: pnpm test
               working-directory: playwright
@@ -806,7 +817,9 @@ jobs:
               if: failure()
               with:
                   name: playwright-${{ matrix.os }}
-                  path: e2e/test-results
+                  path: |
+                      e2e/test-results
+                      e2e/stock/test-results
                   if-no-files-found: ignore
     build-id-agree:
         # The output is deterministic: the same app, built with React Compiler on, gives the same build id and the same

@@ -1,0 +1,13 @@
+{
+    "name": "ferrobase-e2e-stock",
+    "private": true,
+    "version": "0.0.0",
+    "type": "module",
+    "scripts": {
+        "test": "playwright test"
+    },
+    "devDependencies": {
+        "@ferrobase/playwright": "link:../../playwright",
+        "@playwright/test": "1.65.1"
+    }
+}
