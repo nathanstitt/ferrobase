@@ -7,6 +7,7 @@ mod fake_server;
 mod support;
 
 mod contexts;
+mod data_commands;
 mod deps;
 mod http;
 mod login;

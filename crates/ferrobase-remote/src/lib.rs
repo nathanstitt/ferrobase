@@ -60,11 +60,12 @@ pub async fn run(args: Vec<OsString>, env: Env, mut io: Io) -> u8 {
         }
         other => other,
     };
-    let result = dispatch(command, &mut run).await;
+    let result = dispatch(command, &mut run, io.stdout.as_mut()).await;
     let mut out = Out::new(&mut io, json);
     let (written, exit) = match result {
         Ok((doc, Form::Lines)) => (out.success_lines(doc), Exit::Success),
         Ok((doc, Form::Json)) => (out.success(doc), Exit::Success),
+        Ok((_, Form::Quiet)) => (Ok(()), Exit::Success),
         Err(error) => (out.error(&error), error.exit),
     };
     if written.is_ok() { exit.code() } else { Exit::Failure.code() }
@@ -87,9 +88,8 @@ fn usage_failure(failure: &UsageFailure, io: &mut Io) -> u8 {
     if document.unwrap_or(text).is_ok() { Exit::Usage.code() } else { Exit::Failure.code() }
 }
 
-/// Runs the parsed command. The data commands come in later steps of the plan; until then each one is
-/// `not_implemented`.
-async fn dispatch(command: RemoteCommand, run: &mut Run<'_>) -> Result<Done, RemoteError> {
+/// Runs the parsed command. `stdout` is for a command that writes an answer body itself (`--output -`).
+async fn dispatch(command: RemoteCommand, run: &mut Run<'_>, stdout: &mut (dyn std::io::Write + Send)) -> Result<Done, RemoteError> {
     match command {
         RemoteCommand::Login(args) => commands::login::login(run, args).await,
         RemoteCommand::Status => commands::status::status(run).await,
@@ -107,25 +107,11 @@ async fn dispatch(command: RemoteCommand, run: &mut Run<'_>) -> Result<Done, Rem
             commands::record::delete(run, address, id, yes, write).await
         }
         RemoteCommand::Record { command: RecordCommand::Batch { data, write } } => commands::record::batch(run, &data, write).await,
-        other => Err(RemoteError::not_implemented(command_name(&other))),
-    }
-}
-
-/// The name of a data command for a message, such as `record list`.
-fn command_name(command: &RemoteCommand) -> &'static str {
-    match command {
-        RemoteCommand::Login(_) | RemoteCommand::Status | RemoteCommand::Context { .. } | RemoteCommand::Logout(_) => "sign-in",
-        RemoteCommand::Record { command } => match command {
-            RecordCommand::List(_) => "record list",
-            RecordCommand::Get { .. } => "record get",
-            RecordCommand::Create { .. } => "record create",
-            RecordCommand::Update { .. } => "record update",
-            RecordCommand::Delete { .. } => "record delete",
-            RecordCommand::Batch { .. } => "record batch",
-        },
-        RemoteCommand::Call(_) => "call",
-        RemoteCommand::Route(_) => "route",
-        RemoteCommand::File { command: FileCommand::Upload { .. } } => "file upload",
-        RemoteCommand::File { command: FileCommand::Download { .. } } => "file download",
+        RemoteCommand::Call(args) => commands::call::call(run, &args.name, args.data.as_deref()).await,
+        RemoteCommand::Route(args) => commands::route::route(run, args, stdout).await,
+        RemoteCommand::File { command: FileCommand::Upload { path, name } } => commands::file::upload(run, &path, name).await,
+        RemoteCommand::File { command: FileCommand::Download { id, output, force } } => {
+            commands::file::download(run, &id, (output.as_deref(), force), stdout).await
+        }
     }
 }

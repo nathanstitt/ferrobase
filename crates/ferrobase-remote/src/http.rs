@@ -307,12 +307,46 @@ impl fmt::Debug for RequestBody {
     }
 }
 
+/// A full answer with a success status whose body the client did not read as JSON (`route` and `file`).
+#[derive(Clone, Debug)]
+pub struct RawAnswer {
+    /// The HTTP status (2xx).
+    pub status: u16,
+    /// The headers of the answer.
+    pub headers: HeaderMap,
+    /// The `X-Request-Id` of the answer.
+    pub request_id: Option<String>,
+    /// The body (at most [`MAX_TEXT_BODY`]); `None` when it went to the [`BodySink`] of the request.
+    pub body: Option<Vec<u8>>,
+}
+
+/// Where the body of a success answer goes, as it comes: a file or stdout. A body of an error answer is read as JSON,
+/// never written here.
+pub trait BodySink: Send {
+    /// Makes the sink ready for the body of a new try: a file is made empty. `Ok(false)` when it cannot be, because bytes
+    /// of an earlier try already went on (to stdout): the client then sends no new try.
+    ///
+    /// # Errors
+    ///
+    /// The error of the file.
+    fn restart(&mut self) -> std::io::Result<bool>;
+
+    /// Writes the next part of the body.
+    ///
+    /// # Errors
+    ///
+    /// The error of the write.
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<()>;
+}
+
 /// The end of the read of an answer body.
 enum ReadFail {
     /// The connection ended before the full body came.
     Cut,
     /// The body is larger than [`MAX_TEXT_BODY`].
     TooLarge,
+    /// The body could not go to the sink: a local fault, which ends the request with no new try.
+    Local(RemoteError),
 }
 
 impl Client {
@@ -376,7 +410,8 @@ impl Client {
             )),
             None => None,
         };
-        self.send(method, path, body.as_ref(), kind, headers).await
+        let raw = self.send(method, path, body.as_ref(), kind, headers, None).await?;
+        json_of(raw)
     }
 
     /// As [`Client::json`], with a body that can stream: the bytes of a file go to the server as they are read, with
@@ -393,7 +428,28 @@ impl Client {
         kind: RequestKind,
         headers: HeaderMap,
     ) -> Result<Answer, RemoteError> {
-        self.send(method, path, Some(body), kind, headers).await
+        let raw = self.send(method, path, Some(body), kind, headers, None).await?;
+        json_of(raw)
+    }
+
+    /// As [`Client::stream_body`], with an answer body of any type: with `sink`, the body of a success answer goes to
+    /// it as it comes (any size); with none, it is read into memory (at most [`MAX_TEXT_BODY`]). A `Content-Type` and
+    /// an `Accept` of `headers` replace those of the client.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::json`], with no `invalid_answer` for a success body that is not JSON; `file_write` (exit 1) when
+    /// the sink refuses the body; `network` when a try was cut after a part of its body went to a sink that cannot
+    /// start again.
+    pub async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&RequestBody>,
+        (kind, headers): (RequestKind, HeaderMap),
+        sink: Option<&mut dyn BodySink>,
+    ) -> Result<RawAnswer, RemoteError> {
+        self.send(method, path, body, kind, headers, sink).await
     }
 
     /// Sends the request until an answer comes or the retry rule stops, and makes the result.
@@ -404,8 +460,10 @@ impl Client {
         body: Option<&RequestBody>,
         kind: RequestKind,
         headers: HeaderMap,
-    ) -> Result<Answer, RemoteError> {
+        mut sink: Option<&mut dyn BodySink>,
+    ) -> Result<RawAnswer, RemoteError> {
         let url = self.origin.url_of(path)?;
+        let typed = headers.contains_key(header::CONTENT_TYPE);
         let mut tries = 0;
         // A try was sent and cut, so the server can have done the request.
         let mut sent = false;
@@ -413,21 +471,28 @@ impl Client {
             tries += 1;
             let started = Instant::now();
             let mut request = self.http.request(method.clone(), url.clone()).headers(headers.clone());
-            request = request.header(header::ACCEPT, "application/json");
+            if !headers.contains_key(header::ACCEPT) {
+                request = request.header(header::ACCEPT, "application/json");
+            }
             if let Some(credential) = &self.credential {
                 request = request.header(header::AUTHORIZATION, bearer(credential)?);
             }
             if let Some(body) = body {
-                request = with_body(request, body).await?;
+                request = with_body(request, body, typed).await?;
             }
             let (outcome, answer) = match request.send().await {
                 Ok(mut response) => {
                     let status = response.status().as_u16();
                     let headers = response.headers().clone();
-                    match read_body(&mut response).await {
+                    let read = match sink.as_deref_mut() {
+                        Some(sink) if (200..300).contains(&status) => write_body(&mut response, sink).await.map(|()| None),
+                        _ => read_body(&mut response).await.map(Some),
+                    };
+                    match read {
                         Ok(bytes) => (Outcome::Status(status), Some((headers, Ok(bytes)))),
                         Err(ReadFail::Cut) => (Outcome::Cut, None),
                         Err(ReadFail::TooLarge) => (Outcome::Status(status), Some((headers, Err(status)))),
+                        Err(ReadFail::Local(error)) => return Err(error),
                     }
                 }
                 Err(error) => (outcome_of_send_error(error.is_connect(), is_tls_failure(&error)), None),
@@ -445,7 +510,7 @@ impl Client {
             }
             let result = match (answer, outcome.error(kind)) {
                 (_, Some(error)) => Err(error),
-                (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, &bytes),
+                (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, bytes),
                 (Some((_, Err(status))), None) => Err(too_large(status, request_id)),
                 (None, None) => Err(RemoteError::network("no answer came")),
             };
@@ -486,19 +551,43 @@ fn bearer(credential: &Credential) -> Result<HeaderValue, RemoteError> {
     Ok(value)
 }
 
-/// `request` with `body`.
-async fn with_body(request: reqwest::RequestBuilder, body: &RequestBody) -> Result<reqwest::RequestBuilder, RemoteError> {
+/// `request` with `body`, and the `Content-Type` of the body unless `typed` (the headers of the request have one).
+async fn with_body(request: reqwest::RequestBuilder, body: &RequestBody, typed: bool) -> Result<reqwest::RequestBuilder, RemoteError> {
+    let typed_as = |request: reqwest::RequestBuilder, content_type: &'static str| {
+        if typed { request } else { request.header(header::CONTENT_TYPE, content_type) }
+    };
     Ok(match body {
-        RequestBody::Bytes(bytes, content_type) => request.header(header::CONTENT_TYPE, *content_type).body(bytes.clone()),
+        RequestBody::Bytes(bytes, content_type) => typed_as(request, content_type).body(bytes.clone()),
         // The copy that `reqwest` sends is not erased: it is out of reach of the client.
-        RequestBody::Secret(bytes, content_type) => request.header(header::CONTENT_TYPE, *content_type).body(bytes.to_vec()),
+        RequestBody::Secret(bytes, content_type) => typed_as(request, content_type).body(bytes.to_vec()),
         RequestBody::File(path, content_type) => {
             let opened = |_| RemoteError::usage(format!("the file {} cannot be read", terminal_safe(&path.display().to_string())));
             let file = tokio::fs::File::open(path).await.map_err(opened)?;
             let length = file.metadata().await.map_err(opened)?.len();
-            request.header(header::CONTENT_LENGTH, length).header(header::CONTENT_TYPE, *content_type).body(file)
+            typed_as(request.header(header::CONTENT_LENGTH, length), content_type).body(file)
         }
     })
+}
+
+/// Writes the body of `response` to `sink` as it comes, after [`BodySink::restart`].
+async fn write_body(response: &mut reqwest::Response, sink: &mut dyn BodySink) -> Result<(), ReadFail> {
+    let local = |error: std::io::Error| ReadFail::Local(file_write(&error));
+    if !sink.restart().map_err(local)? {
+        let error = RemoteError::network("the connection ended after a part of the answer was written; the answer is not whole")
+            .with_hint("send the command again with --output <file>");
+        return Err(ReadFail::Local(error));
+    }
+    while let Some(chunk) = response.chunk().await.map_err(|_| ReadFail::Cut)? {
+        sink.write(&chunk).map_err(local)?;
+    }
+    Ok(())
+}
+
+/// The `file_write` error (exit 1) of a body that could not be written. The message has the kind of the fault, not a
+/// path.
+#[must_use]
+pub fn file_write(error: &std::io::Error) -> RemoteError {
+    RemoteError::new("file_write", format!("the answer could not be written: {}", error.kind()), Exit::Failure)
 }
 
 /// The body of `response`, at most [`MAX_TEXT_BODY`] bytes.
@@ -586,8 +675,26 @@ fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
     error
 }
 
-/// The result of a full answer: the JSON body of a success; else the error of the status and the body.
-fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, bytes: &[u8]) -> Result<Answer, RemoteError> {
+/// The JSON answer of a success: the body of `raw` as JSON (`Value::Null` for an empty body).
+fn json_of(raw: RawAnswer) -> Result<Answer, RemoteError> {
+    let RawAnswer { status, headers, request_id, body } = raw;
+    let bytes = body.unwrap_or_default();
+    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
+    match parsed {
+        Ok(body) => Ok(Answer { status, headers, request_id, body }),
+        Err(_) => {
+            let mut error =
+                RemoteError::new("invalid_answer", format!("the server answered {status} with a body that is not JSON"), Exit::Failure);
+            error.status = Some(status);
+            error.request_id = request_id;
+            Err(error)
+        }
+    }
+}
+
+/// The result of a full answer: the answer of a success; else the error of the status and the body (`None` only for a
+/// success whose body went to a sink).
+fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, body: Option<Vec<u8>>) -> Result<RawAnswer, RemoteError> {
     if (300..400).contains(&status) {
         let mut error = RemoteError::new("redirect_refused", format!("the server answered {status} with a redirect"), Exit::Failure)
             .with_hint("the client follows no redirect; give the URL of the server itself");
@@ -595,20 +702,11 @@ fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, bytes: &[
         error.request_id = request_id;
         return Err(error);
     }
-    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(bytes) };
     if (200..300).contains(&status) {
-        return match parsed {
-            Ok(body) => Ok(Answer { status, headers, request_id, body }),
-            Err(_) => {
-                let mut error =
-                    RemoteError::new("invalid_answer", format!("the server answered {status} with a body that is not JSON"), Exit::Failure);
-                error.status = Some(status);
-                error.request_id = request_id;
-                Err(error)
-            }
-        };
+        return Ok(RawAnswer { status, headers, request_id, body });
     }
-    let body = parsed.unwrap_or(Value::Null);
+    let bytes = body.unwrap_or_default();
+    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     let error = RemoteError::from_answer(status, &body, request_id);
     let detail =
         |key: &str| body.get("error").and_then(|error| error.get(key)).and_then(Value::as_str).map(|text| format!("{key}: {text}"));

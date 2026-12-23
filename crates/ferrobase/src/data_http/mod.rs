@@ -1,11 +1,13 @@
-//! The v1 data API below `/api/ferrobase/v1/` (plan remote-cli-1, Tasks 13 and 14; spec 2c): the record reads and the
-//! record write of the remote command line. The name `ferrobase` is reserved for packages, so no package loses a path.
+//! The v1 data API below `/api/ferrobase/v1/` (plan remote-cli-1, Tasks 13 to 15; spec 2c): the record reads, the
+//! record write and the call of a function of the remote command line. The name `ferrobase` is reserved for packages,
+//! so no package loses a path. The two file paths of v1 are routes of `files_http` (ruling 26).
 //!
 //! Each request runs in this order (rulings 21, 23 and 30): the throttle of 1c and the rule of plain HTTP
 //! (`admit_request`); the caller check with the route's own scope need (`api_caller`; the method never sets it); the
 //! limit of the credential, whose place is held until both the answer and the work have ended; the body (at most 1 MiB); the work on a
-//! blocking thread; and one log line. Each answer has `X-Request-Id` and the headers of `routes_http::finish`. An
+//! blocking thread (a call: in a task of its own); and one log line. Each answer has `X-Request-Id` and the headers of `routes_http::finish`. An
 //! unknown path below the prefix is the 404 JSON `not_found`, after the caller check.
+pub mod call;
 pub mod cursor;
 pub mod errors;
 pub mod limit;
@@ -125,6 +127,7 @@ pub fn router(api: Arc<DataApi>) -> Router {
         .route(&format!("{PREFIX}/records/query"), post(query).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/aggregate"), post(aggregate).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/write"), post(write_records).fallback(other_method_post))
+        .route(&format!("{PREFIX}/call/{{name}}"), post(call_function).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(PREFIX, any(unknown))
@@ -141,6 +144,7 @@ enum Route {
     Get,
     Aggregate,
     Write,
+    Call,
     /// A path that the API does not have.
     Unknown,
     /// A path of the API with another method; the value is the `Allow` header.
@@ -154,17 +158,19 @@ impl Route {
             Route::Get => "records.get",
             Route::Aggregate => "records.aggregate",
             Route::Write => "records.write",
+            Route::Call => "call",
             Route::Unknown => "unknown",
             Route::Method(_) => "method",
         }
     }
 
     /// The scope that the route needs (ruling 30): each answer that gives data needs `read`. A write needs `write`; its
-    /// dry run needs `read` too, which the route checks after it reads the body. An unknown path and a wrong method give
-    /// no data, so each credential gets their refusal; they still need a credential.
+    /// dry run needs `read` too, which the route checks after it reads the body. A call needs `read` before the name is
+    /// looked up, and then the need of its function. An unknown path and a wrong method give no data, so each credential
+    /// gets their refusal; they still need a credential.
     fn need(self) -> Option<ScopeNeed> {
         match self {
-            Route::Query | Route::Get | Route::Aggregate => Some(ScopeNeed::Read),
+            Route::Query | Route::Get | Route::Aggregate | Route::Call => Some(ScopeNeed::Read),
             Route::Write => Some(ScopeNeed::Write),
             Route::Unknown | Route::Method(_) => None,
         }
@@ -189,6 +195,8 @@ struct Logged {
     user: Option<String>,
     credential: Option<String>,
     collection: Option<String>,
+    /// The name of a function that the server code has (a name that the client chose and no function has is not logged).
+    function: Option<String>,
 }
 
 /// The work of a route after the checks: it gets the backend and the user, and runs on a blocking thread.
@@ -210,6 +218,10 @@ async fn get_record(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectI
 
 async fn write_records(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, Route::Write, peer, request).await
+}
+
+async fn call_function(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, Route::Call, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -330,6 +342,7 @@ async fn checked(
             let (mark, request_id) = (identity.mark.clone(), request_id.to_owned());
             (Box::new(move |backend, user| write::write(backend, (user, mark), prepared, reads, request_id)), named)
         }
+        Route::Call => return called(api, request_id, parts, body, (identity, place), logged).await,
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
     let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
@@ -346,6 +359,32 @@ async fn checked(
             Ok(ApiError::storage().response())
         }
     }
+}
+
+/// The rest of `POST call/{name}` after the caller check with `read` and the limit (ruling 30): the name, the body, the
+/// function (none: `404 unknown_function`), the need of its scope, then the call, which holds `place` until it ends.
+async fn called(
+    api: &Arc<DataApi>,
+    request_id: &str,
+    parts: &axum::http::request::Parts,
+    body: &mut Option<Body>,
+    (identity, place): (Identity, InFlight),
+    logged: &mut Logged,
+) -> Result<Response, Refusal> {
+    let name = call::name_of(parts.uri.path()).map_err(|error| Box::new(error.response()))?;
+    let bytes = read_body(api, &parts.headers, body).await?;
+    let args = call::args_of(&bytes).map_err(|error| Box::new(error.response()))?;
+    let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
+    let Some(scope) = backend.calls.function(&name) else {
+        return Err(Box::new(ApiError::new(404, "unknown_function", "this server has no function with that name").response()));
+    };
+    logged.function = Some(name.clone());
+    let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    if let Some(scope) = RouteScopes::lacking(scopes, call::need_of(scope)) {
+        return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
+    }
+    let request = call::request_of(name, args, request_id, identity);
+    Ok(call::run(place, backend.calls.call(request)).await)
 }
 
 /// The key of the limit of a credential: its kind and the binding id (never the token text).
@@ -419,7 +458,8 @@ fn json_answer(answer: &Value) -> Response {
     response
 }
 
-/// The one log line of a request (ruling 23): the ids, the route, the collection, the status, the code and the time.
+/// The one log line of a request (ruling 23): the ids, the route, the collection or the function, the status, the code
+/// and the time.
 fn log_line(request_id: &str, route: Route, logged: &Logged, response: &Response, started: Instant) {
     let status = response.status().as_u16();
     let code = if status >= 400 { error_code(response) } else { None };
@@ -432,6 +472,7 @@ fn log_line(request_id: &str, route: Route, logged: &Logged, response: &Response
         credential = logged.credential.as_deref().unwrap_or(""),
         route = route.name(),
         collection = logged.collection.as_deref().unwrap_or(""),
+        function = logged.function.as_deref().unwrap_or(""),
         status,
         code = code.unwrap_or(""),
         ms,

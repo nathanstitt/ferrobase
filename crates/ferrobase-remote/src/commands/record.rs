@@ -110,7 +110,7 @@ pub async fn get(run: &mut Run<'_>, address: &str, id: &str) -> Result<Done, Rem
 }
 
 /// The client of the chosen context.
-async fn signed_in_client(run: &Run<'_>) -> Result<Client, RemoteError> {
+pub(crate) async fn signed_in_client(run: &Run<'_>) -> Result<Client, RemoteError> {
     let resolved = signed_in(run).await?;
     let origin = Origin::parse(&resolved.origin)?;
     run.client(origin, Some(resolved.credential))
@@ -171,7 +171,7 @@ pub fn record_path(address: &str, id: &str) -> Result<String, RemoteError> {
 }
 
 /// `text` with each byte outside the unreserved characters of a URL as `%XX`.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -355,7 +355,7 @@ async fn data_object(run: &mut Run<'_>, data: &str) -> Result<Map<String, Value>
 /// # Errors
 ///
 /// `usage` when the source cannot be read, holds more than the limit, or is not UTF-8.
-async fn data_text(run: &mut Run<'_>, data: &str) -> Result<String, RemoteError> {
+pub(crate) async fn data_text(run: &mut Run<'_>, data: &str) -> Result<String, RemoteError> {
     let bytes = match BodySource::parse(data)? {
         BodySource::Text(text) => return Ok(text),
         BodySource::File(path) => {

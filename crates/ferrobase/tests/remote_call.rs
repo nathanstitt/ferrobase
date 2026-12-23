@@ -1,0 +1,101 @@
+//! Spec test of `call` (plan remote-cli-1, Task 15, F1 and F6; ruling 30): a call needs `read`, and a function that
+//! can write needs `write` too; a token with only `write` calls no function and downloads no file, and its upload gives
+//! only the keys of its own file.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+
+use crate::remote_support::{RemoteApp, document, env_remote, run, signed_in_home};
+
+/// The ids of the items of the user `name`, as a read+write token of that user lists them.
+fn item_ids(app: &RemoteApp, name: &str) -> BTreeSet<String> {
+    let home = ferrobase_testlog::private_tempdir();
+    let reader = app.scoped_token(name, &["read"]);
+    let list = run(&mut env_remote(app, home.path(), &reader, &["record", "list", "rmt/items", "--json"]));
+    assert_eq!(list.status.code(), Some(0), "list: {}", String::from_utf8_lossy(&list.stderr));
+    let doc = document(&list);
+    let records = doc["records"].as_array().unwrap_or_else(|| panic!("the document has no records: {doc}"));
+    records.iter().map(|record| record["id"].as_str().expect("each record has an id").to_owned()).collect()
+}
+
+/// The exit code and the document of `output`.
+fn outcome(output: &std::process::Output) -> (Option<i32>, Value) {
+    (output.status.code(), document(output))
+}
+
+/// F1: with a `--read-only` login, `call rmt.echo` gives its arguments, and `call rmt.touch` and `call rmt.peek` (scope
+/// `write`, no write) are exit 5 with no row; with a read+write login, `call rmt.peek` gives its value and `call
+/// rmt.touch` makes a row; an unknown function is exit 6.
+#[test]
+fn a_call_needs_the_scope_of_its_function() {
+    let app = RemoteApp::start();
+    let reader = signed_in_home(&app, "ann", &["--read-only"]);
+    let echo = run(&mut app.remote(reader.path(), &["call", "rmt.echo", "--data", r#"{"a":1}"#, "--json"]));
+    let (code, doc) = outcome(&echo);
+    assert_eq!(code, Some(0), "echo with read: {doc}");
+    assert_eq!((&doc["value"], &doc["seq"]), (&json!({"a": 1}), &Value::Null), "{doc}");
+
+    let touch = run(&mut app.remote(reader.path(), &["call", "rmt.touch", "--json"]));
+    let (code, doc) = outcome(&touch);
+    assert_eq!((code, doc["error"]["code"].as_str()), (Some(5), Some("insufficient_scope")), "touch with read: {doc}");
+    assert_eq!(item_ids(&app, "ann"), BTreeSet::new(), "the refused call wrote no row");
+    // `rmt.peek` has the scope `write` and writes nothing: only the check of its scope refuses it.
+    let peek = run(&mut app.remote(reader.path(), &["call", "rmt.peek", "--json"]));
+    let (code, doc) = outcome(&peek);
+    assert_eq!((code, doc["error"]["code"].as_str()), (Some(5), Some("insufficient_scope")), "peek with read: {doc}");
+
+    let writer = signed_in_home(&app, "ann", &[]);
+    let peek = run(&mut app.remote(writer.path(), &["call", "rmt.peek", "--json"]));
+    let (code, doc) = outcome(&peek);
+    assert_eq!((code, &doc["value"]), (Some(0), &json!({"peeked": true})), "peek with read+write: {doc}");
+    let touch = run(&mut app.remote(writer.path(), &["call", "rmt.touch", "--json"]));
+    let (code, doc) = outcome(&touch);
+    assert_eq!(code, Some(0), "touch with read+write: {doc}");
+    let id = doc["value"]["id"].as_str().unwrap_or_else(|| panic!("rmt.touch gives the id: {doc}")).to_owned();
+    assert!(doc["seq"].is_u64(), "the call wrote, so it has a seq: {doc}");
+    assert_eq!(item_ids(&app, "ann"), BTreeSet::from([id]));
+
+    let unknown = run(&mut app.remote(writer.path(), &["call", "rmt.nothing", "--json"]));
+    let (code, doc) = outcome(&unknown);
+    assert_eq!((code, doc["error"]["code"].as_str()), (Some(6), Some("unknown_function")), "{doc}");
+}
+
+/// F6 (ruling 30): with a token of the scope `write` only, `call rmt.touch` and `call rmt.echo` are exit 5 and no row
+/// exists; an unknown name is exit 5 too, so it tells nothing; `file download` of its own file is exit 5. Twins: its
+/// `file upload` passes and gives only the keys of its own file, and a token with `read` downloads that file.
+#[test]
+fn a_write_only_token_calls_nothing() {
+    let app = RemoteApp::start();
+    let home = ferrobase_testlog::private_tempdir();
+    let writer = app.scoped_token("ann", &["write"]);
+    for name in ["rmt.touch", "rmt.echo", "rmt.nothing"] {
+        let output = run(&mut env_remote(&app, home.path(), &writer, &["call", name, "--data", "{}", "--json"]));
+        let (code, doc) = outcome(&output);
+        assert_eq!((code, doc["error"]["code"].as_str()), (Some(5), Some("insufficient_scope")), "{name}: {doc}");
+    }
+    assert_eq!(item_ids(&app, "ann"), BTreeSet::new(), "no call of the write-only token wrote");
+
+    let source = home.path().join("own.txt");
+    std::fs::write(&source, b"the bytes of ann").unwrap();
+    let path = source.to_str().expect("a UTF-8 path");
+    let upload = run(&mut env_remote(&app, home.path(), &writer, &["file", "upload", path, "--json"]));
+    let (code, doc) = outcome(&upload);
+    assert_eq!(code, Some(0), "upload with write: {doc}");
+    let keys: BTreeSet<&str> = doc["file"].as_object().map_or_default(|file| file.keys().map(String::as_str).collect());
+    assert_eq!(keys, BTreeSet::from(["id", "name", "size", "type"]), "{doc}");
+    assert_eq!((&doc["file"]["name"], &doc["file"]["size"]), (&json!("own.txt"), &json!(16)), "{doc}");
+    let id = doc["file"]["id"].as_str().expect("an id").to_owned();
+
+    let target = home.path().join("got.txt");
+    let target_text = target.to_str().expect("a UTF-8 path");
+    let refused = run(&mut env_remote(&app, home.path(), &writer, &["file", "download", &id, "--output", target_text, "--json"]));
+    let (code, doc) = outcome(&refused);
+    assert_eq!((code, doc["error"]["code"].as_str()), (Some(5), Some("insufficient_scope")), "download with write: {doc}");
+    assert!(!target.exists(), "a refused download writes no file");
+
+    let both = app.scoped_token("ann", &["read", "write"]);
+    let download = run(&mut env_remote(&app, home.path(), &both, &["file", "download", &id, "--output", target_text, "--json"]));
+    assert_eq!(download.status.code(), Some(0), "download with read+write: {}", document(&download));
+    assert_eq!(std::fs::read(&target).unwrap(), b"the bytes of ann");
+}

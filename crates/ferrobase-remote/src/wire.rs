@@ -73,6 +73,30 @@ pub struct WriteAnswer {
     pub records: Option<Vec<Value>>,
 }
 
+/// The answer of `POST call/{name}`: the value of the function and the sequence number of its last commit.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallAnswer {
+    /// The value of the function.
+    pub value: Value,
+    /// The sequence number of the last commit of the call; `None` when it wrote nothing.
+    pub seq: Option<u64>,
+}
+
+/// The answer of `POST files` (fact B11): the file of the bytes that the request sent.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FileAnswer {
+    /// The id.
+    pub id: String,
+    /// The name.
+    pub name: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The type that the server found.
+    #[serde(rename = "type")]
+    pub file_type: String,
+}
+
 /// The answer of `GET /api/auth/tokens/current` (ruling 17): the API token of the request and its user. It never holds
 /// the token text.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

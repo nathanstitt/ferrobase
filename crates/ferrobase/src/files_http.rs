@@ -36,6 +36,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
+use ferrobase_packages::package_auth::BearerRefusal;
+
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
     DrainLimits, RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac,
@@ -230,7 +232,8 @@ impl Drop for TrimGuard {
 }
 
 /// The file routes: the upload `POST /api/files`, `POST /api/files/sign`, `GET /api/files/limits`, the download and the
-/// thumbnail.
+/// thumbnail; and the two file paths of the v1 data API (plan remote-cli-1, ruling 26), which run the same answers with
+/// the scope of ruling 30.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))
@@ -238,8 +241,74 @@ pub fn router(service: Arc<FileService>) -> Router {
         .route("/api/files/limits", get(limits))
         .route("/api/files/{id}", get(download))
         .route("/api/files/{id}/thumb/{size}", get(crate::thumbs_http::thumb))
+        .route(V1_FILES, post(v1_upload).fallback(v1_other_method_post))
+        .route(&format!("{V1_FILES}/{{id}}"), get(v1_download).fallback(v1_other_method_get))
         .with_state(service)
         .layer(axum::middleware::map_response(crate::routes_http::finish))
+}
+
+/// The upload path of the v1 data API; a download is `{V1_FILES}/{id}`.
+const V1_FILES: &str = "/api/ferrobase/v1/files";
+
+/// How a download path takes its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admit {
+    /// The paths of `/api/files`: a signed URL; a bearer with this scope; or no bearer, for a public file only.
+    Any(ScopeNeed),
+    /// The path of the v1 data API: a bearer with this scope only. A request with no bearer is `401 unauthenticated`, as
+    /// each v1 path answers, and a signature in the query gives no access.
+    Bearer(ScopeNeed),
+}
+
+impl Admit {
+    fn need(self) -> ScopeNeed {
+        match self {
+            Admit::Any(need) | Admit::Bearer(need) => need,
+        }
+    }
+}
+
+/// `POST /api/ferrobase/v1/files` (ruling 26): the answer of `/api/files` with the scope `write` (ruling 30). Its answer
+/// is only the id, name, size and type of the bytes that the same request sent, which is no data of the store.
+async fn v1_upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let mut body = Some(body);
+    let response = answer(&service, &parts, peer.ip(), &mut body, ScopeNeed::Write).await;
+    finish_unread_with(&service.clock, body, response, DRAIN)
+}
+
+/// `GET` and `HEAD /api/ferrobase/v1/files/{id}` (ruling 26): the download of `/api/files/{id}` with a bearer that has
+/// the scope `read` (ruling 30).
+async fn v1_download(
+    State(service): State<Arc<FileService>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let head = parts.method == Method::HEAD;
+    let mut response = serve(&service, &parts, peer.ip(), &id, head, Admit::Bearer(ScopeNeed::Read)).await;
+    if head {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+/// The JSON 405 of a v1 file path with another method, as the other v1 paths answer.
+fn v1_other_method(allow: &'static str) -> Response {
+    let mut response = refuse(405, "method_not_allowed", "this path has no route for this method");
+    response.headers_mut().insert(axum::http::header::ALLOW, HeaderValue::from_static(allow));
+    response
+}
+
+async fn v1_other_method_post(State(service): State<Arc<FileService>>, request: Request) -> Response {
+    let (_, body) = request.into_parts();
+    finish_unread(&service.clock, Some(body), v1_other_method("POST"))
+}
+
+async fn v1_other_method_get(State(service): State<Arc<FileService>>, request: Request) -> Response {
+    let (_, body) = request.into_parts();
+    finish_unread(&service.clock, Some(body), v1_other_method("GET, HEAD"))
 }
 
 /// `GET /api/files/limits` (G53): the upload limit, so that a client can refuse a large file before it sends it. A file
@@ -278,7 +347,9 @@ async fn limits_answer(service: &FileService, parts: &axum::http::request::Parts
 async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
-    let response = answer(&service, &parts, peer.ip(), &mut body).await;
+    // An upload needs `write` only: its answer `{id, size, type, name}` is the receipt of the caller's own bytes, as a
+    // `writeResult` gives `seq` (fix H ruling R5).
+    let response = answer(&service, &parts, peer.ip(), &mut body, ScopeNeed::Write).await;
     finish_unread_with(&service.clock, body, response, DRAIN)
 }
 
@@ -308,7 +379,14 @@ pub(crate) fn insecure_bearer(plain_http: &PlainHttpPeers, parts: &axum::http::r
     headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN))
 }
 
-async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
+/// The answer of an upload whose caller needs the scope `need` (the path states it).
+async fn answer(
+    service: &Arc<FileService>,
+    parts: &axum::http::request::Parts,
+    peer: IpAddr,
+    body: &mut Option<Body>,
+    need: ScopeNeed,
+) -> Response {
     let headers = &parts.headers;
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
         return refused(&refusal);
@@ -321,9 +399,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Ok(None) => return refuse(401, "invalid_token", "sign in to upload a file"),
         Ok(Some(token)) => token,
     };
-    // An upload needs `write` only: its answer `{id, size, type, name}` is the receipt of the caller's own bytes, as a
-    // `writeResult` gives `seq` (fix H ruling R5).
-    let identity = match caller_with(service.caller.as_ref(), &token, ScopeNeed::Write).await {
+    let identity = match caller_with(service.caller.as_ref(), &token, need).await {
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
@@ -667,14 +743,23 @@ async fn download(
 ) -> Response {
     let (parts, _) = request.into_parts();
     let head = parts.method == Method::HEAD;
-    let mut response = serve(&service, &parts, peer.ip(), &id, head).await;
+    // The answer carries the bytes of a file: a bearer needs the scope `read` (fix H).
+    let mut response = serve(&service, &parts, peer.ip(), &id, head, Admit::Any(ScopeNeed::Read)).await;
     if head {
         *response.body_mut() = Body::empty();
     }
     response
 }
 
-async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, id: &str, head: bool) -> Response {
+/// The answer of a download whose path takes its caller as `admit` says.
+async fn serve(
+    service: &Arc<FileService>,
+    parts: &axum::http::request::Parts,
+    peer: IpAddr,
+    id: &str,
+    head: bool,
+    admit: Admit,
+) -> Response {
     let headers = &parts.headers;
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
         return refused(&refusal);
@@ -683,7 +768,7 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
         return not_found();
     }
     let Some(files) = (service.files)() else { return busy() };
-    let (record, access) = match access_of(service, parts, peer, &files, id).await {
+    let (record, access) = match access_of(service, parts, peer, (&files, id), admit).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -702,19 +787,24 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
 /// The access of a download: the record and how the caller got to it, or the refusal (a bad or ended signature is a 403;
 /// each other case of no access is the one 404 of a file that cannot be read). The download and the thumbnail route use
 /// it, so a thumbnail has the access of its file. The rule of plain HTTP comes first and reads the header, not the
-/// branch: a bearer next to a signature crossed the same link.
+/// branch: a bearer next to a signature crossed the same link. `admit` says which ways the path takes and the scope of
+/// a bearer.
 pub(crate) async fn access_of(
     service: &Arc<FileService>,
     parts: &axum::http::request::Parts,
     peer: IpAddr,
-    files: &Arc<Files>,
-    id: &str,
+    (files, id): (&Arc<Files>, &str),
+    admit: Admit,
 ) -> Result<(FileRecord, Access), Box<Response>> {
     if insecure_bearer(&service.plain_http, parts, peer) {
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
-    let Some((exp, sig)) = signature_of(parts.uri.query()) else {
-        return bearer_read(service, files, parts, id).await;
+    let signature = match admit {
+        Admit::Any(_) => signature_of(parts.uri.query()),
+        Admit::Bearer(_) => None,
+    };
+    let Some((exp, sig)) = signature else {
+        return bearer_read(service, files, parts, id, admit).await;
     };
     let end = match files.check_signature(id, &exp, &sig) {
         Ok(end) => end,
@@ -727,21 +817,26 @@ pub(crate) async fn access_of(
     }
 }
 
-/// The row of the file for a caller with a bearer or with none, after the rule of plain HTTP. The refusals are the
-/// answers.
+/// The row of the file for a caller with a bearer or with none, after the rule of plain HTTP. The bearer needs the scope
+/// of `admit`; a path that takes only a bearer refuses a request with none. The refusals are the answers.
 async fn bearer_read(
     service: &Arc<FileService>,
     files: &Arc<Files>,
     parts: &axum::http::request::Parts,
     id: &str,
+    admit: Admit,
 ) -> Result<(FileRecord, Access), Box<Response>> {
     let headers = &parts.headers;
     let Some(token) = bearer(headers)? else {
+        if let Admit::Bearer(_) = admit {
+            let missing = BearerRefusal::Missing;
+            return Err(Box::new(refuse(missing.status(), missing.code(), missing.message())));
+        }
         let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
         // No bearer and no signature: only a file that a public field holds.
         return if record.is_public_and_held() { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
     };
-    let identity = caller_with(service.caller.as_ref(), &token, ScopeNeed::Read).await?;
+    let identity = caller_with(service.caller.as_ref(), &token, admit.need()).await?;
     let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
     if record.is_public_and_held() {
         return Ok((record, Access::Bearer));

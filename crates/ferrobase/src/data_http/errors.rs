@@ -3,6 +3,7 @@
 use axum::response::Response;
 use ferrobase_data::{QueryError, WriteError};
 use ferrobase_sync::client_write::write_failure_body;
+use ferrobase_sync::protocol::ErrorBody;
 use serde_json::json;
 
 use crate::routes_http::error_answer;
@@ -123,11 +124,82 @@ pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
     answer
 }
 
+/// The status of the code of a failed call (Task 15, ruling 30). A call ends with the code of a write that it made, or
+/// with a code of the call itself: `timeout` (504), `unknown_function` (a swap took the function away, 404), the codes
+/// of a caller that is gone (401), and the codes that a function can throw. Each other code has the status of a write.
+#[must_use]
+pub fn call_status(code: &str) -> u16 {
+    match code {
+        "timeout" => 504,
+        "unknown_function" => 404,
+        "insufficient_scope" => 403,
+        "invalid_token" | "token_expired" | "session_ended" => 401,
+        "invalid_code" => 400,
+        "too_large" => 413,
+        "rate_limited" => 429,
+        _ => write_status(code),
+    }
+}
+
+/// The answer of a failed call: its error body with the status of its code. A 503 and a 429 have `Retry-After: 1`.
+#[must_use]
+pub fn of_call(body: &ErrorBody) -> ApiError {
+    let status = call_status(&body.code);
+    let mut answer = ApiError::new(status, &body.code, &body.message);
+    answer.field.clone_from(&body.field);
+    answer.reason.clone_from(&body.reason);
+    if status == 503 || status == 429 {
+        answer.retry_after = Some(1);
+    }
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use ferrobase_data::{CollectionName, ExprError, OrderError};
 
     use super::*;
+
+    /// The status of each code of a failed call: the codes of the call itself, the codes of a caller that is gone, the
+    /// codes that a function throws, and a code of a write. A 503 and a 429 have `Retry-After: 1`.
+    #[test]
+    fn the_status_of_each_call_code() {
+        let cases = [
+            ("timeout", 504),
+            ("server_busy", 503),
+            ("hook_timeout", 503),
+            ("read_only", 503),
+            ("unknown_function", 404),
+            ("not_found", 404),
+            ("insufficient_scope", 403),
+            ("rule_denied", 403),
+            ("invalid_token", 401),
+            ("token_expired", 401),
+            ("session_ended", 401),
+            ("invalid_code", 400),
+            ("rejected", 422),
+            ("invalid_row", 422),
+            ("conflict", 409),
+            ("too_large", 413),
+            ("rate_limited", 429),
+            ("server_error", 500),
+            ("storage", 500),
+        ];
+        for (code, status) in cases {
+            assert_eq!(call_status(code), status, "{code}");
+        }
+        let mut body = ErrorBody::new("rejected", "no".into());
+        body.field = Some("title".into());
+        body.reason = Some("guard_no".into());
+        let answer = of_call(&body);
+        assert_eq!(
+            (answer.status, answer.field.as_deref(), answer.reason.as_deref(), answer.retry_after),
+            (422, Some("title"), Some("guard_no"), None)
+        );
+        assert_eq!(of_call(&ErrorBody::new("server_busy", "busy".into())).retry_after, Some(1));
+        assert_eq!(of_call(&ErrorBody::new("rate_limited", "slow".into())).retry_after, Some(1));
+        assert_eq!(of_call(&ErrorBody::new("timeout", "late".into())).retry_after, None);
+    }
 
     /// The status of each code of a refused read.
     #[test]

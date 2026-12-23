@@ -153,6 +153,26 @@ async fn a_dry_run_has_no_key() {
     assert_eq!(one_document(&ran.stdout)["error"]["code"], "usage");
 }
 
+/// `--output -` writes the body on stdout, so with `--json` it is a usage error (Task 15). Twin: with no `--json`, and
+/// with a file, the parse passes and the command needs a context.
+#[tokio::test]
+async fn output_to_stdout_with_json_is_usage() {
+    for args in
+        [&["file", "download", "abc", "--output", "-", "--json"][..], &["route", "GET", "/api/notes/x", "--output", "-", "--json"][..]]
+    {
+        let ran = run(args).await;
+        assert_eq!(ran.code, 2, "{args:?}: {}", ran.stderr);
+        let doc = one_document(&ran.stdout);
+        assert_eq!(doc["error"]["code"], "usage", "{args:?}: {doc}");
+        assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--output -")), "{doc}");
+    }
+    let ran = run(&["file", "download", "abc", "--output", "-"]).await;
+    assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{}", ran.stderr);
+    let ran = run(&["file", "download", "abc", "--output", "file.bin", "--json"]).await;
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_signed_in");
+}
+
 /// U4.
 #[tokio::test]
 async fn help_is_text() {

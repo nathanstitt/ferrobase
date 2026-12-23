@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
-use crate::cli::{RecordCommand, RemoteCli, RemoteCommand};
+use crate::cli::{FileCommand, RecordCommand, RemoteCli, RemoteCommand};
 
 /// A parse that did not give a command: a usage error, or the text of `--help` or `--version`.
 #[derive(Debug)]
@@ -32,7 +32,7 @@ impl UsageFailure {
 /// # Errors
 ///
 /// A [`UsageFailure`] for a usage error, for `--all` with `--json`, for `--json` with `--ndjson`, for `--ndjson` with
-/// a command other than `record list --all`, and for `--help` and `--version`.
+/// a command other than `record list --all`, for `--output -` with `--json`, and for `--help` and `--version`.
 pub fn parse(args: &[OsString]) -> Result<RemoteCli, UsageFailure> {
     let json = asks_for_json(args);
     let all = std::iter::once(OsString::from("ferrobase remote")).chain(args.iter().cloned());
@@ -64,5 +64,18 @@ fn stream_refusal(cli: &RemoteCli) -> Option<&'static str> {
     if cli.global.ndjson && !all {
         return Some("--ndjson is only for `record list --all`: use --json");
     }
+    if cli.global.json && to_stdout(&cli.command) {
+        return Some("--output - writes the body on stdout, so --json cannot give a document: give a file to --output");
+    }
     None
+}
+
+/// True when the command writes an answer body on stdout (`--output -` of `file download` and `route`).
+fn to_stdout(command: &RemoteCommand) -> bool {
+    let output = match command {
+        RemoteCommand::File { command: FileCommand::Download { output, .. } } => output,
+        RemoteCommand::Route(route) => &route.output,
+        _ => return false,
+    };
+    output.as_deref() == Some("-")
 }

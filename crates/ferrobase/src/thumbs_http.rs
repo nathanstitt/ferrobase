@@ -23,7 +23,9 @@ use ferrobase_data::{FieldType, is_ulid};
 use ferrobase_thumbs::{SOURCE_MAX_BYTES, SourceFormat, ThumbError, ThumbSize, make_thumb};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use crate::files_http::{FileService, Served, access_of, not_found, send_served};
+use ferrobase_js::ScopeNeed;
+
+use crate::files_http::{Admit, FileService, Served, access_of, not_found, send_served};
 use crate::routes_http::{before, busy, error_answer, refuse, refused};
 use serde_json::json;
 
@@ -359,7 +361,8 @@ async fn serve(service: &Arc<FileService>, parts: &Parts, peer: IpAddr, id: &str
     // A size that is no size gives the answer of a file that is not there: nothing is read for it.
     let Some(size) = ThumbSize::parse(size_text).filter(|_| is_ulid(id)) else { return not_found() };
     let Some(files) = (service.files)() else { return busy() };
-    let (record, access) = match access_of(service, parts, peer, &files, id).await {
+    // A thumbnail shows the file, so it has the access of its file: a bearer needs the scope `read` (fix H).
+    let (record, access) = match access_of(service, parts, peer, (&files, id), Admit::Any(ScopeNeed::Read)).await {
         Ok(found) => found,
         Err(response) => return *response,
     };

@@ -257,25 +257,35 @@ pub struct RouteArgs {
     /// The type of the body.
     #[arg(long)]
     pub content_type: Option<String>,
-    /// Write the answer body to this file, or `-` for stdout.
+    /// Write the answer body to this file, or `-` for stdout (not with --json).
     #[arg(long)]
     pub output: Option<String>,
+    /// Replace the file of --output when it exists.
+    #[arg(long, requires = "output")]
+    pub force: bool,
 }
 
 /// A file command.
 #[derive(Debug, Subcommand)]
 pub enum FileCommand {
-    /// Upload a file.
+    /// Upload a file. A file upload is never sent again.
     Upload {
         /// The file.
         path: String,
+        /// The name of the file on the server. Default: the name of the file.
+        #[arg(long)]
+        name: Option<String>,
     },
-    /// Download a file.
+    /// Download a file. With no --output, the file goes to the current directory with the name that the server gives,
+    /// with each path part removed.
     Download {
         /// The id of the file.
         id: String,
         /// The target file, or `-` for stdout (not with --json).
         #[arg(long)]
         output: Option<String>,
+        /// Replace the target file when it exists.
+        #[arg(long)]
+        force: bool,
     },
 }

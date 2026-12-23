@@ -1,14 +1,19 @@
-//! The commands of step 1 that sign in and out: `login`, `status`, `context` and `logout` (spec 2b). Each command gives
-//! one document; the caller writes it. Notes and warnings go to stderr while the command runs.
+//! The commands of step 1: `login`, `status`, `context` and `logout` (spec 2b), and the data commands `record`,
+//! `call`, `route` and `file` (spec 2c). Each command gives one document; the caller writes it. Notes and warnings go to
+//! stderr while the command runs. Only `--output -` writes the result on stdout itself.
 //!
 //! The local state (the contexts file and the stores) is read and written off the async runtime: a keychain call can
 //! wait up to [`crate::store::KEYCHAIN_BOUND`], so it runs in `spawn_blocking`.
 
+pub mod call;
 pub mod context;
+pub mod file;
 pub mod login;
 pub mod logout;
 pub mod record;
+pub mod route;
 pub mod status;
+pub mod target;
 
 use std::{
     io::{Read, Write},
@@ -45,6 +50,8 @@ pub enum Form {
     Lines,
     /// Indented JSON (`context list`, and the data commands).
     Json,
+    /// No document: the command wrote its result on stdout itself (`--output -`).
+    Quiet,
 }
 
 /// The document of a command and its text form.

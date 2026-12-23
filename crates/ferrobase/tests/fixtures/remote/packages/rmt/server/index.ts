@@ -1,6 +1,6 @@
 // The server code of the remote tests: a guard, a `before` hook and a `beforeCommit` hook of the items, the job that a
-// hook enqueues, and two functions. This file is built, not type-checked: the fixture has no `package.json`.
-import { hooks, jobs, log, newId, reject, rpc } from 'ferrobase:server'
+// hook enqueues, three functions and two routes. This file is built, not type-checked: the fixture has no `package.json`.
+import { hooks, jobs, log, newId, reject, routes, rpc } from 'ferrobase:server'
 
 // The guard refuses a create with the title `guard-no`. A guard reads as the user and cannot write, so it keeps no count:
 // a test counts its log line `rmt_items_guard_ran` on the stderr of the server in place of a count.
@@ -36,3 +36,12 @@ rpc.define('rmt.touch', async (args: unknown, ctx) => {
     const item = await ctx.db.create('rmt/items', { id: newId(), title: 'touched', owner: ctx.user.id })
     return { id: item.id }
 })
+
+// A function of the scope `write` (the default) that writes nothing: only the scope check of the caller refuses it to a
+// token with no `write`, not a refused write in the function.
+rpc.define('rmt.peek', async () => ({ peeked: true }))
+
+// `GET /api/rmt/export`: a text answer. `POST /api/rmt/export`: the body that it got, as JSON. Both exist, so a refusal
+// of the `POST` is the scope rule of package routes, not a missing route.
+routes.get('/export', async () => new Response('rmt export', { headers: { 'content-type': 'text/plain' } }))
+routes.post('/export', async (request) => Response.json({ got: await request.text() }))
