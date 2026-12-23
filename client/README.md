@@ -341,7 +341,7 @@ The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.a
 import { startServer } from '@ferrobase/client/testing'
 
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
-await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
+await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
 await server.jobs.idle() // no schedule is due and no job runs
 await server.hooks.settled() // no `after` hook is queued or running
 const answer = await server.fetch('/api/notes/hello')
@@ -408,7 +408,7 @@ The server captures its mail and its push, and sends none:
 
 `server.records` reads and writes records with full authority, as server code does. Validation, the constraints and the hooks of the server code apply. The rules do not apply. `get(collection, id)` gives the record or `null`. `create(collection, data)` gives the stored record, with a new id when `data` has none. `update(collection, id, data)` changes the fields of `data`. `delete(collection, id)` deletes the record. A refusal rejects with the code of the server (`invalid_row`, `rejected`, `not_found`, …). The auth tables are protected: an update of `users` that sets `superuser`, `disabled`, `email` or `username` is refused with 403 `forbidden`, a create in `users` is refused with 403 `forbidden`, and a private table (a name that starts with `_`, such as `_credentials`) cannot be named (400 `bad_request`). Make users with `server.signIn()` or a seed.
 
-The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address that sends JSON to the server's own host with the control token: `test-server` makes a random token at each start (the same across resets) and prints it only in its ready line, as `controlToken`. Each control call sends it in the header `x-ferrobase-control` (`CONTROL_HEADER`); a call with no token or another token gets 403 `forbidden`. The harness reads the token from the ready line and sends it. `serve` and `dev` have no control route: each `/_test/` path gets the answer of a path that does not exist. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address that sends JSON to the server's own host with the control token: `test-server` makes a random token at each start (the same across resets) and prints it only in its ready line, as `controlToken`. Each control call sends it in the header `x-ferrobase-control` (`CONTROL_HEADER`); a call with no token or another token gets 403 `forbidden`. The harness reads the token from the ready line and sends it. `serve` and `dev` have no control route: each `/_test/` path gets the answer of a path that does not exist. The clock moves the jobs, the cron, the timers and auth. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
 
 `server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the setting `seed.utcOffsetMinutes`, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.
 
@@ -429,8 +429,9 @@ const server = await startServer({ app, settings: { 'auth.urls.invite': '{origin
 
 The clocks:
 
-- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. Rows that the seed wrote through the auth service (users, sessions) have the real time of the make of the snapshot, which is later than `startMs`.
+- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. Rows that the seed wrote through the auth service (users, sessions) have the real time of the make of the snapshot, which is later than `startMs`. Auth reads the server clock, so for auth these rows are made after the start; a session that the seed made can live longer than its max age from `startMs`. Use `/_test/session` for a session that a test makes to expire.
 - A snapshot with `seed.clock` `fixed` keeps its day for ever. With `today`, the day is in the key, so a new day makes a new snapshot.
-- Auth stays on the real clock, so the expiry of a token agrees with the clock of a browser that the test does not change.
+- Auth reads the clock of the server too. `server.clock.advance(ms)` moves the end of sessions (`auth.sessionMaxDays`, `auth.sessionIdleDays`), of access tokens (`auth.accessTokenSeconds`), and of invite, reset and other links. A reset sets the clock for auth as for the rest of the server.
 - `server.clock.now()` gives the time of the server. The harness does not change the clock of the browser. A test that needs the browser to agree with the server sets it: `page.clock.setSystemTime(await server.clock.now())`. The token refresh of the client then reads the moved time too.
+- The client compares the `expiresAt` of its access token with the clock of the browser. After an advance of the server clock only, the client can think that its token is still valid, and the server refuses it (401 `token_expired`). The client then refreshes, or signs out when the session has ended. To test the client's own refresh timing, move the browser clock to the server time as above.
 - Files stay on the clock of the server. A test that mixes the "today" of the server and of the browser must set the browser clock.

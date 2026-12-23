@@ -198,11 +198,19 @@ pub struct UserRefusal {
 /// Only this module can make one ([`run`]), so no library caller can put the control routes on a real data directory.
 #[derive(Debug, Clone)]
 pub struct Harness {
-    /// The clock of the writer, so of the jobs, the cron and the timers. The limits of the hooks and of the calls stay on
-    /// real time (ruling 27).
+    /// The clock of the writer, so of the jobs, the cron and the timers, and of auth (Task 5b). The limits of the hooks and
+    /// of the calls stay on real time (ruling 27).
     pub(crate) clock: Arc<ShiftedClock>,
     /// The control token of the process: each instance that a reset opens takes the same one.
     pub(crate) control: ControlToken,
+}
+
+impl Harness {
+    /// The parts of auth of each instance of the test server (plan test-e2e, Task 5b): auth reads the shifted clock, so
+    /// `/_test/clock` moves the end of a session, of an access token and of a link, and a reset sets it for auth too.
+    fn auth(&self) -> crate::AuthServe {
+        crate::AuthServe::product_on(self.clock.clone())
+    }
 }
 
 /// The arguments of `ferrobase test-server`.
@@ -462,14 +470,15 @@ async fn serve_bound(
     tokio::pin!(kept);
     // The settings of each reset: a clone of the first, read once (ruling 2).
     let mut again = settings.clone();
-    let control = settings.harness.as_ref().map(|harness| harness.control.clone()).context("test-server starts with a harness")?;
+    let harness = settings.harness.as_ref().context("test-server starts with a harness")?;
+    let (control, auth) = (harness.control.clone(), harness.auth());
     let spec = crate::InstanceSpec {
         app_dir: app,
         data,
         prebuilt: Some(prebuilt),
         source_maps: false,
         settings,
-        auth: crate::AuthServe::product(),
+        auth,
         engine_counts: engine_counts.clone(),
         embedding: crate::Embedding::Bound { port },
     };
@@ -893,13 +902,14 @@ impl Reopen {
         let path = data.path().to_path_buf();
         self.dirs.put(data);
         let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let auth = settings.harness.as_ref().context("a reset of test-server opens with the harness")?.auth();
         let spec = crate::InstanceSpec {
             app_dir: &self.app,
             data: &path,
             prebuilt: Some(&self.prebuilt),
             source_maps: false,
             settings,
-            auth: crate::AuthServe::product(),
+            auth,
             engine_counts: self.engine_counts.clone(),
             embedding: crate::Embedding::Bound { port: self.port },
         };

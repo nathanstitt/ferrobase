@@ -1669,3 +1669,124 @@ fn the_session_route_with_cookie_sets_the_refresh_cookie_and_keeps_it_out_of_the
     assert_eq!(cookie, None, "no cookie with no cookie: {body}");
     assert_eq!(keys_of(&body), want, "{body}");
 }
+
+/// Moves the clock of `server` by `ms` with `/_test/clock`.
+fn advance(server: &TestServer, ms: i64) {
+    server.control("/_test/clock", &json!({ "advanceMs": ms }));
+}
+
+/// The `name=value` pair of the refresh cookie of an answer that sets it.
+fn refresh_pair(response: &ureq::Response) -> String {
+    let cookie = response.header("Set-Cookie").unwrap_or_else(|| panic!("no Set-Cookie"));
+    let (pair, _) = cookie.split_once("; ").unwrap_or_else(|| panic!("{cookie}"));
+    assert!(pair.starts_with("__Host-fb_refresh="), "{cookie}");
+    pair.to_string()
+}
+
+/// R3 with the refresh cookie `pair`, as a browser sends it: the status, the body, and the pair of the new cookie when the
+/// refresh succeeded.
+fn refresh_with(server: &TestServer, pair: &str) -> (u16, Value, Option<String>) {
+    let answer = ureq::post(&format!("{}/api/auth/refresh", server.url))
+        .set("Content-Type", "application/json")
+        .set("Origin", &server.url)
+        .set("Cookie", pair)
+        .send_string("{}");
+    match answer {
+        Ok(response) => {
+            let next = refresh_pair(&response);
+            (response.status(), json_of(response), Some(next))
+        }
+        Err(ureq::Error::Status(code, response)) => (code, serde_json::from_str(&response.into_string().unwrap()).unwrap(), None),
+        Err(error) => panic!("no answer: {error}"),
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Task 5b of plan test-e2e (TinyCld G75): auth of the test server reads the clock that `/_test/clock` moves. A session
+/// still refreshes one day on; 200 days on (past `auth.sessionMaxDays`, 180 by default) the same live refresh token is
+/// refused as of an ended session.
+#[test]
+fn a_session_ends_on_the_shifted_clock() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let email = format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase());
+    let response = server
+        .control_post("/_test/session")
+        .send_string(&json!({"email": email, "cookie": true}).to_string())
+        .unwrap_or_else(|error| panic!("/_test/session: {error}"));
+    let pair = refresh_pair(&response);
+
+    advance(&server, DAY_MS);
+    let (status, body, next) = refresh_with(&server, &pair);
+    assert_eq!(status, 200, "one day on the session refreshes: {body}");
+    let pair = next.unwrap();
+
+    advance(&server, 200 * DAY_MS);
+    let (status, body, _) = refresh_with(&server, &pair);
+    assert_eq!((status, body["error"]["code"].as_str()), (401, Some("invalid_refresh")), "200 days on the session ended: {body}");
+}
+
+/// Task 5b of plan test-e2e: an access token works until its life (`auth.accessTokenSeconds`, at most 3600) on the shifted
+/// clock ends, and then the server refuses it.
+#[test]
+fn an_access_token_expires_on_the_shifted_clock() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let token = member["token"].as_str().unwrap().to_string();
+    let me = format!("{}/api/auth/me", server.url);
+    let (status, body) = get_with(&me, Some(&token));
+    assert_eq!(status, 200, "a new token works: {body}");
+
+    advance(&server, 3_600_000 + 60_000);
+    let (status, body) = get_with(&me, Some(&token));
+    assert_eq!((status, body["error"]["code"].as_str()), (401, Some("token_expired")), "past its life the token is refused: {body}");
+}
+
+/// The answer of R40 for a new invited user, made by a new superuser.
+fn invite(server: &TestServer) -> Value {
+    let (_, boss) = post_user(server, "{\"role\":\"admin\",\"superuser\":true}");
+    let token = boss["token"].as_str().unwrap().to_string();
+    let body = json!({"id": ferrobase_sync::test_support::test_id("invited"), "email": "invited@example.test", "role": "member"});
+    let (status, invited) = answer_of(
+        ureq::post(&format!("{}/api/auth/admin/users", server.url))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+    );
+    assert_eq!(status, 200, "{invited}");
+    invited
+}
+
+/// Task 5b of plan test-e2e: an invite link works until its `expiresAt` on the shifted clock, and then R19 refuses it.
+/// After a reset auth reads the clock that the reset set: a new invite ends `auth.inviteDays` (7) after it, not after
+/// the moved time of before the reset.
+#[test]
+fn an_invite_expires_on_the_shifted_clock() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let invited = invite(&server);
+    let link = json!({"token": invited["invite"]["token"].as_str().unwrap()}).to_string();
+    let inspect = || {
+        answer_of(ureq::post(&format!("{}/api/auth/invite/inspect", server.url)).set("Content-Type", "application/json").send_string(&link))
+    };
+    let (status, view) = inspect();
+    assert_eq!(status, 200, "a new invite works: {view}");
+
+    let expires_at = invited["invite"]["expiresAt"].as_i64().unwrap();
+    advance(&server, expires_at - now_of(&server) + 60_000);
+    let (status, view) = inspect();
+    assert_eq!((status, view["error"]["code"].as_str()), (400, Some("invalid_token")), "past its expiry the invite is refused: {view}");
+
+    let (status, answer) = reset_of(&server);
+    assert_eq!(status, 200, "{answer}");
+    let before = now_of(&server);
+    let expires_at = invite(&server)["invite"]["expiresAt"].as_i64().unwrap();
+    let after = now_of(&server);
+    assert!(
+        (before + 7 * DAY_MS..=after + 7 * DAY_MS).contains(&expires_at),
+        "the invite ends 7 days after the clock of the reset: {expires_at} not in {before}..={after} + 7 days"
+    );
+}

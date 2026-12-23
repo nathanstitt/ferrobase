@@ -63,6 +63,15 @@ impl<C: Clock + Clone + 'static> Timer for WallTimer<C> {
     }
 }
 
+/// The timer of `test-server` (plan test-e2e, Task 5b): the wall time and the absolute waits of the shifted clock, so an
+/// advance moves the expiry of a token and ends a wait for it at once. A relative wait (a limit, a period) stays on
+/// tokio's monotonic clock: an advance does not cut it.
+impl Timer for ferrobase_data::ShiftedClock {
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(tokio::time::sleep(length))
+    }
+}
+
 /// Sleeps on tokio's clock in steps of at most [`MAX_STEP`] until the wall clock of `clock` reaches `at_ms`: the
 /// absolute wait of a clock that reads a wall clock ([`Clock::sleep_until`]).
 pub async fn wall_sleep_until(clock: impl Clock, at_ms: i64) {

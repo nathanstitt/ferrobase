@@ -1133,11 +1133,14 @@ impl AuthServe {
     /// (the route `/api/{*rest}` is in the router of the routes of the packages), nothing at the open.
     #[must_use]
     pub fn product() -> AuthServe {
-        AuthServe {
-            timer: Arc::new(ferrobase_sync::time::SystemTimer),
-            api: Box::new(ferrobase_auth::http::api_without_rest),
-            opened: Box::new(|_| ()),
-        }
+        AuthServe::product_on(Arc::new(ferrobase_sync::time::SystemTimer))
+    }
+
+    /// [`AuthServe::product`] on `timer`: `test-server` gives the shifted clock that `/_test/clock` moves (plan
+    /// test-e2e, Task 5b), so the expiry of sessions, tokens and links follows it.
+    #[must_use]
+    pub fn product_on(timer: Arc<dyn Timer>) -> AuthServe {
+        AuthServe { timer, api: Box::new(ferrobase_auth::http::api_without_rest), opened: Box::new(|_| ()) }
     }
 }
 
