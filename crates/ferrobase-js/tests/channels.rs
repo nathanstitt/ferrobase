@@ -380,6 +380,24 @@ channels.define('notes.keyed', {{ subscribe: (ctx) => ctx.key === 'room-1', publ
     assert!(!server.decides("notes.room", RuleUse::Subscribe, Some("room-1"), "bob"));
 }
 
+/// `ctx.db.read` of a function rule (plan user-sql-read): a read with SQL as the user of the run, with the read rule of
+/// that user. The key is a note id: each user passes only for its own note.
+#[test]
+fn a_function_rule_reads_with_sql_as_its_user() {
+    let server = server(
+        "channels.define('notes.own', { subscribe: async (ctx) => {
+    const rows = await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+    return rows.length === 1
+} })",
+    );
+    server.note("n1", "alice");
+    server.note("n2", "bob");
+    let (n1, n2) = (test_id("n1"), test_id("n2"));
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n1), "alice"));
+    assert!(!server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "alice"), "the rule of alice hides the note of bob");
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "bob"));
+}
+
 /// A rule that is not a function, a use with no rule and a name that the table does not have run nothing: the run fails
 /// with `unknown_channel`.
 #[test]
@@ -682,9 +700,9 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
 }
 
 /// A rule acts only for its user and is no route or rpc call: it has no `ctx.auth`, and the raw request `auth.events` is
-/// `unavailable_here` in it (the read of the audit log by managers, Task 4). The service is never called.
+/// `unavailable_here` in it (the read of the auth event log by managers, Task 4). The service is never called.
 #[test]
-fn a_rule_has_no_read_of_the_audit_log() {
+fn a_rule_has_no_read_of_the_auth_event_log() {
     let server = server(
         "channels.define('notes.audit', { subscribe: async (ctx) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))

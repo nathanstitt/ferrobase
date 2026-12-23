@@ -16,7 +16,7 @@ use crate::{
     package_scope::PackageScope,
     scalar::{Row, User, Value},
     schema::index_name,
-    session::{Busy, HookCall, HookInput, HookKind, HookReply, HookSession, Origin},
+    session::{Busy, HookAuthority, HookCall, HookInput, HookKind, HookReply, HookSession, Origin},
 };
 
 /// The counts that one offboard step gives back (ruling C2): at most [`MAX_COUNT_KEYS`] keys, each key
@@ -502,6 +502,8 @@ fn run_js(
         operation: None,
         input: HookInput::Offboard { phase, input: Box::new(input.clone()) },
         origin: origin.clone(),
+        // The hook writes through `ctx.db`, with full authority.
+        authority: HookAuthority::Full,
     };
     let deadline = offboard_deadline(w);
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: false };

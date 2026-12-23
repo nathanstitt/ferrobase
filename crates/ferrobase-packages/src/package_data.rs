@@ -17,7 +17,7 @@ use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -519,6 +519,22 @@ impl PackageData {
         self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
     }
 
+    /// `find` with a byte bound (`Database::find_records_within`), with the address check of `find`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (also a bad filter, order or limit), `Busy` (a stopped read), `Storage`.
+    pub fn find_within(
+        &self,
+        collection: &str,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: usize,
+        max_bytes: std::num::NonZeroU64,
+    ) -> Result<RowsWithin, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().find_records_within(&self.authority, &collection, filter, order, limit, max_bytes).map_err(query_error)
+    }
+
     /// Inserts `row`, which holds its `id`; gives the stored row.
     ///
     /// # Errors
@@ -600,16 +616,17 @@ impl PackageData {
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let request_id = format!("{}:{number}", self.reach.package);
+        // A write of server code (a Rust package): the source `Server`.
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
             // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
             // oracle), and `None` for an insert.
             let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
+            code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
         }
-        let origin =
-            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 

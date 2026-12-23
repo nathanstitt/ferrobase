@@ -1,6 +1,9 @@
-//! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12). The file home and the root
-//! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
-//! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2).
+//! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12) and of a calendar (plan dav-3
+//! ruling 14, [`crate::sync::calendar_sync`]). The file home and the root folder of an entry are not one scope, so they do
+//! not support it (403 `supported-report`), and no other report of a file resource exists in dav-2. A `Depth` other than
+//! `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
+//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`], and `expand-property`,
+//! `principal-property-search` and `principal-search-property-set` to [`crate::principal_reports`].
 
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -12,12 +15,13 @@ use crate::methods::{Target, xml_body};
 use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, text_of};
-use crate::sync::{SyncMember, SyncScope, sync_collection};
+use crate::sync::{SyncMember, SyncScope, calendar_sync, sync_collection};
+use crate::xml::names::{NS_CALDAV, NS_DAV};
 use crate::xml::read::{PropRequest, RequestBody};
-use crate::xml::write::{MsResponse, Multistatus};
+use crate::xml::write::{MsResponse, Multistatus, multistatus_close};
 
 /// 403 `supported-report`: the resource does not support the report.
-fn unsupported() -> DavError {
+pub(crate) fn unsupported() -> DavError {
     DavError::Status { status: 403, precondition: Some(Precondition::dav("supported-report")), code: "supported_report" }
 }
 
@@ -29,35 +33,56 @@ fn check_depth(headers: &HeaderMap) -> Result<(), DavError> {
     }
 }
 
+/// A `sync-level` of a `sync-collection`: `1` only (spec 17.2).
+fn check_level(level: &str) -> Result<(), DavError> {
+    match level.trim() {
+        "1" => Ok(()),
+        "infinite" => Err(DavError::Status {
+            status: 403,
+            precondition: Some(Precondition::dav("sync-traversal-supported")),
+            code: "sync_traversal_supported",
+        }),
+        _ => Err(DavError::Status { status: 400, precondition: None, code: "dav_sync_level" }),
+    }
+}
+
 /// The answer of a `REPORT`.
 ///
 /// # Errors
-/// 403 `supported-report` for another report or another resource than a folder; 403 `sync-traversal-supported` for
-/// the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth, level or body; the refusals of the reads.
+/// 403 `supported-report` for an unknown report, or for a `sync-collection` of a resource that is not a folder or a
+/// calendar; 403 `sync-traversal-supported` for the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth,
+/// level or body; the refusals of `calendar-query`, `calendar-multiget` and the principal reports; the refusals of the
+/// reads.
 pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, root, path, resource, .. } = *target;
     let request = xml_body(state, body).await?;
+    if let Some(RequestBody::Other { root: name, raw }) = &request {
+        match (name.ns.as_str(), name.local.as_str()) {
+            (NS_CALDAV, "calendar-query") => return crate::caldav::query::calendar_query(target, headers, raw).await,
+            (NS_CALDAV, "calendar-multiget") => return crate::caldav::multiget::calendar_multiget(target, headers, raw).await,
+            (NS_DAV, "expand-property") => return crate::principal_reports::expand_property(target, raw).await,
+            (NS_DAV, "principal-property-search") => return crate::principal_reports::principal_property_search(target, raw).await,
+            (NS_DAV, "principal-search-property-set") => return crate::principal_reports::principal_search_property_set(target).await,
+            _ => {}
+        }
+    }
     let Some(RequestBody::SyncCollection { token, level, limit, props }) = request else {
         return Err(match request {
             None => DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" },
             Some(_) => unsupported(),
         });
     };
+    if let (Resource::Calendar(calendar), DavPath::Calendar { user: path_user, .. }) = (resource, path) {
+        check_depth(headers)?;
+        check_level(&level)?;
+        let body = calendar_sync(target, calendar, path_user, token.as_deref(), limit, props).await?;
+        return Ok(multistatus_close(body));
+    }
     let (Resource::Folder(entry, row), DavPath::Files { user: path_user, entry: path_entry, names }) = (resource, path) else {
         return Err(unsupported());
     };
     check_depth(headers)?;
-    match level.trim() {
-        "1" => {}
-        "infinite" => {
-            return Err(DavError::Status {
-                status: 403,
-                precondition: Some(Precondition::dav("sync-traversal-supported")),
-                code: "sync_traversal_supported",
-            });
-        }
-        _ => return Err(DavError::Status { status: 400, precondition: None, code: "dav_sync_level" }),
-    }
+    check_level(&level)?;
     let Some(folder) = text_of(row, "id") else { return Err(crate::auth::server_error()) };
     let scope = SyncScope::of_folder(entry, folder);
     let (members, token, truncated) = sync_collection(state, user, entry, &scope, token.as_deref(), limit).await?;
@@ -75,7 +100,7 @@ pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Res
         let href = if folder { Href::collection(root, &member_path) } else { Href::of(root, &member_path) };
         match member {
             SyncMember::Changed { resource, .. } => {
-                let propstats = prop_values(state, user, root, &member_path, &resource, &request_props, &mut walker).await?;
+                let propstats = prop_values(target, &member_path, &resource, &request_props, &mut walker).await?;
                 if propstats.is_empty() {
                     responses.push(MsResponse::Status { href, status: 200, error: None });
                 } else {

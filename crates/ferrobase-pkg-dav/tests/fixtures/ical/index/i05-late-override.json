@@ -1,0 +1,17 @@
+{
+  "uid": "i5@example.test",
+  "component": "VEVENT",
+  "summary": "Three days",
+  "description": null,
+  "location": null,
+  "start": 1780308000000,
+  "end": 1780311600000,
+  "allDay": false,
+  "tz": null,
+  "rrule": "FREQ=DAILY;COUNT=3",
+  "recurrenceEnd": 1781110800000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

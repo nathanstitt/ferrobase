@@ -322,7 +322,7 @@ impl PackageDb {
             // An insert has no `old` record; a row that the user cannot read is `None` too.
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin.request_id, &ops, &old)?;
+            code.guard(held.as_mut(), user, &origin, &ops, &old)?;
         }
         self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }

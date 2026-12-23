@@ -62,6 +62,7 @@ mod swap;
 mod test_timer;
 mod timers;
 mod tokens;
+mod user_read_api;
 mod web_bodies;
 mod web_globals;
 

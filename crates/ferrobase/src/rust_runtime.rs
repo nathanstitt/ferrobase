@@ -689,11 +689,11 @@ impl ServerCode for PinnedCode {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &ferrobase_data::Origin,
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError> {
-        self.code.guard(session, user, request_id, ops, old)
+        self.code.guard(session, user, origin, ops, old)
     }
 
     fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {

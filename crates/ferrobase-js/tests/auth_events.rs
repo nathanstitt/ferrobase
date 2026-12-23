@@ -1,7 +1,7 @@
-//! `ctx.auth.events` of server code (the read of the audit log by managers, Task 4, a security task; ruling 7): the side
+//! `ctx.auth.events` of server code (the read of the auth event log by managers, Task 4, a security task; ruling 7): the side
 //! request `auth.events` is served only in a route call with a caller and in a call of `rpc.define`, for the caller of
 //! the call, read again first; an API token is `forbidden`; each other call is `unavailable_here`; `ctx.admin` has no
-//! read of the audit log; the filter is checked in the JS half and again in Rust.
+//! read of the auth event log; the filter is checked in the JS half and again in Rust.
 //!
 //! The service is the recording one of `support` (an `admin` caller gets a page, each other caller `forbidden`). The
 //! binary's service, with the real reader and class G, has its own test (`crates/ferrobase/tests/auth_events_call.rs`).
@@ -101,7 +101,7 @@ struct Server {
     events: Arc<RecordingEvents>,
 }
 
-/// A server of `CODE`; with `attach`, the pool has the recording read of the audit log.
+/// A server of `CODE`; with `attach`, the pool has the recording read of the auth event log.
 fn server_with(attach: bool) -> Server {
     let timer = TestTimer::held();
     let pool = match Pool::start_with_timer(bundle(CODE), Arc::new(schema()), shared_settings(1, 8), timer.clone()) {
@@ -292,9 +292,9 @@ fn the_caller_is_read_again_first() {
     assert_eq!(server.events.calls()[0].0.user.role, "member");
 }
 
-/// T6: `ctx.admin` has no read of the audit log: its only member is `db`; `ctx.auth` has `events` only.
+/// T6: `ctx.admin` has no read of the auth event log: its only member is `db`; `ctx.auth` has `events` only.
 #[test]
-fn ctx_admin_has_no_read_of_the_audit_log() {
+fn ctx_admin_has_no_read_of_the_auth_event_log() {
     let server = server();
     assert_eq!(server.get("/admin-auth", Some(caller("manager", "admin"))), json!({ "admin": ["db"], "auth": ["events"] }));
 }

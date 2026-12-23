@@ -39,12 +39,12 @@ impl ServerCode for PoolSeatCode {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &ferrobase_data::Origin,
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError> {
         match self.0.upgrade() {
-            Some(pool) => pool.guard(session, user, request_id, ops, old),
+            Some(pool) => pool.guard(session, user, origin, ops, old),
             None => Err(WriteError::Busy),
         }
     }

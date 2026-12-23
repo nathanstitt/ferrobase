@@ -569,7 +569,7 @@ The dev output can hold absolute paths of your machine. It never leaves the mach
 
 `build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds the schemas and loads the server code, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
 
-The server bundle is the app's server code: for each package that has server code, the entry file that its manifest names (`server`, default `server/index.ts`) and what it imports, as one ES module, `server/<package>.js`, with its source map `server/<package>.js.map`. Code that two packages both import (an npm module) goes into a shared chunk, `server/chunk-<hash>.js`, with its own map. A lazy `import()` of a file of one package is a chunk of its own, `server/<package>_<hash>.js`, which gets the `ferrobase:server` of that package. The modules are never minified (the web files are, by default), so they hold all of the source text of the server code. A map holds no source text (no `sourcesContent`): it has only the paths and the positions. A package with a data step and no entry gets the two files of an empty module. An app with no server code has no file in `server/`. The server never serves these files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
+The server bundle is the app's server code: for each package that has server code, the entry file that its manifest names (`server`, default `server/index.ts`) and what it imports, as one ES module, `server/<package>.js`, with its source map `server/<package>.js.map`. Code that two packages both import (an npm module, or a pure module of a peer) goes into a shared chunk, `server/chunk-<hash>.js`, with its own map. A lazy `import()` of a file of one package is a chunk of its own, `server/<package>_<hash>.js`, which gets the `ferrobase:server` of that package. The modules are never minified (the web files are, by default), so they hold all of the source text of the server code. A map holds no source text (no `sourcesContent`): it has only the paths and the positions. A package with a data step and no entry gets the two files of an empty module. An app with no server code has no file in `server/`. The server never serves these files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
 
 | Flag | Meaning |
 |---|---|
@@ -776,7 +776,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
-| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
 | `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
@@ -801,6 +801,14 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package inside the app that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. A package outside the app (linked from another directory) and a client package (a directory of `packages/` or a companion) do not get this error: the build resolves their React imports from the app. |
 | `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. Remove the second copy or the alias, or make the package a peer dependency. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
+| `package_not_a_peer` | A file of a package imports a package by its npm name, and that package is not a peer. Name it in `peerVersions`. See "Imports between packages". |
+| `package_import_optional` | A file imports an optional peer with no `?optional`. In the shell: a plain import of a package that `ferrobase.optionalPackages` names, also when it is installed. |
+| `package_import_unknown` | A `?optional` import names an npm name that `peerSources` does not give to an optional peer (in the shell: that `ferrobase.optionalPackages` does not name), also when the package is installed. |
+| `package_export_missing` | An import by npm name asks for an entry that the `exports` of the package's `package.json` does not give, an entry that `null` makes private, or an entry with no file. Also a member that the entry does not export (`cal.gone`). |
+| `package_import_optional_form` | A `?optional` import that is not one default import: a named import, `import * as`, a re-export or `import()`. |
+| `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
+| `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
+| `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
 
@@ -814,11 +822,12 @@ The server bundle (the server entry of each package and what it imports) has the
 | `server_require` | A call of `require` stays in the server module outside a `try` block: a computed name (`require(name)`), or a module that the build did not bundle. The runtime has no `require`, so the call always throws. | Import the module by a static name. If the module is optional, put the call in a `try` block. |
 | `server_optional_require` | A warning, not an error. A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle (an optional dependency). The call always throws on the server, so the package runs its `catch` block. The message gives the package and the name. | If the package needs that module on the server, use another package. Else no action is necessary. |
 | `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
-| `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. Packages meet through collections and registries only. | Remove the import. Move the shared code to an npm module, or give each package its own copy. |
+| `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. | A file of a package: import the module by the npm name of its package, as an entry of its `exports` (see "Imports between packages"). A file that belongs to no package (for example `lib/x.ts`): remove its import of the package file. Or move the shared code to an npm module. |
+| `package_import_not_pure` | A server file imports an entry of another package, and the imports of that entry reach `ferrobase:server`. The code of that package would run with its own instance for a call of the importer. The message names the import and the files from the entry to the module that imports `ferrobase:server` (`a -> b -> c`). | Import only a pure module of the peer: a module whose imports never reach `ferrobase:server`. Move the code that needs `ferrobase:server` out of the entry. |
 | `server_import_outside_package` | A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports `ferrobase:server`. The module is the instance of one package. | Import `ferrobase:server` only from a file under `packages/<name>/`. |
 | `server_dir_removed` | The app has the directory `server/`. The server code of an app is in its packages. | Move the code to `packages/<name>/server/` and set `server` in the manifest of the package. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds, also `invalid_tla_format` for a top-level `await`), `css_error`, `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds, also `invalid_tla_format` for a top-level `await`), `css_error`, `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react`, `cache_dir_invalid`, and the codes of the imports between packages: `package_not_a_peer`, `package_import_optional`, `package_import_unknown`, `package_export_missing`, `package_import_optional_form`, `package_import_optional_use`, `package_npm_name_taken`, `package_exports` and `app_optional_packages`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -1283,9 +1292,11 @@ export default {
 
 - `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas that the package can address: its own, and those of its required peers and of its optional peers that are installed. `tsc` reads it.
 - `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
-- `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
+- `tsconfig.json`: the TypeScript project of the package. It includes the directory `server/`. When the package has its own `tsconfig.json`, the file extends it (`../tsconfig.json`), so it also gets the paths of the peers (see "Imports between packages"). Else it extends the `tsconfig.json` of the app. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error.
+- The file leaves out `**/*.test.*` and `**/*.spec.*`. Test files run in Node and import modules of Node. The server runtime has no modules of Node, so the project has no types of Node, and a use of Node in server code stays an error. Check the test files with another project, for example the app's.
+- The `tsc` of the app (`tsc` in the app directory) reads each package that its project includes, and sees every schema, so it is a wider check. A package that the app's project leaves out (a package with its own project) is checked only by its own projects.
 
-The `tsconfig.json` is the same for each package. The other two files of a package differ from the files of another package when their peers differ.
+The `tsconfig.json` has one of two texts: one for a package with its own `tsconfig.json`, and one for each other package. The other two files of a package differ from the files of another package when their peers differ.
 
 A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
@@ -1316,11 +1327,11 @@ e0 satisfies T0
 
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
-Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
+Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, the app's `tsconfig.json` cannot be read, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
 
 Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the three files, or the files `ferrobase-slots.ts` (at the root of a package and of the app). Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts` and `ferrobase-slots.ts` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*`, `!packages/*/server/tsconfig.json`, `!packages/*/ferrobase-slots.ts` and `!ferrobase-slots.ts`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files, the files `ferrobase-slots.ts` (at the root of a package and of the app), or the files of the imports between packages (`tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` of a package and of the app, and `ferrobase-installed.json`). Exclude them from your formatters. For example, add these patterns to `.prettierignore`: `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts`, `ferrobase-slots.ts`, `**/tsconfig.ferrobase.json`, `**/ferrobase-optional.d.ts` and `ferrobase-installed.json`. Add the same patterns to `files.includes` of `biome.json`, each with `!` before it (`!packages/*/server/ferrobase-*`). A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
@@ -1558,6 +1569,7 @@ export default defineManifest({
 ```
 
 - `name`, `version`, `description` and `peerVersions` are required. `peerVersions` has the key `ferrobase` (the range of the binary). Each other key is a package that this package needs. `optionalPeers` names the keys that can be absent. An unknown field is the error `manifest_field`.
+- The manifest has no `exports` field. The public modules of a package are the `exports` of its `package.json`, and its npm name is the `name` of that file. See "Imports between packages".
 - `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
@@ -1761,7 +1773,7 @@ An install, an upgrade or a downgrade solves the versions of the Ferrobase packa
 
 ### `peerSources`
 
-A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. A bad entry is `manifest_peer_sources`.
+A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. Two keys cannot have one npm name. A bad entry is `manifest_peer_sources`.
 
 ```ts
 export default defineManifest({
@@ -1773,7 +1785,7 @@ export default defineManifest({
 })
 ```
 
-Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`.
+Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`. A `?optional` import of an optional peer also needs the peer in this field: the build finds the npm name of an absent peer only here (see "Imports between packages").
 
 ### The settings
 
@@ -1835,7 +1847,7 @@ The server reads the dependencies of an npm package with a named subset of the r
 1. To a **framework pin**: a name in `dependencies` of the `package.json` of the app that `<app>/node_modules/<name>` holds. A pin outside the range is the warning `npm_peer_range_unmet`.
 2. To the one version that the set has for the name and that fits each peer range on the name: the highest version that a row already has, else a new row (the `latest` version when it fits, else the highest that is not deprecated). When the set has rows of that name outside the ranges, the warning is `npm_peer_unmet`. When no version fits each range, the error is `npm_peer_conflict` with each range and its dependant.
 
-An optional peer with no pin and no other dependant is not installed. A name in both `dependencies` and `peerDependencies` of one version gives one edge, the regular one. A regular dependency whose name is a pin uses the pin when its version fits, else its own copy with the warning `npm_duplicate_of_app`. A dependency or a peer that is the npm name of a Ferrobase package is not an npm edge: packages meet through collections, not imports. A `dependencies` edge to one is `npm_dependency_is_package`. Two operator packages whose dependencies need two versions of one peer, with no pin, cannot be installed together.
+An optional peer with no pin and no other dependant is not installed. A name in both `dependencies` and `peerDependencies` of one version gives one edge, the regular one. A regular dependency whose name is a pin uses the pin when its version fits, else its own copy with the warning `npm_duplicate_of_app`. A dependency or a peer that is the npm name of a Ferrobase package is not an npm edge: the set of packages gives that package, not npm. A `dependencies` edge to one is `npm_dependency_is_package`. Name such a package in `peerDependencies` and in `peerVersions`, and import its exports by its npm name (see "Imports between packages"). Two operator packages whose dependencies need two versions of one peer, with no pin, cannot be installed together.
 
 ### The base set: `ferrobase.packages`
 
@@ -1886,7 +1898,7 @@ A package from npm builds like a local one: its server code, its schema and its 
 | `npm_not_a_package`, `npm_package_missing`, `npm_name_mismatch`, `npm_version_needed`, `npm_pin_missing` | An npm package of the app, or a request, fails its check |
 | `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one version) |
 | `package_store_missing` | A start or a build needs an entry that the store lacks and the registry did not give |
-| `manifest_peer_sources` | A bad `peerSources` field |
+| `manifest_peer_sources` | A bad `peerSources` field, or two keys with one npm name |
 | `package_list` | `ferrobase.packages` is not a list of names |
 | `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
 
@@ -2325,7 +2337,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. In this version `dav` serves files only. CalDAV and CardDAV come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2340,7 +2352,11 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 |---|---|
 | `/.well-known/caldav`, `/.well-known/carddav` | 301 to `/dav/`, with no sign-in |
 | `/dav/` | The context root. PROPFIND gives `current-user-principal` |
+| `/dav/principals/` | The principal collection. `Depth: 1` lists the principal of the signed-in user only |
 | `/dav/principals/<user id>/` | The principal of the user |
+| `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
+| `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
+| `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2389,12 +2405,14 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MOVE, COPY, or a PROPPATCH of `displayname` | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
+| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
-- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes).
-- A `set` key must be a column of the collection that the entry does not map. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
+- A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty, and each `set` key must be an unmapped column of the parent collection. So a hook that adds a column of the events to each `beforeWrite` gives 500 at MKCALENDAR. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `read` the input also has `row` (the row as the user reads it) and `index` (its index values). An `index` key of the result must be an index key of the entry kind, and its value must have the type of that key. Else the call is `dav_hook_failed`, and GET gives no text.
 - A hook that throws, times out or gives a wrong result: 500 with an `F:error-id` in the body, and an `error` line `dav_hook_failed` with the same id, the package and the event. Nothing is written.
 - The hook runs before the write, not in its transaction. The write checks the row version, so a change between the hook and the write gives 412 to a client that sent `If-Match`.
 
@@ -2410,7 +2428,7 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
@@ -2420,18 +2438,116 @@ registries.provide('dav.hooks', async (input) => {
 - The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
+**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+
+**The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.calendars', {
+    name: 'calendar',
+    aliases: ['/calendar'],
+    schedulingDefault: true,
+    parent: {
+        collection: 'calendar/calendars',
+        owner: 'owner',
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' },
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort',
+        deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'calendar/events',
+        parent: 'calendar',
+        raw: 'ics',
+        mark: 'ics_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'ical_uid', component: 'kind', summary: 'title', description: 'description', location: 'location',
+            start: 'start', end: 'ends', allDay: 'all_day', tz: 'timezone', rrule: 'recurrence',
+            recurrenceEnd: 'recurrence_end', status: 'status', due: 'due', transp: 'busy_status',
+            organizer: 'organizer_email',
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `parent` is the collection of the calendars. `parent.owner` is a relation to `users`. A row of `parent.members` puts the calendar in the home of its user; `members.user` is the first field of an index. `members.color` is the member's own color.
+- `objects` is the collection of the events and the tasks. `objects.parent` is the relation to the calendar and the first field of an index. `raw` (the `.ics` text), `mark` (the index mark) and `href` (the name that the client chose) are text fields. `objects.modified` is an optional date field: it gives the `DTSTAMP` of a text that `dav` builds.
+- `index` names the columns that `dav` fills from each text. `uid`, `component`, `start`, `end`, `allDay` and `recurrenceEnd` are required. `start`, `end`, `due` and `recurrenceEnd` are date fields, `allDay` is `bool`, `component` is `text` or an `enum` with `VEVENT` and `VTODO`. Each other key is `text`. A column cannot be named `end` (the schema refuses SQL keywords): the example uses `ends`.
+- The schema check also asks for a unique index on (`objects.parent`, `href`) and an index on (`objects.parent`, `uid`). An entry that fails is left out with `dav_mapping_invalid`, as for `dav.files`.
+
+**Homes and calendars.**
+
+- The calendar home lists each calendar that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. `schedule-default-calendar-URL` is the first owned calendar of an entry with `schedulingDefault`, else the first owned calendar.
+- A calendar is read-only for a user when the create rule refuses a probe row (a new object in that calendar with the mapped required columns only). Its `current-user-privilege-set` is then `read`, and a PUT or a DELETE is 403 `DAV:need-privileges`. A rule that reads an unmapped column sees its default value in the probe.
+- The properties of a calendar: `displayname`, `calendar-description`, `calendar-color` (the member's color for a member, when the members map has `color`), `calendar-order`, `calendar-timezone`, `supported-calendar-component-set`, `supported-calendar-data`, `max-resource-size`, `max-instances`, `min-date-time` (1900), `max-date-time` (2100), `schedule-calendar-transp`, `getctag` and `sync-token`.
+- A PROPPATCH of `displayname`, `calendar-description`, `calendar-color`, `calendar-order` or `calendar-timezone` writes the calendar row as the user. A member who is not the owner and sets `calendar-color` writes the member row, not the calendar row. Each other property is a dead property.
+- **MKCALENDAR** at `/dav/cal/<user id>/<entry>/<segment>/` makes a calendar row as the user, with `owner` = the user and the mapped properties of the body. The entry is the first `dav.calendars` entry whose parent collection the user may create in. Another entry name in the path is 403 `dav_mkcalendar_entry`. The row gets a new ULID. The segment of the client becomes a private property of the user, so the calendar is also found at that path. The insert, the segment and the dead properties are one transaction, so two requests for one segment make one calendar. A second MKCALENDAR at a path that exists is 405. A MKCALENDAR is 403 `dav_calendar_limit` when the user owns 1000 live calendars or more; the count includes the calendars that the web app made. The rules of the app decide a web insert. An extended MKCOL (RFC 5689) with `resourcetype` `calendar` at a calendar path is a MKCALENDAR; a plain MKCOL there is 403.
+- A DELETE of a calendar deletes (or, with `parent.deletedAt`, marks) the calendar row and its dead properties, after the `beforeDelete` hook.
+- `LOCK` and `UNLOCK` work on calendars and on events. A LOCK of a name with no event is 409 `dav_lock_no_object` and makes no row: an empty event is not a valid text. A PUT with the lock token keeps the lock on its row.
+
+**Events and tasks.**
+
+- **PUT** reads at most `maxObjectBytes` + 1 bytes, checks the structure of the text, then parses it with the vendored `calcard`. It stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as the user, with the row version that it read. The `ETag` is the first 32 hex characters of the SHA-256 of the text. `If-Match` and `If-None-Match: *` are checked against the ETag that GET gives for the row. A refused PUT writes nothing. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-calendar-data` | 415 | The `Content-Type` is not `text/calendar` |
+| `valid-calendar-data` | 400 | The text does not parse; a cut text; a BEGIN with no END of its name; an RRULE that does not parse or validate; a TZID with no VTIMEZONE that names no IANA zone. The structure limits: 8 levels, 10,000 components, 100,000 properties, 10,000 RDATE and EXDATE values, no RRULE number above 65,535 |
+| `valid-calendar-object-resource` | 400 | Two UIDs, a METHOD property, or components of two kinds |
+| `supported-calendar-component` | 403 | A component that the entry does not serve, or VJOURNAL (`dav_unsupported_component`) |
+| `no-uid-conflict` | 409 | Another event of the calendar that the user can read has the UID. The body names its href. A row that the user cannot read does not conflict |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+| `min-date-time`, `max-date-time` | 403 | A DTSTART before 1900 or after 2100 |
+| `max-instances` | 403 | A COUNT above `maxSeriesInstances` |
+
+- A DELETE deletes the row, or, with `objects.deletedAt`, sets that time and clears `href`. A PUT, a COPY or a MOVE to the name of a soft-deleted row clears the `href` of that row. A COPY writes the same text into another calendar of the same entry (a COPY into the same calendar is 409 `no-uid-conflict`). A MOVE changes the calendar of the row, with its row version, and computes the index again in the zone of the new calendar. A COPY or a MOVE to another entry is 502 `dav_cross_entry`.
+- **The index.** `dav` fills the index columns at each DAV write. `start` and `end` are those of the first instance, in ms UTC. An all-day event goes from 00:00 UTC of its first day to 00:00 UTC of the day after its last day. A DATE-TIME event with no DTEND and no DURATION has `end` = `start`. A task (VTODO) has `start` = DTSTART, else DUE, else CREATED, else 0, and `end` = DUE, else DTSTART plus DURATION, else `start`. `rrule` is the RRULE of the master. `recurrenceEnd` is the end of the last instance, or null for a series with no end. When the walk of a series with COUNT stops at `maxSeriesInstances`, `recurrenceEnd` is null and the `warn` line `dav_series_walk_cut` names the entry and the row id. `tz` is the TZID of DTSTART. A text value is cut at 4,000 characters.
+- **The mark and a web edit.** The mark is the first 32 hex characters of the SHA-256 of the index values of the last DAV write. The web app writes the index columns, not the text. At each read, `dav` computes the mark of the current columns. When it is the stored mark, GET gives the stored bytes. When it is not (or when the mark is empty), `dav` merges: it sets in the stored text only the properties whose column changed (SUMMARY, DESCRIPTION, LOCATION, DTSTART, DTEND or DUE, the all-day form, RRULE, STATUS, TRANSP, ORGANIZER) and keeps each other line: alarms, attendees, `X-` properties, EXDATE and overrides. An `rrule` set to empty also removes RDATE, EXDATE and the overrides. A changed `rrule` keeps each override that is still an instance. Two RRULE texts with the same meaning are equal (`dav` compares their parsed form). The merged text is not stored; its ETag is its own hash, so a client that holds the old ETag gets 412 on its next PUT with `If-Match`.
+- **GET** gives the stored text, the merged text, or, for a row with an empty `raw` (the web app made it), a text that `dav` builds from the index after the `read` hook. A built text has a fixed form: `PRODID:-//Ferrobase//DAV 1//EN`, a fixed order of properties, `DTSTAMP` from `objects.modified` (else `start`), and a VTIMEZONE for a known `tz`. It never reads the clock, so its ETag stays the same. A read writes nothing. Each web value is escaped in a built or merged text, and an `rrule`, `tz`, `status`, `transp` or `organizer` that does not parse is left out. A stored text that no longer parses: GET gives its bytes. GET has `Content-Type: text/calendar; charset=utf-8`, `nosniff` and the CSP of a file GET.
+
+**Time zones.** A TZID resolves in this order: an IANA zone of the same name, the zone that `X-LIC-LOCATION` names, then a fingerprint of the VTIMEZONE. The fingerprint is the UTC offset of the VTIMEZONE at 00:00 UTC of the 1st and the 15th of each month of two years (48 samples), from its STANDARD and DAYLIGHT observances. Of the IANA zones with the same offsets, `dav` takes a zone that the TZID or `X-LIC-LOCATION` names, then a canonical zone (not a link), then the first in the list of `chrono-tz`. The cost of one text has limits: at most 32 VTIMEZONEs get a fingerprint, at most 200 observances each, and at most 100,000 onsets in all. A VTIMEZONE with no match, with a rule that is not FREQ=YEARLY, or past a limit, has the fixed offset of its first STANDARD observance, and the PUT writes one `warn` line `dav_tz_unmatched` with the TZIDs (each at most 64 characters, with no control characters). A floating time (no TZID, no `Z`) is indexed in the `timezone` of its calendar, else in UTC; the text keeps it floating. A local time in a DST overlap is the first of the two instants; a local time in a DST gap uses the offset before the gap.
+
+**`calendar-query`.**
+
+- The candidates are the live rows of the calendar that the index can match, read as the user. A query of VTODO, or with no `time-range` on the component, reads each live row of the calendar.
+- Each candidate is tested on the text that GET gives (so a web edit is seen) with the full filter of RFC 4791 9.7: `comp-filter`, `prop-filter`, `param-filter`, `is-not-defined`, `time-range` on components and on properties, and `text-match` with `negate-condition` and the collations `i;ascii-casemap` (the default), `i;unicode-casemap` and `i;octet`. The match type is "contains" only.
+- A filter has at most 100 elements and a `text-match` at most 1 KiB. Above it, and for an unknown element or match type: 403 `supported-filter`. An unknown collation is 403 `supported-collation`. A bad filter is 400 `valid-filter`. An unknown report is 403 `supported-report`.
+- `Depth: 1` queries the events of the calendar. `Depth: 0`, or no `Depth`, queries the calendar itself: an empty 207.
+- A series is expanded in the window with its RRULE, RDATE, EXDATE and RECURRENCE-ID overrides, in its zones. An override is matched by its RECURRENCE-ID only. An instance matches when it overlaps the window, by the table of RFC 4791 9.9. An event of zero length (no DTEND and no DURATION, `DURATION:PT0S`, or DTEND = DTSTART) matches when the window start <= DTSTART < the window end. A task follows the VTODO table of RFC 4791 9.9, also its COMPLETED and CREATED rows.
+- A `time-range` on a VALARM uses the trigger of each instance. An alarm more than 366 days from its instance does not match, and the query writes one `warn` line `dav_alarm_reach_capped`; the row stays a candidate.
+- `calendar-data` can select components and properties, and can ask for `expand` (one component for each instance, in UTC) or `limit-recurrence-set`. The `getetag` is still the ETag of the GET text. In XML, a CR of the text is written as `&#13;`, so the client's copy is the same bytes as GET.
+- The limits of one REPORT: at most `maxExpandInstances` instances in all, at most 10 x `maxSeriesInstances` walk steps in all, and at most `maxAnswerBytes` of answer body. Above one of them: 507 `DAV:number-of-matches-within-limits`. The walk of one series with no end stops at the window end. A stored text that does not parse, or whose times cannot be read, is left out with one `warn` line (`dav_text_unreadable`, `dav_text_unexpandable`) with the row id only.
+
+**`calendar-multiget`.** At most `maxMultigetHrefs` hrefs (above: 403 `DAV:number-of-matches-within-limits`). An href that is missing, soft-deleted, unreadable, or of another calendar than the request (also a readable one) is a `response` with 404 and no data. A row that the user can read is never 404: when its text does not parse, `calendar-data` is the GET text with the GET ETag, or, with `expand` or `limit-recurrence-set`, a separate propstat with 500 while the other properties are 200. The answer body is at most `maxAnswerBytes` (above: 507).
+
+**The byte bound of a page.** `dav` reads rows of events with the core read `PackageData::find_within`: at most 50 rows and 64 MiB of stored bytes for one page, measured before the copy. A row whose stored bytes alone are above 64 MiB is left out of each list, with one `warn` line `dav_row_too_large` (the entry and the row id); a GET of its path is 507 `dav_row_too_large`. Only the web app can write such a row: a DAV PUT stops at `maxObjectBytes`.
+
+**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` of a calendar is `<database id>-<seq>`: the largest of the newest number of its events and departures, the number of the calendar row, and the horizon.
+
+**The reports of a principal.** They work on `/dav/principals/` and on the principal of the signed-in user. Each principal has `principal-collection-set`.
+
+- `expand-property` (RFC 3253 3.8) gives the requested properties of the principal, and the inner properties of each href value, as the user resolves them. An href that the user cannot resolve is a `response` with 404. At most 2 levels and 100 hrefs; more is 507 `DAV:number-of-matches-within-limits`.
+- `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
+- `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
+
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `realm` | string | `"Ferrobase"` | The realm of the Basic challenge |
-| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV) |
+| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV). A larger value is lowered to `33554432` |
 | `maxXmlBytes` | int | `1048576` | The most bytes of an XML request body |
 | `maxXmlDepth` | int | `64` | The deepest element nesting of an XML request |
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2454,6 +2570,15 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_cross_entry`, `dav_cross_host` | 502 | A COPY or MOVE to another entry or another host |
 | `dav_walk_row_failed` | `warn` line | A row below a deleted folder that a rule or a hook refused. The row stays as it was |
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
+| `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
+| `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
+| `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
+| `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |
+| `dav_alarm_reach_capped` | `warn` line | A VALARM more than 366 days from its instance, which a query did not match |
+| `dav_text_unreadable`, `dav_text_unexpandable` | `warn` line | A stored text that does not parse, or whose times cannot be read. GET gives its bytes; a query leaves it out |
+| `dav_merge_failed` | `warn` line | A web edit that does not merge into the stored text. GET gives the stored bytes with an ETag that changes with the web values |
 
 The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
 
@@ -2799,9 +2924,10 @@ A file of a package (not hidden, not under a `node_modules` of the package) is a
 
 - a file of A;
 - a file of an npm package, by a bare name (`@ferrobase/client`, `@ferrobase/client/react` and `@ferrobase/client/packages` included);
-- the schema of a required peer B (B's `schema` file and each file that it imports inside B).
+- the schema of a required peer B (B's `schema` file and each file that it imports inside B);
+- an entry of a peer by the npm name of the peer, and a file of A by the npm name of A (see "Imports between packages").
 
-Each other target in the directory of a package, and each file of the app outside `packages/`, is the error `client_cross_package_import`. This is true for a relative path, a bare name and a link. A package gets the connection of the shell through the provider, not through a file of the shell. The shell can import each file of the app.
+Each other target in the directory of a package, and each file of the app outside `packages/`, is the error `client_cross_package_import`. This is true for a relative path, a link, and a bare name that resolves through `node_modules`. A bare name that is the npm name of an installed package goes to the rules of "Imports between packages" first. A package gets the connection of the shell through the provider, not through a file of the shell. The shell can import each file of the app.
 
 A build has one copy of each of these packages: `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them resolves from the app's `package.json` when the importer is a file outside the app or a file of a client package (a directory of `packages/` or a companion, in the app or outside it). So a package that has its own copy below it (a dev dependency) uses the app's copy. Two copies of React break hooks, and two copies of the client give two contexts. A package that needs its own copy of one of them cannot have one. When a build still resolves two copies of one of them (for example, an npm package that holds its own copy), the build stops with `client_package_two_copies`. The error names the package and the two copies by their paths relative to the app. The build also compares the files of each package entry (the package name and subpath of a bare import). Two files of one entry stop the build with the same error, which names each file and its importers. A tsconfig alias to a package directory resolves through the `exports` of the package, as a bare import of the package does. Thus an alias such as `"@tanstack/db": ["./node_modules/@tanstack/db"]` gives the same file as `import '@tanstack/db'`. The main fields of a native build are Metro's: `react-native`, `browser`, `main`.
 
@@ -2889,10 +3015,161 @@ A Rust package can have client parts. They are in a companion npm package, which
 - A package that you link under `packages/`, or a companion that you add through `package.json` during a session, is picked up with no restart. The watched roots follow: the app, each package that is a link to a place outside the app, and each companion that is a link to a directory outside `node_modules`. Each change of the roots writes one `info` line `linked_packages_changed`.
 - `dev` watches nothing under `node_modules`. A link that you make by hand in `node_modules`, with no change of `package.json` or of the lockfile, needs a restart of `dev`.
 - An edit of a help text makes a full build (a few seconds in a large app).
+- A change of the `name` or the `exports` of a package's `package.json`, or a change of the package set, makes a full build of the routes. A Create or a Delete of a file that an `exports` target can name (also a new platform file, such as `ui/card.web.tsx`) makes a full build of the routes too. An edit of a file of package A updates the screens of package B by Fast Refresh, as for any app file. When the edit removes a member that B uses, `dev` shows `package_export_missing`.
 
 ### The limits of a sync read
 
 A snapshot holds at most 10 000 rows and a delta at most 10 000 entries. Each server has its own limits. The hidden test flag `serve --row-limit <rows>` (1 to 10 000) sets a smaller limit, so a test reaches the limit with a few rows.
+
+## Imports between packages
+
+A package can import the public modules of a peer by the npm name of the peer. This works in client code and in server code (also in seed and data steps). The spec is section 14.4 of `docs/specs/2026-12-14-packages-4-design.md`. In this section, an **entry** is a public module of a package: a key of the `exports` of its `package.json`, as `./lib/norm`.
+
+### The import forms
+
+| Form | Example | Rule |
+|---|---|---|
+| A published module of a required peer | `import x from '@scope/pkg/client/foo'` | The peer is a key of `peerVersions` and not in `optionalPeers`. Its `exports` give the entry `./client/foo`. |
+| A module of an optional peer | `import cal from '@scope/cal/api?optional'`, then `const x = cal ? cal.x : y` | The value is the module, or `undefined` when the peer is not installed. Use only `cal.x`, `cal?.x`, `<cal.X />` and presence tests. |
+| A type of a peer | `import type { T } from '@scope/cal/api'` | Types only. It needs no `?optional`, and no installed peer. |
+| A server import of a pure module | `import { norm } from '@scope/pkg/lib/norm'` in `server/index.ts` | The imports of the entry never reach `ferrobase:server`. |
+| A self-import | `import { parse } from '@scope/core/lib/emoji/parse'` in a file of `@scope/core` | Any file of the package, with no `exports`. The package root (`@scope/core` alone) is the exception: it reads the `.` key of `exports`. |
+
+### Publish: `exports` of `package.json`
+
+The `exports` field of the package's `package.json` is the map of the entries of the package. The manifest has no `exports` field. One map is for the client build and the server build, so a module that both need has one place. Ferrobase, TypeScript, vite and the other tools read the same map.
+
+```json
+{ "name": "@acme/notes", "exports": { "./lib/*": "./lib/*.ts", "./ui/*": "./ui/*.tsx", "./forms": "./forms/index.ts" } }
+```
+
+- The npm name of a local package is the `name` of its `package.json`. The npm name of a package from npm is its npm source. A local package with no `name` cannot be imported by name. Two installed packages with one npm name are `package_npm_name_taken`.
+- A key is `.` or starts with `./`. A target starts with `./`. A key and its target can each have one `*`. The `*` matches one or more characters, `/` included (the rule of Node). An exact key wins over a pattern. Of two patterns, the pattern with the longer text before `*` wins.
+- A target is a string, an array of strings, or an object of conditions. Ferrobase tries each string of an array in turn, as `tsc` does. Of an object of conditions, Ferrobase reads `import`, then `default`. It ignores `types`, `require` and `node`. Each other condition is `package_exports`.
+- A `null` target makes a path private, as in Node: `"./client/internal/*": null` beside `"./client/*"`. Ferrobase matches the `null` key as each other key, so the more specific key wins in each order of the map. An import that the `null` key matches is `package_export_missing`. A key whose conditions give no target is the same. In an array, Ferrobase skips a `null`. In an object of conditions, a `null` gives no target for that condition, and Ferrobase reads the next condition. A self-import reads no `exports`, so it can still read a private file.
+- A target with a source extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`) names that file. On the client a platform file of the same stem wins (`card.web.tsx` over `card.tsx` on the web), as for each app file. A target with no extension resolves to the file with the platform and source extensions. Else it resolves to `index` in a directory of that name. The file wins over the directory. When other tools read the map too, give each key one target with an extension (`"./ui/*": "./ui/*.tsx"`). Vite, Node and eslint `import-x` read only the first target of an array.
+- Only entries are public. An entry can import the private files of its package. A package with no `exports` field publishes nothing to its peers.
+- The `schema` of a package is always a client entry, `<npm name>/schema`, unless `exports` has the key `./schema`. The server has no such entry.
+- Limits: at most 256 keys, 16 strings in an array, and 4 levels of objects and arrays in one target. A key and the text of a target have 1 to 255 bytes. A part of a key or of a target cannot be empty, `.`, `..` or `node_modules`, and cannot start with `.`. `\`, `?` and `#` are refused. A key that ends with `/` (the old folder form) is refused. A pattern target under a key with no `*` is refused.
+- A target outside the package, a key or a target with more than one `*`, or another bad shape is `package_exports`. The load of the package set stops with it. A `package.json` that cannot be read or is not JSON is `package_exports` too. A pattern that matches no file is no error. An import of a target with no file is `package_export_missing`.
+- Ferrobase reads `package.json` at each load of the package set: at start, in an operation, and at a change in `dev`. For a package from npm it is the file of the tarball in the store. The build finds a peer by this map, never by `node_modules`. So an operator package, which has no link in `node_modules`, resolves too.
+
+### Who can import what
+
+In a client file and in a server file (seed and data steps too) of package B:
+
+| Import | Permitted when | Else |
+|---|---|---|
+| `<A>/<entry>` | A is a required peer of B: a key of `peerVersions`, not in `optionalPeers` | `package_not_a_peer`, or `package_import_optional` when A is an optional peer |
+| `<C>/<entry>?optional` | C is in `optionalPeers` of B, and `peerSources` of B gives the npm name of C | `package_import_unknown`, also when C is installed |
+| `<B>/<path>` (a self-import) | Always: any file of B, with the extension and `index` rules. `<B>` alone reads the `.` key of `exports` | `package_export_missing` for a path that leaves B or has no file |
+| A relative path or a link into another package | Never | `client_cross_package_import`, `server_cross_package_import` |
+
+- An entry that the `exports` of the peer do not give is `package_export_missing`.
+- A plain import of an optional peer is `package_import_optional`, also when the peer is not installed. The build never takes a package of `node_modules` with that npm name (for example, a dev dependency).
+- A client import of an entry whose code imports `ferrobase:server` is `server_code_imported`, as for each client file.
+- **Server: pure modules only.** A server file can import an entry of a peer only when the imports of that entry, at any depth, never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The message names the files from the entry to the module that imports `ferrobase:server`. The build checks each import of a server file, not the map. So a wildcard can cover client-only files, and only a server import of one of them fails. Thus code of A never runs with the instance of A for a call of B. A server export of A runs with the rights of its caller: it gets only what the caller gives, for example the caller's `ctx`.
+- **One instance of a pure module.** The server code of all packages is one build. A pure module that two packages import is one module of that build, so A and B read the same module-level values. Each package gets its own instance of `ferrobase:server` only; a pure module has no such instance. The packages load in dependency order, so A loads before B. Thus, when B adds an entry to a list of A at its load, A must read the list in a call, not at its own load. Each runtime (the write runtimes, the shared threads, the server sessions) loads each package again. So a module-level value is one value in each runtime, not one value for the server. Use it for entries that each load adds, not for state that a call changes.
+- The shell (the files of the app outside `packages/`) keeps its plain imports as before: no map judges them. The one exception is a package that `ferrobase.optionalPackages` names: the shell imports it only with `?optional`. A plain import of it is `package_import_optional`, also when the package is installed.
+
+### The optional import
+
+```ts
+import calendar from '@acme/calendar/api?optional'
+
+// Choose at module level, so that each render calls the same hook.
+const useEvents = calendar ? calendar.useEvents : () => []
+```
+
+- Only a default import. The value is the module (its namespace), or `undefined` when the peer is not installed. A named import, `import * as`, a re-export, or `import()` with `?optional` is `package_import_optional_form`.
+- Presence comes only from the set of installed packages. A peer that is only in `node_modules` (a dev dependency) is absent.
+- Permitted uses of the binding: a member with a fixed name (`calendar.x`, `calendar?.x`, and in JSX `<calendar.Picker />`), and a presence test. Presence tests are the test of `? :`, `if`, `while`, `do … while` and `for` (`calendar ? … : …`, `if (calendar)`), and `!calendar`, `calendar && …`, and a comparison with `undefined` or `null`. Each other use is `package_import_optional_use`: `const { x } = calendar`, `calendar[name]`, an argument, a re-export, an assignment. `calendar || …` and `calendar ?? …` are not permitted either: their value can be the module itself. Write `calendar ? calendar.x : fallback`.
+- A hook of an optional peer: choose the function at module level, as in the example, and call the result as a hook. Do not write `calendar?.useEvents()` or `calendar ? calendar.useEvents() : []` in a component: the rules of hooks see a hook call with a condition.
+- Peer installed: the build changes the import to `import * as calendar from '@acme/calendar/api?optional'`, and the resolve step gives it the file of the entry. The build also replaces each presence test with `true`. So tree shaking keeps only the members that the code uses.
+- Peer absent: the binding is `undefined`. Nothing of the peer is in the output.
+- Types only: `import type { X } from '@acme/calendar/api'`, or an import whose names are all `type`, needs no `?optional`. The build removes it before the rules, in each build, so it needs no installed peer.
+- **The member check.** For each member of an optional import, and of an `import * as` of a peer entry, a name that the entry does not export is `package_export_missing`. This is true for web, native, `dev` and the server. The build reads the export list of the entry itself, and follows `export * from '<relative path>'` inside the package (at most 64 files). The members of an entry are not checked when the entry has an `export *` from an npm module or from another package, CommonJS exports, or a file that does not parse.
+- An install or an uninstall of the peer builds the client and the server again. The value is constant for one bundle.
+
+### The shell: `ferrobase.optionalPackages`
+
+The key is optional. Only a `?optional` import in the shell needs it, and no other part of the build reads it. So the shell never has to name a package. The app declares the packages that the shell imports with `?optional` in its `package.json`:
+
+```json
+{ "ferrobase": { "optionalPackages": { "calendar": "@acme/calendar" } } }
+```
+
+- The key is the package name. The value is its npm name. The list has at most 256 items. Two keys cannot have one npm name. A bad value is `app_optional_packages`.
+- A `?optional` import in the shell of an npm name that the list does not name is `package_import_unknown`, also when the package is installed.
+- An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
+- A plain import in the shell of a package of the list is `package_import_optional`, installed or not.
+- The rules of "The optional import" apply.
+
+### Types and tools
+
+`ferrobase types --app <dir>` writes these files for each local package that has a peer entry or a `?optional` import, and for the shell at the app root. A peer entry is an entry of a required peer or of an installed optional peer.
+
+- `tsconfig.ferrobase.json`: `paths` for each peer entry, with explicit extensions (`"@acme/notes/ui/*": ["../notes/ui/*.tsx"]`). A target with no extension gives `.ts`, `.tsx`, `/index.ts` and `/index.tsx`. The file also has `<own npm name>/*` for the self-import. Each path is relative to the file. Then tsc, the editor, eslint `import-x` and vitest (with `resolve.tsconfigPaths`) find a peer that has no link in `node_modules`.
+- A key with a `types` target and no other target gets that `types` target in `paths`: a type-only import still type-checks. A key with no target of any kind (a `null`) gets a path to `__ferrobase_not_exported__.ts` in the package directory, a file that does not exist. So `tsc` reports "Cannot find module" for the private path, as the build refuses it.
+- TypeScript replaces all of `paths` when a later file of `extends` sets `paths`. So `tsconfig.ferrobase.json` also holds the app's own `paths`, relative to its directory. Load it last: `"extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"]`, and set no `paths` in the file that extends it. A peer entry replaces an app alias with the same key.
+- `ferrobase-optional.d.ts`, beside it, when the directory has a `?optional` import. For a `?optional` import of an installed peer: `declare module '<import>' { const m: typeof import('<npm name>/<entry>') | undefined; export default m }`. For an absent peer it writes no `typeof import`, because `skipLibCheck` makes a failed one `any` with no error. The last line is `declare module '*?optional'` with the type `unknown`. So each use of an absent peer is a type error, until the package declares the module itself. A package that declares the module itself gets no second declaration.
+- `ferrobase-installed.json` at the app root: the installed packages, and one scope for each package directory and for the shell (`.`). Each scope holds the npm names that its files can import with `?optional`, each with its presence. The vite plugin reads this file.
+- The command reads only the packages of the app, not the operator packages of a data directory. `serve` does not write these files. Commit them, and exclude them from your formatters (see the patterns in "Types of the server code").
+
+A package with peer entries needs its own TypeScript project. The `tsc` of the app reads each package file with the `paths` of the app, so it cannot see the peer entries of one package. When a package has its own `tsconfig.json`, the generated `server/tsconfig.json` of the package extends it, so `tsc -p packages/<p>/server` reads the peer entries too.
+
+To use peer imports in the package `drive` of an app that has one `tsconfig.json` at its root (the example does this):
+
+1. Add `packages/drive/tsconfig.json`. It extends the app's file, then the generated file:
+
+   ```json
+   {
+       "extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"],
+       "include": ["."],
+       "exclude": ["node_modules", "**/dist"]
+   }
+   ```
+
+2. Leave the package out of the root project. In the root `tsconfig.json`: `"exclude": ["node_modules", "**/dist", "packages/drive"]`.
+3. Run `ferrobase types --app <dir>`. It writes `packages/drive/tsconfig.ferrobase.json`, and `packages/drive/server/tsconfig.json` with `"extends": "../tsconfig.json"`.
+4. Check each project: `tsc --noEmit` in the app, `tsc --noEmit -p packages/drive` and `tsc --noEmit -p packages/drive/server`.
+
+To type the `?optional` imports of the shell (the files of the app outside `packages/`), the root project loads the generated file at the app root:
+
+1. Declare the packages in `ferrobase.optionalPackages`, write the `?optional` imports, and run `ferrobase types --app <dir>`. It writes `tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` at the app root. Run it before step 3: TypeScript refuses an `extends` of a file that does not exist.
+2. Move the `paths` (and the other options) of the root `tsconfig.json` into a base file, for example `tsconfig.base.json`. The root file must set no `paths`, else they replace the paths of the generated file.
+3. Make the root file extend the base file, then the generated file:
+
+   ```json
+   {
+       "extends": ["./tsconfig.base.json", "./tsconfig.ferrobase.json"],
+       "exclude": ["node_modules", "**/dist", "packages/<name>"]
+   }
+   ```
+
+   `packages/<name>` stands for each package that has its own project (see the recipe above). With no such package, leave it out.
+
+`ferrobase types` reads the app's own `paths` from the files of the chain. It leaves out each `tsconfig.ferrobase.json` that it wrote (the file has the note "Generated by ferrobase types."). So the paths of a peer that you remove do not come back as app paths. A file of yours with that name and with no note stays a source of app paths.
+
+`@ferrobase/client/vite` exports `ferrobaseOptional({ app? })`, a vite plugin for unit tests. It gives a `?optional` import the value that the build gives: the module of the entry when the package is installed, `undefined` when it is not. Presence comes only from `ferrobase-installed.json`, never from `node_modules`. `app` is the app directory; the default is the vite `root`. Without the file the plugin fails with "run ferrobase types". Without the plugin, vite drops the unknown `?optional` query and gives the default export of the file, which is wrong with no error.
+
+```ts
+import { ferrobaseOptional } from '@ferrobase/client/vite'
+import { defineConfig } from 'vitest/config'
+
+export default defineConfig({ plugins: [ferrobaseOptional()], resolve: { tsconfigPaths: true } })
+```
+
+Set-up and limits of other tools:
+
+- eslint-plugin-import needs `ignore: ['\\?optional$']`.
+- biome `noUnresolvedImports` (off by default) reads `paths` only from `tsconfig.json` itself, not from a file that it extends.
+- TypeScript 6 and older: when a file of the `extends` chain sets `baseUrl`, TypeScript reads each target of `paths` from `baseUrl`, not from `tsconfig.ferrobase.json`. Then the peer paths are wrong. Set no `baseUrl` in a project that loads the file. TypeScript 7 has no `baseUrl`.
+- `tsc` is less strict than the build, and the build decides. `tsc` accepts a plain import of an installed optional peer (the build gives `package_import_optional`), and a server import of `<npm name>/schema` (the server has no such entry).
+
+### Operations and versions
+
+A peer upgrade that removes an entry, a named export or a member that a peer uses fails at the build of the operation, before the migration. Only the outputs that the operation builds are checked. An operation with no running server builds only the server bundle. Then a removed export that only client code uses shows at the next client build (the next start). Without `--native`, an export that only native files use is not checked until the next native build.
 
 ## Use a collection in the app
 
@@ -3017,6 +3294,22 @@ A field that a field read rule names decides who can read the protected field, s
 - A user who fails the read rule of a field gets the row without that key. The row type marks the field as optional (`salary?: number | null`). When a change of the row makes the field visible or hidden for a user, the user gets the new row.
 - The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value. (A user who cannot read the row gets `not_found` before this check.)
 - Row rules and hooks see every field.
+
+A field that server code computes, such as the total of an invoice, gets a write rule that never passes (`or()` is false):
+
+<!-- test: readme-rules -->
+```ts
+const invoices = collection({
+    fields: { owner: relation('users', { required: true }), total: int() },
+    fieldRules: { total: { write: () => or() } },
+    rules: { read: (row) => eq(row.owner, user.id), create: (row) => eq(row.owner, user.id), update: (row) => eq(row.owner, user.id) },
+})
+```
+
+- Each client write that changes `total` is `rule_denied`.
+- Server code writes `total` in a `before` or a `beforeCommit` hook of the package, in the same transaction, or through `ctx.admin.db` (full authority). Field rules do not check the change that a hook makes to `record`, a write of full authority, or a write of a hook's `db`.
+- `ctx.db` of a route or of a function has the rules of the caller: a write of `total` through it is refused, as a client write is.
+- The field rule protects the field, not the hook. A hook context also has `origin` (`client`, `server` or `hook`, see "The exports of `ferrobase:server`"), for a hook that must act differently for a client write.
 
 Limits:
 
@@ -5047,13 +5340,15 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - At run time a package cannot reach the code of another package. A dynamic `import()` of a module that is not in the bundle, such as `import('ferrobase:server/notes')` from the code of another package, fails with `import_refused`. At load time the load fails with that code. In a call the call throws an error whose message starts with `import_refused:`. A package can import only `ferrobase:server`, its own `ferrobase:server/<package>`, and the chunks of the bundle.
 - The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
-- A package file cannot import a file of another package. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared. Packages meet through collections and registries only.
+- A package file cannot import a file of another package by a relative path or a link. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared.
+- A server file can import an entry of a peer by the peer's npm name, as a client file can (see "Imports between packages"). The entry must be pure: its imports never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The build checks each import of a server file, not the whole `exports` map: a wildcard entry can cover a client-only file, and only a server import of that file fails. So the code of the peer never runs with the instance of the peer. A server export of a peer runs with the rights of the caller: it gets only what the caller gives it, for example the caller's `ctx` or `db`. A pure module of a peer that two or more packages reach is in a shared chunk `server/chunk-<hash>.js`, which has no package instance.
 - A package can address its own collections, the core collections, the collections of its required peers, and the collections of its optional peers that are installed. A hook, a record call of `db` and a raw `sql` statement that name any other collection or table are refused (`collection_not_a_peer`, `sql_not_a_peer`). A write is checked against the package whose code makes it. Keys of `kv`, jobs, cron schedules, route codes, tokens and log lines are by package: two packages can use the same name and do not meet.
 - A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. An API token needs the scope `read` for each route (the answer carries data), and also `write` for a method that is not `GET` or `HEAD` (see "The scopes of an API token"). One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
+- The header values of a route's request are read as Fetch reads them: one character for each byte (Latin-1). So a value with bytes that are not UTF-8 reaches the route, and the UTF-8 bytes of "中" arrive as `"\u00e4\u00b8\u00ad"`. A header that the route sets goes out as one byte for each character; a header with a character above U+00FF is not sent, and the server logs a warning.
 - A reload on `SIGHUP` and a change of the packages: a reload does not load another set of packages or other versions. The reload that finds one is refused with `base_set_changed`, and a change of the peers with `peers_changed`. The running build serves. Restart the server.
 - The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
 - A web module must not import a file of the server code of a package: a file under `packages/<package>/server/`, the entry that the manifest names (`server`, any file of the package), a data step, a file of the package that one of them imports by a relative path, or the module `ferrobase:server`.
-- **Packages trust each other.** The packages of one app run in one runtime and trust each other: a package that replaces a built-in can reach the functions of another package. The boundaries between packages (no import of the files of another package, one instance of `ferrobase:server` for each package) stop mistakes. They are not a sandbox. Install only packages that you trust. This is the rule of section 16.1 of the spec, and it does not change.
+- **Packages trust each other.** The packages of one app run in one runtime and trust each other: a package that replaces a built-in can reach the functions of another package. The boundaries between packages (imports of another package only through its `exports`, pure modules only on the server, one instance of `ferrobase:server` for each package) stop mistakes. They are not a sandbox. Install only packages that you trust. This is the rule of section 16.1 of the spec, and it does not change.
 - Name a collection by its client address: `notes/notes`, or `users` for a core collection.
 - `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
 - `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
@@ -5080,6 +5375,8 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
     if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
 })
 ```
+
+Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook). `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
 
@@ -5348,6 +5645,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
+| Longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot | 10 min | `--read-hold-max-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
@@ -5413,6 +5711,7 @@ registries.provide('<registry name>', value)
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
 - The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares `ferrobase.audit` (see "The audit log"). The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
+- A JS package declares no registry. To give a function to its peers, a JS package exports it from a pure module, and a peer imports it by the npm name of the package (see "Imports between packages"). The function runs with the rights of its caller.
 
 The load refuses a bundle with one of these codes:
 
@@ -5535,8 +5834,112 @@ The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sectio
 ### Authority and raw SQL
 
 - `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
-- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`. For SQL as a user, use `db.read` (see "Read SQL as a user").
 - Server code is trusted. It is not a sandbox against the author of the app.
+
+### Read SQL as a user
+
+`db.read(fn)` runs read-only SQL with the rules of a user: joins, groups and reports across the collections that the package can address. The spec is section 6.5a of `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.get('/notes/titles', async (request, ctx) => {
+    const rows = await ctx.db.read(async (read) => {
+        const n = read.alias('n')
+        const a = read.alias('a')
+        const title = read.field('notes/notes', 'title')
+        const q = read.sql`
+            SELECT ${n}.${title} AS title, ${a}.name AS author
+            FROM ${read.table('notes/notes')} AS ${n} LEFT JOIN ${read.table('notes/authors')} AS ${a} ON ${a}.id = ${n}.author
+            WHERE ${n}.owner = ${ctx.user.id} AND ${n}.private = ${false}
+            ORDER BY natural(${n}.${title})`
+        return read.all<{ title: string; author: string | null }>(q, { timeoutMs: 5000, signal: request.signal })
+    })
+    return Response.json(rows)
+})
+```
+
+- **Where.** `read` is on `ctx.db` of a route with a caller, of a function (`rpc.define`) and of a function rule of a channel. It is on `db.as(user)` (a job, an `after` hook, a registry function) and on `ctx.admin.db.as(user)`. In a listener, `ctx.db.read` works from the call after `ctx.authenticate`, while `ctx.user` is not null. In the call that authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`.
+- **Where not.** Full authority has no `read`: `db.read` and `ctx.admin.db.read` throw `unavailable_here`. Full authority has `db.sql`. A guard, a `before` or `beforeCommit` hook, a data step and an open transaction throw `unavailable_here` too: `tx` has no `read`. While a transaction of the call is open, each request of an open read throws `unavailable_here`. The end of the read and the close of a stream still work.
+- **One snapshot.** `db.read` opens one snapshot on a reader of its own, calls `fn(read)`, and ends the snapshot when the promise of `fn` settles, also on a throw. A use of `read` after that is `invalid_request`.
+- **The pieces.** `read.table('pkg/name')` is the rows of the collection that the user may read; a field that a field rule hides is null. Its columns are `id` and the fields, with no `_version`. `read.field(collection, field)` is a checked, quoted column name; `read.alias(name)` is a checked, quoted alias (`[A-Za-z_][A-Za-z0-9_]{0,63}`, not a table name, not with `_`, `sqlite_` or `pragma_` first). `read.join(fragments, separator)` joins fragments; the separator is a fragment or SQL text. In `` read.sql`…` `` a fragment is joined and each other `${value}` is a bound value, as in `db.sql`. An unknown collection, field or alias throws `invalid_request` at once, and a collection of a package that is no peer throws `collection_not_a_peer`.
+- **Hidden rows.** A row that the read rule hides is never a row of the result. A collection whose read rule keeps a correlated `_exists` (for example, one with two row fields) has a barrier. Then an expression of the statement does not run on a hidden row, and a filter of the statement on it does not use an index of its table. Other rules (a grant rule with one row field, a rule with no `_exists`) have no barrier and keep the index plans. This is a known limit: when the statement reads the table through an index on a column that the rule does not read, an expression can run on a hidden row. Its error (for example an integer overflow) can then tell that the row exists. Server code has full authority, so this limit gives it no more access than `db` gives.
+- **Bind literal values.** A statement reads a table only through `read.table`. The server scans the text parts, and it refuses these with `invalid_request`:
+  - a word, a quoted name or a whole string that is the name of a table, a view or a virtual table module;
+  - a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`;
+  - a string that starts with `sqlite_` or `pragma_`;
+  - a parameter mark (`?`, `:x`, `@x`, `$x`, `#x`).
+
+  The message names the word, the piece and the byte position. So write `${'notes_notes'}`, not `'notes_notes'`. A CTE, an alias or a column with such a name is refused too. A CTE with another name works, also `SELECT count(*) FROM c`.
+- **Read only.** A write word outside strings and comments is `forbidden_sql` with reason `read_only`. The write words are `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (but not `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`. Write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, a CTE of the statement, `json_each` and `json_tree` (over a bound value, and also over a column of a fragment, such as a `json` field), and the functions of the allow-list. Each other action is `forbidden_sql`. The statement must be one read-only statement.
+- **One space between pieces.** The server puts one space between each two pieces, so a piece never joins a word, a string or a name of the next piece.
+- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call (16 MiB, `--shared-call-memory-mb`): the server counts the bytes of the JSON text, with each escape (a `"` counts 2 bytes), not the size of the rows in the JS heap, which can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams.
+- **`read.stream(q, { timeoutMs, signal, batch })`**, also `` read.stream`…` ``, gives batches of rows of one statement on one cursor. A batch has at most `batch` rows (1 to 1,000, default 500) and at most 1 MiB (one row alone can pass it). A `break` or a throw in the loop closes the statement. One stream at a time is open in a read; a second one is `invalid_request`.
+- **A large route body streams too.** A route body that is larger than the memory of the call must be a `ReadableStream`. Each pull of the stream reads one batch, and the read stays open until the last batch. Do not join the batches into one body: that body can pass the memory of the call, and the route then answers `server_error`. The `fn` of `db.read` stays pending while the stream pulls, and it ends after the last batch (or at `cancel`):
+
+  ```ts
+  import { routes } from 'ferrobase:server'
+
+  routes.get('/notes/export', async (request, ctx) => {
+      let rows: AsyncIterator<{ title: string }[]> | null = null
+      let opened = (): void => {}
+      const isOpen = new Promise<void>((resolve) => { opened = resolve })
+      let finish = (): void => {}
+      const finished = new Promise<void>((resolve) => { finish = resolve })
+      let failure: unknown = null
+      const reading = ctx.db.read(async (read) => {
+          rows = read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`[Symbol.asyncIterator]()
+          opened()
+          await finished
+      }).catch((error) => { failure = error; opened() })
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+              await isOpen
+              if (failure !== null || rows === null) throw failure
+              let step: IteratorResult<{ title: string }[]>
+              try {
+                  step = await rows.next()
+              } catch (error) {
+                  // The fn of db.read must end, or the read stays open until the end of the call.
+                  finish()
+                  throw error
+              }
+              if (step.done) {
+                  finish()
+                  await reading
+                  controller.close()
+                  return
+              }
+              controller.enqueue(encoder.encode(step.value.map((row) => `${row.title}\n`).join('')))
+          },
+          cancel() { finish() },
+      })
+      return new Response(body, { headers: { 'content-type': 'text/plain' } })
+  })
+  ```
+- **`read.explain(q)`** gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`); the statement does not run. The plan shows the tables, the indexes and the subqueries of the fragments, never a row value. An error of SQLite holds its message only, never the made text. An `EXPLAIN` statement in `read.all` gives the program of the made statement, and so shows the SQL of the fragments (the rules), never a bound value. This is accepted: server code is trusted, and it has full authority (`db.sql`).
+- **`read.collections()`** gives the collections that the statements that ran read so far, through `read.table` and through their rules, sorted.
+- **Time.** `timeoutMs` (1 to 30,000 ms, default 30,000) is the work of one statement, the prepare and the steps, not the wait between batches. Past it: `hook_timeout`, reason `read_statement`. An abort of `signal` stops the statement, and the promise rejects with `signal.reason`. `holdMs` of `db.read(fn, { holdMs })` (1 to `--read-hold-max-ms`, default 120,000 ms, or `--read-hold-max-ms` when it is lower) is the longest time that the read holds its snapshot; past it the next request gets `read_expired`.
+- **Stop rounds.** A read holds the WAL while it is open. A stop round of the WAL ceiling (`--wal-ceiling-mb`) ends each read at once, also between two statements, and its next request gets `server_busy`. Start the read again.
+- **Counts and sizes.** A call has at most 4 open reads (a fifth is `invalid_request`), and the end of the call ends them. A dropped read cancels its statement. One statement has at most 512 KiB of text pieces, 65,536 pieces, 2 MiB of made text, and 32,766 bound values (with the values of the fragments). A `LIKE` or `GLOB` pattern is at most 1,000 bytes. A long list is one bound value: `IN (SELECT value FROM json_each(${ids}))`.
+- **`fold` and `natural`.** Each connection has the SQL functions `fold(text)` (full Unicode case folding, no locale) and `natural(text)` (the fold, with each run of digits as a two-digit count and the digits without leading zeros, so `A-2` sorts before `A-10`). `db.sql` has them too. NULL gives NULL. A real number fails the statement: write `natural(CAST(x AS TEXT))`. `@ferrobase/client/text` exports the same `fold` and `natural` for JS; compare two keys by their UTF-8 bytes.
+- **Statistics.** The server runs `PRAGMA optimize` after the migrations at each open and once a day before a write, and the readers then plan with the new statistics. A read that is open keeps the statistics of its start for its life. The log event is `sql_optimize`.
+
+```ts
+import { db, type User } from 'ferrobase:server'
+
+export async function longTitles(user: User): Promise<number> {
+    return db.as(user).read(async (read) => {
+        let count = 0
+        for await (const batch of read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`) {
+            for (const row of batch) if (row.title.length > 80) count += 1
+        }
+        return count
+    })
+}
+```
 
 ### What server code does not have
 
@@ -6431,7 +6834,7 @@ CI runs all checks on Linux x64 and Linux arm64 for each pull request and each p
 
 - **Open a SQLite connection only with `ferrobase_data::connection`** (`open`, `open_with_flags`, `open_in_memory`), also in a test. These functions turn SQLite's double-quoted text off (`SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL`), so `"x"` is always a name and a missing column is an error (decision 33 of the [1d spec](docs/specs/2026-12-07-data-core-1d-fts-design.md)). `clippy.toml` disallows rusqlite's own open functions (`Connection::open` and its relatives), and clippy with warnings denied fails on a call, also through an alias. Only `crates/ferrobase-data/src/connection.rs` may call them. A test that needs SQLite's default settings states why in an `#[expect(clippy::disallowed_methods, reason = "...")]`. Write a text value in SQL in single quotes.
 - **The writer connection has `SQLITE_DBCONFIG_DEFENSIVE`.** SQL on the writer (also in a `with_writer` closure) cannot write, empty or drop a shadow table of a search index (`_<table>:fts_data` and the others): only FTS5 writes them, through the triggers. To repair an index, use `data reindex`, which runs on a connection of its own. The other connections do not have the setting.
-- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test integration babel_reference::`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
+- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. The tool reads only `.js`, `.ts`, `.jsx` and `.tsx` files (no `.d.ts`), and only under its roots: `example/app`, `example/lib`, the native e2e fixture, the route fixture and the corpus of the crate. A change under `example/packages` needs no new records. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test integration babel_reference::`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
 - **A `try`/`catch` whose parameter is used keeps React Compiler from compiling the component or hook** that holds it, at any depth (see "Known limits" of "React Compiler"). It also changes the list of catch clauses that the test `no_stale_catch_value` records. In the example, send an error through a promise rejection handler (`.catch((error) => ...)`), or put the `try`/`catch` into a function at module level. Check the line `react compiler ... skipped_functions=` of `serve`: for the example it is 1 (the rule violation that `app/memo.tsx` shows on purpose).
 - **No process-wide state for an org.** New code adds no `static`, no global cache and no process-wide lock that holds org state. The state belongs to the app object, so that it can move to the org object (sub-project 9).
   - The test `crates/ferrobase/tests/process_state.rs` scans `crates/*/src` for each `static`, `thread_local!`, panic hook, global tracing subscriber, `umask` and env change. Each finding must be in its list `ALLOWED`, with a class and one sentence of reason.

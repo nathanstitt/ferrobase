@@ -247,6 +247,156 @@ const totals = await db.sql<{ account: string; total: number }>`
 - Each connection has one authorizer, a chain of layers (`ferrobase_data::authorizer`): the layers of the connection (the guard of the auth tables of part 1c is one) and, while a raw statement runs, its raw layer. An action is allowed only when each layer allows it. A raw statement pushes its layer and takes off only that layer, so the layers of the connection stay. The first refusal is kept on the thread (`take_last_refusal`), for the message of the error.
 - A raw statement inside the writer is stopped at the transaction's limit by SQLite's progress handler.
 
+### 6.5a Read SQL as a user
+
+Plan `user-sql-read` added this section. The design is `docs/specs/2026-12-22-user-sql-read-design.md` (its section 2a
+replaces older text of that file).
+
+```ts
+const rows = await ctx.db.read(async (read) => {
+    const l = read.alias('l')
+    const amount = read.field('books/lines', 'amount')
+    const q = read.sql`
+        SELECT a.code, sum(${l}.${amount}) AS total
+        FROM ${read.table('books/lines')} AS ${l} JOIN ${read.table('books/accounts')} AS a ON a.id = ${l}.account
+        WHERE ${l}.date <= ${asOf}
+        GROUP BY a.code ORDER BY natural(a.code)`
+    return read.all(q, { timeoutMs: 5000, signal })
+})
+```
+
+**Where.** `read` is on each view that acts for a user outside a transaction:
+
+- `ctx.db` of a route with a caller, of a function of `rpc.define` and of a function rule of a channel;
+- `ctx.db` of a listener, from the call after `ctx.authenticate`, while `ctx.user` is not null (in the call that
+  authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`);
+- `db.as(user)` (in a job, an `after` hook, a registry function as `ctx.as`) and `ctx.admin.db.as(user)`.
+
+These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full authority has `db.sql`), a
+guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction (`tx.read` and
+`tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read throws
+`unavailable_here` too. The end of the read and the close of a stream still work.
+
+**Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
+{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `CallerDb extends
+UserReadDb` adds `transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>`: its `tx` acts
+for the caller. The `db` of `RouteContext`, `ListenerContext`, `RpcContext` and `ChannelRuleContext` is
+`CallerDb & ReadDb`: at run time each is the route view of the caller. `RegistryContext.as` is `UserReadDb | null`.
+`Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
+`ReadStreamOptions` and `QueryPlanRow`.
+
+**The session.**
+
+- `db.read(fn, { holdMs })` opens one read snapshot on a reader connection of its own, calls `fn(read)`, and ends the
+  snapshot when the promise of `fn` settles, also on a throw. The result of `fn` is the result of `db.read`.
+- `holdMs` is the longest time that the read holds its snapshot: 1 to the operator setting `--read-hold-max-ms`
+  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms, or the maximum when it is lower. Past it the read ends, and its next
+  request gets `read_expired`.
+- A call has at most 4 open reads. A fifth `db.read` is `invalid_request`. The end of the call ends each read of the
+  call.
+- A WAL-ceiling stop round (section 8.10) ends each read at once, also a read between two statements. Its next request
+  gets `server_busy`. Server code starts the read again.
+- A use of `read` after `fn` settled is `invalid_request`.
+
+**Fragments.**
+
+- `read.sql` is a tagged template. A text part is SQL text. A `${fragment}` is joined into the text. Each other
+  `${value}` is a bound value, as in `db.sql` (null, a boolean, a number, a string; an array or a plain object binds as
+  its JSON text).
+- `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
+  rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
+  the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
+  (`collection_not_a_peer`). A row that the rule hides is never a row of the result. A fragment whose rule keeps a
+  correlated `exists` after the fold ends with `LIMIT -1`. Then an expression of the statement does not run on a hidden
+  row, and an outer filter on it does not use an index of its table. The other fragments (the column form, the
+  `json_each` form, a pure rule) have no barrier, and keep their index plans. This is a known limit: when the statement
+  reads the table through an index on a column that the rule does not read, an expression can run on a hidden row, and
+  its error (for example an integer overflow) can tell that the row exists. Server code has full authority, so this
+  limit does not give it more access than `db` gives.
+- `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
+  alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
+  or `pragma_`.
+- `read.join(fragments, separator)` gives the fragments with the separator between each two. The separator is a
+  fragment or SQL text.
+- An unknown collection, field or alias throws `invalid_request` at once in JS. Rust checks each name and each peer
+  again.
+- A fragment is a frozen object with no prototype, no property and no `then`. A hand-made object is not a fragment
+  (`TypeError`).
+
+**Statements.**
+
+- `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
+  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call (16 MiB
+  by default, `--shared-call-memory-mb`): Rust counts the bytes of the JSON text, with its escapes, before it copies a
+  value; the size of the rows in the JS heap is not counted and can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`.
+  One row that alone is larger than this bound is `too_many_rows` too.
+- `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
+  batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
+  default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
+  the statement. One stream at a time is open in a read: a second `open` is `invalid_request`.
+- `read.explain(fragment)` gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`). The statement does not run.
+- `read.collections()` gives the collections that the statements of the read that ran (`all`, a stream) read so far:
+  each `read.table` collection, and each collection that their rules read. It is sorted, with no duplicates. `explain`
+  adds nothing.
+- `timeoutMs` is the work time of one statement: the prepare and the steps of all its batches, not the wait between
+  batches. It is 1 to 30,000 ms, default 30,000 ms (`HookLimits::read_statement`). Past it the statement stops with
+  `hook_timeout`, reason `read_statement`.
+- An abort of `signal` interrupts the statement (the side request `read.cancel`, which Rust serves at once and checks
+  against the package and the user of the read). The promise rejects with `signal.reason`, as `fetch` does. A read that
+  is dropped while its statement runs cancels the statement.
+- A range error of an option (`timeoutMs`, `batch`, `holdMs`) is `invalid_request` before any request.
+
+**How Rust makes a statement.** JS sends pieces and values, never one text. Rust scans each text piece, puts a fragment
+in place of each `read.table`, a quoted name in place of each `read.field` and `read.alias`, and a numbered parameter in
+place of each value. It puts one space between each two pieces, so no word, string, quoted name or comment spans two
+pieces: a fragment is never part of a longer token.
+
+- The scan (`crates/ferrobase-data/src/read_scan.rs`) is not a SQL parser. It knows strings, quoted names, blobs and
+  comments, and it skips comment content. A piece must end in plain text. It refuses, in this order:
+  - A write word outside strings, quoted names and comments, in any ASCII case: `INSERT`, `UPDATE`, `DELETE`, `REPLACE`
+    (not the function `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`,
+    `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. The error is `forbidden_sql` with reason
+    `read_only`. A column with such a bare name is written with `read.field`.
+  - A NUL byte, a parameter mark outside a string (`?`, `:x`, `@x`, `$x`, `#x`), a word, a quoted name or a whole string
+    that equals, in ASCII case, the name of a table, a view or a virtual table module (`PRAGMA module_list`, except
+    `json_each` and `json_tree`), a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`, and a string that
+    starts with `sqlite_` or `pragma_`. The error is `invalid_request`; its message names the word, the index of the piece
+    and the byte position. A CTE, an alias or a column with such a name is refused too.
+- So bind each literal value. A literal in the text can be a word that the scan refuses.
+- The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
+  holds, a `READ` of `json_each` and `json_tree` (over one bound JSON value, which can hold a long list, and also over a
+  column of a fragment), a `READ` with no column of
+  a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
+  `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
+  `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
+  each other function (`forbidden_sql`). After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
+  exactly one statement. A write is refused three times: by the scan, by the read layer and by the read-only check.
+- Sizes of one statement: the text pieces together at most 512 KiB, at most 65,536 pieces, the made statement at most
+  2 MiB, at most 32,766 bound values (the values of the fragments too), and a `LIKE` or `GLOB` pattern at most 1,000
+  bytes.
+- An error of SQLite holds the message of SQLite only, never the made text, so server code can forward an error.
+  `EXPLAIN` and `read.explain` show the structure of the fragments (tables, indexes, subqueries), never a row value.
+  An `EXPLAIN` statement in `read.all` gives the program of the made statement, so it shows the SQL of the rules, never a
+  bound value. This is accepted: server code is trusted and has full authority (`db.sql`).
+- A streamed route body: the `fn` of `db.read` stays pending while a `ReadableStream` pulls the batches of `read.stream`,
+  one batch for each pull, and it ends after the last batch or at the `cancel` of the stream (README, "Read SQL as a
+  user"; test `user_read_api::a_route_streams_its_body_from_read_stream`).
+
+**`fold` and `natural`.** Each connection has these SQL functions (`db.sql` too): `fold(text)` is the full Unicode case
+folding (statuses C and F, no locale; `ß` gives `ss`). `natural(text)` is `fold`, then each run of ASCII digits without
+its leading zeros, written as a two-digit count and the digits (a run of more than 99 digits keeps its first 99; a run of
+only zeros is `00`). So `A-2` gives `a-012` and `A-10` gives `a-0210`, and `ORDER BY natural(x)` puts `A-2` before
+`A-10`. NULL gives NULL, an integer is read as its decimal text, and a blob as UTF-8 text. A real number fails the
+statement, because Rust, SQLite and JS write a real as different text: `CAST` it to text first. The client exports the
+same two functions from `@ferrobase/client/text`; compare two keys by their UTF-8 bytes.
+
+**Statistics.** The server runs `PRAGMA optimize` (mask `0x10002`, `analysis_limit = 1000`) on the writer after the
+migrations at each open, and once a day before a write batch. A day with no write runs none. The run writes only
+`sqlite_stat1` (no change row, no commit) and logs `sql_optimize`. When the run analyzed a table, each reader takes the
+new statistics before its next plan. A read as a user that is open keeps the statistics of its start for its life: its
+reader goes back to the pool only at its end, and a pooled reader of older statistics is then closed.
+
 ### 6.6 Authority checks
 
 ```ts
@@ -335,10 +485,14 @@ interface Db extends Tx {
 }
 
 // The contexts of an 'update'. A 'create' has no `old`; a 'delete' has a read-only `record` and no `values`.
-interface GuardContext<A>        { user: User; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
-interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; db: Tx }
-interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; db: Tx }
-interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; seq: number; db: Db }
+// `user` is the user who caused the write; `authority` says how it ran (section 9, ruling 40 of section 22.1); `origin`
+// says where it came from (section 9, ruling 41 of section 22.1).
+type HookAuthority = 'user' | 'full'
+type HookOrigin = 'client' | 'server' | 'hook'
+interface GuardContext<A>        { user: User; authority: 'user'; origin: HookOrigin; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
+interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: HookOrigin; db: Tx }
+interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; db: Tx }
+interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; seq: number; db: Db }
 interface JobContext<P>          { payload: P; job: { id: string; name: string; attempt: number }; db: Db }
 interface Change<A>              { operation: Operation; id: string; record: Readonly<Rec<A>> | null; old: Readonly<Rec<A>> | null }
 ```
@@ -727,7 +881,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.1 `guard`
 
 - **When.** Before the transaction of the write starts, for each op of the batch whose collection and operation have a guard. For a client batch and for a write through `db.as(user)` outside a transaction.
-- **Context.** `user` (never null), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
+- **Context.** `user` (never null), `authority` (always `user`: a guard runs only for a user's op), `origin` (that of the write of the op: `client` for a client batch, `server` for a `db.as(user)` write of server code, `hook` for a `tx.as(user)` op that a hook makes; ruling 41 of section 22.1), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
 - **Result.** It returns nothing to allow. It throws `reject(…)` to reject. Any other return value and any other throw fail the batch as a server error: a guard fails closed.
 - **It cannot change the write.** `values` and `old` are frozen.
 - `old` is read on a reader connection before the transaction (`Database::stored_rows(user, ids)`). The read rule of the caller decides whether there is an `old`: for a record that the caller cannot read, `old` is null, as for a record that does not exist. A record that the caller can read is given with every field (full authority: no field read rule applies). The record can change before the transaction reads it again. So a guard is a check of the request against the caller (reject a forged sender); a rule of the data (the last owner) belongs in a `before` hook.
@@ -740,7 +894,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.2 `before`
 
 - **When.** Inside the transaction, after the rules and the type check of the op, before its statement (section 8.4, step 5). For client writes, `db.as(user)` writes and full-authority record writes. Not for raw SQL, and not for a row that a foreign-key action deletes or sets to null (SQLite does those inside one statement).
-- **Context.** `record`, `old`, `user` (the caller, or null for a full-authority write of server code), and `db` (the transaction, full authority).
+- **Context.** `record`, `old`, `user`, `authority`, `origin`, and `db` (the transaction, full authority). `origin` is that of the write of the op: `client` for a client batch, `server` for a write of server code at depth 0 and for a write of an `after` run, `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction, whatever the outer write was (ruling 41 of section 22.1). `user` is the user who caused the write: the caller of a client write, and the caller of a route or a function of `rpc.define` also for a write of `ctx.admin.db` and for the writes of the hooks of such a write. It is null only for a write that no user caused: a job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook. `authority` is how the op runs: `user` when the rules of a user ran for it (a client write, `ctx.db`, `db.as(user)`, `tx.as(user)`), `full` when no rule ran (a full-authority `db`, `ctx.admin.db`, and a write of a hook's own `db`, whose hooks keep the caller as `user`). For an op of `as(user)`, `user` stays the caller of the write, not the user of `as` (ruling 40 of section 22.1). So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`.
 - **Result.** A `create` or `update` hook changes `record` in place. It returns nothing. Any return value other than `undefined` is a server error, so that `return { ...record }` is found at the first run and not lost. A `delete` hook can only reject.
 - A change of `id` is refused, as today. The changed record passes the type check again. The field write rules do not apply to a hook's changes: a hook is full-trust code.
 - **Restrictions.** The writer scope (section 8.6).
@@ -762,7 +916,7 @@ hooks.before('boards/members', 'delete', async ({ record, db }) => {
 ### 9.3 `beforeCommit`
 
 - **When.** One time for each transaction, in `finish_batch`, after the last op and before `stamp`.
-- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` and `db` (the transaction).
+- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` (as for a `before` hook), `authority` and `db` (the transaction). `authority` is the authority of the transaction (of its depth-0 write), not of each record: the write or the `db.transaction` at depth 0 that began the transaction gives one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the transaction, so it is `client` or `server` and never `hook`.
 - **Result.** It can write through `db`. It can throw `reject(…)`: the whole transaction rolls back.
 - **Order.** The server walks the `beforeCommit` hooks one time, in registration order. At a hook's turn, the hook runs when its collection has changes so far, with all of them. A hook never runs twice in one transaction.
 - **Late changes.** When a hook changes a collection whose own `beforeCommit` hook had its turn already, that hook would miss the change. The transaction then fails with a server error that names both hooks ("register the hook of books/entries after the hook of books/lines"). A hook's writes to its own collection during its own run are not late. When a collection has two `beforeCommit` hooks, a write of the second hook to that collection is late: the first hook had its turn and would miss the change. The error is the same late-change error; the remedy is to register the hook that writes first, or to merge the two hooks.
@@ -784,7 +938,7 @@ hooks.beforeCommit('books/lines', async ({ changes, db }) => {
 
 - **When.** After the commit. The writer calls `on_commit`; a second listener beside the sync hub's puts one run in the pool's backlog for each change of the commit whose collection and operation have an `after` hook. The listener never waits (the rule of `Options::on_commit`). The client's `writeResult` does not wait for the runs.
 - The runs start at once, each one a top-level call on a shared thread with the 10 s limit. Runs can run at the same time, on one thread or on more. There is no order between the runs of one commit, and none between the runs of different commits; `seq` in the context tells the commit.
-- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user`, `seq` (the commit's number) and `db` (full authority, outside any transaction).
+- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user` and `authority` (those of the commit, as for `beforeCommit`: the authority of the transaction (of its depth-0 write), not of each record, so a record that a hook wrote with full authority in a client transaction still shows `user`), `origin` (that of the commit's depth-0 write: `client` or `server`, never `hook`), `seq` (the commit's number) and `db` (full authority, outside any transaction). The writes of an `after` run have no caller: their hooks get `user` null and, for a write of its `db`, `authority` `full`. An `after` run is a new transaction of server code: the hooks of its writes get `origin` `server`, also though the depth of the run is greater than 0.
 - A throw, a time-out, the memory limit of its runtime, or the end of its thread: the write stays, the error is logged with the hook's span (for a thread that started again and for an abandoned thread: the `error` event `after_hook_lost`, with the collection, the operation, `seq` and the reason), and there is no retry.
 - A record write of an `after` hook that has hooks takes a server session (section 8.4), and `db.transaction` works there (section 8.5).
 - The runs are in memory only. A run that the server did not start before it stops is lost. Work that must survive is a job, enqueued in a `before` or `beforeCommit` hook, so that the job exists exactly when the write commits.
@@ -1406,6 +1560,8 @@ Date: 2026-12-13. Plan: `docs/plans/2026-12-12-js-runtime-3b.md` (Tasks 1 to 10b
 37. **Ruling (3b plan, new on the pre-flight S20): each compare of a MAC goes through one function, `mac_eq`** (`subtle::ConstantTimeEq`, in `ferrobase-data`). No test can see a timing difference, so no test claims to. The security review of Task 14 checked with `rg` that no other compare of a MAC exists.
 38. **Ruling (owner, 2026-12-12, fact F48): the workspace has exactly one `unsafe`:** the function `js_bytes_to_vec` in `crates/ferrobase-js/src/bytes.rs`, with `#[allow(unsafe_code)]`. The lint `unsafe_code` is `deny` in `ferrobase-js` and `forbid` in the rest of the workspace. rquickjs 0.15 has no safe path to read the bytes of an `ArrayBuffer` or of a view. Any other `unsafe` needs a new approval of the owner. `tools/check-lint-table.sh` (a CI step) checks that the copy of `[workspace.lints]` in `crates/ferrobase-js/Cargo.toml` differs from the workspace table in this one lint only.
 39. **Ruling (owner, 2026-12-22, lane js-utc): server JS local time is UTC on every host** (section 6.7). Cause: in a zone with an offset, QuickJS (rquickjs-sys 0.15.0) gives wrong instants. `set_date_fields` in `quickjs.c` does `tv += getTimezoneOffset(ti) * 60000`, where `ti` is the local time taken as UTC, so it reads the offset at a time that is wrong by the offset itself. The `Date` constructor with fields, the parse of text with no zone and the local setters all use it; the local getters and `getTimezoneOffset()` of a known instant are right. Under Auckland, `new Date(2027, 8, 26, 0, 0)`, `setHours(0)` and `new Date('2027-09-26T00:00:00')` gave `2027-09-25T11:00:00.000Z`. *Built as:* `ferrobase::utc_zone::exec_on_utc`, called in both mains directly after the convert-worker check, before any thread starts and before any descriptor is opened. When `TZ` is not exactly `UTC`, it execs the running binary (`/proc/self/exe` on Linux, `current_exe()` elsewhere) with the same arguments (`arg0` kept), the inherited environment plus `TZ=UTC` and the inherited descriptors; the pid stays, so a `LISTEN_PID` check still names the process. An exec error (for example when `/proc` is not mounted) ends the process with code 1, with a message that says to set `TZ=UTC` in the environment to skip the step. On Linux the exec of `/proc/self/exe` names the process `exe`, so the new image sets its name again to the file name of its binary (`prctl(PR_SET_NAME)` through `nix`, cut to 15 bytes; a failure is ignored), and `ps`, `pgrep ferrobase` and the journal keep the name `ferrobase`. On a system other than unix there is no exec in place, so the binary does not start unless `TZ=UTC` is set. The convert worker runs no JS and keeps its empty environment, so it is not started again. No `unsafe` (`setenv`, `tzset`). Rejected: a JS override of `Date` (it cannot make `Date.parse` of local forms or `toString` exact). In-process tests run QuickJS with no exec, so `.cargo/config.toml` sets `TZ=UTC` for cargo. Cost: one exec at each start where `TZ` is not `UTC`.
+40. **Ruling (owner, 2026-12-23): a hook context carries `user`, the calling user, and `authority`, `'user' | 'full'`, which says how the write ran** (sections 6.9 and 9.1 to 9.4). Cause: the declarations said that `user` is null for a full-authority write, but a write of `ctx.admin.db` in a route or a function of `rpc.define` gave its hooks the caller as `user`, so a hook could not tell a write of the caller's rules from one of full authority. `user` is null only in a job, a cron run, the CLI, a seed, a migration and a public route with no caller, and for the writes of an `after` run. A guard has the authority `user` always. A `before` hook has the authority of its op. A `beforeCommit` and an `after` hook have the authority of the transaction (of its depth-0 write), not of each record: that of the write or the explicit transaction at depth 0 that began the transaction (`Commit::authority`), one value for each transaction. A record that a hook wrote with full authority in a client transaction still shows `user`. An op of `tx.as(user)` or `db.as(user)` is `user`, and `user` stays the caller of its origin. So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`. The seat context does not change. The JS runtime refuses a call whose authority it does not know (fail closed). The Rust packages have no hook with a user context, so the rule has no Rust side.
+41. **Ruling (owner, 2026-12-23): a hook context carries `origin`, `'client' | 'server' | 'hook'`, which says where the write came from** (sections 6.9 and 9.1 to 9.4). Cause: a package that computes a field (an invoice total) wants its hooks to know whether a client, server code or another hook made the write. `client` is a client batch at depth 0 (the sync write path, and `records/write` of the HTTP data API with its dry run, which a remote CLI `record write` uses). `server` is a write of server code at depth 0 (a route's `ctx.db` and `ctx.admin.db`, an RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and each write of an `after` run, which is a new transaction. `hook` is a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction (a nested write), whatever the outer write was. A guard and a `before` hook have the origin of the write of their op. A `beforeCommit` and an `after` hook have one value for each transaction, that of its depth-0 write (`Commit::origin`), so never `hook`. The origin of a write carries the value (`Origin::source`, the enum `WriteSource`); each place that makes an origin sets it, and it is not read from the depth, since an `after` run has a depth greater than 0 and is `server`. `client` is set only by the write path of a client batch (`Origin::client`). It changes no rule check and no audit row: a field that clients must not write stays protected by `fieldRules`, which do not check a hook's change to `record`, a write of full authority, or the writes of a hook's `db`. The JS runtime refuses a call whose origin it does not know (fail closed). The seat context does not change.
 
 ### 22.2 Rules that the build added for all code of the part
 

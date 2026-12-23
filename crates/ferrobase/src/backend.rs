@@ -1403,6 +1403,13 @@ fn after_open(
         .map_err(StartFailure::After)?;
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
+    // After the migrations committed: the statistics of the reads (design 9 of plan user-sql-read). A failure does not
+    // stop the start: the plans without new statistics are still correct. In the read-only mode the writer writes
+    // nothing, `sqlite_stat1` too: there is no optimize to run, and no failure to log.
+    match database.optimize_now() {
+        Ok(_) | Err(ferrobase_data::WriterError::ReadOnly) => {}
+        Err(error) => tracing::error!(error = %error, "the optimize after the migrations failed"),
+    }
     let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
     Ok((version, ledger, seq))
 }
@@ -1532,8 +1539,8 @@ pub(crate) fn server_package_versions(app: &App) -> Vec<(String, String)> {
 
 /// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
 /// manifest names (`server`, ruling 15), and `fields_modules` as the text that the `server/ferrobase-fields.ts` of each
-/// package must have (a package with no text is not checked). The list has each file that the build read, also when it
-/// fails.
+/// package must have (a package with no text is not checked). The map of the installed packages of `app` gives the imports
+/// by npm name (spec 14.4). The list has each file that the build read, also when it fails.
 pub(crate) async fn build_server_bundle(
     app: &App,
     fields_modules: &std::collections::BTreeMap<String, String>,
@@ -1553,7 +1560,7 @@ pub(crate) async fn build_server_bundle(
             })
         })
         .collect();
-    ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await
+    ferrobase_build::build_server_bundle_with_imports(&app.dir, &inputs, &app.package_imports, app_argument).await
 }
 
 /// The `server` and the `seed` of the compiled manifest of each package that names one: where the guard of a web build
@@ -1573,21 +1580,26 @@ fn starts_of(packages: &[crate::app::Package]) -> ferrobase_build::ServerEntries
         .collect()
 }
 
-/// Sets the server entries and the client packages of `app` on `watch` (ruling 2).
+/// Sets the server entries, the client packages and the map of the imports between packages of `app` on `watch`
+/// (ruling 2).
 pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &App) {
     watch.set_server_entries(server_entries_of(app));
     watch.set_client_packages(app.client_packages());
+    watch.set_package_imports(app.package_imports());
 }
 
 /// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
-/// The app's manifests do not load (the errors of `app::base_set`).
+/// The app's manifests do not load (the errors of `app::base_set`); the map of the imports between packages cannot be
+/// made (the errors of `app::package_imports_of`).
 pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
+    let imports = crate::app::package_imports_of(dir, &packages)?;
     watch.set_server_entries(starts_of(&packages));
     watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
+    watch.set_package_imports(imports);
     Ok(())
 }
 
@@ -1819,13 +1831,14 @@ mod tests {
         }
     }
 
-    /// A copy of the example app's packages (with their server code), with a link to its `node_modules` (the schema builder and
-    /// the filter module of the server code).
+    /// A copy of the example app's packages (with their server code) and of its `tsconfig.json` (the `tsconfig.json` of
+    /// `drive` extends it), with a link to its `node_modules` (the schema builder and the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
         let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
+        std::fs::copy(example.join("tsconfig.json"), app.join("tsconfig.json")).unwrap();
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
     }

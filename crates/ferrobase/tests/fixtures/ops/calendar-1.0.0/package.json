@@ -1,0 +1,6 @@
+{
+    "name": "@ops/calendar",
+    "version": "1.0.0",
+    "private": true,
+    "exports": { "./api": "./lib/api.ts" }
+}

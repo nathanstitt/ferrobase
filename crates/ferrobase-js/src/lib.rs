@@ -65,6 +65,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;
@@ -115,6 +116,8 @@ pub use table::{
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;
+#[cfg(feature = "test-support")]
+pub use watchdog::WatchdogPauses;
 
 use std::time::Duration;
 

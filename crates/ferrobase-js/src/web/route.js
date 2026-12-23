@@ -5,7 +5,7 @@
 // the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
 
 /** The functions of the `db` of the context, which a call with no caller cannot use. */
-const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction'])
+const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'transaction'])
 
 const NO_CALLER_DB = 'a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db'
 
@@ -123,7 +123,7 @@ async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // The client address that the server computed by its rule; the route cannot change it.
     const client = clientOf(input)
-    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
+    // `ctx.auth.events` reads the auth event log for the caller; Rust refuses it in a public route with no caller.
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = {
         user: base.user,

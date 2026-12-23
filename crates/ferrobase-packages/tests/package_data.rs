@@ -13,8 +13,8 @@ use std::time::Duration;
 use ferrobase_data::departures::WatchError;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
-    Authority, Busy, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName, Peers,
-    QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
+    Authority, Busy, ByteStop, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName,
+    Peers, QueryError, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{
@@ -514,7 +514,7 @@ impl ServerCode for Pinned {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 
@@ -742,4 +742,44 @@ fn the_codes_of_the_refusals() {
     for (error, code) in cases {
         assert_eq!(error.code(), code, "{error:?}");
     }
+}
+
+/// The stored bytes of a deal read by the system (every column, and `_version`): the byte length of a text, 8 for an
+/// integer, 0 for null.
+fn stored_bytes(row: &Row) -> u64 {
+    row.values()
+        .map(|value| match value {
+            Value::Null => 0,
+            Value::Int(_) => 8,
+            Value::Text(text) => text.len() as u64,
+            other => panic!("a deal has text and integer columns only: {other:?}"),
+        })
+        .sum()
+}
+
+/// Y7 (plan dav-3, Task 0): `find_within` reads as the user (bob's deal, between alice's deals in id order, is not read,
+/// counted or named) and stops before the byte bound; a collection that the package may not address is `Address`.
+#[test]
+fn find_within_reads_as_the_user_and_checks_the_address() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let system = cx.system().unwrap();
+    let wide = "y".repeat(1_000);
+    for name in ["y1", "y2", "y3"] {
+        system
+            .insert("crm/deals", row(&[("id", text(&test_id(name))), ("owner", text(alice().id.as_str())), ("title", text(&wide))]))
+            .unwrap();
+    }
+    let bytes = |name: &str| stored_bytes(&system.get("crm/deals", &test_id(name)).unwrap().unwrap_or_else(|| panic!("{name} is stored")));
+    let (first, y1, y2) = (bytes("d-alice"), bytes("y1"), bytes("y2"));
+    assert!(test_id("d-alice") < test_id("d-bob") && test_id("d-bob") < test_id("y1"), "bob's deal is between alice's deals");
+    let data = cx.as_user(alice()).unwrap();
+    let max = std::num::NonZeroU64::new(first + y1 + 1).unwrap();
+    let read = data.find_within("crm/deals", None, &[], 50, max).unwrap();
+    let ids: Vec<Option<Value>> = read.rows.iter().map(|row| row.get("id").cloned()).collect();
+    assert_eq!(ids, [Some(text(&test_id("d-alice"))), Some(text(&test_id("y1")))]);
+    assert_eq!(read.stop, Some(ByteStop { next: RowId::from(test_id("y2").as_str()), next_bytes: y2 }));
+    // Twin of the address check: a collection that crm may not address is refused, and its own collection passes.
+    assert_eq!(data.find_within("other/things", None, &[], 50, max).err(), Some(address("other/things")));
+    assert!(data.find_within("crm/deals", None, &[], 1, max).is_ok());
 }

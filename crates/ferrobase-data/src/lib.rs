@@ -30,7 +30,9 @@ pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
 mod raw_sql;
+mod read_fragment;
 pub mod read_only;
+pub mod read_scan;
 pub mod restore_marker;
 mod route_codes;
 pub mod rule;
@@ -45,9 +47,11 @@ mod server_read;
 mod session;
 mod shifted_clock;
 mod stamp;
+pub mod text_keys;
 mod trace;
 mod tx;
 pub mod uninstall;
+mod user_read;
 mod users_fields;
 mod wire;
 mod write_key;
@@ -62,11 +66,11 @@ pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
     DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, FOLLOW_LIMIT, FollowError, FollowRead, HookTimer,
-    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OldRow, Op, OpenError, OperationError, Options, Page, PageAfter, QueryError,
-    Readers, RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL,
-    TrimReport, UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
-    ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in,
-    timer_is_held,
+    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OPTIMIZE_INTERVAL, OldRow, Op, OpenError, OperationError, OptimizeReport,
+    Options, Page, PageAfter, QueryError, Readers, RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock,
+    SystemTimer, TRIM_INTERVAL, TrimReport, UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch,
+    backup_owner_id_of, database_file, ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id,
+    replace_database_id, replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -117,15 +121,19 @@ pub use search::{
 pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, SeatKind, SeatUser, is_seat_op};
 #[cfg(any(test, feature = "test-support"))]
 pub use seat::{SeatHook, SeatScript};
-pub use server_read::MAX_FIND_ROWS;
+pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
-    Busy, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession, HookTable,
-    JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer, Written,
-    write_error,
+    Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
+    HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
+    WriteSource, Written, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
+pub use user_read::{
+    MAX_READ_PIECES, MAX_READ_STATEMENT_BYTES, MAX_READ_TEXT_BYTES, MAX_READ_TIMEOUT, MAX_READ_VALUES, MAX_STREAM_BATCH,
+    MAX_STREAM_BATCH_BYTES, Piece, ReadCancel, ReadOptions, Statement, UserRead,
+};
 pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
