@@ -748,6 +748,283 @@ async fn web_only_condition_is_not_used() {
     assert!(!code.contains("MARKER_COND_WEB"));
 }
 
+/// A test package of plan nb-nb5 (the shape of the unit test of `native::exports_fallback`): `fields` in its
+/// `package.json`, and the files `main.js`, `rn.js`, `exp.js`, `extra.js`, `extra.native.js` and `private/x.js`, each
+/// of which exports `m` = `MARKER_<tag>_<MAIN|RN|EXP|EXTRA|EXTRA_NATIVE|PRIVATE>` (`<tag>`: the name upper-cased with no `-`).
+fn fallback_package(app: &Path, name: &str, fields: &str) {
+    let tag = name.to_uppercase().replace('-', "");
+    let json = format!("{{\"name\": \"{name}\", {fields}}}");
+    let texts: Vec<(&str, String)> = [
+        ("main.js", "MAIN"),
+        ("rn.js", "RN"),
+        ("exp.js", "EXP"),
+        ("extra.js", "EXTRA"),
+        ("extra.native.js", "EXTRA_NATIVE"),
+        ("private/x.js", "PRIVATE"),
+    ]
+    .into_iter()
+    .map(|(file, suffix)| (file, format!("export const m = 'MARKER_{tag}_{suffix}'\n")))
+    .collect();
+    let mut files = vec![("package.json", json.as_str())];
+    files.extend(texts.iter().map(|(file, text)| (*file, text.as_str())));
+    add_package(app, name, &files);
+}
+
+/// The route `app/<name>.tsx`, which imports `m` from `specifier` and returns it.
+fn import_route(app: &Path, name: &str, specifier: &str) {
+    std::fs::write(
+        app.join(format!("app/{name}.tsx")),
+        format!("import {{ m }} from '{specifier}'\n\nexport default function Fb() {{ return m }}\n"),
+    )
+    .unwrap();
+}
+
+/// The `exports_fallback` warnings of a build: `(file, message)`.
+fn fallback_warnings(output: &ferrobase_build::NativeOutput) -> Vec<(Option<String>, String)> {
+    output.warnings.iter().filter(|w| w.code == "exports_fallback").map(|w| (w.file.clone(), w.message.clone())).collect()
+}
+
+/// What is wrong with `warnings` against `wanted` (`(file, package, specifier)` each): each wanted warning is there
+/// exactly once (its file, and a message that names the package and the specifier), there is no other, and no
+/// message has `root`.
+fn fallback_warning_mismatches(warnings: &[(Option<String>, String)], wanted: &[(&str, &str, &str)], root: &Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (file, package, specifier) in wanted {
+        let count = warnings
+            .iter()
+            .filter(|(at, message)| {
+                at.as_deref() == Some(*file) && message.contains(&format!("`{package}`")) && message.contains(&format!("`{specifier}`"))
+            })
+            .count();
+        if count != 1 {
+            wrong.push(format!("{count} warnings for {file} {specifier}"));
+        }
+    }
+    if warnings.len() != wanted.len() {
+        wrong.push(format!("{} warnings, wanted {}: {warnings:#?}", warnings.len(), wanted.len()));
+    }
+    let root = root.display().to_string();
+    wrong.extend(
+        warnings.iter().filter(|(_, message)| message.contains(&root)).map(|(_, message)| format!("a path of the machine: {message}")),
+    );
+    wrong
+}
+
+/// Plan nb-nb5 (R2-R5): as Metro, a bare import whose package's `exports` give no file resolves with no `exports` and
+/// gives one `exports_fallback` warning: no matching condition (`react-native` first of the main fields), a subpath
+/// that is not listed (with the native extensions), a `null` target, a missing target file, a `require()` of an
+/// `import`-only package, and a `require()` in a `try` of a library (which Rolldown would leave out with no word). A
+/// subpath with a `package.json` of its own (R5b) is read with no `exports` by Metro: the same file, and no warning.
+#[tokio::test]
+async fn an_exports_miss_falls_back_to_the_main_fields_on_native() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    fallback_package(&app, "fx-fb-sub", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    fallback_package(&app, "fx-fb-null", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\", \"./private/*\": null}");
+    fallback_package(&app, "fx-fb-gone", "\"main\": \"./main.js\", \"exports\": {\".\": \"./gone.js\"}");
+    fallback_package(&app, "fx-fb-gone2", "\"main\": \"./main.js\", \"exports\": {\".\": \"./gone.js\"}");
+    fallback_package(&app, "fx-fb-nested", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    add_package(
+        &app,
+        "fx-fb-nested",
+        &[("sub/package.json", "{\"react-native\": \"rn.js\"}"), ("sub/rn.js", "export const m = 'MARKER_FXFBNESTED_SUB_RN'\n")],
+    );
+    add_package(
+        &app,
+        "fx-fb-req",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-req\", \"main\": \"./main.cjs\", \"exports\": {\".\": {\"import\": \"./exp.js\"}}}"),
+            ("main.cjs", "exports.m = 'MARKER_FXFBREQ_MAIN'\n"),
+            ("exp.js", "export const m = 'MARKER_FXFBREQ_EXP'\n"),
+        ],
+    );
+    add_package(
+        &app,
+        "fx-fb-lib",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib\", \"main\": \"./index.js\"}"),
+            ("index.js", "let x; try { x = require('fx-fb-gone2') } catch { x = null }\nmodule.exports = x\n"),
+        ],
+    );
+    import_route(&app, "fbroot", "fx-fb-root");
+    import_route(&app, "fbsub", "fx-fb-sub/extra");
+    import_route(&app, "fbnull", "fx-fb-null/private/x");
+    import_route(&app, "fbgone", "fx-fb-gone");
+    import_route(&app, "fbnested", "fx-fb-nested/sub");
+    std::fs::write(app.join("app/fbreq.tsx"), "const { m } = require('fx-fb-req')\n\nexport default function Fb() { return m }\n").unwrap();
+    std::fs::write(app.join("app/fbtry.tsx"), "import x from 'fx-fb-lib'\n\nexport default function Fb() { return String(x) }\n").unwrap();
+    let wanted = [
+        ("app/fbroot.tsx", "fx-fb-root", "fx-fb-root"),
+        ("app/fbsub.tsx", "fx-fb-sub", "fx-fb-sub/extra"),
+        ("app/fbnull.tsx", "fx-fb-null", "fx-fb-null/private/x"),
+        ("app/fbgone.tsx", "fx-fb-gone", "fx-fb-gone"),
+        ("app/fbreq.tsx", "fx-fb-req", "fx-fb-req"),
+        ("node_modules/fx-fb-lib/index.js", "fx-fb-gone2", "fx-fb-gone2"),
+    ];
+    let markers = [
+        "MARKER_FXFBROOT_RN",
+        "MARKER_FXFBSUB_EXTRA_NATIVE",
+        "MARKER_FXFBNULL_PRIVATE",
+        "MARKER_FXFBGONE_MAIN",
+        "MARKER_FXFBREQ_MAIN",
+        "MARKER_FXFBGONE2_MAIN",
+        "MARKER_FXFBNESTED_SUB_RN",
+    ];
+    let mut failures = Vec::new();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let out = ferrobase_testlog::private_tempdir();
+        let dir = out.path().join("native");
+        let output = match build_native(&app, &dir, &options(platform)).await {
+            Ok(output) => output,
+            Err(error) => {
+                failures.push(format!("{name}: the build failed: {:#?}", error.diagnostics()));
+                continue;
+            }
+        };
+        let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+        failures.extend(markers.iter().filter(|marker| !code.contains(**marker)).map(|marker| format!("{name}: no {marker}")));
+        failures.extend(
+            ["MARKER_FXFBROOT_EXP", "MARKER_FXFBSUB_EXP", "MARKER_FXFBNULL_EXP", "MARKER_FXFBREQ_EXP", "MARKER_FXFBNESTED_EXP"]
+                .iter()
+                .filter(|marker| code.contains(**marker))
+                .map(|marker| format!("{name}: {marker}")),
+        );
+        let warnings = fallback_warnings(&output);
+        failures.extend(fallback_warning_mismatches(&warnings, &wanted, &app).into_iter().map(|wrong| format!("{name}: {wrong}")));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Plan nb-nb5: a library's own import of a package whose `exports` miss falls back too (Rolldown would stop the build
+/// with a resolve error), with the warning on the library's file.
+#[tokio::test]
+async fn a_library_import_of_an_exports_miss_falls_back_on_native() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root3",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    add_package(
+        &app,
+        "fx-fb-lib2",
+        &[("package.json", "{\"name\": \"fx-fb-lib2\", \"main\": \"./index.js\"}"), ("index.js", "export { m } from 'fx-fb-root3'\n")],
+    );
+    import_route(&app, "fblib", "fx-fb-lib2");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBROOT3_RN") && !code.contains("MARKER_FXFBROOT3_EXP"), "the bundle has not the main field's file");
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib2/index.js", "fx-fb-root3", "fx-fb-root3")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Plan nb-nb5, a guard: a package whose `exports` match is no fallback case.
+#[tokio::test]
+async fn an_exports_hit_does_not_fall_back() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-hit", "\"main\": \"./main.js\", \"exports\": {\".\": {\"react-native\": \"./exp.js\"}}");
+    import_route(&app, "fbhit", "fx-fb-hit");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBHIT_EXP") && !code.contains("MARKER_FXFBHIT_MAIN"));
+    assert!(fallback_warnings(&output).is_empty(), "{:#?}", output.warnings);
+}
+
+/// Plan nb-nb5, a guard: no fallback where Metro has none, and none that fails: a package that is not there, a
+/// subpath of a package with no `exports`, and a package whose `exports` miss and that has no main field and no
+/// `index`. Each stays `unresolved_import` on the route, with no path of the machine.
+#[tokio::test]
+async fn no_fallback_where_metro_has_none() {
+    let mut failures = Vec::new();
+    for (specifier, package) in [("fx-fb-absent", None), ("fx-fb-plain/nothing", Some("fx-fb-plain")), ("fx-fb-bad", Some("fx-fb-bad"))] {
+        let (_work, app) = app();
+        match package {
+            Some("fx-fb-plain") => fallback_package(&app, "fx-fb-plain", "\"main\": \"./main.js\""),
+            Some(name) => add_package(
+                &app,
+                name,
+                &[
+                    ("package.json", "{\"name\": \"fx-fb-bad\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}"),
+                    ("exp.js", "export const m = 'MARKER_FXFBBAD_EXP'\n"),
+                ],
+            ),
+            None => {}
+        }
+        import_route(&app, "fbnone", specifier);
+        let out = ferrobase_testlog::private_tempdir();
+        let errors = match build_native(&app, &out.path().join("native"), &options(Platform::Ios)).await {
+            Ok(_) => {
+                failures.push(format!("{specifier}: the build passed"));
+                continue;
+            }
+            Err(error) => error.diagnostics(),
+        };
+        let root = app.display().to_string();
+        let found = errors.iter().any(|d| {
+            d.code == "unresolved_import"
+                && d.file.as_deref() == Some("app/fbnone.tsx")
+                && d.message.contains(specifier)
+                && !d.message.contains(&root)
+        });
+        if !found {
+            failures.push(format!("{specifier}: {errors:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Plan nb-nb5 (Review Focus 3): a fallback file meets the read rule as any file. The package is a link to a directory
+/// out of the app, and its main field names a hidden file with no extension, which no import may load: the fallback
+/// is refused with `file_refused`, as a plain import of the same file (the twin, a package with no `exports`).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exports_fallback_to_a_refused_file_is_refused() {
+    let mut failures = Vec::new();
+    for exports in [true, false] {
+        let (_work, app) = app();
+        let outside = ferrobase_testlog::private_tempdir();
+        let package = outside.path().join("fx-fb-srv");
+        std::fs::create_dir_all(&package).unwrap();
+        let fields = if exports { ", \"exports\": {\".\": {\"node\": \"./exp.js\"}}" } else { "" };
+        std::fs::write(package.join("package.json"), format!("{{\"name\": \"fx-fb-srv\", \"main\": \"./.secret\"{fields}}}")).unwrap();
+        std::fs::write(package.join(".secret"), "export const m = 'MARKER_FXFBSRV_SECRET'\n").unwrap();
+        std::fs::write(package.join("exp.js"), "export const m = 'MARKER_FXFBSRV_EXP'\n").unwrap();
+        std::os::unix::fs::symlink(&package, app.join("node_modules/fx-fb-srv")).unwrap();
+        import_route(&app, "fbsrv", "fx-fb-srv");
+        let out = ferrobase_testlog::private_tempdir();
+        let errors = match build_native(&app, &out.path().join("native"), &options(Platform::Ios)).await {
+            Ok(_) => {
+                failures.push(format!("exports {exports}: the build passed"));
+                continue;
+            }
+            Err(error) => error.diagnostics(),
+        };
+        let paths = [app.display().to_string(), outside.path().display().to_string()];
+        let first = errors.first();
+        if !first.is_some_and(|d| d.code == "file_refused" && paths.iter().all(|path| !d.message.contains(path))) {
+            failures.push(format!("exports {exports}: {errors:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on
 /// op-sqlite): IndexedDB, the queue of the web build, is not there, and the queue would run in memory mode
 /// (`queue_unavailable`). `resolve.rs` checks that the web build has none of it.

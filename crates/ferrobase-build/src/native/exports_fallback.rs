@@ -61,8 +61,9 @@ impl ExportsFallback {
     ///
     /// The errors: the five `exports` errors of oxc, each of which names the package, and `NotFound`, which oxc gives
     /// for an `exports` target file that does not exist. The fallback file must be inside the package that the error
-    /// names; for `NotFound`, inside the last `node_modules/<package>` directory on its path, whose `package.json` has
-    /// `exports` (else the miss was already a lookup with no `exports`).
+    /// names; for `NotFound`, inside the first `node_modules/<package>` directory on the lookup path from `origin` (the
+    /// copy where oxc stopped), whose `package.json` has `exports` (else the miss was already a lookup with no
+    /// `exports`). A fallback that reaches a farther copy is no fallback of Metro's: the error stays.
     pub(crate) fn resolve(&self, origin: &Path, specifier: &str, kind: ImportKind, error: &ResolveError) -> Option<ResolveReturn> {
         let name = crate::sources::package_name(specifier)?;
         let named = match error {
@@ -83,7 +84,7 @@ impl ExportsFallback {
                 dir.canonicalize().ok()?
             }
             None => {
-                let dir = package_dir_of(&file, name)?;
+                let dir = self.first_package_dir(origin, name)?;
                 // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
                 let text = crate::resolve::read_package_json(&dir.join("package.json"), std::slice::from_ref(&dir))?;
                 let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
@@ -96,6 +97,41 @@ impl ExportsFallback {
         };
         crate::sources::in_package_source(&package, &file).then_some(found)
     }
+
+    /// The first `node_modules/<name>` directory with a `package.json` on the lookup path of a bare import from
+    /// `origin`: each directory from the real directory of `origin` up, then the app's own `node_modules`,
+    /// in the order of the `modules` of [`native_resolve_options`].
+    fn first_package_dir(&self, origin: &Path, name: &str) -> Option<PathBuf> {
+        let dir = origin.parent()?.canonicalize().ok()?;
+        let found = dir
+            .ancestors()
+            .map(|dir| dir.join("node_modules"))
+            .chain(std::iter::once(self.app.join("node_modules")))
+            .map(|modules| modules.join(name))
+            .find(|candidate| candidate.join("package.json").is_file())?;
+        found.canonicalize().ok()
+    }
+}
+
+/// Whether Metro warns for the fallback of the bare import `specifier` to `file`. With Expo's
+/// `unstable_resolveExportsFromPackageRoot: false` Metro reads `exports` only from the closest `package.json` at or
+/// above the target path (metro-resolver src/resolve.js:349-406, 617-619). A `package.json` in a directory between the
+/// package root (not included) and the directory of the subpath (included) is that file; it has no `exports` that
+/// oxc read, so Metro resolved the import with no `exports` and gave no warning (R5b of plan nb-nb5). The file is the
+/// same.
+pub(crate) fn metro_warns(specifier: &str, file: &Path) -> bool {
+    let Some(name) = crate::sources::package_name(specifier) else { return true };
+    let Some(subpath) = specifier.strip_prefix(name) else { return true };
+    let Some(package) = file.canonicalize().ok().and_then(|file| package_dir_of(&file, name)) else { return true };
+    let mut dir = package;
+    for part in Path::new(subpath.trim_start_matches('/')).components() {
+        let std::path::Component::Normal(part) = part else { return true };
+        dir.push(part);
+        if dir.join("package.json").is_file() {
+            return false;
+        }
+    }
+    true
 }
 
 /// The last `node_modules/<name>` directory on the path of `file` (canonical) that has `file` below it.
@@ -228,5 +264,39 @@ mod tests {
             other => mismatches.push(format!("fx-fb-hit: {:?}, wanted exp.js", other.map(|found| found.path))),
         }
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Plan nb-nb5, m1: Metro falls back only inside the package that it found. A copy of `fx-fb-shadow` nested in a
+    /// package has a missing `exports` target and no main file; the lookup with no `exports` goes on to the app's own
+    /// copy, which has `exports` and a main file. That is no fallback: the error stays.
+    #[test]
+    fn a_fallback_that_reaches_a_farther_copy_keeps_the_error() {
+        let (_dir, app) = project();
+        write(&app.join("package.json"), r#"{"name":"tiny"}"#);
+        package(&app, "fx-fb-shadow", r#""main":"./main.js","exports":{".":"./exp.js"}"#);
+        let lib = app.join("node_modules/fx-fb-lib");
+        write(&lib.join("package.json"), r#"{"name":"fx-fb-lib","main":"./index.js"}"#);
+        write(&lib.join("index.js"), "export {}\n");
+        write(&lib.join("node_modules/fx-fb-shadow/package.json"), r#"{"name":"fx-fb-shadow","exports":{".":"./gone.js"}}"#);
+
+        let plain = {
+            use oxc_resolver::FileSystem as _;
+            rolldown_resolver::Resolver::new(
+                rolldown_fs::OsFileSystem::new(false),
+                app.clone(),
+                rolldown_common::Platform::Neutral,
+                &rolldown_common::TsConfig::Auto(false),
+                native_resolve_options(Platform::Ios, &app),
+            )
+        };
+        let origin = lib.join("index.js");
+        let error = match plain.resolve(Some(&origin), "fx-fb-shadow", ImportKind::Import, false) {
+            Ok(found) => panic!("the nested copy resolved with exports: {}", found.path),
+            Err(error) => error,
+        };
+        assert_eq!(variant(&error), "NotFound", "{error:?}");
+        let fallback = ExportsFallback::new(&app, Platform::Ios);
+        let got = fallback.resolve(&origin, "fx-fb-shadow", ImportKind::Import, &error).map(|found| found.path);
+        assert!(got.is_none(), "the fallback took a farther copy: {got:?}");
     }
 }
