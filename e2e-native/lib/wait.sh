@@ -14,8 +14,9 @@
 #                                  goes into the stream (at once when no app runs); when the watcher's own wait ends
 #                                  first (logcat ended: the device went away), {"runner":"watcher-ended",...}
 #   app_unwatch                    stops the watcher (call it before the runner stops or starts the app itself)
-#   wait_event <jq> [<jq fail>]    reads lines until one matches <jq> (returns 0); returns 1 with the line in
-#                                  WAIT_FAILURE on a line of <jq fail>, on app-ended, watcher-ended and server-ended
+#   wait_event <jq> [<jq fail>]    reads lines until one matches <jq> (returns 0, with the line in WAIT_MATCH); returns
+#                                  1 with the line in WAIT_FAILURE on a line of <jq fail>, on app-ended, watcher-ended
+#                                  and server-ended
 #
 # The stream is a file, so a writer never waits for a reader: a server that writes much while no read runs goes on.
 # wait_event keeps its place in the file (WAIT_LINE) and waits for the file to grow with lib/stream-read.py (a kernel
@@ -25,6 +26,8 @@ WAIT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The failure line of the last wait_event. Exported: only the callers read it, and a check of this file alone
 # (shellcheck) then sees that it is used outside it.
 export WAIT_FAILURE=
+# The line that the last wait_event matched (the stream's own line, not a later read of the server's log file).
+export WAIT_MATCH=
 
 stream_open() {
     WAIT_FILE="$1"
@@ -133,13 +136,17 @@ wait_event() {
     local want="$1" fail="${2:-false}" lines line verdict
     local test="if ($want) then \"match\" elif (.runner == \"app-ended\" or .runner == \"server-ended\" or .runner == \"watcher-ended\") or ($fail) then \"fail\" else \"\" end"
     WAIT_FAILURE=
+    WAIT_MATCH=
     [ -n "${WAIT_FILE:-}" ] || { WAIT_FAILURE='{"runner":"stream-closed"}'; return 1; }
     while lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE"); do
         while IFS= read -r line; do
             WAIT_LINE=$((WAIT_LINE + 1))
             verdict=$(jq -r "$test" <<< "$line" 2> /dev/null | head -1)
             case "$verdict" in
-                match) return 0 ;;
+                match)
+                    WAIT_MATCH="$line"
+                    return 0
+                    ;;
                 fail)
                     WAIT_FAILURE="$line"
                     return 1

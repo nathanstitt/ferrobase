@@ -55,8 +55,10 @@ stream_server "$WORK/server.jsonl" standin_server
 # 1. A line that matches ends the read with 0.
 say '{"event":"other"}'
 say '{"served":"ios","bytes":3}'
-wait_event '.served == "ios"' '.event == "failed"'
-check "a line that matches ends the read with 0" $?
+code=0
+wait_event '.served == "ios"' '.event == "failed"' || code=$?
+if [ "$code" = 0 ] && [ "$WAIT_MATCH" = '{"served":"ios","bytes":3}' ]; then status=0; else status=1; fi
+check "a line that matches ends the read with 0, and WAIT_MATCH is that line ($WAIT_MATCH)" "$status"
 
 # 2. A line of the failure filter ends the read with 1.
 say '{"event":"failed","n":2}'

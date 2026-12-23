@@ -3,14 +3,15 @@
 # its `ready` line gives the URL with that port, so no other process on a fixed port (8081) can stop a run, and no
 # probe of a free port has a window in which another process takes it.
 #
-#   dev_ready_port <server.jsonl>        prints the port of the URL of the first `ready` line; 1 when there is none
+#   dev_ready_port <ready line>          prints the port of the URL of a `ready` line (the line that wait_event matched,
+#                                        WAIT_MATCH); 1 when the line has no URL of the loopback listener with a port
 #   android_dev_host_prefs <host:port>   prints the default shared preferences of a React Native debug app with
 #                                        `debug_http_host` set to <host:port> (the app asks that address for its bundle)
 
 dev_ready_port() {
     local url port
-    url=$(jq -r 'select(.event == "ready") | .url' "$1" 2> /dev/null | head -1) || return 1
-    # http://127.0.0.1:<port>/ (the URL of the loopback listener).
+    url=$(jq -r 'select(.event == "ready") | .url // empty' <<< "$1" 2> /dev/null) || return 1
+    # http://127.0.0.1:<port> or http://127.0.0.1:<port>/ (the URL of the loopback listener).
     port=${url#http://127.0.0.1:}
     port=${port%/}
     [ "$port" != "$url" ] || return 1

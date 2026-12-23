@@ -212,6 +212,8 @@ fi
 # point_app <port>: at its next start, the stopped app asks the dev server on <port> of the host for its bundle. The
 # device side has the same port as the host side: the guard of the dev server accepts only a Host with the listener's
 # own port, and the app's sync URL is the origin of its bundle, so `adb reverse tcp:8081 tcp:<port>` cannot work.
+# The setting stays after the run (`RCT_jsLocation` on iOS, `debug_http_host` on Android), for the fixture app only:
+# no cleanup restores it, as the next run installs the app again (Android: uninstall first) and writes it again.
 point_app() {
     if [ "$PLATFORM" = ios ]; then
         # For the domain of the app only (never NSGlobalDomain, and never another simulator than the one that this run
@@ -219,14 +221,17 @@ point_app() {
         xcrun simctl spawn "$DEVICE" defaults write "$APP_ID" RCT_jsLocation "localhost:$1"
         return
     fi
-    adb_device reverse "tcp:$1" "tcp:$1" > /dev/null || return 1
+    # Set before the reverse: a signal between the two must not leave a reverse that unreverse does not know.
     REVERSED_PORT="$1"
+    adb_device reverse "tcp:$1" "tcp:$1" > /dev/null || return 1
     # The preference `debug_http_host` of the debug app (with no preference the emulator asks 10.0.2.2:8081). Written
     # while the app is stopped, so that the app does not write its own copy over it.
-    local prefs="shared_prefs/${APP_ID}_preferences.xml"
+    local prefs="shared_prefs/${APP_ID}_preferences.xml" written
     android_dev_host_prefs "localhost:$1" | adb_device shell "run-as $APP_ID sh -c 'mkdir -p shared_prefs && cat > $prefs'" \
         || return 1
-    adb_device shell "run-as $APP_ID cat $prefs" | grep -q ">localhost:$1<"
+    # Read whole, then matched: `adb | grep -q` can end adb with SIGPIPE, a failure under pipefail.
+    written=$(adb_device shell "run-as $APP_ID cat $prefs") || return 1
+    [[ "$written" == *">localhost:$1<"* ]]
 }
 # unreverse: removes the adb reverse of point_app.
 unreverse() {
@@ -283,14 +288,18 @@ flow_begin() {
         flow_end
         return 1
     fi
+    # The ready line as the stream gave it (wait_event), not a later read of server.jsonl: tee can write the stream
+    # before the file.
+    READY_LINE="$WAIT_MATCH"
     # The first build of the platform must be good (the ready line says it), or no app can load a bundle.
-    if [ "$(jq -r --arg p "$PLATFORM" 'select(.event == "ready") | .native[] | select(.platform == $p) | .state' "$D/server.jsonl")" != ok ]; then
-        record FAIL "$FLOW: the first build of $PLATFORM failed: $(jq -c 'select(.event == "failed")' "$D/server.jsonl" | head -1 | cut -c1-600)"
+    if [ "$(jq -r --arg p "$PLATFORM" '.native[] | select(.platform == $p) | .state' <<< "$READY_LINE")" != ok ]; then
+        # The stream has each line up to the ready line, so it has the failed events of the first build.
+        record FAIL "$FLOW: the first build of $PLATFORM failed: $(jq -cn 'first(inputs | select(.event == "failed"))' "$D/stream" | cut -c1-600)"
         flow_end
         return 1
     fi
-    if ! DEV_PORT=$(dev_ready_port "$D/server.jsonl"); then
-        record FAIL "$FLOW: the ready line gives no port: $(jq -c 'select(.event == "ready") | .url' "$D/server.jsonl" | head -1)"
+    if ! DEV_PORT=$(dev_ready_port "$READY_LINE"); then
+        record FAIL "$FLOW: the ready line gives no port: $(jq -c '.url' <<< "$READY_LINE")"
         flow_end
         return 1
     fi
@@ -626,7 +635,7 @@ flow_server() {
     reconnected
     maestro dev-server.yaml reloaded
     local url
-    url=$(jq -r 'select(.event == "ready") | .url' "$D/server.jsonl" | head -1)
+    url=$(jq -r '.url' <<< "$READY_LINE")
     if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
         record ok "server: a second client wrote a note: $(cat "$D/second.json")"
     else

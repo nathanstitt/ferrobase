@@ -115,20 +115,20 @@ fixture_unmark "$FIX" app/dev.tsx
 fixture_reset "$FIX" > /dev/null 2>&1
 check "a run that ended well leaves a clean reset" "$?"
 
-# The port of the dev server of run-dev.sh (lib/dev-port.sh): from the first ready line, never a guess.
+# The port of the dev server of run-dev.sh (lib/dev-port.sh): from the ready line that wait_event matched, never a guess.
 # shellcheck source=SCRIPTDIR/dev-port.sh
 source "$HERE/dev-port.sh" || { echo "  FAIL lib/dev-port.sh does not load"; exit 1; }
-EVENTS="$WORK/server.jsonl"
-printf '%s\n' '{"event":"building"}' '{"event":"ready","url":"http://127.0.0.1:53017/","native":[]}' \
-    '{"event":"ready","url":"http://127.0.0.1:1/"}' > "$EVENTS"
-check "the port of the first ready line" "$([ "$(dev_ready_port "$EVENTS")" = 53017 ] && echo 0 || echo 1)"
-printf '%s\n' '{"event":"building"}' > "$EVENTS"
-if dev_ready_port "$EVENTS" > /dev/null; then status=1; else status=0; fi
-check "no ready line gives no port" "$status"
+check "the port of a ready line" \
+    "$([ "$(dev_ready_port '{"event":"ready","url":"http://127.0.0.1:53017","native":[]}')" = 53017 ] && echo 0 || echo 1)"
+check "the port of a ready line with a slash" \
+    "$([ "$(dev_ready_port '{"event":"ready","url":"http://127.0.0.1:53017/"}')" = 53017 ] && echo 0 || echo 1)"
+for line in '{"event":"building"}' '{"event":"ready"}' 'not json' ''; do
+    if dev_ready_port "$line" > /dev/null; then status=1; else status=0; fi
+    check "no port from the line '$line'" "$status"
+done
 for url in 'http://127.0.0.1:0/' 'http://127.0.0.1:65536/' 'http://127.0.0.1:08081/' 'http://127.0.0.1/' \
     'http://10.0.0.2:8081/' 'http://127.0.0.1:80a/'; do
-    printf '{"event":"ready","url":"%s"}\n' "$url" > "$EVENTS"
-    if dev_ready_port "$EVENTS" > /dev/null; then status=1; else status=0; fi
+    if dev_ready_port "{\"event\":\"ready\",\"url\":\"$url\"}" > /dev/null; then status=1; else status=0; fi
     check "no port from the ready URL $url" "$status"
 done
 PREFS=$(android_dev_host_prefs localhost:53017)
