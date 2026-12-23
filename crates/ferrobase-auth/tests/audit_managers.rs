@@ -9,11 +9,15 @@
 //! neither list (a role that the settings dropped), and that user is not a manager.
 //!
 //! Test rules: no sleep, no time bound but the hang guard of a socket read. The server's clock is a `TestClock`.
+use ferrobase_auth::Actor;
 use ferrobase_auth::manage::manager_roles;
 use ferrobase_auth::settings::AuthSettings;
-use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
+use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth, TestUser};
 use ferrobase_config::Layers;
-use ferrobase_data::{AuditReaders, AuditRegistration, Authority, CollectionName, Op, PackageName, Row, Value as DataValue, test_id};
+use ferrobase_data::{
+    AuditPage, AuditQuery, AuditReader, AuditReaders, AuditRegistration, Authority, CollectionName, Op, PackageName, Row,
+    Value as DataValue, test_id,
+};
 use ferrobase_sync::test_support::Client;
 use serde_json::{Value, json};
 
@@ -138,4 +142,67 @@ async fn a_role_change_closes_the_socket_and_the_next_one_reads_by_the_new_role(
     assert_eq!(code, Some(4004));
     let mut client = socket(&auth, &admin).await;
     assert_eq!(rows(&mut client, "s", "demo/sealed").await, Vec::new());
+}
+
+/// The (op, collection, record) of each row of a page of the read API.
+fn page_rows(page: &AuditPage) -> Vec<(String, Option<String>, Option<String>)> {
+    page.rows.iter().map(|row| (row.op.clone(), row.collection.clone(), row.record.clone())).collect()
+}
+
+fn sealed() -> CollectionName {
+    CollectionName::parse("demo/sealed").expect("an address")
+}
+
+fn plain() -> CollectionName {
+    CollectionName::parse("demo/plain").expect("an address")
+}
+
+/// AM4: the read API (`Database::audit_log_as`) reads the reader of a user with the check that the auth service attaches,
+/// the rule of `event_reader_of_user`: a superuser reads each row, a manager reads the rows of the `managers` collection
+/// (also of the deleted record), and a member, `ghost`, a disabled manager, a deleted manager and an unknown id are
+/// `forbidden`. A role change counts at the next read, with no new session.
+#[tokio::test]
+async fn the_read_api_reads_the_reader_of_a_user_from_its_row() {
+    let auth = server().await;
+    let root = auth.make_superuser().await;
+    let (admin, member, ghost) = (auth.make_user("admin").await, auth.make_user("member").await, auth.make_user("ghost").await);
+    let disabled = auth.make_user_with(NewTestUser { role: "admin".to_string(), disabled: true, ..NewTestUser::default() }).await;
+    let deleted = auth.make_user("admin").await;
+    let service = auth.auth().clone();
+    let id = deleted.id.clone();
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::Cli { uid: 0 }, &id))
+        .await
+        .expect("the op ends")
+        .expect("the delete");
+    auth.user_changes_settled().await;
+
+    let db = auth.database();
+    let query = AuditQuery { collections: vec![sealed(), plain()], ..AuditQuery::default() };
+    let read = |id: &str| db.audit_log_as(id, &query);
+    let sealed_rows = vec![
+        ("delete".to_string(), Some("demo/sealed".to_string()), Some(test_id("x1"))),
+        ("create".to_string(), Some("demo/sealed".to_string()), Some(test_id("x1"))),
+    ];
+    let all = db.audit_log(AuditReader::All, &query).expect("all");
+    assert!(page_rows(&all).contains(&("create".to_string(), Some("demo/plain".to_string()), Some(test_id("p1")))));
+    assert_eq!(read(&root.id).expect("a superuser"), all);
+    assert_eq!(page_rows(&read(&admin.id).expect("a manager")), sealed_rows);
+    for (name, id) in [
+        ("a member", member.id.as_str()),
+        ("ghost", ghost.id.as_str()),
+        ("a disabled manager", disabled.id.as_str()),
+        ("a deleted manager", deleted.id.as_str()),
+        ("no row", "nobody"),
+    ] {
+        assert_eq!(read(id).expect_err(name).code(), "forbidden", "{name}");
+    }
+
+    let role = |id: &str, role: &str| Op::Update {
+        collection: CollectionName::parse("users").expect("users"),
+        id: id.into(),
+        set: [("role".to_string(), DataValue::Text(role.into()))].into_iter().collect(),
+    };
+    db.write_as(&Authority::Full, vec![role(&admin.id, "member"), role(&member.id, "admin")]).expect("the role changes");
+    assert_eq!(read(&admin.id).expect_err("no longer a manager").code(), "forbidden");
+    assert_eq!(page_rows(&read(&member.id).expect("now a manager")), sealed_rows);
 }

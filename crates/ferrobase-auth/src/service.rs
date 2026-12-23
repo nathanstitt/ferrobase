@@ -575,6 +575,8 @@ impl Auth {
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
+        // The reader of a user of the record audit log has the one rule of the reader of the auth event log.
+        auth.db.attach_audit_reader(crate::events_read::audit_reader_check(auth.settings.clone()));
         crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
         auth.start_timers()?;
