@@ -568,7 +568,8 @@ async fn a_folder_target_takes_the_platform_and_index_files() {
         write(root, "packages/notes/client/bar/index.tsx", "export default 'MARKER_BAR_PLAIN'\n");
         let route = route_of(&[("foo", "@t/notes/client/foo"), ("bar", "@t/notes/client/bar")]);
         let (client, imports) = peers(root, folders_map(), &route);
-        let text = run_on(mode, platform, root, client, imports, "").await.unwrap_or_else(|errors| panic!("{mode:?} {platform}: {errors:#?}"));
+        let text =
+            run_on(mode, platform, root, client, imports, "").await.unwrap_or_else(|errors| panic!("{mode:?} {platform}: {errors:#?}"));
         for marker in foo.iter().chain(&bar) {
             let wanted = *marker == own_foo || *marker == own_bar;
             assert_eq!(text.contains(marker), wanted, "{mode:?} {platform}: {marker}");
@@ -868,6 +869,55 @@ async fn a_client_import_of_an_impure_entry_is_the_server_guard() {
                 assert!(text.contains("MARKER_FMT"), "{mode:?}");
             }
         }
+    }
+}
+
+/// The first diagnostic is `server_code_imported`, and its message names each file of `chain` in this order.
+fn assert_chain(mode: Mode, errors: &[Diagnostic], chain: &[&str]) {
+    assert_first(mode, errors, "server_code_imported", &[]);
+    let message = &errors[0].message;
+    let (_, chain_text) = message.split_once("import chain: ").unwrap_or_else(|| panic!("{mode:?}: no import chain in {message}"));
+    let parts: Vec<&str> = chain_text.split(" > ").collect();
+    assert_eq!(parts, chain, "{mode:?}: {message}");
+}
+
+/// The diagnostics of a build of `root` that must fail, with no good build first (the app's own files are refused).
+async fn chain_errors(mode: Mode, root: &Path, packages: Vec<ClientPackage>, imports: PackageImports) -> Vec<Diagnostic> {
+    match run_with(mode, root, packages, imports, "").await {
+        Ok(_) => panic!("{mode:?}: the build took server code"),
+        Err(errors) => errors,
+    }
+}
+
+/// Task 8b, item 3: a refusal of server code names the chain of imports from the route file to the server code: an app
+/// component that imports `ferrobase:server`, an app helper that imports a server file of a package, and an import by
+/// npm name of a server file that a peer exports.
+#[tokio::test]
+async fn server_code_imported_names_the_import_chain() {
+    let marker = "MARKER_SERVER_CHAIN";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "app/index.tsx", "import Widget from '../components/widget'\nexport default function Page() { return Widget }\n");
+        write(root, "components/widget.tsx", &format!("import {{ db }} from 'ferrobase:server'\nexport default String(db) + '{marker}'\n"));
+        let errors = chain_errors(mode, root, Vec::new(), PackageImports::default()).await;
+        assert_chain(mode, &errors, &["app/index.tsx", "components/widget.tsx", "ferrobase:server"]);
+
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+        write(root, "packages/notes/server/x.ts", &format!("export default '{marker}'\n"));
+        write(root, "app/index.tsx", "import helper from '../lib/helper'\nexport default function Page() { return helper }\n");
+        write(root, "lib/helper.ts", "import x from '../packages/notes/server/x'\nexport default x\n");
+        let errors = chain_errors(mode, root, vec![package(root, "notes", false, &[])], PackageImports::default()).await;
+        assert_chain(mode, &errors, &["app/index.tsx", "lib/helper.ts", "packages/notes/server/x.ts"]);
+
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/server/x.ts", &format!("export default '{marker}'\n"));
+        let (client, imports) = peers(root, json!({"./server/*": "./server/*"}), &route_of(&[("x", "@t/notes/server/x")]));
+        let errors = chain_errors(mode, root, client, imports).await;
+        assert_chain(mode, &errors, &["packages/extra/routes/index.tsx", "packages/notes/server/x.ts"]);
     }
 }
 

@@ -70,7 +70,7 @@ pub(crate) mod update;
 mod worklet_sites;
 
 use crate::dev::preamble::FOOTER;
-use crate::web::Resolutions;
+use crate::web::{Refused, Resolutions, import_chain};
 use assets::{NativeAsset, is_native_asset_extension};
 use dev_stubs::{HMR_CLIENT_STUB, NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, hmr_client_stub, is_hmr_client, native_preamble_module};
 use entry::{ENTRY, ENTRY_RESOLVED, NativeEntry};
@@ -251,8 +251,8 @@ fn take<T: Default>(lock: &Mutex<T>) -> T {
 struct Findings {
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
-    /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
-    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The imports of server code that were refused: `(importer as the app shows it, import as written, import chain)`.
+    refused: Arc<Mutex<Vec<Refused>>>,
     /// One line for each import of app code that did not resolve.
     unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// What app code uses of `process.env` and `import.meta.env`.
@@ -264,7 +264,8 @@ struct Findings {
     /// The id of each module that the `load` hook saw. The dev engine clears the load mark of each after a run
     /// (`dev::Core::settle`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
+    /// What each import resolved to: the import chain of a refused import of server code reads it, and in dev mode the
+    /// importer search of a missing export (`dev::exports`).
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the id of each module whose last parse had a top-level `await` (Rolldown's flag of the module). The
     /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
@@ -280,8 +281,8 @@ impl Findings {
     fn take_error(&self) -> Option<BuildError> {
         let mut refused = take(&self.refused);
         refused.sort();
-        if let Some((importer, import)) = refused.into_iter().next() {
-            return Some(BuildError::ServerCodeImported { importer, import });
+        if let Some((importer, import, chain)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import, chain });
         }
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
@@ -326,7 +327,7 @@ struct NativePlugin {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// The assets that the build loaded (`assets::asset_module`), each with the id of its module.
     assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
-    /// In dev mode, what each import resolved to ([`Findings::resolved`]).
+    /// What each import resolved to ([`Findings::resolved`]).
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the modules with a top-level `await` and their parsed text ([`Findings::top_level_await`]).
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
@@ -341,8 +342,8 @@ struct NativePlugin {
     alias_entries: Option<crate::resolve::AliasEntries>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
-    /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
-    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The imports of server code that were refused ([`Findings::refused`]).
+    refused: Arc<Mutex<Vec<Refused>>>,
     /// One line for each import of app code that did not resolve.
     unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// The names that the define list gives a value.
@@ -379,16 +380,14 @@ struct NativePlugin {
 }
 
 impl NativePlugin {
-    /// In dev mode, records that `specifier` of `importer` resolved to the module `id` (as the web plugin does).
+    /// Records that `specifier` of `importer` resolved to the module `id` (as the web plugin does).
     fn record(&self, importer: &str, specifier: &str, id: &str) {
-        if matches!(self.mode, NativeMode::Dev { .. }) {
-            self.resolved
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(importer.to_string())
-                .or_default()
-                .insert(specifier.to_string(), id.to_string());
-        }
+        self.resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(importer.to_string())
+            .or_default()
+            .insert(specifier.to_string(), id.to_string());
     }
 
     /// Records `error` under `key` and gives the error for the hook to return.
@@ -398,15 +397,35 @@ impl NativePlugin {
         anyhow::anyhow!(message)
     }
 
-    fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        self.refuse_as(display(&self.app, Path::new(importer)), specifier)
+    /// Refuses the import `specifier` of the module `importer`, which resolved to the server file `target` (`None`: the
+    /// import names `ferrobase:server`).
+    fn refuse(&self, importer: &str, specifier: &str, target: Option<&str>) -> anyhow::Error {
+        self.refuse_as(display(&self.app, Path::new(importer)), Some(importer), specifier, target)
     }
 
-    /// As `refuse`, for an importer that has a name already (the entry, which is no file).
-    fn refuse_as(&self, importer: String, specifier: &str) -> anyhow::Error {
-        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string()));
+    /// As `refuse`, for an importer that has a name already: the entry and the `load` hook (no module of the graph,
+    /// `importer_id` `None`, no chain), a virtual module, or a file whose name the map gives.
+    fn refuse_as(&self, importer: String, importer_id: Option<&str>, specifier: &str, target: Option<&str>) -> anyhow::Error {
+        let chain = importer_id.map_or_else(Vec::new, |id| self.chain_to(id, specifier, target));
+        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string(), chain: chain.clone() };
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string(), chain));
         anyhow::anyhow!(error)
+    }
+
+    /// The import chain of a refused import of `importer`, as on the web (`OneEntryPlugin::chain_to`).
+    fn chain_to(&self, importer: &str, specifier: &str, target: Option<&str>) -> Vec<String> {
+        let ids = import_chain(&self.resolved.lock().unwrap_or_else(PoisonError::into_inner), importer);
+        let mut chain: Vec<String> = ids.iter().filter(|id| !id.starts_with('\0')).map(|id| self.module_name(id)).collect();
+        chain.push(target.map_or_else(|| specifier.to_string(), |file| self.module_name(file)));
+        chain
+    }
+
+    /// The name of the module `id` in an error: relative to the app, or `packages/<name>/<path>` for a file of a package
+    /// that the app links from outside it.
+    fn module_name(&self, id: &str) -> String {
+        let file = Path::new(split_query(id).0);
+        let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(file);
+        named.unwrap_or_else(|| display(&self.app, file))
     }
 
     fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
@@ -449,7 +468,7 @@ impl NativePlugin {
         };
         let file = canonical.to_string_lossy().into_owned();
         if self.is_server_file(&file) {
-            return Some(Err(self.refuse_as(label, specifier)));
+            return Some(Err(self.refuse_as(label, Some(importer), specifier, Some(&file))));
         }
         if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
             return Some(Err(self.refused_file_as(label, specifier.to_string(), specifier, refusal)));
@@ -482,7 +501,7 @@ impl NativePlugin {
         let checked =
             self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).mounts.check(&self.app, file, |id| self.is_server_file(id));
         checked.map_err(|refusal| match refusal {
-            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
+            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), None, file, None),
             EntryRefusal::Outside(reason) => {
                 let import = file.to_string();
                 let error = BuildError::FileRefused { importer: ENTRY.to_string(), import: import.clone(), path: import, reason };
@@ -546,7 +565,7 @@ impl NativePlugin {
                 let error = BuildError::UnsupportedImport { importer: name.clone(), import: args.specifier.to_string(), reason };
                 Err(self.fail(format!("{name}\0{}", args.specifier), error))
             }
-            PackagesStep::File(request) => self.package_file(ctx, &name, args.specifier, &request).await,
+            PackagesStep::File(request) => self.package_file(ctx, importer, &name, args.specifier, &request).await,
         })
     }
 
@@ -555,6 +574,7 @@ impl NativePlugin {
     async fn package_file(
         &self,
         ctx: &PluginContext,
+        importer: &str,
         name: &str,
         specifier: &str,
         request: &crate::packages_module::FileRequest,
@@ -570,7 +590,7 @@ impl NativePlugin {
             return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
         };
         if self.is_server_file(resolved.id.as_str()) {
-            return Err(self.refuse_as(name.to_string(), specifier));
+            return Err(self.refuse_as(name.to_string(), Some(importer), specifier, Some(resolved.id.as_str())));
         }
         let checked = {
             let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
@@ -720,7 +740,7 @@ impl NativePlugin {
                 // causes a rebuild when that file changes.
                 self.record(importer, args.specifier, resolved.id.as_str());
                 if self.is_server_file(resolved.id.as_str()) {
-                    return Err(self.refuse(importer, args.specifier));
+                    return Err(self.refuse(importer, args.specifier, Some(resolved.id.as_str())));
                 }
                 self.check_target(&origin, args.specifier, resolved.id.as_str())?;
                 if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, resolved.id.as_str()) {
@@ -788,7 +808,7 @@ impl Plugin for NativePlugin {
             return answer;
         }
         if args.specifier == SERVER_MODULE {
-            return Err(self.refuse(importer, args.specifier));
+            return Err(self.refuse(importer, args.specifier, None));
         }
         // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`). The
         // dev shell and the native preamble are not app text: the build writes them and fixes their imports.
@@ -862,7 +882,9 @@ impl Plugin for NativePlugin {
             resolution => resolution,
         };
         match resolution {
-            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => {
+                Err(self.refuse(importer, args.specifier, Some(resolved.id.as_str())))
+            }
             // Spec 8: in dev mode no client speaks Metro's protocol, so React Native's HMR client is a stub.
             Ok(resolved) if matches!(self.mode, NativeMode::Dev { .. }) && is_hmr_client(Path::new(resolved.id.as_str())) => {
                 self.record(importer, args.specifier, HMR_CLIENT_STUB);
@@ -879,7 +901,7 @@ impl Plugin for NativePlugin {
                 let (resolved, copy_specifier, own_entry) = match entry {
                     Some((bare, entry)) => {
                         if self.is_server_file(entry.id.as_str()) {
-                            return Err(self.refuse(importer, args.specifier));
+                            return Err(self.refuse(importer, args.specifier, Some(entry.id.as_str())));
                         }
                         (entry, bare, true)
                     }
@@ -962,7 +984,7 @@ impl Plugin for NativePlugin {
             named.unwrap_or_else(|| display(&self.app, Path::new(file)))
         };
         if self.is_server_file(args.id) {
-            return Err(self.refuse_as(NO_IMPORTER.to_string(), &shown()));
+            return Err(self.refuse_as(NO_IMPORTER.to_string(), None, &shown(), None));
         }
         if is_hidden_without_extension(Path::new(file)) {
             let shown = shown();

@@ -598,11 +598,8 @@ async fn a_folder_target_gives_an_index_file_to_a_server_file() {
 async fn a_null_target_keeps_a_subpath_private_on_the_server() {
     for (specifier, private) in [("@t/a/client/ok", false), ("@t/a/client/internal/x", true)] {
         let by_name = uses_norm(specifier);
-        let dir = app(&[
-            ("packages/a/client/ok.ts", NORM),
-            ("packages/a/client/internal/x.ts", NORM),
-            ("packages/b/server/index.ts", &by_name),
-        ]);
+        let dir =
+            app(&[("packages/a/client/ok.ts", NORM), ("packages/a/client/internal/x.ts", NORM), ("packages/b/server/index.ts", &by_name)]);
         let mut a = map_package(dir.path(), "a", &[], &[]);
         a.exports = parse_exports(&serde_json::json!({"./client/*": "./client/*", "./client/internal/*": null})).unwrap();
         let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new()).unwrap();

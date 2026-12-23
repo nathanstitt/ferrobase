@@ -151,8 +151,8 @@ pub(crate) struct OneEntryPlugin {
     css_order: Arc<Mutex<Vec<String>>>,
     /// The imports that this version refuses (styles, queries, file types), with the key to sort them by.
     unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
-    /// The imports of server code that were refused: `(importer relative to the app, import as written)`.
-    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The imports of server code that were refused: `(importer relative to the app, import as written, import chain)`.
+    refused: Arc<Mutex<Vec<Refused>>>,
     /// The app's tsconfig, for the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
@@ -167,7 +167,7 @@ pub(crate) struct OneEntryPlugin {
     react_compiler: Option<Arc<Step>>,
     /// The kind of the build.
     mode: Mode,
-    /// In dev mode, what each import resolved to (see [`Resolutions`]).
+    /// What each import resolved to (see [`Resolutions`]).
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
     loaded: Arc<Mutex<BTreeSet<String>>>,
@@ -220,9 +220,53 @@ impl OneEntryPlugin {
     }
 }
 
-/// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
-/// Only dev mode fills it: the dev build finds the importer of a missing export with it.
+/// What each import of each module resolved to: importer id, then the specifier as written, then the module id. The
+/// import chain of `server_code_imported` reads it in each mode ([`import_chain`]); the dev build also finds the importer
+/// of a missing export with it.
 pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String, String>>;
+
+/// The module ids of the shortest import chain in `resolved` from a module that no recorded import reaches (a route
+/// file, or another module that the entry imports) to `importer`, both included. A module reaches the graph only by an
+/// import that resolved before it, so the chain is whole when a hook refuses an import of `importer`. Of two importers of
+/// one module the first in byte order is tried first, so the chain of one graph is always the same. Just `importer`
+/// when no recorded import reaches it, also in a cycle that no root reaches.
+pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String> {
+    let mut importers: std::collections::HashMap<&str, BTreeSet<&str>> = std::collections::HashMap::new();
+    for (from, imports) in resolved {
+        for id in imports.values() {
+            if id != from {
+                importers.entry(id.as_str()).or_default().insert(from.as_str());
+            }
+        }
+    }
+    // A walk back from `importer`, one level at a time: the first module with no importer ends the shortest chain.
+    let mut next_of: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([importer]);
+    let mut root = None;
+    while let Some(module) = queue.pop_front() {
+        let Some(from) = importers.get(module) else {
+            root = Some(module);
+            break;
+        };
+        for parent in from {
+            if *parent != importer && !next_of.contains_key(parent) {
+                next_of.insert(parent, module);
+                queue.push_back(parent);
+            }
+        }
+    }
+    let Some(mut module) = root else { return vec![importer.to_string()] };
+    let mut chain = vec![module.to_string()];
+    while let Some(next) = next_of.get(module) {
+        module = next;
+        chain.push(module.to_string());
+    }
+    chain
+}
+
+/// A refused import of server code: the importer as an error names it, the import as written, and the import chain
+/// (`BuildError::ServerCodeImported`).
+pub(crate) type Refused = (String, String, Vec<String>);
 
 /// The virtual module that the server build gives to the hook files.
 pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
@@ -231,27 +275,38 @@ pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 pub(crate) const NO_IMPORTER: &str = "(no importer)";
 
 impl OneEntryPlugin {
-    /// In dev mode, records that `specifier` of `importer` resolved to the module `id`.
+    /// Records that `specifier` of `importer` resolved to the module `id` ([`Resolutions`]).
     fn record(&self, importer: &str, specifier: &str, id: &str) {
-        if matches!(self.mode, Mode::Dev { .. }) {
-            self.resolved
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(importer.to_string())
-                .or_default()
-                .insert(specifier.to_string(), id.to_string());
-        }
+        self.resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(importer.to_string())
+            .or_default()
+            .insert(specifier.to_string(), id.to_string());
     }
 
-    fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        self.refuse_as(display_name(&self.app, Path::new(importer)), specifier)
+    /// Refuses the import `specifier` of the module `importer`, which resolved to the server file `target` (`None`: the
+    /// import names `ferrobase:server`).
+    fn refuse(&self, importer: &str, specifier: &str, target: Option<&str>) -> anyhow::Error {
+        self.refuse_as(display_name(&self.app, Path::new(importer)), Some(importer), specifier, target)
     }
 
-    /// As `refuse`, for an importer that has a name already (the entry, which is no file).
-    fn refuse_as(&self, importer: String, specifier: &str) -> anyhow::Error {
-        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
-        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string()));
+    /// As `refuse`, for an importer that has a name already: the entry and the `load` hook (no module of the graph,
+    /// `importer_id` `None`, no chain), a virtual module, or a file whose name the map gives.
+    fn refuse_as(&self, importer: String, importer_id: Option<&str>, specifier: &str, target: Option<&str>) -> anyhow::Error {
+        let chain = importer_id.map_or_else(Vec::new, |id| self.chain_to(id, specifier, target));
+        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string(), chain: chain.clone() };
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string(), chain));
         anyhow::anyhow!(error)
+    }
+
+    /// The import chain of a refused import of `importer`: the names of the modules from the start of the graph to it
+    /// ([`import_chain`]; virtual modules left out), then the server file `target` or the import as written.
+    fn chain_to(&self, importer: &str, specifier: &str, target: Option<&str>) -> Vec<String> {
+        let ids = import_chain(&self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner), importer);
+        let mut chain: Vec<String> = ids.iter().filter(|id| !id.starts_with('\0')).map(|id| self.load_name(id)).collect();
+        chain.push(target.map_or_else(|| specifier.to_string(), |file| self.load_name(file)));
+        chain
     }
 
     /// See [`RouteState::lazy_route_file`].
@@ -269,7 +324,7 @@ impl OneEntryPlugin {
             .mounts
             .check(&self.app, file, |id| self.is_server_file(id));
         checked.map_err(|refusal| match refusal {
-            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
+            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), None, file, None),
             EntryRefusal::Outside(reason) => self.refused_file_as(ENTRY.to_string(), file, Refusal { path: file.to_string(), reason }),
         })
     }
@@ -412,7 +467,7 @@ impl OneEntryPlugin {
         // As the main path: the dev graph gets the edge before the checks, so a failed check keeps it.
         self.record(importer, args.specifier, id);
         if self.is_server_file(id) {
-            return Err(self.refuse(importer, args.specifier));
+            return Err(self.refuse(importer, args.specifier, Some(id)));
         }
         if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, id) {
             let key = format!("{}\0{}", display_name(&self.app, Path::new(importer)), args.specifier);
@@ -499,7 +554,7 @@ impl OneEntryPlugin {
         };
         let file = canonical.to_string_lossy().into_owned();
         if self.is_server_file(&file) {
-            return Some(Err(self.refuse_as(label, specifier)));
+            return Some(Err(self.refuse_as(label, Some(importer), specifier, Some(&file))));
         }
         if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
             return Some(Err(self.refused_file_as(label, specifier, refusal)));
@@ -549,7 +604,7 @@ impl OneEntryPlugin {
             return Err(self.record_error(format!("{name}\0{specifier}"), crate::packages_module::missing(&self.app, request)));
         };
         if self.is_server_file(resolved.id.as_str()) {
-            return Err(self.refuse_as(name, specifier));
+            return Err(self.refuse_as(name, Some(importer), specifier, Some(resolved.id.as_str())));
         }
         let checked = {
             let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -728,7 +783,7 @@ impl Plugin for OneEntryPlugin {
         }
         // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
         if args.specifier == SERVER_MODULE {
-            return Err(self.refuse(importer, args.specifier));
+            return Err(self.refuse(importer, args.specifier, None));
         }
         // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
         if let Some(label) = crate::sources::virtual_importer(importer) {
@@ -829,7 +884,9 @@ impl Plugin for OneEntryPlugin {
                 .map_err(|refusal| self.refused_file(importer, args.specifier, refusal))?;
         }
         match resolution {
-            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => {
+                Err(self.refuse(importer, args.specifier, Some(resolved.id.as_str())))
+            }
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
                 let id = self.checked_file(importer, one_copy.as_deref(), args.specifier, resolved.id.as_str(), client)?;
                 Ok(Some(with_facts(&resolved, if url_form { format!("{}?url", split_query(&id).0) } else { id })))
@@ -877,7 +934,7 @@ impl Plugin for OneEntryPlugin {
         }
         // The second line of the guard: a server file is never loaded, whatever path led to it.
         if self.is_server_file(args.id) {
-            return Err(self.refuse_as(NO_IMPORTER.to_string(), &self.load_name(args.id)));
+            return Err(self.refuse_as(NO_IMPORTER.to_string(), None, &self.load_name(args.id), None));
         }
         let found = {
             let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1490,7 +1547,7 @@ pub(crate) struct PluginState {
     pub(crate) css_files: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) css_order: Arc<Mutex<Vec<String>>>,
     pub(crate) unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
-    pub(crate) refused: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) refused: Arc<Mutex<Vec<Refused>>>,
     pub(crate) unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     pub(crate) env_report: Arc<Mutex<EnvReport>>,
     pub(crate) routes: Arc<Mutex<RouteState>>,
@@ -1525,8 +1582,8 @@ impl PluginState {
     pub(crate) fn take_error(&self) -> Option<BuildError> {
         let mut refused = std::mem::take(&mut *self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         refused.sort();
-        if let Some((importer, import)) = refused.into_iter().next() {
-            return Some(BuildError::ServerCodeImported { importer, import });
+        if let Some((importer, import, chain)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import, chain });
         }
         let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         unsupported.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2124,6 +2181,26 @@ fn canonical(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn graph(edges: &[(&str, &str)]) -> Resolutions {
+        let mut resolved = Resolutions::new();
+        for (from, to) in edges {
+            resolved.entry((*from).to_string()).or_default().insert(format!("./{to}"), (*to).to_string());
+        }
+        resolved
+    }
+
+    /// Task 8b, item 3: the chain of a refused import is the shortest one from a module that no import reaches; of two
+    /// chains of one length the importer first in byte order wins; a cycle with no root gives the importer alone.
+    #[test]
+    fn the_import_chain_is_the_shortest_from_a_root() {
+        let chain = |edges: &[(&str, &str)]| import_chain(&graph(edges), "x");
+        assert_eq!(chain(&[("s", "l1"), ("l1", "l2"), ("l2", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
+        assert_eq!(chain(&[("r", "b"), ("b", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
+        assert_eq!(chain(&[("p", "q"), ("q", "p"), ("p", "x")]), ["x"]);
+        assert_eq!(chain(&[("x", "x")]), ["x"]);
+        assert_eq!(chain(&[]), ["x"]);
+    }
 
     /// Final pass (Task 15): the lazy proxy of a route file maps to the file as the table imports it: a file of the
     /// shell, and the `ferrobase:packages/file/…` name of a file of a package outside the app (its source is outside the

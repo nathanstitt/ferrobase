@@ -207,7 +207,7 @@ async fn a_route_file_outside_its_directory_is_refused() {
     let error = web_refused(&app, vec![notes(&app, "server")], "MARKER_SERVER_ONLY").await;
     // The guard of `load` also refuses the file, as the importer "(no importer)"; the importer here is the entry's.
     assert!(
-        matches!(&error, BuildError::ServerCodeImported { importer, import }
+        matches!(&error, BuildError::ServerCodeImported { importer, import, .. }
             if importer == "virtual:one-entry" && import == "packages/notes/server/index.tsx"),
         "{error:?}"
     );
@@ -220,7 +220,7 @@ async fn a_native_route_file_outside_its_directory_is_refused() {
     write(&app.root, "packages/notes/server/index.tsx", "export default function S() { return 'MARKER_SERVER_ONLY' }\n");
     let error = native_refused(&app.root, vec![notes(&app.root, "server")], "MARKER_SERVER_ONLY").await;
     assert!(
-        matches!(&error, BuildError::ServerCodeImported { importer, import }
+        matches!(&error, BuildError::ServerCodeImported { importer, import, .. }
             if importer == "virtual:one-entry-native" && import == "packages/notes/server/index.tsx"),
         "{error:?}"
     );

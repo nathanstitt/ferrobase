@@ -467,12 +467,16 @@ pub enum BuildError {
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
     /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
-    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
+    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}", chain_text(chain))]
     ServerCodeImported {
         /// The importing file, relative to the app.
         importer: String,
         /// The import as written.
         import: String,
+        /// The import chain: from the route or client file at the start of the graph to the importer, then the server
+        /// file or `ferrobase:server`, each as an error names it. Empty when the importer is no module of the graph (the
+        /// entry, or the `load` hook, which knows no importer).
+        chain: Vec<String>,
     },
     /// App code reads `process.env` or `import.meta.env` as a whole object, which the web build cannot define safely.
     #[error(
@@ -1137,6 +1141,11 @@ impl BuildError {
     }
 }
 
+/// The words of the message of `BuildError::ServerCodeImported` for its import chain: none for an empty chain.
+fn chain_text(chain: &[String]) -> String {
+    if chain.is_empty() { String::new() } else { format!("; import chain: {}", chain.join(" > ")) }
+}
+
 /// The words of the message of `BuildError::PackageExportMissing` for a missing member.
 fn member_words(member: Option<&str>) -> String {
     member.map_or_else(String::new, |member| format!(" with a member {member}"))
@@ -1278,7 +1287,7 @@ mod tests {
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
-            BuildError::ServerCodeImported { importer: text(), import: text() },
+            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },
             BuildError::Tsconfig { file: text(), reason: text() },
