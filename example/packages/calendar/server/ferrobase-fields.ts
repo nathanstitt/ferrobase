@@ -4,10 +4,11 @@ import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
     app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
+    audit: fieldRefs('audit', ['id', 'at', 'op', 'collection', 'record', 'parent', 'actor_kind', 'actor']),
     'calendar/calendars': fieldRefs('calendar/calendars', ['id', 'owner', 'name', 'description', 'color', 'timezone', 'sort', 'deleted_at']),
     'calendar/events': fieldRefs('calendar/events', ['id', 'calendar', 'ics', 'ics_mark', 'dav_name', 'ical_uid', 'kind', 'title', 'description', 'location', 'start', 'ends', 'all_day', 'timezone', 'recurrence', 'recurrence_end', 'status', 'due', 'busy_status', 'organizer_email', 'updated', 'deleted_at']),
     'calendar/members': fieldRefs('calendar/members', ['id', 'calendar', 'user', 'role', 'color']),
     group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
     user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
 } as unknown as { readonly [A in Address]: Fields<A> }

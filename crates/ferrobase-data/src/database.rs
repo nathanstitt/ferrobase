@@ -45,8 +45,8 @@ use crate::{
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
     session::{
-        DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply,
-        TxRequest, Written, write_error,
+        DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin,
+        TxReply, TxRequest, Written, write_error,
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
@@ -164,6 +164,9 @@ pub struct Commit {
     pub changes: Vec<Change>,
     /// Where the write of the commit came from: its request, its caller and the depth of its hook chain.
     pub origin: Origin,
+    /// How the write or the explicit transaction at depth 0 of the commit ran: the `authority` of its `after` hooks.
+    /// `Full` for a raw statement and a system write, which run no rule.
+    pub authority: HookAuthority,
     /// The generation of the server code whose session served the write (`HookSession::generation`); `None` for a
     /// write with no session. The `after` hooks of the commit are those of this generation (the ruling after review 6
     /// of 3a).
@@ -2287,6 +2290,7 @@ pub(crate) fn apply(
     let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
     // The time of this op's hooks and guards: the record limit covers their CPU time together.
     let mut time = OpTime::default();
+    let hook_authority = HookAuthority::of(authority);
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
@@ -2300,7 +2304,9 @@ pub(crate) fn apply(
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = match session.as_deref_mut() {
-                Some(session) => run_before_hooks(w, session, place, &mut time, &collection, Operation::Create, row, None)?,
+                Some(session) => {
+                    run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Create, row, None)?
+                }
                 None => row,
             };
             normalize(spec, &mut row);
@@ -2335,7 +2341,9 @@ pub(crate) fn apply(
             authorize_update(w.conn, w.schema, &collection, spec, authority, &id, &old, &set, &new)?;
             check_types(&collection, spec, &set, false)?;
             let mut new = match session.as_deref_mut() {
-                Some(session) => run_before_hooks(w, session, place, &mut time, &collection, Operation::Update, new, Some(&old))?,
+                Some(session) => {
+                    run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Update, new, Some(&old))?
+                }
                 None => new,
             };
             normalize(spec, &mut new);
@@ -2363,7 +2371,7 @@ pub(crate) fn apply(
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
             authorize_delete(w.conn, w.schema, &collection, spec, authority, &old)?;
             if let Some(session) = session {
-                run_before_hooks(w, session, place, &mut time, &collection, Operation::Delete, old, None)?;
+                run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Delete, old, None)?;
             }
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
@@ -2441,12 +2449,13 @@ fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>, time: &mut OpTime) -> Dea
 
 /// Runs the `before` hooks of `collection` and `operation`, in registration order: each gets the record as the
 /// hook before it left it. A create or update hook answers the record; a delete hook answers `Done`. The first
-/// error stops the rest. Returns the record as the last hook left it.
+/// error stops the rest. Returns the record as the last hook left it. `authority` is how the op runs, which each hook
+/// gets in its context.
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the hook call; a struct would only rename them")]
 fn run_before_hooks(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
-    place: &Place<'_>,
+    (place, authority): (&Place<'_>, HookAuthority),
     time: &mut OpTime,
     collection: &CollectionName,
     operation: Operation,
@@ -2463,6 +2472,7 @@ fn run_before_hooks(
             operation: Some(operation),
             input,
             origin: place.origin.clone(),
+            authority,
         };
         let deadline = op_deadline(w, place, time);
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
@@ -2503,6 +2513,8 @@ fn run_guards(
             operation: Some(operation),
             input,
             origin: place.origin.clone(),
+            // A guard runs only for a user's op.
+            authority: HookAuthority::User,
         };
         let deadline = op_deadline(w, place, time);
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
@@ -2637,8 +2649,14 @@ fn late_change(origin: &Origin, late: &CollectionName, by: &CollectionName) -> W
 /// late for an earlier hook of the same collection, which had its turn and would miss them.
 ///
 /// With no session or no `beforeCommit` hook it does nothing. The walk itself reads only the capture: it runs no
-/// statement.
-pub(crate) fn run_before_commit(w: &mut Writing<'_, '_>, session: Option<&mut dyn HookSession>, origin: &Origin) -> Result<(), WriteError> {
+/// statement. `authority` is that of the write or the explicit transaction at depth 0 that began the transaction: one
+/// value for each transaction, which each hook gets in its context.
+pub(crate) fn run_before_commit(
+    w: &mut Writing<'_, '_>,
+    session: Option<&mut dyn HookSession>,
+    origin: &Origin,
+    authority: HookAuthority,
+) -> Result<(), WriteError> {
     let Some(session) = session else { return Ok(()) };
     if session.table().before_commit.is_empty() {
         return Ok(());
@@ -2661,6 +2679,7 @@ pub(crate) fn run_before_commit(w: &mut Writing<'_, '_>, session: Option<&mut dy
                 operation: None,
                 input: HookInput::BeforeCommit { changes },
                 origin: origin.clone(),
+                authority,
             };
             let (reply, cpu) = call_hook(w, session, call, deadline, &place)?;
             let total = used.entry(collection.clone()).or_default();
@@ -2932,7 +2951,7 @@ fn write_batch(
             Some(session) => Some(&mut **session),
             None => None,
         };
-        failure = run_before_commit(&mut w, current, origin).err();
+        failure = run_before_commit(&mut w, current, origin, HookAuthority::of(authority)).err();
     }
     let Writing { batch, .. } = w;
     // After the `beforeCommit` hooks, so that their time counts.
@@ -4458,11 +4477,11 @@ fn publish(
     schema: &Schema,
     (on_commit, commit_wake): (&(dyn Fn(Arc<Commit>) + Send), &tokio::sync::watch::Sender<u64>),
     (seq, generation): (u64, Option<u64>),
-    origin: &Origin,
+    (origin, authority): (&Origin, HookAuthority),
 ) {
     let raw = capture.take();
     let changes = to_changes(raw, schema, feed.tables, feed.columns);
-    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), generation });
+    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), authority, generation });
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
@@ -4719,7 +4738,8 @@ fn writer_loop(
                     Ok((Applied::Committed(seq), records)) => {
                         // The session lives until the listeners have the commit: its generation is still held when
                         // the `after` hooks of the commit are queued.
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        let commit_of = (&origin, HookAuthority::of(&authority));
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok(Written { seq, records })
@@ -4861,7 +4881,7 @@ fn writer_loop(
                 let _ = reply.send(answer);
             }
             WriterCommand::Transaction(command) => {
-                let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
+                let TransactionCommand { origin, authority, mut session, requests, begun, ended, span } = *command;
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
@@ -4879,7 +4899,7 @@ fn writer_loop(
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
-                let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
+                let open = Open { origin: &origin, authority, session: session.as_mut(), requests, begun, ended, at: now };
                 let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
                 let generation = session.generation();
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
@@ -4891,7 +4911,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), (&origin, authority));
                         published = seq;
                         wal.after_commit();
                         drop(session);
@@ -4944,7 +4964,9 @@ fn writer_loop(
                 }
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
+                        // Raw SQL needs full authority (spec section 6.5).
+                        let commit_of = (&command.origin, HookAuthority::Full);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok((Some(seq), rows))
@@ -5083,7 +5105,8 @@ fn writer_loop(
                 let answer = match ran {
                     Ok(Ok((seq, committed))) => {
                         if committed {
-                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &plain_origin(None));
+                            let commit_of = (&plain_origin(None), HookAuthority::Full);
+                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                             published = seq;
                             wal.after_commit();
                             Ok(seq)

@@ -424,6 +424,7 @@ fn the_codes_of_the_server_module_are_in_the_readme() {
         "server_optional_require",
         "server_install_script",
         "server_cross_package_import",
+        "package_import_not_pure",
         "server_import_outside_package",
         "server_dir_removed",
     ];

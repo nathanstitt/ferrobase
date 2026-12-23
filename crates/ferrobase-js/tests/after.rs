@@ -150,11 +150,11 @@ impl Server {
     /// A client write of `user`, as the sync server makes it: the session, the guards, then the write.
     fn write(&self, user: &User, ops: Vec<Op>) -> Result<Written, WriteError> {
         let mut session = self.pool.session(&ops).map_err(|_| WriteError::Busy)?;
+        let origin = Origin::client("after-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None; ops.len()];
-            self.pool.guard(session.as_mut(), user, "after-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), user, &origin, &ops, &old)?;
         }
-        let origin = Origin::new("after-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
     }
 

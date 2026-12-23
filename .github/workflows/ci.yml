@@ -592,6 +592,16 @@ jobs:
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            # The server code of `notes` with only the schemas that it can address (its test files run in Node and are
+            # left out; the app's project checks them).
+            - run: pnpm exec tsc --noEmit -p packages/notes/server
+              working-directory: example
+            # `drive` is its own project, and so is its server code: each reads the paths of its peer `notes` from
+            # `packages/drive/tsconfig.ferrobase.json` (spec 14.4.6). The projects of `types_command`'s tsc tests.
+            - run: pnpm exec tsc --noEmit -p packages/drive
+              working-directory: example
+            - run: pnpm exec tsc --noEmit -p packages/drive/server
+              working-directory: example
             # The native file of the updates module (client/src/updates.native.ts) against One's and React Native's
             # types: the client has no `one`, so its own tsc leaves the file out.
             - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
@@ -602,9 +612,11 @@ jobs:
             - run: pnpm exec tsc --noEmit
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The generated files of each package of the example app are current: `ferrobase types` writes nothing that
-            # changes them. The env files of `drive` and `calendar` also hold the registry types of their peer `dav`.
+            # changes them. The env files of `drive` and `calendar` also hold the registry types of their peer `dav`; the
+            # `tsconfig.ferrobase.json` of `drive` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the
+            # list that the vite plugin reads.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/calendar/server
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/calendar/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit

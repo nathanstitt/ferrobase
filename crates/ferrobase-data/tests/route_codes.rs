@@ -269,7 +269,7 @@ fn raw_sql_cannot_read_route_codes() {
     assert_eq!(fx.ids(), before, "nothing changed");
     assert_eq!(fx.stored("app", "code-1").unwrap().2, mac(1).to_vec());
     // In a transaction too, and the transaction stays usable.
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for text in statements {
         let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new(), scope: None }) else {
             panic!("{text} is not refused in a transaction")

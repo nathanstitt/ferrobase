@@ -569,7 +569,7 @@ async fn a_storage_failure_of_a_feed_query_closes_the_connection() {
     let on_commit = server.hub.on_commit();
     let change = Change { collection: CollectionName::parse(MEMBERS).unwrap(), old: OldRow::Absent, new: Some(row), by_record: true };
     let origin = ferrobase_data::Origin::new(String::new(), None);
-    on_commit(Arc::new(Commit { seq, changes: vec![change], origin, generation: None }));
+    on_commit(Arc::new(Commit { seq, changes: vec![change], origin, authority: ferrobase_data::HookAuthority::Full, generation: None }));
     assert_eq!(client.read_until_closed().await, 0, "no frame of the commit, no error frame");
     assert_eq!(server.hub.connection_count(), 0);
 }

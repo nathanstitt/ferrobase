@@ -114,9 +114,9 @@ pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, Seat
 pub use seat::{SeatHook, SeatScript};
 pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
-    Busy, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession, HookTable,
-    JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer, Written,
-    write_error,
+    Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
+    HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
+    WriteSource, Written, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

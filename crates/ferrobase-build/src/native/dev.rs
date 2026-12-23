@@ -35,7 +35,7 @@ use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
-    forget_deleted, joined, lock, page_change, sort_warning, with_delivery,
+    forget_deleted, forget_deleted_edges, joined, lock, page_change, sort_warning, with_delivery,
 };
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
@@ -507,13 +507,14 @@ impl Core {
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         let entry = match plain {
-            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client)?,
+            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client, options.watch.package_imports())?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
                 let code = format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()));
                 // The packages of the watch still own their files: the guards name them as a build does.
-                NativeEntry { code, owners: crate::client_packages::ClientOwners::new(&app, &client)?, ..NativeEntry::default() }
+                let owners = crate::client_packages::ClientOwners::new(&app, &client, options.watch.package_imports())?;
+                NativeEntry { code, owners, ..NativeEntry::default() }
             }
         };
         let entry_code = Arc::new(Mutex::new(entry));
@@ -635,6 +636,8 @@ impl Core {
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some())
             || self.deletes_a_watched_file(changes).await;
+        // As `DevWeb::change`: the old imports of a deleted module leave the map of the import chain.
+        forget_deleted_edges(&self.findings.resolved, changes);
         self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
@@ -761,7 +764,13 @@ impl Core {
         let entry = if self.plain {
             None
         } else {
-            Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
+            Some(NativeEntry::of(
+                &self.app,
+                &scan,
+                NativeMode::Dev { fast_refresh: self.refresh_code },
+                &client,
+                self.watch.package_imports(),
+            )?)
         };
         let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;
@@ -1015,8 +1024,11 @@ impl Core {
             })
             .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
             .collect();
-        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
+        let app_fails = !explained.unexplained.is_empty()
+            || !explained.peer_missing.is_empty()
+            || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
         if app_fails {
+            errors.extend(explained.peer_missing);
             errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             errors.extend(explained.unexplained);
             errors.extend(library_shims);
@@ -1042,7 +1054,7 @@ impl Core {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.findings.resolved };
-        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, owners.imports(), &mut lock(&self.exports))
     }
 
     /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files

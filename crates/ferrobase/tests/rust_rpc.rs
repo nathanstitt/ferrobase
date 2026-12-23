@@ -90,7 +90,14 @@ impl ServerCode for TestCode {
         Ok(Some(Box::new(TestSession { table, hold: self.hold.clone() })))
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        _origin: &ferrobase_data::Origin,
+        ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
         for op in ops {
             if let Op::Insert { row, .. } = op
                 && row.get("title") == Some(&RowValue::Text(GUARDED.into()))

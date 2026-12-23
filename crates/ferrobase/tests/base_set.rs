@@ -280,3 +280,165 @@ async fn a_schema_names_a_collection_of_a_peer_only_when_the_peer_is_required() 
     let required = crm_app(&crm_manifest(", notes: '^1.0'", ""));
     assert_eq!(names_of(required.path()).await, ["dav", "calendar", "notes", "crm", "drive"]);
 }
+
+/// An app with the local packages `notes` and `extra`, and the npm package `cal` of the base set in
+/// `node_modules/@t/cal` (its `package.json` is `cal_json`).
+fn imports_app(cal_json: &serde_json::Value) -> tempfile::TempDir {
+    let app = ferrobase_testlog::private_tempdir();
+    write_manifest(app.path(), "notes", &[]);
+    write_manifest(app.path(), "extra", &[("notes", "^1.0")]);
+    let cal = app.path().join("node_modules/@t/cal");
+    std::fs::create_dir_all(&cal).unwrap();
+    std::fs::write(
+        cal.join("manifest.ts"),
+        "export default { name: 'cal', version: '1.0.0', description: 'Test package cal', peerVersions: { ferrobase: '*' } }\n",
+    )
+    .unwrap();
+    std::fs::write(cal.join("package.json"), cal_json.to_string()).unwrap();
+    std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@t/cal"]}}"#).unwrap();
+    app
+}
+
+fn cal_json(exports: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "name": "@t/cal", "exports": exports })
+}
+
+fn write_package_json(app: &Path, package: &str, json: &serde_json::Value) {
+    std::fs::write(app.join("packages").join(package).join("package.json"), json.to_string()).unwrap();
+}
+
+/// The one `ManifestError` of the failed load of `app`.
+async fn load_failure(app: &Path) -> ManifestError {
+    let error = App::load(app, &[], rust()).await.err().unwrap_or_else(|| panic!("the app loaded"));
+    if let Some(failed) = error.downcast_ref::<PackageLoadFailed>() {
+        assert_eq!(failed.0.len(), 1, "{error:#}");
+        return failed.0[0].clone();
+    }
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ManifestError>())
+        .cloned()
+        .unwrap_or_else(|| panic!("no ManifestError in {error:#}"))
+}
+
+/// Rulings 1 and 5 of plan package-imports: the map has the npm name and the `exports` of each package, from its
+/// `package.json`; a package with none has no name and no entries.
+#[tokio::test]
+async fn the_map_has_the_npm_name_and_exports_of_each_package() {
+    let app = imports_app(&cal_json(&serde_json::json!({ "./api": "./lib/api.ts" })));
+    write_package_json(app.path(), "notes", &serde_json::json!({ "name": "@t/notes", "exports": { "./ui/*": "./ui/*.tsx" } }));
+    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    let imports = loaded.package_imports();
+    let found: std::collections::BTreeSet<(String, Option<String>, usize)> =
+        imports.packages().iter().map(|package| (package.name.clone(), package.npm.clone(), package.exports.entries.len())).collect();
+    let expected: std::collections::BTreeSet<(String, Option<String>, usize)> = [
+        ("notes".to_string(), Some("@t/notes".to_string()), 1),
+        ("extra".to_string(), None, 0),
+        ("cal".to_string(), Some("@t/cal".to_string()), 1),
+    ]
+    .into();
+    assert_eq!(found, expected);
+    let notes = imports.packages().iter().find(|package| package.name == "notes").unwrap();
+    assert_eq!(notes.exports.entries, [("./ui/*".to_string(), vec!["./ui/*.tsx".to_string()])]);
+    assert_eq!(notes.dir, app.path().join("packages/notes").canonicalize().unwrap());
+    let extra = imports.packages().iter().find(|package| package.name == "extra").unwrap();
+    assert_eq!(extra.required_peers, ["notes"]);
+}
+
+/// Ruling 1 of plan package-imports: a bad `exports` map of a local or an npm package stops the load, naming the file.
+#[tokio::test]
+async fn a_bad_exports_map_stops_the_load() {
+    let bad = serde_json::json!({ "./a": "../x" });
+    let app = imports_app(&cal_json(&serde_json::json!({ "./api": "./lib/api.ts" })));
+    write_package_json(app.path(), "notes", &serde_json::json!({ "name": "@t/notes", "exports": bad }));
+    let failure = load_failure(app.path()).await;
+    assert_eq!(
+        (failure.code, failure.file.as_str(), failure.field.as_str()),
+        ("package_exports", "packages/notes/package.json", "exports[\"./a\"]"),
+        "{failure}"
+    );
+
+    let npm = imports_app(&cal_json(&bad));
+    let failure = load_failure(npm.path()).await;
+    assert_eq!((failure.code, failure.file.as_str()), ("package_exports", "node_modules/@t/cal/package.json"), "{failure}");
+
+    // A name that is not an npm name is the code of the npm name.
+    let named = imports_app(&cal_json(&serde_json::json!({})));
+    write_package_json(named.path(), "notes", &serde_json::json!({ "name": "Not A Name" }));
+    let failure = load_failure(named.path()).await;
+    assert_eq!((failure.code, failure.file.as_str()), ("npm_name", "packages/notes/package.json"), "{failure}");
+}
+
+/// Spec 14.4.2: two local packages with one npm name stop the load.
+#[tokio::test]
+async fn two_local_packages_with_one_npm_name_stop_the_load() {
+    let app = imports_app(&cal_json(&serde_json::json!({})));
+    write_package_json(app.path(), "notes", &serde_json::json!({ "name": "@t/notes" }));
+    write_package_json(app.path(), "extra", &serde_json::json!({ "name": "@t/notes" }));
+    let message = error_of(app.path()).await;
+    assert!(message.contains("package_npm_name_taken") && message.contains("@t/notes"), "{message}");
+    assert!(message.contains("the package notes") && message.contains("the package extra"), "{message}");
+    // The code is typed: `build --json` finds it by a downcast, not in the text.
+    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let typed = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ferrobase_build::BuildError>())
+        .unwrap_or_else(|| panic!("no BuildError in {error:#}"));
+    assert_eq!(typed.code(), "package_npm_name_taken");
+
+    // The twin: one name each.
+    write_package_json(app.path(), "extra", &serde_json::json!({ "name": "@t/extra" }));
+    assert_eq!(names_of(app.path()).await.len(), 3);
+}
+
+/// Ruling 9 of plan package-imports: `ferrobase.optionalPackages` is a map of package names to npm names.
+#[tokio::test]
+async fn optional_packages_must_be_a_map_of_npm_names() {
+    let app = imports_app(&cal_json(&serde_json::json!({})));
+    for value in [serde_json::json!(["cal"]), serde_json::json!({ "cal": "Not A Name" }), serde_json::json!({ "Cal!": "@t/cal" })] {
+        let json = serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": value } });
+        std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+        let failure = load_failure(app.path()).await;
+        assert_eq!((failure.code, failure.file.as_str()), ("app_optional_packages", "package.json"), "{value}: {failure}");
+    }
+
+    // The twin: a map of package names to npm names.
+    let json = serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": { "cal": "@t/cal", "gone": "@t/gone" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    let expected: std::collections::BTreeMap<String, String> =
+        [("cal".to_string(), "@t/cal".to_string()), ("gone".to_string(), "@t/gone".to_string())].into();
+    assert_eq!(loaded.package_imports().shell_optional(), &expected);
+}
+
+/// Final review I2: two entries of `ferrobase.optionalPackages` with one npm name are `app_optional_packages`, and the
+/// message names both keys: the build would take the first and `ferrobase types` the last.
+#[tokio::test]
+async fn two_optional_packages_with_one_npm_name_are_refused() {
+    let app = imports_app(&cal_json(&serde_json::json!({})));
+    let json =
+        serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": { "gone": "@t/gone", "gone2": "@t/gone" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let failure = load_failure(app.path()).await;
+    assert_eq!((failure.code, failure.file.as_str()), ("app_optional_packages", "package.json"), "{failure}");
+    for text in ["\"gone\"", "\"gone2\"", "@t/gone"] {
+        assert!(failure.message.contains(text), "{text} is not in {}", failure.message);
+    }
+
+    // The twin: one npm name each.
+    let json =
+        serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": { "gone": "@t/gone", "gone2": "@t/gone2" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    assert_eq!(loaded.package_imports().shell_optional().len(), 2);
+}
+
+/// Ruling 20 of plan package-imports: with no `ferrobase.optionalPackages` the load passes and the map is empty.
+#[tokio::test]
+async fn no_optional_packages_is_an_empty_map() {
+    let app = ferrobase_testlog::private_tempdir();
+    write_manifest(app.path(), "notes", &[]);
+    std::fs::write(app.path().join("package.json"), r#"{"name": "app"}"#).unwrap();
+    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    assert!(loaded.package_imports().shell_optional().is_empty());
+}

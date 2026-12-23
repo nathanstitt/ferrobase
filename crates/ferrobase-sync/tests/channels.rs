@@ -1245,7 +1245,7 @@ impl ferrobase_data::ServerCode for HeldGuard {
         &self,
         _session: &mut dyn ferrobase_data::HookSession,
         _user: &ferrobase_data::User,
-        _id: &str,
+        _origin: &ferrobase_data::Origin,
         _ops: &[ferrobase_data::Op],
         _old: &[Option<ferrobase_data::Row>],
     ) -> Result<(), ferrobase_data::WriteError> {

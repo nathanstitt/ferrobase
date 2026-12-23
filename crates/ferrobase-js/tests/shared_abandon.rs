@@ -79,9 +79,86 @@ const RELOAD: &str = "a_native_loop_in_the_reload_of_a_write_runtime_abandons_it
 /// backstop of the load and the grace of the watchdog, and wakes it.
 #[test]
 fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
+    let row = abandoned_row();
+    if in_child(RELOAD) {
+        let stuck = StuckReload::start(row);
+        stuck.past_due();
+        support::wait_for(&stuck.pool, |counts| counts.abandoned == 1);
+        println!("abandoned {}", stuck.pool.counts().abandoned);
+        stuck.finish();
+        return;
+    }
+    let child = run_child(support::CHILD_CASE, module_path!(), RELOAD);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in ["hook out of memory", "abandoned 1", "next lease done"] {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}
+
+const COUNTED: &str = "the_count_of_an_abandoned_write_thread_is_a_change_of_the_pool";
+
+/// The CI hang of the reload case: the watchdog takes the stuck write thread out of its slot, and that take-out wakes
+/// each wait for the counts (`Changes::bump`); the count of the abandoned thread came after it with no wake. A wait
+/// that woke at the take-out and read the count before it then waited for a change that never came, to its guard.
+///
+/// The watchdog stops after the take-out and after the count (`Pool::pause_watchdog_for_tests`); the test reads the
+/// count of the changes of the pool at each stop. The count of the abandoned thread must move it.
+#[test]
+fn the_count_of_an_abandoned_write_thread_is_a_change_of_the_pool() {
+    let row = abandoned_row();
+    if in_child(COUNTED) {
+        let stuck = StuckReload::start(row);
+        let pauses = stuck.pool.pause_watchdog_for_tests();
+        stuck.past_due();
+        pauses.reached("taken out");
+        let (taken, before) = (stuck.pool.counts().abandoned, stuck.pool.changes_for_tests());
+        println!("abandoned {taken} at the take-out");
+        pauses.go();
+        pauses.reached("counted");
+        let (counted, after) = (stuck.pool.counts().abandoned, stuck.pool.changes_for_tests());
+        println!("abandoned {counted} at the count");
+        if after > before {
+            println!("the count is a change");
+        } else {
+            println!("the count came with no change: {before} changes at the take-out, {after} at the count");
+        }
+        pauses.go();
+        drop(pauses);
+        support::wait_for(&stuck.pool, |counts| counts.abandoned == 1);
+        stuck.finish();
+        return;
+    }
+    let child = run_child(support::CHILD_CASE, module_path!(), COUNTED);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in
+        ["hook out of memory", "abandoned 0 at the take-out", "abandoned 1 at the count", "the count is a change", "next lease done"]
+    {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}
+
+/// The row of the table of native loops that the watchdog abandons.
+fn abandoned_row() -> &'static str {
     let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
     let Some(row) = row else { panic!("the table of native loops has no abandoned row") };
-    if in_child(RELOAD) {
+    row
+}
+
+/// A pool of one write runtime on a held timer whose reload runs a native loop (see
+/// `a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread`), and the lease whose hook made it again.
+struct StuckReload {
+    pool: std::sync::Arc<ferrobase_js::Pool>,
+    timer: std::sync::Arc<support::TestTimer>,
+    lease: ferrobase_js::Lease,
+    load_limit: Duration,
+}
+
+impl StuckReload {
+    /// Runs the hook that reaches the memory limit, and waits for the start of the limits of the reload: the end of
+    /// the load is set. Prints "hook out of memory".
+    fn start(row: &str) -> StuckReload {
         let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
         let load_limit = Duration::from_millis(100);
         let settings = PoolSettings {
@@ -104,12 +181,20 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         if filled == Err(ferrobase_data::HookError::OutOfMemory) {
             println!("hook out of memory");
         }
-        pool.wait_for_write_reloads_for_tests(0, 1);
+        support::wait_for_write_reloads(&pool, 0, 1);
+        StuckReload { pool, timer, lease, load_limit }
+    }
+
+    /// Moves the timer past the end of the load and the grace of the watchdog, and wakes the watchdog.
+    fn past_due(&self) {
         // The end that the watchdog reads is the wall backstop of the load: two times the load limit.
-        timer.advance(2 * load_limit + ferrobase_js::THREAD_GRACE);
-        pool.wake_limits_for_tests();
-        support::wait_for(&pool, |counts| counts.abandoned == 1);
-        println!("abandoned {}", pool.counts().abandoned);
+        self.timer.advance(2 * self.load_limit + ferrobase_js::THREAD_GRACE);
+        self.pool.wake_limits_for_tests();
+    }
+
+    /// After the abandonment: the next lease gets a new thread, whose hook is done. Prints "next lease done".
+    fn finish(self) {
+        let StuckReload { pool, lease, .. } = self;
         pool.set_flag_for_tests("reload-native-loop", false);
         drop(lease);
         let mut next = pool.lease().unwrap_or_else(|_| panic!("no write runtime after the abandonment"));
@@ -117,12 +202,5 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         if next.call_until(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
             println!("next lease done");
         }
-        return;
-    }
-    let child = run_child(support::CHILD_CASE, module_path!(), RELOAD);
-    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
-    assert!(child.status.success(), "{report}");
-    for line in ["hook out of memory", "abandoned 1", "next lease done"] {
-        assert!(child.printed(line), "no line {line:?}: {report}");
     }
 }

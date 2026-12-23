@@ -45,8 +45,9 @@ fn notes_status(status: &Value) -> &Value {
     packages.iter().find(|entry| entry["package"] == "notes").unwrap_or_else(|| panic!("no notes: {status}"))
 }
 
-/// Reverses each migration of `drive`. `drive` requires `notes` (it gives an entry to the slot `notes.cards`), so a
-/// `down` of `notes` is refused with `package_required_by` while `drive` has applied migrations.
+/// Reverses each migration of `drive` in `data`. `drive` requires `notes` (it gives an entry to the slot `notes.cards`
+/// and imports the emoji normalizer of `notes`), so a `down` of `notes` is refused with `package_required_by` while
+/// `drive` has applied migrations.
 fn reverse_drive(app: &Path, data: &Path) {
     migrate("down", app, &["--data", text(data), "--package", "drive", "--to", "none"]).assert_code(0);
 }

@@ -375,7 +375,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     // An `after` run of the client write: a transaction with the mark of the commit, and a raw statement.
     let after = ferrobase_data::Origin { depth: 1, ..origin(commit.origin.mark.clone()) };
     let (session, _) = scripted::Scripted::boxed(ferrobase_data::HookTable::default(), Vec::new());
-    let tx = db.transaction(after.clone(), session).expect("a transaction");
+    let tx = crate::scripted::full_transaction(&db, after.clone(), session).expect("a transaction");
     let write = ferrobase_data::TxRequest::Write { authority: ferrobase_data::Authority::Full, ops: vec![note("n4")] };
     assert!(matches!(tx.request(write), ferrobase_data::TxReply::Written(_)));
     let ferrobase_data::TxReply::Committed(in_tx) = tx.request(ferrobase_data::TxRequest::Commit { key: None }) else {

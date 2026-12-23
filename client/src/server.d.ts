@@ -209,16 +209,48 @@ declare module 'ferrobase:server' {
     }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.
+    //
+    // `user` is the user who caused the write: the caller of a client write, and the caller of a route or an RPC also
+    // for a write of `ctx.admin.db` and for the writes of its hooks. It is null only for a write that no user caused: a
+    // job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook.
+    // `authority` says how the write ran, so a hook does not read a write of full authority as a write of `user`'s rules.
+    // `authority` `user` does not mean that `user` is set: an op of `db.as(u)` in a job or an `after` hook has the
+    // authority `user` and `user` null. A hook must not assume that `user` is set when `authority` is `user`.
 
-    /** A guard of a `create`: `values` is the record as sent. */
+    /**
+     * How a write ran: `user` when the rules of a user ran for it (a client write, `ctx.db` of a route or an RPC,
+     * `db.as(user)` and `tx.as(user)`), `full` when no rule ran (`db`, `ctx.admin.db`, the `db` of a hook, a job, a seed).
+     * An op of `as(user)` is `user`, and `user` of its context stays the caller, not the user of `as`.
+     */
+    export type HookAuthority = 'user' | 'full'
+
+    /**
+     * Where a write came from: `client` for a batch of a client (the sync write path, and `records/write` of the HTTP
+     * data API with its dry run, which a remote CLI `record write` uses), `server` for a write of server code (a route, an
+     * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
+     * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
+     * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
+     * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
+     * `fieldRules`; `origin` is for a hook that must act differently for a client write.
+     */
+    export type HookOrigin = 'client' | 'server' | 'hook'
+
+    /**
+     * A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`.
+     * `origin` is that of the write of the op.
+     */
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
     /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -226,13 +258,21 @@ declare module 'ferrobase:server' {
     /** A guard of a `delete`: `old` is null when the record does not exist yet. */
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
-    /** A `before` hook of a `create`: it changes `record` in place. `user` is null for a full-authority write. */
+    /**
+     * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
+     * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
+     * write of the hook's own `db` see `hook`.
+     */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -240,12 +280,16 @@ declare module 'ferrobase:server' {
         readonly record: Rec<A>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
     export interface BeforeDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -255,14 +299,31 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>> | null
         readonly old: Readonly<Rec<A>> | null
     }
+    /**
+     * A `beforeCommit` hook. `authority` is the authority of the transaction (of its depth-0 write), not of each record:
+     * one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client
+     * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
+     * `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the
+     * transaction, so it is never `hook`: a record that a `before` hook wrote in a client transaction still shows `client`.
+     */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly db: Tx
     }
+    /**
+     * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
+     * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
+     * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
+     * are a new transaction: their hooks see `server`.
+     */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }
@@ -270,6 +331,8 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }
@@ -277,6 +340,8 @@ declare module 'ferrobase:server' {
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
         readonly db: AdminDb
     }
