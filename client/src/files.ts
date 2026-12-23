@@ -17,9 +17,10 @@
 //   absent (Content-Length is the coded size). For a cross-origin answer the page cannot read Content-Encoding, so the
 //   total can then be smaller than the bytes received.
 // - saveFile with showSaveFilePicker (Chromium) streams the file to the place that the user selects, and a cancel
-//   gives `{ saved: false }`; uri is the name of the new file. Without showSaveFilePicker (Firefox, Safari), saveFile
-//   clicks an `<a download>` of the OPFS file: the browser saves it in its downloads, the page cannot see a cancel, and
-//   uri is the suggested name.
+//   gives `{ saved: false }`; uri is the name of the new file. When the source is missing after the pick, or the copy
+//   fails, the picked file stays as the picker left it (it can be a file of the user that they chose to replace).
+//   Without showSaveFilePicker (Firefox, Safari), saveFile clicks an `<a download>` of the OPFS file: the browser saves
+//   it in its downloads, the page cannot see a cancel, and uri is the suggested name.
 import {
     type DownloadOptions,
     type DownloadResult,
@@ -54,8 +55,6 @@ interface FileHandle {
     getFile(): Promise<File>
     createWritable(): Promise<Writable>
     move?(newName: string): Promise<void>
-    // Chromium only.
-    remove?(): Promise<void>
 }
 
 interface DirHandle {
@@ -307,7 +306,8 @@ async function commitPart(directory: DirHandle, part: FileHandle, partName: stri
         } catch (error) {
             // The File System Standard does not say that move() replaces a file in all browsers. Only when it refused
             // an existing file does the old file go first; between the two steps the name has no file, never a half
-            // file. Each other failure keeps the old file.
+            // file. When the second move() fails, the name is left with no file. Each other failure keeps the old
+            // file.
             if (!there || errorName(error) !== 'InvalidModificationError') throw error
             await directory.removeEntry(fileName)
             await part.move(fileName)
@@ -486,14 +486,9 @@ async function saveWithPicker(
         if (kind === 'SecurityError' || kind === 'NotAllowedError') throw filesError('Unsupported', errorText(error))
         throw filesError('Io', errorText(error))
     }
-    let file: File
-    try {
-        file = await openSource()
-    } catch (error) {
-        // The picker can make an empty file at the selected place, which must not stay as if it were a copy.
-        await handle.remove?.().catch(() => {})
-        throw error
-    }
+    // When the source is missing, or the copy fails, the picked file stays as the picker left it. The user can have
+    // picked an existing file to replace, and a remove would delete it.
+    const file = await openSource()
     let writable: Writable | undefined
     try {
         writable = await handle.createWritable()

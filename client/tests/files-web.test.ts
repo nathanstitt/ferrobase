@@ -416,9 +416,9 @@ describe('downloadToFile on the web', () => {
         const second = downloadToFile({ url: URL_A, fileName: 'other.txt', onProgress: secondProbe.onProgress })
         later.push('2')
         await reached(secondProbe.started, second)
-        const names = [...cache.names()]
-        expect(names).not.toContain(stale2)
-        expect(names).toContain(held)
+        const otherPart = [...cache.names()].find((name) => /^\.other\.txt\.[0-9a-f]{32}\.ferrobase-part$/.test(name))
+        expect(otherPart).toBeDefined()
+        expect(cache.names()).toStrictEqual(new Set([held, otherPart, 'keep.txt']))
         running.end()
         later.end()
         await Promise.all([first, second])
@@ -516,15 +516,17 @@ describe('saveFile on the web', () => {
         ['a missing dir', 'opfs:documents/report.txt'],
     ]
     for (const [label, path] of missing) {
-        it(`${label} gives InvalidPath after the picker, and the picked file is removed`, async () => {
+        it(`${label} gives InvalidPath after the picker, and the picked file stays as the picker left it`, async () => {
             const target = new FakeDirectory('picked', (name, parent) => new FakeMovableFileHandle(name, parent, { left: 1e9 }))
-            const handle = await target.getFileHandle('r.txt', { create: true })
+            // The user picked an existing file to replace: it must not be lost.
+            const handle = target.put('r.txt', 'mine')
             const env = install({ picker: async () => handle })
             await withFile(env)
             expect((await rejection(saveFile({ path, suggestedName: 'r.txt', mimeType: 'text/plain' }))).code).toBe(
                 'InvalidPath'
             )
-            expect(target.names()).toStrictEqual(new Set())
+            expect(target.names()).toStrictEqual(new Set(['r.txt']))
+            expect(target.text('r.txt')).toBe('mine')
         })
     }
 
