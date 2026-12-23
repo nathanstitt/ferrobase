@@ -520,7 +520,7 @@ The master spec says that after an upgrade the server refuses an old client. Par
 
 - The build makes the route tree from the shell's `app/` directory and from the `client.routes` directory of each package, mounted at `/<package>/`. The rules of One's file routes (5a) apply in each directory.
 - A route of the shell under `app/<name>/` where `<name>` is a package name is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
-- A route file of a package can import files of its package, `@ferrobase/client`, npm modules and the published schema of its peers. It cannot import a file of another package (`client_cross_package_import`).
+- A route file of a package can import files of its package, `@ferrobase/client`, npm modules, the published schema of its peers, and the entries of its peers by npm name (section 14.4). It cannot import a file of another package by a relative path, by a link, or by a bare name that resolves through `node_modules` (`client_cross_package_import`).
 
 ### 14.2 The package registry of the client
 
@@ -573,7 +573,7 @@ Ruling 17 is reversed (owner, 2026-12-21). A package can import the published mo
 - An entry that the map of the peer does not give is `package_export_missing`.
 - **Server: pure modules only.** The check is made for each import in a server file, not for the map: a wildcard can cover client-only files, and only a server import of one of them is an error. The import closure of the entry that a server file imports must not reach `ferrobase:server`. Else the build fails with `package_import_not_pure`, which names the path from the entry to the module that imports `ferrobase:server`. So code of A never runs with the instance of A for a call of B, and a server export gives no rights of A to B.
 - A pure module of A that more than one package reaches is in a chunk `chunk-<hash>.js`, which has no package instance. A chunk `<package>_<hash>.js` still holds only modules that one package reaches.
-- The shell (app files outside `packages/`) imports installed packages as today. For `?optional` it uses section 14.4.5.
+- The shell (app files outside `packages/`) imports installed packages as today: no map judges its plain imports. For `?optional` it uses section 14.4.5. A plain import in the shell of a package that `ferrobase.optionalPackages` names is `package_import_optional`, also when the package is installed: the shell imports such a package only with `?optional`.
 
 **14.4.4 The optional import.**
 
@@ -712,6 +712,7 @@ Part 3a says that package code is trusted with the data and bounded in resources
 | Server code cannot read a private table of a Rust package or the tables `_packages`, `_package_ops`, `_package_lock` | The authorizer |
 | A route of package A cannot answer at a path of package B | The router dispatches by the first segment |
 | A JS package cannot declare a top-level path, a registry or a private table | The validator of the manifest and the catalogue |
+| A package imports another package only through an entry of its `exports`, by npm name, and only from a peer (14.4.3); on the server only a pure entry, so code of A never runs with the instance of A for a call of B | The resolve step of each build (`package_not_a_peer`, `package_import_optional`, `package_import_unknown`, `package_export_missing`), the old rules for a relative path or a link (`client_cross_package_import`, `server_cross_package_import`), and the purity check of the server bundle (`package_import_not_pure`) |
 
 - The authorizer of raw SQL knows the package of each statement, because the side request carries the package of its module. A raw statement of package A that names a table of a package that is not its peer fails with `sql_not_a_peer`.
 - Client access is unchanged: the rules of each collection decide, as in 1b.
@@ -1319,3 +1320,42 @@ The plan of client slots (G32) made these decisions. Where one differs from the 
 - Ruling 25: the unit test of `client_dirs_of` (session.rs) guards the dev rule above; the dev test of a Create checks the result that the user sees.
 - The example (Task 7): the slot `notes.cards` with an entry of `drive`, so `drive` requires `notes`.
 - Ruling 26: a test runs the generated `ferrobase:packages` module in QuickJS to check `slot()`, because a built chunk cannot run alone. One e2e test in `e2e/packages.spec.ts` opens the cards page.
+
+The plan of imports between packages (G25, G50) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-package-imports.md`; "ruling n" is a ruling of that plan or of its ledger. Section 14.4 has the rules; the README section "Imports between packages" has the guide.
+
+**The map (14.4.1, 14.4.2)**
+
+- Ruling 1: the map is `exports` of the package's `package.json`. The manifest, the compiled manifest and the stored row do not change. The binary reads the file at each load of a package set: `<dir>/package.json` of a local package, and the file of the canonical directory of an npm package (`node_modules/<npm>` of the base set, or the module tree of an operator package). A bad map stops the load with the `ManifestError` `package_exports`, with the file and the field `exports` or `exports["<key>"]`.
+- Ruling 2: the shape. A string, an array or a conditions object at the top stands for `{".": value}`; a mix of `./` keys and other keys is refused. An array has at most 16 items; a target has at most 4 levels of objects and arrays; a map has at most 256 keys. Of a conditions object, `import` then `default` give targets in that order; `types`, `require` and `node` are ignored; each other condition is refused. At most one `*` in a key and in each target. A `*` target under a key with no `*` is refused, and a key that ends in `/` is refused. A key and the static text of a target have 1 to 255 bytes, no `\`, `?` or `#`, and no empty, `.`, `..`, dot-first or `node_modules` part. A key whose value gives no target (a `null`, or only ignored conditions) publishes nothing, and hides the paths that it matches from a shorter pattern (TinyCld request B, Task 8b).
+- Ruling 3: the match and the file. An exact key first; else the pattern with the longest prefix, then the longest key, then byte order (Node). The substituted path is checked part by part again (at most 1024 bytes), and the canonical file must be inside the canonical package directory; else `package_export_missing`. The first target that resolves wins.
+- Ruling 16: one npm name for two installed packages is the code `package_npm_name_taken` (a `BuildError`, from `PackageImports::new`), not the solver's `package_name_taken`, so no code has two meanings. A shell entry whose package is installed with another npm name, or whose npm name another installed package has, is the same code. `app_optional_packages` and `package_exports` are `ManifestError`s of the binary.
+
+**The shell (14.4.3, 14.4.5)**
+
+- Ruling 9: the shell keeps its plain imports as before (no map). Only its `?optional` imports use the map, through `ferrobase.optionalPackages` (`AppKey::OptionalPackages`). A bad value stops the load with `app_optional_packages`.
+- Ruling 20: `ferrobase.optionalPackages` is optional. No key is an empty map. No build step reads it except the judge of the shell's imports.
+- Review of Task 4 (I2): a plain import of an optional peer, installed or not, is `package_import_optional`, so an absent peer never resolves to a dev dependency of its npm name. In the shell this is true for each package of `optionalPackages` (14.4.3, last bullet).
+- Review of Task 4 (I3): `calendar || …` and `calendar ?? …` are not permitted uses of an optional binding (14.4.4).
+
+**The optional import and the member check (14.4.4)**
+
+- Ruling 11: the member check reads the export list of the entry with the build's own Oxc parse: declarations, `export { … }`, `export { … } from`, `export default`, `export * as n from`, and `export * from '<relative>'` followed inside the package (at most 64 files, cycle-safe). An `export *` from an npm module or another package, CommonJS exports, or a file that does not parse makes the list unknown: not checked.
+- Ruling 18: type-only imports. The client builds drop `import type …` and an import whose names are all `type` in Oxc, before `resolve_id`. The server build keeps `import { type X } from '<s>'` as `import '<s>'`, so the `?optional` step of each build blanks each type-only import of an npm name of the map before the rule. The line count stays. An import with one value name is not type-only.
+
+**The server (14.4.3)**
+
+- Ruling 13: the server `Owners` also holds each map package that is not an input (`input: false`). Only input owners make roots and entries; ownership covers all. A server chunk is `<p>_[hash].js` when it holds a file of `p` and only `p` reaches it; else `chunk-[hash].js`, which has no package instance.
+- Ruling 19: purity is judged for each import in a server file, not for the map. A wildcard can cover a file that imports `ferrobase:server`; only a server file's import of an entry whose closure reaches it is `package_import_not_pure`. A client file's import of such an entry is the client guard's `server_code_imported`.
+- Task 8b (coordinator): each `server_code_imported` refusal names the importing file and the import chain from the start of the graph (`a > b > c`).
+
+**Types and tools (14.4.6)**
+
+- Ruling 14: `ferrobase types` writes `tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` in each local package directory that needs them and at the app root for the shell, and `<app>/ferrobase-installed.json`. Paths are relative to the file. TypeScript replaces `paths` on `extends`, so the file holds the app's own `paths` (rebased), then the peer entries (a peer key replaces an app alias of the same key), then the package's own npm name. A key with only a `types` target gets that target; a key with no target gets a path to `./__ferrobase_not_exported__.ts` (Task 8b). The command reads only the packages of the app; `serve` does not write these files.
+- Review of Task 6 (I1): `ferrobase-installed.json` is scoped by importer: one scope for each package directory and `.` for the shell, each with the npm names that its files may import with `?optional` and their presence. The vite plugin judges an importer by the deepest scope that holds it, as the build judges it by its own manifest.
+- Ruling 15: `@ferrobase/client/vite` exports `ferrobaseOptional(options?: { app?: string })`. `app` defaults to the vite `root`. The plugin reads `ferrobase-installed.json` and fails with "run ferrobase types" without it.
+- Task 8: a package with its own `tsconfig.json` gets a generated `server/tsconfig.json` that extends it, so `tsc -p` of the server code reads the peer entries. An app with one root project must add a package `tsconfig.json` to use peer imports in that package; the example's root project leaves out `packages/drive`. Task 8c: the generated server `tsconfig.json` leaves out `**/*.test.*` and `**/*.spec.*`.
+- Known limits of `tsc` (review of Task 6): `tsc` accepts a plain import of an installed optional peer and a server import of `<npm>/schema`, which the build refuses; the build decides. Under TypeScript 6 and older, a `baseUrl` in the `extends` chain rebases the generated paths.
+
+**Codes**
+
+- Ruling 17: `npm_dependency_is_package` stays; its text names the fix: `<name> is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name`.
