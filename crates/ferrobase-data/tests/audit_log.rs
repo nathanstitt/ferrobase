@@ -415,6 +415,15 @@ fn a_query_out_of_its_limits_is_refused() {
     assert!(read(AuditQuery { kinds: vec!["k".repeat(64)], ..query(5) }).is_ok());
     assert_eq!(code(read(AuditQuery { kinds: vec!["k".into(); 65], ..query(5) })), "audit_query");
     assert_eq!(code(read(AuditQuery { collections: vec![name("demo/nope")], ..query(5) })), "unknown_collection");
+    // At most 4 ops, as in JS; a repeated op counts. 4 repeats give the page of the one op.
+    fx.seed(&model());
+    let ops = |ops: Vec<AuditOp>| AuditQuery { ops, ..query(200) };
+    assert_eq!(code(read(ops(vec![AuditOp::Delete; 5]))), "audit_query");
+    let all_ops = vec![AuditOp::Create, AuditOp::Update, AuditOp::Delete, AuditOp::Event, AuditOp::Create];
+    assert_eq!(code(read(ops(all_ops))), "audit_query");
+    let once = read(ops(vec![AuditOp::Delete])).unwrap();
+    assert!(!once.rows.is_empty());
+    assert_eq!(read(ops(vec![AuditOp::Delete; 4])).unwrap(), once);
 }
 
 /// R6: a manager reads the rows of `m` (records and its events) and the events with no collection, and nothing of `a`,

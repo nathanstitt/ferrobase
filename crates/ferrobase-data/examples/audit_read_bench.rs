@@ -1,11 +1,12 @@
 //! The cost of a page of the read API of the audit log (`Database::audit_log`; design
 //! `docs/specs/2026-12-22-audit-core-design.md`, section 12).
 //!
-//! The database holds 1 000 000 rows of `audit`: 950 000 record rows over 20 collections (`bench/c00` to `bench/c19`;
-//! `c15` to `c19` have the readers `managers`) and 50 000 events (half with no collection, half on a collection), from
-//! 200 actors and the system. One actor (`hot`) and one record (`c00`/`hot`) have 6 000 rows each, so a page 100 exists.
-//! Four rows share each `at`, two share each `_seq`. The rows go in through a plain connection with no authorizer, as
-//! the tests of the read API put them in.
+//! The first database holds 1 000 000 rows of `audit`: 950 000 record rows over 20 collections (`bench/c00` to
+//! `bench/c19`; `c15` to `c19` have the readers `managers`) and 50 000 events (half with no collection, half on a
+//! collection), from 200 actors and the system. One actor (`hot`) and one record (`c00`/`hot`) have 6 000 rows each, so
+//! a page 100 exists. One actor (`rare`) has about 100 rows. Four rows share each `at`, two share each `_seq`. The second
+//! database has the same rows over 128 collections, of which `c64` to `c127` (64) have the readers `managers`: the
+//! widest merges. The rows go in through a plain connection with no authorizer, as the tests of the read API put them in.
 //!
 //! For each filter form it measures page 1 and page 100 (the page after 99 pages, through the cursor of each page), each
 //! `RUNS` times after `WARM` reads. The target is a mean of at most 10 ms for each page.
@@ -20,10 +21,20 @@ use ferrobase_data::{
 const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq"],"unique":false},{"fields":["collection","at","_seq"],"unique":false},{"fields":["actor","at","_seq"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 const ROWS: usize = 1_000_000;
-const COLLECTIONS: usize = 20;
-/// The first collection of the readers `managers`.
-const MANAGED_FROM: usize = 15;
+
+/// The collections of a database of the bench.
+#[derive(Clone, Copy)]
+struct Shape {
+    collections: usize,
+    /// The first collection of the readers `managers`; each one after it has them too.
+    managed_from: usize,
+}
+
+const NARROW: Shape = Shape { collections: 20, managed_from: 15 };
+const WIDE: Shape = Shape { collections: 128, managed_from: 64 };
 const ACTORS: usize = 200;
+/// One row in this many is of the actor `rare`.
+const RARE_EVERY: usize = 9_973;
 /// One row in this many is an event.
 const EVENT_EVERY: usize = 20;
 /// One row in this many is of the actor `hot`, and one in this many of the record `c00`/`hot`.
@@ -39,16 +50,16 @@ fn address(n: usize) -> String {
     format!("bench/c{n:02}")
 }
 
-fn schema() -> Result<Schema, Failure> {
+fn schema(shape: Shape) -> Result<Schema, Failure> {
     let collection =
         r#"{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}"#;
-    let collections: Vec<String> = (0..COLLECTIONS).map(|n| format!(r#""c{n:02}":{collection}"#)).collect();
+    let collections: Vec<String> = (0..shape.collections).map(|n| format!(r#""c{n:02}":{collection}"#)).collect();
     let bench = format!(r#"{{"formatVersion":6,"collections":{{{}}}}}"#, collections.join(","));
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE)?;
     schema.merge(Schema::from_compiled(&PackageName::parse("bench")?, &bench)?)?;
     let mut entries = Vec::new();
-    for n in 0..COLLECTIONS {
-        let readers = if n >= MANAGED_FROM { AuditReaders::Managers } else { AuditReaders::Rule };
+    for n in 0..shape.collections {
+        let readers = if n >= shape.managed_from { AuditReaders::Managers } else { AuditReaders::Rule };
         entries.push((CollectionName::parse(&address(n))?, AuditEntry { fields: vec!["title".into()], parent: None, readers }));
     }
     schema.set_audit(AuditSet::new(entries).with_managers(vec!["admin".into()]));
@@ -78,7 +89,8 @@ fn at_of(n: usize) -> i64 {
     START_AT + i64::try_from(n / 4).unwrap_or(i64::MAX)
 }
 
-fn fill(dir: &std::path::Path) -> Result<(), Failure> {
+fn fill(dir: &std::path::Path, shape: Shape) -> Result<(), Failure> {
+    let collections = shape.collections;
     let conn = ferrobase_data::connection::open(ferrobase_data::database_file(dir))?;
     // The rows of the bench stand for the writes of the core writer, which holds the pass of the audit log.
     conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
@@ -95,11 +107,11 @@ fn fill(dir: &std::path::Path) -> Result<(), Failure> {
             // An event: one in two has no collection, the others go round the collections; the kind goes round apart.
             let nth = n / EVENT_EVERY;
             let collection = if !event {
-                Some(address(n % COLLECTIONS))
+                Some(address(n % collections))
             } else if (nth / KINDS.len()).is_multiple_of(2) {
                 None
             } else {
-                Some(address((nth / KINDS.len() / 2) % COLLECTIONS))
+                Some(address((nth / KINDS.len() / 2) % collections))
             };
             let hot_record = !event && n.is_multiple_of(HOT_EVERY);
             let collection = if hot_record { Some(address(0)) } else { collection };
@@ -108,9 +120,10 @@ fn fill(dir: &std::path::Path) -> Result<(), Failure> {
             } else if hot_record {
                 Some("hot".to_string())
             } else {
-                Some(format!("r{}", (n / COLLECTIONS) % 2_500))
+                Some(format!("r{}", (n / collections) % 2_500))
             };
             let actor = match n % HOT_EVERY {
+                _ if n % RARE_EVERY == 5 => Some("rare".to_string()),
                 1 => Some("hot".to_string()),
                 _ if n % 50 == 3 => None,
                 _ => Some(format!("u{:03}", n % ACTORS)),
@@ -180,7 +193,8 @@ fn at_page(db: &Database, reader: AuditReader, query: &AuditQuery, page: usize) 
     Ok(Some(query))
 }
 
-/// The times of `RUNS` reads of `query`, after `WARM` reads; each read must give a full page, but the last page.
+/// The times of `RUNS` reads of `query`, after `WARM` reads; each read must give a full page, but the last page (which
+/// can be empty: a sparse form can have no row at all, and that read costs the most).
 fn time(db: &Database, reader: AuditReader, query: &AuditQuery) -> Result<Stats, Failure> {
     let limit = usize::try_from(query.limit)?;
     for _ in 0..WARM {
@@ -191,7 +205,7 @@ fn time(db: &Database, reader: AuditReader, query: &AuditQuery) -> Result<Stats,
         let start = Instant::now();
         let page = db.audit_log(reader, query)?;
         times.push(start.elapsed());
-        if page.rows.is_empty() || (page.rows.len() != limit && page.next.is_some()) {
+        if page.rows.len() != limit && page.next.is_some() {
             return Err(format!("a page of {} rows, not {limit}", page.rows.len()).into());
         }
     }
@@ -202,16 +216,47 @@ fn collection(n: usize) -> Result<CollectionName, Failure> {
     Ok(CollectionName::parse(&address(n))?)
 }
 
-fn forms() -> Result<Vec<(&'static str, AuditReader, AuditQuery)>, Failure> {
+fn collections(range: std::ops::Range<usize>) -> Result<Vec<CollectionName>, Failure> {
+    range.map(collection).collect()
+}
+
+type Form = (&'static str, AuditReader, AuditQuery);
+
+/// The forms of the database of 128 collections: the widest merges.
+fn wide_forms() -> Result<Vec<Form>, Failure> {
+    let base = AuditQuery::default();
+    let all = AuditReader::All;
+    let managers = AuditReader::Managers;
+    Ok(vec![
+        ("64 collections", all, AuditQuery { collections: collections(0..64)?, ..base.clone() }),
+        ("64 collections + rare actor", all, AuditQuery { collections: collections(0..64)?, actor: Some("rare".into()), ..base.clone() }),
+        ("64 collections + kinds", all, AuditQuery { collections: collections(0..64)?, kinds: vec!["export".into()], ..base.clone() }),
+        ("managers (64)", managers, base.clone()),
+        ("managers (64) + rare actor", managers, AuditQuery { actor: Some("rare".into()), ..base.clone() }),
+        ("managers (64) + actor", managers, AuditQuery { actor: Some("u010".into()), ..base.clone() }),
+        ("managers (64) + ops", managers, AuditQuery { ops: vec![AuditOp::Delete], ..base.clone() }),
+    ])
+}
+
+/// The forms of the database of 20 collections.
+fn forms() -> Result<Vec<Form>, Failure> {
     let base = AuditQuery::default();
     let all = AuditReader::All;
     let middle = at_of(ROWS / 2);
     Ok(vec![
         ("no filter", all, base.clone()),
         ("actor", all, AuditQuery { actor: Some("hot".into()), ..base.clone() }),
+        ("rare actor", all, AuditQuery { actor: Some("rare".into()), ..base.clone() }),
         ("1 collection", all, AuditQuery { collections: vec![collection(3)?], ..base.clone() }),
-        ("3 collections", all, AuditQuery { collections: vec![collection(1)?, collection(2)?, collection(3)?], ..base.clone() }),
-        ("20 collections", all, AuditQuery { collections: (0..COLLECTIONS).map(collection).collect::<Result<_, _>>()?, ..base.clone() }),
+        ("3 collections", all, AuditQuery { collections: collections(1..4)?, ..base.clone() }),
+        ("16 collections", all, AuditQuery { collections: collections(0..16)?, ..base.clone() }),
+        ("20 collections", all, AuditQuery { collections: collections(0..NARROW.collections)?, ..base.clone() }),
+        ("rare actor + 3 collections", all, AuditQuery { actor: Some("rare".into()), collections: collections(1..4)?, ..base.clone() }),
+        // `hot` (6 000 rows, the densest actor) writes only in the odd collections: the worst case of the actor index,
+        // which reads each row of the actor to find that none is in `c00`.
+        ("dense actor + other coll.", all, AuditQuery { actor: Some("hot".into()), collections: vec![collection(0)?], ..base.clone() }),
+        // `u004` writes only in `c04`: this pair has no row, and the read finds that out.
+        ("actor + other collection", all, AuditQuery { actor: Some("u004".into()), collections: vec![collection(5)?], ..base.clone() }),
         ("record", all, AuditQuery { collections: vec![collection(0)?], record: Some("hot".into()), ..base.clone() }),
         ("actor + collection", all, AuditQuery { actor: Some("u004".into()), collections: vec![collection(4)?], ..base.clone() }),
         ("ops delete", all, AuditQuery { ops: vec![AuditOp::Delete], ..base.clone() }),
@@ -222,38 +267,50 @@ fn forms() -> Result<Vec<(&'static str, AuditReader, AuditQuery)>, Failure> {
         ("managers", AuditReader::Managers, base.clone()),
         ("managers + kinds", AuditReader::Managers, AuditQuery { kinds: vec!["export".into()], ..base.clone() }),
         ("managers + 1 collection", AuditReader::Managers, AuditQuery { collections: vec![collection(16)?], ..base.clone() }),
+        ("managers + rare actor", AuditReader::Managers, AuditQuery { actor: Some("rare".into()), ..base.clone() }),
+        ("managers + actor", AuditReader::Managers, AuditQuery { actor: Some("u010".into()), ..base.clone() }),
     ])
 }
 
-fn main() -> Result<(), Failure> {
+/// Measures each of `forms` on a new database of `shape`; the labels of the forms that miss the target go to `missed`.
+fn measure(shape: Shape, forms: Vec<Form>, missed: &mut Vec<String>) -> Result<(), Failure> {
     let tmp = ferrobase_testlog::private_tempdir();
     let dir = tmp.path().join("data");
-    let schema = schema()?;
+    let schema = schema(shape)?;
     let ddl = ddl(&schema)?;
     let db = Database::open(&dir, schema, Options::default())?;
     db.with_writer(move |conn| conn.execute_batch(&ddl))??;
     let start = Instant::now();
-    fill(&dir)?;
+    fill(&dir, shape)?;
     println!(
-        "rows: {ROWS} ({COLLECTIONS} collections, {ACTORS} actors, 1 in {EVENT_EVERY} an event) in {:.1} s",
+        "rows: {ROWS} ({} collections, {} managed, {ACTORS} actors, 1 in {EVENT_EVERY} an event) in {:.1} s",
+        shape.collections,
+        shape.collections - shape.managed_from,
         start.elapsed().as_secs_f64()
     );
     println!("page size 50; {RUNS} reads of each page after {WARM}; target: mean <= {TARGET_MS} ms");
-    println!("{:<24} {:>6} {:>9} {:>9} {:>9}", "form", "page", "mean ms", "p99 ms", "max ms");
-    let mut missed = Vec::new();
-    for (label, reader, query) in forms()? {
+    println!("{:<28} {:>6} {:>9} {:>9} {:>9} {:>5}", "form", "page", "mean ms", "p99 ms", "max ms", "rows");
+    for (label, reader, query) in forms {
         for page in [1, 100] {
             let Some(query) = at_page(&db, reader, &query, page)? else {
-                println!("{label:<24} {page:>6}   (fewer than {page} pages)");
+                println!("{label:<28} {page:>6}   (fewer than {page} pages)");
                 continue;
             };
             let stats = time(&db, reader, &query)?;
-            println!("{label:<24} {page:>6} {:>9.3} {:>9.3} {:>9.3}", ms(stats.mean), ms(stats.p99), ms(stats.max));
+            let rows = db.audit_log(reader, &query)?.rows.len();
+            println!("{label:<28} {page:>6} {:>9.3} {:>9.3} {:>9.3} {rows:>5}", ms(stats.mean), ms(stats.p99), ms(stats.max));
             if ms(stats.mean) > TARGET_MS {
                 missed.push(format!("{label} page {page}"));
             }
         }
     }
+    Ok(())
+}
+
+fn main() -> Result<(), Failure> {
+    let mut missed = Vec::new();
+    measure(NARROW, forms()?, &mut missed)?;
+    measure(WIDE, wide_forms()?, &mut missed)?;
     if missed.is_empty() {
         println!("each form meets the target");
     } else {

@@ -56,6 +56,9 @@ pub const MAX_COLLECTIONS: usize = 64;
 /// The most kinds of a query.
 pub const MAX_KINDS: usize = 64;
 
+/// The most ops of a query (a repeated op counts), as in the query of JS: there are 4 ops.
+pub const MAX_OPS: usize = 4;
+
 /// The most bytes of the actor and of the record of a query.
 pub const MAX_TEXT_BYTES: usize = 255;
 
@@ -162,7 +165,7 @@ pub struct AuditQuery {
     pub from: Option<i64>,
     /// Only the rows with `at < to` (ms).
     pub to: Option<i64>,
-    /// Only the rows of these ops; empty: each op.
+    /// Only the rows of these ops; empty: each op. At most [`MAX_OPS`]; a repeated op has no effect.
     pub ops: Vec<AuditOp>,
     /// Only the event rows of these kinds; empty: each row. At most [`MAX_KINDS`], each a valid kind.
     pub kinds: Vec<String>,
@@ -319,17 +322,27 @@ macro_rules! rest {
     };
 }
 
-/// Each row, through `(at, _seq)`.
-macro_rules! read_all {
+/// The term of the collections that may pass, after the term of an index that is not of a collection. `:collections`
+/// null: each collection; else the JSON list of the collections that may pass, and `:nulls` 1 lets an event with no
+/// collection pass too.
+macro_rules! in_collections {
     () => {
-        concat!(select!(), "INDEXED BY \"ix_audit:at,_seq\" WHERE (:actor IS NULL OR \"actor\" = :actor)", rest!())
+        " AND (:collections IS NULL OR \"collection\" IN (SELECT value FROM json_each(:collections)) \
+         OR (:nulls = 1 AND \"collection\" IS NULL))"
     };
 }
 
-/// The rows of one actor, through `(actor, at, _seq)`.
+/// Each row (of the collections of `:collections`), through `(at, _seq)`.
+macro_rules! read_all {
+    () => {
+        concat!(select!(), "INDEXED BY \"ix_audit:at,_seq\" WHERE (:actor IS NULL OR \"actor\" = :actor)", in_collections!(), rest!())
+    };
+}
+
+/// The rows of one actor (in the collections of `:collections`), through `(actor, at, _seq)`.
 macro_rules! read_actor {
     () => {
-        concat!(select!(), "INDEXED BY \"ix_audit:actor,at,_seq\" WHERE \"actor\" = :actor", rest!())
+        concat!(select!(), "INDEXED BY \"ix_audit:actor,at,_seq\" WHERE \"actor\" = :actor", in_collections!(), rest!())
     };
 }
 
@@ -356,15 +369,13 @@ macro_rules! read_record {
     };
 }
 
-/// The events of one kind, through `(kind, at, _seq)`. `:collections` null: each collection; else the JSON list of the
-/// collections that may pass, and `:nulls` 1 lets an event with no collection pass too.
+/// The events of one kind (in the collections of `:collections`), through `(kind, at, _seq)`.
 macro_rules! read_kind {
     () => {
         concat!(
             select!(),
-            "INDEXED BY \"ix_audit:kind,at,_seq\" WHERE \"kind\" = :kind AND (:actor IS NULL OR \"actor\" = :actor) \
-             AND (:collections IS NULL OR \"collection\" IN (SELECT value FROM json_each(:collections)) \
-             OR (:nulls = 1 AND \"collection\" IS NULL))",
+            "INDEXED BY \"ix_audit:kind,at,_seq\" WHERE \"kind\" = :kind AND (:actor IS NULL OR \"actor\" = :actor)",
+            in_collections!(),
             rest!()
         )
     };
@@ -384,18 +395,32 @@ const NO_ID: &str = "~";
 enum Plan {
     /// No row can pass (a manager asked only collections that a manager does not read).
     Empty,
-    /// [`READ_ALL`].
-    All,
-    /// [`READ_ACTOR`].
-    Actor,
-    /// [`READ_COLLECTION`] once for each collection (`None`: the events with no collection).
+    /// [`READ_ALL`], with the collections that may pass.
+    All(Passing),
+    /// [`READ_ACTOR`], with the collections that may pass.
+    Actor(Passing),
+    /// [`READ_COLLECTION`] once for each collection (`None`: the events with no collection), at most
+    /// [`MERGE_MAX`].
     Collections(Vec<Option<String>>),
     /// [`READ_RECORD`].
     Record(String),
-    /// [`READ_KIND`] once for each kind (no kind twice). `collections` `None`: each collection; else the collections
-    /// that may pass (`None` in the list: an event with no collection).
-    Kinds { kinds: Vec<String>, collections: Option<Vec<Option<String>>> },
+    /// [`READ_KIND`] once for each kind (no kind twice), with the collections that may pass.
+    Kinds { kinds: Vec<String>, collections: Passing },
 }
+
+/// The collections that may pass a statement with the term `in_collections!`. `None`: each collection; else the
+/// collections that may pass (`None` in the list: an event with no collection). An empty list lets no row pass.
+type Passing = Option<Vec<Option<String>>>;
+
+/// The most collections that a read merges with one statement for each ([`READ_COLLECTION`]). In the bench
+/// `audit_read_bench` (1 000 000 rows, 3 runs) each statement costs about 0.2 ms: the merge of 16 collections took
+/// 3.5-3.6 ms a page, and the merge of 64 took 13.3-13.9 ms, above the target of 10 ms. Above this count, one statement
+/// through `(at, _seq)` lets the collections pass with `in_collections!` ([`READ_ALL`]): 20 collections 0.40-0.44 ms,
+/// 64 collections 0.44-0.53 ms, a manager of 64 collections 0.44-0.51 ms. That statement reads each row of the range
+/// until the page is full, so it is fast only when the collections are a large part of the rows; a long list is that
+/// more often than a short one. A short list keeps the merge: one rare collection costs it no more than the rows of
+/// that collection.
+const MERGE_MAX: usize = 16;
 
 fn query_error(message: impl Into<String>) -> AuditLogError {
     AuditLogError::Query(message.into())
@@ -412,6 +437,9 @@ fn plan(schema: &Schema, reader: AuditReader, query: &AuditQuery) -> Result<Plan
     }
     if query.collections.len() > MAX_COLLECTIONS {
         return Err(query_error(format!("a query names at most {MAX_COLLECTIONS} collections")));
+    }
+    if query.ops.len() > MAX_OPS {
+        return Err(query_error(format!("a query names at most {MAX_OPS} ops")));
     }
     if query.kinds.len() > MAX_KINDS {
         return Err(query_error(format!("a query names at most {MAX_KINDS} kinds")));
@@ -455,23 +483,36 @@ fn plan(schema: &Schema, reader: AuditReader, query: &AuditQuery) -> Result<Plan
     // A kind is on events only, and few rows can have it: the index of the kind reads only the events of that kind. The
     // index of a collection or of the time would read each row of the range to find them (182 ms for a manager and a
     // kind on 1 000 000 rows in the bench `audit_read_bench`).
+    let passing: Passing = match (managed, asked.is_empty()) {
+        (_, false) => Some(readable.into_iter().map(Some).collect()),
+        (Some(managed), true) => Some(managed.into_iter().map(Some).chain([None]).collect()),
+        (None, true) => None,
+    };
     if !query.kinds.is_empty() {
         let kinds: BTreeSet<String> = query.kinds.iter().cloned().collect();
-        let collections = match (&managed, asked.is_empty()) {
-            (_, false) => Some(readable.into_iter().map(Some).collect()),
-            (Some(managed), true) => Some(managed.iter().cloned().map(Some).chain([None]).collect()),
-            (None, true) => None,
-        };
-        return Ok(Plan::Kinds { kinds: kinds.into_iter().collect(), collections });
+        return Ok(Plan::Kinds { kinds: kinds.into_iter().collect(), collections: passing });
     }
-    if !asked.is_empty() {
-        return Ok(Plan::Collections(readable.into_iter().map(Some).collect()));
+    // An actor goes through the index of the actor, with the collections as a term: an actor with few rows in the
+    // collections would make the index of each collection read to the end of its range.
+    if query.actor.is_some() {
+        return Ok(Plan::Actor(passing));
     }
-    match managed {
-        Some(managed) => Ok(Plan::Collections(managed.into_iter().map(Some).chain([None]).collect())),
-        None if query.actor.is_some() => Ok(Plan::Actor),
-        None => Ok(Plan::All),
+    match passing {
+        Some(collections) if collections.len() <= MERGE_MAX => Ok(Plan::Collections(collections)),
+        passing => Ok(Plan::All(passing)),
     }
+}
+
+/// The values of `:collections` and `:nulls` for `passing`.
+fn passing_binds(passing: &Passing) -> Result<(Option<String>, i64), AuditLogError> {
+    // An empty list stays a list (`[]`): no collection passes. Only `None` lets each collection pass.
+    let named: Option<Vec<&str>> = passing.as_ref().map(|list| list.iter().filter_map(Option::as_deref).collect());
+    let list = named
+        .map(|named| serde_json::to_string(&named))
+        .transpose()
+        .map_err(|error| AuditLogError::Read(QueryError::Internal(error.to_string())))?;
+    let nulls = i64::from(passing.as_ref().is_some_and(|list| list.contains(&None)));
+    Ok((list, nulls))
 }
 
 /// The JSON list of `items`, or null when it is empty (the filter is absent).
@@ -526,7 +567,7 @@ struct Binds {
 
 impl Binds {
     fn of(query: &AuditQuery) -> Result<Binds, AuditLogError> {
-        let ops: Vec<&str> = query.ops.iter().map(|op| op.as_str()).collect();
+        let ops: Vec<&str> = query.ops.iter().map(|op| op.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
         let (at, seq, id) = match &query.before {
             Some(cursor) => (cursor.at, cursor.seq, cursor.id.clone()),
             None => (i64::MAX, i64::MAX, NO_ID.to_string()),
@@ -622,8 +663,11 @@ fn page_on(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Result<AuditPa
     let failed = |error: rusqlite::Error| AuditLogError::Read(storage(error));
     let mut keys = match plan {
         Plan::Empty => Vec::new(),
-        Plan::All => read(conn, READ_ALL, &binds, &Slot::default()).map_err(failed)?,
-        Plan::Actor => read(conn, READ_ACTOR, &binds, &Slot::default()).map_err(failed)?,
+        Plan::All(passing) | Plan::Actor(passing) => {
+            let sql = if matches!(plan, Plan::All(_)) { READ_ALL } else { READ_ACTOR };
+            let (list, nulls) = passing_binds(passing)?;
+            read(conn, sql, &binds, &Slot { collections: list.as_deref(), nulls, ..Slot::default() }).map_err(failed)?
+        }
         Plan::Record(collection) => {
             read(conn, READ_RECORD, &binds, &Slot { collection: Some(collection), ..Slot::default() }).map_err(failed)?
         }
@@ -636,13 +680,7 @@ fn page_on(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Result<AuditPa
             all
         }
         Plan::Kinds { kinds, collections } => {
-            // An empty list stays a list (`[]`): no collection passes. Only `None` lets each collection pass.
-            let named: Option<Vec<&str>> = collections.as_ref().map(|list| list.iter().filter_map(Option::as_deref).collect());
-            let list = named
-                .map(|named| serde_json::to_string(&named))
-                .transpose()
-                .map_err(|error| AuditLogError::Read(QueryError::Internal(error.to_string())))?;
-            let nulls = i64::from(collections.as_ref().is_some_and(|list| list.contains(&None)));
+            let (list, nulls) = passing_binds(collections)?;
             let mut all = Vec::new();
             for kind in kinds {
                 let slot = Slot { kind: Some(kind), collections: list.as_deref(), nulls, ..Slot::default() };
