@@ -11,10 +11,12 @@ type Vectors = { fold: Pair[]; natural: Pair[]; order: [string, string][] }
 const file = resolve(import.meta.dirname, 'fixtures/text-keys.json')
 const vectors = JSON.parse(readFileSync(file, 'utf8')) as Vectors
 
+const encoder = new TextEncoder()
+
 // SQLite compares text by its UTF-8 bytes; JS `<` compares UTF-16 code units, which puts a character above U+FFFF
 // before U+E000..U+FFFF.
 function compareBytes(a: string, b: string): number {
-    const [left, right] = [new TextEncoder().encode(a), new TextEncoder().encode(b)]
+    const [left, right] = [encoder.encode(a), encoder.encode(b)]
     const length = Math.min(left.length, right.length)
     for (let index = 0; index < length; index++) {
         const difference = (left[index] ?? 0) - (right[index] ?? 0)
@@ -26,6 +28,11 @@ function compareBytes(a: string, b: string): number {
 }
 
 describe('the text keys', () => {
+    it('keeps a lone surrogate as it is', () => {
+        expect(fold('A\uD800b')).toBe('a\uD800b')
+        expect(natural('\uDC00-7')).toBe('\uDC00-017')
+    })
+
     it('fold and natural give the bytes of the shared vectors', () => {
         const functions = { fold, natural }
         for (const name of ['fold', 'natural'] as const) {

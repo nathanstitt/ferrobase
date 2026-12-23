@@ -14,8 +14,11 @@ export function fold(text: string | null): string | null {
     }
     let folded = ''
     for (const character of text) {
-        const codePoint = character.codePointAt(0)
-        folded += (codePoint === undefined ? undefined : foldTable.get(codePoint)) ?? character
+        // A character of `for…of` is never empty, so the code point is never undefined; -1 is in no table entry.
+        // A lone surrogate (U+D800 to U+DFFF) is its own character, has no fold, and stays as it is: its UTF-8 form
+        // (`TextEncoder`, and the text that the server gets) is U+FFFD.
+        const codePoint = character.codePointAt(0) ?? -1
+        folded += foldTable.get(codePoint) ?? character
     }
     return folded
 }
