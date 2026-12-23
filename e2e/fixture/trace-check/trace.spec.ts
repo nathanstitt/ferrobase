@@ -1,6 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, test } from '../fixture'
+import { expect, test } from '@playwright/test'
 import { zipTexts } from '../zip'
 import { PROBE_OUTPUT } from './probe-output'
 
@@ -17,6 +17,6 @@ test('the trace of a failing spec that used signInPage holds no control token', 
     const all = [...texts.values()].join('\n')
     // Booleans, not `not.toContain`: a failure must not print the text of the trace, which would then hold the token.
     expect(all.toLowerCase().includes('x-ferrobase-control'), 'the trace has the header x-ferrobase-control').toBe(false)
-    expect(/fbc_[A-Za-z0-9_-]{43}/.test(all), 'the trace has a control token').toBe(false)
+    expect(/(?<![A-Za-z0-9_-])fbc_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/.test(all), 'the trace has a control token').toBe(false)
     expect(all.includes('/_test/claim'), 'the trace has the claim request').toBe(true)
 })

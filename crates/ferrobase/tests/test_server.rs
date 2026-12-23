@@ -852,6 +852,29 @@ async fn a_claim_code_gives_the_cookie_once_within_its_life() {
     assert_eq!(status, 400, "claim with no cookie: {text}");
 }
 
+/// The claim codes of one instance are bounded (Task 7, carried from the Task 6 re-review): 1,000 codes that are not used
+/// and not ended are kept, and the next claim is refused with 503 `too_many_claims`. Once the clock of the instance is past
+/// the life of those codes, the next claim prunes them and succeeds.
+#[tokio::test]
+async fn the_claim_codes_are_bounded_and_the_ended_codes_are_pruned() {
+    const BOUND: usize = 1_000;
+    let token = ControlToken::generate().unwrap();
+    let stub = Arc::new(Stub::default());
+    let control = control_router(stub.clone(), GUARD_PORT, token.clone());
+    let right = right_headers(token.text());
+    for _ in 0..BOUND {
+        claim_code(&control, &right).await;
+    }
+    let body = "{\"email\":\"ann@example.test\",\"cookie\":true,\"claim\":true}";
+    let (status, text) = through(&control, "127.0.0.1:4000", "/_test/session", body, &right).await;
+    let answer: Value = serde_json::from_str(&text).unwrap_or(Value::String(text.clone()));
+    assert_eq!((status, answer["error"]["code"].as_str()), (503, Some("too_many_claims")), "the claim past the bound: {text}");
+
+    stub.now.store(CLAIM_LIFE_MS, std::sync::atomic::Ordering::SeqCst);
+    let code = claim_code(&control, &right).await;
+    assert_eq!(claim_with(&control, &code).await.0, 200, "the claim after the pruning works");
+}
+
 /// Item G of the Task 5 review: `/_test/mail` with `settle: true` reads the mails only after the wait of `mails_settled`
 /// ended (the stub gives a mail only then, as a queue that drained); with no `settle` it reads at once. A route that did not
 /// await the wait would give no mail here.
