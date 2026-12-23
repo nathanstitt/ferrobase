@@ -124,8 +124,10 @@ async function runChannelRule(entry, input) {
  * goes to Rust as JSON text (`undefined` is `null`), and Rust checks it.
  */
 async function runFrameAncestors(entry, input) {
-    const ctx = { params: input.params, admin: ObjectFreeze({ db: entry.P.adminDb }) }
-    const value = await entry.run(ObjectFreeze({ __proto__: null, params: input.params, path: input.path }), ctx)
+    // Frozen, so that one call cannot leave state on the objects it gets.
+    const params = ObjectFreeze(input.params)
+    const ctx = ObjectFreeze({ params, admin: ObjectFreeze({ db: entry.P.adminDb }) })
+    const value = await entry.run(ObjectFreeze({ __proto__: null, params, path: input.path }), ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
 }

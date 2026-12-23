@@ -58,6 +58,10 @@ const FORMS: &str = r#"pages.frameAncestors('/p/forms/:token', async (request, c
     if (token === 'global') return (await db.find('notes/notes', {})).length === 1 ? 'any' : 'none'
     if (token === 'slow') { await __test.wait('never'); return 'any' }
     if (token === 'gate') { await __test.wait('frame-gate'); return 'any' }
+    if (token === 'write-ctx') { ctx.x = 1; return 'any' }
+    if (token === 'write-params') { ctx.params.y = 1; return 'any' }
+    if (token === 'write-request') { request.params.y = 1; return 'any' }
+    if (token === 'big') return ['https://a.example', 'x'.repeat(16384)]
     return (await kv.get('embed:' + token)) ?? 'none'
 })
 routes.post('/embed/:token', async (request, ctx) => { await kv.set('embed:' + ctx.params.token, 'any'); return new Response('ok') })
@@ -284,11 +288,33 @@ fn with_each_route_place_taken_the_answer_is_none() {
     assert_eq!(server.policy_with("/p/forms/any", no_wait), FrameAncestors::Any, "the twin: a free place runs the function");
 }
 
+/// The context and its params are frozen: a write in the function (a strict module) throws, which fails closed.
+#[test]
+fn a_write_to_the_context_throws_and_gives_none() {
+    let server = server(FORMS);
+    for (count, token) in ["write-ctx", "write-params", "write-request"].into_iter().enumerate() {
+        assert_eq!(server.policy(&format!("/p/forms/{token}")), FrameAncestors::None, "{token}");
+        let failures = server.failures();
+        assert_eq!(failures.len(), count + 1, "one warn line for {token}: {:?}", server.events.all());
+        assert!(failures[count].message.contains("threw"), "{:?}", failures[count]);
+    }
+}
+
+#[test]
+fn an_answer_over_the_byte_limit_gives_none_and_one_warn() {
+    let server = server(FORMS);
+    assert_eq!(server.policy("/p/forms/big"), FrameAncestors::None);
+    let failures = server.failures();
+    assert_eq!(failures.len(), 1, "{:?}", server.events.all());
+    let limit = format!("more than {} bytes", ferrobase_js::pages::MAX_FRAME_ANSWER_BYTES);
+    assert!(failures[0].message.contains(&limit), "{:?}", failures[0]);
+}
+
 /// A match in one generation never runs the frame function of another: the call runs on the generation that matched,
 /// and a match that a caller pairs with the new generation fails closed (the entry at its index has another pattern).
 #[test]
 fn a_swap_between_the_match_and_the_place_never_runs_another_frame_function() {
-    let old = "pages.frameAncestors('/p/forms/:token', () => 'none')\n";
+    let old = "pages.frameAncestors('/p/forms/:token', () => ['https://old.example'])\n";
     let new = "pages.frameAncestors('/p/other/:token', () => 'any')\n";
     let server = server(old);
     let held = server.pool.find_frame("/p/forms/x").expect("a match");
@@ -303,8 +329,8 @@ fn a_swap_between_the_match_and_the_place_never_runs_another_frame_function() {
             }
         })
     };
-    assert_eq!(run(held), FrameAncestors::None, "only the function that matched may run");
-    assert!(server.failures().is_empty(), "the old function ran and said 'none': {:?}", server.events.all());
+    assert_eq!(run(held), origins(&["https://old.example"]), "only the function that matched may run");
+    assert!(server.failures().is_empty(), "the old function ran and gave its list: {:?}", server.events.all());
     forged.generation += 1;
     assert_eq!(run(forged), FrameAncestors::None, "the function of the new generation must not run");
     assert_eq!(server.failures().len(), 1, "{:?}", server.events.all());
