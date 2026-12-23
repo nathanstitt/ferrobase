@@ -542,6 +542,37 @@ async fn server_delete_needs_a_caller_with_rights() {
     assert_eq!(event.session, None);
 }
 
+/// The server-code delete checks the rights of the route user before it asks for a plan: with no offboard source, a
+/// member and a user at the target's role are still `not_allowed`, and only a manager above the target gets as far as
+/// the plan (`offboard_unavailable`).
+#[tokio::test]
+async fn server_delete_checks_the_rights_before_the_plan() {
+    let auth = TestAuth::start(settings()).await;
+    let (owner, admin, target) = (auth.make_user("owner").await, auth.make_user("admin").await, auth.make_user("admin").await);
+    let member = auth.make_user("member").await;
+    auth.auth().clear_offboard();
+    let (auth, target_id) = (&auth, target.id.clone());
+    let delete = move |test_user: TestUser| {
+        let (service, id) = (auth.auth().clone(), target_id.clone());
+        async move {
+            let signed = auth.sign_in(&test_user).await;
+            let caller =
+                Caller { user: UserId::from(test_user.id.clone()), session: signed.session, kind: SessionKind::User, scopes: None };
+            ferrobase_spawn::spawn_blocking(move || {
+                ops::user_delete_as_server(&service, Some(&caller), "fbtest", &id, &DeleteRequest::default())
+            })
+            .await
+            .expect("the delete ends")
+            .expect_err("no plan")
+            .code
+        }
+    };
+    assert_eq!(delete(member).await, "not_allowed", "a member");
+    assert_eq!(delete(admin).await, "not_allowed", "a user at the target's role");
+    assert_eq!(delete(owner).await, "offboard_unavailable", "the positive control: a manager above the target");
+    assert!(!is_deleted(auth, &target.id));
+}
+
 /// A member signed in just now, with a note.
 async fn self_fixture(auth: &TestAuth) -> (TestUser, Signed) {
     let user = auth.make_user("member").await;
@@ -705,8 +736,15 @@ async fn server_self_delete_needs_a_caller_with_a_fresh_proof() {
     let token = Caller { scopes: Some(Scopes { read: true, write: true, admin: false }), ..caller.clone() };
     let root = auth.make_superuser().await;
     let impersonation = auth.impersonation_session(&user, &root).await;
-    let impersonating = Caller { kind: SessionKind::Impersonation, session: impersonation.session, ..caller.clone() };
-    for (what, refused_caller) in [("an API token", token), ("an impersonation session", impersonating)] {
+    let impersonating = Caller { kind: SessionKind::Impersonation, session: impersonation.session.clone(), ..caller.clone() };
+    // The kind of the caller value says user, but the session row is an impersonation row with a fresh proof: the write
+    // reads the kind from the row and refuses it.
+    let claims_user = Caller { session: impersonation.session, ..caller.clone() };
+    for (what, refused_caller) in [
+        ("an API token", token),
+        ("an impersonation session", impersonating),
+        ("an impersonation session that claims the kind user", claims_user),
+    ] {
         let refused = remove(Some(refused_caller)).await.expect("the delete ends").expect_err(what);
         assert_eq!(refused.code, "not_allowed", "{what}: {refused:?}");
     }

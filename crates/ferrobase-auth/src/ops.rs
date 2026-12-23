@@ -1189,8 +1189,31 @@ pub fn user_delete_as_server(
 ) -> AuthResult<DeleteAnswer> {
     let caller = caller.ok_or_else(|| delete_not_allowed("a user delete of server code needs the user of the calling route"))?;
     sign_in_only(caller)?;
+    server_rights(auth, &caller.user, id)?;
     let deleter = Deleter::Server { user: caller.user.clone(), session: caller.session.clone(), package: package.to_string() };
     delete_with(auth, &deleter, id, request, &cli_source())
+}
+
+/// The read-only check of the rights of the route user before the write, as R44 runs [`Auth::permit`] first: a member
+/// or a guest gets `not_allowed` before the plan leases a runtime of the server code and the writer. The check in the
+/// write ([`deleter_in`]) stays the authority, because the role can change between the two.
+fn server_rights(auth: &Auth, user: &UserId, id: &str) -> AuthResult<()> {
+    let refused = || delete_not_allowed("the user of the route cannot delete users");
+    let caller = user.as_str().to_string();
+    let found: Option<(String, bool)> = auth
+        .db
+        .auth_read(move |conn| {
+            conn.query_row("SELECT role, superuser FROM users WHERE id = ?1 AND deleted = 0 AND disabled = 0", [caller], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+        })
+        .map_err(storage)?;
+    let (role, superuser) = found.ok_or_else(refused)?;
+    let actor = Actor::User { id: user.clone(), session: String::new(), superuser, role, api_token: false };
+    allow(&auth.settings, &actor, None, Act::Read).map_err(|_| refused())?;
+    let row = auth.target_row(id)?;
+    allow(&auth.settings, &actor, Some(&row), Act::Delete).map_err(|_| delete_not_allowed("the user of the route cannot delete this user"))
 }
 
 /// Refuses a caller that is not of a sign-in session: an API token and an impersonation session cannot delete a user,
@@ -1292,15 +1315,7 @@ fn deleter_in(
             actor_user(tx, &crate::manage::actor_in(tx, actor, now)?)
         }
         Deleter::Server { user, session, .. } => {
-            // The kind comes from the session row, not from the caller value: only a live sign-in session of the user
-            // deletes, never an impersonation session.
-            let kind: Option<String> = tx
-                .query_row("SELECT kind FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL", [session, user.as_str()], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(storage)?;
-            if kind.as_deref() != Some(SessionKind::User.as_str()) {
+            if !sign_in_session_in(tx, session, user.as_str())? {
                 return Err(delete_not_allowed("only a sign-in session of the route user can delete users"));
             }
             let found: Option<(String, bool)> = tx
@@ -1323,10 +1338,26 @@ fn deleter_in(
         }
         Deleter::Own { actor, .. } => {
             let fresh = crate::manage::actor_in(tx, actor, now)?;
+            let Actor::User { id, session, api_token: false, .. } = &fresh else {
+                return Err(delete_not_allowed("only a sign-in session can delete the own account"));
+            };
+            if !sign_in_session_in(tx, session, id.as_str())? {
+                return Err(delete_not_allowed("an impersonation session cannot delete the own account"));
+            }
             crate::manage::target_in(tx, target)?;
             actor_user(tx, &fresh)
         }
     }
+}
+
+/// True when `session` is a live sign-in session of `user`. The kind comes from the session row, not from the caller
+/// value, so an impersonation session that claims the kind user cannot delete.
+fn sign_in_session_in(tx: &Transaction<'_>, session: &str, user: &str) -> AuthResult<bool> {
+    let kind: Option<String> = tx
+        .query_row("SELECT kind FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL", [session, user], |row| row.get(0))
+        .optional()
+        .map_err(storage)?;
+    Ok(kind.as_deref() == Some(SessionKind::User.as_str()))
 }
 
 /// The leaver as its live row is in `tx`.

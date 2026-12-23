@@ -452,10 +452,13 @@ export interface RelationSpec<T extends string> {
 }
 
 /** The options of a relation field. `offboard: 'reassign'` is only for a relation to `users`. */
+/** The targets that name the core collection `users`: the short name, and the explicit core address. */
+type CoreUsers = 'users' | 'ferrobase/users'
+
 type RelationOptions<T extends string> = FieldOptions<string> & {
     onDelete?: OnDelete
     /** A user delete with a transfer writes the new user into the field of each row that names the deleted user. */
-    offboard?: T extends 'users' ? 'reassign' : never
+    offboard?: T extends CoreUsers ? 'reassign' : never
 }
 
 /** A link to a row of `target`: a collection of this schema by its name, else a core collection (`'users'`). */
@@ -919,6 +922,7 @@ function refuseUniqueOnHiddenFields(collectionName: string, fields: Readonly<Rec
 }
 
 const OFFBOARD_ONLY = 'offboard "reassign" is only for a relation to the core collection users'
+const CORE_USERS_ADDRESS = 'ferrobase/users'
 
 function offboardRefusal(collectionName: string, fieldName: string, problem: string): Error {
     return new Error(`offboard_field_invalid: collection "${collectionName}", field "${fieldName}": ${problem}`)
@@ -926,7 +930,8 @@ function offboardRefusal(collectionName: string, fieldName: string, problem: str
 
 /**
  * Refuses, as the server does, an `offboard` value other than `reassign`, and the option on a field that is not a
- * relation to `users`: a transfer writes a user id into the field. The types refuse it too, but a JS schema skips them.
+ * relation to the core `users` (`users` or `ferrobase/users`): a transfer writes a user id into the field. The types
+ * refuse it too, but a JS schema skips them.
  */
 function refuseBadOffboard(collectionName: string, fieldName: string, field: CompiledField): void {
     const option: unknown = (field as { offboard?: unknown }).offboard
@@ -940,14 +945,14 @@ function refuseBadOffboard(collectionName: string, fieldName: string, field: Com
     if (field.type !== 'relation') {
         throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is not a relation`)
     }
-    if (field.target !== 'users') {
+    if (field.target !== 'users' && field.target !== CORE_USERS_ADDRESS) {
         throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is a relation to "${field.target}"`)
     }
 }
 
 /**
  * Refuses the option on a relation to `users` when the schema has its own collection `users`: the target then names
- * that collection, not the core one (as on the server).
+ * that collection, not the core one (as on the server). The address `ferrobase/users` still names the core one.
  */
 function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
     if (!Object.hasOwn(compiled.collections, 'users')) {
@@ -955,7 +960,7 @@ function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
     }
     for (const [collectionName, collectionCompiled] of Object.entries(compiled.collections)) {
         for (const [fieldName, field] of Object.entries(collectionCompiled.fields)) {
-            if (field.type === 'relation' && field.offboard !== undefined) {
+            if (field.type === 'relation' && field.offboard !== undefined && field.target === 'users') {
                 throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this schema has its own collection users, which the relation names`)
             }
         }

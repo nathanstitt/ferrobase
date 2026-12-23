@@ -6,7 +6,11 @@ import { auth, hooks, reject, routes } from 'ferrobase:server'
 hooks.offboard(async (ctx) => {
     if (ctx.to?.role === 'guest') throw reject('guest_heir', 'a guest cannot take the tasks')
     await ctx.db.create('crew/log', { entry: `${ctx.user.id}>${ctx.to?.id ?? 'kept'}` })
-    return { logged: 1 }
+    // A dry-run test reads in the counts what the hook got: the dry-run flag and the number `echo` of the options.
+    const counts: Record<string, number> = { logged: 1 }
+    if (ctx.dryRun) counts.dryRun = 1
+    if (typeof ctx.options.echo === 'number') counts.echo = ctx.options.echo
+    return counts
 })
 
 /** The answer of a delete, or the code and the reason of its error. */
@@ -19,14 +23,28 @@ async function answer(run: () => Promise<unknown>): Promise<Response> {
     }
 }
 
+type Body = { id?: string; transferTo?: string; dryRun?: boolean; options?: Record<string, unknown> }
+
+/** The `dryRun` and `options` of the body, with only the keys that it has. */
+function deleteOptions(body: Body): { dryRun?: boolean; options?: Record<string, unknown> } {
+    const given: { dryRun?: boolean; options?: Record<string, unknown> } = {}
+    if (body.dryRun !== undefined) given.dryRun = body.dryRun
+    if (body.options !== undefined) given.options = body.options
+    return given
+}
+
 async function remove(request: Request): Promise<Response> {
-    const { id, transferTo } = (await request.json()) as { id: string; transferTo?: string }
-    return answer(() => auth.admin.remove(id, transferTo === undefined ? {} : { transferTo }))
+    const body = (await request.json()) as Body
+    const given = body.transferTo === undefined ? deleteOptions(body) : { ...deleteOptions(body), transferTo: body.transferTo }
+    return answer(() => auth.admin.remove(body.id ?? '', given))
 }
 
 routes.post('/remove', remove)
 routes.post('/remove-open', remove, { public: true })
-routes.post('/leave', async () => answer(() => auth.removeSelf()))
+routes.post('/leave', async (request) => {
+    const body = (await request.json()) as Body
+    return answer(() => auth.removeSelf(deleteOptions(body)))
+})
 routes.post(
     '/task',
     async (request, ctx) => {

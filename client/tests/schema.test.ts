@@ -231,6 +231,23 @@ describe('compiled schema', () => {
         expect(new Set(Object.keys(compiled.collections.tasks?.fields.owner ?? {}))).toEqual(new Set(['type', 'target', 'onDelete', 'required']))
     })
 
+    it('relation offboard reassign to the core address ferrobase/users compiles, also with a local users', () => {
+        // The server reads `ferrobase/users` as the core collection, so it takes the option there.
+        const { compiled } = defineSchema({ tasks: collection({ fields: { assignee: relation('ferrobase/users', { offboard: 'reassign' }) } }) })
+        expect(compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'ferrobase/users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
+        const local = defineSchema({
+            users: collection({ fields: { title: text() } }),
+            tasks: collection({ fields: { assignee: relation('ferrobase/users', { offboard: 'reassign' }) } }),
+        })
+        expect(local.compiled.collections.tasks?.fields.assignee?.offboard).toBe('reassign')
+    })
+
     it('offboard on a relation to another collection throws offboard_field_invalid', () => {
         const build = () =>
             defineSchema({

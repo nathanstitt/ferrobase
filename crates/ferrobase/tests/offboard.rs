@@ -255,6 +255,39 @@ fn auth_remove_self_needs_a_fresh_step_up() {
     assert_eq!((&events[0].1["self"], &events[0].1["via"]), (&json!(true), &json!("crew")), "{events:?}");
 }
 
+/// A dry run from server code (`auth.admin.remove` and `auth.removeSelf` with `dryRun: true` and `options`) runs the hook,
+/// which sees the flag and the options, and gives the counts, but it rolls all of it back: the user stays live, and no
+/// `user.deleted` event, no row of `crew/log` and no audit row is written. If the flag got lost on its way to Rust, the
+/// delete would be real.
+#[test]
+fn a_dry_run_from_server_code_changes_nothing() {
+    let scene = Scene::start();
+    let task = scene.task("lee");
+    let before = scene.state();
+    let audit = || -> i64 { scene.conn().query_row("SELECT count(*) FROM audit", [], |row| row.get(0)).unwrap() };
+    let audit_before = audit();
+    let expect =
+        |reassigned: Value| json!({"reassigned": reassigned, "packages": {"crew": {"logged": 1, "dryRun": 1, "echo": 7}}, "dryRun": true});
+
+    let boss = scene.sign_in("boss");
+    let remove = json!({"id": scene.id("lee"), "transferTo": scene.id("hal"), "dryRun": true, "options": {"echo": 7}});
+    let (status, body) = scene.call("POST", "/api/crew/remove", Some(&boss), &remove);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["answer"], expect(json!({"crew/tasks.owner": 1})), "{body}");
+
+    let lee = scene.sign_in("lee");
+    let (status, body) = scene.call("POST", "/api/crew/leave", Some(&lee), &json!({"dryRun": true, "options": {"echo": 7}}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["answer"], expect(json!({})), "{body}");
+
+    assert!(!scene.deleted("lee"), "a dry run keeps the user live");
+    assert_eq!(scene.owners(), [(task, Some(scene.id("lee")))]);
+    assert_eq!(scene.state(), before, "a dry run changes nothing");
+    let events = scene.deleted_events("lee");
+    assert!(events.is_empty(), "a dry run writes no event: {events:?}");
+    assert_eq!(audit(), audit_before, "a dry run writes no audit row");
+}
+
 /// An API token and an impersonation session cannot delete through server code, as they cannot through R44 and R57:
 /// `auth.admin.remove` and `auth.removeSelf` are `not_allowed` for each, and nothing changes. Each token has a fresh
 /// proof, so only the kind of its caller refuses it.
