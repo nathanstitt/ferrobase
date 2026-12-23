@@ -1645,15 +1645,20 @@ impl Inner {
                     Some(open)
                 }
                 Route::Open(_) => return Ok(false),
-                // An idle close closes only an open route.
-                _ if matches!(only, Only::Idle { .. }) => return Ok(false),
+                // B5: an idle close of a route that is not open goes on only to the holder branch below.
                 _ => None,
             }
         };
         entry.changed.send_modify(|count| *count = count.wrapping_add(1));
         let Some(open) = open else {
-            // No open route; a shard can hold the org after a close that failed.
+            // No open route; a shard can hold the org after a close that failed. B5: an idle close closes it there only
+            // when that shard is the one of the sweep, so that a shard whose close was refused does not keep its place.
             let Some(holder) = self.placement.holder(slug) else { return Ok(false) };
+            if let Only::Idle { generation, .. } = only
+                && holder.generation != generation
+            {
+                return Ok(false);
+            }
             if let Err(error) = self.close_in(slug, &holder).await.map(|_| ()) {
                 self.placement.failed(slug);
                 return Err(CloseError::Shard(error));

@@ -1025,3 +1025,25 @@ async fn m3_no_plan_change_while_the_router_is_halted() {
     let _ = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
     assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the twin: the plan change ran");
 }
+
+/// B5: a close that the shard refused leaves the org closed in the router but held by the shard. The idle sweep closes
+/// it in that shard (the holder), so the shard does not keep its place. The twin: while the shard still refuses the
+/// close, the org stays held.
+#[tokio::test]
+async fn k1_the_sweep_closes_an_org_that_a_shard_held_after_a_refused_close() {
+    let world = World::start(Mode::Direct, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    let close_path = ferrobase_shard_protocol::CLOSE_PATH.to_string();
+    shard.fake.state().refuse.insert(close_path.clone(), (500, "stop_failed".to_string()));
+    assert!(world.lifecycle.close("a").await.is_err(), "the refused close is an error");
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+    world.clock.advance(minutes(IDLE_MINUTES));
+    assert_eq!(world.sweep().await.parked, BTreeSet::new(), "the shard still refuses the close");
+    assert!(world.placement.holder("a").is_some(), "the twin: the shard holds the org");
+    shard.fake.state().refuse.remove(&close_path);
+    assert_eq!(world.sweep().await.parked, BTreeSet::from(["a".to_string()]));
+    assert!(world.placement.holder("a").is_none(), "the shard does not hold the org");
+    assert_eq!(shard.fake.state().closes.len(), 1, "the sweep closed the org in its shard");
+}
