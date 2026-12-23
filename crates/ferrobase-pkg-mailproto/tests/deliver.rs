@@ -913,6 +913,23 @@ async fn a_draft_is_shared_and_has_no_thread() {
     assert_eq!(bobs, CopyOutcome::Duplicate { message: test_id("dr1") }, "a draft of another member of the mailbox is a duplicate");
 }
 
+/// D5, the scope: a draft is a duplicate only of a draft of its own mailbox. A draft in bob's mailbox with the bytes of a
+/// draft in ann's mailbox is stored, and does not answer with the id of ann's draft. The twin: a second draft of the same
+/// bytes in ann's mailbox is a duplicate.
+#[tokio::test]
+async fn a_draft_in_another_mailbox_is_not_a_duplicate() {
+    let fx = fixture().await;
+    let raw = message("dm1@x", "Draft", None, &[], "a draft");
+    let ann_drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let first = fx.copy(&raw, &ann_drafts, &draft_meta("dm1", &fx.ann, T0)).await.expect("ann's draft");
+    assert_eq!(first, CopyOutcome::Stored { message: test_id("dm1"), thread: None });
+    let bob_drafts = target_in(&fx.bob_box, SpecialFolder::Drafts, true);
+    let other = fx.copy(&raw, &bob_drafts, &draft_meta("dm2", &fx.bob, T0 + 1)).await.expect("bob's draft");
+    assert_eq!(other, CopyOutcome::Stored { message: test_id("dm2"), thread: None }, "a draft of another mailbox is stored");
+    let again = fx.copy(&raw, &ann_drafts, &draft_meta("dm3", &fx.ann, T0 + 2)).await.expect("ann's draft again");
+    assert_eq!(again, CopyOutcome::Duplicate { message: test_id("dm1") }, "the twin");
+}
+
 /// DS3: a draft writes no thread and no summary, also when it replies to a message of a thread.
 #[tokio::test]
 async fn a_draft_writes_no_summary() {

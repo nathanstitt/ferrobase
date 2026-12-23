@@ -843,6 +843,19 @@ async fn a_writer_who_is_not_the_author_reads_and_changes_the_draft() {
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
 }
 
+/// D1, the `member` role: `dan`, a direct `member` of `support` who is not the author, reads the draft's state row and
+/// changes its flags. The twin of D2: the role `member` writes, the role `reader` does not.
+#[tokio::test]
+async fn a_member_who_is_not_the_author_changes_the_draft() {
+    let fx = fixture().await;
+    let member = row(&[("id", text(&test_id("m-dan"))), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("member"))]);
+    fx.system().insert(MEMBERS, member).expect("dan is a member");
+    let dan = fx.user(&fx.dan);
+    assert!(dan.get(STATES, &fx.draft_state).expect("a read").is_some(), "dan reads the draft state");
+    passed(dan.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(true))]), None), "dan flags the draft");
+    assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
+}
+
 /// D2: `cat`, a `reader` member, reads the draft message and its state row, and cannot change the state row. The twin:
 /// `bob` (a writer) changes it.
 #[tokio::test]
