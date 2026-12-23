@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use ferrobase_auth::api_tokens::SECRET_LENGTH;
 use ferrobase_data::test_id;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -25,7 +26,10 @@ async fn a_stream_ends_with_end_and_the_log_holds_no_secret() {
     assert_eq!(login.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&login.stderr));
     let token = RemoteApp::stored_token(home.path(), "main");
     // The text is `<prefix>_<id>_<secret>`: the id is public and the log line names it (ruling 23); the secret is not.
-    let secret = token.rsplit('_').next().expect("a token has a secret part").to_owned();
+    // The secret is base64url, which can hold `_`, so it is the fixed-length end of the text and not the part after the
+    // last `_` (that part can be one character, which each log line holds).
+    let secret = token.get(token.len().saturating_sub(SECRET_LENGTH)..).expect("a token ends with its secret").to_owned();
+    assert_eq!(secret.len(), SECRET_LENGTH, "a token has a secret part");
 
     let filter = json!({"title": {"_neq": FILTER_TEXT}}).to_string();
     let output =

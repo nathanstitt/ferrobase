@@ -1899,7 +1899,8 @@ impl DevSession {
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
-        let file_routes = files_http::router(Arc::new(
+        // The v1 data API serves its two file paths with the same service.
+        let file_service = Arc::new(
             files_http::FileService::new(
                 Box::new({
                     let files = shared.files.clone();
@@ -1910,7 +1911,8 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone()),
-        ));
+        );
+        let file_routes = files_http::router(file_service.clone());
         // The push device routes: the rule of plain HTTP holds for them too. `dev` has no topic (it captures only).
         let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
             auth: Box::new({
@@ -1930,12 +1932,15 @@ impl DevSession {
             plain_http: shared.plain_http.clone(),
         }));
         // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
-        let data_routes = crate::data_http::router(Arc::new(crate::data_http::DataApi::new(
-            shared.data_source(),
-            shared.callers.clone(),
-            shared.plain_http.clone(),
-            Arc::new(ferrobase_data::SystemClock),
-        )));
+        let data_routes = crate::data_http::router(Arc::new(
+            crate::data_http::DataApi::new(
+                shared.data_source(),
+                shared.callers.clone(),
+                shared.plain_http.clone(),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_files(file_service),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)

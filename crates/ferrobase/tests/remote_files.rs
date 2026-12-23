@@ -115,23 +115,32 @@ fn a_served_name_loses_its_path_parts() {
 
 /// The status and the error code (when the body is JSON) of a `GET` of `path` with the bearer `token`.
 fn get_status(url: &str, path: &str, token: Option<&str>) -> (u16, Option<String>) {
-    let mut request = ureq::get(&format!("{url}{path}"));
+    let (status, code, _) = send_status(ureq::get(&format!("{url}{path}")), token);
+    (status, code)
+}
+
+/// The status, the error code (a JSON body) and whether the answer has `X-Request-Id`, of `request` with the bearer
+/// `token`.
+fn send_status(request: ureq::Request, token: Option<&str>) -> (u16, Option<String>, bool) {
+    let mut request = request;
     if let Some(token) = token {
         request = request.set("Authorization", &format!("Bearer {token}"));
     }
-    let response = match request.call() {
+    let response = match request.send_bytes(b"") {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
-        Err(error) => panic!("GET {path}: {error}"),
+        Err(error) => panic!("request: {error}"),
     };
     let status = response.status();
+    let has_id = response.header("x-request-id").is_some();
     let body: serde_json::Value = serde_json::from_str(&response.into_string().unwrap_or_default()).unwrap_or_default();
-    (status, body["error"]["code"].as_str().map(str::to_owned))
+    (status, body["error"]["code"].as_str().map(str::to_owned), has_id)
 }
 
 /// F7 (ruling 26, fail closed): the v1 download takes a bearer only: no bearer is `401 unauthenticated`, also with a
 /// valid signature in the query. Twins: the same signature on `/api/files/{id}` passes, and the v1 path passes with a
-/// bearer.
+/// bearer. A v1 upload with no bearer is `401 unauthenticated` too, and `/api/files` keeps `invalid_token`. Each v1
+/// answer has `X-Request-Id` (ruling 20).
 #[test]
 fn the_v1_download_takes_a_bearer_only() {
     let app = RemoteApp::start();
@@ -151,6 +160,17 @@ fn the_v1_download_takes_a_bearer_only() {
     assert_eq!(get_status(app.url(), &format!("{v1}?{query}"), None), (401, Some("unauthenticated".to_owned())));
     assert_eq!(get_status(app.url(), &v1, None), (401, Some("unauthenticated".to_owned())));
     assert_eq!(get_status(app.url(), &v1, Some(&session)), (200, None), "a bearer passes");
+
+    let url = app.url();
+    let unauthenticated = Some("unauthenticated".to_owned());
+    assert_eq!(send_status(ureq::get(&format!("{url}{v1}")), None), (401, unauthenticated.clone(), true), "v1 download");
+    assert!(send_status(ureq::get(&format!("{url}{v1}")), Some(&session)).2, "a v1 success has a request id");
+    let upload = || ureq::post(&format!("{url}/api/ferrobase/v1/files")).set("X-File-Name", "x.txt");
+    assert_eq!(send_status(upload(), None), (401, unauthenticated, true), "v1 upload with no bearer");
+    let plain = ureq::post(&format!("{url}/api/files")).set("X-File-Name", "x.txt");
+    assert_eq!(send_status(plain, None).1.as_deref(), Some("invalid_token"), "/api/files keeps its code");
+    let wrong = send_status(ureq::request("PUT", &format!("{url}/api/ferrobase/v1/files")), Some(&session));
+    assert_eq!(wrong, (405, Some("method_not_allowed".to_owned()), true), "the JSON 405 has a request id");
 }
 
 /// F5: `route GET /api/rmt/export` gives the body; `route POST` of the same path with a `read` token is exit 5 (the

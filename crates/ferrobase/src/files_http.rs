@@ -232,8 +232,8 @@ impl Drop for TrimGuard {
 }
 
 /// The file routes: the upload `POST /api/files`, `POST /api/files/sign`, `GET /api/files/limits`, the download and the
-/// thumbnail; and the two file paths of the v1 data API (plan remote-cli-1, ruling 26), which run the same answers with
-/// the scope of ruling 30.
+/// thumbnail. The two file paths of the v1 data API (plan remote-cli-1, ruling 26) are routes of `data_http`, which runs
+/// the same answers ([`v1_upload_answer`], [`v1_download_answer`]) with the scope of ruling 30.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))
@@ -241,14 +241,9 @@ pub fn router(service: Arc<FileService>) -> Router {
         .route("/api/files/limits", get(limits))
         .route("/api/files/{id}", get(download))
         .route("/api/files/{id}/thumb/{size}", get(crate::thumbs_http::thumb))
-        .route(V1_FILES, post(v1_upload).fallback(v1_other_method_post))
-        .route(&format!("{V1_FILES}/{{id}}"), get(v1_download).fallback(v1_other_method_get))
         .with_state(service)
         .layer(axum::middleware::map_response(crate::routes_http::finish))
 }
-
-/// The upload path of the v1 data API; a download is `{V1_FILES}/{id}`.
-const V1_FILES: &str = "/api/ferrobase/v1/files";
 
 /// How a download path takes its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,47 +263,29 @@ impl Admit {
     }
 }
 
-/// `POST /api/ferrobase/v1/files` (ruling 26): the answer of `/api/files` with the scope `write` (ruling 30). Its answer
-/// is only the id, name, size and type of the bytes that the same request sent, which is no data of the store.
-async fn v1_upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
-    let mut body = Some(body);
-    let response = answer(&service, &parts, peer.ip(), &mut body, ScopeNeed::Write).await;
+/// The answer of `POST /api/ferrobase/v1/files` (ruling 26): the answer of `/api/files` with the scope `write` (ruling
+/// 30). Its answer is only the id, name, size and type of the bytes that the same request sent, which is no data of the
+/// store. `data_http` routes the path: it gives the request id, the limit of the credential and the log line.
+pub(crate) async fn v1_upload_answer(
+    service: &Arc<FileService>,
+    parts: &axum::http::request::Parts,
+    peer: IpAddr,
+    body: Option<Body>,
+) -> Response {
+    let mut body = body;
+    let response = answer(service, parts, peer, &mut body, ScopeNeed::Write).await;
     finish_unread_with(&service.clock, body, response, DRAIN)
 }
 
-/// `GET` and `HEAD /api/ferrobase/v1/files/{id}` (ruling 26): the download of `/api/files/{id}` with a bearer that has
-/// the scope `read` (ruling 30).
-async fn v1_download(
-    State(service): State<Arc<FileService>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    let (parts, _) = request.into_parts();
+/// The answer of `GET` and `HEAD /api/ferrobase/v1/files/{id}` (ruling 26): the download of `/api/files/{id}` with a
+/// bearer that has the scope `read` (ruling 30). `data_http` routes the path, as for [`v1_upload_answer`].
+pub(crate) async fn v1_download_answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, id: &str) -> Response {
     let head = parts.method == Method::HEAD;
-    let mut response = serve(&service, &parts, peer.ip(), &id, head, Admit::Bearer(ScopeNeed::Read)).await;
+    let mut response = serve(service, parts, peer, id, head, Admit::Bearer(ScopeNeed::Read)).await;
     if head {
         *response.body_mut() = Body::empty();
     }
     response
-}
-
-/// The JSON 405 of a v1 file path with another method, as the other v1 paths answer.
-fn v1_other_method(allow: &'static str) -> Response {
-    let mut response = refuse(405, "method_not_allowed", "this path has no route for this method");
-    response.headers_mut().insert(axum::http::header::ALLOW, HeaderValue::from_static(allow));
-    response
-}
-
-async fn v1_other_method_post(State(service): State<Arc<FileService>>, request: Request) -> Response {
-    let (_, body) = request.into_parts();
-    finish_unread(&service.clock, Some(body), v1_other_method("POST"))
-}
-
-async fn v1_other_method_get(State(service): State<Arc<FileService>>, request: Request) -> Response {
-    let (_, body) = request.into_parts();
-    finish_unread(&service.clock, Some(body), v1_other_method("GET, HEAD"))
 }
 
 /// `GET /api/files/limits` (G53): the upload limit, so that a client can refuse a large file before it sends it. A file

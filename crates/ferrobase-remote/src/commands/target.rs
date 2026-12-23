@@ -1,12 +1,13 @@
 //! Where `file download` and `route --output` write an answer body (spec 2c; security checklist, "Descriptors and
-//! temp files"): a temp file beside the target, made new with mode 0600 and no link followed, renamed over the target at
-//! the end, and removed on each failure. A target that exists is replaced only with `--force` (`file_exists`, exit 1).
+//! temp files"): a temp file beside the target, made new with mode 0600 and no link followed, linked (or, with
+//! `--force`, renamed) to the target at the end, and removed on each failure. A target that exists is replaced only with
+//! `--force` (`file_exists`, exit 1).
 //! A name that the server gives is only a default: each path part of it is removed.
 
 use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Seek as _, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::{
@@ -38,16 +39,32 @@ pub fn check_free(target: &Path, force: bool) -> Result<(), RemoteError> {
 }
 
 /// The name of a local file for the name that the server gives (`served`), with each path part removed: the last part
-/// after a `/` or a `\`, with each control character as `_`. A name that is then empty, `.` or `..` gives `fallback`.
+/// after a `/` or a `\`, with each control character and each `:` (a Windows drive or stream) as `_`. A name that is
+/// then not exactly one normal path part (empty, `.`, `..`) gives `fallback`. A Windows device name (`CON`, `NUL.txt`)
+/// gets a `_` before it.
 #[must_use]
 pub fn local_name(served: &str, fallback: &str) -> String {
     let last = served.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = last.chars().map(|character| if character.is_control() { '_' } else { character }).collect();
+    let cleaned: String = last.chars().map(|character| if character.is_control() || character == ':' { '_' } else { character }).collect();
     let cleaned = cleaned.trim();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { fallback.to_owned() } else { cleaned.to_owned() }
+    let mut parts = Path::new(cleaned).components();
+    let one_part = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
+    if !one_part {
+        return fallback.to_owned();
+    }
+    if is_device_name(cleaned) { format!("_{cleaned}") } else { cleaned.to_owned() }
 }
 
-/// A temp file beside a target. The drop removes it, unless [`PartFile::finish`] renamed it.
+/// Whether `name` is a device name of Windows, with or without an extension (`CON`, `nul.txt`, `COM1.tar.gz`).
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|digit| digit.len() == 1 && digit.chars().all(|character| ('1'..='9').contains(&character)))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
+/// A temp file beside a target. The drop removes it; after [`PartFile::finish`] the target holds the bytes.
 pub struct PartFile {
     temp: PathBuf,
     file: Option<File>,
@@ -91,31 +108,74 @@ impl PartFile {
 
     /// Puts the bytes on the disk and renames the temp file to `target`. With no `force`, an existing target is never
     /// replaced: a hard link makes the target only when no file has its name; on a file system with no hard links the
-    /// client checks the target and then renames.
+    /// client makes the target new (`create_new`, mode 0600) and copies the bytes into it.
     ///
     /// # Errors
     ///
     /// `file_exists` when the target exists and `force` is false; `file_write` when the bytes cannot be kept. The temp
     /// file is then removed.
-    pub fn finish(mut self, target: &Path, force: bool) -> Result<(), RemoteError> {
-        let file = self.file.take().ok_or_else(|| file_write(&std::io::Error::other("the file is closed")))?;
-        file.sync_all().map_err(|error| file_write(&error))?;
-        drop(file);
+    pub fn finish(self, target: &Path, force: bool) -> Result<(), RemoteError> {
         if force {
-            return std::fs::rename(&self.temp, target).map_err(|error| file_write(&error));
+            // The part lives until after the rename: its drop removes the temp name only when the rename failed.
+            let part = self.synced()?;
+            return std::fs::rename(&part.temp, target).map_err(|error| file_write(&error));
         }
-        match std::fs::hard_link(&self.temp, target) {
-            Ok(()) => {
-                // The target holds the bytes; the drop removes the temp name.
-                Ok(())
-            }
+        self.finish_with(target, |from, to| std::fs::hard_link(from, to))
+    }
+
+    /// [`PartFile::finish`] with no `force`, with `link` as the hard link step (a test gives a step that fails).
+    fn finish_with(self, target: &Path, link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), RemoteError> {
+        let temp = self.temp.clone();
+        // The drop of `self` at the end of this function removes the temp name; after a link the target holds the bytes.
+        let _part = self.synced()?;
+        match link(&temp, target) {
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(file_exists(target)),
-            Err(_) => {
-                check_free(target, false)?;
-                std::fs::rename(&self.temp, target).map_err(|error| file_write(&error))
-            }
+            Err(_) => copy_new(&temp, target),
         }
     }
+
+    /// The part with its bytes on the disk and its file closed.
+    fn synced(mut self) -> Result<PartFile, RemoteError> {
+        let file = self.file.take().ok_or_else(|| file_write(&std::io::Error::other("the file is closed")))?;
+        file.sync_all().map_err(|error| file_write(&error))?;
+        Ok(self)
+    }
+}
+
+/// Copies `temp` into a new file `target`, made with `create_new` and mode 0600, so that a file that has the name of the
+/// target (also one made after the link step) is never replaced. A copy that fails removes the target that it made.
+///
+/// # Errors
+///
+/// `file_exists` when a file has the name; `file_write` when the copy fails.
+fn copy_new(temp: &Path, target: &Path) -> Result<(), RemoteError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut made = match options.open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(file_exists(target)),
+        Err(error) => return Err(file_write(&error)),
+    };
+    let copied = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            made.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::copy(&mut File::open(temp)?, &mut made)?;
+        made.sync_all()
+    })();
+    copied.map_err(|error| {
+        // The target is the file that this copy made, so its remove takes no file of another process.
+        let _ = std::fs::remove_file(target);
+        file_write(&error)
+    })
 }
 
 impl Drop for PartFile {
@@ -185,9 +245,56 @@ mod tests {
             ("dir/", "id1"),
             ("", "id1"),
             ("a\nb", "a_b"),
+            ("C:x", "C_x"),
+            ("a:b", "a_b"),
+            ("C:", "C_"),
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("Com1.tar.gz", "_Com1.tar.gz"),
+            ("console.txt", "console.txt"),
         ];
         for (served, local) in cases {
             assert_eq!(local_name(served, "id1"), local, "{served:?}");
         }
+    }
+
+    /// A temp file with `bytes` in `dir`.
+    fn part_with(dir: &Path, bytes: &[u8]) -> PartFile {
+        let mut part = PartFile::new_in(dir, "t").unwrap();
+        part.write(bytes).unwrap();
+        part
+    }
+
+    /// The names in `dir`.
+    fn names_in(dir: &Path) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// With no hard link, the fallback makes the target new: the bytes reach it with mode 0600, and no temp file is
+    /// left. A target that a process made after the link step is kept as it is (`file_exists`), and no temp file is
+    /// left.
+    #[test]
+    fn the_fallback_with_no_hard_link_never_replaces() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let target = dir.path().join("got.bin");
+        part_with(dir.path(), b"new bytes").finish_with(&target, |_, _| Err(std::io::Error::other("no hard links"))).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
+        assert_eq!(names_in(dir.path()), std::collections::BTreeSet::from(["got.bin".to_owned()]), "no temp file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let late = dir.path().join("late.bin");
+        let made_late = |_: &Path, to: &Path| {
+            std::fs::write(to, b"theirs")?;
+            Err(std::io::Error::other("no hard links"))
+        };
+        let refused = part_with(dir.path(), b"mine").finish_with(&late, made_late).unwrap_err();
+        assert_eq!(refused.code, "file_exists");
+        assert_eq!(std::fs::read(&late).unwrap(), b"theirs", "a file made after the link step is kept");
+        let expected = std::collections::BTreeSet::from(["got.bin".to_owned(), "late.bin".to_owned()]);
+        assert_eq!(names_in(dir.path()), expected, "no temp file");
     }
 }

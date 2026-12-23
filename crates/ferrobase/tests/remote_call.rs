@@ -92,6 +92,7 @@ fn a_write_only_token_calls_nothing() {
     let refused = run(&mut env_remote(&app, home.path(), &writer, &["file", "download", &id, "--output", target_text, "--json"]));
     let (code, doc) = outcome(&refused);
     assert_eq!((code, doc["error"]["code"].as_str()), (Some(5), Some("insufficient_scope")), "download with write: {doc}");
+    assert!(doc["error"]["requestId"].as_str().is_some(), "the error document has the request id of the server: {doc}");
     assert!(!target.exists(), "a refused download writes no file");
 
     let both = app.scoped_token("ann", &["read", "write"]);

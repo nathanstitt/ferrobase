@@ -73,6 +73,25 @@ async fn a_binary_route_answer() {
     assert_eq!(ran.stdout.bytes(), bytes, "the bytes only, with no document");
 }
 
+/// The text output of a route body escapes DEL and the C1 controls (ruling 25), as it escapes the C0 controls; `--json`
+/// keeps the text as it is.
+#[tokio::test]
+async fn the_text_output_escapes_each_control() {
+    let text = "a\u{7f}b\u{9b}c\u{1b}d";
+    let answer = || Reply::raw(200, &[("content-type", "text/plain")], text.as_bytes());
+    let server = FakeServer::start(vec![answer(), answer()]).await;
+    let ran = run_on(&server, &["route", "GET", "/api/notes/text"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let shown = ran.stdout.text();
+    for raw in ['\u{7f}', '\u{9b}', '\u{1b}'] {
+        assert!(!shown.contains(raw), "the text output has {raw:?}: {shown:?}");
+    }
+    assert!(shown.contains("\\u{7f}") && shown.contains("\\u{9b}"), "{shown:?}");
+
+    let ran = run_on(&server, &["route", "GET", "/api/notes/text", "--json"]).await;
+    assert_eq!(ran.document()["body"], json!(text));
+}
+
 /// A call, a route `POST` and an upload are never sent again: a cut after the send is exit 9 `unknown_outcome` with one
 /// request. The call sends its arguments as the JSON body; the upload sends its name in `X-File-Name`, escaped.
 #[tokio::test]

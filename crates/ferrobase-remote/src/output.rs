@@ -58,8 +58,9 @@ impl<'a> Out<'a> {
             let doc = Value::Object(doc);
             return line(self.io.stdout.as_mut(), &doc);
         }
+        // JSON escapes only U+0000 to U+001F: DEL and the C1 controls of a text of the server need the escape too.
         let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(io::Error::other)?;
-        writeln!(self.io.stdout, "{text}")?;
+        writeln!(self.io.stdout, "{}", terminal_safe(&text))?;
         self.io.stdout.flush()
     }
 

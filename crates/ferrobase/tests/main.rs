@@ -93,6 +93,7 @@ mod files_serve;
 mod files_sign;
 mod files_thumbs;
 mod files_upload;
+mod files_v1;
 mod grants_app;
 mod grants_commands;
 mod grants_ops;

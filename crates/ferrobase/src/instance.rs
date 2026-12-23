@@ -438,7 +438,8 @@ impl Instance {
         // The files service is one value of the start: no generation replaces it, and the pool of an operation gets it in
         // its step 4 (`backend::attach_services`).
         let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
-        let file_routes = files_http::router(Arc::new(
+        // The v1 data API serves its two file paths with the same service.
+        let file_service = Arc::new(
             files_http::FileService::new(
                 Box::new({
                     let files = files.clone();
@@ -450,7 +451,8 @@ impl Instance {
             )
             .with_redirect(redirect)
             .with_plain_http(plain_http.clone()),
-        ));
+        );
+        let file_routes = files_http::router(file_service.clone());
         // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
         let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
         // The limits of the v1 data API use the clock of the database too.
@@ -473,12 +475,10 @@ impl Instance {
                 Some(data_http::ApiBackend { database, code, calls })
             })
         };
-        let data_routes = data_http::router(Arc::new(data_http::DataApi::new(
-            data_backend,
-            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-            plain_http.clone(),
-            data_clock,
-        )));
+        let data_routes = data_http::router(Arc::new(
+            data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
+                .with_files(file_service),
+        ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]
         let routes = routes

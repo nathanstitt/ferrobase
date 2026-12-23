@@ -1,6 +1,7 @@
 //! The v1 data API below `/api/ferrobase/v1/` (plan remote-cli-1, Tasks 13 to 15; spec 2c): the record reads, the
-//! record write and the call of a function of the remote command line. The name `ferrobase` is reserved for packages,
-//! so no package loses a path. The two file paths of v1 are routes of `files_http` (ruling 26).
+//! record write, the call of a function and the two file paths of the remote command line. The name `ferrobase` is
+//! reserved for packages, so no package loses a path. A file path runs the answer of `files_http` (ruling 26) after the
+//! checks below, so it has the limit, the request id and the log line of each v1 path.
 //!
 //! Each request runs in this order (rulings 21, 23 and 30): the throttle of 1c and the rule of plain HTTP
 //! (`admit_request`); the caller check with the route's own scope need (`api_caller`; the method never sets it); the
@@ -33,7 +34,7 @@ use ferrobase_js::{RouteScopes, ScopeNeed};
 use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
 use futures_util::StreamExt;
-use http_body_util::BodyStream;
+use http_body_util::{BodyExt as _, BodyStream};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
@@ -42,6 +43,7 @@ use self::limit::{CredentialLimits, InFlight, LimitSettings};
 use ferrobase_packages::package_auth::BearerRefusal;
 use zeroize::Zeroizing;
 
+use crate::files_http::FileService;
 use crate::routes_http::{
     AnswerCode, DrainLimits, RouteCaller, admit_request, api_caller, bearer, before, busy, closing, drain_later_with, finish, refuse,
     refused,
@@ -85,6 +87,8 @@ pub struct DataApi {
     clock: Arc<dyn Clock>,
     limits: CredentialLimits,
     next_request: AtomicU64,
+    /// The file service of the two file paths; with none, each file path is `503 server_busy`.
+    files: Option<Arc<FileService>>,
 }
 
 impl DataApi {
@@ -99,7 +103,15 @@ impl DataApi {
             clock,
             limits: CredentialLimits::new(LimitSettings::STANDARD),
             next_request: AtomicU64::new(1),
+            files: None,
         }
+    }
+
+    /// The API with the file service `files` for the two file paths (the service of the routes of `/api/files`).
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<FileService>) -> DataApi {
+        self.files = Some(files);
+        self
     }
 
     /// The API with the limit numbers `settings` in place of those of ruling 21 (for a test of the limit wiring).
@@ -128,6 +140,8 @@ pub fn router(api: Arc<DataApi>) -> Router {
         .route(&format!("{PREFIX}/records/aggregate"), post(aggregate).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/write"), post(write_records).fallback(other_method_post))
         .route(&format!("{PREFIX}/call/{{name}}"), post(call_function).fallback(other_method_post))
+        .route(&format!("{PREFIX}/files"), post(upload_file).fallback(other_method_post))
+        .route(&format!("{PREFIX}/files/{{id}}"), get(download_file).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(PREFIX, any(unknown))
@@ -145,6 +159,8 @@ enum Route {
     Aggregate,
     Write,
     Call,
+    Upload,
+    Download,
     /// A path that the API does not have.
     Unknown,
     /// A path of the API with another method; the value is the `Allow` header.
@@ -159,6 +175,8 @@ impl Route {
             Route::Aggregate => "records.aggregate",
             Route::Write => "records.write",
             Route::Call => "call",
+            Route::Upload => "files.upload",
+            Route::Download => "files.download",
             Route::Unknown => "unknown",
             Route::Method(_) => "method",
         }
@@ -166,12 +184,13 @@ impl Route {
 
     /// The scope that the route needs (ruling 30): each answer that gives data needs `read`. A write needs `write`; its
     /// dry run needs `read` too, which the route checks after it reads the body. A call needs `read` before the name is
-    /// looked up, and then the need of its function. An unknown path and a wrong method give no data, so each credential
-    /// gets their refusal; they still need a credential.
+    /// looked up, and then the need of its function. An upload needs `write` and a download `read` (the answer of
+    /// `files_http` checks the same need again). An unknown path and a wrong method give no data, so each credential gets
+    /// their refusal; they still need a credential.
     fn need(self) -> Option<ScopeNeed> {
         match self {
-            Route::Query | Route::Get | Route::Aggregate | Route::Call => Some(ScopeNeed::Read),
-            Route::Write => Some(ScopeNeed::Write),
+            Route::Query | Route::Get | Route::Aggregate | Route::Call | Route::Download => Some(ScopeNeed::Read),
+            Route::Write | Route::Upload => Some(ScopeNeed::Write),
             Route::Unknown | Route::Method(_) => None,
         }
     }
@@ -222,6 +241,15 @@ async fn write_records(State(api): State<Arc<DataApi>>, ConnectInfo(peer): Conne
 
 async fn call_function(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, Route::Call, peer, request).await
+}
+
+async fn upload_file(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, Route::Upload, peer, request).await
+}
+
+/// `GET` and `HEAD files/{id}`.
+async fn download_file(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, Route::Download, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -343,6 +371,7 @@ async fn checked(
             (Box::new(move |backend, user| write::write(backend, (user, mark), prepared, reads, request_id)), named)
         }
         Route::Call => return called(api, request_id, parts, body, (identity, place), logged).await,
+        Route::Upload | Route::Download => return filed(api, route, parts, peer, body, place).await,
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
     let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
@@ -385,6 +414,44 @@ async fn called(
     }
     let request = call::request_of(name, args, request_id, identity);
     Ok(call::run(place, backend.calls.call(request)).await)
+}
+
+/// The rest of a file path after the caller check and the limit (ruling 26): the answer of `files_http`, which does its
+/// own checks of the caller, the owner and the transport again. `place` is held until the answer ends: an upload reads
+/// its whole body before it answers, and a download holds the place in its body until the last byte or the drop.
+async fn filed(
+    api: &Arc<DataApi>,
+    route: Route,
+    parts: &axum::http::request::Parts,
+    peer: SocketAddr,
+    body: &mut Option<Body>,
+    place: InFlight,
+) -> Result<Response, Refusal> {
+    let Some(files) = api.files.clone() else { return Err(Box::new(busy())) };
+    if matches!(route, Route::Upload) {
+        let response = crate::files_http::v1_upload_answer(&files, parts, peer.ip(), body.take()).await;
+        drop(place);
+        return Ok(response);
+    }
+    let Some(id) = file_id(parts.uri.path()) else { return Err(Box::new(crate::files_http::not_found())) };
+    let response = crate::files_http::v1_download_answer(&files, parts, peer.ip(), &id).await;
+    Ok(held_to_end(response, place))
+}
+
+/// The id of a `files/{id}` path, percent-decoded; `None` for a path that does not decode to UTF-8.
+fn file_id(path: &str) -> Option<String> {
+    let id = path.strip_prefix(PREFIX)?.strip_prefix("/files/")?;
+    percent_decode_str(id).decode_utf8().ok().map(std::borrow::Cow::into_owned)
+}
+
+/// `response` with `place` in its body: the place goes back when the body ends or is dropped (ruling 21).
+fn held_to_end(response: Response, place: InFlight) -> Response {
+    let (head, body) = response.into_parts();
+    let body = body.map_frame(move |frame| {
+        let _held = &place;
+        frame
+    });
+    Response::from_parts(head, Body::new(body))
 }
 
 /// The key of the limit of a credential: its kind and the binding id (never the token text).
