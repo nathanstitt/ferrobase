@@ -4,7 +4,7 @@
 //
 // Usage: node native/scripts/check-nitro.mjs --app <app dir> [--native <native dir>]
 // Exit 0 and no output when the rule holds. Exit 1 with one line for each problem when it does not. Exit 2 on bad usage.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -47,7 +47,7 @@ export function checkNitro({ nativeDir, appDir }) {
         }
     }
 
-    const copies = appCopies(app, native)
+    const copies = appCopies(app, native, problems)
     if (copies.length > 1) {
         problems.push(`The app tree has ${copies.length} copies of ${NITRO}. It must have one:`)
         for (const copy of copies) {
@@ -57,10 +57,10 @@ export function checkNitro({ nativeDir, appDir }) {
 
     // The native resolver looks upward from the real path of the importer first, so native/node_modules would win.
     const nativeModules = join(native, 'node_modules')
-    if (existsSync(nativeModules)) {
+    if (lstatOrNone(nativeModules, problems) !== undefined) {
         problems.push(`${nativeModules}: remove it. The Nitro tools and types are in codegen/ only`)
     }
-    for (const copy of nativeCopies(native)) {
+    for (const copy of nativeCopies(native, problems)) {
         problems.push(`${copy}: a copy of ${NITRO} under native/ outside codegen/`)
     }
 
@@ -174,11 +174,16 @@ function findPackageDir(startDir, name) {
 // looks upward from the real path of each importer, so the walk reads: the node_modules of the app and of each real
 // ancestor, nested node_modules, scopes, the .pnpm store of pnpm, and for each link (a `link:` dependency or a
 // workspace member) the node_modules of its real target and of each real ancestor of the target. The same for the
-// real ancestors of native/ (native/node_modules itself is a separate problem).
-function appCopies(app, native) {
-    const walker = { copies: new Map(), modules: new Set(), ancestors: new Set() }
-    walkUpward(walker, realOrSelf(app))
-    walkUpward(walker, dirname(realOrSelf(native)))
+// real ancestors of native/ (native/node_modules itself is a separate problem). A path that the walk cannot read
+// is a problem: a copy behind it would not be counted.
+function appCopies(app, native, problems) {
+    const walker = { copies: new Map(), modules: new Set(), ancestors: new Set(), problems }
+    for (const start of [app, dirname(native)]) {
+        const real = realPath(start, problems)
+        if (real !== undefined) {
+            walkUpward(walker, real)
+        }
+    }
     return [...walker.copies.values()].sort()
 }
 
@@ -196,24 +201,25 @@ function walkUpward(walker, start) {
 
 // Walks one node_modules directory once (by its real path), so a link cycle ends.
 function walkModules(walker, modules) {
-    if (!isDirectory(modules)) {
+    const { problems } = walker
+    if (!isDirectory(modules, problems)) {
         return
     }
-    const real = realpathSync(modules)
-    if (walker.modules.has(real)) {
+    const real = realPath(modules, problems)
+    if (real === undefined || walker.modules.has(real)) {
         return
     }
     walker.modules.add(real)
-    for (const entry of listDir(modules)) {
+    for (const entry of listDir(modules, problems)) {
         const path = join(modules, entry.name)
         if (entry.name === '.pnpm' && entry.isDirectory()) {
-            for (const stored of listDir(path)) {
+            for (const stored of listDir(path, problems)) {
                 if (stored.isDirectory()) {
                     walkModules(walker, join(path, stored.name, 'node_modules'))
                 }
             }
         } else if (entry.name.startsWith('@') && entry.isDirectory()) {
-            for (const scoped of listDir(path)) {
+            for (const scoped of listDir(path, problems)) {
                 visitPackage(walker, join(path, scoped.name), scoped)
             }
         } else {
@@ -223,40 +229,35 @@ function walkModules(walker, modules) {
 }
 
 function visitPackage(walker, path, entry) {
+    const { problems } = walker
     if (entry.name === NITRO) {
-        if (existsSync(join(path, 'package.json'))) {
-            const real = realpathSync(path)
-            if (!walker.copies.has(real)) {
+        if (statOrNone(join(path, 'package.json'), problems)?.isFile()) {
+            const real = realPath(path, problems)
+            if (real !== undefined && !walker.copies.has(real)) {
                 walker.copies.set(real, path)
             }
         }
     } else if (entry.isDirectory()) {
         walkModules(walker, join(path, 'node_modules'))
-    } else if (entry.isSymbolicLink() && isDirectory(path)) {
-        const target = realpathSync(path)
-        walkModules(walker, join(target, 'node_modules'))
-        walkUpward(walker, dirname(target))
-    }
-}
-
-function realOrSelf(path) {
-    try {
-        return realpathSync(path)
-    } catch {
-        return path
+    } else if (entry.isSymbolicLink() && isDirectory(path, problems)) {
+        const target = realPath(path, problems)
+        if (target !== undefined) {
+            walkModules(walker, join(target, 'node_modules'))
+            walkUpward(walker, dirname(target))
+        }
     }
 }
 
 // Each Nitro package directory below native/, but not below native/codegen/. It does not follow a link.
-function nativeCopies(native) {
+function nativeCopies(native, problems) {
     const copies = []
     const walk = (dir) => {
-        for (const entry of listDir(dir)) {
+        for (const entry of listDir(dir, problems)) {
             const path = join(dir, entry.name)
             if (dir === native && entry.name === 'codegen') {
                 continue
             }
-            if (entry.name === NITRO && isDirectory(path)) {
+            if (entry.name === NITRO && isDirectory(path, problems)) {
                 copies.push(path)
             } else if (entry.isDirectory()) {
                 walk(path)
@@ -267,22 +268,59 @@ function nativeCopies(native) {
     return copies.sort()
 }
 
-function listDir(dir) {
-    try {
-        return readdirSync(dir, { withFileTypes: true })
-    } catch (error) {
-        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
-            return []
-        }
-        throw error
+// The error codes that mean "there is nothing at this path": a missing entry, a file where a directory would be, or
+// a link that loops. Each other error (EACCES, EIO, …) is a problem, because the walk cannot see what is there.
+const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ELOOP'])
+
+function unreadable(path, error, problems) {
+    if (!ABSENT.has(error.code)) {
+        addProblem(problems, `${path}: cannot read (${error.code ?? error.message})`)
     }
 }
 
-function isDirectory(path) {
+function addProblem(problems, line) {
+    if (!problems.includes(line)) {
+        problems.push(line)
+    }
+}
+
+function listDir(dir, problems) {
     try {
-        return statSync(path).isDirectory()
-    } catch {
-        return false
+        return readdirSync(dir, { withFileTypes: true })
+    } catch (error) {
+        unreadable(dir, error, problems)
+        return []
+    }
+}
+
+function statOrNone(path, problems) {
+    try {
+        return statSync(path)
+    } catch (error) {
+        unreadable(path, error, problems)
+        return undefined
+    }
+}
+
+function lstatOrNone(path, problems) {
+    try {
+        return lstatSync(path)
+    } catch (error) {
+        unreadable(path, error, problems)
+        return undefined
+    }
+}
+
+function isDirectory(path, problems) {
+    return statOrNone(path, problems)?.isDirectory() === true
+}
+
+function realPath(path, problems) {
+    try {
+        return realpathSync(path)
+    } catch (error) {
+        addProblem(problems, `${path}: cannot resolve the real path (${error.code ?? error.message})`)
+        return undefined
     }
 }
 
@@ -306,7 +344,13 @@ function main() {
         process.exit(2)
     }
     const nativeDir = args.native ?? dirname(dirname(fileURLToPath(import.meta.url)))
-    const problems = checkNitro({ nativeDir, appDir: args.app })
+    let problems
+    try {
+        problems = checkNitro({ nativeDir, appDir: args.app })
+    } catch (error) {
+        // Fail closed on an error that the check did not expect.
+        problems = [`the check stopped: ${error.stack ?? error}`]
+    }
     if (problems.length > 0) {
         process.stderr.write(`check-nitro: the Nitro version rule fails.\n${problems.join('\n')}\n`)
         process.exit(1)
