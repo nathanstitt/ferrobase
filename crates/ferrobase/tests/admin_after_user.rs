@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
 };
 
 use common::{ferrobase, wait_guarded};
@@ -38,6 +38,8 @@ fn fixture_app() -> tempfile::TempDir {
 struct TestServer {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// Kept open: a dropped reader closes the pipe, and a later write of the server to stdout fails (`EPIPE`).
+    _stdout: BufReader<ChildStdout>,
     url: String,
     data: PathBuf,
 }
@@ -53,11 +55,17 @@ impl TestServer {
             .unwrap();
         let stdin = child.stdin.take();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut line).unwrap();
         let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
         let url = ready["url"].as_str().unwrap().to_string();
-        let data = std::fs::read_dir(tmp).unwrap().next().expect("the data directory").unwrap().path();
-        TestServer { child, stdin, url, data }
+        // Only the data directory of the server has this prefix (`src/test_server.rs`); other entries of `tmp` are not it.
+        let data = std::fs::read_dir(tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("ferrobase-test-server-")))
+            .expect("the data directory");
+        TestServer { child, stdin, _stdout: stdout, url, data }
     }
 
     fn post(&self, path: &str, body: &Value) -> Value {
