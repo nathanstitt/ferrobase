@@ -753,6 +753,21 @@ Controller ruling (keep, not refuse): `ota patch` keeps the app's own file secti
 - [ ] Step 2: implement; green. The combined file is a valid git patch (each section ends with a newline), so pnpm applies it.
 - [ ] Step 3: README: `ota patch` keeps the sections of files that it does not own; a hunk of the app in a file that the ferrobase patch owns is replaced at the next `ota patch`. Commit `ota: patch keeps the app's own hunks; check covers every patched file`.
 
+### Task 27: G124 users(role, id) index, and the README rule for a filter with an id cursor
+
+(Owner add 2026-12-24. Independent; run after Task 26.)
+
+**Files:**
+- Modify: `crates/ferrobase/core/schema.ts` (declare the index on `users` the way other indexes of core are declared), `crates/ferrobase/core/schema.compiled.json` (regenerate with the repo's own command, not by hand — find it: grep `schema.compiled.json` in crates/ferrobase and tools/)
+- Create: `crates/ferrobase/core/migrations/0010_users_role_id.sql` (the next number at this main; the format of the others: `-- ferrobase migration, format 1`, `-- up` / `-- down`; generate it with the repo's migration command if there is one). Do not edit a released migration (0001-0009).
+- Modify: `crates/ferrobase/src/core_package.rs` (the migration list, ~21-30)
+- Modify: README.md, at the `db.find` cursor / paging text.
+- Test: a test beside the existing core-schema tests (grep `core_package` in crates/ferrobase/tests and src).
+
+Rule: index name follows the core naming (`"ix_users:role,id"` style; match what the migration generator writes for a two-column index). Test `the_users_role_index_serves_a_role_read_with_an_id_range`: open a core database with all core migrations, seed 20,000 users (several roles; random roles are fine), run `ANALYZE`, then `EXPLAIN QUERY PLAN` of `SELECT ... FROM users WHERE role = ?1 AND id > ?2 ORDER BY id LIMIT ?3` (bound values, never SQL text from a variable) uses the new index (the plan detail names it). Red first: before the migration the plan names another index or the primary key. README (ASD-STE100): an index for a filter that goes with a cursor over `id` must end with `id`; else, after `ANALYZE`, SQLite can pick the `id` index and read each row (measured 92-370 ms, against 3-11 ms with the index that ends with `id`).
+
+- [ ] Red test; migration + schema + list; green; README; commit `core: users(role, id) index; README: an index for a cursor ends with id`.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
