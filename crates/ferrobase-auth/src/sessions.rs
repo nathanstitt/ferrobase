@@ -2,7 +2,7 @@
 //! the end of sessions and the ended-session set, the bearer check, and the sign-in with a password.
 //!
 //! [`Auth::end_sessions`], the refresh and the trim are the only code that sets `ended_at`; each ends through
-//! [`Auth::ended_in`] and [`Auth::after_end`]: the commit, then the ended-session set, then the sockets.
+//! `Auth::ended_in` and `Auth::after_end`: the commit, then the ended-session set, then the sockets.
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::{UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind};
@@ -1107,6 +1107,34 @@ impl Auth {
                 .optional()
             })
             .map_err(storage)
+    }
+
+    /// The user who causes the writes of an admin route (R40 to R47): the signed-in user of `actor`, with the session
+    /// values of `caller` (its kind, and `mfa` of its session row), as the socket gives them. The `after` hooks of these
+    /// writes see this user, and their audit rows name it. Only `Actor::User` gives a user: `None` for each other actor.
+    /// The value comes from the session of the route, never from the body of the request, and it changes no authority.
+    ///
+    /// # Errors
+    ///
+    /// `session_ended` when the session row is gone, `storage`.
+    pub(crate) fn admin_writer(&self, caller: &Caller, actor: &Actor) -> AuthResult<Option<ferrobase_data::User>> {
+        let Actor::User { id, role, .. } = actor else { return Ok(None) };
+        // Only a session of the kind `user` has `mfa` (spec 22a); an API token and impersonation never do.
+        let mfa = if caller.kind == SessionKind::User {
+            let (session, user) = (caller.session.clone(), id.to_string());
+            self.db
+                .auth_read(move |conn| {
+                    conn.query_row("SELECT mfa_at IS NOT NULL FROM _sessions WHERE id = ?1 AND user = ?2", params![session, user], |row| {
+                        row.get::<_, bool>(0)
+                    })
+                    .optional()
+                })
+                .map_err(storage)?
+                .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?
+        } else {
+            false
+        };
+        Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), caller.kind, mfa)))
     }
 
     /// R2: a sign-in with a name and a password (spec 12.1, 13, 14). The order: a browser on a plain HTTP origin that

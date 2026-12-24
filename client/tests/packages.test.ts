@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import type { ClientPackageEntry, PackageHelpTopic } from 'ferrobase:packages'
+import type { BuildIdentity, ClientPackageEntry, PackageHelpTopic } from 'ferrobase:packages'
 import {
     EMPTY_IMAGE_URI,
     fetchHelpValues,
@@ -29,6 +29,7 @@ const list: readonly ClientPackageEntry[] = [
         name: 'notes',
         version: '1.0.0',
         mount: '/notes',
+        publicMount: '/p/notes',
         nav: { label: 'B', icon: 'note', order: 20 },
         settings: [{ id: 'general', label: 'General', load: () => Promise.resolve({ default: undefined }) }],
         help: [topic('notes', 'sharing', { order: 2 }), topic('notes', 'getting-started', { order: 1 })],
@@ -37,11 +38,20 @@ const list: readonly ClientPackageEntry[] = [
         name: 'mail',
         version: '2.0.0',
         mount: null,
+        publicMount: null,
         nav: { label: 'Z', icon: 'mail', order: 10 },
         settings: [],
         help: [topic('mail', 'imap')],
     },
-    { name: 'books', version: '0.1.0', mount: '/books', nav: { label: 'A', icon: 'book', order: 10 }, settings: [], help: [] },
+    {
+        name: 'books',
+        version: '0.1.0',
+        mount: '/books',
+        publicMount: null,
+        nav: { label: 'A', icon: 'book', order: 10 },
+        settings: [],
+        help: [],
+    },
 ]
 
 describe('navigation', () => {
@@ -53,7 +63,7 @@ describe('navigation', () => {
     })
 
     test('K1 a package with no nav is not listed, and equal orders and labels go by name', () => {
-        const bare: ClientPackageEntry = { name: 'bare', version: '1', mount: '/bare', nav: null, settings: [], help: [] }
+        const bare: ClientPackageEntry = { name: 'bare', version: '1', mount: '/bare', publicMount: null, nav: null, settings: [], help: [] }
         const twin = (name: string): ClientPackageEntry => ({ ...bare, name, nav: { label: 'Same', icon: 'x', order: 1 } })
         expect(navigation([bare, twin('b'), twin('a')]).map(entry => entry.package)).toEqual(['a', 'b'])
     })
@@ -275,5 +285,18 @@ describe('types', () => {
         const bare = list[0]!.nav.label
         const checked = list[0]!.nav?.label
         expect(bare).toBe(checked)
+    })
+
+    test('the build identity has the shape of build.json and is read-only', () => {
+        const identity: BuildIdentity = {
+            app: { commit: 'a'.repeat(40), builtAt: 1_700_000_000_000 },
+            server: { version: '0.1.0' },
+            packages: { notes: { version: '1.0.0', commit: null } },
+        }
+        // @ts-expect-error a field of the identity is read-only
+        identity.app.commit = null
+        // @ts-expect-error the index signature of the packages is read-only
+        identity.packages.mail = { version: '2.0.0', commit: null }
+        expect(identity.packages.notes?.commit).toBe(null)
     })
 })

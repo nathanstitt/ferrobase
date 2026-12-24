@@ -341,14 +341,17 @@ impl BackendInputs {
         }
     }
 
-    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
-    /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
-    /// bytes: a changed, new or removed template is a change).
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules, the build
+    /// identity that server code reads and the list of migration files (package, name, text) are equal, and so are the
+    /// files of `<app>/mail/` that the loader reads (their names and bytes: a changed, new or removed template is a
+    /// change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.build == other.bundle.build
+            && self.bundle.route_memory == other.bundle.route_memory
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -624,7 +627,7 @@ impl Backend {
 type ShutdownEnd = std::sync::mpsc::Receiver<Result<(), WriterPanicked>>;
 
 /// Stops `database` on a thread of its own and waits for it with `wait` ([`STOP_LIMIT`] in the product; a test gives a
-/// wait that it ends): the failure path of [`start_backend`], which is not async. At the limit the thread goes on, with no
+/// wait that it ends): the failure path of `start_backend`, which is not async. At the limit the thread goes on, with no
 /// one to wait for it.
 fn shutdown_within(
     database: Arc<Database>,
@@ -696,7 +699,7 @@ pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInpu
     start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &convert, |_| {})
 }
 
-/// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
+/// `start_backend` that gives the database to `opened` as soon as it is open, before its migrations: the dev session
 /// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
 /// It blocks (the load of the pool, the writer): the dev session runs it on a blocking thread, inside the runtime that
 /// runs the job runner. The pool gets the engine counts `counts` of the session or the command that starts it.
@@ -1586,20 +1589,23 @@ pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &Ap
     watch.set_server_entries(server_entries_of(app));
     watch.set_client_packages(app.client_packages());
     watch.set_package_imports(app.package_imports());
+    watch.set_build_identity(app.build_identity());
 }
 
 /// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
 /// The app's manifests do not load (the errors of `app::base_set`); the map of the imports between packages cannot be
-/// made (the errors of `app::package_imports_of`).
+/// made (the errors of `app::package_imports_of`); a bad env value of the build identity (`app::build_identity_of`).
 pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
     let imports = crate::app::package_imports_of(dir, &packages)?;
+    let build = crate::app::build_identity_of(dir, &packages)?;
     watch.set_server_entries(starts_of(&packages));
     watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
     watch.set_package_imports(imports);
+    watch.set_build_identity(build);
     Ok(())
 }
 
@@ -1626,7 +1632,16 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access: access_of(app)?,
+        grants: app.grants(),
+        build_id: build_id.to_string(),
+        build: app.build_identity(),
+        step_modules,
+        route_memory: app.route_memory(),
+    })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1647,8 +1662,15 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;
-    let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
+    let pool = start_pool(without_route_memory(bundle), app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
+}
+
+/// `bundle` for a pool that runs no route call and no `rpc.define` call (the check load, the data steps of
+/// `migrate down`): with no route memory. The pool of such a check does not know the operator maximum
+/// (`--call-memory-max-mb`), so a cut there would log a false `route_memory_cut`; the serving pool cuts and logs.
+pub(crate) fn without_route_memory(bundle: Bundle) -> Bundle {
+    Bundle { route_memory: std::collections::BTreeMap::new(), ..bundle }
 }
 
 /// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
@@ -2008,6 +2030,42 @@ mod tests {
         assert_eq!(client.read_close().await, Some((code, reason.into())));
     }
 
+    /// Ruling 16 of user-sql-read: the check load of `dev` and `build` (`check_load`) runs no call, so it cuts no route
+    /// memory and logs no `route_memory_cut`. The operator maximum of the serving pool (for example
+    /// `--call-memory-max-mb 512`) can allow 300 MiB, and the check pool does not know it. The bundle keeps the value of
+    /// the manifest for the serving pool.
+    #[tokio::test]
+    async fn the_check_load_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let log = ferrobase_testlog::Capturing::start();
+        let inputs = load(&app).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+        let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+        assert_eq!(inputs.bundle.route_memory.get(&notes), Some(&(300 * 1024 * 1024)));
+    }
+
+    /// The twin of the test above for the pool of the data steps of `migrate down` (`migrate::steps_pool`): it runs no
+    /// route call, so it cuts no route memory and logs no `route_memory_cut`.
+    #[tokio::test]
+    async fn the_data_step_pool_of_migrate_down_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let data = ferrobase_testlog::private_tempdir();
+        let log = ferrobase_testlog::Capturing::start();
+        let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+    }
+
     /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
     /// of the server code on the pool of the backend (the `before` hook of `notes/authors` enqueues the job
     /// `note-digest`), and after a restart the job waits in `_jobs` for the runner of the new backend. The copy delays the
@@ -2281,7 +2339,7 @@ mod tests {
 
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
@@ -2299,8 +2357,10 @@ mod tests {
             config: std::collections::BTreeMap::new(),
             secrets: std::collections::BTreeMap::new(),
             capabilities,
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: ferrobase_data::PackageName::parse("crm").unwrap(),
@@ -2347,5 +2407,28 @@ mod tests {
         let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
+    }
+
+    /// Plan G85, ruling 11: two inputs that differ only in the build identity of the bundle are not the same, so a dev
+    /// backend loads the new identity that server code reads. The twin: the same identity is the same.
+    #[test]
+    fn a_new_build_identity_is_a_change_of_the_inputs() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = App {
+            dir: dir.path().to_path_buf(),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+            package_imports: Default::default(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+        };
+        let templates = Arc::new(Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES).unwrap());
+        let old = BackendInputs::of_build(app.clone(), Bundle::empty(), templates, Arc::default()).unwrap();
+        assert!(old.same_as(&old.with_grants(app.clone(), Bundle::empty())), "the same identity");
+        let mut build = ferrobase_data::BuildIdentity::unknown();
+        build.app.commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let new = old.with_grants(app, Bundle { build, ..Bundle::empty() });
+        assert!(!old.same_as(&new), "a new identity");
     }
 }

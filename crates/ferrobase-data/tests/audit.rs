@@ -556,6 +556,31 @@ fn a_system_write_of_the_control_socket_records_the_kind_cli() {
     );
 }
 
+/// D16b (plan small-fixes-6, Task 3): a system write that a signed-in user caused (`system_write_checked_by` with
+/// `Some(alice)`, as an admin route) has alice as the caller of its commit, and its audit rows record the kind `user`
+/// with her id, in place of the kind that it is given. The twin with `None` keeps no caller and the kind `system`.
+#[test]
+fn a_system_write_that_a_user_caused_records_that_user() {
+    let fx = open();
+
+    let (by, ()) =
+        fx.db.system_write_checked_by(ActorKind::System, Some(alice()), |_| Ok(()), vec![insert("u1", "a")], |_| Ok(())).unwrap();
+    let (plain, ()) =
+        fx.db.system_write_checked_by(ActorKind::System, None, |_| Ok(()), vec![set("u1", "title", "b")], |_| Ok(())).unwrap();
+
+    let by_alice = |row: Audited| Audited { actor_kind: "user".into(), actor: Some(test_id("alice")), ..row };
+    assert_eq!(
+        audited(&fx.db),
+        [
+            by_alice(system_row(by, "create", "u1", None, json!({ "title": [null, "a"] }))),
+            system_row(plain, "update", "u1", None, json!({ "title": ["a", "b"] })),
+        ]
+    );
+    let callers: Vec<(u64, Option<User>)> =
+        fx.commits.lock().unwrap().iter().filter(|c| [by, plain].contains(&c.seq)).map(|c| (c.seq, c.origin.caller.clone())).collect();
+    assert_eq!(callers, [(by, Some(alice())), (plain, None)]);
+}
+
 /// D17 (Task 3): a write that names an enabled user as its actor (`Origin::actor`) records that user, also when it has
 /// another caller (the named actor wins) and on a raw statement. Its authority stays full.
 #[test]

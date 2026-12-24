@@ -9,6 +9,7 @@ pub mod aggregate;
 pub mod audit;
 mod authority;
 pub mod authorizer;
+mod build_identity;
 mod capture;
 pub mod connection;
 mod cron;
@@ -29,6 +30,7 @@ pub mod package_lock;
 pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
+mod progress;
 mod raw_sql;
 mod read_fragment;
 pub mod read_only;
@@ -62,6 +64,7 @@ pub use aggregate::{
 };
 pub use audit::{AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditRegistration, AuditRegistrationError, AuditSet};
 pub use authority::{Authority, CheckOperation};
+pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
 pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,

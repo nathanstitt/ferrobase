@@ -5,8 +5,8 @@
 //!    entry and calendar (the segment of the request path or the calendar id). Another href is 404 with no read: an href
 //!    that does not parse as a path below a root of `dav` (no 400), and an object path of another calendar, also of an
 //!    object that the user can read (S6).
-//! 3. The hrefs are taken in groups of [`PAGE_ROWS`]. The rows of one group are read as the user (`as_user`, S1) with
-//!    `find_within` in pages of [`PAGE_ROWS`] rows and `PAGE_BYTES` stored bytes (P7, S16): first the live rows whose
+//! 3. The hrefs are taken in groups of `PAGE_ROWS`. The rows of one group are read as the user (`as_user`, S1) with
+//!    `find_within` in pages of `PAGE_ROWS` rows and `PAGE_BYTES` stored bytes (P7, S16): first the live rows whose
 //!    `href` is one of the names, then for each name `<row id>.ics` that no `href` gave, the live row with that id and no
 //!    `href` (spec 10.1, as a path read). A row that the rules hide is not read, so its href is 404 with the bytes of a
 //!    missing or soft-deleted object (S3).

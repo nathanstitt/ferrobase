@@ -16,6 +16,7 @@
 
 declare module 'ferrobase:server' {
     import type { EventFilter, EventPage } from '@ferrobase/client/auth/events'
+    import type { BuildIdentity } from '@ferrobase/client/build-identity'
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
@@ -638,7 +639,7 @@ declare module 'ferrobase:server' {
     export interface AuthContext {
         /**
          * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
-         * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
+         * manager view (the own events, and those of each user who is not a superuser, of any role, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
          * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`
@@ -700,6 +701,45 @@ declare module 'ferrobase:server' {
         put: RouteRegistration
         patch: RouteRegistration
         delete: RouteRegistration
+    }
+
+    /** The request of a page document for a `pages.frameAncestors` function. */
+    export interface FrameRequest {
+        /** The decoded value of each `:name` of the pattern. */
+        readonly params: Readonly<Record<string, string>>
+        /** The raw path of the request: the percent forms stay, and the query is not in it. */
+        readonly path: string
+    }
+    /**
+     * The context of a `pages.frameAncestors` function. It has no user. `admin.db` has full authority; the module's `db`
+     * throws `unavailable_here` in the call.
+     */
+    export interface FrameContext {
+        readonly params: Readonly<Record<string, string>>
+        /** Full authority, as `ctx.admin.db` of a route. The visitor of the page has no session, so no `ctx.db` acts for a user. */
+        readonly admin: { readonly db: AdminDb }
+    }
+    /**
+     * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
+     * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
+     * `'none'`.
+     */
+    export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
+    /**
+     * The frame policy of the page documents of the app (not of `/api`, files or assets). `pattern` is a page path in the
+     * grammar of `routes` with literals and `:name` only: a `*name` is refused, so a sub-path never matches. A pattern whose
+     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused, and so is `/` (the app index). A literal segment
+     * matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`). Two patterns of one shape, in one package or in
+     * two packages, refuse the load (`frame_conflict`). It works only while the entry module loads.
+     *
+     * The server calls `fn` at each load of a page document whose path matches. A throw, a timeout, an answer of another
+     * shape, or one origin that is not valid gives `'none'` (the page cannot be framed).
+     */
+    export const pages: {
+        frameAncestors(
+            pattern: string,
+            fn: (request: FrameRequest, ctx: FrameContext) => FrameAncestorsAnswer | Promise<FrameAncestorsAnswer>,
+        ): void
     }
 
     /** The context of a function of `rpc.define`. It has no `params` and no `route`: a call is no request. */
@@ -1264,6 +1304,12 @@ declare module 'ferrobase:server' {
      * then the ids are random (spec section 11.4).
      */
     export function newId(): string
+
+    /**
+     * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What
+     * build.json holds"). Frozen; it works at load too.
+     */
+    export const build: BuildIdentity
 
     // Only the declarations above with `export` are the module's exports.
     export {}

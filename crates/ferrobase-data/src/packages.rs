@@ -90,7 +90,7 @@ impl PackageAccess {
     }
 }
 
-/// The table of the installed set. **[hard]**
+/// The table of the installed set. **\[hard\]**
 pub(crate) const PACKAGES_DDL: &str = "CREATE TABLE IF NOT EXISTS _packages (
     name TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('js', 'rust')),

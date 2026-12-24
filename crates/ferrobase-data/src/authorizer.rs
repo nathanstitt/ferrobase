@@ -42,7 +42,7 @@ thread_local! {
 /// Sets the chain as the authorizer of `conn`, with the layers `layers` for the life of the connection. The open of a
 /// connection installs it with no layer; a later call replaces the layers of the connection (each of them), never the
 /// layers of a statement. Each chain has, first, the layer that keeps the audit log read-only
-/// ([`crate::audit::read_only_layer`], design 4.4): no call can install a chain without it, and its refusal is the
+/// (`crate::audit::read_only_layer`, design 4.4): no call can install a chain without it, and its refusal is the
 /// message of a refused write of `audit`.
 pub fn install(conn: &Connection, given: Vec<Layer>) {
     let mut layers = Vec::with_capacity(given.len() + 1);

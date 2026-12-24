@@ -176,7 +176,7 @@ impl Default for ThreadHooks {
 
 impl BackendThreads {
     /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
-    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// it as the final stop, within `STOP_LIMIT`. The lock of the data directory is free after it (when the session
     /// holds it no more).
     ///
     /// # Errors
@@ -1464,6 +1464,7 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_
         .map(|package| ClientDirs {
             package: package.name.clone(),
             routes: package.routes.clone(),
+            public_routes: package.public_routes.clone(),
             help: package.help.clone(),
             components: package
                 .settings
@@ -2757,6 +2758,13 @@ impl DevSession {
         if imports_changed {
             self.watch.set_package_imports(package_imports);
         }
+        // A new build identity (a new commit or package version at this load, ruling 13 of plan G85) is a Routes batch
+        // too: `ferrobase:packages` holds it, and the full build reads it from the watch.
+        let build_identity = new.app.build_identity();
+        if build_identity != self.watch.build_identity() {
+            self.watch.set_build_identity(build_identity);
+            self.client_moved = true;
+        }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
             // Steps 2 and 3 are skipped when no backend runs.
@@ -3024,12 +3032,12 @@ impl DevSession {
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
-    /// [`BackendHooks::fire_stop_limit`]).
+    /// `BackendHooks::fire_stop_limit`).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
         backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
-    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// The end of [`STOP_LIMIT`] from now, or the test hook `BackendHooks::fire_stop_limit`. The future holds no
     /// borrow of the session (see `start_with`).
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
         self.stop_limit.start()
@@ -3656,6 +3664,7 @@ mod client_dirs_tests {
             companion: None,
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
             help: None,

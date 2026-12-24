@@ -256,6 +256,7 @@ fn package(name: &str, bools: &[&str], tokens: &[(&str, &str)], app: &Path) -> C
         companion: None,
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: Some("help".to_string()),

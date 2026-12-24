@@ -465,6 +465,10 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
     // 26: one tag writer (`write_tag`) for every cache directory, with a generic tag text (G83); the step is the same.
     (26, "b5712c11b13c8a568b92295219d0afa2d0afe3281b5f8e2588c87ad825b466e1"),
+    // 27: doc comments (rustdoc warnings); the step is the same.
+    (27, "7c758773659ddfaf12b96014577809d01a1b36790f98cbf8bf6fea26e890b6b3"),
+    // 28: ClientPackage has public_routes (G33): a test literal of react_compiler.rs changed; the step is the same.
+    (28, "81b754cf34c6e5c8bc842c7adf3f50e848e1fa1c9b19380eb1b95f34decc26f9"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

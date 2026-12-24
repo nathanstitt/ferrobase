@@ -39,6 +39,7 @@ mod server_code;
 mod tls;
 
 // The test files.
+mod admin_after_user;
 mod audit;
 mod audit_trim;
 mod auth_api_token_cli;
@@ -53,6 +54,7 @@ mod base_set;
 mod boards;
 mod build_command;
 mod build_data;
+mod build_identity;
 mod build_native;
 mod channels;
 mod client_packages;
@@ -155,6 +157,7 @@ mod ota_store;
 mod ota_store_review11;
 mod package_command;
 mod package_routes;
+mod page_frames;
 mod process_state;
 mod push_cli;
 mod push_keys;

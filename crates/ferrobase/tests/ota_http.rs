@@ -3,11 +3,11 @@
 use crate::common;
 use crate::ota_support;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use common::raw_http::{Reply, request, send};
 use common::{EXAMPLE, Server, ferrobase, serve_command};
 use ferrobase_build::{FileEntry, IosLinkSet};
 use ota_support::{asset_path, hbc_bundle, write_manifest};
@@ -91,59 +91,8 @@ fn write_generation(data: &Path, number: u64) {
     std::fs::write(data.join("ota/generation"), format!("{number} {nonce}\n")).unwrap();
 }
 
-/// An answer: the status, the headers (names in lower case) and the body bytes.
-struct Answer {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Answer {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&self.body)))
-    }
-}
-
-/// Sends `method path` with `headers` on a new connection (`Connection: close`) and reads the head.
-fn send(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> (BufReader<TcpStream>, u16, Vec<(String, String)>) {
-    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let status = line.split(' ').nth(1).unwrap_or_else(|| panic!("no status line: {line:?}")).parse().unwrap();
-    let mut head = Vec::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        let (name, value) = line.split_once(':').unwrap();
-        head.push((name.to_ascii_lowercase(), value.trim().to_string()));
-    }
-    (reader, status, head)
-}
-
-/// One request, to the end of the answer. The server sends `Content-Length` (no chunks) on each OTA answer.
-fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
-    let (mut reader, status, headers) = send(server, method, path, headers);
-    let mut body = Vec::new();
-    reader.read_to_end(&mut body).unwrap();
-    Answer { status, headers, body }
-}
-
-fn get(server: &Server, path: &str) -> Answer {
+/// The server sends `Content-Length` (no chunks) on each OTA answer, so the raw body is the answer's bytes.
+fn get(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[])
 }
 
@@ -286,7 +235,7 @@ fn another_method_is_405() {
 }
 
 /// The JSON of a refusal: at most 1024 bytes, with `error` and `message`.
-fn refusal(answer: &Answer, status: u16, code: &str) -> Value {
+fn refusal(answer: &Reply, status: u16, code: &str) -> Value {
     assert_eq!(answer.status, status, "{:?}", String::from_utf8_lossy(&answer.body));
     assert!(answer.body.len() <= 1024, "{}", answer.body.len());
     assert_eq!(answer.header("content-type"), Some("application/json"));
@@ -839,7 +788,7 @@ fn a_download_ends_after_its_update_is_swept() {
         ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"])["updateId"].as_str().unwrap().to_string();
     let server = start(&data, &work.path().join("log"));
     let hash = ferrobase_build::asset_hash(&sha).unwrap();
-    let (mut reader, status, head) = send(&server, "GET", &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{hash}"), &[]);
+    let (mut reader, status, head) = send(&server, "GET", &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{hash}"), &[], b"");
     assert_eq!(status, 200);
     assert!(head.contains(&("content-length".to_string(), big.len().to_string())), "{head:?}");
     let mut start_of_body = vec![0u8; 4096];

@@ -10,7 +10,7 @@
 //! - the code around it: the version of the crate's wrapper (`WRAPPER_VERSION`) and of this step
 //!   ([`STEP_VERSION`]). A test of each records the hash of the source files that its version covers and fails
 //!   when they change and the version does not;
-//! - the options text of the build ([`Build::key_text`]: the options of the compiler, `jsx-in-js`, `outlining`,
+//! - the options text of the build (`Build::key_text`: the options of the compiler, `jsx-in-js`, `outlining`,
 //!   and `worklet-directives`), so the web build and the native build never read the entries of the other, and
 //!   iOS and Android share them;
 //! - `map` or `no map`;
@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 26;
+pub(crate) const STEP_VERSION: u32 = 28;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";

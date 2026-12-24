@@ -440,8 +440,8 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// - For each registered collection `c` with the read rule `R`:
 ///   `(<collection> IS ? AND EXISTS (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record> AND <R on t>))`.
 /// - For each registered `c` with a parent field into `p`, whose read rule is `P`: `(<collection> IS ? AND NOT EXISTS
-///   (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record>) AND EXISTS (SELECT 1 FROM "<p>" AS t WHERE t."id" IS <parent> AND
-///   <P on t>))`.
+///   (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record>) AND EXISTS (SELECT 1 FROM "<p>" AS t WHERE t."id" IS <parent>
+///   AND <P on t>))`.
 ///
 /// The address of `c` is a bound value. Each table name comes from a validated collection name, as in `exists_sql`, and
 /// takes the schema prefix of the context (`main.` in a read as a user, `read_fragment`). The rules on `t` take their `exists` aliases from the same counter as the rest of the rule, so no alias appears twice. The

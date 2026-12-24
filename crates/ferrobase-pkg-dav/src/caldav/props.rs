@@ -97,7 +97,7 @@ pub fn timezone_text(zone: &str) -> Option<String> {
 
 /// The IANA name of the zone of the first VTIMEZONE of the calendar text `text`; `None` when the text fails the
 /// structure check (S15: it runs before `calcard`), has no VTIMEZONE, or its TZID is not a known zone. A client text:
-/// the caller runs it in `resolve::blocking` (spec 7.3, S35), as [`zones_of`] does.
+/// the caller runs it in `resolve::blocking` (spec 7.3, S35), as `zones_of` does.
 #[must_use]
 pub fn zone_of(text: &str) -> Option<String> {
     super::scan::scan(text).ok()?;

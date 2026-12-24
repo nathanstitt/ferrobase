@@ -30,7 +30,7 @@ use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
 use crate::runtime::{
-    Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives,
+    Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
 };
 use crate::seed_clock::{SEED_CLOCK_MODULE, SEED_CLOCK_TEXT};
@@ -48,8 +48,9 @@ pub(crate) const LOAD_CALL: u64 = 0;
 const LOAD_BACKSTOP_LIMITS: u32 = 2;
 
 /// The wall backstop of a load under `limit`: `None` when it is too large for a `Duration` (a backstop that never
-/// comes; the CPU limit stays).
-pub(crate) fn load_backstop(limit: Duration) -> Option<Duration> {
+/// comes; the CPU limit stays). Public for the tests whose watchdog must outlast the wait of the host for a load.
+#[must_use]
+pub fn load_backstop(limit: Duration) -> Option<Duration> {
     limit.checked_mul(LOAD_BACKSTOP_LIMITS)
 }
 
@@ -320,12 +321,15 @@ pub(crate) struct Unit {
     job_failed: Cell<bool>,
     /// The memory limit, in bytes.
     memory: usize,
+    /// The places of a shared thread that the runtime holds (`call::places_of` of `memory`); 1 for a write runtime.
+    places: usize,
 }
 
 impl Unit {
     /// A new runtime with the memory limit `memory`, the JS stack limit, its own interrupt handler and rejection
-    /// tracker, and one `AsyncContext::full` (so it has `DOMException`: facts file, section 12, fact 1b).
-    async fn create(memory: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
+    /// tracker, and one `AsyncContext::full` (so it has `DOMException`: facts file, section 12, fact 1b). It holds
+    /// `places` places of a shared thread.
+    async fn create(memory: usize, places: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
         let timer = &start.timer;
         let runtime = AsyncRuntime::new()?;
         runtime.set_memory_limit(memory).await;
@@ -343,6 +347,7 @@ impl Unit {
             ends,
             job_failed: Cell::new(false),
             memory,
+            places,
         })
     }
 
@@ -404,7 +409,7 @@ impl Unit {
             self.state.refusals.clear();
             let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
             self.runtime.set_loader(resolver, loader).await;
-            let (loading, stage) = self.start_runtime().await?;
+            let (loading, stage) = self.start_runtime(&bundle.build.to_json()).await?;
             let mut stage = Some(stage);
             self.settle(loading).await?;
             // A read of the test build only: a test clock that moves at each read moves in the glue here.
@@ -457,11 +462,12 @@ impl Unit {
 
     /// Sets the shared natives, declares `ferrobase:seed-clock`, and evaluates `ferrobase:runtime` (its synchronous part),
     /// which imports it. Gives the function `stage` of the module, read from its namespace: no code of a package can import
-    /// the module, so only Rust holds it.
-    async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
+    /// the module, so only Rust holds it. `build_json` is the JSON text of the build identity of the bundle, which the module
+    /// parses one time into the export `build` of each package.
+    async fn start_runtime(&self, build_json: &str) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
             .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
-                set_natives(&ctx, &self.state)?;
+                set_natives(&ctx, &self.state, build_json)?;
                 // Declared, not evaluated: it is evaluated as the import of the runtime module, the one module that the
                 // resolver lets import it. The loader never serves it.
                 Module::declare(ctx.clone(), SEED_CLOCK_MODULE, SEED_CLOCK_TEXT).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
@@ -732,7 +738,7 @@ impl Unit {
 /// holds: the open requests, the entry function, the promise of each call). A value that is left beside a pending or
 /// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
-    let Unit { runtime, context, state, ends: _, job_failed, memory: _ } = unit;
+    let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
     state.clear_values();
     drop(state);
     drop(ManuallyDrop::into_inner(context));
@@ -747,7 +753,7 @@ pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
         drop(runtime);
     } else {
         std::mem::forget(runtime);
-        note_kept(control, kind, objects);
+        note_kept(control, kind, objects, places);
     }
 }
 
@@ -794,6 +800,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Channel => "channel",
         RegistrationKind::ChannelRule => "channelRule",
         RegistrationKind::Listener => "listener",
+        RegistrationKind::FrameAncestors => "frameAncestors",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));
@@ -905,7 +912,8 @@ impl Engine {
             RuntimeKind::Write => start.settings.memory_bytes,
             RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
         };
-        let unit = Unit::create(memory, &control, start).await?;
+        // The first load of a shared thread is the size of one place.
+        let unit = Unit::create(memory, 1, &control, start).await?;
         control.loads.fetch_add(1, Ordering::SeqCst);
         // The host waits for this load until its wall backstop on the real clock plus the grace
         // (`RuntimeThread::start`), not through `running()`.
@@ -945,6 +953,11 @@ impl Engine {
                 self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
             }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
+            Message::Prepare { reply } => {
+                let ready = self.prepare_write().await;
+                reply(ready);
+                Flow::Go
+            }
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
                 let answer = match &self.write {
@@ -997,9 +1010,47 @@ impl Engine {
         begun.map_or_else(TraceContext::none, |begun| begun.trace.clone())
     }
 
-    /// The runtimes of a shared thread: its started calls, its idle runtimes and the runtimes that it kept.
+    /// The memory limit of the runtime of the call `begun` on a shared thread: its own (`CallStart::memory_bytes`) or the
+    /// one of the thread.
+    fn memory_of(&self, begun: &Begun) -> usize {
+        match self.start.kind {
+            RuntimeKind::Shared { call_memory_bytes, .. } => begun.memory_bytes.unwrap_or(call_memory_bytes),
+            RuntimeKind::Write => self.start.settings.memory_bytes,
+        }
+    }
+
+    /// The places of a shared thread that a runtime of `memory` bytes holds.
+    fn places_of(&self, memory: usize) -> usize {
+        match self.start.kind {
+            RuntimeKind::Shared { call_memory_bytes, .. } => crate::call::places_of(memory, call_memory_bytes),
+            RuntimeKind::Write => 1,
+        }
+    }
+
+    /// The places of a shared thread that its runtimes hold: its started calls, its idle runtimes and the runtimes that
+    /// it kept, each by its memory (ruling 16 of user-sql-read).
     fn places_taken(&self) -> usize {
-        self.calls.len() + self.idle.len() + self.control.kept.load(Ordering::SeqCst)
+        let calls: usize = self.calls.values().map(|call| self.places_of(self.memory_of(&call.begun))).sum();
+        let idle: usize = self.idle.iter().map(|unit| unit.places).sum();
+        calls.saturating_add(idle).saturating_add(self.control.kept_places.load(Ordering::SeqCst))
+    }
+
+    /// True when the first waiting call can start on this shared thread of `calls` places: an idle runtime of its memory
+    /// is there, or its places are free. An idle runtime of another memory never goes to it (a raised runtime must not
+    /// serve a normal call, nor the reverse); while such runtimes hold the places that it needs, they are dropped.
+    async fn shared_room(&mut self, calls: usize) -> bool {
+        let Some(memory) = self.waiting.front().map(|begun| self.memory_of(begun)) else {
+            return false;
+        };
+        if self.idle.iter().any(|unit| unit.memory == memory) {
+            return true;
+        }
+        let needed = self.places_of(memory);
+        while self.places_taken().saturating_add(needed) > calls {
+            let Some(unit) = self.idle.pop() else { return false };
+            release(unit, "shared", &self.control).await;
+        }
+        true
     }
 
     /// Starts the calls that wait, in arrival order, while the thread has room: a write runtime with no call, or a
@@ -1011,7 +1062,7 @@ impl Engine {
             }
             let room = match self.start.kind {
                 RuntimeKind::Write => self.calls.is_empty(),
-                RuntimeKind::Shared { calls, .. } => !self.idle.is_empty() || self.places_taken() < calls,
+                RuntimeKind::Shared { calls, .. } => self.shared_room(calls).await,
             };
             if !room {
                 return Flow::Go;
@@ -1032,10 +1083,17 @@ impl Engine {
 
     async fn start_write(&mut self, begun: Begun) -> Flow {
         let id = begun.id;
+        // The slot takes no new session until the runtime settles again (`finish_one`). A nested call finds it busy
+        // already; the store is the same.
+        self.control.settle(Settle::Busy);
         self.control.send(id, CallEvent::Started);
+        // The take of a slot loads a runtime whose last load failed (`prepare_write`), so this load is a fallback only.
         if self.write.is_none()
             && let Err(end) = self.reload_write().await
         {
+            if self.calls.is_empty() {
+                self.control.settle(Settle::LoadFailed);
+            }
             self.control.end(id, end);
             return Flow::Go;
         }
@@ -1055,7 +1113,9 @@ impl Engine {
         let id = begun.id;
         self.control.send(id, CallEvent::Started);
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
-        let idle = self.idle.pop();
+        // Only an idle runtime of the memory of the call serves it.
+        let memory = self.memory_of(&begun);
+        let idle = self.idle.iter().rposition(|unit| unit.memory == memory).map(|index| self.idle.remove(index));
         if let Some(unit) = &idle {
             unit.state.reset_rejections();
         }
@@ -1075,20 +1135,34 @@ impl Engine {
         if let Some(call) = self.calls.get_mut(&id) {
             call.unit = Some(unit);
         }
+        #[cfg(feature = "test-support")]
+        self.note_memory_peak();
         self.turn(id, action).await
+    }
+
+    /// Notes the memory limits of the runtimes that this shared thread holds now (its calls, its idle runtimes and its
+    /// kept runtimes) in the peak of the thread (feature `test-support`): a test checks that the peak never passes the
+    /// memory of a thread.
+    #[cfg(feature = "test-support")]
+    fn note_memory_peak(&self) {
+        let RuntimeKind::Shared { call_memory_bytes, .. } = self.start.kind else { return };
+        let calls: usize = self.calls.values().filter_map(|call| call.unit.as_ref()).map(|unit| unit.memory).sum();
+        let idle: usize = self.idle.iter().map(|unit| unit.memory).sum();
+        let kept = self.control.kept_places.load(Ordering::SeqCst).saturating_mul(call_memory_bytes);
+        self.control.memory_peak.fetch_max(calls.saturating_add(idle).saturating_add(kept), Ordering::SeqCst);
     }
 
     /// A new runtime for the call `id` of a shared thread, with the load of the bundle inside the time of the call and
     /// under the load limit. `Err(None)`: the thread stops. A load that fails ends only its call.
     async fn load_call(&mut self, id: u64) -> Result<Unit, Option<CallEnd>> {
-        let RuntimeKind::Shared { call_memory_bytes, .. } = self.start.kind else {
+        let RuntimeKind::Shared { .. } = self.start.kind else {
             return Err(Some(CallEnd::LoadFailed("a write thread has no call runtime".to_string())));
         };
-        let (deadline, budget) = match self.calls.get(&id) {
-            Some(call) => (call.begun.deadline, call.budget),
+        let (deadline, budget, memory) = match self.calls.get(&id) {
+            Some(call) => (call.begun.deadline, call.budget, self.memory_of(&call.begun)),
             None => return Err(None),
         };
-        let unit = match Unit::create(call_memory_bytes, &self.control, &self.start).await {
+        let unit = match Unit::create(memory, self.places_of(memory), &self.control, &self.start).await {
             Ok(unit) => unit,
             Err(error) => return Err(Some(self.call_load_failed(id, &error))),
         };
@@ -1143,7 +1217,7 @@ impl Engine {
 
     /// Makes the runtime of a write thread with a new load (on the real clock, under the load limit).
     async fn reload_write(&mut self) -> Result<(), CallEnd> {
-        let unit = Unit::create(self.start.settings.memory_bytes, &self.control, &self.start)
+        let unit = Unit::create(self.start.settings.memory_bytes, 1, &self.control, &self.start)
             .await
             .map_err(|error| CallEnd::LoadFailed(error.to_string()))?;
         self.control.loads.fetch_add(1, Ordering::SeqCst);
@@ -1472,17 +1546,45 @@ impl Engine {
                 {
                     self.recreate(reason, calls).await;
                 }
+                // A runtime that stays loaded settles before the end goes out: the next session finds its slot ready.
+                if self.calls.is_empty() && self.write.is_some() {
+                    self.control.settle(Settle::Ready);
+                }
             }
         }
         if let Some(cpu) = used {
             self.control.send(id, CallEvent::Used { cpu });
         }
+        // The end goes out before the new load: the caller does not wait for it, and the load is not in its CPU time
+        // (ruling 12).
         self.control.end(id, end);
-        if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() && !self.control.stopping() {
-            // The next call finds the runtime ready; a load that fails is tried again at the next call.
-            let _ = self.reload_write().await;
+        if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() {
+            // The slot takes no new session until this load ends; a load that fails is tried again by the take of the
+            // slot (`prepare_write`), before the writer.
+            if !self.control.stopping() {
+                let _ = self.reload_write().await;
+            }
+            self.control.settle(if self.write.is_some() { Settle::Ready } else { Settle::LoadFailed });
         }
         Flow::Go
+    }
+
+    /// Loads the write runtime again for the take of a slot whose last load failed (`Settle::LoadFailed`): the session
+    /// gets its lease after the load, so the load is not in the writer and not in a hook limit. True when the runtime
+    /// is ready.
+    async fn prepare_write(&mut self) -> bool {
+        if self.start.kind != RuntimeKind::Write || !self.calls.is_empty() {
+            return false;
+        }
+        // The slot is not settled while the load runs: a take that stops its wait (past the wait for a load) frees a
+        // slot that no other session takes before the load ends.
+        self.control.settle(Settle::Busy);
+        if self.write.is_none() {
+            let _ = self.reload_write().await;
+        }
+        let ready = self.write.is_some();
+        self.control.settle(if ready { Settle::Ready } else { Settle::LoadFailed });
+        ready
     }
 
     /// Throws the write runtime away (through the rule of the drop) and counts it. The new load comes after the end of

@@ -9,7 +9,7 @@ use crate::npm::NpmName;
 use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
-/// The `formatVersion` of the compiled manifest (spec 5.1). **[hard]**
+/// The `formatVersion` of the compiled manifest (spec 5.1). **\[hard\]**
 pub const MANIFEST_FORMAT: u32 = 1;
 
 /// A JS package or a Rust package (spec 3).
@@ -73,6 +73,47 @@ pub struct Capabilities {
     pub listen: Vec<String>,
 }
 
+/// The most origins of `csp.connectSrc` (plan G73).
+pub const MAX_CONNECT_SRC: usize = 16;
+
+/// The schemes of an origin of `csp.connectSrc`.
+pub const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
+
+/// What a package adds to the Content Security Policy of the app HTML (plan G73).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestCsp {
+    /// The origins that join `connect-src`: `scheme://host[:port]` in lowercase, each once, at most
+    /// [`MAX_CONNECT_SRC`].
+    ///
+    /// A stored manifest reads this list without a check: one bad row must not stop `serve` or block its own
+    /// uninstall, and the origins of a policy come from the manifest compiled again at start.
+    #[serde(default)]
+    pub connect_src: Vec<String>,
+}
+
+/// The origins of `list` in lowercase, in their order: at most [`MAX_CONNECT_SRC`], each a strict origin of
+/// [`CONNECT_SCHEMES`], each once. The error is the message of the first wrong entry.
+fn connect_origins(list: &[String]) -> Result<Vec<String>, String> {
+    if list.len() > MAX_CONNECT_SRC {
+        return Err(format!("more than {MAX_CONNECT_SRC} entries"));
+    }
+    let mut origins = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(origin) = ferrobase_js::pages::web_origin(entry, &CONNECT_SCHEMES) else {
+            return Err(format!(
+                "\"{}\" is not an origin: use https, wss, http or ws, a host and an optional port, with no path",
+                clip(entry)
+            ));
+        };
+        if origins.contains(&origin) {
+            return Err(format!("\"{}\" is given two times", clip(entry)));
+        }
+        origins.push(origin);
+    }
+    Ok(origins)
+}
+
 /// One entry of the app's navigation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -119,6 +160,10 @@ pub struct ClientParts {
     /// The entries that the package gives to slots (`client.slots`), by `<definer>.<name>`.
     #[serde(default, deserialize_with = "slots_of_input")]
     pub slots: BTreeMap<String, Vec<SlotEntry>>,
+    /// The directory of the public routes (`client.publicRoutes`), the pages that open with no session. It has no
+    /// default: a default name would make a directory public in silence. A stored text of an older binary has none.
+    #[serde(default)]
+    pub public_routes: Option<String>,
 }
 
 /// One entry that a package gives to a slot.
@@ -180,7 +225,8 @@ pub struct HelpTokenSource {
     pub setting: String,
 }
 
-/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always.
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **\[hard\]** The keys are written in this order, each always
+/// but `routeMemoryMb`, which is written only when it has a value.
 ///
 /// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent
 /// (ruling 6: a path that the manifest omits gets its default only when the file or directory exists).
@@ -217,10 +263,20 @@ pub struct CompiledManifest {
     pub secrets: BTreeMap<String, SecretKey>,
     /// What the package asks for.
     pub capabilities: Capabilities,
+    /// The origins that the package adds to the policy of the app HTML. A stored manifest with no `csp` adds none
+    /// (ruling C2).
+    #[serde(default)]
+    pub csp: ManifestCsp,
     /// The client parts.
     pub client: ClientParts,
     /// The native modules of the client.
     pub native_modules: Vec<String>,
+    /// The memory limit of the call of each route and `rpc.define` function of the package, in MiB (`routeMemoryMb`);
+    /// `None` keeps the memory of a
+    /// call of a shared thread (`--shared-call-memory-mb`). The only key that a manifest with no value leaves out, so that
+    /// it stores the JSON of an older binary (ruling 26 of user-sql-read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_memory_mb: Option<u32>,
 }
 
 impl CompiledManifest {
@@ -284,13 +340,20 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let mut client = raw.client.unwrap_or_default();
     client.routes = ctx.path(&root, "client.routes", client.routes, "routes", true)?;
     client.help = ctx.path(&root, "client.help", client.help, "help", true)?;
+    client.public_routes = ctx.path(&root, "client.publicRoutes", client.public_routes, "", true)?;
+    check_routes_apart_on_disk(&ctx, &root, &client)?;
 
     let config = raw.config.unwrap_or_default();
     let secrets = raw.secrets.unwrap_or_default();
     check_settings(&ctx, &config, &secrets)?;
     let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
+    let csp = check_csp(&ctx, raw.csp.unwrap_or_default())?;
     check_client(&ctx, &client, &config)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
+    // The operator maximum (`--call-memory-max-mb`) is not known here: the package operation checks it.
+    if raw.route_memory_mb == Some(0) {
+        return Err(ctx.err("manifest_field", "routeMemoryMb", "must be a whole number of MiB of at least 1"));
+    }
 
     Ok(CompiledManifest {
         format_version: MANIFEST_FORMAT,
@@ -308,8 +371,10 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
         config,
         secrets,
         capabilities,
+        csp,
         client,
         native_modules,
+        route_memory_mb: raw.route_memory_mb,
     })
 }
 
@@ -337,8 +402,11 @@ struct RawManifest {
     config: Option<BTreeMap<String, ConfigKey>>,
     secrets: Option<BTreeMap<String, SecretKey>>,
     capabilities: Option<RawCapabilities>,
+    #[serde(default)]
+    csp: Option<RawCsp>,
     client: Option<ClientParts>,
     native_modules: Option<Vec<String>>,
+    route_memory_mb: Option<u32>,
 }
 
 /// `capabilities` as given: `sql` keeps `false` apart from absent, so that a given `false` can be refused.
@@ -350,6 +418,14 @@ struct RawCapabilities {
     sql: Option<bool>,
     #[serde(default)]
     listen: Vec<String>,
+}
+
+/// `csp` as given; each origin is checked by `check_csp`.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCsp {
+    #[serde(default)]
+    connect_src: Vec<String>,
 }
 
 type Checked<T> = Result<T, ManifestError>;
@@ -716,6 +792,12 @@ fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> 
     Ok(Capabilities { fetch: raw.fetch, sql: raw.sql.unwrap_or(false), listen: raw.listen })
 }
 
+/// `csp` (plan G73): the origins of `connectSrc` in lowercase, each once.
+fn check_csp(ctx: &Ctx, raw: RawCsp) -> Checked<ManifestCsp> {
+    let connect_src = connect_origins(&raw.connect_src).map_err(|message| ctx.err("manifest_csp", "csp.connectSrc", message))?;
+    Ok(ManifestCsp { connect_src })
+}
+
 fn is_label(text: &str) -> bool {
     (1..=MAX_LABEL_CHARS).contains(&text.chars().count()) && !text.chars().any(is_line_break_or_control)
 }
@@ -839,15 +921,44 @@ fn check_slots(ctx: &Ctx, slots: &BTreeMap<String, Vec<SlotEntry>>) -> Checked<(
     Ok(())
 }
 
+/// The message of `client.routes` and `client.publicRoutes` that are one directory, or one inside the other.
+const ROUTES_NOT_APART: &str =
+    "the public routes and the routes must be two directories, neither inside the other: a file of both would open as a public page";
+
+/// Whether the relative paths `a` and `b` are one directory, or one is inside the other, by their parts.
+fn nested(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// `client.routes` and `client.publicRoutes` of a JS package are apart as real directories too: a link inside the
+/// package can give one directory two names (the security checklist of plan package-mounts).
+fn check_routes_apart_on_disk(ctx: &Ctx, root: &Path, client: &ClientParts) -> Checked<()> {
+    let (Some(routes), Some(public)) = (&client.routes, &client.public_routes) else { return Ok(()) };
+    let real =
+        |field: &str, path: &str| root.join(path).canonicalize().map_err(|_| ctx.err("manifest_path", field, "the path cannot be read"));
+    let (routes, public) = (real("client.routes", routes)?, real("client.publicRoutes", public)?);
+    if routes.starts_with(&public) || public.starts_with(&routes) {
+        return Err(ctx.err("manifest_client", "client.publicRoutes", ROUTES_NOT_APART));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
         return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
     }
-    for (field, path) in [("client.routes", &client.routes), ("client.help", &client.help)] {
+    for (field, path) in [("client.routes", &client.routes), ("client.publicRoutes", &client.public_routes), ("client.help", &client.help)]
+    {
         if path.as_deref().is_some_and(has_hidden_part) {
             return Err(fail(field, "a path part must not start with . or be node_modules"));
         }
+    }
+    if let (Some(routes), Some(public)) = (&client.routes, &client.public_routes)
+        && nested(routes, public)
+    {
+        return Err(fail("client.publicRoutes", ROUTES_NOT_APART));
     }
     check_help_tokens(ctx, client, config)?;
     check_slot_types(ctx, &client.slot_types)?;

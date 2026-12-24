@@ -1596,6 +1596,32 @@ async fn a_new_package_route_reloads_and_the_entry_has_it() {
     h.stop().await;
 }
 
+/// Plan package-mounts: an edit of `ferrobase.packageRoutes` in the root `package.json` is the `config` class (a new
+/// engine), and its full build has the route keys at the new mount.
+#[tokio::test]
+async fn a_change_of_package_routes_is_a_new_engine() {
+    let mut h = start_with_client().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    let mut socket = page_on_home(&mut h).await;
+    let package = h
+        .read("package.json")
+        .replace("\"type\": \"module\"", "\"type\": \"module\", \"ferrobase\": { \"packageRoutes\": { \"dir\": \"a/(app)\" } }");
+    h.send_one(h.write("package.json", &package));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    socket.close().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/a/(app)/shelf/index.tsx\"") && !entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    // The new engine has the number 2: its patches are under its own path.
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_MOUNTS_TWO:")));
+    assert_eq!(next_action(&mut h).await, Action::Refresh);
+    let frame = socket.next().await;
+    assert!(frame["js"]["url"].as_str().is_some_and(|url| url.starts_with("/__ferrobase/dev/payload/2/")), "{frame}");
+    h.stop().await;
+}
+
 /// Spec 14.4.7: a change of the `exports` or of the `name` of a package's `package.json` is a full build (the files of
 /// the imports by npm name can change); a change of another field is not.
 #[tokio::test]
@@ -1629,6 +1655,29 @@ async fn a_changed_nav_reaches_the_packages_module_in_one_batch() {
     assert_eq!(next_action(&mut h).await, Action::Reload);
     let after = packages_text(&mut h).await;
     assert!(after.contains("MARKER_NAV_LABEL"), "{after}");
+    h.stop().await;
+}
+
+/// A shell page that reads `build` of `ferrobase:packages` as well as the packages.
+const BUILD_PAGE: &str = "import { build, packages } from 'ferrobase:packages'\nexport default function Packages() {\n    return [build.app.commit, packages.map((p) => [p.name, p.settings.map((s) => s.load()), p.help.map((h) => h.load())])]\n}\n";
+
+/// Plan G85, ruling 13: a load of the app that reads a new commit (here a new HEAD, and the same manifest written again
+/// to start the load) is a Routes batch, and the new identity reaches `ferrobase:packages`.
+#[tokio::test]
+async fn a_new_commit_at_a_load_reaches_the_packages_module() {
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+    let old_ref = format!("{OLD}\n");
+    let mut added = client_added();
+    added.extend([("app/packages.tsx", BUILD_PAGE), (".git/HEAD", "ref: refs/heads/main\n"), (".git/refs/heads/main", old_ref.as_str())]);
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let before = packages_text(&mut h).await;
+    assert!(before.contains(OLD) && !before.contains(NEW), "{before}");
+    std::fs::write(h.path(".git/refs/heads/main"), format!("{NEW}\n")).unwrap();
+    h.send_one(h.write("packages/shelf/manifest.ts", NOTES_MANIFEST));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let after = packages_text(&mut h).await;
+    assert!(after.contains(NEW) && !after.contains(OLD), "{after}");
     h.stop().await;
 }
 

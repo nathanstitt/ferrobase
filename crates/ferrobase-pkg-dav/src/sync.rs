@@ -14,7 +14,7 @@
 //! never got it from a sync, and a name read now could be the name of a row that the user cannot read, or of another
 //! member.
 //!
-//! A calendar's changed rows are read as the user with `find_within` in pages ([`calendar_sync`]; S1, S16): a page of
+//! A calendar's changed rows are read as the user with `find_within` in pages (`calendar_sync`; S1, S16): a page of
 //! object texts has a byte bound, and the answer body is one buffer within `maxAnswerBytes`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +45,7 @@ use crate::xml::write::{MsResponse, PropStat, PropValue, response_xml};
 /// The text before the parts of a token.
 const PREFIX: &str = "urn:ferrobase:dav:sync:";
 
-/// `urn:ferrobase:dav:sync:<database id>:<entry>:<scope id>:<seq>` **[hard]**
+/// `urn:ferrobase:dav:sync:<database id>:<entry>:<scope id>:<seq>` **\[hard\]**
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncToken {
     /// The id of the database.
@@ -383,7 +383,7 @@ async fn read_page(state: &DavState, scope: &SyncScope, token: Option<&str>, lim
 /// Spec 17.2: the members since `token` (or all, with no token), the new token, and `truncated` when a limit cut it.
 ///
 /// One answer has at most `limit` (at most 1000) changes, cut on the end of a commit; a cut answer's token is the number
-/// of its last change. Each changed row is read again as `user` ([`reread`]): a row that is hidden, soft-deleted or no
+/// of its last change. Each changed row is read again as `user` (`reread`): a row that is hidden, soft-deleted or no
 /// longer in the folder is gone. A member that a departure and a newer row both name is changed.
 ///
 /// # Errors

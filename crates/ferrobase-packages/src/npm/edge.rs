@@ -1,4 +1,4 @@
-//! The edges of a lock row (ruling 15). **[hard]**
+//! The edges of a lock row (ruling 15). **\[hard\]**
 //!
 //! The form: `{"<key>": {"range": "<as written>", "name": "<target>", "to": "<version>" | "app"}}`, compact, keys in
 //! order, `name` only for an alias and written between `range` and `to`.

@@ -5,7 +5,7 @@
 //! is free at once), and the delete of the `_dav_props` rows of the row. A stale row is 412 with `If-Match`; else the row
 //! is read and checked again one time, with the hook, then 409.
 //!
-//! A COPY or a MOVE with `Overwrite: T` onto an object removes it with the same checks ([`removal`]), in the transaction
+//! A COPY or a MOVE with `Overwrite: T` onto an object removes it with the same checks (`removal`), in the transaction
 //! of its own write.
 
 use axum::body::Body;

@@ -1,6 +1,6 @@
-//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar, a calendar object or an
-//! address book (spec 3, 13.2, 13.4; RFC 4918 sections 9.10 and 9.11; R-C10), and the lock check that each write method
-//! calls before its hook ([`check`]). The LOCK of a card comes in dav-4 Task 3.
+//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar, a calendar object, an address
+//! book or a card (spec 3, 13.2, 13.4; RFC 4918 sections 9.10 and 9.11; R-C10), and the lock check that each write
+//! method calls before its hook (`check`).
 //!
 //! A LOCK of a missing calendar object is 409 `dav_lock_no_object` and makes nothing: an empty object is not a valid
 //! calendar text, so the lock-null resource of a file has no calendar twin.

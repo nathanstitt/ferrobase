@@ -1,7 +1,7 @@
 //! The `calendar-query` REPORT (spec 14.3; rulings 12, 13, P6, P7, P10; S1, S12, S16, S17, S24, S32, S34, S35).
 //!
 //! 1. The candidates are the live rows of the calendar that the index can match (ruling 12), read as the user
-//!    (`as_user`, S1) with `find_within` in pages of [`PAGE_ROWS`] rows and [`PAGE_BYTES`] stored bytes (P7). A VTODO
+//!    (`as_user`, S1) with `find_within` in pages of `PAGE_ROWS` rows and `PAGE_BYTES` stored bytes (P7). A VTODO
 //!    query and a query with no `time-range` on the component read each live row of the calendar (P10).
 //! 2. Each candidate's text is the text that GET answers (`object_text`: the merged text when the web app changed the
 //!    row). The structure check, the parse, the filter, the expansion and the `calendar-data` of a row run in

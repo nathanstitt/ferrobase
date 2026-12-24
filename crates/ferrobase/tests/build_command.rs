@@ -117,10 +117,10 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let result = json(&output);
     let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
-    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
+    for key in ["build", "buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
-    assert_eq!(result["formatVersion"], 4);
+    assert_eq!(result["formatVersion"], 5);
     // One entry module for each package with server code, in the load order: `drive` needs `notes`.
     let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
     assert_eq!(entries, ["server/calendar.js", "server/contacts.js", "server/notes.js", "server/drive.js"]);
