@@ -17,6 +17,7 @@ use bytes::Bytes;
 use ferrobase_data::files::{FileRecord, PutError};
 use ferrobase_packages::package_data::{PackageData, PackageFiles};
 
+use crate::after_commit::{PendingCopy, copy_users, pending_rows};
 use crate::auth_results::AuthResults;
 use crate::filters::{FilterInput, FilterResult, InboundPath, run_chain};
 use crate::ids::{ClockIds, RowIds};
@@ -31,7 +32,8 @@ use crate::smtp::session::RcptRefusal;
 use crate::smtp::{Envelope, SessionLimits};
 use crate::store::blob::{RawError, RawSource, put_raw};
 use crate::store::deliver::{CopyMeta, CopyOutcome, CopyPlan, CopyTarget, QuotaMode, Signed, Store, StoreError, store_copies};
-use crate::store::parse::{CalendarPart, MAX_HEADER_BLOCK_BYTES, ParsedMessage, PartEntry};
+use crate::store::parse::{CalendarPart, MAX_HEADER_BLOCK_BYTES, ParsedMessage, PartEntry, parse_message};
+use crate::store::pending::PrivateWrite;
 use crate::store::trace::{Prepared, TraceInput, prepare, trace_block};
 
 /// The window of the dedupe of the inbound path (R-MAIL-2): 7 days, in milliseconds.
@@ -62,6 +64,83 @@ pub struct StoredCopy {
     pub calendar: Option<CalendarPart>,
     /// The auth results.
     pub auth: Option<Arc<AuthResults>>,
+}
+
+impl StoredCopy {
+    /// Reads the copy `message` again after the commit (ruling 24): the index row (a whole row: no field selection,
+    /// ruling 30), the member users of its mailbox, its part list and stored auth results, and the bytes of the first
+    /// `text/calendar` part by its range (`PackageFiles::open`). The reads of the rows run in `spawn_blocking`. `None`
+    /// when the message is gone. A calendar part that cannot be read or parsed gives `calendar: None`.
+    ///
+    /// # Errors
+    /// `Data` for a failed read of a row (or no data handle); `Files` for a failed read of the file row.
+    pub async fn load(inst: &Arc<MailInstance>, message: &str) -> Result<Option<StoredCopy>, StoreError> {
+        let (Some(data), Some(files)) = (inst.cx.system(), inst.cx.files()) else {
+            return Err(StoreError::Data(ferrobase_packages::package_data::DataError::Storage("the context has no data".to_string())));
+        };
+        let id = message.to_string();
+        let read = ferrobase_spawn::spawn_blocking(move || {
+            let Some(row) = data.get(crate::rows::MESSAGES, &id)? else { return Ok(None) };
+            let mailbox = text(&row, "mailbox").unwrap_or_default().to_string();
+            let users = mailbox_users(&data, &mailbox)?.into_iter().map(|(user, _)| user).collect::<Vec<_>>();
+            Ok(Some((row, mailbox, users)))
+        })
+        .await
+        .map_err(|_| StoreError::Files("task_failed".to_string()))?;
+        let Some((row, mailbox, users)) = read.map_err(StoreError::Data)? else { return Ok(None) };
+        let json = |name: &str| match row.get(name) {
+            Some(ferrobase_data::Value::Json(value)) => Some(value.clone()),
+            Some(ferrobase_data::Value::Text(value)) => serde_json::from_str(value).ok(),
+            _ => None,
+        };
+        let parts: Vec<PartEntry> = json("parts").and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+        let auth = json("auth").and_then(|value| serde_json::from_value::<AuthResults>(value).ok()).map(Arc::new);
+        let calendar = match parts.iter().find(|part| part.part_type == "text/calendar") {
+            Some(part) => calendar_of(inst, &files, &row, part).await?,
+            None => None,
+        };
+        Ok(Some(StoredCopy {
+            message: message.to_string(),
+            mailbox,
+            thread: text(&row, "thread").unwrap_or_default().to_string(),
+            users,
+            verdict: text(&row, "verdict").and_then(Verdict::parse).unwrap_or(Verdict::Accept),
+            from_address: text(&row, "from_address").unwrap_or_default().to_string(),
+            subject: text(&row, "subject").unwrap_or_default().to_string(),
+            parts,
+            calendar,
+            auth,
+        }))
+    }
+}
+
+/// The calendar part of `part` (a `text/calendar` entry of the index row `row`): its header block and body read from the
+/// blob by their range, then parsed as one message (the method and the decoded text, as the delivery parse gives them).
+async fn calendar_of(
+    inst: &MailInstance,
+    files: &PackageFiles,
+    row: &ferrobase_data::Row,
+    part: &PartEntry,
+) -> Result<Option<CalendarPart>, StoreError> {
+    let Some(raw) = text(row, "raw").map(str::to_string) else { return Ok(None) };
+    let lookup = files.clone();
+    let record = ferrobase_spawn::spawn_blocking(move || lookup.get(&raw))
+        .await
+        .map_err(|_| StoreError::Files("task_failed".to_string()))?
+        .map_err(|error| StoreError::Files(error.code.to_string()))?;
+    let Some(record) = record else { return Ok(None) };
+    let start = part.header[0];
+    let len = part.body[0].saturating_add(part.body[1]).saturating_sub(start);
+    let Ok(mut blob) = files.open(&record, Some(ferrobase_data::files::ByteRange { start, len })).await else { return Ok(None) };
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    loop {
+        match blob.next_chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(parse_message(&bytes, &crate::extract::job::parse_limits(inst)).calendar)
 }
 
 /// The result of [`receive`].
@@ -343,11 +422,26 @@ async fn store(inst: &Arc<MailInstance>, message: Message<'_>, (data, files): (P
         received_at: now,
         quota: QuotaMode::Grace,
     };
-    let job =
-        CopiesJob { inst: Arc::clone(inst), data: data.clone(), files, parsed: Arc::clone(&parsed), first, targets, meta, dkim_b, now };
+    let job = CopiesJob {
+        inst: Arc::clone(inst),
+        data: data.clone(),
+        files,
+        parsed: Arc::clone(&parsed),
+        first,
+        targets,
+        meta,
+        dkim_b,
+        now,
+        auth: filter.auth.clone(),
+    };
     let Some(copies) = blocking(id, "store", move || job.run()).await else {
         return InboundOutcome::StorageFailed;
     };
+    // The rows of the work after the commit are committed: the runner runs them in its own task, so the reply does
+    // not wait for them (ruling 24).
+    if copies.iter().any(|(_, copy)| matches!(copy, CopyOutcome::Stored { .. })) {
+        inst.after_commit.wake();
+    }
     let stored = stored_copies(id, &data, &copies, &parsed, &filter).await;
     for copy in &stored {
         if inst.extract_queue.try_send(copy.message.clone()).is_err() {
@@ -439,6 +533,8 @@ struct CopiesJob {
     meta: CopyMeta,
     dkim_b: Option<String>,
     now: i64,
+    /// The auth results of the message, for the `wants` check of the hooks.
+    auth: AuthResults,
 }
 
 impl CopiesJob {
@@ -454,17 +550,22 @@ impl CopiesJob {
             blobs.push(blob);
             metas.push(CopyMeta { id: ids.new_id().map_err(|error| error.code().to_string())?, ..self.meta.clone() });
         }
-        let plans: Vec<CopyPlan<'_>> = self
-            .targets
-            .iter()
-            .zip(blobs.iter().zip(&metas))
-            .map(|(target, (blob, meta))| CopyPlan {
-                blob,
-                target,
-                meta,
-                extra: self.inst.store_fault_write(&target.mailbox).into_iter().collect(),
-            })
-            .collect();
+        let mut plans: Vec<CopyPlan<'_>> = Vec::with_capacity(self.targets.len());
+        for (target, (blob, meta)) in self.targets.iter().zip(blobs.iter().zip(&metas)) {
+            let mut extra: Vec<PrivateWrite> = self.inst.store_fault_write(&target.mailbox).into_iter().collect();
+            // Ruling 24, carry 1: the after-commit rows of the copy commit in the one transaction of the copies, so a
+            // rolled-back delivery writes none and a crash after the commit loses none. A duplicate writes none of them.
+            let (users, push_users) = copy_users(&self.data, &target.mailbox).map_err(|error| error.code().to_string())?;
+            let copy = PendingCopy {
+                mailbox: &target.mailbox,
+                users: &users,
+                verdict: meta.verdict,
+                parsed: &self.parsed,
+                auth: Some(&self.auth),
+            };
+            extra.extend(pending_rows(&ids, &self.inst, &meta.id, &copy, &push_users, self.now).map_err(|error| error.code().to_string())?);
+            plans.push(CopyPlan { blob, target, meta, extra });
+        }
         let store = Store { data: &self.data, files: &self.files, settings: &self.inst.settings, ids: &ids };
         let signed = Signed { dkim_b: self.dkim_b.as_deref(), since_ms: self.now.saturating_sub(DEDUPE_WINDOW_MS) };
         // delivery: the package's routing chose the mailbox from `mailproto/addresses`; no user acts here, so the audit

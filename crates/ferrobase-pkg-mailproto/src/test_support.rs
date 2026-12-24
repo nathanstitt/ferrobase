@@ -21,6 +21,7 @@ use ferrobase_data::{
     Authority, Busy, CollectionName, Database, DbError, NoServerCode, OffboardPlan, OffboardSource, Op, PackageAccess, PackageName, Peers,
     Row, ServerCode, User, UserId, Value,
 };
+use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushTarget};
 use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
@@ -29,10 +30,11 @@ use ferrobase_packages::offboard::rust_offboard_steps;
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
-use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
+use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers, PushRequest};
 use ferrobase_packages::rust::audit_registrations;
 use ferrobase_packages::rust_package::{PackageContext, PoolSource, RustPackage, RustPackages, SeedContext, SeedEnd};
 use ferrobase_sync::auth::SessionKind;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::{DECL, Mail};
@@ -110,6 +112,62 @@ pub struct MailHarness {
     js_pool: Option<Arc<Pool>>,
     /// The files service of the context ([`MailHarness::trim_files`]).
     files: Arc<Files>,
+    /// The push service of the context.
+    push: Arc<RecordingPush>,
+    /// The crash seam of [`MailHarness::with_after_commit_paused`].
+    after_commit_paused: bool,
+}
+
+/// The registries of the catalogue of [`MailHarness::with_registry`].
+pub const DEFAULT_CATALOGUE: [RegistryDecl; 3] = [crate::EXTRACT, crate::DELIVERED, crate::FILTERS];
+
+/// A push service of the tests: it records each request, and answers `sent` = the number of target users that have a
+/// device ([`RecordingPush::add_device`]); a user with no device gets `sent == 0` and no error (as the push service).
+#[derive(Default)]
+pub struct RecordingPush {
+    sent: watch::Sender<Vec<PushRequest>>,
+    devices: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl std::fmt::Debug for RecordingPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingPush").field("sent", &self.sent.borrow().len()).finish_non_exhaustive()
+    }
+}
+
+impl RecordingPush {
+    /// Gives `user` one device.
+    pub fn add_device(&self, user: &str) {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner).insert(user.to_string());
+    }
+
+    /// Each request so far, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<PushRequest> {
+        self.sent.borrow().clone()
+    }
+
+    /// The requests, as a watch: a test waits on it.
+    #[must_use]
+    pub fn watch(&self) -> watch::Receiver<Vec<PushRequest>> {
+        self.sent.subscribe()
+    }
+}
+
+/// The handle of the context over a shared [`RecordingPush`].
+struct PushHandle(Arc<RecordingPush>);
+
+impl AppPush for PushHandle {
+    fn send(&self, request: PushRequest) -> AppPushFuture {
+        let devices = self.0.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let sent = match &request.target {
+            AppPushTarget::Users(users) => users.iter().filter(|user| devices.contains(*user)).count(),
+            AppPushTarget::Devices(ids) => ids.len(),
+        };
+        self.0.sent.send_modify(|requests| requests.push(request));
+        let sent = u32::try_from(sent).unwrap_or(u32::MAX);
+        Box::pin(std::future::ready(Ok(AppPushCounts { sent, failed: 0, disabled: 0 })))
+    }
 }
 
 impl std::fmt::Debug for MailHarness {
@@ -167,13 +225,13 @@ impl MailHarness {
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
-    /// imports `ferrobase:server`), and whose catalogue has the registries `mailproto.extract` and `mailproto.filters`.
-    /// The context gives the pool.
+    /// imports `ferrobase:server`), and whose catalogue has the registries [`DEFAULT_CATALOGUE`]. The context gives the
+    /// pool.
     ///
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::with_registry_catalogue(settings, code, &[crate::EXTRACT, crate::FILTERS]).await
+        MailHarness::with_registry_catalogue(settings, code, &DEFAULT_CATALOGUE).await
     }
 
     /// As [`MailHarness::with_registry`], with the registries `catalogue` in the catalogue of the pool (for example only
@@ -192,8 +250,60 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &[crate::EXTRACT, crate::FILTERS])), None, HarnessSecrets::of(&[]))
-            .await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &DEFAULT_CATALOGUE)), None, HarnessSecrets::of(&[])).await
+    }
+
+    /// The harness with the crash seam of the after-commit work (plan mail-3, Task 12): each instance of
+    /// [`MailHarness::offline_instance`] has its runner paused, so its task does not start and its `wake` does nothing
+    /// (the cut between the commit and the run). [`MailHarness::restart`] makes an instance with no seam.
+    #[must_use]
+    pub fn with_after_commit_paused(mut self) -> MailHarness {
+        self.after_commit_paused = true;
+        self
+    }
+
+    /// The push service of the context: it records each send (plan mail-3, Task 12).
+    #[must_use]
+    pub fn push(&self) -> &Arc<RecordingPush> {
+        &self.push
+    }
+
+    /// Stops `old`, waits for each of its `tasks`, and makes a new instance on the same context, database and files, with
+    /// the hooks of `old`, no crash seam and an empty `FakeDns`; then starts its after-commit tasks
+    /// ([`crate::MailInstance::start_after_commit`]) and gives them. The offboard source of the harness build stays set.
+    ///
+    /// # Panics
+    /// When a task of `old` does not end in the hang guard or panics, or the settings do not parse: this is a test helper.
+    pub async fn restart(
+        &self,
+        old: &Arc<crate::MailInstance>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    ) -> (Arc<crate::MailInstance>, Vec<tokio::task::JoinHandle<()>>) {
+        old.stop();
+        for task in tasks {
+            tokio::time::timeout(CLIENT_HANG_GUARD, task).await.expect("the task ends at the stop").expect("the task does not panic");
+        }
+        let inst = self.instance_of(old.after_commit_hooks.clone(), false);
+        let tasks = inst.start_after_commit();
+        (inst, tasks)
+    }
+
+    /// As [`MailHarness::offline_instance`], with the after-commit hooks `hooks`.
+    ///
+    /// # Panics
+    /// When the settings do not parse or a hook kind is not valid: this is a test helper.
+    #[must_use]
+    pub fn offline_instance_with(&self, hooks: Vec<Arc<dyn crate::after_commit::AfterCommitHook>>) -> Arc<crate::MailInstance> {
+        self.instance_of(hooks, self.after_commit_paused)
+    }
+
+    /// An instance with an empty `FakeDns`, `hooks`, and the crash seam when `paused`.
+    fn instance_of(&self, hooks: Vec<Arc<dyn crate::after_commit::AfterCommitHook>>, paused: bool) -> Arc<crate::MailInstance> {
+        let dns = crate::dns::FakeDns::from_json(&serde_json::json!({})).expect("the empty DNS table");
+        let settings = crate::MailSettings::from_context(&self.cx).expect("the settings");
+        let inst = crate::MailInstance::with_hooks(Arc::clone(&self.cx), settings, Arc::new(dns), hooks).expect("valid hooks");
+        inst.after_commit.set_paused(paused);
+        inst
     }
 
     /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
@@ -255,6 +365,7 @@ impl MailHarness {
         let js_pool = registry.map(|(code, one_place, catalogue)| registry_pool(&database, code, one_place, catalogue));
         let pool = js_pool.clone();
         let pool_source: PoolSource = Arc::new(move || pool.clone());
+        let push = Arc::new(RecordingPush::default());
         let cx = PackageContext::new(
             package.clone(),
             PackageDb::new(database.clone(), scope.clone()),
@@ -267,6 +378,7 @@ impl MailHarness {
         .with_mac(PackageMac::new(package.clone(), service.clone()))
         .with_users(PackageUsers::new(package, service.clone()))
         .with_auth(PackageAuth::new(service))
+        .with_push(PackagePush::new(Arc::new(PushHandle(Arc::clone(&push)))))
         .with_follow(database.clone())
         .with_data(DataParts {
             database,
@@ -280,7 +392,7 @@ impl MailHarness {
             None => cx,
         });
         register_offboard(&auth, &cx, offboard_scope);
-        MailHarness { auth, files_dir, cx, roles: Mutex::default(), js_pool, files }
+        MailHarness { auth, files_dir, cx, roles: Mutex::default(), js_pool, files, push, after_commit_paused: false }
     }
 
     /// An instance of the context whose resolver is an empty `FakeDns`: each lookup is `NXDOMAIN`, so a test that ends
@@ -290,9 +402,7 @@ impl MailHarness {
     /// When the settings do not parse: this is a test helper.
     #[must_use]
     pub fn offline_instance(&self) -> Arc<crate::MailInstance> {
-        let dns = crate::dns::FakeDns::from_json(&serde_json::json!({})).expect("the empty DNS table");
-        let settings = crate::MailSettings::from_context(&self.cx).expect("the settings");
-        crate::MailInstance::new(Arc::clone(&self.cx), settings, Arc::new(dns))
+        self.offline_instance_with(Vec::new())
     }
 
     /// Runs the trim of the files service (`Files::trim`): each unattached file older than the `unattached` limit of

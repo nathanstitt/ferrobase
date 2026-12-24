@@ -3,6 +3,7 @@
 //! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
+pub mod after_commit;
 pub mod auth_results;
 pub mod dns;
 pub mod dnsbl;
@@ -17,6 +18,7 @@ pub mod instance;
 pub mod members;
 pub mod model;
 mod offboard;
+pub mod push_batch;
 pub mod quota;
 pub mod reconcile;
 pub mod registries;

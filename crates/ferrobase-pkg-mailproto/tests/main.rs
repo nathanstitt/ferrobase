@@ -1,5 +1,6 @@
 //! The integration tests of ferrobase-pkg-mailproto, in one test binary: each module is one test file.
 
+mod after_commit;
 mod audit;
 mod auth_results;
 mod auth_spike;

@@ -2,8 +2,8 @@
 //! and the tasks of the instance. No `static` holds a state: each start (each org of a shard) has its own instance.
 //!
 //! The tasks of this part: the follower and the two tasks of the follow ([`crate::follower`]: the start reconcile, the
-//! start passes when they are due, then the thread summaries and the reconciler from the changes), and the hourly
-//! reconcile.
+//! start passes when they are due, then the thread summaries and the reconciler from the changes), the hourly
+//! reconcile, the after-commit runner and the drain of the push batch ([`crate::after_commit`], [`crate::push_batch`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,10 +14,12 @@ use ferrobase_packages::rust_package::{PackageContext, PackageError};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::after_commit::{AfterCommitHook, AfterCommitRunner, check_hooks};
 use crate::dns::{Dns, dns_of};
 use crate::dnsbl::{Dnsbl, DnsblLookup, DnsblResult};
 use crate::extract::job::ExtractCounts;
 use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
+use crate::push_batch::PushBatch;
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
 use crate::settings::MailSettings;
 
@@ -128,6 +130,12 @@ pub struct MailInstance {
     /// `test-support`; [`crate::filters::run_chain`]).
     #[cfg(feature = "test-support")]
     filter_steps: watch::Sender<u64>,
+    /// The work of later parts after the commit of a copy (ruling 24; empty in this part, mail-8 adds the iTIP hook).
+    pub after_commit_hooks: Vec<Arc<dyn AfterCommitHook>>,
+    /// The runner of the rows of `_mailproto_after_commit` (ruling 24).
+    pub after_commit: AfterCommitRunner,
+    /// The new-mail entries of each user (ruling 23).
+    pub push_batch: PushBatch,
 }
 
 /// The count of one end of data that waits for a place (feature `test-support`): its drop ends the count, also when the
@@ -229,6 +237,29 @@ impl MailInstance {
     /// A new instance of `cx` with `settings` and `dns`.
     #[must_use]
     pub fn new(cx: Arc<PackageContext>, settings: MailSettings, dns: Arc<dyn Dns>) -> Arc<MailInstance> {
+        MailInstance::build(cx, settings, dns, Vec::new())
+    }
+
+    /// As [`MailInstance::new`], with the after-commit hooks `hooks`.
+    ///
+    /// # Errors
+    /// `mail_hook_invalid` for a hook whose kind is not valid ([`crate::after_commit::check_hooks`]).
+    pub fn with_hooks(
+        cx: Arc<PackageContext>,
+        settings: MailSettings,
+        dns: Arc<dyn Dns>,
+        hooks: Vec<Arc<dyn AfterCommitHook>>,
+    ) -> Result<Arc<MailInstance>, PackageError> {
+        check_hooks(&hooks)?;
+        Ok(MailInstance::build(cx, settings, dns, hooks))
+    }
+
+    fn build(
+        cx: Arc<PackageContext>,
+        settings: MailSettings,
+        dns: Arc<dyn Dns>,
+        hooks: Vec<Arc<dyn AfterCommitHook>>,
+    ) -> Arc<MailInstance> {
         let (extract_queue, extract_jobs) = mpsc::channel(EXTRACT_QUEUE);
         let (stop, _) = watch::channel(false);
         let (passes, _) = watch::channel(0);
@@ -290,6 +321,9 @@ impl MailInstance {
             smtp_messages: watch::Sender::new(Vec::new()),
             #[cfg(feature = "test-support")]
             filter_steps: watch::Sender::new(0),
+            after_commit_hooks: hooks,
+            after_commit: AfterCommitRunner::default(),
+            push_batch: PushBatch::default(),
         })
     }
 
@@ -554,7 +588,22 @@ impl MailInstance {
         for (task, events) in receivers {
             tasks.push(ferrobase_spawn::spawn(run_task(Arc::clone(self), task, events, self.stop.subscribe())));
         }
+        tasks.extend(self.start_after_commit());
         tasks
+    }
+
+    /// Starts the after-commit runner and the drain task of the push batch (rulings 23, 24); part of
+    /// [`MailInstance::start_tasks`]. [`MailInstance::stop`] ends both. With the crash seam of the tests on
+    /// ([`AfterCommitRunner::paused`]) it starts neither.
+    pub fn start_after_commit(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        if self.after_commit.paused() {
+            return Vec::new();
+        }
+        self.stop.send_replace(false);
+        vec![
+            AfterCommitRunner::start(self, self.stop.subscribe()),
+            ferrobase_spawn::spawn(crate::push_batch::run_drain(Arc::clone(self), self.stop.subscribe())),
+        ]
     }
 
     /// The slim batches of the follow, from the time of the call. A batch holds only the changes of the collections that

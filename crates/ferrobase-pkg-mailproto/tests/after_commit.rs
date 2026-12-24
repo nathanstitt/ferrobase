@@ -1,0 +1,744 @@
+//! The durable work after the commit of an inbound copy (plan mail-3, Task 12; rulings 23, 24, 29, 30; Review Focus 6;
+//! controller carries of Task 12; security C27, C50).
+//!
+//! The fixture: ann, bob and carol (members) and dave (a guest); the personal mailboxes of ann and bob; the shared
+//! mailbox `help` (ann `member`, bob `member`, carol `reader`, and a members row of dave); a `profiles` row with
+//! `notify = all` for each user; the domain `a.test`. A test calls `receive` with an envelope that it makes, on an
+//! instance with an empty `FakeDns`; the filter verdict is set by the test seam of the filter chain.
+//!
+//! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s), on a failure path only.
+//! The time is the test clock. A test that lists rows compares sets.
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
+use ferrobase_js::EntryOutcome;
+use ferrobase_js::push::AppPushTarget;
+use ferrobase_packages::rust_package::PackageFuture;
+use ferrobase_pkg_mailproto::after_commit::{AfterCommitHook, HookError, PendingCopy, RunnerCounts};
+use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
+use ferrobase_pkg_mailproto::filters::InboundPath;
+use ferrobase_pkg_mailproto::folders::ensure_special;
+use ferrobase_pkg_mailproto::ids::ClockIds;
+use ferrobase_pkg_mailproto::inbound::{InboundOutcome, StoredCopy, receive};
+use ferrobase_pkg_mailproto::instance::MailInstance;
+use ferrobase_pkg_mailproto::model::Verdict;
+use ferrobase_pkg_mailproto::route::Recipient;
+use ferrobase_pkg_mailproto::smtp::Envelope;
+use ferrobase_pkg_mailproto::store::deliver::CopyOutcome;
+use ferrobase_pkg_mailproto::test_support::MailHarness;
+use serde_json::json;
+
+/// The limit of a wait on a failure path only.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The test clock at the start of each test.
+const T0: i64 = 1_798_000_000_000;
+
+/// One minute and one day, in milliseconds.
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 86_400_000;
+
+const MESSAGES: &str = "mailproto/messages";
+const STATES: &str = "mailproto/states";
+const MAILBOXES: &str = "mailproto/mailboxes";
+const MEMBERS: &str = "mailproto/members";
+const ADDRESSES: &str = "mailproto/addresses";
+const DOMAINS: &str = "mailproto/domains";
+const PROFILES: &str = "mailproto/profiles";
+
+/// The `mailproto.delivered` entry of the app: it answers its input (so the runner sees what the entry got); with
+/// `hold` it holds its place until the gate `hold` opens.
+const DELIVERED_CODE: &str = "import { registries } from 'ferrobase:server'
+registries.provide('mailproto.delivered', async (input) => {
+    if (input.hold) { await __test.wait('hold'); return null }
+    return input
+})
+";
+
+/// A `mailproto.delivered` entry that throws.
+const THROWING_CODE: &str = "import { registries } from 'ferrobase:server'
+registries.provide('mailproto.delivered', (input) => { throw new Error('the entry fails') })
+";
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+fn eq(name: &str, value: &str) -> Expr {
+    Expr::Eq(Box::new(Expr::Field(name.into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
+}
+
+fn text_of(row: &Row, name: &str) -> String {
+    match row.get(name) {
+        Some(Value::Text(value)) => value.clone(),
+        other => panic!("{name} is a text: {other:?}"),
+    }
+}
+
+/// The users of the fixture.
+struct Fx {
+    h: MailHarness,
+    ann: String,
+    bob: String,
+    carol: String,
+    dave: String,
+}
+
+fn ann_box() -> String {
+    test_id("box-ann")
+}
+
+fn bob_box() -> String {
+    test_id("box-bob")
+}
+
+fn help_box() -> String {
+    test_id("help")
+}
+
+fn ann() -> (String, Recipient) {
+    ("ann@a.test".to_string(), Recipient::Mailbox { mailbox: ann_box(), address: test_id("a-ann") })
+}
+
+fn bob() -> (String, Recipient) {
+    ("bob@a.test".to_string(), Recipient::Mailbox { mailbox: bob_box(), address: test_id("a-bob") })
+}
+
+fn help() -> (String, Recipient) {
+    ("help@a.test".to_string(), Recipient::Mailbox { mailbox: help_box(), address: test_id("a-help") })
+}
+
+/// The fixture of the module text on the harness `h`.
+fn fixture(h: MailHarness) -> Fx {
+    h.clock().set(T0);
+    let system = h.system();
+    let insert = |collection: &str, fields: &[(&str, Value)]| {
+        system.insert(collection, row(fields)).unwrap_or_else(|error| panic!("the fixture row of {collection}: {error}"));
+    };
+    let ann = h.make_user("ann", "admin");
+    let bob = h.make_user("bob", "member");
+    let carol = h.make_user("carol", "member");
+    let dave = h.make_user("dave", "guest");
+    let a = test_id("a");
+    insert(DOMAINS, &[("id", text(&a)), ("name", text("a.test")), ("status", text("active")), ("inbound", Value::Bool(true))]);
+    for (id, user, name) in [(ann_box(), &ann, "ann"), (bob_box(), &bob, "bob")] {
+        insert(MAILBOXES, &[("id", text(&id)), ("kind", text("personal")), ("name", text(name)), ("owner", text(user))]);
+        insert(
+            MEMBERS,
+            &[("id", text(&test_id(&format!("own-{name}")))), ("mailbox", text(&id)), ("user", text(user)), ("role", text("owner"))],
+        );
+        insert(
+            ADDRESSES,
+            &[("id", text(&test_id(&format!("a-{name}")))), ("local_part", text(name)), ("domain", text(&a)), ("mailbox", text(&id))],
+        );
+    }
+    insert(MAILBOXES, &[("id", text(&help_box())), ("kind", text("shared")), ("name", text("help"))]);
+    insert(
+        ADDRESSES,
+        &[("id", text(&test_id("a-help"))), ("local_part", text("help")), ("domain", text(&a)), ("mailbox", text(&help_box()))],
+    );
+    for (user, role, name) in
+        [(&ann, "member", "h-ann"), (&bob, "member", "h-bob"), (&carol, "reader", "h-carol"), (&dave, "member", "h-dave")]
+    {
+        insert(MEMBERS, &[("id", text(&test_id(name))), ("mailbox", text(&help_box())), ("user", text(user)), ("role", text(role))]);
+    }
+    for (user, name) in [(&ann, "p-ann"), (&bob, "p-bob"), (&carol, "p-carol"), (&dave, "p-dave")] {
+        insert(PROFILES, &[("id", text(&test_id(name))), ("user", text(user)), ("notify", text("all"))]);
+    }
+    Fx { h, ann, bob, carol, dave }
+}
+
+/// The envelope of a client 192.0.2.1 from `x@b.test` to `rcpts`.
+fn envelope(rcpts: Vec<(String, Recipient)>) -> Envelope {
+    Envelope {
+        mail_from: "x@b.test".to_string(),
+        rcpts,
+        helo: "mx.b.test".to_string(),
+        client: "192.0.2.1".parse().expect("an address"),
+        tls: None,
+        size_hint: None,
+        dnsbl: DnsblResult::default(),
+    }
+}
+
+/// A message from `Sender <x@b.test>` with `subject` and the `Message-ID` `id`.
+fn message(id: &str, subject: &str) -> String {
+    format!(
+        "From: Sender <x@b.test>\r\nTo: Ann <ann@a.test>\r\nSubject: {subject}\r\nMessage-ID: <{id}@b.test>\r\n\
+         Date: Wed, 23 Dec 2026 10:00:00 +0000\r\n\r\nHello there.\r\n"
+    )
+}
+
+/// Sets the verdict of each later delivery of `inst` to `verdict`.
+fn verdict(inst: &MailInstance, verdict: Verdict) {
+    inst.set_filter_override(Arc::new(move |mut result| {
+        result.verdict = verdict;
+        result.action = verdict;
+        result
+    }));
+}
+
+/// `receive` of a message with `id` and `subject` to `rcpts` (an `accept` verdict unless the test set another).
+async fn deliver(inst: &Arc<MailInstance>, rcpts: Vec<(String, Recipient)>, id: &str, subject: &str) -> InboundOutcome {
+    receive(inst, envelope(rcpts), Bytes::from(message(id, subject)), InboundPath::Smtp).await
+}
+
+/// The message id and thread of each stored copy of `outcome`, in order.
+fn stored(outcome: &InboundOutcome) -> Vec<(String, String)> {
+    match outcome {
+        InboundOutcome::Stored { copies, .. } => copies
+            .iter()
+            .filter_map(|(_, copy)| match copy {
+                CopyOutcome::Stored { message, thread } => Some((message.clone(), thread.clone().unwrap_or_default())),
+                CopyOutcome::Duplicate { .. } => None,
+            })
+            .collect(),
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
+/// The id of the one stored copy of `outcome`.
+fn one(outcome: &InboundOutcome) -> String {
+    let copies = stored(outcome);
+    let [(message, _)] = copies.as_slice() else { panic!("one copy: {outcome:?}") };
+    message.clone()
+}
+
+/// One row of `_mailproto_after_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Pending {
+    kind: String,
+    message: String,
+    user: String,
+    attempts: i64,
+    next_at: i64,
+}
+
+/// Each row of `_mailproto_after_commit`.
+fn pending(h: &MailHarness) -> Vec<Pending> {
+    h.cx()
+        .db()
+        .read(|conn| {
+            let mut statement = conn.prepare("SELECT kind, message, user, attempts, next_at FROM _mailproto_after_commit")?;
+            let rows = statement.query_map([], |row| {
+                Ok(Pending { kind: row.get(0)?, message: row.get(1)?, user: row.get(2)?, attempts: row.get(3)?, next_at: row.get(4)? })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("the read of the pending rows")
+}
+
+/// The (kind, message, user) of each row of `_mailproto_after_commit`.
+fn keys(h: &MailHarness) -> BTreeSet<(String, String, String)> {
+    pending(h).into_iter().map(|row| (row.kind, row.message, row.user)).collect()
+}
+
+/// The rows of `message`.
+fn rows_of(h: &MailHarness, message: &str) -> Vec<Pending> {
+    pending(h).into_iter().filter(|row| row.message == message).collect()
+}
+
+fn key(kind: &str, message: &str, user: &str) -> (String, String, String) {
+    (kind.to_string(), message.to_string(), user.to_string())
+}
+
+/// Waits until the counts of the runner of `inst` meet `done`.
+async fn wait_counts(inst: &MailInstance, what: &str, done: impl Fn(&RunnerCounts) -> bool) {
+    let mut counts = inst.after_commit.counts();
+    tokio::time::timeout(HANG_GUARD, counts.wait_for(|counts| done(counts)))
+        .await
+        .unwrap_or_else(|_| panic!("{what} in the hang guard"))
+        .expect("the runner is there");
+}
+
+/// Stops `inst` and waits for each of `tasks`.
+async fn stop(inst: &MailInstance, tasks: Vec<tokio::task::JoinHandle<()>>) {
+    inst.stop();
+    for task in tasks {
+        tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
+    }
+}
+
+/// What a test hook does.
+#[derive(Debug, Clone, Copy)]
+enum Act {
+    Done,
+    Panic,
+    Retry,
+    Permanent,
+}
+
+/// One call of a [`Recorder`]: the message id and the [`StoredCopy::load`] of the message.
+type Call = (String, Option<StoredCopy>);
+
+/// A hook of the tests: it records the message id and the [`StoredCopy::load`] of each call. It wants each copy whose
+/// subject is not `skip`.
+struct Recorder {
+    kind: &'static str,
+    act: Act,
+    skip: Option<&'static str>,
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+impl Recorder {
+    fn new(kind: &'static str, act: Act) -> Arc<Recorder> {
+        Arc::new(Recorder { kind, act, skip: None, calls: Arc::default() })
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.calls().into_iter().map(|(message, _)| message).collect()
+    }
+}
+
+impl AfterCommitHook for Recorder {
+    fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    fn wants(&self, copy: &PendingCopy<'_>) -> bool {
+        self.skip != Some(copy.parsed.subject.as_str())
+    }
+
+    fn run<'a>(&'a self, inst: &'a Arc<MailInstance>, message: &'a str) -> PackageFuture<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            let copy = StoredCopy::load(inst, message).await.expect("the load of the copy");
+            self.calls.lock().unwrap_or_else(PoisonError::into_inner).push((message.to_string(), copy));
+            match self.act {
+                Act::Done => Ok(()),
+                Act::Panic => panic!("the test hook fails"),
+                Act::Retry => Err(HookError::Retry),
+                Act::Permanent => Err(HookError::Permanent),
+            }
+        })
+    }
+}
+
+fn hooks(list: &[&Arc<Recorder>]) -> Vec<Arc<dyn AfterCommitHook>> {
+    list.iter().map(|hook| Arc::clone(*hook) as Arc<dyn AfterCommitHook>).collect()
+}
+
+/// The `warn` lines `event` of `log`, with the field `kind` when given.
+fn lines<'a>(log: &'a ferrobase_testlog::Captured, event: &str, kind: Option<&str>) -> Vec<&'a ferrobase_testlog::Event> {
+    log.events.iter().filter(|line| line.field("event") == Some(event) && (kind.is_none() || line.field("kind") == kind)).collect()
+}
+
+/// N1: two hooks that want each copy each get the message id once, and `StoredCopy::load` gives the copy's mailbox and
+/// users; a hook whose `wants` is false gets no row (twin: the same hook gets one for another subject); a hook that
+/// panics in its future is caught (the others still run), writes one `warn` line `mail_hook_failed`, and its row goes.
+#[tokio::test]
+async fn hooks_run_after_the_reply() {
+    let fx = fixture(MailHarness::start(&[]).await.with_after_commit_paused());
+    let first = Arc::new(Recorder { kind: "test.first", act: Act::Done, skip: Some("skip"), calls: Arc::default() });
+    let second = Recorder::new("test.second", Act::Done);
+    let panics = Recorder::new("test.panic", Act::Panic);
+    let inst = fx.h.offline_instance_with(hooks(&[&first, &second, &panics]));
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![ann()], "n1a", "Hello").await);
+    assert!(first.calls().is_empty() && second.calls().is_empty(), "nothing runs before the runner");
+
+    let (log, _) = ferrobase_testlog::capture_async(inst.after_commit.run_due(&inst)).await;
+    for hook in [&first, &second] {
+        let calls = hook.calls();
+        let [(message, Some(copy))] = calls.as_slice() else { panic!("one call of {}: {calls:?}", hook.kind) };
+        assert_eq!(message, &m1);
+        assert_eq!((copy.message.as_str(), copy.mailbox.as_str()), (m1.as_str(), ann_box().as_str()));
+        assert_eq!(copy.users, std::slice::from_ref(&fx.ann));
+        assert_eq!(copy.subject, "Hello");
+    }
+    assert_eq!(panics.messages(), std::slice::from_ref(&m1), "the panicking hook was called");
+    let failed = lines(&log, "mail_hook_failed", Some("test.panic"));
+    assert_eq!(failed.len(), 1, "{:?}", log.events);
+    assert_eq!(failed[0].level, tracing::Level::WARN);
+    assert_eq!(failed[0].field("code"), Some("panic"));
+    let hook_rows: Vec<_> = rows_of(&fx.h, &m1).into_iter().filter(|row| row.kind.starts_with("test.")).collect();
+    assert!(hook_rows.is_empty(), "each hook row is gone: {hook_rows:?}");
+
+    let m2 = one(&deliver(&inst, vec![ann()], "n1b", "skip").await);
+    let kinds: BTreeSet<String> = rows_of(&fx.h, &m2).into_iter().map(|row| row.kind).collect();
+    assert!(!kinds.contains("test.first"), "a hook that does not want the copy has no row: {kinds:?}");
+    assert!(kinds.contains("test.second") && kinds.contains("test.panic"), "the twin hooks have rows: {kinds:?}");
+}
+
+/// N2 (ruling 23): with `notifyBatch = 1h` two messages for ann are two entries; the first message moves to the
+/// archive, so the drain sends one push with the sender title and the subject. A user with `notify = off` and a junk
+/// copy add nothing.
+#[tokio::test]
+async fn the_batch_drops_moved_mail() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![ann()], "n2a", "First").await);
+    let m2 = one(&deliver(&inst, vec![ann()], "n2b", "Second").await);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.pending(&fx.ann), 2);
+
+    let system = fx.h.system();
+    let archive = ensure_special(&system, &ClockIds::new(fx.h.cx().clock()), &ann_box()).expect("the folders").archive;
+    let state = system.find(STATES, Some(&eq("message", &m1)), &[], None).expect("the read");
+    let [state] = state.as_slice() else { panic!("one state row") };
+    system.update(STATES, &text_of(state, "id"), row(&[("folder", text(&archive))]), None).expect("the move");
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    let requests = fx.h.push().requests();
+    let [request] = requests.as_slice() else { panic!("one push: {requests:?}") };
+    assert_eq!(request.target, AppPushTarget::Users(vec![fx.ann.clone()]));
+    assert_eq!(request.title.as_deref(), Some("New mail from Sender"));
+    assert_eq!(request.body.as_deref(), Some("Second"));
+    assert_eq!(request.data.get("message"), Some(&m2));
+    assert!(keys(&fx.h).iter().all(|(kind, _, _)| kind != "push"), "the drain deleted each push row: {:?}", keys(&fx.h));
+
+    let profile = test_id("p-bob");
+    system.update(PROFILES, &profile, row(&[("notify", text("off"))]), None).expect("notify off");
+    let m3 = one(&deliver(&inst, vec![bob()], "n2c", "Third").await);
+    verdict(&inst, Verdict::Junk);
+    let m4 = one(&deliver(&inst, vec![ann()], "n2d", "Fourth").await);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!((inst.push_batch.pending(&fx.bob), inst.push_batch.pending(&fx.ann)), (0, 0));
+    for message in [&m3, &m4] {
+        assert!(rows_of(&fx.h, message).iter().all(|row| row.kind != "push"), "no push row of {message}");
+    }
+}
+
+/// N2b (owner decision 2026-12-22): one message to the shared mailbox `help` is one entry for each member (a reader
+/// too) and none for the guest. bob reads it: the one shared state row is `seen`, so the drain sends no push to anyone
+/// and each entry and row goes. The twin with no read sends one push to each member.
+#[tokio::test]
+async fn one_shared_row_decides_for_each_member() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![help()], "n2e", "Shared").await);
+    inst.after_commit.run_due(&inst).await;
+    let counts = |inst: &MailInstance| [&fx.ann, &fx.bob, &fx.carol, &fx.dave].map(|user| inst.push_batch.pending(user));
+    assert_eq!(counts(&inst), [1, 1, 1, 0]);
+
+    let states = fx.h.system().find(STATES, Some(&eq("message", &m1)), &[], None).expect("the read");
+    let [state] = states.as_slice() else { panic!("one shared state row") };
+    fx.h.as_user(&fx.bob).update(STATES, &text_of(state, "id"), row(&[("seen", Value::Bool(true))]), None).expect("bob reads it");
+    assert_eq!(inst.push_batch.drain(&inst).await, 0);
+    assert!(fx.h.push().requests().is_empty(), "no push");
+    assert_eq!(counts(&inst), [0, 0, 0, 0]);
+    assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "push"), "each push row is gone");
+
+    let m2 = one(&deliver(&inst, vec![help()], "n2f", "Shared again").await);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.drain(&inst).await, 3);
+    let users: BTreeSet<String> =
+        fx.h.push()
+            .requests()
+            .iter()
+            .flat_map(|request| match &request.target {
+                AppPushTarget::Users(users) => users.clone(),
+                AppPushTarget::Devices(_) => Vec::new(),
+            })
+            .collect();
+    assert_eq!(users, BTreeSet::from([fx.ann.clone(), fx.bob.clone(), fx.carol.clone()]));
+    assert!(rows_of(&fx.h, &m2).iter().all(|row| row.kind != "push"));
+}
+
+/// N11 (ruling 23): `notifyBatch = 0s` starts with no panic, and a message gives one push after its commit with no
+/// drain call. The twin with `1h` has no push before the drain.
+#[tokio::test]
+async fn a_zero_batch_drains_at_once() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "0s")]).await);
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let tasks = inst.start_after_commit();
+    let m1 = one(&deliver(&inst, vec![ann()], "n11a", "Now").await);
+    let mut sent = fx.h.push().watch();
+    tokio::time::timeout(HANG_GUARD, sent.wait_for(|requests| !requests.is_empty()))
+        .await
+        .expect("a push in the hang guard")
+        .expect("watch");
+    let requests = fx.h.push().requests();
+    let [request] = requests.as_slice() else { panic!("one push: {requests:?}") };
+    assert_eq!(request.data.get("message"), Some(&m1));
+    stop(&inst, tasks).await;
+
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await);
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let tasks = inst.start_after_commit();
+    deliver(&inst, vec![ann()], "n11b", "Later").await;
+    wait_counts(&inst, "the push row in the batch", |counts| counts.batched >= 1).await;
+    assert!(fx.h.push().requests().is_empty(), "no push before the drain");
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    assert_eq!(fx.h.push().requests().len(), 1);
+    stop(&inst, tasks).await;
+}
+
+/// N3 (B6, at crate level): a push to a user with no device (`sent == 0`) is no error: no `mail_push_failed` line, and
+/// the row goes. The twin with a device is the same.
+#[tokio::test]
+async fn no_device_is_no_error() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    for (id, device) in [("n3a", false), ("n3b", true)] {
+        if device {
+            fx.h.push().add_device(&fx.ann);
+        }
+        let m = one(&deliver(&inst, vec![ann()], id, "Hello").await);
+        inst.after_commit.run_due(&inst).await;
+        let (log, sent) = ferrobase_testlog::capture_async(inst.push_batch.drain(&inst)).await;
+        assert_eq!(sent, 1, "the push service answered");
+        assert!(lines(&log, "mail_push_failed", None).is_empty(), "{:?}", log.events);
+        assert!(rows_of(&fx.h, &m).iter().all(|row| row.kind != "push"));
+    }
+}
+
+/// N7 (Review Focus 6) with N4c and N4d: the crash seam cuts between the commit and the run. The commit holds exactly one
+/// `delivered`, one `push` (ann) and one hook row, and nothing ran. A restart runs each one time: `mailproto.delivered`
+/// gets `{ message, mailbox, thread, users, verdict }`, the hook runs, and ann has one entry; the drain sends one push
+/// with the collapse key `mail` and the data `{ mailbox, message }`, and no row of the message is left. A second restart
+/// runs nothing.
+#[tokio::test]
+async fn a_crash_after_the_commit_loses_no_work() {
+    let fx = fixture(MailHarness::with_registry(&[("notifyBatch", "1h")], DELIVERED_CODE).await.with_after_commit_paused());
+    let hook = Recorder::new("test.hook", Act::Done);
+    let inst = fx.h.offline_instance_with(hooks(&[&hook]));
+    verdict(&inst, Verdict::Accept);
+    let outcome = deliver(&inst, vec![ann()], "n7", "Crash").await;
+    let [(m1, thread)] = stored(&outcome).try_into().unwrap_or_else(|copies: Vec<_>| panic!("one copy: {copies:?}"));
+    assert_eq!(keys(&fx.h), BTreeSet::from([key("delivered", &m1, ""), key("push", &m1, &fx.ann), key("test.hook", &m1, "")]));
+    assert!(hook.calls().is_empty() && inst.after_commit.delivered_calls().is_empty(), "nothing ran");
+    assert_eq!(inst.push_batch.pending(&fx.ann), 0);
+
+    let (second, tasks) = fx.h.restart(&inst, Vec::new()).await;
+    wait_counts(&second, "the start pass", |counts| counts.passes >= 1).await;
+    let calls = second.after_commit.delivered_calls();
+    let [answers] = calls.as_slice() else { panic!("one delivered call: {calls:?}") };
+    let expected = json!({ "message": m1, "mailbox": ann_box(), "thread": thread, "users": [fx.ann], "verdict": "accept" });
+    let outcomes: Vec<_> = answers.iter().map(|answer| (answer.package.as_str().to_string(), answer.outcome.clone())).collect();
+    assert_eq!(outcomes, [("crm".to_string(), EntryOutcome::Answered(expected))]);
+    assert_eq!(hook.messages(), std::slice::from_ref(&m1));
+    assert_eq!(second.push_batch.pending(&fx.ann), 1);
+    assert_eq!(second.push_batch.drain(&second).await, 1);
+    let requests = fx.h.push().requests();
+    let [request] = requests.as_slice() else { panic!("one push: {requests:?}") };
+    assert_eq!(request.collapse_key.as_deref(), Some("mail"));
+    assert_eq!(
+        request.data,
+        [("mailbox".to_string(), ann_box()), ("message".to_string(), m1.clone())].into_iter().collect::<std::collections::BTreeMap<_, _>>()
+    );
+    assert!(rows_of(&fx.h, &m1).is_empty(), "no row is left: {:?}", rows_of(&fx.h, &m1));
+
+    let (third, tasks) = fx.h.restart(&second, tasks).await;
+    wait_counts(&third, "the start pass", |counts| counts.passes >= 1).await;
+    assert!(third.after_commit.delivered_calls().is_empty(), "the second restart runs nothing");
+    assert_eq!(hook.messages(), [m1]);
+    stop(&third, tasks).await;
+}
+
+/// N8: the twin of N7 with no crash: the running runner gets the wake, each recorder gets one call, and no row is left
+/// after the drain.
+#[tokio::test]
+async fn the_twin_with_no_crash() {
+    let fx = fixture(MailHarness::with_registry(&[("notifyBatch", "1h")], DELIVERED_CODE).await);
+    let hook = Recorder::new("test.hook", Act::Done);
+    let inst = fx.h.offline_instance_with(hooks(&[&hook]));
+    verdict(&inst, Verdict::Accept);
+    let tasks = inst.start_after_commit();
+    let m1 = one(&deliver(&inst, vec![ann()], "n8", "Running").await);
+    wait_counts(&inst, "the work of the copy", |counts| counts.done >= 2 && counts.batched >= 1).await;
+    assert_eq!(inst.after_commit.delivered_calls().len(), 1);
+    assert_eq!(hook.messages(), std::slice::from_ref(&m1));
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    assert!(rows_of(&fx.h, &m1).is_empty(), "no row is left: {:?}", rows_of(&fx.h, &m1));
+    stop(&inst, tasks).await;
+}
+
+/// N9: a busy `mailproto.delivered` entry keeps its row with `attempts = 1` and `next_at` one minute later; one minute
+/// later the call answers and the row goes.
+#[tokio::test]
+async fn busy_keeps_the_row() {
+    let fx = fixture(MailHarness::with_one_registry_place(&[], DELIVERED_CODE).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![ann()], "n9", "Busy").await);
+    let pool = fx.h.js_pool().expect("the pool");
+    let holder = Arc::clone(&pool);
+    let held = ferrobase_spawn::spawn(async move {
+        holder.call_registry("mailproto.delivered", &json!({ "hold": true }), None).await.map(|answers| answers.len())
+    });
+    let waiter = Arc::clone(&pool);
+    ferrobase_spawn::spawn_blocking(move || waiter.wait_for_counts(|counts| counts.shared_calls == 1)).await.expect("the wait");
+
+    inst.after_commit.run_due(&inst).await;
+    let delivered: Vec<_> = rows_of(&fx.h, &m1).into_iter().filter(|row| row.kind == "delivered").collect();
+    let [row] = delivered.as_slice() else { panic!("the row stays: {delivered:?}") };
+    assert_eq!((row.attempts, row.next_at), (1, T0 + MINUTE));
+
+    pool.open_for_tests("hold");
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the held call ends").expect("no panic").expect("the call");
+    fx.h.clock().set(T0 + MINUTE);
+    inst.after_commit.run_due(&inst).await;
+    assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "delivered"), "the row is gone");
+    let calls = inst.after_commit.delivered_calls();
+    let outcomes: Vec<_> = calls.iter().flatten().map(|answer| matches!(answer.outcome, EntryOutcome::Busy)).collect();
+    assert_eq!(outcomes, [true, false], "busy, then answered");
+}
+
+/// N9b: a hook that answers `Retry` keeps its row as a busy entry does, and at 24 h + 1 min the row goes with one `warn`
+/// line `mail_after_commit_dropped` (the twin, a retry before 24 h, stays); `Permanent` deletes its row at once with one `warn` line
+/// `mail_hook_failed`. A row of a kind that no hook of the instance has stays and is dropped at 24 h + 1 min the same
+/// way.
+#[tokio::test]
+async fn retries_end_after_a_day() {
+    let fx = fixture(MailHarness::start(&[]).await.with_after_commit_paused());
+    let retry = Recorder::new("test.retry", Act::Retry);
+    let permanent = Recorder::new("test.permanent", Act::Permanent);
+    let later = Recorder::new("nohook", Act::Done);
+    let writer = fx.h.offline_instance_with(hooks(&[&retry, &permanent, &later]));
+    verdict(&writer, Verdict::Accept);
+    let m1 = one(&deliver(&writer, vec![ann()], "n9b", "Retry").await);
+    // The runner of an instance with no hook of the kind `nohook` (a hook of a later build).
+    let inst = fx.h.offline_instance_with(hooks(&[&retry, &permanent]));
+    let attempts = |kind: &str| rows_of(&fx.h, &m1).into_iter().find(|row| row.kind == kind).map(|row| (row.attempts, row.next_at));
+
+    let (log, _) = ferrobase_testlog::capture_async(inst.after_commit.run_due(&inst)).await;
+    assert_eq!(attempts("test.retry"), Some((1, T0 + MINUTE)));
+    assert_eq!(attempts("nohook"), Some((1, T0 + MINUTE)));
+    assert_eq!(attempts("test.permanent"), None);
+    let failed = lines(&log, "mail_hook_failed", Some("test.permanent"));
+    assert_eq!(failed.len(), 1, "{:?}", log.events);
+    assert_eq!(failed[0].field("code"), Some("permanent"));
+    assert!(later.calls().is_empty(), "the hook of the other instance never runs");
+
+    // The second retry (5 min) is due at 24 h + 1 min; a run before 24 h keeps the row.
+    fx.h.clock().set(T0 + DAY - 4 * MINUTE);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(attempts("test.retry"), Some((2, T0 + DAY + MINUTE)), "before 24 h the row stays");
+    assert_eq!(attempts("nohook"), Some((2, T0 + DAY + MINUTE)));
+
+    fx.h.clock().set(T0 + DAY + MINUTE);
+    let (log, _) = ferrobase_testlog::capture_async(inst.after_commit.run_due(&inst)).await;
+    for kind in ["test.retry", "nohook"] {
+        assert_eq!(attempts(kind), None, "the {kind} row is dropped");
+        let dropped = lines(&log, "mail_after_commit_dropped", Some(kind));
+        assert_eq!(dropped.len(), 1, "{:?}", log.events);
+        assert_eq!(dropped[0].level, tracing::Level::WARN);
+        assert_eq!(dropped[0].field("id"), Some(m1.as_str()));
+    }
+}
+
+/// N9c: a row whose message a writer deleted goes with no call; the twin with the message present gets its call.
+#[tokio::test]
+async fn a_deleted_message_gets_no_call() {
+    let fx = fixture(MailHarness::start(&[]).await.with_after_commit_paused());
+    let hook = Recorder::new("test.hook", Act::Done);
+    let inst = fx.h.offline_instance_with(hooks(&[&hook]));
+    verdict(&inst, Verdict::Accept);
+    let gone = one(&deliver(&inst, vec![ann()], "n9c1", "Gone").await);
+    let kept = one(&deliver(&inst, vec![ann()], "n9c2", "Kept").await);
+    fx.h.system().delete(MESSAGES, &gone, None).expect("the delete of the message");
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(hook.messages(), [kept]);
+    assert!(rows_of(&fx.h, &gone).is_empty(), "each row of the deleted message is gone: {:?}", rows_of(&fx.h, &gone));
+}
+
+/// N6c (carry 2): a `mailproto.delivered` entry that throws keeps the mail, writes one `warn` line
+/// `mail_delivered_failed` that names the package, and its row goes.
+#[tokio::test]
+async fn a_failing_delivered_entry_keeps_the_mail() {
+    let fx = fixture(MailHarness::with_registry(&[], THROWING_CODE).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![ann()], "n6c", "Throw").await);
+    let (log, _) = ferrobase_testlog::capture_async(inst.after_commit.run_due(&inst)).await;
+    let failed = lines(&log, "mail_delivered_failed", None);
+    assert_eq!(failed.len(), 1, "{:?}", log.events);
+    assert_eq!(failed[0].level, tracing::Level::WARN);
+    assert_eq!(failed[0].field("package"), Some("crm"));
+    assert_eq!(failed[0].field("id"), Some(m1.as_str()));
+    assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "delivered"), "the row is gone");
+    assert!(fx.h.system().get(MESSAGES, &m1).expect("the read").is_some(), "the mail stays");
+}
+
+/// N10: a push row survives a restart before the drain: the new instance loads it into its batch; the drain sends one
+/// push and deletes it; one more restart has no entry.
+#[tokio::test]
+async fn a_push_row_survives_a_restart() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await);
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let tasks = inst.start_after_commit();
+    let m1 = one(&deliver(&inst, vec![ann()], "n10", "Survive").await);
+    wait_counts(&inst, "the push row in the batch", |counts| counts.batched >= 1).await;
+    assert_eq!(inst.push_batch.pending(&fx.ann), 1);
+
+    let (second, tasks) = fx.h.restart(&inst, tasks).await;
+    wait_counts(&second, "the start pass", |counts| counts.passes >= 1).await;
+    assert_eq!(second.push_batch.pending(&fx.ann), 1, "loaded from its row");
+    assert_eq!(second.push_batch.drain(&second).await, 1);
+    assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "push"), "the row is gone");
+
+    let (third, tasks) = fx.h.restart(&second, tasks).await;
+    wait_counts(&third, "the start pass", |counts| counts.passes >= 1).await;
+    assert_eq!(third.push_batch.pending(&fx.ann), 0);
+    stop(&third, tasks).await;
+}
+
+/// N12 (ruling 23, security C27): 101 messages are 101 entries, of which 100 keep their text; the drain sends one push
+/// `101 new messages` and deletes the 101 rows. The twin: one message gives the sender title.
+#[tokio::test]
+async fn the_batch_has_a_cap() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    for n in 0..101 {
+        deliver(&inst, vec![ann()], &format!("n12-{n}"), "Many").await;
+    }
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!((inst.push_batch.pending(&fx.ann), inst.push_batch.texts(&fx.ann)), (101, 100));
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    let requests = fx.h.push().requests();
+    let [request] = requests.as_slice() else { panic!("one push: {requests:?}") };
+    assert_eq!(request.title.as_deref(), Some("101 new messages"));
+    assert_eq!(request.body, None);
+    assert!(keys(&fx.h).iter().all(|(kind, _, _)| kind != "push"), "the 101 rows are gone");
+
+    deliver(&inst, vec![ann()], "n12-one", "Just one").await;
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    let requests = fx.h.push().requests();
+    assert_eq!(requests.last().and_then(|request| request.title.as_deref()), Some("New mail from Sender"));
+}
+
+/// Carry 1 (Review Focus 5): the pending rows are in the one transaction of the copies. A store fault on the second copy
+/// rolls back each copy and each pending row; the retry writes exactly one `delivered` row and one `push` row for each
+/// copy.
+#[tokio::test]
+async fn a_failed_batch_writes_no_pending_row() {
+    let fx = fixture(MailHarness::start(&[]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let second = bob_box();
+    inst.set_store_fault(Arc::new(move |mailbox| mailbox == second));
+    assert_eq!(deliver(&inst, vec![ann(), bob()], "c1", "Rollback").await, InboundOutcome::StorageFailed);
+    assert!(pending(&fx.h).is_empty(), "no pending row after the failed batch: {:?}", pending(&fx.h));
+
+    inst.clear_store_fault();
+    let outcome = deliver(&inst, vec![ann(), bob()], "c1", "Rollback").await;
+    let copies = stored(&outcome);
+    let [(to_ann, _), (to_bob, _)] = copies.as_slice() else { panic!("two copies: {outcome:?}") };
+    assert_eq!(
+        keys(&fx.h),
+        BTreeSet::from([
+            key("delivered", to_ann, ""),
+            key("push", to_ann, &fx.ann),
+            key("delivered", to_bob, ""),
+            key("push", to_bob, &fx.bob)
+        ])
+    );
+}
