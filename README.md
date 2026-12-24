@@ -810,6 +810,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
 | `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
 | `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
+| `app_client_only` | `ferrobase.clientOnly` of the app's `package.json` is wrong (see "The shell: `ferrobase.clientOnly`"). It is not a list of at most 16 folders. Or a folder is not a relative path of normal parts, has a part that starts with `.`, is given two times, or is inside another folder of the list. Or a folder does not exist, is not a directory, or is, holds or is inside `packages/`, `node_modules/` or `public/` (also through a link). The load of the package set stops. The message names the field. |
 | `app_package_routes` | `ferrobase.packageRoutes` of the app's `package.json` is wrong (see "The mount"). It is not an object with only the keys `dir` and `publicDir`. Or a directory has a bad form, or a path of the core would hide it. Or the two URL paths overlap. Or a URL path overlaps a declared top-level path of an installed Rust package. The load of the package set stops. A build that mounts the routes of a package also checks the form of the key, with the same code. The message names the field. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
@@ -1000,7 +1001,7 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 { "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
 
-The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `clientOnly` (see "The shell: `ferrobase.clientOnly`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
@@ -3155,6 +3156,19 @@ The key is optional. Only a `?optional` import in the shell needs it, and no oth
 - An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
 - A plain import in the shell of a package of the list is `package_import_optional`, installed or not.
 - The rules of "The optional import" apply.
+
+### The shell: `ferrobase.clientOnly`
+
+The key is optional. It names the folders of the app (outside `packages/`) that hold client code only. Server code reaches a file of the shell through a tsconfig alias. A server file that imports a file in one of these folders fails the server build with `client_code_imported`, by each path to the file:
+
+```json
+{ "ferrobase": { "clientOnly": ["components", "app"] } }
+```
+
+- Each folder is relative to the app. One trailing `/` is allowed (`components/` is `components`). The list has at most 16 folders. No globs. `null` is the same as no key.
+- A folder must exist and be a directory. A folder cannot be given two times, and cannot be inside another folder of the list. A folder cannot be `.`, or be, hold or be inside `packages/`, `node_modules/` or `public/`. A part cannot start with `.`. A link is judged by its real directory. A bad value is `app_client_only`.
+- The message of `client_code_imported` says `<folder> is a client-only folder of the app (ferrobase.clientOnly)`.
+- A type-only import (`import type { X }`) is no import.
 
 ### Types and tools
 

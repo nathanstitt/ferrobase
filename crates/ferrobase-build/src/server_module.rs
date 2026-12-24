@@ -454,6 +454,9 @@ struct Owner {
 struct Owners {
     app: PathBuf,
     packages: Vec<Owner>,
+    /// The canonical client-only folders of the app (`ferrobase.clientOnly` of the map): server code may not import a
+    /// file in one (Q11 of plan wrong-side-imports).
+    app_client_only: Vec<PathBuf>,
 }
 
 impl Owners {
@@ -496,18 +499,27 @@ impl Owners {
                 owner.client_only = client_folders(&owner.name, &owner.dir, &package.client_only)?;
             }
         }
-        Ok(Owners { app: app.to_path_buf(), packages })
+        let app_client_only = app_client_folders(app, &packages, imports.shell_client_only())?;
+        Ok(Owners { app: app.to_path_buf(), packages, app_client_only })
     }
 
-    /// The package (by index) and the canonical client-only folder that hold the canonical file `canonical`.
-    fn client_folder_of(&self, canonical: &Path) -> Option<(usize, &Path)> {
-        self.packages.iter().enumerate().find_map(|(index, owner)| {
-            owner.client_only.iter().find(|folder| canonical.starts_with(folder)).map(|folder| (index, folder.as_path()))
-        })
+    /// The package (by index; `None`: the app) and the canonical client-only folder that hold the canonical file
+    /// `canonical`.
+    fn client_folder_of(&self, canonical: &Path) -> Option<(Option<usize>, &Path)> {
+        let of_package = self.packages.iter().enumerate().find_map(|(index, owner)| {
+            owner.client_only.iter().find(|folder| canonical.starts_with(folder)).map(|folder| (Some(index), folder.as_path()))
+        });
+        of_package
+            .or_else(|| self.app_client_only.iter().find(|folder| canonical.starts_with(folder)).map(|folder| (None, folder.as_path())))
     }
 
-    /// The `why` of a refused import of a file in the client-only folder `folder` of the package `index`.
-    fn client_folder_why(&self, index: usize, folder: &Path) -> String {
+    /// The `why` of a refused import of a file in the client-only folder `folder` of the package `index` (`None`: of the
+    /// app).
+    fn client_folder_why(&self, index: Option<usize>, folder: &Path) -> String {
+        let Some(index) = index else {
+            let relative = folder.strip_prefix(&self.app).map_or_default(|relative| relative.to_string_lossy().replace('\\', "/"));
+            return format!("{} is a client-only folder of the app (ferrobase.clientOnly)", shown(&relative));
+        };
         let owner = &self.packages[index];
         let relative = folder.strip_prefix(&owner.dir).map_or_default(|relative| relative.to_string_lossy().replace('\\', "/"));
         let name = &owner.name;
@@ -586,6 +598,38 @@ fn client_folders(name: &str, dir: &Path, relative: &[String]) -> Result<Vec<Pat
             Ok(_) => {
                 return Err(failed(format!(
                     "the client-only folder {} of the package {name} (client.only) leads outside the package",
+                    shown(text)
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("read", &path)(error)),
+        }
+    }
+    Ok(folders)
+}
+
+/// The canonical client-only folders `relative` of the app (the checked `ferrobase.clientOnly` texts) at the canonical
+/// `app`, beside the owners `packages` of the build. A folder that does not exist holds no file (ruling 17).
+///
+/// # Errors
+/// `BuildError::Io` for a folder that cannot be made canonical for another reason (fail closed); `server_bundle_failed`
+/// for a folder whose real directory (a link changed after the load) is the app, is outside it, or is, holds or is inside
+/// the directory of a package: a folder of the app never names a file of a package.
+fn app_client_folders(app: &Path, packages: &[Owner], relative: &[String]) -> Result<Vec<PathBuf>, BuildError> {
+    let mut folders = Vec::new();
+    for text in relative {
+        let path = app.join(text);
+        match path.canonicalize() {
+            Ok(folder)
+                if folder != app
+                    && folder.starts_with(app)
+                    && packages.iter().all(|owner| !owner.dir.starts_with(&folder) && !folder.starts_with(&owner.dir)) =>
+            {
+                folders.push(folder);
+            }
+            Ok(_) => {
+                return Err(failed(format!(
+                    "the client-only folder {} of the app (ferrobase.clientOnly) leads outside the app or into a package",
                     shown(text)
                 )));
             }
@@ -2756,7 +2800,7 @@ mod tests {
             peer_sources: BTreeMap::new(),
             client_only: vec!["client".into()],
         };
-        let imports = PackageImports::new(vec![notes], BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(vec![notes], BTreeMap::new(), Vec::new()).unwrap();
         let input = ServerPackageInput { name: "notes", dir: &package, entry: None, version: "1.0.0", fields_module: None, seed: None };
         let reads = Arc::new(Reads::default());
         let result = build_in_span(&app, &[input], &imports, "app", &reads, &mut Vec::new(), StepBuild::Step("notes/0002_x")).await;
@@ -2816,7 +2860,7 @@ mod tests {
             peer_sources: BTreeMap::new(),
             client_only: Vec::new(),
         };
-        let imports = PackageImports::new(vec![cal], BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(vec![cal], BTreeMap::new(), Vec::new()).unwrap();
         let declared = ServerEntries::from([("cal".to_string(), ServerStart::of(Some("src/main.ts"), None))]);
         let (x, helper) = (dir.join("server/x.ts"), dir.join("src/helper.ts"));
         let blind = load(app.path(), &declared).unwrap();
@@ -2878,10 +2922,10 @@ mod tests {
             client_only,
         };
         let (x, y) = (dir.join("client/x.ts"), dir.join("lib/y.ts"));
-        let plain = PackageImports::new(vec![notes(Vec::new())], BTreeMap::new()).unwrap();
+        let plain = PackageImports::new(vec![notes(Vec::new())], BTreeMap::new(), Vec::new()).unwrap();
         let code = ServerCode::load(app.path(), &ServerEntries::new(), &plain, &[]).unwrap();
         assert_eq!((code.contains(&x), code.contains(&y)), (true, true), "no client-only folder");
-        let only = PackageImports::new(vec![notes(vec!["client".into()])], BTreeMap::new()).unwrap();
+        let only = PackageImports::new(vec![notes(vec!["client".into()])], BTreeMap::new(), Vec::new()).unwrap();
         let code = ServerCode::load(app.path(), &ServerEntries::new(), &only, &[]).unwrap();
         assert_eq!((code.contains(&x), code.contains(&y)), (false, true), "client.only: ['client']");
     }
@@ -2907,7 +2951,7 @@ mod tests {
     }
 
     fn scan(code: &str) -> Result<(), BuildError> {
-        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new() };
+        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new(), app_client_only: Vec::new() };
         let allowed = BTreeSet::from(["ferrobase:server/notes".to_string(), "./chunk-a.js".to_string()]);
         output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ())
     }
@@ -2938,7 +2982,7 @@ mod tests {
     /// A chunk may import no instance: its allowed set has the chunks only.
     #[test]
     fn a_chunk_may_import_no_instance() {
-        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new() };
+        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new(), app_client_only: Vec::new() };
         let allowed = BTreeSet::from(["./chunk-a.js".to_string()]);
         let run = |code: &str| output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ());
         run("import \"./chunk-a.js\";\n").unwrap();

@@ -953,8 +953,16 @@ fn check_routes_apart_on_disk(ctx: &Ctx, root: &Path, client: &ClientParts) -> C
     Ok(())
 }
 
-/// The most folders of `client.only` (ruling 11 of plan wrong-side-imports).
-const MAX_CLIENT_ONLY: usize = 16;
+/// The most folders of `client.only` (ruling 11 of plan wrong-side-imports), and of the app's `ferrobase.clientOnly`.
+pub const MAX_CLIENT_ONLY: usize = 16;
+
+/// Whether `text` (with no trailing `/`) passes the text tests of a client-only folder: a plain relative path (normal
+/// parts, divided by `/`, at most 255 bytes) with no part that starts with `.` or is `node_modules`. `client.only` and
+/// the app's `ferrobase.clientOnly` take this one rule.
+#[must_use]
+pub fn is_client_only_text(text: &str) -> bool {
+    is_plain_relative(text) && !has_hidden_part(text)
+}
 
 /// The folder whose files are each server code (`roots` of the server build): no client-only folder is it, is inside it or
 /// holds it.

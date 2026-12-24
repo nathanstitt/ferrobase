@@ -496,6 +496,117 @@ fn package_json_failures(local: &[PackageDir], npm: &[NpmLoaded]) -> Vec<Manifes
 /// The most entries of `ferrobase.optionalPackages`.
 const MAX_OPTIONAL_PACKAGES: usize = 256;
 
+/// The app's `package.json` in `dir`, or `None` when there is none.
+///
+/// # Errors
+/// A `package.json` that cannot be read or is not JSON.
+fn app_package_json(dir: &Path) -> anyhow::Result<Option<serde_json::Value>> {
+    let file = dir.join("package.json");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
+    };
+    serde_json::from_str(&text).map(Some).with_context(|| format!("{} is not JSON", file.display()))
+}
+
+/// The field of the app's client-only folders.
+const CLIENT_ONLY_FIELD: &str = "ferrobase.clientOnly";
+
+/// The folders of the app that hold no client code of the app: the packages, the npm modules and the static files. A
+/// client-only folder of the app is none of them, holds none of them and is inside none of them.
+const NOT_CLIENT_ONLY: [&str; 3] = ["packages", "node_modules", "public"];
+
+/// `ferrobase.clientOnly` of the app's `package.json` in `dir` (Q11 of plan wrong-side-imports): the folders of the app
+/// whose files server code may not import, relative to the app, with the one trailing `/` dropped. No key, `null`, or
+/// no `package.json` is no folder.
+///
+/// # Errors
+/// `app_client_only` for a bad value; a `package.json` that cannot be read or is not JSON.
+fn shell_client_only_of(dir: &Path) -> anyhow::Result<Vec<String>> {
+    use ferrobase_packages::manifest::{MAX_CLIENT_ONLY, is_client_only_text};
+    let Some(json) = app_package_json(dir)? else { return Ok(Vec::new()) };
+    // A `ferrobase` that is not an object names no folder here; the auth load of the start refuses it.
+    let Ok(Some(value)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::ClientOnly) else { return Ok(Vec::new()) };
+    let refuse = |field: String, message: String| {
+        anyhow::Error::new(ManifestError {
+            code: "app_client_only",
+            package: String::new(),
+            file: "package.json".to_string(),
+            field,
+            message,
+        })
+    };
+    let whole = || CLIENT_ONLY_FIELD.to_string();
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = value.as_array() else {
+        return Err(refuse(whole(), format!("{CLIENT_ONLY_FIELD} must be a list of folders of the app ([\"components\"])")));
+    };
+    if entries.len() > MAX_CLIENT_ONLY {
+        return Err(refuse(whole(), format!("{CLIENT_ONLY_FIELD} has {} entries; at most {MAX_CLIENT_ONLY}", entries.len())));
+    }
+    let app = dir.canonicalize().with_context(|| format!("cannot read {}", dir.display()))?;
+    // The real directories that no folder may be, hold or be inside; one that is not there holds no file.
+    let mut kept = Vec::new();
+    for name in NOT_CLIENT_ONLY {
+        match app.join(name).canonicalize() {
+            Ok(real) => kept.push(real),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("cannot read {}", app.join(name).display())),
+        }
+    }
+    let mut found: Vec<String> = Vec::with_capacity(entries.len());
+    let mut real_found: Vec<PathBuf> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let field = format!("{CLIENT_ONLY_FIELD}[{index}]");
+        let Some(text) = entry.as_str() else {
+            return Err(refuse(field, format!("each entry of {CLIENT_ONLY_FIELD} must be a text: a folder of the app")));
+        };
+        // Escaped: a control, line separator or bidi character never reaches a terminal or a log raw.
+        let shown: String = text.chars().take(40).flat_map(char::escape_debug).collect();
+        let fail = |reason: &str| refuse(field.clone(), format!("{CLIENT_ONLY_FIELD} names \"{shown}\": {reason}"));
+        let folder = text.strip_suffix('/').unwrap_or(text);
+        if !is_client_only_text(folder) {
+            return Err(fail(
+                "a folder is a relative path of normal parts with / (at most 255 bytes), and no part starts with . or is node_modules",
+            ));
+        }
+        if folder.split('/').next().is_some_and(|first| NOT_CLIENT_ONLY.contains(&first)) {
+            return Err(fail("a client-only folder of the app must not be or be inside packages/, node_modules/ or public/"));
+        }
+        if found.iter().any(|other| other == folder) {
+            return Err(fail("a folder is given two times"));
+        }
+        if found.iter().any(|other| Path::new(other).starts_with(folder) || Path::new(folder).starts_with(other)) {
+            return Err(fail("a folder is inside another folder of ferrobase.clientOnly, or holds one"));
+        }
+        let real = match app.join(folder).canonicalize() {
+            Ok(real) => real,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(fail("the folder does not exist")),
+            Err(_) => return Err(fail("the folder cannot be read")),
+        };
+        if !real.is_dir() {
+            return Err(fail("the path is not a directory"));
+        }
+        // A link inside the app is judged by its real directory: it may not leave the app, be the app, or reach a kept
+        // directory or another folder of the list.
+        if real == app || !real.starts_with(&app) {
+            return Err(fail("the real directory of the folder (through a link) is the app or is outside it"));
+        }
+        let apart = |other: &PathBuf| !other.starts_with(&real) && !real.starts_with(other);
+        if !kept.iter().all(apart) || !real_found.iter().all(apart) {
+            return Err(fail(
+                "the real directory of the folder (through a link) is, holds or is inside packages/, node_modules/, public/ or another folder of ferrobase.clientOnly",
+            ));
+        }
+        found.push(folder.to_string());
+        real_found.push(real);
+    }
+    Ok(found)
+}
+
 /// `ferrobase.optionalPackages` of the app's `package.json` in `dir` (spec 14.4.5): the npm name of each package that
 /// the shell imports with `?optional`, by package name. No key, or no `package.json`, is an empty map (ruling 20).
 ///
@@ -503,13 +614,7 @@ const MAX_OPTIONAL_PACKAGES: usize = 256;
 /// `app_optional_packages` for a value that is not an object of at most 256 package names, each with an npm name, or that
 /// gives two packages one npm name; a `package.json` that cannot be read or is not JSON.
 fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
-    let file = dir.join("package.json");
-    let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
-    };
-    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+    let Some(json) = app_package_json(dir)? else { return Ok(BTreeMap::new()) };
     // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
     let Ok(Some(value)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::OptionalPackages) else {
         return Ok(BTreeMap::new());
@@ -602,11 +707,11 @@ fn package_routes_of(dir: &Path, packages: &[Package]) -> anyhow::Result<()> {
 /// The map of the imports between packages of `packages` of the app in `dir` (rulings 1 and 5 of plan package-imports):
 /// the npm name and the `exports` of each JS package from its `package.json` (an npm package has the name of its
 /// source), the companion of a Rust package with no entries, the peers of each manifest, and the shell's
-/// `ferrobase.optionalPackages`.
+/// `ferrobase.optionalPackages` and `ferrobase.clientOnly`.
 ///
 /// # Errors
 /// A [`PackageLoadFailed`] with each bad `package.json` (`package_exports`, `npm_name`); `app_optional_packages`;
-/// `app_package_routes`;
+/// `app_client_only`; `app_package_routes`;
 /// `package_npm_name_taken` for two packages with one npm name, or a shell entry that another npm name contradicts.
 pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_build::PackageImports> {
     let mut found = Vec::with_capacity(packages.len());
@@ -660,9 +765,10 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
         return Err(PackageLoadFailed(failed).into());
     }
     let shell = shell_optional_of(dir)?;
+    let shell_client_only = shell_client_only_of(dir)?;
     package_routes_of(dir, packages)?;
     // Typed: `build --json` finds the code `package_npm_name_taken` by a downcast.
-    ferrobase_build::PackageImports::new(found, shell).map_err(anyhow::Error::new)
+    ferrobase_build::PackageImports::new(found, shell, shell_client_only).map_err(anyhow::Error::new)
 }
 
 /// The installed set: the base set of the app in `dir` ([`base_set`]) and the operator packages that `operator` (the rows
@@ -1295,5 +1401,93 @@ mod tests {
         let expected: BTreeSet<(String, Vec<String>)> =
             [("notes".to_string(), vec!["client".to_string()]), ("fbclient".to_string(), Vec::new())].into();
         assert_eq!(folders, expected);
+    }
+
+    /// An app in `<tempdir>/app` with the folders `app`, `components`, `lib`, `packages/x`, `node_modules`, `public` and
+    /// `<tempdir>/x`, and `ferrobase.clientOnly` set to `value` (no key for `None`).
+    fn app_with_client_only(value: Option<serde_json::Value>) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap().join("app");
+        for folder in ["app", "components", "lib", "packages/x", "node_modules", "public"] {
+            std::fs::create_dir_all(app.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("x")).unwrap();
+        let json = value.map_or_else(|| serde_json::json!({}), |value| serde_json::json!({ "ferrobase": { "clientOnly": value } }));
+        std::fs::write(app.join("package.json"), json.to_string()).unwrap();
+        (dir, app)
+    }
+
+    /// Q11 of plan wrong-side-imports: `ferrobase.clientOnly` gives its folders with the one trailing `/` dropped; no key
+    /// and `null` give none.
+    #[tokio::test]
+    async fn the_app_key_client_only_gives_its_folders() {
+        let read = |value: Option<serde_json::Value>| {
+            let (_dir, app) = app_with_client_only(value);
+            super::shell_client_only_of(&app).map_err(|error| error.to_string())
+        };
+        let rows = [
+            (Some(serde_json::json!(["app", "components/"])), vec!["app", "components"]),
+            (Some(serde_json::Value::Null), vec![]),
+            (None, vec![]),
+        ];
+        for (value, want) in rows {
+            let want: Vec<String> = want.into_iter().map(String::from).collect();
+            assert_eq!(read(value.clone()), Ok(want), "{value:?}");
+        }
+        let (_dir, app) = app_with_client_only(Some(serde_json::json!(["components"])));
+        // `packages/x` has no manifest, so the load would refuse it.
+        std::fs::remove_dir_all(app.join("packages")).unwrap();
+        let loaded = App::load(&app, &[], RustPackages::default()).await.expect("app");
+        assert_eq!(loaded.package_imports.shell_client_only(), ["components".to_string()]);
+    }
+
+    /// Q11 and D1 of plan wrong-side-imports: each bad value of `ferrobase.clientOnly` is `app_client_only` of
+    /// `package.json`, and the message repeats an entry escaped.
+    #[test]
+    fn a_bad_app_key_client_only_is_refused() {
+        let seventeen: Vec<String> = (0..17).map(|index| format!("f{index}")).collect();
+        let rows = [
+            serde_json::json!(["packages"]),
+            serde_json::json!(["packages/x"]),
+            serde_json::json!(["node_modules"]),
+            serde_json::json!(["."]),
+            serde_json::json!(["public"]),
+            serde_json::json!(["../x"]),
+            serde_json::json!(seventeen),
+            serde_json::json!("components"),
+            serde_json::json!([1]),
+            serde_json::json!(["components", "components/"]),
+            serde_json::json!(["app", "app/x"]),
+            serde_json::json!(["gone"]),
+            serde_json::json!(["/abs"]),
+            serde_json::json!([".hidden"]),
+            serde_json::json!(["a\u{202e}b"]),
+        ];
+        let mut wrong = Vec::new();
+        for value in rows {
+            let (_dir, app) = app_with_client_only(Some(value.clone()));
+            match super::shell_client_only_of(&app) {
+                Ok(folders) => wrong.push(format!("{value}: taken as {folders:?}")),
+                Err(error) => match error.downcast_ref::<super::ManifestError>() {
+                    Some(failure)
+                        if failure.code == "app_client_only"
+                            && failure.file == "package.json"
+                            && failure.field.starts_with("ferrobase.clientOnly")
+                            && !failure.message.contains('\u{202e}') => {}
+                    _ => wrong.push(format!("{value}: {error:?}")),
+                },
+            }
+        }
+        assert!(wrong.is_empty(), "expected app_client_only, got:\n{}", wrong.join("\n"));
+    }
+
+    /// A link inside the app is judged by its real directory: `lib` that leads to `packages/x` is refused.
+    #[test]
+    fn a_linked_app_client_only_folder_is_judged_where_it_leads() {
+        let (_dir, app) = app_with_client_only(Some(serde_json::json!(["ui"])));
+        std::os::unix::fs::symlink(app.join("packages/x"), app.join("ui")).unwrap();
+        let result = super::shell_client_only_of(&app);
+        let code = result.as_ref().err().and_then(|error| error.downcast_ref::<super::ManifestError>()).map(|failure| failure.code);
+        assert_eq!(code, Some("app_client_only"), "{result:?}");
     }
 }

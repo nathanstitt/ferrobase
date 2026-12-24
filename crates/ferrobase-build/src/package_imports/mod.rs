@@ -54,6 +54,9 @@ pub struct PackageImports {
     packages: Vec<ImportingPackage>,
     /// The npm name of each package that the shell imports with `?optional`, by package name.
     shell_optional: BTreeMap<String, String>,
+    /// The client-only folders of the app (`ferrobase.clientOnly`), relative to the app, with no trailing `/`: server
+    /// code may not import a file in one.
+    shell_client_only: Vec<String>,
 }
 
 /// A package of a map. Only the map gives one ([`PackageImports::owner_of`]), so the importer of a judgement is always
@@ -97,13 +100,18 @@ pub(crate) enum Judged {
 }
 
 impl PackageImports {
-    /// The map of `packages` and of the shell's `shell_optional` (package name → npm name).
+    /// The map of `packages`, of the shell's `shell_optional` (package name → npm name) and of the app's client-only
+    /// folders `shell_client_only` (the checked `ferrobase.clientOnly`, relative to the app, with no trailing `/`).
     ///
     /// # Errors
     ///
     /// `PackageNpmNameTaken`: two packages with one npm name; a shell entry whose package is installed with another npm
     /// name, or whose npm name another installed package has.
-    pub fn new(mut packages: Vec<ImportingPackage>, shell_optional: BTreeMap<String, String>) -> Result<Self, BuildError> {
+    pub fn new(
+        mut packages: Vec<ImportingPackage>,
+        shell_optional: BTreeMap<String, String>,
+        shell_client_only: Vec<String>,
+    ) -> Result<Self, BuildError> {
         packages.sort_by(|a, b| a.name.cmp(&b.name));
         for (index, package) in packages.iter().enumerate() {
             let Some(npm) = &package.npm else { continue };
@@ -134,7 +142,13 @@ impl PackageImports {
                 });
             }
         }
-        Ok(Self { packages, shell_optional })
+        Ok(Self { packages, shell_optional, shell_client_only })
+    }
+
+    /// The client-only folders of the app (`ferrobase.clientOnly`), relative to the app, with no trailing `/`.
+    #[must_use]
+    pub fn shell_client_only(&self) -> &[String] {
+        &self.shell_client_only
     }
 
     /// The packages, in name order.
@@ -200,13 +214,14 @@ impl PackageImports {
     }
 
     /// Whether `code` may name client code of the server build: a fixed client module, or the last part of a client-only
-    /// folder of a package of the map.
+    /// folder of a package of the map or of the app.
     fn may_name_client_code(&self, code: &str) -> bool {
         crate::server_module::names_client_module(code)
             || self
                 .packages
                 .iter()
                 .flat_map(|package| &package.client_only)
+                .chain(&self.shell_client_only)
                 .any(|folder| folder.rsplit('/').next().is_some_and(|last| !last.is_empty() && code.contains(last)))
     }
 
@@ -604,7 +619,7 @@ mod tests {
     /// constructor), so a file of a package that the map lacks has no package importer at all.
     #[test]
     fn an_importer_package_comes_from_the_map() {
-        let imports = PackageImports::new(the_set(&[]), BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(the_set(&[]), BTreeMap::new(), Vec::new()).unwrap();
         let extra = importer(&imports, "packages/extra/routes/index.tsx");
         let Importer::Package { package, .. } = extra else { panic!("{extra:?}") };
         assert_eq!(package.package().name, "extra");
@@ -634,7 +649,7 @@ mod tests {
     #[test]
     fn the_rule_of_each_import() {
         let sources = [("cal", "@t/cal"), ("gone", "@t/gone")];
-        let imports = PackageImports::new(the_set(&sources), BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(the_set(&sources), BTreeMap::new(), Vec::new()).unwrap();
         let extra = importer(&imports, "packages/extra/routes/index.tsx");
         let lone = importer(&imports, "packages/lone/routes/index.tsx");
         let core = importer(&imports, "packages/core/lib/emoji/index.ts");
@@ -670,7 +685,7 @@ mod tests {
         }
 
         let declared = BTreeMap::from([("cal".to_string(), "@t/cal".to_string()), ("gone".to_string(), "@t/gone".to_string())]);
-        let with_shell = PackageImports::new(the_set(&sources), declared).unwrap();
+        let with_shell = PackageImports::new(the_set(&sources), declared, Vec::new()).unwrap();
         check(&with_shell, shell, "@t/cal/api?optional", Side::Client, &Want::Entry("cal", &["./api"], true));
         check(&with_shell, shell, "@t/gone/x?optional", Side::Client, &Want::Absent);
         check(&with_shell, shell, "@t/lone/x?optional", Side::Client, &Want::Code("package_import_unknown"));
@@ -682,7 +697,7 @@ mod tests {
         }
 
         // Review Focus 4: an installed optional peer with no `peerSources` entry is unknown.
-        let twin = PackageImports::new(the_set(&[("gone", "@t/gone")]), BTreeMap::new()).unwrap();
+        let twin = PackageImports::new(the_set(&[("gone", "@t/gone")]), BTreeMap::new(), Vec::new()).unwrap();
         let extra = importer(&twin, "packages/extra/routes/index.tsx");
         check(&twin, extra, "@t/cal/api?optional", Side::Client, &Want::Code("package_import_unknown"));
         check(&twin, extra, "@t/gone/api?optional", Side::Client, &Want::Absent);
@@ -694,7 +709,7 @@ mod tests {
         let mut new = package("new", json!(null), &[], &[], &[]);
         new.npm = Some("@t/notes".to_string());
         set.push(new);
-        let error = PackageImports::new(set, BTreeMap::new()).err().unwrap();
+        let error = PackageImports::new(set, BTreeMap::new(), Vec::new()).err().unwrap();
         let message = error.to_string();
         assert_eq!(error.code(), "package_npm_name_taken", "{message}");
         for word in ["@t/notes", "the package notes", "the package new"] {
@@ -702,17 +717,17 @@ mod tests {
         }
 
         let shell = BTreeMap::from([("cal".to_string(), "@t/other".to_string())]);
-        let error = PackageImports::new(the_set(&[]), shell).err().unwrap();
+        let error = PackageImports::new(the_set(&[]), shell, Vec::new()).err().unwrap();
         let message = error.to_string();
         assert_eq!(error.code(), "package_npm_name_taken", "{message}");
         assert!(message.contains("@t/other") && message.contains("@t/cal"), "{message}");
 
         let claimed = BTreeMap::from([("cal".to_string(), "@t/notes".to_string())]);
-        assert_eq!(PackageImports::new(the_set(&[]), claimed).err().unwrap().code(), "package_npm_name_taken");
+        assert_eq!(PackageImports::new(the_set(&[]), claimed, Vec::new()).err().unwrap().code(), "package_npm_name_taken");
 
         // The positive control: a shell entry that agrees, and one of a package that is not installed.
         let agrees = BTreeMap::from([("cal".to_string(), "@t/cal".to_string()), ("gone".to_string(), "@t/gone".to_string())]);
-        assert!(PackageImports::new(the_set(&[]), agrees).is_ok());
+        assert!(PackageImports::new(the_set(&[]), agrees, Vec::new()).is_ok());
     }
 
     #[test]
@@ -721,7 +736,7 @@ mod tests {
         let mut inner = package("inner", json!(null), &[], &[], &[]);
         inner.dir = PathBuf::from("/app/packages/notes/vendor/inner");
         set.push(inner);
-        let imports = PackageImports::new(set, BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(set, BTreeMap::new(), Vec::new()).unwrap();
         let owner = |path: &str| imports.owner_of(Path::new(path)).map(|package| package.package().name.clone());
         assert_eq!(owner("/app/packages/notes/ui/card.tsx").as_deref(), Some("notes"));
         assert_eq!(owner("/app/packages/notes/vendor/inner/a.ts").as_deref(), Some("inner"));
@@ -739,7 +754,7 @@ mod tests {
         let mut companion = package("fbclient", json!(null), &[], &[], &[]);
         companion.dir = PathBuf::from("/app/packages/notes");
         set.push(companion);
-        let imports = PackageImports::new(set, BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(set, BTreeMap::new(), Vec::new()).unwrap();
         assert_eq!(imports.owner_of(Path::new("/app/packages/notes/ui/card.tsx")), None);
         assert_eq!(imports.owner_of(Path::new("/app/packages/extra/routes/index.tsx")).map(|p| p.package().name.as_str()), Some("extra"));
     }

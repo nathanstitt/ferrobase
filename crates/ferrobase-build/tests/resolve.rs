@@ -577,7 +577,7 @@ fn example_imports() -> ferrobase_build::PackageImports {
     let notes_exports = ferrobase_build::parse_exports(&notes_json["exports"]).unwrap();
     let notes = package("notes", notes_json["name"].as_str(), notes_exports, &[]);
     let drive = package("drive", None, ferrobase_build::PackageExports::default(), &["notes"]);
-    ferrobase_build::PackageImports::new(vec![notes, drive], Default::default()).unwrap()
+    ferrobase_build::PackageImports::new(vec![notes, drive], Default::default(), Vec::new()).unwrap()
 }
 
 /// The bundle of the example must hold one copy of `@tanstack/db` and one of React: a second copy breaks

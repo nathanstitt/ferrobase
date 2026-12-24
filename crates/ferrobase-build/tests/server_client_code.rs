@@ -388,7 +388,7 @@ fn map_package(app: &Path, name: &str, exports: &serde_json::Value, peers: (&[&s
 /// The map of `notes` alone, with `client_only: ["client"]`.
 fn notes_map(app: &Path) -> PackageImports {
     let notes = map_package(app, "notes", &serde_json::json!({}), (&[], &[]), &["client"]);
-    PackageImports::new(vec![notes], BTreeMap::new()).unwrap()
+    PackageImports::new(vec![notes], BTreeMap::new(), Vec::new()).unwrap()
 }
 
 /// The server build of the package `notes` of `app` with the map `imports`: its entry `server/index.ts` and its
@@ -498,7 +498,7 @@ async fn a_peer_entry_in_a_client_only_folder_is_refused() {
         let peers: (&[&str], &[&str]) = if is_optional { (&[], &["crm"]) } else { (&["crm"], &[]) };
         let notes = map_package(dir.path(), "notes", &serde_json::json!({}), peers, &[]);
         let crm = map_package(dir.path(), "crm", &crm_exports, (&[], &[]), &["client"]);
-        let imports = PackageImports::new(vec![notes, crm], BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(vec![notes, crm], BTreeMap::new(), Vec::new()).unwrap();
         let result = build_notes(dir.path(), &imports).await;
         let found = refusal(&result);
         if found != want || (want.is_none() && result.is_err()) {
@@ -550,4 +550,47 @@ async fn a_type_only_import_of_a_client_file_is_no_import() {
         }
     }
     assert!(wrong.is_empty(), "expected a build that names no client/p, got:\n{}", wrong.join("\n"));
+}
+
+/// Q11 (Task 4): a folder of `ferrobase.clientOnly` is client-only for the server build: a server file that reaches a
+/// file in it through a tsconfig alias is refused, with the app as the owner of the folder. A shell file outside the
+/// folder builds.
+#[tokio::test]
+async fn a_shell_client_folder_is_refused() {
+    let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"]}}}"#;
+    let index = |import: &str| format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ x }} from '{import}'\nhooks.use(x)\n");
+    let why = "components is a client-only folder of the app (ferrobase.clientOnly)";
+    let rows = [("~/components/x", expected(INDEX, "~/components/x", why, &[INDEX, "components/x.ts"])), ("~/lib/y", None)];
+    let mut wrong = Vec::new();
+    for (import, want) in rows {
+        let index = index(import);
+        let dir = app(&[
+            ("tsconfig.json", tsconfig),
+            (INDEX, &index),
+            ("components/x.ts", "export const x = 'MARKER_SHELL_COMPONENT'\n"),
+            ("lib/y.ts", "export const x = 'MARKER_SHELL_LIB'\n"),
+        ]);
+        let notes = map_package(dir.path(), "notes", &serde_json::json!({}), (&[], &[]), &[]);
+        let imports = PackageImports::new(vec![notes], BTreeMap::new(), vec!["components".to_string()]).unwrap();
+        let result = build_notes(dir.path(), &imports).await;
+        let found = refusal(&result);
+        if found != want || (want.is_none() && result.is_err()) {
+            wrong.push(format!("{import}: expected {want:?}, got {}", describe(&result)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The security checklist of plan wrong-side-imports: a folder of the app whose real directory (a link changed after
+/// the load) is a package directory fails the build, never a silent drop and never a folder of the package.
+#[tokio::test]
+async fn a_shell_client_folder_that_leads_into_a_package_fails_the_build() {
+    let dir = app(&[(INDEX, "import { hooks } from 'ferrobase:server'\nhooks.use(1)\n")]);
+    std::os::unix::fs::symlink(dir.path().join("packages/notes"), dir.path().join("ui")).unwrap();
+    let notes = map_package(dir.path(), "notes", &serde_json::json!({}), (&[], &[]), &[]);
+    let imports = PackageImports::new(vec![notes], BTreeMap::new(), vec!["ui".to_string()]).unwrap();
+    let result = build_notes(dir.path(), &imports).await;
+    let codes: Vec<String> =
+        result.as_ref().err().map_or_default(|error| error.diagnostics().into_iter().map(|diagnostic| diagnostic.code).collect());
+    assert_eq!(codes, ["server_bundle_failed"], "{}", describe(&result));
 }
