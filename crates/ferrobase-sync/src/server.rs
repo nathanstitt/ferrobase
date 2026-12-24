@@ -295,6 +295,9 @@ struct Probe {
     frames: Arc<tokio::sync::RwLock<()>>,
     /// The client frames that wait at that gate now.
     at_frame: AtomicUsize,
+    /// Each read of a frame that the rooms sent to a connection holds a read guard; `Hub::hold_room_frames` holds the
+    /// write guard.
+    room_frames: Arc<tokio::sync::RwLock<()>>,
     /// Each decision of a channel function rule takes a read guard between its join and its handling;
     /// `Hub::hold_rule_decisions` holds the write guard.
     decisions: Arc<tokio::sync::RwLock<()>>,
@@ -324,6 +327,17 @@ async fn wait_at_join(hub: &Hub) {
 async fn wait_at_frame(hub: &Hub) {
     let probe = &hub.slots.probe;
     wait_at_gate(hub, &probe.frames, &probe.at_frame).await;
+}
+
+/// The next frame that the rooms sent to a connection. With the test hooks it holds a read guard of the gate of
+/// `Hub::hold_room_frames` while it waits. The receive is cancel safe, so a frame is never lost when another arm of
+/// the select wins.
+async fn next_room_frame(hub: &Hub, out: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+    #[cfg(feature = "test-support")]
+    let _open = hub.slots.probe.room_frames.read().await;
+    #[cfg(not(feature = "test-support"))]
+    let _ = hub;
+    out.recv().await
 }
 
 /// Waits while a test holds the gate of the rule decisions (`Hub::hold_rule_decisions`), and counts the wait.
@@ -1115,6 +1129,15 @@ impl Hub {
         self.slots.probe.frames.clone().write_owned().await
     }
 
+    /// Makes the frames that the rooms send to each connection wait in its queue, until the guard is dropped. A test hook:
+    /// the connection goes on with its other work (an open, its answer) meanwhile. Take it while no connection task
+    /// waits for a room frame (for example while a frame waits at the gate of [`Hub::hold_frame_handles`]), as a task that
+    /// waits holds a read guard.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_room_frames(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.room_frames.clone().write_owned().await
+    }
+
     /// The client frames that wait at the gate of [`Hub::hold_frame_handles`] now. A test reading; [`Hub::until`] sees
     /// each change.
     #[cfg(feature = "test-support")]
@@ -1226,6 +1249,13 @@ impl Hub {
         let rooms = Arc::downgrade(&self.rooms);
         Box::new(move |commit| {
             counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
+            // The rooms first (ruling 50): they mark the rooms that the commit affects, so that no frame of a room (an
+            // awareness relay too) goes out between the publish of the commit and its mark. Before the lock of the
+            // index: no code calls into the rooms while it holds `connections` (the lock order of `rooms::room`). The
+            // rooms only mark and queue; the checks run on their recheck task.
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.on_commit(&commit);
+            }
             let mut index = locked(&connections);
             let dropped: Vec<u64> = index
                 .feeds
@@ -1236,12 +1266,6 @@ impl Hub {
             for id in dropped {
                 // The feed and its closer go with no value: the task closes with 1013 (`fell_behind`).
                 index.remove(id);
-            }
-            // After the feeds, and with the lock of the index released: no code calls into the rooms while it holds
-            // `connections` (the lock order of `rooms::room`). The rooms only queue the commit for their recheck task.
-            drop(index);
-            if let Some(rooms) = rooms.upgrade() {
-                rooms.on_commit(&commit);
             }
         })
     }
@@ -5761,7 +5785,7 @@ async fn serve(
             }
             // The frames that the rooms send to this connection. The receiver's sender lives in the connection, so the
             // channel never ends.
-            Some(frame) = connection.yjs.out_rx.recv() => {
+            Some(frame) = next_room_frame(&connection.hub, &mut connection.yjs.out_rx) => {
                 connection.yjs_room_frame(frame);
                 Vec::new()
             }

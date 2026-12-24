@@ -574,6 +574,13 @@ impl Connection {
                 return;
             }
             FrameKind::Close => {
+                // A recheck and a broken room take the connection out of the room before they send a `closed`: when the
+                // room has the connection, the `closed` is of its old entry (before an open again whose answer went
+                // first) and is dropped, as `answer_open` drops one that came during the open.
+                let open_again = self.yjs.open.get(&decoded.document).is_some_and(|id| self.hub.rooms().is_member(self.id, id));
+                if open_again {
+                    return;
+                }
                 self.yjs.forget(decoded.document);
             }
             // A frame of a document that the connection no longer has open (it sent `close`, or a recheck closed it): the

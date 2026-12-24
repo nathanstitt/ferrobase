@@ -169,6 +169,9 @@ struct Hooks {
     held_apply: Mutex<Option<LoadGate>>,
     /// The gate that the next join of a connection waits at, under the work lock (`hold_next_join`).
     held_join: Mutex<Option<LoadGate>>,
+    /// The gate that the next join waits at after its rule check and before the member enters the room
+    /// (`hold_next_join_insert`).
+    held_join_insert: Mutex<Option<LoadGate>>,
     /// True while the check of new blocks of the server id is off (`skip_blocks_check`).
     skip_blocks: std::sync::atomic::AtomicBool,
     /// The protected roots that the rooms use in place of the schema's (`set_protected_roots`).
@@ -834,6 +837,22 @@ impl Rooms {
     /// Waits at the gate of `hold_next_join`, once, on a blocking thread.
     pub(crate) fn hold_join(&self) {
         let gate = locked(&self.hooks.held_join).take();
+        if let Some(gate) = gate {
+            tokio::runtime::Handle::current().block_on(gate.wait());
+        }
+    }
+
+    /// The next join of a connection waits at the gate that this gives, under the work lock of its room, after its rule
+    /// check and its encode and before the member enters the room (a test hook).
+    pub fn hold_next_join_insert(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_join_insert) = Some(gate.clone());
+        gate
+    }
+
+    /// Waits at the gate of `hold_next_join_insert`, once, on a blocking thread.
+    pub(crate) fn hold_join_insert(&self) {
+        let gate = locked(&self.hooks.held_join_insert).take();
         if let Some(gate) = gate {
             tokio::runtime::Handle::current().block_on(gate.wait());
         }

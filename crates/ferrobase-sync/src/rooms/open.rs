@@ -213,6 +213,8 @@ impl Rooms {
         drop(copy);
         // The snapshot and the entry in the room under the awareness lock (spec 12.5): each awareness update of the room
         // is in the snapshot or goes to the new connection after it, never both and never neither.
+        #[cfg(feature = "test-support")]
+        self.hold_join_insert();
         let awareness = room.awareness();
         let snapshot = awareness.snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES);
         let joined = self.next_join();

@@ -123,9 +123,11 @@ impl Rooms {
         self.access_epoch.load(Ordering::SeqCst)
     }
 
-    /// Marks `room` at the access epoch now and queues a recheck of it: its frames wait for that recheck (ruling 50).
+    /// Marks `room` at a new access epoch of its own and queues a recheck of it: its frames wait for that recheck
+    /// (ruling 50). The epoch is new, so the end of the recheck of an earlier commit (which may have run before the
+    /// member entered the room) does not end the hold; an open that runs now reads the rules again at its join.
     pub(crate) fn queue_room_recheck(&self, room: &Arc<Room>) {
-        let epoch = self.access_epoch();
+        let epoch = self.access_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         room.mark(epoch);
         locked(&self.rechecks).push_back(Recheck::Room { room: room.clone(), epoch });
         self.recheck_wake.notify_one();

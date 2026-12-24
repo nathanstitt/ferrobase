@@ -898,8 +898,47 @@ async fn a_stale_closed_does_not_replace_the_reply_of_an_open_again() {
     let reply = next_yjs(&mut bob).await;
     assert_eq!(reply.kind, FrameKind::StateReply, "the closed of the old entry is stale: {reply:?}");
     pad.mark(&server).await;
-    assert!(before_mark(&mut bob).await.is_empty(), "the stale closed is dropped");
+    let frames = before_mark(&mut bob).await;
+    assert!(frames.is_empty(), "the stale closed is dropped: {frames:?}");
     assert_eq!(room(&server, "d1").connections(), 1, "bob is in the room");
+}
+
+/// I3, the stale `closed` read after the answer: the connection reads the `closed` of its old entry only after the
+/// answer of its open again (the order of the arms of its select is not a guarantee). The room has it, so the `closed`
+/// is stale and is dropped, and the document stays open: a later update of the room comes to it.
+#[tokio::test]
+async fn a_stale_closed_read_after_the_reply_of_an_open_again_is_dropped() {
+    let (server, clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    // Before the first connection, as a connection task that waits for a room frame holds a read guard of the gate. The
+    // opens below send no room frame: their answers go out from the connection.
+    let room_frames = server.hub.hold_room_frames().await;
+    let mut alice = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut bob, &document).await;
+    // The recheck fails: bob leaves the room, and its `closed` waits in the queue of bob.
+    rooms.fail_next_recheck(RecheckFault::Target);
+    link(&server, "editors", "d1", "carol").await;
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    let reply = next_yjs(&mut bob).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "the closed waits in the queue of bob: {reply:?}");
+    drop(room_frames);
+    // alice opens again too, as the failed recheck closed her: her update then reaches bob.
+    assert_eq!(code_of(&next_yjs(&mut alice).await, FrameKind::Close, &document, 0), "storage");
+    open(&mut alice, &document).await;
+    send(&mut alice, &document, 1, item(A_ID, 0, "a")).await;
+    clock.advance(WINDOW);
+    committed(&rooms, "d1").await;
+    sent(&server, &document).await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    let kinds: Vec<FrameKind> = frames.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, [FrameKind::Update], "the stale closed is dropped and the document stays open: {frames:?}");
+    assert_eq!(room(&server, "d1").connections(), 2, "bob is in the room");
 }
 
 /// I3: a `closed` of a recheck that comes after the join and before the answer of the open replaces the reply, and the
@@ -961,4 +1000,51 @@ async fn a_resent_update_that_the_store_refuses_before_the_recheck_is_not_allowe
     assert_eq!(code_of(&frames[2], FrameKind::Error, &document, 0), "refused_read_only");
     assert!(before_mark(&mut bob).await.is_empty(), "bob stays read-only until he opens the document again");
     assert_eq!(room(&server, "d1").uncommitted(), 0);
+}
+
+/// Ruling 50 on the join path (re-review N1): a joiner whose rights were read before the commit that removed its read
+/// right enters the room after the recheck of that commit ended. The recheck of its join holds the frames of the room:
+/// it gets no awareness and no update of a later change, then `closed` `not_allowed`. The pass twin: a connection that
+/// keeps the right gets them after that recheck.
+#[tokio::test]
+async fn a_joiner_that_lost_the_read_right_gets_nothing_before_its_recheck() {
+    let (server, clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut keeper, &document).await;
+    let insert = rooms.hold_next_join_insert();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    insert.reached().await;
+    // The recheck of this commit ends before bob is in the room.
+    unlink(&server, "members", "d1", "bob").await;
+    let gate = rooms.hold_next_recheck();
+    insert.release();
+    let reply = next_yjs(&mut bob).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    gate.reached().await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    send(&mut alice, &document, 1, item(A_ID, 0, "a")).await;
+    clock.advance(WINDOW);
+    committed(&rooms, "d1").await;
+    sent(&server, &document).await;
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the joiner gets nothing of d1 while the recheck of its join waits");
+    assert!(before_mark(&mut keeper).await.is_empty(), "the room holds its frames until that recheck ends");
+    gate.release();
+    // The recheck task takes its entries in order: once a later commit is checked, the recheck of the join has ended.
+    // The commit links a user with no connection as an editor: no role changes.
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert_eq!(frames.len(), 1, "only the closed: {frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "not_allowed");
+    let frames = before_mark(&mut keeper).await;
+    let kinds: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.document)).collect();
+    assert_eq!(kinds, [(FrameKind::Awareness, bits(&document)), (FrameKind::Update, bits(&document))], "{frames:?}");
 }
