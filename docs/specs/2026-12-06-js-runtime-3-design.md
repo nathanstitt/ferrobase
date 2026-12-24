@@ -453,8 +453,10 @@ The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` 
 > section. The limit of a route call, an `after` run, a job run, a function call and a channel function rule is the CPU
 > time of the call (`--call-limit-ms`, 10 s), with a wall backstop (`--call-wall-limit-ms`, by default three times the
 > limit). Listener and registry calls use their own limits in the same way. The turn limit of a shared thread
-> (`--shared-turn-limit-ms`) is CPU time of the turn, with a wall backstop of three times the limit. Where this section
-> and the plan differ, the plan applies.
+> (`--shared-turn-limit-ms`) is CPU time of the turn, with a wall backstop of three times the limit. The bullet "What
+> starts a shared thread again" is superseded too: an `after` run whose thread ends is not lost (`after_hook_lost` is
+> gone). It is a failed attempt, and it runs again (see the note at 9.4). Where this section and the plan differ, the
+> plan applies.
 
 - **Time, JS that runs.** Each call has a deadline. Each runtime has its own QuickJS interrupt handler, and the handler reads one end. On a write runtime that is the earliest deadline of the active (nested) calls. On a shared thread it is the end of the one call of the runtime: the earlier of the call's deadline and the start of the turn plus the turn limit (1 s, a setting). The engine polls only the handler of the runtime that runs, so a call whose deadline passes while another call runs does not stop that call. A turn that reaches the turn limit fails its call with the outcome `timeout` and the reason `turn`. The turn limit stays with a runtime for each call: the calls of a shared thread share the thread, and a loop holds the others. The engine reads its own flag to know that the handler fired: server code can throw an `InternalError` that it cannot catch (facts file, section 13.1, J8).
 - **Time, a call that waits.** The caller's side ends a call that waits at its deadline. The JS of that call never runs again.
