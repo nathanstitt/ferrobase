@@ -779,6 +779,14 @@ Controller ruling (name and rule): re-measure after each call. After a runtime l
 - [ ] Red tests: `a_large_module_of_package_b_does_not_lower_the_rows_of_package_a` (package A reads N rows in one call near its limit; adding a large module to package B keeps A's call passing — fails today); `a_call_that_runs_out_of_memory_throws_an_error_with_code_out_of_memory` (in server code: `try { big() } catch (e) { return [e instanceof Error, e.code, typeof e.message] }` gives `[true, 'out_of_memory', 'string']`, never null). Implement; green.
 - [ ] Check G105's place counting (`places_of(memory)`) and the 160 MiB/org figure: say in the report how they change (the place size now = loaded + call memory per runtime), and update README text that names them. Commit.
 
+### Task 29: after hook with one KV write: settle 12-16 s for 2,000 runs (after G105 merges)
+
+(Owner add 2026-12-24, post-G105 group with Tasks 22-25 and 28; same harness.) The G105 S1 gate found: an `after` hook that does one KV write in a transaction makes settle 12-16 s and CPU 18-22 s for 2,000 runs (empty hooks: 0.5 s). Cause unknown (maybe writer contention).
+
+- [ ] Step 1: measure with the G105 `after_burst` harness on brokkr (find it in the merged G105 code: grep `after_burst`); profile the KV-write case (per-run time in writer wait, transaction start/commit, fsync, hook CPU; `perf` if available without sudo, else tracing spans with timings). Write the numbers and the cause in the report.
+- [ ] Step 2: if the cause is outside this lane's code or the fix is large (> ~1 day), STOP and report to the controller before you build.
+- [ ] Step 3: red test or benchmark gate that shows the cause (a deterministic test of the mechanism where one is possible, e.g. a count of writer round trips or fsyncs per hook write); fix at the cause; before/after numbers of the harness in the report and the commit message body.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
