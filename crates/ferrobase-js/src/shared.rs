@@ -499,6 +499,8 @@ struct TestRequests {
     limits_ended: u64,
     /// The held limits that started so far (`SharedTestCounts::started_limits`).
     started_limits: u64,
+    /// The checks of held limits after a wake so far (`SharedTestCounts::woken_limits`).
+    woken_limits: u64,
     /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
     hook_gates: HashSet<String>,
     /// True when the attempt of a call stops before it handles the end of its events (its thread ended), until the
@@ -534,6 +536,10 @@ pub struct SharedTestCounts {
     /// The held limits of calls that started so far. A call reads the start of its limit (its first attempt, on the
     /// pool's timer) before its limit starts: after this count, a move of the timer is inside the limit.
     pub started_limits: u64,
+    /// The checks of held limits after a wake of the test (`Pool::wake_limits_for_tests`) so far, ended or not. A check
+    /// is counted before it reads the clock, in the poll that ends the limit when it ends: after this count, the end of
+    /// that limit, if it ends, is in its call's result.
+    pub woken_limits: u64,
     /// The attempts whose begin went to their thread so far. A place comes before the begin of its call, from the task
     /// of the caller: after this count, an end of the thread reaches the attempt as the end of its events.
     pub begun_calls: u64,
@@ -1399,17 +1405,36 @@ impl CallLimit {
             held: Arc::new(std::sync::OnceLock::new()),
             ended: Box::pin(std::future::pending()),
         };
-        call_limit.rearm(end);
+        call_limit.ended = call_limit.ending_at(end);
         call_limit
     }
 
     /// The limit now ends at `end`, and its wall time runs again from the next poll.
     fn rearm(&mut self, end: Instant) {
+        self.ended = self.ending_at(end);
+        #[cfg(feature = "test-support")]
+        self.prime();
+    }
+
+    /// The future of the limit that ends at `end`.
+    fn ending_at(&self, end: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         #[cfg(feature = "test-support")]
         let ended = call_limit(self.shared.clone(), self.limit, end, self.held.clone());
         #[cfg(not(feature = "test-support"))]
         let ended = call_limit(self.shared.clone(), self.limit, end);
-        self.ended = Box::pin(ended);
+        Box::pin(ended)
+    }
+
+    /// Polls the rearmed limit once, at the rearm: in a test that holds the limits, it waits for a wake of the test from
+    /// here, so that a wake after the start of the call (which the test sees by a request of the call) reaches it,
+    /// also when the attempt has not polled it again yet. The next poll of the attempt gives it its own waker.
+    #[cfg(feature = "test-support")]
+    fn prime(&mut self) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if self.ended.as_mut().poll(&mut context).is_ready() {
+            // An ended future must not be polled again; the next poll of the attempt sees the end.
+            self.ended = Box::pin(std::future::ready(()));
+        }
     }
 
     /// Ends when the limit has passed. A drop of this future keeps the limit: the next call goes on with it.
@@ -1445,14 +1470,22 @@ async fn call_limit(
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
+            let mut woken = false;
             loop {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
+                // The count comes before the check: when the test sees it, this poll has read the clock and ends the
+                // limit, or not, by that read alone.
+                if woken {
+                    threads.state().tests.woken_limits += 1;
+                    shared.changes.bump();
+                }
                 if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
                 notified.await;
+                woken = true;
             }
         }
     }
@@ -2153,6 +2186,7 @@ impl Threads {
             held_requeues: state.tests.held,
             held_ends: state.tests.held_ends,
             started_limits: state.tests.started_limits,
+            woken_limits: state.tests.woken_limits,
             begun_calls: state.tests.begun,
         }
     }

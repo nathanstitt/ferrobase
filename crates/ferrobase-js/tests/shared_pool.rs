@@ -662,6 +662,51 @@ fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
 }
 
+/// G105 (b), the pool side. Job X blocks the one shared thread in a turn (turn limit one hour). Jobs A and B (limit 10 s
+/// each) have their places at 0 s and wait in the mailbox; they start at 9 s, so the limit of the pool side of each runs
+/// to 19 s. At 12 s (past the first bound of 10 s) the test wakes the held limits and waits until both were checked:
+/// neither ends. Then A gets its answer and ends `Ok`. At 19 s a wake ends B by its limit.
+#[test]
+fn the_limit_of_the_pool_side_of_a_started_job_runs_from_its_start() {
+    let runtime = tokio_runtime();
+    let timer = TestTimer::new();
+    let body = format!("{POOL_PRELUDE}{WAITERS}jobs.define('block', () => {{ __test.block('g'); return 'x' }})\n");
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), shared_settings(1, 3), clock)
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    // The limits of the pool side end only at a wake of the test when the clock is past their end.
+    pool.hold_limits_for_tests();
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(&runtime, &pool, "block", HOUR);
+    seen(&pool, "block:g");
+    let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
+    let b = spawn_job(&runtime, &pool, "wait-b", Duration::from_secs(10));
+    // The timer moves only after the limits of X, A and B started.
+    wait_for_shared(&pool, |counts| counts.started_limits == 3);
+    timer.advance(Duration::from_secs(9));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Ok("\"x\"".to_string()));
+    // A and B started at 9 s: each request comes after the start of its call, so after the rearm of its limit.
+    seen(&pool, "wait:a");
+    seen(&pool, "wait:b");
+    timer.advance(Duration::from_secs(3));
+    let woken = pool.shared_counts_for_tests().woken_limits;
+    pool.wake_limits_for_tests();
+    // The limits of A and B (the only ones held now) read the clock at 12 s; a limit that ends ends its call in that
+    // same poll, so A's answer below cannot come before such an end.
+    wait_for_shared(&pool, move |counts| counts.woken_limits >= woken + 2);
+    pool.open_for_tests("a");
+    let a = job_result(&a, "A");
+    timer.advance(Duration::from_secs(7));
+    pool.wake_limits_for_tests();
+    let b = job_result(&b, "B");
+    assert_eq!(
+        (a, b),
+        (Ok("\"a\"".to_string()), Err(CallError::Timeout(TimeoutOf::Call))),
+        "a started job is alive past its first bound (10 s) and ends at its start plus its limit (19 s)"
+    );
+}
+
 #[test]
 fn a_call_put_back_late_gets_its_limit_from_its_start_on_the_new_thread() {
     let runtime = tokio_runtime();
