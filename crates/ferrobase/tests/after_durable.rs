@@ -1,6 +1,8 @@
 //! The durable `after` runs in the binary (plan g88, Task 3): a commit stores one row of `_jobs` (kind `after`) for each
-//! change with an `after` hook, and the after runner of the backend runs it. The fixture is `tests/fixtures/seed`. No
-//! test sleeps or bounds a time; a process that does not end fails at the hang guard of `exit_output`.
+//! change with an `after` hook, and the after runner of the backend runs it. The seed tests use the fixture
+//! `tests/fixtures/seed`; the G88 test (Task 6) uses the fixture `faults` in process, with the auth service. No test
+//! sleeps or bounds a time; a process that does not end fails at the hang guard of `exit_output`, and an in-process wait
+//! fails at `HANG_GUARD`.
 use crate::{common, server_code};
 
 use std::collections::BTreeSet;
@@ -54,20 +56,27 @@ fn a_fresh_seed_run_runs_each_after_row_to_its_end() {
 
 /// The reproduction of TinyCld G88 (Task 6 of plan g88): 500 users made through the auth path (`ops::user_create`, a
 /// system write) while the after runner holds its place, with an `after` hook on the create of a user. Before g88 the
-/// in-memory backlog dropped runs (`after_hook_dropped`) and a run could end at the wall limit. Now each commit stores its
-/// row, and after the release each of the 500 runs has its effect, with no failed attempt. The limits of the pool are held
-/// (`FrozenTimer`, `hold_limits_for_tests`): no limit comes by real time. Mutation: the system write stores no after row
-/// → 0 waiting rows at the hold.
+/// in-memory backlog dropped runs (`after_hook_dropped`), and a run that passed its limit was lost (`after_hook_failed`
+/// with the outcome `timeout`). Now each commit stores its row. After the release, the first attempt of each of the
+/// `SLOW` users with the name `slow` waits at a shut gate, and the test ends its limit (`end_limits_for_tests`: the
+/// outcome `timeout`, reason `call`) when each other run has ended. Those runs run again after the retry delay, and in the
+/// end each of the 500 runs has its effect. The limits of the pool are held (`FrozenTimer`, `hold_limits_for_tests`): no
+/// limit comes by real time, and the only time-outs are the ones that the test makes. So the test does not measure the
+/// CPU limit under load (the tests of Tasks 4 and 5 do). Mutations (each red, see the report of Task 6): a run that
+/// passes its limit ends `Done` with no retry → 0 rows wait for a retry; the commit stores no after row → 0 waiting rows
+/// after the creates.
 #[test]
 fn five_hundred_user_creates_under_a_held_runner_all_run() {
     const USERS: usize = 500;
+    const SLOW: usize = 5;
     with_log(|log| async move {
         use ferrobase_data::{PackageName, Schema};
         let app = server_code::fixture_copy("faults");
         std::fs::write(
             app.path().join("packages/notes/server/index.ts"),
             "import { hooks } from 'ferrobase:server'\n\
-             hooks.after('users', 'create', async ({ record, db }) => {\n\
+             hooks.after('users', 'create', async ({ record, run, db }) => {\n\
+             \x20   if (record.name === 'slow' && run.attempt === 1) await __test.wait('g88-slow')\n\
              \x20   await db.create('notes/results', { name: record.id, tag: 'user' })\n\
              })\n",
         )
@@ -78,7 +87,9 @@ fn five_hundred_user_creates_under_a_held_runner_all_run() {
         let auth = ferrobase_auth::test_support::TestAuth::start(patch).await;
         let mut schema = Schema::from_compiled(&PackageName::builtin(), ferrobase_sync::test_support::CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), &schema_json).unwrap()).unwrap();
-        let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 2, ..PoolSettings::default() };
+        // More after places than slow runs: the slow runs wait at their gate, and the other runs go on beside them.
+        let settings =
+            PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 2, after_calls: SLOW + 3, ..PoolSettings::default() };
         let (schema, timer, pool_settings) = (Arc::new(schema), Arc::new(ferrobase_data::FrozenTimer::new()), settings.clone());
         let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, pool_settings, timer))
             .await
@@ -91,17 +102,18 @@ fn five_hundred_user_creates_under_a_held_runner_all_run() {
             Arc::new(move || pool.clone())
         };
         let jobs_settings = JobSettings::for_pool(&settings);
-        let (_jobs, after) =
-            Jobs::start_pair(source, auth.database().clone(), jobs_settings, jobs_settings.for_after_of(&settings)).unwrap();
+        let after_settings = jobs_settings.for_after_of(&settings);
+        let (_jobs, after) = Jobs::start_pair(source, auth.database().clone(), jobs_settings, after_settings).unwrap();
         after.hold_places_for_tests();
 
         let phc = auth.auth().hasher().hash("the password of each user of the G88 test").await.unwrap();
         let mut ids = BTreeSet::new();
         for n in 0..USERS {
+            let slow = n % (USERS / SLOW) == USERS / SLOW / 2;
             let create = ferrobase_auth::ops::UserCreate {
                 id: None,
                 email: format!("user{n}@example.test"),
-                name: None,
+                name: slow.then(|| "slow".to_string()),
                 username: None,
                 role: "member".into(),
                 superuser: false,
@@ -112,17 +124,36 @@ fn five_hundred_user_creates_under_a_held_runner_all_run() {
             let created = ferrobase_auth::ops::user_create(auth.auth(), &ferrobase_auth::Actor::System, create).await;
             ids.insert(created.unwrap_or_else(|error| panic!("user {n}: {error:?}")).user.id);
         }
+        // Each create returns after its commit, so its row is there now.
+        assert_eq!(after_rows(auth.database(), "waiting"), i64::try_from(USERS).unwrap(), "each create stored its row");
         if tokio::time::timeout(HANG_GUARD, after.held_places_for_tests(1)).await.is_err() {
             panic!("the after runner took no place in {HANG_GUARD:?}");
         }
-        assert_eq!(after_rows(auth.database(), "waiting"), i64::try_from(USERS).unwrap(), "each create stored its row");
 
         after.release_places_for_tests();
+        // Each other run ends, and each slow run waits at its gate: then only the slow runs have a limit to end.
+        let others = u64::try_from(USERS - SLOW).unwrap();
+        if tokio::time::timeout(HANG_GUARD, after.ended_for_tests(others)).await.is_err() {
+            panic!("the {others} other runs did not end in {HANG_GUARD:?}");
+        }
+        let waiting = pool.clone();
+        ferrobase_log::spawn_blocking(move || waiting.wait_for_requests_for_tests("wait:g88-slow", SLOW)).await.unwrap();
+        pool.end_limits_for_tests();
         tokio::time::timeout(HANG_GUARD, after.idle()).await.expect("the after runs did not settle");
+        assert_eq!(results(auth.database()).len(), USERS - SLOW, "the slow runs passed their limit");
+        assert_eq!(after_rows(auth.database(), "waiting"), i64::try_from(SLOW).unwrap(), "each slow run waits for its retry");
+        assert_eq!(after.after_failures(), (0, u64::try_from(SLOW).unwrap()));
+
+        auth.clock().advance(after_settings.retry_base);
+        tokio::time::timeout(HANG_GUARD, after.idle()).await.expect("the retries did not settle");
         assert_eq!(results(auth.database()), ids, "each of the 500 runs has its effect");
         assert_eq!(after_rows(auth.database(), "waiting") + after_rows(auth.database(), "failed"), 0);
-        assert_eq!(after.after_failures(), (0, 0), "no attempt failed (no `timeout`)");
-        for event in ["after_hook_attempt_failed", "after_hook_failed", "after_hook_gone", "after_hook_backlog"] {
+        assert_eq!(after.after_failures(), (0, u64::try_from(SLOW).unwrap()), "only the first attempt of a slow run failed");
+        let again = log.named("after_hook_attempt_failed");
+        assert_eq!(again.len(), SLOW, "{again:?}");
+        assert!(again.iter().all(|event| event.field("outcome") == Some("timeout")), "{again:?}");
+        // `after_hook_dropped` and `after_hook_lost` are the events of the old backlog: they must not come back.
+        for event in ["after_hook_failed", "after_hook_gone", "after_hook_backlog", "after_hook_dropped", "after_hook_lost"] {
             assert!(log.named(event).is_empty(), "{event}: {:?}", log.named(event));
         }
     });
