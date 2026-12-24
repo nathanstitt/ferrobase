@@ -643,7 +643,7 @@ const useEvents = calendar ? calendar.useEvents : () => []
   - each file in a folder of the app's `ferrobase.clientOnly` (Q11).
 - The build judges each import at resolve time, before the target loads (G4). So `client_code_imported` comes before a parse error of the target ("Flow is not supported"), before `server_node_builtin`, and before `unresolved_import` for a module that is not installed.
 - Each importer of the server graph is judged, an npm module too (ruling 3). A `require()` in a `try` block counts: an npm module that does `try { require('react-dom') } catch {}` is refused.
-- A type-only import (`import type`, `export type`, and the forms whose names are all `type`) is no import for this rule (ruling 8): the build blanks it. A value import whose names are used only as types is a value import (ruling 9).
+- `import type` and `export type … from` are always no import for this rule (ruling 8). `import { type X }` and `export { type X } from` are no import only for a fixed client module or a relative path: the build blanks them. Through a tsconfig alias or an npm name, the build refuses them (fail closed), so write `import type`. A value import whose names are used only as types is a value import (ruling 9).
 - Other view libraries (`react-native-web`, `expo-*`, `lucide-react-native`) are not in the list: they fail as before or build (ruling 19).
 
 ### 14.5 Client slots (plan 2026-12-22 client-slots, G32)

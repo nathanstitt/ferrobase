@@ -475,7 +475,8 @@ async fn a_client_only_file_is_refused_by_each_path() {
 /// with `?optional`; the owner of the folder is the peer. A file of the peer's `shared/` builds.
 #[tokio::test]
 async fn a_peer_entry_in_a_client_only_folder_is_refused() {
-    let crm_exports = serde_json::json!({"./client/*": "./client/*", "./shared/*": "./shared/*"});
+    // `./picker` hides the folder: its key does not say `client`, so only the check of the resolved file refuses it.
+    let crm_exports = serde_json::json!({"./client/*": "./client/*", "./shared/*": "./shared/*", "./picker": "./client/picker.ts"});
     let files = [
         ("packages/crm/client/picker.ts", "export const picker = 'MARKER_CRM_PICKER'\n"),
         ("packages/crm/shared/fmt.ts", "export const fmt = (x: string): string => x\n"),
@@ -485,8 +486,10 @@ async fn a_peer_entry_in_a_client_only_folder_is_refused() {
     let optional =
         "import { hooks } from 'ferrobase:server'\nimport picker from '@t/crm/client/picker?optional'\nhooks.use(picker?.picker)\n";
     let shared = "import { hooks } from 'ferrobase:server'\nimport { fmt } from '@t/crm/shared/fmt'\nhooks.use(fmt('x'))\n";
-    let rows: [(&str, &str, bool, Option<Refusal>); 3] = [
+    let hidden = "import { hooks } from 'ferrobase:server'\nimport { picker } from '@t/crm/picker'\nhooks.use(picker)\n";
+    let rows: [(&str, &str, bool, Option<Refusal>); 4] = [
         ("required", required, false, expected(INDEX, "@t/crm/client/picker", crm_why, &[INDEX, "packages/crm/client/picker.ts"])),
+        ("hidden by exports", hidden, false, expected(INDEX, "@t/crm/picker", crm_why, &[INDEX, "packages/crm/client/picker.ts"])),
         ("?optional", optional, true, expected(INDEX, "@t/crm/client/picker?optional", crm_why, &[INDEX, "packages/crm/client/picker.ts"])),
         ("shared", shared, false, None),
     ];

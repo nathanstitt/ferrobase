@@ -2981,6 +2981,23 @@ mod tests {
         assert_eq!((code.contains(&x), code.contains(&y)), (false, true), "client.only: ['client']");
     }
 
+    /// Ruling 17 and the security checklist: a client-only folder of a package whose real directory (a link changed
+    /// after the load) is outside the package fails the build, never a silent drop.
+    #[test]
+    fn a_client_only_folder_that_leads_outside_the_package_fails_the_build() {
+        let root = ferrobase_testlog::private_tempdir();
+        let package = root.path().join("packages/notes");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(root.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("outside"), package.join("client")).unwrap();
+        let dir = package.canonicalize().unwrap();
+        let result = client_folders("notes", &dir, &["client".to_string()]);
+        let found: Vec<(String, bool)> = result.as_ref().err().map_or_default(|error| {
+            error.diagnostics().into_iter().map(|d| (d.code, d.message.contains("leads outside the package"))).collect()
+        });
+        assert_eq!(found, [("server_bundle_failed".to_string(), true)], "{result:?}");
+    }
+
     /// The entry of a package is the `server` of its compiled manifest, which the caller declares: a file that only the
     /// entry imports is server code, and a `server` that the text of the manifest names elsewhere (a comment) is not read.
     #[test]
