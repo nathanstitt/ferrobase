@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{HookReply, HookTimer};
-use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, TimeoutOf};
+use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, RuntimeSettings, TimeoutOf};
 use support::{
     CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema,
     pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
@@ -625,8 +625,45 @@ fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
     assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
 }
 
+/// G105 (b). The load of job X holds the one shared thread at the gate `load` (a load, not a turn: the watchdog ends no
+/// load of a load limit of one hour, but it would end a turn of 5 s that the clock moved past). Job B (limit 10 s) has
+/// its place at 0 s and waits in the mailbox of the thread; it starts at 9 s. Its limit runs from its start, so its run
+/// deadline is 19 s, and its turn (5 s) ends at 14 s: at 15 s it ends by its turn, not by its limit.
 #[test]
-fn a_call_put_back_late_and_waiting_with_no_js_ends_at_its_first_limit() {
+fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
+    let runtime = tokio_runtime();
+    let timer = TestTimer::new();
+    let body = format!(
+        "{POOL_PRELUDE}try {{ __test.block('load') }} catch {{}}\n{WAITERS}jobs.define('mark-loop', () => {{ __test.mark('looping'); for (;;) {{}} }})\n"
+    );
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    let settings = PoolSettings {
+        turn_limit: Duration::from_secs(5),
+        runtime: RuntimeSettings { load_limit: HOUR, ..RuntimeSettings::default() },
+        ..shared_settings(1, 2)
+    };
+    let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), settings, clock)
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    // The limits of the pool side end only when the test says so, and it never does: only the engine ends B.
+    pool.hold_limits_for_tests();
+    let gate = pool.shared_gate_for_tests(0, "load");
+    let x = spawn_job(&runtime, &pool, "ok", HOUR);
+    seen(&pool, "block:load");
+    let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
+    // The timer moves only after the limits of X and B started, else B's 10 s would run from a later time.
+    wait_for_shared(&pool, |counts| counts.started_limits == 2);
+    // 9 s of B's 10 s pass while it waits in the mailbox; then B starts.
+    timer.advance(Duration::from_secs(9));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Ok("\"ok\"".to_string()));
+    seen(&pool, "mark:looping");
+    // 6 s into B's run: its turn (5 s) has ended, its limit (10 s from its start) has not.
+    timer.advance(Duration::from_secs(6));
+    assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
+}
+
+#[test]
+fn a_call_put_back_late_gets_its_limit_from_its_start_on_the_new_thread() {
     let runtime = tokio_runtime();
     let timer = TestTimer::new();
     let body = format!("{POOL_PRELUDE}{WAITERS}{PANIC_JOB}");
@@ -648,8 +685,8 @@ fn a_call_put_back_late_and_waiting_with_no_js_ends_at_its_first_limit() {
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
     seen(&pool, "wait:a");
-    // At 10 s from A's first attempt its limit ends, not 10 s after its new place.
-    timer.advance(Duration::from_secs(1));
+    // A job's limit runs from its start (G105): A started at 9 s on the new thread, so its limit ends at 19 s.
+    timer.advance(Duration::from_secs(10));
     pool.wake_limits_for_tests();
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
@@ -713,7 +750,7 @@ fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
     timer.advance(Duration::from_secs(11));
     gate.send(()).unwrap();
     assert_eq!(job_result(&y, "Y"), Err(CallError::Recreated("panic")));
-    // On the third thread A starts 11 s after its place request: its limit of 10 s has passed.
+    // On the third thread A comes 11 s after its place request: it never started, and its start bound of 10 s has passed.
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
     wait_for(&pool, |counts| counts.shared_recreations == 2 && counts.shared_calls == 0);
 }

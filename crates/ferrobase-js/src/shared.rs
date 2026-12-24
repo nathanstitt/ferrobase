@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ferrobase_data::{Origin, PackageName, WriteClaim};
 
 use crate::RouteChannels;
+use crate::call::end_after;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 use crate::side::{Side, SideContext, SideKind, StreamTable, Taken, refused_in_transaction, side_kind};
@@ -146,7 +147,8 @@ pub struct TopCall {
     /// Where the call comes from.
     pub origin: Origin,
     /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
-    /// call and each wait for a new place when a thread ended before it started the call.
+    /// call and each wait for a new place when a thread ended before it started the call. An `after` run and a job (not
+    /// a seed) get it again from their start on their thread: from the place it bounds only the wait for the start.
     pub limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
@@ -1359,9 +1361,6 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
     Ok(thread)
 }
 
-/// The longest span of a deadline that never comes: about a hundred years.
-const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
-
 /// True when `text` is a request of the database primitive: a JSON object that is not a side request.
 fn is_database(text: &str) -> bool {
     is_primitive(text) && side_kind(text).is_none()
@@ -1377,35 +1376,72 @@ fn is_at_once(text: &str) -> bool {
     side_kind(text).is_some()
 }
 
-/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
-fn never_after(from: Instant) -> Instant {
-    let mut span = NEVER;
-    while !span.is_zero() {
-        if let Some(end) = from.checked_add(span) {
-            return end;
-        }
-        span /= 2;
+/// The limit of the pool side of one call, which the attempts of the call share. It ends at the limit of the call from
+/// its first attempt; an `after` run or a job that starts gets a new end (`rearm`), its start plus its limit (G105).
+struct CallLimit {
+    shared: Arc<Shared>,
+    limit: Duration,
+    /// In a test that holds the limits: the count of `end_limits` that the first poll of the limit read (`None` when the
+    /// limits are not held). A rearm keeps it: an `end_limits` after the first poll still ends the call, and the rearm
+    /// does not count as a new limit in `started_limits`.
+    #[cfg(feature = "test-support")]
+    held: Arc<std::sync::OnceLock<Option<u64>>>,
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl CallLimit {
+    /// The limit `limit` of a call, which ends at `end` on the clock of the pool's timer.
+    fn new(shared: Arc<Shared>, limit: Duration, end: Instant) -> CallLimit {
+        let mut call_limit = CallLimit {
+            shared,
+            limit,
+            #[cfg(feature = "test-support")]
+            held: Arc::new(std::sync::OnceLock::new()),
+            ended: Box::pin(std::future::pending()),
+        };
+        call_limit.rearm(end);
+        call_limit
     }
-    from
+
+    /// The limit now ends at `end`, and its wall time runs again from the next poll.
+    fn rearm(&mut self, end: Instant) {
+        #[cfg(feature = "test-support")]
+        let ended = call_limit(self.shared.clone(), self.limit, end, self.held.clone());
+        #[cfg(not(feature = "test-support"))]
+        let ended = call_limit(self.shared.clone(), self.limit, end);
+        self.ended = Box::pin(ended);
+    }
+
+    /// Ends when the limit has passed. A drop of this future keeps the limit: the next call goes on with it.
+    async fn ended(&mut self) {
+        self.ended.as_mut().await;
+    }
 }
 
 /// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
-/// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
+/// first attempt (and the attempt that started an `after` run or a job, after its rearm). In a test that holds the
+/// limits, it ends at the next `end_limits` of the test after the first poll of the limit (`held`), or at a wake of the
 /// test (`wake_limits`) when the pool's timer is past `end`.
-async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
+async fn call_limit(
+    shared: Arc<Shared>,
+    limit: Duration,
+    end: Instant,
+    #[cfg(feature = "test-support")] held: Arc<std::sync::OnceLock<Option<u64>>>,
+) {
     #[cfg(feature = "test-support")]
     {
         let threads = &shared.threads;
         // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
-        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
-        let start = {
+        let held_timer = ferrobase_data::timer_is_held(shared.timer.as_ref());
+        // Only the first poll of the limit of a call reads the start and counts it; a rearm reads the same start.
+        let start = *held.get_or_init(|| {
             let mut state = threads.state();
-            let start = (state.tests.hold_limits || held).then_some(state.tests.limits_ended);
+            let start = (state.tests.hold_limits || held_timer).then_some(state.tests.limits_ended);
             if start.is_some() {
                 state.tests.started_limits += 1;
             }
             start
-        };
+        });
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
@@ -1431,7 +1467,9 @@ impl Place {
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
     /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
     /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
-    /// The wait for the first place is not in the limit.
+    /// The wait for the first place is not in the limit. For an `after` run and a job that limit is only the bound of
+    /// the wait for the start: when the call starts on its thread, its limit runs again from that start (G105). The
+    /// other classes keep one limit from the first attempt, because a client waits for their answer.
     ///
     /// # Errors
     ///
@@ -1440,13 +1478,12 @@ impl Place {
     pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
         let shared = self.shared.clone();
         let first = shared.timer.now();
-        // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
-        // new place after a thread end does not start it again.
-        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
-        let limit = call_limit(shared.clone(), call.limit, deadline);
-        let mut limit = std::pin::pin!(limit);
+        // The one limit of the call (or, for an `after` run and a job, its start bound) runs from here; a new place
+        // after a thread end does not start it again.
+        let start_by = end_after(first, call.limit);
+        let mut limit = CallLimit::new(shared.clone(), call.limit, start_by);
         loop {
-            match self.attempt(&call, deadline, limit.as_mut()).await {
+            match self.attempt(&call, start_by, &mut limit).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;
@@ -1480,16 +1517,17 @@ impl Place {
                             PlaceWait::Place(next) => self = next,
                             PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
                         },
-                        () = limit.as_mut() => return Err(CallError::Timeout(TimeoutOf::Call)),
+                        () = limit.ended() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }
                 }
             }
         }
     }
 
-    /// One attempt of `call` on the thread of the place, with the engine deadline `deadline` (on the clock of the pool's
-    /// timer) and the limit of the pool `limit`, which the attempts of the call share.
-    async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
+    /// One attempt of `call` on the thread of the place, with the engine deadline `start_by` (on the clock of the pool's
+    /// timer) and the limit of the pool `limit`, which the attempts of the call share. For an `after` run and a job,
+    /// `start_by` bounds only the wait for the start: at its start the call gets its limit again from there (G105).
+    async fn attempt(&self, call: &TopCall, start_by: Instant, limit: &mut CallLimit) -> Attempt {
         let shared = &self.shared;
         let target = match &call.target {
             TopTarget::After { index } => CallTarget::After { index: *index },
@@ -1570,13 +1608,22 @@ impl Place {
         let services = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        // The limit of an `after` run and of a job runs from its start on the thread, not from its place: a wait in the
+        // mailbox of the thread does not take its time (G105). A client waits for the answer of each other class (a
+        // route, a function, a registry entry, a listener call), so its one limit runs from its place. A seed keeps
+        // its one limit too.
+        let run_limit =
+            (matches!(self.class, Class::After | Class::Job) && !matches!(call.target, TopTarget::Seed { .. })).then_some(call.limit);
+        // The deadline of the requests of the database primitive of this attempt: the run deadline after the start.
+        let mut deadline = start_by;
         let start = CallStart {
             id,
             parent: None,
             target,
             input: call.input.clone(),
             origin: call.origin.clone(),
-            deadline,
+            deadline: start_by,
+            run_limit,
             // A call of a shared thread has no CPU budget: its limits are wall time (the call limit and the turn limit).
             cpu: None,
             events: EventSink::Tokio(sender),
@@ -1658,7 +1705,7 @@ impl Place {
                         }
                         continue;
                     }
-                    () = limit.as_mut() => {
+                    () = limit.ended() => {
                         side.clear();
                         guard.armed = false;
                         if let Some(runtime) = self.thread.runtime().as_ref() {
@@ -1671,6 +1718,12 @@ impl Place {
             match next {
                 Some(CallEvent::Started) => {
                     started = true;
+                    // The engine set the run deadline of the call at its start; the pool side follows it. The engine
+                    // took its start time a little before this, so the engine's end comes first.
+                    if let Some(run_limit) = run_limit {
+                        deadline = end_after(shared.timer.now(), run_limit);
+                        limit.rearm(deadline);
+                    }
                     self.started();
                     if let Some(route) = &call.route {
                         route.start(&context.streams, &context.head);
@@ -1708,7 +1761,7 @@ impl Place {
                                 None => closed = true,
                             },
                             Some(answer) = side.next() => self.answer_side(id, answer),
-                            () = limit.as_mut() => {
+                            () = limit.ended() => {
                                 if !claim.give_up() {
                                     #[cfg(feature = "test-support")]
                                     shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);

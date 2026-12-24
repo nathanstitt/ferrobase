@@ -385,6 +385,8 @@ impl Lease {
             input,
             origin,
             deadline: call_deadline,
+            // A hook call of a write runtime: its deadline is the end of its run.
+            run_limit: None,
             // A nested call gets the deadline of its outer call; the engine reads only the budget of the outermost call.
             cpu,
             events: EventSink::Std(sender),

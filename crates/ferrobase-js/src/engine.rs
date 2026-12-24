@@ -27,7 +27,7 @@ use rquickjs::{
 };
 
 use crate::bundle::{RUNTIME_MODULE, instance_of};
-use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
+use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf, end_after};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
 use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
@@ -1109,12 +1109,18 @@ impl Engine {
         self.turn(id, action).await
     }
 
-    async fn start_shared(&mut self, begun: Begun) -> Flow {
+    async fn start_shared(&mut self, mut begun: Begun) -> Flow {
         let id = begun.id;
+        let now = self.start.timer.now();
         // A call whose deadline passed while it waited ends as a cut of a waiting call: no `Started`, no load, no JS.
-        if begun.deadline <= self.start.timer.now() {
+        // With a run limit, that deadline is the bound of the wait for the start.
+        if begun.deadline <= now {
             self.control.end(id, CallEnd::Timeout(TimeoutOf::Call));
             return Flow::Go;
+        }
+        // The limit of an `after` run and of a job runs from here (G105): its load and its turns read this deadline.
+        if let Some(limit) = begun.run_limit {
+            begun.deadline = end_after(now, limit);
         }
         self.control.send(id, CallEvent::Started);
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };

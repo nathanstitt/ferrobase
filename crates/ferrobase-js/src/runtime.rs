@@ -937,8 +937,22 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit, memory_bytes } =
-            call;
+        let CallStart {
+            id,
+            parent,
+            target,
+            input,
+            origin: _,
+            deadline,
+            run_limit,
+            cpu,
+            events,
+            trace,
+            clock,
+            permits,
+            turn_limit,
+            memory_bytes,
+        } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -950,7 +964,7 @@ impl RuntimeThread {
             state.answer_limits.insert(id, memory);
         }
         drop(state);
-        let begun = Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit, memory_bytes };
+        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes };
         let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
