@@ -263,6 +263,18 @@ impl Reach {
         }
     }
 
+    /// The address check of ruling 9 with a third answer, for a write guard: `Some(true)` when the package may address
+    /// `collection` now, `Some(false)` when it may not, and `None` when no pool runs and the start access does not allow
+    /// it (the entries of the registries cannot be read, so the check cannot decide).
+    fn decide(&self, collection: &CollectionName) -> Option<bool> {
+        match (self.parts.entries)() {
+            Some(given) => {
+                Some(given.access.can_address(&self.package, collection.package()) || self.entry_set(&given).contains(collection))
+            }
+            None => self.parts.access.can_address(&self.package, collection.package()).then_some(true),
+        }
+    }
+
     /// The parsed address of `address`, after the address check.
     fn address(&self, address: &str) -> Result<CollectionName, DataError> {
         let collection = parse_address(address)?;
@@ -430,10 +442,11 @@ impl PackageData {
         PackageData { may_write: false, ..self }
     }
 
-    /// True when the package of the handle may address `collection` now (ruling 9): its own, a peer's, or one that a
-    /// data registry value names for it.
-    pub(crate) fn may_address(&self, collection: &CollectionName) -> bool {
-        self.reach.check(collection).is_ok()
+    /// Whether the package of the handle may address `collection` now (ruling 9): its own, a peer's, or one that a data
+    /// registry value names for it. `None` when no pool runs and the start access does not allow it: the registry entries
+    /// cannot be read, so the answer is not known (a write guard then fails closed).
+    pub(crate) fn may_address(&self, collection: &CollectionName) -> Option<bool> {
+        self.reach.decide(collection)
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2

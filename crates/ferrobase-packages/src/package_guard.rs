@@ -5,9 +5,11 @@
 //! user's write only. Its refusal has the shape of a JS guard's refusal: `rejected` with the reason, the message and the
 //! field of the package. Each other failure fails the write closed (`server_error`).
 //!
-//! The core holds a guard to the collections that the package may address now (ruling 9: its own, a peer's, and one
-//! that a data registry value names for it, such as `objects.collection` of a `dav.addressbooks` entry): a package
-//! cannot refuse the writes of a collection that it cannot reach. The guard reads through a handle of the writing user
+//! The core holds a guard to the collections of a package that the package may address now (ruling 9: its own, those of
+//! its peers, and one that a data registry value names for it, such as `objects.collection` of a `dav.addressbooks`
+//! entry), and never to a core collection: a package cannot refuse the writes of a collection that it cannot reach.
+//! When the address cannot be decided (no pool runs, so the registry entries cannot be read), the write is covered and
+//! fails closed. The guard reads through a handle of the writing user
 //! with no write ([`PackageData`] as [`crate::rust_package::PackageContext::as_user`] gives it, with each write refused):
 //! a read sees only what the rules let the user see.
 use std::sync::Arc;
@@ -28,7 +30,10 @@ pub struct GuardInput<'a> {
     pub operation: Operation,
     /// The row of an insert, or the fields of an update; `None` for a delete.
     pub values: Option<&'a Row>,
-    /// The stored row as the user reads it: `None` for an insert, for no row and for a row that the user cannot read.
+    /// The `old` record of a JS guard (`Database::guard_olds`): `None` for an insert. For an update or a delete, the row
+    /// as the earlier ops of the same batch left it (the values that they sent, before defaults and hooks); for the first
+    /// op on an id, the stored row as the user reads it (`None` for no row and for a row that the user cannot read). Tell
+    /// a new row by `operation`, not by `old` being `None`.
     pub old: Option<&'a Row>,
 }
 
@@ -81,20 +86,22 @@ impl PackageGuard {
 impl WriteGuard for PackageGuard {
     /// The guard's own answer, and only for a collection of a package (never a core collection) that the package may
     /// address now. The address check reads no row (ruling 9 (b) reads the values of the registries of the current pool,
-    /// one time for each generation). With no pool (the package stops) the address cannot be checked: the guard's own
-    /// answer then decides, and [`PackageGuard::check`] fails the write closed.
+    /// one time for each generation). When the check cannot decide (no pool runs: the package stops) or the context has
+    /// no data parts, the guard's own answer decides, and [`PackageGuard::check`] fails the write closed.
     fn covers(&self, collection: &CollectionName, operation: Operation) -> bool {
         collection.package().is_some()
             && self.guard.covers(&collection.to_string(), operation)
-            && self.cx.system().is_none_or(|reach| reach.may_address(collection))
+            && self.cx.system().is_none_or(|reach| reach.may_address(collection) != Some(false))
     }
 
     fn check(&self, op: &GuardedOp<'_>) -> Result<(), WriteError> {
         let package = self.cx.package();
-        // A context with no data parts cannot read for the guard: the write fails closed.
-        let Some(data) = self.cx.as_user(op.user.clone()) else {
-            tracing::error!(event = "rust_guard_failed", package = %package, collection = %op.collection, "a guard of a Rust package has no data handle; the write fails");
-            return Err(WriteError::ServerError(format!("the guard of the package {package} has no data handle")));
+        // A context with no data parts cannot read for the guard, and an address that cannot be decided (no pool) cannot
+        // be checked: the write fails closed.
+        let data = self.cx.as_user(op.user.clone()).filter(|data| data.may_address(op.collection) == Some(true));
+        let Some(data) = data else {
+            tracing::error!(event = "rust_guard_failed", package = %package, collection = %op.collection, "a guard of a Rust package cannot check the write (no data handle or no pool); the write fails");
+            return Err(WriteError::ServerError(format!("the guard of the package {package} cannot check the write")));
         };
         let address = op.collection.to_string();
         let input = GuardInput { user: op.user, collection: &address, operation: op.operation, values: op.values, old: op.old };

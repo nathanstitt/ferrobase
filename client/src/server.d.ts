@@ -319,7 +319,13 @@ declare module 'ferrobase:server' {
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
-    /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
+    /**
+     * A guard of an `update`: `values` is the fields to set. `old` is the record as the earlier ops of the same batch on
+     * its id left it (the values that those ops sent, before defaults, normalization and `before` hooks). For the first op
+     * on an id it is the stored record as the user reads it. It is null for no record, for a record that the user cannot
+     * read, and after an earlier delete in the batch. `old` that is not null does not mean a stored record: a new record
+     * is a write of the `create` guard (the `operation` argument of `hooks.guard`), not `old === null`.
+     */
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
@@ -328,7 +334,10 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
-    /** A guard of a `delete`: `old` is null when the record does not exist yet. */
+    /**
+     * A guard of a `delete`: `old` is as for a guard of an `update` (the record as the earlier ops of the same batch left
+     * it; for the first op on an id, the stored record as the user reads it; null for no record or a hidden one).
+     */
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'

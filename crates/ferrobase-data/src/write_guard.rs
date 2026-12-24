@@ -175,10 +175,12 @@ impl Database {
     }
 
     /// The `old` record of each op of a user's batch for its guards, the JS guards and the write guards (spec 9.1):
-    /// `None` for an insert; for an update and a delete, the row as `user` reads it after the earlier ops of the batch on
-    /// the same row (`None` for no row and for a row that `user` cannot read). An earlier insert gives its row, an
-    /// earlier update merges its fields, an earlier delete gives `None`. So a guard sees the state that the op changes,
-    /// as a guard inside the transaction does, and two ops of one batch cannot each pass with half of a refused state.
+    /// `None` for an insert. For an update and a delete, the row as the earlier ops of the batch on the same id left it:
+    /// an earlier insert gives the values that it sent, an earlier update merges the fields that it sent, an earlier
+    /// delete gives `None`. These are the sent values, before defaults, normalization, the `before` hooks and the read
+    /// rule. The first op on an id gets the stored row as `user` reads it (`None` for no row and for a row that `user`
+    /// cannot read; the row has each field, also one that a field read rule hides). So two ops of one batch cannot each
+    /// pass with half of a refused state that their sent values make; a state that a default or a hook makes is not seen.
     ///
     /// # Errors
     ///

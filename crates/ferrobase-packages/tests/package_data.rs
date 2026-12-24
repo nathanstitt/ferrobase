@@ -783,3 +783,59 @@ fn find_within_reads_as_the_user_and_checks_the_address() {
     assert_eq!(data.find_within("other/things", None, &[], 50, max).err(), Some(address("other/things")));
     assert!(data.find_within("crm/deals", None, &[], 1, max).is_ok());
 }
+
+/// A test guard of `dav` that covers each write and counts its checks.
+struct CountingGuard {
+    checks: Arc<AtomicUsize>,
+}
+
+impl ferrobase_packages::package_guard::RustGuard for CountingGuard {
+    fn covers(&self, _collection: &str, _operation: ferrobase_data::Operation) -> bool {
+        true
+    }
+
+    fn check(
+        &self,
+        _data: &PackageData,
+        _input: &ferrobase_packages::package_guard::GuardInput<'_>,
+    ) -> Result<(), ferrobase_packages::package_guard::GuardRefusal> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3c, fix round 2, item 1 (fail closed with no pool): the guard of `dav` covers `crm/deals`, which a
+/// registry entry of the pool maps to `dav`. When the pool is gone, the address cannot be decided (the entries cannot be
+/// read): the write is still covered, and the check fails it with `server_error` without a call of the guard. The twins:
+/// with the pool, the write is covered and the guard checks it; `other/things` (no entry maps it to `dav`) and the core
+/// `users` are never covered.
+#[test]
+fn a_package_guard_with_no_pool_fails_closed() {
+    use ferrobase_data::{GuardedOp, Operation, Origin, WriteGuard};
+    use ferrobase_packages::package_guard::PackageGuard;
+    let fx = open();
+    let pool = Arc::new(Mutex::new(Some(entry_values(1, access(), p5_values()))));
+    let source = pool.clone();
+    let entries: EntrySource = Arc::new(move || source.lock().unwrap().clone());
+    let cx = Arc::new(context_with(&fx, "dav", no_server_code(), entries));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let guard = PackageGuard::new(cx, Arc::new(CountingGuard { checks: checks.clone() }));
+    let collection = |address: &str| CollectionName::parse(address).unwrap();
+    let (deals, things, users) = (collection("crm/deals"), collection("other/things"), collection("users"));
+    let user = alice();
+    let origin = Origin::new("r1".into(), Some(user.clone()));
+    let values = row(&[("id", text(&test_id("g1"))), ("owner", text(user.id.as_str())), ("title", text("t"))]);
+    let op = GuardedOp { user: &user, origin: &origin, collection: &deals, operation: Operation::Create, values: Some(&values), old: None };
+
+    assert!(guard.covers(&deals, Operation::Create), "the entry maps crm/deals to dav");
+    assert_eq!(guard.check(&op), Ok(()));
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard checked the write");
+    assert!(!guard.covers(&things, Operation::Create), "no entry maps other/things to dav");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered");
+
+    *pool.lock().unwrap() = None;
+    assert!(guard.covers(&deals, Operation::Create), "with no pool the address cannot be decided: the write is covered");
+    assert!(matches!(guard.check(&op), Err(WriteError::ServerError(_))), "the write fails closed");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard was not called");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered, also with no pool");
+}
