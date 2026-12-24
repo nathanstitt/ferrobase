@@ -223,30 +223,50 @@ fn shown_value(shown: &Value, key: &str) -> Option<String> {
     })
 }
 
-/// O2c (ruling 16 of g88, ruling 5 of lane hook-limit-cpu): a wall backstop that the plan does not give follows the
-/// limit of the plan with the core's own default rule: `serverCode.callWallLimitMs` is three times the effective
-/// `serverCode.callLimitMs`, and `serverCode.hookWallLimitMs` is the effective `serverCode.transactionHookLimitMs`. The
-/// core takes the pair (the org starts). A backstop that the plan gives wins. Mutation: a fixed ceiling of 30000 →
-/// 30000, and the core refuses the start.
+/// The plans of O2c and O2d: `slow` raises the limits and gives no backstop; `given` gives the backstops too.
+const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\" }\n\n\
+                              [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
+                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\" }\n";
+
+/// The set of the org `acme` on the plan `plan` of [`BACKSTOP_PLANS`].
+fn backstop_set(plan: &str) -> BTreeMap<String, String> {
+    let (_parent, _root, settings) = world("", BACKSTOP_PLANS);
+    OrgFiles::set_of(&row("acme", plan), &settings.plans[plan], &settings, &BTreeMap::new())
+}
+
+/// O2c (ruling 16 of g88): a `serverCode.callWallLimitMs` that the plan does not give is three times the effective
+/// `serverCode.callLimitMs` (the core's own default rule), and the core takes the pair (the org starts). A backstop that
+/// the plan gives wins. Mutation: a fixed ceiling of 30000 → 30000, and the core refuses the start.
 #[test]
-fn o2c_a_wall_backstop_follows_the_limit_of_the_plan() {
-    let plans = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\" }\n\n\
-                 [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
-                 \"serverCode.hookWallLimitMs\" = \"9000\" }\n";
-    let (_parent, _root, settings) = world("", plans);
-    let acme = row("acme", "slow");
-    let set = OrgFiles::set_of(&acme, &settings.plans["slow"], &settings, &BTreeMap::new());
-    assert_eq!(set.get("serverCode.callWallLimitMs").map(String::as_str), Some("180000"), "three times the plan's call limit");
-    assert_eq!(set.get("serverCode.hookWallLimitMs").map(String::as_str), Some("8000"), "the plan's transaction limit for hooks");
+fn o2c_the_wall_limit_of_a_call_follows_the_call_limit_of_the_plan() {
+    let key = "serverCode.callWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("180000"), "three times the plan's call limit");
     let (started, shown) = core_show_of(&set);
     assert!(started, "the core refuses the set: {set:?}");
-    assert_eq!(shown_value(&shown, "serverCode.callWallLimitMs").as_deref(), Some("180000"), "{shown}");
-    assert_eq!(shown_value(&shown, "serverCode.hookWallLimitMs").as_deref(), Some("8000"), "{shown}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("180000"), "{shown}");
 
-    // The twin: the plan's own backstops win.
-    let set = OrgFiles::set_of(&acme, &settings.plans["given"], &settings, &BTreeMap::new());
-    assert_eq!(set.get("serverCode.callWallLimitMs").map(String::as_str), Some("70000"));
-    assert_eq!(set.get("serverCode.hookWallLimitMs").map(String::as_str), Some("9000"));
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("70000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
+/// O2d (ruling 5 of lane hook-limit-cpu): a `serverCode.hookWallLimitMs` that the plan does not give is the effective
+/// `serverCode.transactionHookLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the
+/// plan gives wins. Mutation: a fixed ceiling of 5000 → 5000, and the core refuses the start.
+#[test]
+fn o2d_the_wall_limit_for_hooks_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.hookWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("8000"), "the plan's transaction limit for hooks");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("8000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("9000"));
     assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
 }
 
