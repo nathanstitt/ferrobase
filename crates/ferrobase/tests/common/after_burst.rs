@@ -221,7 +221,10 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
     let mut times: Vec<u128> = taken.iter().map(|(_, time)| time.as_millis()).collect();
     times.sort_unstable();
     let probe_ms = (times.get(times.len() / 2).copied().unwrap_or(0), times.last().copied().unwrap_or(0));
-    let runs = |event: &ferrobase_testlog::Event| event.field("runs").and_then(|runs| runs.parse::<usize>().ok()).unwrap_or(0);
+    let runs = |event: &ferrobase_testlog::Event| match event.field("runs").map(str::parse::<usize>) {
+        Some(Ok(runs)) => runs,
+        _ => panic!("an after_hook_dropped event with no count of runs: {event:?}"),
+    };
     BurstOutcome {
         failed: events.named("after_hook_failed").len(),
         lost: events.named("after_hook_lost").len(),

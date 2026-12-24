@@ -693,7 +693,8 @@ fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     // 4 notes, two hooks each: 8 runs. 4 fill the cap of `after` runs, 4 wait in the backlog.
     const NOTES: usize = 4;
     const AFTER_CAP: usize = 4;
-    let settings = PoolSettings { after_calls: AFTER_CAP, route_calls: 4, ..settings() };
+    // No idle runtime: the gate holds a load, so each call must load its own runtime, also if the default changes.
+    let settings = PoolSettings { after_calls: AFTER_CAP, route_calls: 4, idle_runtimes: 0, ..settings() };
     let server = server_with(SCHEMA, BURST, settings, HookLimits::default());
     let runtime = support::tokio_runtime_with(&server.events);
     let load_gate = server.pool.shared_gate_for_tests(0, "load");
@@ -731,21 +732,29 @@ fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     });
     runtime.block_on(settle(&server.pool));
     let marks: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|text| text.starts_with("mark:")).collect();
-    let before_route = marks.iter().take_while(|text| *text != "mark:route").count();
-    assert_eq!(
-        before_route, 1,
-        "the route starts right after the run whose load held the thread, before the loads of the queued after runs: {marks:?}"
-    );
     let answer = match answer {
         ferrobase_js::RouteResponse::Head { status, .. } => (status, String::new()),
         ferrobase_js::RouteResponse::Error { status, code, .. } => (status, code),
     };
-    assert_eq!(answer, (200, String::new()), "the route answers 200");
-    assert_eq!(server.pool.counts().abandoned, 0, "no thread is abandoned");
+    // One assertion of all the parts: a red shows each part that differs, not only the first.
     let (failed, lost, dropped) =
         (server.events("after_hook_failed"), server.events("after_hook_lost"), server.events("after_hook_dropped"));
-    assert!(failed.is_empty() && lost.is_empty() && dropped.is_empty(), "no run fails or is lost: {failed:?} {lost:?} {dropped:?}");
-    assert_eq!(marks.iter().filter(|text| *text == "mark:after").count(), 2 * NOTES, "each run started: {marks:?}");
+    let outcome = (
+        marks.iter().take_while(|text| *text != "mark:route").count(),
+        answer,
+        server.pool.counts().abandoned,
+        failed.len(),
+        lost.len(),
+        dropped.len(),
+        marks.iter().filter(|text| *text == "mark:after").count(),
+    );
+    assert_eq!(
+        outcome,
+        (1, (200, String::new()), 0, 0, 0, 0, 2 * NOTES),
+        "(after marks before the route, the route answer, abandoned threads, failed, lost and dropped events, after marks): \
+         the route starts right after the run whose load held the thread, before the loads of the queued after runs, and \
+         each run starts and ends clean; marks {marks:?}; events {failed:?} {lost:?} {dropped:?}"
+    );
 }
 
 #[tokio::test]
