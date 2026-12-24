@@ -64,6 +64,9 @@ pub struct ReadShape {
 /// The name of the version column, which a field list may give with no effect (owner answer O5): it is always returned.
 const VERSION: &str = "_version";
 
+/// The key of a row that holds its related records (`server_read::EXPAND_KEY`).
+const EXPAND: &str = "expand";
+
 /// The most characters of a request's name that an error message repeats.
 const MAX_ECHOED_CHARS: usize = 64;
 
@@ -171,12 +174,14 @@ impl<'a> ReadColumns<'a> {
         &self.columns
     }
 
-    /// True when a row of the read keeps `key`: a listed field, `id`, `_version` and `expand`; every key for a read with
-    /// no list.
+    /// True when a row of the read keeps `key`: a listed field, `id`, `_version`, and the key `expand` of the related
+    /// records; every key for a read with no list. A schema field named `expand` is a column like any other: when only a
+    /// rule reads it, it is not kept. Such a field and related records never meet: `check_reserved` refuses a plan over
+    /// a collection with a field named `expand`.
     pub(crate) fn keeps(&self, key: &str) -> bool {
         match &self.returned {
             None => true,
-            Some(returned) => returned.contains(key) || key == VERSION || key == "expand",
+            Some(returned) => returned.contains(key) || key == VERSION || (key == EXPAND && !self.names.contains(&EXPAND)),
         }
     }
 

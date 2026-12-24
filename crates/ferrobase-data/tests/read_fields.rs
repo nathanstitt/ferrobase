@@ -35,6 +35,14 @@ const SCHEMA: &str = r#"{
                 "update": {},
                 "delete": {}
             }
+        },
+        "tagged": {
+            "fields": {
+                "expand": { "type": "text", "required": false },
+                "body": { "type": "text", "required": false, "read": { "expand": { "_eq": "open" } } }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {} }
         }
     }
 }"#;
@@ -228,6 +236,36 @@ fn a_field_rule_sees_its_columns_when_they_are_not_listed() {
     let rows = find(&db, &Authority::User(alice()), &["secret"]).unwrap();
     assert!(!row_of(&rows, "b1").contains_key("secret"), "{rows:?}");
     assert!(rows.iter().all(|row| !row.contains_key("owner")), "{rows:?}");
+}
+
+/// A field named `expand` is a field like any other: when only a read rule reads it, it is a rule column (ruling R4),
+/// and the row does not return it. The key `expand` of related records cannot collide with it: `check_reserved` refuses
+/// a plan over a collection with such a field.
+#[test]
+fn a_field_named_expand_that_only_a_rule_reads_is_not_returned() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let tagged = CollectionName::parse("demo/tagged").unwrap();
+    let row = |id: &str, tag: &str| Op::Insert {
+        collection: tagged.clone(),
+        row: [("id", text(&test_id(id))), ("expand", text(tag)), ("body", text("b"))]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    };
+    db.write_as(&Authority::Full, vec![row("t1", "open"), row("t2", "shut")]).unwrap();
+    let as_bob = Authority::User(bob());
+    let shape = ReadShape { fields: Some(names(&["body"])), ..ReadShape::default() };
+    let rows = db
+        .find_records_shaped(&as_bob, &tagged, &FindQuery { filter: None, order: &[], limit: None, expand: None, shape: &shape })
+        .unwrap();
+    assert_eq!(keys(row_of(&rows, "t1")), set(&["id", "body", "_version"]));
+    assert_eq!(keys(row_of(&rows, "t2")), set(&["id", "_version"]));
+    let got = db.get_record_shaped(&as_bob, &tagged, &RowId::from(test_id("t1").as_str()), Some(&names(&["body"]))).unwrap().unwrap();
+    assert_eq!(keys(&got), set(&["id", "body", "_version"]));
+    // Listed, the field is returned.
+    let got = db.get_record_shaped(&as_bob, &tagged, &RowId::from(test_id("t2").as_str()), Some(&names(&["expand"]))).unwrap().unwrap();
+    assert_eq!(got.get("expand"), Some(&text("shut")));
 }
 
 #[test]
