@@ -37,6 +37,7 @@ const DEMO: &str = r#"{"formatVersion":6,"collections":{
         "board":{"type":"relation","target":"boards","required":true,"onDelete":"cascade"},
         "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
         "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"},
+        "guarded":{"type":"relation","target":"teams","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}},
         "thing":{"type":"relation","target":"other/things","required":true,"onDelete":"cascade"}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}},
     "open_notes":{"fields":{
@@ -162,6 +163,22 @@ fn a_redacted_field_is_checked() {
         assert_eq!(entry.fields, fields);
         assert_eq!(entry.redact, ["secret", "owner"]);
     }
+}
+
+/// X4 (audit-read Task 4, fix round 1): each reader of a row reads its `parent` column, so a parent that is redacted or
+/// that has a field read rule is refused.
+#[test]
+fn a_parent_that_hides_its_value_is_refused() {
+    let redacted = AuditRegistration { redact: vec!["team".into()], ..reg("notes", &["title"], Some("team")) };
+    assert_eq!(refused(&[redacted]), "the parent \"team\" of demo/notes is redacted: each reader of a row reads its parent");
+    assert_eq!(
+        refused(&[reg("notes", &["title"], Some("guarded"))]),
+        "the parent \"guarded\" of demo/notes has a read rule: each reader of a row reads its parent"
+    );
+    // The twins: the same parent with no redact, and a redacted field that is not the parent, are accepted.
+    assert!(AuditSet::checked(&schema(), &[reg("notes", &["title"], Some("team"))]).is_ok());
+    let other = AuditRegistration { redact: vec!["guarded".into()], ..reg("notes", &["title"], Some("team")) };
+    assert!(AuditSet::checked(&schema(), &[other]).is_ok());
 }
 
 /// R4 (spec 3.3, fifth item): a parent that is not a field, not a relation, not required, or that points to a collection

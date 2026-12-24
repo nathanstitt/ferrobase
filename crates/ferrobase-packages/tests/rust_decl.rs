@@ -547,7 +547,8 @@ const AUDITED: &str = r#"{"formatVersion":6,"collections":{
         "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
         "project":{"type":"relation","target":"projects","required":true,"onDelete":"cascade"},
         "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
-        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"}
+        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"},
+        "guard":{"type":"relation","target":"teams","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// One audit decl of `notes` with `title`.
@@ -600,6 +601,14 @@ fn audit_decls_are_checked() {
         (&[AuditDecl { fields: &[], ..NOTES_TITLE }], "the registration of demo/notes names 0 fields; it names 1 to 64"),
         (&[AuditDecl { redact: &["title"], ..NOTES_TITLE }], "the field \"title\" of demo/notes is both recorded and redacted"),
         (&[AuditDecl { redact: &["_version"], ..NOTES_TITLE }], "the field \"_version\" of demo/notes is a system column"),
+        (
+            &[AuditDecl { redact: &["team"], parent: Some("team"), ..NOTES_TITLE }],
+            "the parent \"team\" of demo/notes is redacted: each reader of a row reads its parent",
+        ),
+        (
+            &[AuditDecl { parent: Some("guard"), ..NOTES_TITLE }],
+            "the parent \"guard\" of demo/notes has a read rule: each reader of a row reads its parent",
+        ),
         (&[AuditDecl { parent: Some("loose"), ..NOTES_TITLE }], "the parent \"loose\" of demo/notes is not a required relation field"),
         (&[AuditDecl { parent: Some("title"), ..NOTES_TITLE }], "the parent \"title\" of demo/notes is not a required relation field"),
         (

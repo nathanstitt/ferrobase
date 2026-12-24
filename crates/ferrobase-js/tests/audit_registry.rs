@@ -31,7 +31,8 @@ const NOTES: &str = r#"{"formatVersion":6,"collections":{
     "private":{"fields":{
         "name":{"type":"text","required":true},
         "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},
-        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"}
+        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
+        "guard":{"type":"relation","target":"users","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 const PRELUDE: &str = "import { registries } from 'ferrobase:server'\n";
@@ -132,6 +133,14 @@ fn an_entry_that_the_schema_checks_refuse_refuses_the_bundle() {
         (
             provide("{ collection: 'private', fields: ['name'], redact: ['_doc'] }"),
             "the field \"_doc\" of notes/private is a system column",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['owner'], parent: 'owner' }"),
+            "the parent \"owner\" of notes/private is redacted: each reader of a row reads its parent",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], parent: 'guard' }"),
+            "the parent \"guard\" of notes/private has a read rule: each reader of a row reads its parent",
         ),
         (
             provide("{ collection: 'results', fields: ['name'], parent: 'name' }"),

@@ -514,10 +514,10 @@ impl AuditSet {
     /// the set already, a field is not a field of the collection, is a system column, has a field read rule or is given
     /// two times, a redacted field is not a field of the collection, is a system column, is also in `fields` or is given
     /// two times, the count of the recorded and the redacted fields together is not 1 to 64, or `parent` is not a
-    /// required relation field into a collection of the package or a built-in one. A redacted field may have a field
-    /// read rule: its rows hold no value of it. A `parent` is refused too when each signed-in user reads its target (the read
-    /// rule `{}`) and the collection has a narrower read rule: after a delete, each user would read the history of a
-    /// record that the user could not read.
+    /// required relation field into a collection of the package or a built-in one, is redacted or has a field read
+    /// rule. A redacted field may have a field read rule: its rows hold no value of it. A `parent` is refused too when
+    /// each signed-in user reads its target (the read rule `{}`) and the collection has a narrower read rule: after a
+    /// delete, each user would read the history of a record that the user could not read.
     pub fn add(&mut self, schema: &Schema, registration: &AuditRegistration, provided: bool) -> Result<(), AuditRegistrationError> {
         let (collection, entry) = check_registration(schema, registration)?;
         if self.entries.contains_key(&collection) {
@@ -623,9 +623,17 @@ fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Resu
         }
     }
     if let Some(parent) = parent {
-        let Some(Field { field_type: FieldType::Relation { target, .. }, required: true, .. }) = audited.fields.get(parent) else {
+        let Some(Field { field_type: FieldType::Relation { target, .. }, required: true, read, .. }) = audited.fields.get(parent) else {
             return Err(refuse(format!("the parent {parent:?} of {collection} is not a required relation field")));
         };
+        // Each row keeps the raw value of its parent in the column `parent`, and each reader of the row reads it: a
+        // redacted parent or one with a field read rule would show a value that the reader must not see.
+        if redact.contains(parent) {
+            return Err(refuse(format!("the parent {parent:?} of {collection} is redacted: each reader of a row reads its parent")));
+        }
+        if read.is_some() {
+            return Err(refuse(format!("the parent {parent:?} of {collection} has a read rule: each reader of a row reads its parent")));
+        }
         if target.package().is_some_and(|owner| owner != package) {
             return Err(refuse(format!(
                 "the parent {parent:?} of {collection} points to {target} of another package; a parent points to its own package or the core"
@@ -740,7 +748,8 @@ fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange)
     }
     for field in &entry.redact {
         // Ruling R4: a create and a delete write the marker for each redacted field, so a row does not show whether its
-        // value is null. An update writes it only for a change.
+        // value is null. An update writes it only for a change. The compare is the one of the recorded fields, so a change
+        // of a real from 0.0 to -0.0 counts as no change: this is accepted, as it shows nothing of the value.
         let changed = operation != Operation::Update || value_of(old.as_ref(), field) != value_of(record.as_ref(), field);
         if changed {
             changes.insert(field.clone(), redacted());

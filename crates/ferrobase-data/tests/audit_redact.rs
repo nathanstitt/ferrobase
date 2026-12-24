@@ -18,6 +18,9 @@ const DEMO: &str = r#"{"formatVersion":6,"collections":{
         "title":{"type":"text","required":false},
         "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},
         "note":{"type":"text","required":false}
+    },"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
+    "vault":{"fields":{
+        "secret":{"type":"text","required":false}
     },"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 fn items() -> CollectionName {
@@ -36,7 +39,8 @@ fn schema() -> Schema {
         parent: None,
         readers: AuditReaders::Rule,
     };
-    let set = AuditSet::checked(&schema, &[registration]).expect("a redacted field with a read rule is accepted");
+    let vault = AuditRegistration { collection: "vault".into(), fields: Vec::new(), ..registration.clone() };
+    let set = AuditSet::checked(&schema, &[registration, vault]).expect("a redacted field with a read rule is accepted");
     schema.set_audit(set);
     schema.validate().unwrap();
     schema
@@ -86,6 +90,23 @@ fn one_change(db: &Database, seq: u64, hidden: &[&str]) -> serde_json::Value {
 
 fn marker() -> serde_json::Value {
     json!([{ "_redacted": true }, { "_redacted": true }])
+}
+
+/// X5 (fix round 1): a registration with only redacted fields writes a row of the marker on a create, an update and a
+/// delete.
+#[test]
+fn a_registration_with_only_redacted_fields_writes_the_marker() {
+    let (db, _dir) = open();
+    let vault = CollectionName::parse("demo/vault").unwrap();
+    let row: Row = [("id".to_string(), text(&test_id("v1"))), ("secret".to_string(), text("hunter2"))].into();
+    let seq = db.write_as(&Authority::Full, vec![Op::Insert { collection: vault.clone(), row }]).unwrap();
+    assert_eq!(one_change(&db, seq, &["hunter2"]), json!({ "secret": marker() }));
+    let values = [("secret".to_string(), text("other"))].into();
+    let update = Op::Update { collection: vault.clone(), id: RowId::from(test_id("v1")), set: values };
+    let seq = db.write_as(&Authority::Full, vec![update]).unwrap();
+    assert_eq!(one_change(&db, seq, &["hunter2", "other"]), json!({ "secret": marker() }));
+    let seq = db.write_as(&Authority::Full, vec![Op::Delete { collection: vault, id: RowId::from(test_id("v1")) }]).unwrap();
+    assert_eq!(one_change(&db, seq, &["other"]), json!({ "secret": marker() }));
 }
 
 /// X1: an update of a redacted field with a read rule writes a row with the marker and no value; an update of a
