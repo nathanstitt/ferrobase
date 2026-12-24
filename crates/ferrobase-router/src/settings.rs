@@ -79,6 +79,9 @@ pub const COPY_MAX_MB_FACTOR: u64 = 4;
 /// The default of `shard.memoryMb` of the core, when `shards.memoryMb` and `shards.set` do not give it.
 pub const CORE_SHARD_MEMORY_MB: u64 = 8192;
 
+/// The key of the idle runtimes that an org keeps on each shared thread; a plan can set it.
+const IDLE_RUNTIMES_KEY: &str = "serverCode.sharedIdleRuntimes";
+
 /// The default of the core of `shard.org.writeRuntimes`.
 const CORE_WRITE_RUNTIMES: u64 = 2;
 
@@ -202,13 +205,28 @@ impl ShardsSettings {
     /// defaults: 2 × 64 + 1 × 2 × 16 = 160 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
     #[must_use]
     pub fn org_memory_mb(&self) -> u64 {
+        self.org_memory_mb_with(org_files::CORE_IDLE_RUNTIMES)
+    }
+
+    /// The memory that an org of `plan` counts in a shard, in MiB: as [`ShardsSettings::org_memory_mb`], with the
+    /// `serverCode.sharedIdleRuntimes` of the plan when it gives one. The plan's value is the one in the org's `set`
+    /// (`OrgFiles::set_of` puts it over the pin), so the router counts what the shard counts at the open. A value that
+    /// is not a number counts as the pin, as the shard reads it.
+    #[must_use]
+    pub fn plan_org_memory_mb(&self, plan: &PlanSettings) -> u64 {
+        let idle = plan.set.get(IDLE_RUNTIMES_KEY).and_then(|value| value.parse().ok()).unwrap_or(org_files::CORE_IDLE_RUNTIMES);
+        self.org_memory_mb_with(idle)
+    }
+
+    /// The memory of one org with `idle` idle runtimes on each shared thread.
+    fn org_memory_mb_with(&self, idle: u64) -> u64 {
         let size = |key: &str, default: u64| self.set_number(key).unwrap_or(default);
         let write = size("shard.org.writeRuntimes", CORE_WRITE_RUNTIMES);
         let runtime = size("shard.org.runtimeMemoryMb", CORE_RUNTIME_MEMORY_MB);
         let threads = size("shard.org.sharedThreads", org_files::CORE_SHARED_THREADS);
         let call = size("shard.org.sharedCallMemoryMb", org_files::CORE_SHARED_CALL_MEMORY_MB);
         let places = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB).checked_div(call).unwrap_or(0);
-        let kept = org_files::CORE_IDLE_RUNTIMES.min(places).max(1);
+        let kept = idle.min(places).max(1);
         write.saturating_mul(runtime).saturating_add(threads.saturating_mul(kept).saturating_mul(call))
     }
 
