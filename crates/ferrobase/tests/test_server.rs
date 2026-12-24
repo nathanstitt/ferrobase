@@ -2279,7 +2279,7 @@ fn the_auth_rows_of_an_in_place_seed_run_are_on_the_server_clock() {
             .set("Content-Type", "application/json")
             .call(),
     );
-    assert_eq!(status, 204, "{body}");
+    assert_eq!((status, body), (200, json!({"reassigned": {}, "packages": {}, "dryRun": false})), "the delete of ann");
     advance(&server, 30 * DAY_MS);
     let before = now_of(&server);
 
