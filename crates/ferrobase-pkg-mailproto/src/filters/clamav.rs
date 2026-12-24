@@ -37,8 +37,8 @@ pub enum ScanResult {
     Clean,
     /// clamd answered `stream: <name> FOUND`.
     Virus,
-    /// The scan failed: `connect`, `write`, `read`, `answer` (an answer that is not clean and not a virus) or
-    /// `timeout`.
+    /// The scan failed: `connect`, `write`, `read`, `closed` (clamd closed the connection with no answer), `answer` (an
+    /// answer that is not clean and not a virus) or `timeout`.
     Failed(&'static str),
 }
 
@@ -105,6 +105,9 @@ async fn instream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, raw: &[u8]) 
             }
             Err(_) => return ScanResult::Failed("read"),
         }
+    }
+    if answer.is_empty() {
+        return ScanResult::Failed("closed");
     }
     verdict(&answer)
 }

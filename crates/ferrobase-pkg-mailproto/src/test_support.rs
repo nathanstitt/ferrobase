@@ -59,12 +59,27 @@ pub fn private_up() -> &'static str {
     up.split_once(PRIVATE_MARK).map_or("", |(_, private)| private)
 }
 
-/// The secrets of the harness: by key. A key that is not in the map has no value.
-struct HarnessSecrets(BTreeMap<String, String>);
+/// The secrets of the harness: by key. A key that is not in the map has no value. With `fail`, each read fails as a
+/// store that cannot be read.
+struct HarnessSecrets {
+    values: BTreeMap<String, String>,
+    fail: bool,
+}
+
+impl HarnessSecrets {
+    /// The secrets `secrets` (key and value).
+    fn of(secrets: &[(&str, &str)]) -> HarnessSecrets {
+        let values = secrets.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
+        HarnessSecrets { values, fail: false }
+    }
+}
 
 impl PackageSecrets for HarnessSecrets {
     fn get(&self, _package: &PackageName, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
-        Ok(self.0.get(key).map(|value| Zeroizing::new(value.clone())))
+        if self.fail {
+            return Err(PackageSecretError::Unavailable("the test store fails".to_string()));
+        }
+        Ok(self.values.get(key).map(|value| Zeroizing::new(value.clone())))
     }
 }
 
@@ -125,7 +140,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
-        MailHarness::build(settings, managers, None, None, &[]).await
+        MailHarness::build(settings, managers, None, None, HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::start`], with the secrets `secrets` (key and value; each other secret has no value).
@@ -133,7 +148,15 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_secrets(settings: &[(&str, &str)], secrets: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, None, secrets).await
+        MailHarness::build(settings, MANAGER_ROLES, None, None, HarnessSecrets::of(secrets)).await
+    }
+
+    /// As [`MailHarness::start`], with a secret store whose each read fails (`secret_unavailable`).
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_failing_secrets(settings: &[(&str, &str)]) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, None, None, HarnessSecrets { values: BTreeMap::new(), fail: true }).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -142,7 +165,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None, &[]).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None, HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -152,7 +175,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None, &[]).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None, HarnessSecrets::of(&[])).await
     }
 
     /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
@@ -166,18 +189,18 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert()), &[]).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert()), HarnessSecrets::of(&[])).await
     }
 
     /// The harness of each constructor.
     /// `registry`: the code of the JS pool, and whether the registry calls have one place and no wait. `secrets`: the
-    /// secrets that have a value.
+    /// secret store of the context.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
         registry: Option<(&str, bool)>,
         convert: Option<PackageConvert>,
-        secrets: &[(&str, &str)],
+        secrets: HarnessSecrets,
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
@@ -216,7 +239,7 @@ impl MailHarness {
             PackageDb::new(database.clone(), scope.clone()),
             pool_source,
             settings_map(settings),
-            Arc::new(HarnessSecrets(secrets.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect())),
+            Arc::new(secrets),
             BTreeMap::new(),
         )
         .with_seal(PackageSeal::new(package.clone(), service.clone(), database.clone(), scope))
@@ -713,6 +736,8 @@ enum ClamdMode {
     Silent,
     /// It reads the scan and answers this text (with the `\0` end).
     Text(&'static str),
+    /// It reads the scan and closes the connection with no answer.
+    Close,
 }
 
 /// An in-process clamd of the tests on loopback, port 0 (mail-3 Task 9). It records each scan. Its drop stops it and
@@ -757,6 +782,14 @@ impl FakeClamd {
     /// When the bind fails: this is a test helper.
     pub async fn answering(text: &'static str) -> (FakeClamd, std::net::SocketAddr) {
         FakeClamd::tcp(ClamdMode::Text(text)).await
+    }
+
+    /// A clamd that reads each scan up to its end and then closes the connection with no answer.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn closing() -> (FakeClamd, std::net::SocketAddr) {
+        FakeClamd::tcp(ClamdMode::Close).await
     }
 
     /// A clamd that answers as clamd does on the unix socket `path`.
@@ -828,7 +861,7 @@ where
         scan.bytes.extend_from_slice(&chunk);
     }
     let answer = match mode {
-        ClamdMode::Silent => None,
+        ClamdMode::Silent | ClamdMode::Close => None,
         ClamdMode::Text(text) => Some(text.to_string()),
         ClamdMode::Answer if !scan.command_ok => Some("UNKNOWN COMMAND".to_string()),
         ClamdMode::Answer if !framing_ok || !scan.ended => Some("INSTREAM: framing error".to_string()),
@@ -839,6 +872,11 @@ where
     };
     scans.lock().unwrap_or_else(PoisonError::into_inner).push(scan);
     let Some(answer) = answer else {
+        if matches!(mode, ClamdMode::Close) {
+            // The fake read every byte of the scan, so the close is a clean end of the stream, not a reset.
+            let _ = stream.shutdown().await;
+            return;
+        }
         // Silent: the connection stays open until the client closes it or the fake stops.
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest).await;

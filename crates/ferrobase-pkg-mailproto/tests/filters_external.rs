@@ -112,29 +112,52 @@ fn parse(raw: &[u8]) -> ParsedMessage {
 /// A harness and an instance with the settings `more` and the secrets `secrets`.
 async fn instance(more: &[(&str, &str)], secrets: &[(&str, &str)]) -> (MailHarness, Arc<MailInstance>) {
     let h = MailHarness::with_secrets(&[], secrets).await;
-    let dns = Arc::new(FakeDns::from_json(&json!({})).expect("an empty table"));
-    let inst = MailInstance::new(Arc::clone(h.cx()), settings(more), dns as Arc<dyn Dns>);
+    let inst = instance_of(&h, settings(more));
     (h, inst)
 }
 
-/// The chain for `raw` with `auth` on `path`.
+/// An instance of the context of `h` with `settings` (which a test can set past the settings check).
+fn instance_of(h: &MailHarness, settings: MailSettings) -> Arc<MailInstance> {
+    let dns = Arc::new(FakeDns::from_json(&json!({})).expect("an empty table"));
+    MailInstance::new(Arc::clone(h.cx()), settings, dns as Arc<dyn Dns>)
+}
+
+/// The chain for `raw` with `auth` on `path`, with no DNSBL listing.
 async fn chain(inst: &MailInstance, raw: &[u8], auth: &AuthResults, path: InboundPath) -> FilterResult {
+    chain_with(inst, raw, auth, &DnsblResult::default(), path).await
+}
+
+/// The chain for `raw` with `auth` and `dnsbl` on `path`.
+async fn chain_with(inst: &MailInstance, raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, path: InboundPath) -> FilterResult {
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = vec!["a.test".to_string()];
-    let dnsbl = DnsblResult::default();
-    let input = FilterInput { id: ID, envelope: &envelope, raw, parsed: &parsed, auth, dnsbl: &dnsbl, our_domains: &ours };
+    let input = FilterInput { id: ID, envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
+}
+
+/// The `code` field of each log line `event` of `log`, in order.
+fn failure_codes<'a>(log: &'a ferrobase_testlog::Captured, event: &str) -> Vec<Option<&'a str>> {
+    log.events.iter().filter(|line| line.field("event") == Some(event)).map(|line| line.field("code")).collect()
 }
 
 /// The check of `raw` by `rspamd` with `password`.
 async fn check(rspamd: &Rspamd, raw: &[u8], password: Option<&str>) -> Result<RspamdAnswer, &'static str> {
+    check_full(rspamd, raw, &envelope(), password).await
+}
+
+/// The check of `raw` by `rspamd` with the envelope `envelope` and no password.
+async fn check_with(rspamd: &Rspamd, raw: &[u8], envelope: &Envelope) -> Result<RspamdAnswer, &'static str> {
+    check_full(rspamd, raw, envelope, None).await
+}
+
+/// The check of `raw` by `rspamd` with `envelope` and `password`.
+async fn check_full(rspamd: &Rspamd, raw: &[u8], envelope: &Envelope, password: Option<&str>) -> Result<RspamdAnswer, &'static str> {
     let parsed = parse(raw);
-    let envelope = envelope();
     let ours = vec!["a.test".to_string()];
     let dnsbl = DnsblResult::default();
     let auth = passing();
-    let input = FilterInput { id: ID, envelope: &envelope, raw, parsed: &parsed, auth: &auth, dnsbl: &dnsbl, our_domains: &ours };
+    let input = FilterInput { id: ID, envelope, raw, parsed: &parsed, auth: &auth, dnsbl: &dnsbl, our_domains: &ours };
     rspamd.check(&input, password, ID).await
 }
 
@@ -234,11 +257,14 @@ async fn clamd_failure() {
     let (_answers, answer_addr) = FakeClamd::start().await;
     assert_eq!(clamd(answer_addr, HOUR).scan(&clean()).await, ScanResult::Clean);
 
-    let closed = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a bind");
-        listener.local_addr().expect("an address")
-    };
-    assert_eq!(clamd(closed, HOUR).scan(&clean()).await, ScanResult::Failed("connect"));
+    // A socket path with no listener is a connection that fails each time (fix round 1, M-d: no port that another
+    // test can take). A clamd that closes with no answer is `closed`.
+    let dir = ferrobase_testlog::private_tempdir();
+    let nobody = Clamd::new(ClamdAddress::Unix(dir.path().join("no-clamd.sock")), HOUR);
+    assert_eq!(nobody.scan(&clean()).await, ScanResult::Failed("connect"));
+    let (closing, closing_addr) = FakeClamd::closing().await;
+    assert_eq!(clamd(closing_addr, HOUR).scan(&clean()).await, ScanResult::Failed("closed"));
+    assert_eq!(closing.scans().len(), 1, "the fake read the scan before it closed");
 
     let (rspamd, rspamd_addr) = FakeRspamd::start("no action", 0.0).await;
     let clamav = format!("tcp://{silent_addr}");
@@ -256,8 +282,15 @@ async fn clamd_failure() {
     let failed: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_clamav_failed")).collect();
     let lines: Vec<_> = failed.iter().map(|event| (event.field("code"), event.field("id"), event.level)).collect();
     assert_eq!(lines, [(Some("timeout"), Some(ID), tracing::Level::WARN)]);
+    assert_eq!(smtp.reasons, ["clamav:tempfail"], "fix round 1, F-B: the reason of the tempfail");
+    // On the webhook path the copy is kept as junk with the reason, so the row shows that it was not scanned. A failure
+    // still ends the chain there (ruling I-1): one step started (ClamAV).
+    let steps = *tempfail.filter_steps().borrow();
     let webhook = chain(&tempfail, &clean(), &passing(), InboundPath::Webhook).await;
     assert_eq!(reply(&webhook), (Verdict::Junk, Verdict::Tempfail, None, None, None), "{webhook:?}");
+    assert_eq!(webhook.reasons, ["clamav:tempfail"], "{webhook:?}");
+    assert_eq!(*tempfail.filter_steps().borrow() - steps, 1, "a failure ends the chain on the webhook path");
+    assert!(rspamd.requests().is_empty(), "a failure ends the chain on the webhook path");
 
     let mut accept = base.to_vec();
     accept.push(("clamav.onError", "accept"));
@@ -265,21 +298,23 @@ async fn clamd_failure() {
     let smtp = chain(&accepting, &clean(), &passing(), InboundPath::Smtp).await;
     assert_eq!(reply(&smtp), (Verdict::Accept, Verdict::Accept, None, None, None), "{smtp:?}");
     assert_eq!(rspamd.requests().len(), 1, "with accept the chain goes on to rspamd");
+    assert_eq!(smtp.reasons, ["clamav:error"], "fix round 1, M-c: an accepted failure leaves a reason");
 }
 
 /// V4: the actions of rspamd map as spec 14.1 says; its score replaces the built-in score, and the built-in reasons
 /// stay. An action never lowers the action before it (a DMARC `quarantine`, a DMARC `reject` on the webhook path).
 #[tokio::test]
 async fn rspamd_actions() {
+    // Fix round 1, F-C: each action but `no action` adds the reason `rspamd:<action>` after the built-in reasons.
     let cases = [
-        ("reject", Verdict::Reject, Some(550), Some("5.7.1")),
-        ("soft reject", Verdict::Tempfail, Some(451), Some("4.7.1")),
-        ("add header", Verdict::Junk, None, None),
-        ("rewrite subject", Verdict::Junk, None, None),
-        ("greylist", Verdict::Tempfail, Some(451), Some("4.7.1")),
-        ("no action", Verdict::Accept, None, None),
+        ("reject", Verdict::Reject, Some(550), Some("5.7.1"), Some("rspamd:reject")),
+        ("soft reject", Verdict::Tempfail, Some(451), Some("4.7.1"), Some("rspamd:soft_reject")),
+        ("add header", Verdict::Junk, None, None, Some("rspamd:add_header")),
+        ("rewrite subject", Verdict::Junk, None, None, Some("rspamd:rewrite_subject")),
+        ("greylist", Verdict::Tempfail, Some(451), Some("4.7.1"), Some("rspamd:greylist")),
+        ("no action", Verdict::Accept, None, None, None),
     ];
-    for (action, verdict, code, status) in cases {
+    for (action, verdict, code, status, reason) in cases {
         let (_fake, addr) = FakeRspamd::start(action, 0.5).await;
         let rspamd_url = url(addr);
         let (_h, inst) = instance(&[("rspamd.url", &rspamd_url)], &[]).await;
@@ -287,7 +322,8 @@ async fn rspamd_actions() {
         let result = chain(&inst, &fixture("no-date.eml"), &passing(), InboundPath::Smtp).await;
         assert_eq!((result.verdict, result.action, result.smtp_reply, result.smtp_code.as_deref()), (verdict, verdict, code, status));
         assert!((result.score - 0.5).abs() < f64::EPSILON, "{action}: the score of rspamd replaces the score: {result:?}");
-        assert_eq!(result.reasons, ["no_date"], "{action}: the built-in reasons stay");
+        let expected: Vec<&str> = std::iter::once("no_date").chain(reason).collect();
+        assert_eq!(result.reasons, expected, "{action}: the built-in reasons stay");
     }
 
     let parsed = [
@@ -324,6 +360,7 @@ async fn rspamd_actions() {
     let (_h, inst) = instance(&[("rspamd.url", &rspamd_url)], &[]).await;
     let result = chain(&inst, &clean(), &reject, InboundPath::Webhook).await;
     assert_eq!((result.verdict, result.action), (Verdict::Junk, Verdict::Reject), "{result:?}");
+    assert_eq!(result.reasons, ["dmarc_reject", "rspamd:add_header"], "the reason stays when the action does not change");
 }
 
 /// V5: an rspamd that does not answer or answers badly (Review Focus 4; security C44): `rspamd.timeout = "0s"` is
@@ -349,20 +386,145 @@ async fn rspamd_failure() {
     let no_score = Rspamd::new(&url(no_score_addr), HOUR, "mx.a.test").expect("a client");
     assert_eq!(check(&no_score, &clean(), None).await, Err("json"));
 
-    for addr in [silent_addr, text_addr] {
+    // Fix round 1, M-a: the silent rspamd with `0s` is a time-out; the rspamd that answers no JSON gets one hour, so the
+    // chain sees the `json` failure. Each log line names its kind.
+    for (addr, timeout, kind) in [(silent_addr, "0s", "timeout"), (text_addr, "1h", "json")] {
         let rspamd_url = url(addr);
-        let base = [("rspamd.url", rspamd_url.as_str()), ("rspamd.timeout", "0s")];
+        let base = [("rspamd.url", rspamd_url.as_str()), ("rspamd.timeout", timeout)];
         let (_h, accepting) = instance(&base, &[]).await;
         let result = chain(&accepting, &fixture("no-date.eml"), &passing(), InboundPath::Smtp).await;
         assert_eq!(reply(&result), (Verdict::Accept, Verdict::Accept, None, None, None), "{addr}: {result:?}");
         assert!((result.score - 1.0).abs() < f64::EPSILON, "{addr}: the built-in score stays: {result:?}");
+        assert_eq!(result.reasons, ["no_date", "rspamd:error"], "{kind}: fix round 1, M-c");
 
         let mut tempfail = base.to_vec();
         tempfail.push(("rspamd.onError", "tempfail"));
         let (_h, failing) = instance(&tempfail, &[]).await;
-        let result = chain(&failing, &clean(), &passing(), InboundPath::Smtp).await;
+        let (log, result) = ferrobase_testlog::capture_async(chain(&failing, &clean(), &passing(), InboundPath::Smtp)).await;
         assert_eq!((result.verdict, result.smtp_reply, result.smtp_code.as_deref()), (Verdict::Tempfail, Some(451), Some("4.7.1")));
+        assert_eq!(result.reasons, ["rspamd:tempfail"], "{kind}: fix round 1, F-B");
+        let codes: Vec<_> =
+            log.events.iter().filter(|event| event.field("event") == Some("mail_rspamd_failed")).map(|event| event.field("code")).collect();
+        assert_eq!(codes, [Some(kind)]);
     }
+}
+
+/// Ruling I-1 (fix round 1): on the webhook path an rspamd `soft reject` or `greylist` keeps the action `tempfail`
+/// (the copy is stored as junk) and does not end the chain: the registry step starts after it. On port 25 the same
+/// answer ends the chain (`451`). A failure of rspamd with `onError = tempfail` ends the chain on both paths.
+#[tokio::test]
+async fn a_webhook_soft_reject_goes_on() {
+    for action in ["soft reject", "greylist"] {
+        let (_fake, addr) = FakeRspamd::start(action, 0.0).await;
+        let rspamd_url = url(addr);
+        let (_h, inst) = instance(&[("rspamd.url", &rspamd_url)], &[]).await;
+        let steps = |inst: &MailInstance| *inst.filter_steps().borrow();
+        let before = steps(&inst);
+        let webhook = chain(&inst, &clean(), &passing(), InboundPath::Webhook).await;
+        assert_eq!((webhook.verdict, webhook.action), (Verdict::Junk, Verdict::Tempfail), "{action}: {webhook:?}");
+        assert_eq!(steps(&inst) - before, 3, "{action}: ClamAV, rspamd and the registry started on the webhook path");
+        let before = steps(&inst);
+        let smtp = chain(&inst, &clean(), &passing(), InboundPath::Smtp).await;
+        assert_eq!((smtp.verdict, smtp.smtp_reply), (Verdict::Tempfail, Some(451)), "{action}: {smtp:?}");
+        assert_eq!(steps(&inst) - before, 2, "{action}: the registry did not start on port 25");
+    }
+
+    let (_text, addr) = FakeRspamd::answering("this is not JSON").await;
+    let rspamd_url = url(addr);
+    let (_h, inst) = instance(&[("rspamd.url", &rspamd_url), ("rspamd.onError", "tempfail")], &[]).await;
+    let before = *inst.filter_steps().borrow();
+    let webhook = chain(&inst, &clean(), &passing(), InboundPath::Webhook).await;
+    assert_eq!((webhook.verdict, webhook.action), (Verdict::Junk, Verdict::Tempfail), "{webhook:?}");
+    assert_eq!(*inst.filter_steps().borrow() - before, 2, "a failure ends the chain on the webhook path");
+}
+
+/// Fix round 1, M-b: the failure paths that the fakes do not reach. A secret store that cannot be read, an envelope
+/// value that is not a header value, a `clamav.address` that `Clamd::parse` refuses and an rspamd URL that
+/// `Rspamd::new` refuses are each a failure of the step, with `onError` and a log line of the kind.
+#[tokio::test]
+async fn failure_paths_of_the_steps() {
+    let (rspamd, addr) = FakeRspamd::start("reject", 30.0).await;
+    let rspamd_url = url(addr);
+    let h = MailHarness::with_failing_secrets(&[]).await;
+    let mut failing = settings(&[("rspamd.url", &rspamd_url), ("rspamd.onError", "tempfail")]);
+    let inst = instance_of(&h, failing.clone());
+    let (log, result) = ferrobase_testlog::capture_async(chain(&inst, &clean(), &passing(), InboundPath::Smtp)).await;
+    assert_eq!((result.verdict, result.reasons.as_slice()), (Verdict::Tempfail, ["rspamd:tempfail".to_string()].as_slice()));
+    assert_eq!(failure_codes(&log, "mail_rspamd_failed"), [Some("secret")]);
+    assert!(rspamd.requests().is_empty(), "no request without the secret");
+
+    let client = Rspamd::new(&rspamd_url, HOUR, "mx.a.test").expect("a client");
+    let mut bad = envelope();
+    bad.helo = "mx\u{1}.b.test".to_string();
+    assert_eq!(check_with(&client, &clean(), &bad).await, Err("header"));
+    assert_eq!(check_with(&client, &clean(), &envelope()).await.map(|answer| answer.action), Ok(RspamdAction::Reject));
+
+    // The settings check refuses these values; a value set past it is a failure of each call, never a panic.
+    let h = MailHarness::start(&[]).await;
+    failing.rspamd_url = Some("http://rspamd.test/?key=1".to_string());
+    failing.clamav_address = Some("tcp://clamd.test".to_string());
+    failing.clamav_on_error = ferrobase_pkg_mailproto::settings::FailureAction::Accept;
+    let inst = instance_of(&h, failing);
+    let (log, result) = ferrobase_testlog::capture_async(chain(&inst, &clean(), &passing(), InboundPath::Smtp)).await;
+    assert_eq!(result.verdict, Verdict::Tempfail, "{result:?}");
+    assert_eq!(result.reasons, ["clamav:error", "rspamd:tempfail"]);
+    assert_eq!(failure_codes(&log, "mail_clamav_failed"), [Some("address")]);
+    assert_eq!(failure_codes(&log, "mail_rspamd_failed"), [Some("url")]);
+}
+
+/// Fix round 1, M-e: `rspamd.url` with a query, a fragment or user info is refused by the settings check, each with its
+/// own text, and by `Rspamd::new`; `checkv2` is joined to the path of the URL.
+#[tokio::test]
+async fn rspamd_url_rules() {
+    for (refused, why) in [
+        ("http://rspamd.test/?key=1", "query"),
+        ("http://rspamd.test/#part", "fragment"),
+        ("http://user:pw@rspamd.test/", "user"),
+        ("http://user@rspamd.test/", "user"),
+        ("ftp://rspamd.test/", "http"),
+    ] {
+        let mut map: BTreeMap<String, Option<Value>> =
+            BTreeMap::from([("hostname".to_string(), Some(json!("mx.a.test"))), ("outbound".to_string(), Some(json!("direct")))]);
+        map.insert("rspamd.url".to_string(), Some(json!(refused)));
+        let error = MailSettings::from_map(&map).expect_err(refused);
+        assert_eq!(error.key, "rspamd.url", "{refused}");
+        assert!(error.why.contains(why), "{refused}: {}", error.why);
+        assert!(!error.why.contains("pw"), "{refused}: the error does not repeat the value");
+        assert_eq!(Rspamd::new(refused, HOUR, "mx.a.test").map(|_| ()), Err("url"), "{refused}");
+    }
+
+    let (fake, addr) = FakeRspamd::start("no action", 0.0).await;
+    for (base, path) in [
+        (format!("http://{addr}"), "/checkv2"),
+        (format!("http://{addr}/"), "/checkv2"),
+        (format!("http://{addr}/rspamd"), "/rspamd/checkv2"),
+        (format!("http://{addr}/rspamd/"), "/rspamd/checkv2"),
+    ] {
+        settings(&[("rspamd.url", &base)]);
+        let client = Rspamd::new(&base, HOUR, "mx.a.test").expect("a client");
+        let before = fake.requests().len();
+        assert!(check(&client, &clean(), None).await.is_ok(), "{base}");
+        let requests = fake.requests();
+        assert_eq!(requests.get(before).map(|request| request.path.as_str()), Some(path), "{base}");
+    }
+}
+
+/// Fix round 1, F-B and F-C: the reasons of the steps keep their place when the list is full (16 reasons of the DNSBL):
+/// `virus` and `rspamd:reject` are both kept, and the list stays at 16.
+#[tokio::test]
+async fn step_reasons_keep_their_place() {
+    let (_clamd, clamd_addr) = FakeClamd::start().await;
+    let (_rspamd, rspamd_addr) = FakeRspamd::start("reject", 0.0).await;
+    let clamav = format!("tcp://{clamd_addr}");
+    let rspamd_url = url(rspamd_addr);
+    let (_h, inst) = instance(&[("clamav.address", &clamav), ("rspamd.url", &rspamd_url), ("dnsbl.action", "score")], &[]).await;
+    let zones: Vec<String> = (0..20).map(|zone| format!("zone{zone}.test")).collect();
+    let dnsbl = DnsblResult { listed: zones };
+    let result = chain_with(&inst, &eicar(), &passing(), &dnsbl, InboundPath::Webhook).await;
+    assert_eq!(result.verdict, Verdict::Virus, "{result:?}");
+    assert_eq!(result.reasons.len(), ferrobase_pkg_mailproto::filters::builtin::MAX_REASONS, "{result:?}");
+    assert_eq!(result.reasons.get(14..), Some(["virus".to_string(), "rspamd:reject".to_string()].as_slice()), "{result:?}");
+    assert_eq!(result.reasons.first().map(String::as_str), Some("dnsbl:zone0.test"));
 }
 
 /// V6: the headers of the request (ruling 19): `IP`, `Helo`, `From`, one `Rcpt` for each recipient, `Hostname`,

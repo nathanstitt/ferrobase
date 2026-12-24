@@ -45,6 +45,9 @@ const DMARC_QUARANTINE: &str = "dmarc_quarantine";
 /// The reason of the DMARC action of `p=reject` (also when `dmarcReject = junk`) and of the cause `two_domains`.
 const DMARC_REJECT: &str = "dmarc_reject";
 
+/// The reasons of the actions of this filter: a later step keeps them when the list is full.
+pub(crate) const ACTION_REASONS: [&str; 2] = [DMARC_QUARANTINE, DMARC_REJECT];
+
 /// The reply text of the refusal of a message whose `From` fields have more than one domain (ruling 28).
 pub const TWO_DOMAINS_TEXT: &str = "Multiple From domains";
 

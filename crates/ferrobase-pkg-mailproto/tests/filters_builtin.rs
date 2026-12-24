@@ -498,14 +498,18 @@ fn attachment_name_fields() {
         ("name=\"a.txt\"", "filename*=x-unknown-charset''report%2Etxt", false, ".txt"),
         ("name=\"a.txt\"", "filename*=UTF-8''report%ZZ.txt", false, ".txt"),
     ];
+    // Each case is checked, and the wrong ones are named together, so that one run shows each case that fails.
+    let mut wrong = Vec::new();
     for (type_params, disposition_params, counts, name_end) in cases {
         let raw = with_name_fields(type_params, disposition_params);
-        let parsed = parse(&raw);
-        let case = format!("{type_params} / {disposition_params}");
-        assert!(parsed.file_names.iter().any(|name| name.ends_with(name_end)), "{case}: {:?}", parsed.file_names);
+        let names = parse(&raw).file_names;
         let result = score(&raw, &pass, &none, &settings);
-        assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{case}: {result:?}");
+        let tripped = result.reasons.contains(&"executable_attachment".to_string());
+        if !names.iter().any(|name| name.ends_with(name_end)) || tripped != counts {
+            wrong.push(format!("{type_params} / {disposition_params}: names {names:?}, executable_attachment {tripped}"));
+        }
     }
+    assert!(wrong.is_empty(), "the wrong cases:\n{}", wrong.join("\n"));
 }
 
 /// A message from `b.test` with one attachment whose Content-Type has the parameters `type_params` and whose

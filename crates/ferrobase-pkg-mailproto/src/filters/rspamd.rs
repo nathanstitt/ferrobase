@@ -57,31 +57,78 @@ impl RspamdAction {
             _ => return None,
         })
     }
+
+    /// The reason code of the action (`rspamd:reject`, …); `None` for `no action`, which changes nothing.
+    #[must_use]
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            RspamdAction::Reject => Some("rspamd:reject"),
+            RspamdAction::SoftReject => Some("rspamd:soft_reject"),
+            RspamdAction::AddHeader => Some("rspamd:add_header"),
+            RspamdAction::RewriteSubject => Some("rspamd:rewrite_subject"),
+            RspamdAction::Greylist => Some("rspamd:greylist"),
+            RspamdAction::NoAction => None,
+        }
+    }
+}
+
+/// The URL of `rspamd.url`: an `http://` or `https://` URL with a host, and with no user info, no query and no
+/// fragment. The settings check uses the error text; it does not repeat the value, which can hold a password.
+///
+/// # Errors
+/// The rule that the text breaks.
+pub fn parse_url(text: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(text).map_err(|_| "is not an http:// or https:// URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("is not an http:// or https:// URL");
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("has no host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("has user info (a user name or a password); the password goes in the secret rspamd.password");
+    }
+    if url.query().is_some() {
+        return Err("has a query (?…); the path of checkv2 is joined to the URL");
+    }
+    if url.fragment().is_some() {
+        return Err("has a fragment (#…)");
+    }
+    Ok(url)
 }
 
 /// The client of one rspamd.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Rspamd {
     client: reqwest::Client,
     /// `<rspamd.url>/checkv2`.
-    url: String,
+    url: reqwest::Url,
     timeout: Duration,
     /// `pkg.mailproto.hostname`: the header `Hostname`.
     hostname: String,
 }
 
+impl std::fmt::Debug for Rspamd {
+    /// The URL has no user info ([`parse_url`]), and the client holds no password: the password is a header of each
+    /// request only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rspamd").field("url", &self.url.as_str()).field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
 impl Rspamd {
-    /// A client of the rspamd at `url` (`rspamd.url`, an `http://` or `https://` URL) whose check ends after `timeout`.
-    /// `hostname` is the name of this server (`pkg.mailproto.hostname`).
+    /// A client of the rspamd at `url` (`rspamd.url`, see [`parse_url`]) whose check ends after `timeout`. `hostname` is
+    /// the name of this server (`pkg.mailproto.hostname`). The path `checkv2` is joined to the path of the URL.
     ///
     /// # Errors
-    /// `client` when the TLS configuration or the client cannot be made.
+    /// `url` when [`parse_url`] refuses the URL; `client` when the TLS configuration or the client cannot be made.
     pub fn new(url: &str, timeout: Duration, hostname: &str) -> Result<Rspamd, &'static str> {
+        let mut url = parse_url(url).map_err(|_| "url")?;
+        url.path_segments_mut().map_err(|_| "url")?.pop_if_empty().push("checkv2");
         let builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none());
         let builder = ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Any)
             .map_err(|_| "client")?;
         let client = builder.build().map_err(|_| "client")?;
-        let url = format!("{}/checkv2", url.trim_end_matches('/'));
         Ok(Rspamd { client, url, timeout, hostname: hostname.to_string() })
     }
 
@@ -115,7 +162,7 @@ impl Rspamd {
             value.set_sensitive(true);
             headers.append(HeaderName::from_static("password"), value);
         }
-        let request = self.client.post(&self.url).headers(headers).body(input.raw.to_vec());
+        let request = self.client.post(self.url.clone()).headers(headers).body(input.raw.to_vec());
         let mut answer = request.send().await.map_err(|_| "request")?;
         if !answer.status().is_success() {
             return Err("status");

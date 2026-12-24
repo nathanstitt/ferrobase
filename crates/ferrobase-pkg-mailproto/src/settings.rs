@@ -169,7 +169,7 @@ pub struct MailSettings {
     pub clamav_timeout: Duration,
     /// `clamav.onError`.
     pub clamav_on_error: FailureAction,
-    /// `rspamd.url`: an `http` or `https` URL; `None` turns rspamd off.
+    /// `rspamd.url`: an `http` or `https` URL with no user info, query or fragment; `None` turns rspamd off.
     pub rspamd_url: Option<String>,
     /// `rspamd.timeout`.
     pub rspamd_timeout: Duration,
@@ -573,11 +573,11 @@ fn clamav_address(text: &str) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("is not tcp://host:port or unix:/path") }
 }
 
-/// An `http://` or `https://` URL.
+/// The URL of rspamd: an `http://` or `https://` URL with a host, and with no user info, no query and no fragment
+/// ([`crate::filters::rspamd::parse_url`]).
 fn http_url(text: &str) -> Result<(), &'static str> {
     plain_text(text)?;
-    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"));
-    if rest.is_some_and(|rest| !rest.is_empty()) { Ok(()) } else { Err("is not an http:// or https:// URL") }
+    crate::filters::rspamd::parse_url(text).map(|_| ())
 }
 
 /// 1 to 255 bytes with no control character (as `mail.smtp.username`).

@@ -1,7 +1,7 @@
 //! The filter chain of an inbound message (spec 14.1; plan mail-3 rulings 14-17): the built-in filter
 //! ([`builtin::score_message`]), then ClamAV ([`clamav`]), rspamd ([`rspamd`]) and the `mailproto.filters` registry.
-//! Each step gets the result of the steps before it, and a step can end the chain. The thresholds `junkScore` and `rejectScore` apply after the last
-//! step ([`apply_thresholds`]).
+//! Each step gets the result of the steps before it, and a step can end the chain. The thresholds `junkScore` and
+//! `rejectScore` apply after the last step ([`apply_thresholds`]).
 
 pub mod builtin;
 pub mod clamav;
@@ -138,21 +138,40 @@ impl FilterResult {
         self.smtp_reply = None;
         self.smtp_code = None;
         self.smtp_text = None;
-        self.reasons.truncate(builtin::MAX_REASONS.saturating_sub(1));
-        self.reasons.push(VIRUS_REASON.to_string());
+        self.push_step_reason(VIRUS_REASON);
     }
 
-    /// True when no later step runs (ruling 16, fix round 1): a `tempfail` action, and on port 25 a `reject` or a
-    /// `virus` action. On the webhook path the message is stored (as `junk` or `virus`), so a `reject` action does not
-    /// end the chain: ClamAV scans the copy, and a virus is stored as `virus`. A score above `rejectScore` never ends
-    /// the chain: a later step can replace the score.
+    /// Adds the reason of a step (Task 9 fix round 1, F-B, F-C). It always has a place: with [`builtin::MAX_REASONS`]
+    /// reasons already, the last reason that is not the reason of an action or a step goes (a score reason). So the row
+    /// always shows a virus, a DMARC action and what rspamd or a failed step did.
+    fn push_step_reason(&mut self, reason: &str) {
+        if self.reasons.len() >= builtin::MAX_REASONS
+            && let Some(last) = self.reasons.iter().rposition(|kept| !is_step_reason(kept))
+        {
+            self.reasons.remove(last);
+        }
+        if self.reasons.len() < builtin::MAX_REASONS {
+            self.reasons.push(reason.to_string());
+        }
+    }
+
+    /// True when no later step runs (ruling 16, Task 8 fix round 1, Task 9 ruling I-1): on port 25 a `tempfail`, a
+    /// `reject` or a `virus` action. On the webhook path the message is stored (as `junk` or `virus`), so no action
+    /// ends the chain there: ClamAV scans the copy of a DMARC `reject`, and the registry sees the copy of an rspamd
+    /// `soft reject` or `greylist`. A failure of ClamAV or rspamd with `onError = tempfail` ends the chain on both paths
+    /// ([`run_chain`]). A score above `rejectScore` never ends the chain: a later step can replace the score.
     fn ends_chain(&self, path: InboundPath) -> bool {
         match self.action {
-            Verdict::Tempfail => true,
-            Verdict::Reject | Verdict::Virus => path == InboundPath::Smtp,
+            Verdict::Tempfail | Verdict::Reject | Verdict::Virus => path == InboundPath::Smtp,
             _ => false,
         }
     }
+}
+
+/// True for the reason of an action or of a step, which [`FilterResult::push_step_reason`] keeps when the list is full:
+/// `virus`, the DMARC reasons, and each `clamav:` and `rspamd:` reason.
+fn is_step_reason(reason: &str) -> bool {
+    reason == VIRUS_REASON || builtin::ACTION_REASONS.contains(&reason) || reason.starts_with("clamav:") || reason.starts_with("rspamd:")
 }
 
 /// The order of the verdicts that the thresholds can give: `accept` < `junk` < `reject`.
@@ -212,47 +231,58 @@ enum Step {
 /// The steps after the built-in filter, in order.
 const LATER_STEPS: [Step; 3] = [Step::Clamav, Step::Rspamd, Step::Registry];
 
+/// What a step says about the steps after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// The chain goes on, unless the action ends it ([`FilterResult::ends_chain`]).
+    Go,
+    /// The step failed with `onError = tempfail`: the chain ends on each path (ruling 16, ruling I-1).
+    Stop,
+}
+
 impl Step {
     /// The result after this step. The registry (Task 10) is not built in this part of the plan: it gives `current`
     /// with no change.
-    async fn run(self, inst: &MailInstance, input: &FilterInput<'_>, current: FilterResult) -> FilterResult {
+    async fn run(self, inst: &MailInstance, input: &FilterInput<'_>, current: FilterResult) -> (FilterResult, Next) {
         match self {
             Step::Clamav => clamav_step(inst, input, current).await,
             Step::Rspamd => rspamd_step(inst, input, current).await,
-            Step::Registry => current,
+            Step::Registry => (current, Next::Go),
         }
     }
 }
 
 /// The ClamAV step (spec 14.1 step 2, ruling 18): a virus is the action `virus`; a failure is `clamav.onError`.
-async fn clamav_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> FilterResult {
+async fn clamav_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> (FilterResult, Next) {
     let Some(clamd) = &inst.external.clamd else {
-        return current;
+        return (current, Next::Go);
     };
     let scan = match clamd {
         Ok(clamd) => clamd.scan(input.raw).await,
         Err(kind) => ScanResult::Failed(kind),
     };
-    match scan {
-        ScanResult::Clean => {}
+    let next = match scan {
+        ScanResult::Clean => Next::Go,
         ScanResult::Virus => {
             // The name of the virus is not logged (ruling 18).
             tracing::info!(event = "mail_virus_found", id = input.id, "clamd found a virus in a message");
             current.virus_action();
+            Next::Go
         }
         ScanResult::Failed(kind) => {
             tracing::warn!(event = "mail_clamav_failed", code = kind, id = input.id, "the clamd scan of a message failed");
-            on_error(&mut current, inst.settings.clamav_on_error);
+            on_error(&mut current, inst.settings.clamav_on_error, "clamav")
         }
-    }
-    current
+    };
+    (current, next)
 }
 
 /// The rspamd step (spec 14.1 step 3, ruling 19): the score of rspamd replaces the score (the reasons stay), and its
-/// action maps to an action of the chain, which never lowers the action before it. A failure is `rspamd.onError`.
-async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> FilterResult {
+/// action maps to an action of the chain, which never lowers the action before it. Each action but `no action` adds
+/// the reason `rspamd:<action>`, also when the action before it stays. A failure is `rspamd.onError`.
+async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> (FilterResult, Next) {
     let Some(rspamd) = &inst.external.rspamd else {
-        return current;
+        return (current, Next::Go);
     };
     let answer = match (rspamd, inst.cx.secret("rspamd.password")) {
         (Ok(rspamd), Ok(password)) => rspamd.check(input, password.as_deref().map(String::as_str), input.id).await,
@@ -260,7 +290,7 @@ async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: 
         // The error of the secret store is not logged: it is not needed to find the cause, and it can name a key.
         (Ok(_), Err(_)) => Err("secret"),
     };
-    match answer {
+    let next = match answer {
         Ok(answer) => {
             current.score = answer.score;
             match answer.action {
@@ -273,20 +303,34 @@ async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: 
                 RspamdAction::AddHeader | RspamdAction::RewriteSubject => current.junk_action(),
                 RspamdAction::NoAction => {}
             }
+            if let Some(reason) = answer.action.reason() {
+                current.push_step_reason(reason);
+            }
+            Next::Go
         }
         Err(kind) => {
             tracing::warn!(event = "mail_rspamd_failed", code = kind, id = input.id, "the rspamd check of a message failed");
-            on_error(&mut current, inst.settings.rspamd_on_error);
+            on_error(&mut current, inst.settings.rspamd_on_error, "rspamd")
         }
-    }
-    current
+    };
+    (current, next)
 }
 
-/// The result of a failure of an external step: `accept` changes nothing, `tempfail` is the action `tempfail`.
-fn on_error(current: &mut FilterResult, action: FailureAction) {
+/// The result of a failure of the external step `step` (`clamav` or `rspamd`). `accept` adds the reason
+/// `<step>:error` and the chain goes on (fix round 1, M-c). `tempfail` adds the reason `<step>:tempfail`, sets the
+/// action `tempfail` unless a stronger action stays, and ends the chain on each path (F-B; ruling 16). The reason
+/// shows on the row that the step did not check the message.
+fn on_error(current: &mut FilterResult, action: FailureAction, step: &str) -> Next {
     match action {
-        FailureAction::Accept => {}
-        FailureAction::Tempfail => current.tempfail_action(),
+        FailureAction::Accept => {
+            current.push_step_reason(&format!("{step}:error"));
+            Next::Go
+        }
+        FailureAction::Tempfail => {
+            current.push_step_reason(&format!("{step}:tempfail"));
+            current.tempfail_action();
+            Next::Stop
+        }
     }
 }
 
@@ -303,7 +347,11 @@ pub async fn run_chain(inst: &MailInstance, input: &FilterInput<'_>, path: Inbou
             break;
         }
         inst.note_filter_step();
-        result = step.run(inst, input, result).await;
+        let (next, after) = step.run(inst, input, result).await;
+        result = next;
+        if after == Next::Stop {
+            break;
+        }
     }
     let result = apply_thresholds(result, settings);
     on_path(result, path)
