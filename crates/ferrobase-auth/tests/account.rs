@@ -354,7 +354,7 @@ async fn rename_refuses_an_empty_name_and_duplicate_keys() {
     assert_eq!(ok.status, 200, "the positive control: {ok:?}");
 }
 
-/// Review 10, item 6: an impersonation session may call R4, R6 and R9 only (`ROUTES.impersonation`); R9 shows only its
+/// Review 10, item 6: an impersonation session may call R4, R6 and R9 only (`ROUTES.limited`); R9 shows only its
 /// own row. The kind comes from the session, not from a fixed value.
 #[tokio::test]
 async fn impersonation_sessions_call_only_their_routes() {

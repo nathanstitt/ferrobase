@@ -1891,9 +1891,11 @@ pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::E
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
 
-/// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
-pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
+/// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes. `build_json` is the JSON text
+/// of the build identity of the bundle (`buildJson`).
+pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &str) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
+    natives.set("buildJson", build_json)?;
     // The original getters of `DataView.prototype`, which `ferrobase:server` gives before any script of the app runs:
     // `js_bytes_to_vec` reads a `DataView` only through these. (No JS runs here: a cut in this load must not fail it.)
     let views = state.clone();

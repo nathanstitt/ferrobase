@@ -1952,7 +1952,12 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone())
-            .with_rust(shared.rust_source()),
+            .with_rust(shared.rust_source())
+            // A browser start of a route needs an origin of this listener, the list that its guard applies.
+            .with_origins({
+                let lists = lists.clone();
+                Box::new(move |origin| lists.origin(origin))
+            }),
         ));
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
@@ -2760,6 +2765,13 @@ impl DevSession {
         }
         if imports_changed {
             self.watch.set_package_imports(package_imports);
+        }
+        // A new build identity (a new commit or package version at this load, ruling 13 of plan G85) is a Routes batch
+        // too: `ferrobase:packages` holds it, and the full build reads it from the watch.
+        let build_identity = new.app.build_identity();
+        if build_identity != self.watch.build_identity() {
+            self.watch.set_build_identity(build_identity);
+            self.client_moved = true;
         }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {

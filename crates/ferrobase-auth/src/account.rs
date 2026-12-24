@@ -80,7 +80,7 @@ pub struct SessionItem {
     pub id: String,
     /// True for the caller's session.
     pub current: bool,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: String,
     /// How the session started.
     pub method: String,
@@ -94,6 +94,10 @@ pub struct SessionItem {
     pub ip: String,
     /// True when it used a second factor.
     pub mfa: bool,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// One event in R11.
@@ -171,18 +175,21 @@ impl Auth {
                 let Some((user_view, _)) = user_row(conn, &user)? else { return Ok(None) };
                 // An API token has no session row: its kind is `api_token`, with no second factor and no proof (spec 22).
                 let row = if by_token {
-                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0))
+                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0, None, None))
                 } else {
                     conn.query_row(
-                        "SELECT kind, mfa_at IS NOT NULL, proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+                        "SELECT kind, mfa_at IS NOT NULL, proved_at, package, reason FROM _sessions \
+                         WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
                         params![session, user],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?, row.get(3)?, row.get(4)?)),
                     )
                     .optional()?
                 };
-                let Some((kind, mfa, proved_at)) = row else {
+                let Some((kind, mfa, proved_at, package, reason)) = row else {
                     return Ok(None);
                 };
+                // An unknown kind text is `session_ended` (fail closed): it is never a session of kind `user`.
+                let Some(kind) = SessionKind::parse(&kind) else { return Ok(None) };
                 let enrolled: bool =
                     conn.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [&user], |row| {
                         row.get(0)
@@ -210,13 +217,9 @@ impl Auth {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let kind = [SessionKind::Impersonation, SessionKind::ApiToken]
-                    .into_iter()
-                    .find(|each| each.as_str() == kind)
-                    .unwrap_or(SessionKind::User);
                 Ok(Some(MeView {
                     user: user_view,
-                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at },
+                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at, package, reason },
                     mfa: MfaView { enrolled, required, recovery_codes_left: left },
                     has_password,
                     identities,
@@ -277,8 +280,8 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.prepare(
-                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at FROM _sessions \
-                     WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
+                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at, package, reason \
+                     FROM _sessions WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
                 )?
                 .query_map([&user], |row| {
                     let id: String = row.get(0)?;
@@ -293,6 +296,8 @@ impl Auth {
                             user_agent: row.get(5)?,
                             ip: row.get(6)?,
                             mfa: row.get(7)?,
+                            package: row.get(9)?,
+                            reason: row.get(10)?,
                         },
                         row.get(8)?,
                     ))
@@ -300,8 +305,12 @@ impl Auth {
                 .collect()
             })
             .map_err(storage)?;
-        // An impersonation session sees only its own row (spec 21; review 10, item 6).
-        let own_only = caller.kind == SessionKind::Impersonation;
+        // An impersonation session and a package session see only their own row (spec 21; review 10, item 6; the
+        // package-sessions design). Each kind has its arm, so that a new kind is a decision here.
+        let own_only = match caller.kind {
+            SessionKind::Impersonation | SessionKind::Package => true,
+            SessionKind::User | SessionKind::ApiToken => false,
+        };
         Ok(rows
             .into_iter()
             .filter(|(item, _)| !own_only || item.current)
@@ -675,7 +684,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409), `busy`,
+    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409),
+    /// `demo_user_password` (409: the user has the demo marker, whatever made the token; the token stays), `busy`,
     /// `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
@@ -708,6 +718,9 @@ impl Auth {
                         if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
                         }
+                        // The password of a demo user changes only through its seed (ruling of fix round 2): each token is
+                        // refused, a link of R45 made before the marker was set and the user's own R13 request too.
+                        crate::package_sessions::demo_password_check_in(tx, &user).map_err(|error| kept.refuse(error))?;
                         set_password_in(tx, &kept, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
                         // As in R5: a phone that a thief registered must not outlive the take-back of the account.
@@ -743,11 +756,11 @@ impl Auth {
     /// superuser target needs a superuser actor. The route requires step-up. With `send.send_mail` the mail goes to
     /// `send.send_to`, else to the user's address. The event `password.reset_link` records the actor and `sendTo`. The
     /// checks of the actor and the target run again inside the write (review 20, item 1). An invited user is refused
-    /// there too: only R20 makes an invited user active (the ruling after Task 22).
+    /// there too: only R20 makes an invited user active (the ruling after Task 22). A demo user is refused there too (R10).
     ///
     /// # Errors
     ///
-    /// `not_found`, `forbidden`, `conflict` (the user is invited), `invalid_email`, `session_ended`, `user_disabled`,
+    /// `not_found`, `forbidden`, `conflict` (the user is invited), `demo_user_password` (409), `invalid_email`, `session_ended`, `user_disabled`,
     /// `storage`.
     pub fn password_reset_link(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
         self.password_reset_link_from(actor, None, user, send, &Source::default())

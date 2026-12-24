@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 8] = [
+const CORE: [(&str, &str); 9] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
@@ -18,6 +18,8 @@ const CORE: [(&str, &str); 8] = [
     ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
     // audit-core: the core collection audit.
     ("0008_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
+    // package-sessions: the column users.demo_package (the demo marker, R10).
+    ("0009_users_demo_package.sql", "4c3225ecf414a263add0b392c483fb69f3ffdc0e8f1b749a51d949fb6b6ff54e"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

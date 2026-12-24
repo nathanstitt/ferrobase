@@ -185,6 +185,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         // Raw SQL needs its grant: the guard test proves the auth guard refuses it even then.
         grants: ferrobase_data::PackageGrants::app_code(entries.iter().map(|(package, _)| name(package))),
         build_id: "offboard".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
         route_memory: Default::default(),
     }
@@ -421,7 +422,7 @@ fn the_context_has_user_to_actor_and_db() {
         json!({
             "user": want_user,
             "to": { "id": test_id("heir"), "name": "Hal", "role": "admin" },
-            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false } },
+            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false, "package": null, "reason": null } },
             "options": { "case": "shape", "k": [1] },
             "dryRun": false,
             "self": false,

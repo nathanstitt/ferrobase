@@ -689,7 +689,8 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
             name: Some(name.clone()),
             username: None,
             superuser: false,
-            password: Zeroizing::new("seed-password".to_string()),
+            demo: false,
+            password: Some(Zeroizing::new("seed-password".to_string())),
         };
         cx.create_user(args)
             .await

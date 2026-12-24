@@ -157,6 +157,7 @@ impl Server {
             client: None,
             body,
             request_id: "request-1".to_string(),
+            session_slot: None,
         }
     }
 

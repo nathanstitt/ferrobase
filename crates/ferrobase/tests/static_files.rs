@@ -5,12 +5,13 @@ use crate::common;
 use crate::server_code::package_server;
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::OnceLock,
 };
 
+use common::raw_http::{Reply, request, request_with_body};
 use common::{EXAMPLE, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -94,50 +95,6 @@ fn start_prebuilt_with(app: &Path, dir: &Path) -> Started {
 
 fn start_prebuilt(dir: &Path) -> Started {
     start_prebuilt_with(Path::new(EXAMPLE), dir)
-}
-
-pub(crate) struct Reply {
-    pub(crate) status: u16,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
-}
-
-impl Reply {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
-    }
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
-
-/// A raw HTTP request, because a client library cleans up `..` before it sends the path.
-pub(crate) fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
-    request_with_body(server, method, path, headers, b"")
-}
-
-/// [`request`] with a body; a body that is not empty gets its `Content-Length`.
-pub(crate) fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        text.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if !body.is_empty() {
-        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    text.push_str("\r\n");
-    let mut bytes = text.into_bytes();
-    bytes.extend_from_slice(body);
-    stream.write_all(&bytes).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
-    let headers = lines.filter_map(|l| l.split_once(": ")).map(|(n, v)| (n.to_ascii_lowercase(), v.to_string())).collect();
-    Reply { status, headers, body: raw[split + 4..].to_vec() }
 }
 
 pub(crate) fn get(server: &Server, path: &str) -> Reply {
@@ -546,7 +503,7 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = ferrobase_testlog::private_tempdir();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    for value in [5, 1] {
+    for value in [6, 1] {
         let version = prebuilt_copy();
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);
@@ -896,9 +853,9 @@ fn example_with_a_second_server_package() -> tempfile::TempDir {
     app
 }
 
-/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes format 4 with one entry module for
-/// each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of each package
-/// runs on its own collection.
+/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes the current format with one entry
+/// module for each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of
+/// each package runs on its own collection.
 #[tokio::test]
 async fn a_prebuilt_output_of_two_packages_loads_both() {
     let app = example_with_a_second_server_package();
@@ -907,7 +864,7 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
     let manifest = manifest_of(&target);
-    assert_eq!(manifest.format_version, 4);
+    assert_eq!(manifest.format_version, ferrobase_build::FORMAT_VERSION);
     let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
     // The example's `calendar` and `drive` have server code too; `drive` comes after its peer `notes`.
     assert_eq!(

@@ -345,14 +345,16 @@ impl BackendInputs {
         }
     }
 
-    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
-    /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
-    /// bytes: a changed, new or removed template is a change).
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules, the build
+    /// identity that server code reads and the list of migration files (package, name, text) are equal, and so are the
+    /// files of `<app>/mail/` that the loader reads (their names and bytes: a changed, new or removed template is a
+    /// change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.build == other.bundle.build
             && self.bundle.route_memory == other.bundle.route_memory
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
@@ -820,6 +822,9 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // The checks and the mail of an email-proof code, and class T of a redeem in a route call (the package-sessions
+    // design). The code mail goes through the app mail, with its limits.
+    pool.attach_sessions(Arc::new(crate::package_sessions_service::PackageSessionsService::of(&services.auth, services.mail.clone())));
     // `auth.admin.remove` and `auth.removeSelf` of a route, an rpc and a listener call delete as the user of the call.
     pool.attach_auth_delete(Arc::new(crate::auth_delete_service::AuthDeleteService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
@@ -1072,6 +1077,20 @@ pub(crate) fn finish_backend(
             convert: convert.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
+        // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
+        // open of a seed run) and before the hub takes a request: the JS packages of the app are the only ones that can
+        // start a session, and a live package session of another package ends. This covers a package that left between
+        // two starts and an uninstall by the CLI with no server, neither of which had an `Auth`.
+        let ended = service
+            .set_installed_packages(&inputs.app.js_package_names())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
+        if ended > 0 {
+            tracing::info!(
+                event = "package_sessions_ended",
+                ended,
+                "package_sessions_ended: the start ended the sessions of packages that are not installed"
+            );
+        }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {
@@ -1599,20 +1618,23 @@ pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &Ap
     watch.set_server_entries(server_entries_of(app));
     watch.set_client_packages(app.client_packages());
     watch.set_package_imports(app.package_imports());
+    watch.set_build_identity(app.build_identity());
 }
 
 /// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
 /// The app's manifests do not load (the errors of `app::base_set`); the map of the imports between packages cannot be
-/// made (the errors of `app::package_imports_of`).
+/// made (the errors of `app::package_imports_of`); a bad env value of the build identity (`app::build_identity_of`).
 pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
     let imports = crate::app::package_imports_of(dir, &packages)?;
+    let build = crate::app::build_identity_of(dir, &packages)?;
     watch.set_server_entries(starts_of(&packages));
     watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
     watch.set_package_imports(imports);
+    watch.set_build_identity(build);
     Ok(())
 }
 
@@ -1645,6 +1667,7 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         access: access_of(app)?,
         grants: app.grants(),
         build_id: build_id.to_string(),
+        build: app.build_identity(),
         step_modules,
         route_memory: app.route_memory(),
     })
@@ -2413,5 +2436,28 @@ mod tests {
         let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
+    }
+
+    /// Plan G85, ruling 11: two inputs that differ only in the build identity of the bundle are not the same, so a dev
+    /// backend loads the new identity that server code reads. The twin: the same identity is the same.
+    #[test]
+    fn a_new_build_identity_is_a_change_of_the_inputs() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = App {
+            dir: dir.path().to_path_buf(),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+            package_imports: Default::default(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+        };
+        let templates = Arc::new(Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES).unwrap());
+        let old = BackendInputs::of_build(app.clone(), Bundle::empty(), templates, Arc::default()).unwrap();
+        assert!(old.same_as(&old.with_grants(app.clone(), Bundle::empty())), "the same identity");
+        let mut build = ferrobase_data::BuildIdentity::unknown();
+        build.app.commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let new = old.with_grants(app, Bundle { build, ..Bundle::empty() });
+        assert!(!old.same_as(&new), "a new identity");
     }
 }

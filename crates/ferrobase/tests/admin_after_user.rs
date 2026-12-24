@@ -169,8 +169,10 @@ fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
     // Each run of a hook is one row: a sorted list, so a run that came twice shows.
     let mut added: Vec<String> = server.seen().into_iter().filter(|(key, _)| !before.contains_key(key)).map(|(_, row)| row).collect();
     added.sort();
-    let by_owner = json!({"id": owner, "role": "owner", "session": {"kind": "user", "mfa": false}});
-    let by_root = json!({"id": root, "role": "admin", "session": {"kind": "api_token", "mfa": false}});
+    // A session that no package started has the package and the reason null.
+    let session = |kind: &str| json!({"kind": kind, "mfa": false, "package": null, "reason": null});
+    let by_owner = json!({"id": owner, "role": "owner", "session": session("user")});
+    let by_root = json!({"id": root, "role": "admin", "session": session("api_token")});
     let mut want = vec![
         row("create", &m5, &by_owner),
         row("update", &m1, &by_owner),

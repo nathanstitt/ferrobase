@@ -30,7 +30,7 @@ function answer(user: string, session: string, expiresAt = Date.now() + HOUR) {
         expiresAt,
         refreshToken: `fb_rt_${session}`,
         user: { id: user, name: user, email: `${user}@example.test`, username: null, role: 'member', superuser: false, emailVerified: false },
-        session: { id: session, kind: 'user', mfa: false, provedAt: 0 },
+        session: { id: session, kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
     }
 }
 

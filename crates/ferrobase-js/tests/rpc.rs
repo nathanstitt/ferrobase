@@ -268,16 +268,23 @@ fn a_function_has_the_route_memory_of_its_package() {
     assert_eq!(normal.ok("notes.memory", Json::Null).value, json!(support::CALL_MEMORY), "a function of a package with no routeMemoryMb");
 }
 
-/// P2: the context has the caller, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
+/// P2: the context has the caller, its session, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
 #[test]
 fn ctx_has_the_route_fields_and_the_call_id() {
     let server = server(
-        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, keys: Object.keys(ctx).sort(), args }))",
+        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, session: ctx.session, keys: Object.keys(ctx).sort(), args }))",
     );
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "auth", "call", "client", "db", "limit", "user"], "args": { "a": [1, 2] } })
+        json!({
+            "id": alice_id(),
+            "role": "member",
+            "call": "call-1",
+            "session": { "kind": "user", "package": null, "reason": null },
+            "keys": ["admin", "auth", "call", "client", "db", "limit", "session", "user"],
+            "args": { "a": [1, 2] },
+        })
     );
     assert_eq!(answer.seq, None);
 }

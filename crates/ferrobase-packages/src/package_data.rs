@@ -861,7 +861,7 @@ mod tests {
     use super::*;
 
     fn user(name: &str, kind: SessionKindValue) -> User {
-        User { id: test_id(name).into(), role: "member".to_owned(), session: SessionValues { kind, mfa: false } }
+        User { id: test_id(name).into(), role: "member".to_owned(), session: SessionValues::of(kind, false) }
     }
 
     fn mark(user: &str) -> CommitMark {

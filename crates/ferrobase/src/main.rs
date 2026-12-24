@@ -1270,8 +1270,9 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Take a capability away from an operator package: `<package>:<fetch|sql|listen>`. A running `serve` applies it at once
-    /// (one swap of the pool generation; a call in flight keeps its grant until it ends); with no server the next start does.
+    /// Take a capability away from an operator package: `<package>:<fetch|sql|listen|sessions>`. A running `serve` applies it
+    /// at once (one swap of the pool generation; a call in flight keeps its grant until it ends); with no server the next
+    /// start does.
     Revoke {
         /// The package and the capability.
         #[arg(value_name = "PACKAGE:CAPABILITY")]
@@ -1282,8 +1283,8 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Give an operator package a capability that its manifest asks and that it has not: `<package>:<fetch|sql|listen>`. Applied
-    /// as `revoke` is.
+    /// Give an operator package a capability that its manifest asks and that it has not:
+    /// `<package>:<fetch|sql|listen|sessions>`. Applied as `revoke` is.
     Grant {
         /// The package and the capability.
         #[arg(value_name = "PACKAGE:CAPABILITY")]
@@ -1355,7 +1356,8 @@ struct OperationFlags {
 /// The grant flags of an install, an upgrade and a downgrade (plan 4f, ruling 11).
 #[derive(clap::Args, Default)]
 struct GrantFlags {
-    /// Give an operator package of the operation a capability that its manifest asks: `<package>:<fetch|sql|listen>`.
+    /// Give an operator package of the operation a capability that its manifest asks:
+    /// `<package>:<fetch|sql|listen|sessions>`.
     /// Give it once for each capability.
     #[arg(long = "grant", value_name = "PACKAGE:CAPABILITY")]
     grants: Vec<String>,

@@ -84,6 +84,16 @@ function callerContext(P, inputUser) {
 }
 
 /**
+ * `ctx.session` of a route or an RPC function (the package-sessions design, R4): the kind of the caller's session, and
+ * the package and the reason of a session of kind `package` (null for each other kind). Frozen; `null` with no caller.
+ */
+function sessionOf(input) {
+    const session = input.session
+    if (session === undefined || session === null) return null
+    return ObjectFreeze({ __proto__: null, kind: session.kind, package: session.package, reason: session.reason })
+}
+
+/**
  * `ctx.client` of a route and of an RPC function: the client address that the server computed by its rule (with its
  * trusted proxies), frozen, so the code cannot change it; `null` when the call has no peer address.
  */
@@ -98,8 +108,16 @@ function clientOf(input) {
  */
 async function runRpc(entry, input) {
     const base = callerContext(entry.P, input.user)
-    const call = ObjectFreeze({ id: input.call.id })
-    const ctx = { user: base.user, db: base.db, admin: base.admin, auth: authOf(entry.P), call, client: clientOf(input), limit: entry.P.kv.limit }
+    const ctx = {
+        user: base.user,
+        session: sessionOf(input),
+        db: base.db,
+        admin: base.admin,
+        auth: authOf(entry.P),
+        call: ObjectFreeze({ id: input.call.id }),
+        client: clientOf(input),
+        limit: entry.P.kv.limit,
+    }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
@@ -141,6 +159,7 @@ async function runRoute(entry, input) {
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = {
         user: base.user,
+        session: sessionOf(input),
         params: input.params,
         route: input.route,
         db: base.db,

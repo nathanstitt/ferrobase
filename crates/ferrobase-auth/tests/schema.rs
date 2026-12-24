@@ -263,6 +263,96 @@ fn an_older_events_table_stops_install() {
     install(&db).expect("a new database installs");
 }
 
+/// The package-sessions plan, Task 5: a `_credentials` of the older shape (no `package_made_at`) stops `install` with
+/// `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs and has the column.
+#[test]
+fn an_older_credentials_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_credentials\" (\"user\" TEXT PRIMARY KEY NOT NULL, \"email\" TEXT, \"username\" TEXT, \
+         \"password\" TEXT, \"password_at\" INTEGER NOT NULL, \"lost_method_at\" INTEGER) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _credentials stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _credentials has an older shape (no package_made_at); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = columns(&db, "_credentials");
+    assert!(!shape.iter().any(|(name, _, _)| name == "package_made_at"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+    let names: BTreeSet<String> = columns(&db, "_credentials").into_iter().map(|(name, _, _)| name).collect();
+    assert!(names.contains("package_made_at"), "{names:?}");
+}
+
+/// The package-sessions plan, Task 1: a `_sessions` of the older shape (no `package`) stops `install` with `storage`;
+/// no `ALTER TABLE` adds the column. The positive control: a new database installs and has the column.
+#[test]
+fn an_older_sessions_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_sessions\" (\"id\" TEXT PRIMARY KEY NOT NULL, \"user\" TEXT NOT NULL, \"kind\" TEXT NOT NULL, \
+         \"actor\" TEXT, \"actor_session\" TEXT, \"method\" TEXT NOT NULL, \"created_at\" INTEGER NOT NULL, \
+         \"last_used_at\" INTEGER NOT NULL, \"proved_at\" INTEGER NOT NULL, \"mfa_at\" INTEGER, \"refresh_hash\" BLOB, \
+         \"prev_hash\" BLOB, \"prev_until\" INTEGER, \"expires_at\" INTEGER NOT NULL, \"ended_at\" INTEGER, \
+         \"ended_reason\" TEXT, \"user_agent\" TEXT NOT NULL, \"ip\" TEXT NOT NULL, \"grace_pair\" BLOB, \
+         \"tokens_until\" INTEGER NOT NULL, \"grace_replays\" INTEGER NOT NULL DEFAULT 0, \
+         \"generation\" INTEGER NOT NULL DEFAULT 0, \"family_key\" BLOB, \"seq\" INTEGER NOT NULL) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _sessions stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(error.message.contains("the table _sessions has an older shape (no package); start with a new data directory"), "{error:?}");
+    let shape = columns(&db, "_sessions");
+    assert!(!shape.iter().any(|(name, _, _)| name == "package"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+    let names: BTreeSet<String> = columns(&db, "_sessions").into_iter().map(|(name, _, _)| name).collect();
+    assert!(names.contains("package") && names.contains("reason"), "{names:?}");
+}
+
+/// The package-sessions plan, Task 1: a row of kind `package` has both a package and a reason, and a row of another
+/// kind has neither (the CHECK of `_sessions`). The positive controls: each right row is written.
+#[test]
+fn a_package_row_needs_package_and_reason() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open(dir.path());
+    let insert = |id: &'static str, kind: &'static str, package: Option<&'static str>, reason: Option<&'static str>| {
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute(
+                "INSERT INTO _sessions (id, user, kind, package, reason, method, created_at, last_used_at, proved_at, \
+                 expires_at, user_agent, ip, tokens_until, seq) VALUES (?1, 'u', ?2, ?3, ?4, 'package', 0, 0, 0, 1, '', '', 0, 0)",
+                rusqlite::params![id, kind, package, reason],
+            )?;
+            Ok::<(), WriteError>(())
+        })
+    };
+    insert("right-package", "package", Some("demo"), Some("demo visit")).expect("a package row with both");
+    insert("right-user", "user", None, None).expect("a user row with neither");
+    let refused = [
+        ("no-reason", "package", Some("demo"), None),
+        ("no-package", "package", None, Some("demo visit")),
+        ("neither", "package", None, None),
+        ("user-with-package", "user", Some("demo"), None),
+        ("user-with-both", "user", Some("demo"), Some("demo visit")),
+        ("impersonation-with-reason", "impersonation", None, Some("demo visit")),
+    ];
+    for (id, kind, package, reason) in refused {
+        let error = insert(id, kind, package, reason).expect_err(id);
+        assert!(error.to_string().contains("CHECK constraint failed"), "{id}: {error}");
+    }
+}
+
 /// Review 8, item 5: a trigger on a private table that `install` does not list (a migration made it before the guard,
 /// probe T2 of the review) is dropped at the next `install`: it would run with the rights of each auth write. A
 /// trigger on an app table stays (the positive control).
@@ -504,7 +594,7 @@ macro_rules! user_table {
 }
 
 const USER_TABLES: &[(&str, &str, &str)] = &[
-    user_table!("_credentials", "?1, ?2, ?3, ?4, ?5, ?6"),
+    user_table!("_credentials", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),
     user_table!("_auth_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
     user_table!("_pending", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
     user_table!("_otp", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),
@@ -515,7 +605,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     user_table!("_push_devices", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
     user_table!(
         "_sessions",
-        "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24"
+        "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26"
     ),
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
@@ -578,6 +668,8 @@ fn covers_each_private_table_with_a_user_column(trigger: &str) {
                         // The CHECKs of `_push_devices` take these names only.
                         ("platform", _) => rusqlite::types::Value::Text("ios".into()),
                         ("environment", _) => rusqlite::types::Value::Text("production".into()),
+                        // The CHECK of `_sessions` gives a package and a reason to a row of kind `package` only.
+                        ("package" | "reason", _) => rusqlite::types::Value::Null,
                         (_, "INTEGER") => rusqlite::types::Value::Integer(i64::try_from(n).unwrap_or(0)),
                         (_, "BLOB") => rusqlite::types::Value::Blob(vec![u8::try_from(n).unwrap_or(0)]),
                         _ => rusqlite::types::Value::Text(format!("{who}-{name}")),
