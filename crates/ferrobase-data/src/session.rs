@@ -532,6 +532,9 @@ pub enum TxRequest {
         authority: Authority,
         /// The ops.
         ops: Vec<Op>,
+        /// True when the answer has the stored record of each insert and update (`db.create`, `db.update`). A
+        /// `db.batch` reads none, so that a write beside large rows does not hold them all in the call.
+        records: bool,
     },
     /// `can` and `authorize`: whether the rules let `user` do `operation`.
     Check {

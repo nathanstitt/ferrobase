@@ -660,7 +660,11 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 .filter(|(_, item)| item.get("generated") == Some(&Value::Bool(true)))
                 .map(|(place, _)| place)
                 .collect();
-            Request::Data(TxRequest::Write { authority, ops })
+            // Fail closed (ruling R5): a write with no flag is refused, never served with a default.
+            let Some(Value::Bool(records)) = message.get("records") else {
+                return Err(invalid(&name, "a write has a boolean records"));
+            };
+            Request::Data(TxRequest::Write { authority, ops, records: *records })
         }
         "check" => {
             let Some(user) = user_of(message.get("user"), &name)? else {
@@ -1965,7 +1969,7 @@ async fn outside_request(
                 TxReply::SqlRows(rows)
             })
         }
-        TxRequest::Write { authority, ops } => {
+        TxRequest::Write { authority, ops, records } => {
             let (pool, origin, ends) = (outside.pool.clone(), write_origin(outside, actor), outside.ends);
             // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
             // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
@@ -1973,7 +1977,7 @@ async fn outside_request(
             // the claim.
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
-            let target = Target { authority, origin, ops, key, run: outside.job.clone(), generated };
+            let target = Target { authority, origin, ops, records, key, run: outside.job.clone(), generated };
             let written = write(pool, database, target, ends, held).await;
             drop(claim);
             written.map(|written| {
@@ -2067,6 +2071,8 @@ struct Target {
     authority: Authority,
     origin: Origin,
     ops: Vec<Op>,
+    /// True when the answer has the stored records (`TxRequest::Write::records`).
+    records: bool,
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
@@ -2139,6 +2145,7 @@ struct Ready {
     authority: Authority,
     origin: Origin,
     ops: Vec<Op>,
+    records: bool,
     key: Option<JobWriteKey>,
     replayed: bool,
 }
@@ -2151,7 +2158,7 @@ fn ended() -> DbError {
 /// The reads of a record write before its server session: the stored answer of its key, and the creates of a run
 /// again (see `write`).
 fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) -> Result<Ready, DbError> {
-    let Target { authority, origin, mut ops, key, run, generated } = target;
+    let Target { authority, origin, mut ops, records, key, run, generated } = target;
     if claim.is_gone() {
         return Err(ended());
     }
@@ -2173,7 +2180,7 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
     if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
         creates_as_updates(database, run, &mut ops, &generated)?;
     }
-    Ok(Ready { authority, origin, ops, key, replayed })
+    Ok(Ready { authority, origin, ops, records, key, replayed })
 }
 
 /// The guards (with a session and a user) and the write of a record write, on the blocking pool (see `write`).
@@ -2185,7 +2192,7 @@ fn with_session(
     ends: Instant,
     claim: &Arc<WriteClaim>,
 ) -> Result<Written, DbError> {
-    let Ready { authority, origin, ops, key, .. } = ready;
+    let Ready { authority, origin, ops, records, key, .. } = ready;
     let authority = &authority;
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
         let ids: Vec<(CollectionName, RowId)> = ops
@@ -2219,8 +2226,8 @@ fn with_session(
     }
     let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
     let written = match &key {
-        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, claim.clone()),
-        None => database.write_unless_gone(authority, origin, ops, session, claim.clone()),
+        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, records, claim.clone()),
+        None => database.write_unless_gone(authority, origin, ops, session, records, claim.clone()),
     };
     written.map_err(|cause| DbError::from(&cause))
 }
@@ -2352,5 +2359,34 @@ mod tests {
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
+    }
+
+    /// R5 of G118: `records` is a required boolean of a `write` message, so that a write with no flag fails closed and is
+    /// never served with a default.
+    #[test]
+    fn a_write_message_with_no_records_flag_is_refused() {
+        let package = PackageName::parse("notes").unwrap();
+        let access = Arc::new(PackageAccess::single(package.clone()));
+        let grants = PackageGrants::default();
+        let ops = json!([{ "update": "notes/notes", "id": "a", "set": { "title": "t" } }]);
+        let write = |records: Option<Value>| {
+            let mut message = json!({ "view": "ctx", "op": "write", "name": "db.batch", "as": null, "ops": ops });
+            if let Some(records) = records {
+                message["records"] = records;
+            }
+            hook_request(&CallScope::Hook, &message.to_string(), None, (&package, &access, &grants))
+        };
+        for records in [None, Some(Value::Null), Some(json!("false")), Some(json!(0))] {
+            let Err(refusal) = write(records.clone()) else { panic!("a write with records {records:?} must be refused") };
+            let refusal: Value = serde_json::from_str(&refusal).unwrap();
+            assert_eq!(refusal["error"]["code"], "server_error", "{refusal}");
+            assert!(refusal["error"]["message"].as_str().unwrap().contains("a write has a boolean records"), "{refusal}");
+        }
+        for records in [false, true] {
+            match write(Some(Value::Bool(records))) {
+                Ok(TxRequest::Write { records: parsed, .. }) => assert_eq!(parsed, records),
+                other => panic!("a write with records {records} must parse: {other:?}"),
+            }
+        }
     }
 }

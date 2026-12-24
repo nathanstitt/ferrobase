@@ -3025,7 +3025,8 @@ fn write_batch(
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
     // writer is the only writer, so the key that this read finds is the key that `begin_batch` finds. A client key
-    // gives the number only (`begin_batch`).
+    // gives the number only (`begin_batch`). A write that asks for no record gets none, whatever the key stores
+    // (ruling R19): `records` is not in the hash of the key, so a run again can ask other than the first run.
     if let Some(keyed) = key.filter(|keyed| keyed.is_job())
         && let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)?
     {
@@ -3033,7 +3034,8 @@ fn write_batch(
         let seq = match replay(stored, &keyed.hash)? {
             Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq) => seq,
         };
-        return Ok((Applied::Replayed(seq), stored_answer_records(records.as_deref())?));
+        let records = if wanted { stored_answer_records(records.as_deref())? } else { Vec::new() };
+        return Ok((Applied::Replayed(seq), records));
     }
     let (tx, seq) = match begin_batch(conn, key)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -3056,15 +3058,21 @@ fn write_batch(
         let collection = match &op {
             Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
         };
-        let create = matches!(op, Op::Insert { .. });
+        // The id comes from the op, not from the stored record: with `records` false there is none (ruling R10). A hook
+        // cannot change the id of an insert (`changed_id`), so it is the id that the insert stores.
+        let create = match &op {
+            Op::Insert { row, .. } => Some(String::from(id_text(row))),
+            Op::Update { .. } | Op::Delete { .. } => None,
+        };
         match apply(&mut w, current, authority, &place, op, wanted_version) {
-            Ok(Some(record)) => {
-                if create {
-                    created.push((collection.to_string(), String::from(id_text(&record))));
+            Ok(record) => {
+                if let Some(id) = create {
+                    created.push((collection.to_string(), id));
                 }
-                records.push((collection, record));
+                if let Some(record) = record {
+                    records.push((collection, record));
+                }
             }
-            Ok(None) => {}
             Err(error) => {
                 failure = Some(error);
                 break;
@@ -9588,6 +9596,7 @@ impl Database {
     /// there; the answer is then `server_error`, which the caller that has gone does not read. When the writer reaches
     /// it first, the write runs, and the caller's end waits for its answer (`WriteClaim`). A job whose call ended at its
     /// limit runs again later (spec section 8.9), so a write that committed after the end would be stored two times.
+    /// With `records` false the answer has no record (`db.batch`, and `{ record: false }`).
     ///
     /// # Errors
     ///
@@ -9598,6 +9607,7 @@ impl Database {
         origin: Origin,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
+        records: bool,
         claim: Arc<WriteClaim>,
     ) -> Result<Written, WriteError> {
         let authority = authority.clone();
@@ -9607,7 +9617,7 @@ impl Database {
             ops,
             key: None,
             session,
-            records: true,
+            records,
             claim: Some(claim),
             mark: None,
             decided: None,
@@ -9740,12 +9750,14 @@ impl Database {
     /// gives its stored answer, as a client key does, and runs no hook and no commit; the answer then has the record of
     /// each insert and update as it was at the commit, so that a run again of the job gets what the first run got. Else
     /// the write runs and its key, with its answer, is stored with its commit. A decided refusal is stored with the key.
-    /// An order number is checked by the authority and the ops of the write; an own key by the key only.
+    /// An order number is checked by the authority and the ops of the write; an own key by the key only. With `records`
+    /// false the key stores no record, and a stored key gives none.
     ///
     /// # Errors
     ///
     /// As [`Database::write_unless_gone`], `KeyReused` when the order number is stored with another write (the job run
     /// takes it as a divergence), and a stored refusal as [`WriteError::Stored`].
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_unless_gone` and the key of the job write")]
     pub fn write_job_unless_gone(
         &self,
         authority: &Authority,
@@ -9753,6 +9765,7 @@ impl Database {
         key: &JobWriteKey,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
+        records: bool,
         claim: Arc<WriteClaim>,
     ) -> Result<Written, WriteError> {
         let keyed = Keyed::job_write(key, authority, &ops);
@@ -9763,7 +9776,7 @@ impl Database {
             ops,
             key: Some(keyed),
             session,
-            records: true,
+            records,
             claim: Some(claim),
             mark: None,
             decided: None,

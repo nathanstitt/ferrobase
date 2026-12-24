@@ -148,7 +148,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                     Err(error) => self.failure(error),
                 }
             }
-            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
+            TxRequest::Write { authority, ops, records } => self.write(&authority, ops, records, session),
             TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
@@ -162,8 +162,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 
     /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
     /// ops and the caller can go on. A failure that is not a decision about the ops is also put in
-    /// `Batch::fatal`, so the transaction rolls back.
-    fn write(&mut self, authority: &Authority, ops: Vec<Op>, session: &mut dyn HookSession) -> TxReply {
+    /// `Batch::fatal`, so the transaction rolls back. With `records` false the answer has no record.
+    fn write(&mut self, authority: &Authority, ops: Vec<Op>, records: bool, session: &mut dyn HookSession) -> TxReply {
         let depth = self.origin.depth;
         if depth > self.w.limits.depth {
             let chain: Vec<String> = self.chain.iter().map(ToString::to_string).collect();
@@ -182,7 +182,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
-        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: true };
+        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records };
         let mut records = Vec::new();
         let mut failure = None;
         for op in ops {
@@ -834,7 +834,10 @@ mod tests {
     fn writes_that_come_during_a_transaction_wait_and_run_after_it_in_order() {
         let (db, commits, _dir) = open();
         let tx = begin(&db);
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        assert!(matches!(
+            tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")], records: true }),
+            TxReply::Written(_)
+        ));
         let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
         let find = || TxRequest::Find {
             authority: Authority::Full,
@@ -859,7 +862,10 @@ mod tests {
     fn a_commit_whose_answer_nobody_waits_for_stands_and_the_writer_goes_on() {
         let (db, commits, _dir) = open();
         let tx = begin(&db);
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        assert!(matches!(
+            tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")], records: true }),
+            TxReply::Written(_)
+        ));
         let (reply, answer) = mpsc::channel();
         drop(answer);
         tx.requests.send((TxRequest::Commit { key: None }, reply, None)).unwrap();

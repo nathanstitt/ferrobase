@@ -197,9 +197,27 @@ declare module 'ferrobase:server' {
     export interface WriteOptions {
         readonly key?: string
     }
+    /**
+     * The options of `create` and `update`. With `record: false` the write reads and gives no record (the promise
+     * resolves to `undefined`), so a write beside a large row does not hold that row in the call. This `record` is a
+     * flag; the `record` of a create op of `batch` is the row. `delete` and `batch` give no record and refuse it, and
+     * an unknown key is a `TypeError`.
+     */
+    export interface CreateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
+    /** The options of `update`: as [`CreateOptions`]. */
+    export interface UpdateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
     export interface UserDb extends ReadDb, AggregateDb {
-        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
-        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        // A `record` known only at run time: the record or `undefined`.
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: CreateOptions): Promise<Rec<A> | undefined>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: UpdateOptions): Promise<Rec<A> | undefined>
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }

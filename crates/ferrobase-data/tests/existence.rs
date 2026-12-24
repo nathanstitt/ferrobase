@@ -301,7 +301,8 @@ fn run(path: Path, kind: Kind, target: Target) -> Result<Observed, String> {
             let reply: Arc<Mutex<Option<TxReply>>> = Arc::default();
             let sink = reply.clone();
             let nested: Script = Arc::new(move |call, tx, session, _| {
-                let answer = tx.serve(TxRequest::Write { authority: Authority::User(user("bob")), ops: vec![op.clone()] }, session);
+                let answer =
+                    tx.serve(TxRequest::Write { records: true, authority: Authority::User(user("bob")), ops: vec![op.clone()] }, session);
                 *sink.lock().unwrap() = Some(answer);
                 Ok(scripted::record_of(call).map_or(HookReply::Done, HookReply::Record))
             });
@@ -317,7 +318,7 @@ fn run(path: Path, kind: Kind, target: Target) -> Result<Observed, String> {
         Path::Transaction => {
             let session: Box<dyn HookSession> = Scripted::with_seen(table(false), vec![keeps(), never_ends()], &seen);
             let tx = crate::scripted::full_transaction(&fx.db, origin(), session).map_err(|e| e.to_string())?;
-            let answer = tx.request(TxRequest::Write { authority: Authority::User(bob), ops: vec![op] });
+            let answer = tx.request(TxRequest::Write { records: true, authority: Authority::User(bob), ops: vec![op] });
             let TxReply::Committed(_) = tx.request(TxRequest::Commit { key: None }) else { return Err("the transaction commits".into()) };
             match answer {
                 TxReply::Failed(e) => (of_db_error(&e, target), None),
@@ -399,7 +400,7 @@ fn a_row_that_the_user_can_read_and_may_write_is_written() {
         let (session, seen) = Scripted::boxed(table(false), vec![keeps(), keeps()]);
         let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
         let TxReply::Written(_) =
-            tx.request(TxRequest::Write { authority: Authority::User(bob.clone()), ops: vec![kind.op(Target::Shared)] })
+            tx.request(TxRequest::Write { records: true, authority: Authority::User(bob.clone()), ops: vec![kind.op(Target::Shared)] })
         else {
             panic!("{kind:?}: the write passes in a transaction")
         };
@@ -476,7 +477,7 @@ fn a_unique_conflict_names_no_row() {
     assert_eq!(error.field(), Some("code"), "an index on one field names it as the field at fault");
     // Server code gets the field in its `DbError` (the JS `FerrobaseError.field`).
     let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
-    let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set_code(Target::Shared, "taken")] });
+    let reply = tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![set_code(Target::Shared, "taken")] });
     let TxReply::Failed(failed) = reply else { panic!("the write fails: {reply:?}") };
     assert_eq!((failed.code, failed.field.as_deref()), ("conflict", Some("code")));
     assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);

@@ -1,0 +1,562 @@
+//! G118 part 1 and G121-(1): `db.batch` reads and returns no record, and `create` and `update` with `{ record: false }`
+//! read and return none. So a write beside large stored `json` values does not parse them into the call: an offboard
+//! hook at the default runtime memory (bars B1 and B3), and a job at the memory of a shared call. The stored answer of
+//! a job key of such a write has no rows, and a run again gets none.
+//!
+//! Test rules: no sleep, no poll, no time bound; `HANG_GUARD` is a failure path only. The pool and the writer share a
+//! held timer: no limit comes by real time.
+use crate::data_support;
+use crate::events;
+use crate::support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{
+    AuthGuard, Authority, CollectionName, Database, Durability, HookLimits, OffboardParties, OffboardPlan, OffboardReport, OffboardTarget,
+    OffboardUser, Op, Options, PackageAccess, PackageName, Row, RowId, Schema, ServerCode, Value, WriteError, test_id,
+};
+use ferrobase_js::{CallError, Pool, PoolSettings};
+use serde_json::{Value as Json, json};
+use support::{TestTimer, bundle, tokio_runtime, within_guard};
+
+/// The private tables of auth and the guarded `users` columns, as in `tests/offboard.rs`.
+const GUARD: AuthGuard = AuthGuard {
+    private_tables: &["_credentials", "_changes", "_marks"],
+    users_columns: &["role", "deleted", "email", "disabled", "superuser"],
+    changes_table: "_changes",
+    marks_table: "_marks",
+    triggers: &[],
+    trigger_tables: &[],
+    trigger_columns: &[],
+};
+
+const PRIVATE_DDL: &str = r#"
+    CREATE TABLE "_credentials" ("user" TEXT NOT NULL, "value" TEXT NOT NULL) STRICT;
+    CREATE TABLE "_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
+    CREATE TABLE "_marks" ("seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL,
+        "user" TEXT NOT NULL, "at" INTEGER NOT NULL) STRICT;
+"#;
+
+const CORE: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "users": {
+            "fields": {
+                "name": { "type": "text", "required": true, "default": "" },
+                "role": { "type": "text", "required": true, "default": "member" },
+                "email": { "type": "text", "required": false },
+                "username": { "type": "text", "required": false },
+                "deleted": { "type": "bool", "required": true, "default": false },
+                "disabled": { "type": "bool", "required": true, "default": false },
+                "superuser": { "type": "bool", "required": true, "default": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": null, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+/// `notes/notes`: a small field, `owner`, and the json field `data` that holds the large values. `owner` is no reassign
+/// field: the core reassign runs before the main hook, so with it the hook would find no row to move.
+const NOTES: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "relation", "target": "users", "onDelete": "restrict", "required": false },
+                "data": { "type": "json", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { hooks, jobs, db, routes, newId } from 'ferrobase:server'\n";
+
+/// The hooks and the calls of the tests. The offboard hook takes the ids of the leaver's notes from an aggregate, as
+/// TinyCld's `offboardRules` does with no `find`, and changes them in one batch.
+const CODE: &str = "
+hooks.offboard(async (ctx) => {
+    const groups = await ctx.db.aggregate('notes/notes', {
+        where: { owner: { _eq: ctx.user.id } },
+        groupBy: ['id'],
+        measures: [{ fn: 'count', as: 'n' }],
+    })
+    const ids = groups.map((group) => group.group[0])
+    const set = ctx.options.case === 'owner' ? { owner: ctx.to.id } : { title: 'x' }
+    const result = await ctx.db.batch(ids.map((id) => ({ update: 'notes/notes', id, set })))
+    if (result !== undefined) throw new Error('db.batch gave a value')
+})
+// A throw of a route is the body `{ thrown }`, so that a test shows it.
+const answered = (run) => async (_request, ctx) => {
+    try {
+        return await run(ctx)
+    } catch (error) {
+        return Response.json({ thrown: `${error.name}: ${error.message}`, code: error.code })
+    }
+}
+routes.get('/records', answered(async (ctx) => {
+    const db = ctx.admin.db
+    const made = await db.create('notes/notes', { title: 'a' })
+    const changed = await db.update('notes/notes', made.id, { title: 'b' })
+    const batched = await db.batch([
+        { create: 'notes/notes', record: { title: 'c' } },
+        { update: 'notes/notes', id: made.id, set: { title: 'd' } },
+    ])
+    const inTx = await db.transaction(async (tx) => {
+        const made = await tx.create('notes/notes', { title: 'e' })
+        const changed = await tx.update('notes/notes', made.id, { title: 'f' })
+        const batched = await tx.batch([{ update: 'notes/notes', id: made.id, set: { title: 'g' } }])
+        return { made: [made.title, made._version], changed: [changed.title, changed._version, changed.id === made.id], batched: batched === undefined }
+    })
+    return Response.json({
+        made: [made.title, made._version, typeof made.id],
+        changed: [changed.title, changed._version, changed.id === made.id],
+        batched: batched === undefined,
+        inTx,
+    })
+}), { public: true })
+routes.get('/no-record', answered(async (ctx) => {
+    const db = ctx.admin.db
+    const id = newId()
+    const made = await db.create('notes/notes', { id, title: 'h' }, { record: false })
+    const changed = await db.update('notes/notes', id, { title: 'i' }, { record: false })
+    const inTx = await db.transaction(async (tx) => {
+        const id = newId()
+        const made = await tx.create('notes/notes', { id, title: 'j' }, { record: false })
+        const changed = await tx.update('notes/notes', id, { title: 'k' }, { record: false })
+        return [made === undefined, changed === undefined]
+    })
+    return Response.json({ made: made === undefined, changed: changed === undefined, inTx })
+}), { public: true })
+jobs.define('batched', async ({ payload }) => {
+    const result = await db.batch([
+        { create: 'notes/notes', record: { title: 'made' } },
+        { update: 'notes/notes', id: payload.id, set: { title: 'changed' } },
+    ])
+    return result === undefined ? 'undefined' : result
+})
+jobs.define('updated', async ({ payload }) => {
+    const record = await db.update('notes/notes', payload.id, { title: 'updated' })
+    return [record.id, record.title, record._version]
+})
+jobs.define('large', async ({ payload }) => {
+    await db.update('notes/notes', payload.id, { title: 'x' }, { record: false })
+    const made = await db.create('notes/notes', { title: 'y' })
+    return made.title
+})
+jobs.define('no-record', async ({ payload }) => {
+    const changed = await db.update('notes/notes', payload.id, { title: 'nr' }, payload.record ? undefined : { record: false })
+    const made = await db.create('notes/notes', { title: 'nr-made' }, { record: false })
+    return [changed === undefined ? 'undefined' : changed.title, made === undefined ? 'undefined' : made.title]
+})
+jobs.define('options', async ({ payload }) => {
+    const out = {}
+    const attempt = async (label, run) => {
+        try {
+            await run()
+            out[label] = 'worked'
+        } catch (error) {
+            out[label] = `${error.name}: ${error.message}`
+        }
+    }
+    const id = payload.id
+    await attempt('zero', () => db.update('notes/notes', id, { title: 'q' }, { record: 0 }))
+    await attempt('records', () => db.update('notes/notes', id, { title: 'q' }, { records: false }))
+    await attempt('createRecords', () => db.create('notes/notes', { title: 'q' }, { records: false }))
+    await attempt('batch', () => db.batch([{ update: 'notes/notes', id, set: { title: 'q' } }], { record: false }))
+    await attempt('delete', () => db.delete('notes/notes', id, { record: false }))
+    await attempt('transaction', () => db.transaction(async () => 1, { record: false }))
+    return out
+})
+";
+
+/// The job id of the tests: a ULID, as the id of each row of `_jobs` is.
+const JOB: &str = "01JKBATCHRECXRDS0000000000";
+
+/// The rows of bars B1 and B3, each with 1 MiB of json text.
+const ROWS: usize = 20;
+/// The least length of a large json text.
+const TEXT_BYTES: usize = 1024 * 1024;
+
+fn package() -> PackageName {
+    PackageName::parse("notes").unwrap()
+}
+
+fn schema() -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
+    schema.merge(Schema::from_compiled(&package(), NOTES).unwrap()).unwrap();
+    schema
+}
+
+fn users() -> CollectionName {
+    CollectionName::parse("users").unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect()
+}
+
+/// A json array of `item` repeated, of at least [`TEXT_BYTES`] bytes.
+fn large_json(item: &str) -> String {
+    let items = TEXT_BYTES.div_ceil(item.len() + 1);
+    let mut json = String::with_capacity(items * (item.len() + 1) + 2);
+    json.push('[');
+    for place in 0..items {
+        if place > 0 {
+            json.push(',');
+        }
+        json.push_str(item);
+    }
+    json.push(']');
+    json
+}
+
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+}
+
+/// The server of `CODE`: the users `leaver` and `heir`, at the default runtime memory (128 MiB for a hook) and 16 MiB
+/// for a call on a shared thread.
+fn server() -> Server {
+    // The cause of a failed offboard step is only in the writer's `offboard_failed` event.
+    events::start();
+    let timer = TestTimer::held();
+    let settings = PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: support::CALL_MEMORY,
+        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        ..PoolSettings::default()
+    };
+    let pool = Pool::start_with_timer(bundle(&format!("{PRELUDE}{CODE}")), Arc::new(schema()), settings, timer.clone())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    let dir = ferrobase_testlog::private_tempdir();
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer,
+        hook_limits: HookLimits { wall: Duration::from_secs(600), ..HookLimits::default() },
+        on_commit: Box::new(pool.after_listener()),
+        packages: Some(Arc::new(PackageAccess::single(package()))),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(PRIVATE_DDL))).unwrap().unwrap();
+    db.guard_auth(GUARD).unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    let leaver = row(&[("id", text(&test_id("leaver"))), ("name", text("Lee")), ("role", text("member"))]);
+    let heir = row(&[("id", text(&test_id("heir"))), ("name", text("Hal")), ("role", text("admin"))]);
+    let ops = vec![Op::Insert { collection: users(), row: leaver }, Op::Insert { collection: users(), row: heir }];
+    db.system_write(ops, |_| Ok(())).unwrap();
+    Server { _dir: dir, db, pool }
+}
+
+impl Server {
+    /// Adds the notes `ids` of the leaver; with `json`, raw SQL then writes it as the `data` of each, so that no parse
+    /// of the seed is in the test.
+    fn seed(&self, ids: &[String], json: Option<String>) {
+        let ops = ids
+            .iter()
+            .map(|id| Op::Insert { collection: notes(), row: row(&[("id", text(id)), ("owner", text(&test_id("leaver")))]) })
+            .collect();
+        self.db.system_write(ops, |_| Ok(())).unwrap();
+        let Some(json) = json else { return };
+        let ids = ids.to_vec();
+        self.db
+            .with_writer(move |conn| -> rusqlite::Result<()> {
+                for id in &ids {
+                    conn.execute("UPDATE notes_notes SET data = ?1 WHERE id = ?2", [json.as_str(), id.as_str()])?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A user delete of the leaver with the options `options`, and with the new owner `heir` when `to_heir`.
+    fn delete(&self, options: Json, to_heir: bool) -> Result<OffboardReport, WriteError> {
+        let session = self.pool.offboard_session().map_err(|_| WriteError::Busy)?;
+        let Json::Object(options) = options else { panic!("the options must be an object") };
+        let leaver =
+            OffboardUser { id: test_id("leaver").into(), name: "Lee".to_string(), email: None, username: None, role: "member".to_string() };
+        let to = to_heir.then(|| OffboardTarget { id: test_id("heir").into(), name: "Hal".to_string(), role: "admin".to_string() });
+        let parties = OffboardParties { leaver, to, actor: None, options, dry_run: false, self_delete: false };
+        let set = row(&[("role", text("")), ("deleted", Value::Bool(true))]);
+        let ops = vec![Op::Update { collection: users(), id: RowId::from(test_id("leaver")), set }];
+        let (_, report) = self.db.offboard_write(
+            move |_| Ok(parties),
+            OffboardPlan { session, rust: Vec::new() },
+            ops,
+            |_, report| Ok(report.clone()),
+        )?;
+        Ok(report)
+    }
+
+    /// The number of notes whose `column` is `value`.
+    fn count_where(&self, column: &'static str, value: &str) -> i64 {
+        let value = value.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                // The column name is one of the static names of the tests, never input.
+                let sql = match column {
+                    "title" => "SELECT count(*) FROM notes_notes WHERE title = ?1",
+                    _ => "SELECT count(*) FROM notes_notes WHERE owner = ?1",
+                };
+                conn.query_row(sql, [value], |row| row.get(0))
+            })
+            .unwrap()
+    }
+
+    /// The `answer` and `created` of each job key (`_writes` with the empty user), in the order of their commits.
+    fn job_keys(&self) -> Vec<(Option<String>, Option<String>)> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT answer, created FROM _writes WHERE user = '' ORDER BY seq, key")?;
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+            })
+            .unwrap()
+    }
+
+    /// The id of the one note whose title is `title`.
+    fn id_of(&self, title: &str) -> String {
+        let title = title.to_string();
+        self.db
+            .read_for_tests(move |conn| conn.query_row("SELECT id FROM notes_notes WHERE title = ?1", [title], |row| row.get(0)))
+            .unwrap()
+    }
+
+    /// One run of the job `name` with `payload` as a run of the job `JOB`, and its result.
+    fn run(&self, name: &str, payload: &Json) -> Result<String, CallError> {
+        let runtime = tokio_runtime();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (pool, job, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
+        ferrobase_log::spawn_on(runtime.handle(), async move {
+            let _ = sender.send(pool.run_job_for_tests(JOB, &job, &payload).await);
+        });
+        within_guard(&receiver, &format!("the end of a run of {name}"))
+    }
+
+    /// The body of the answer of the public route `GET path` as JSON; each other answer fails the test.
+    fn route(&self, path: &str) -> Json {
+        let matched = match self.pool.find_route("notes", "GET", path) {
+            ferrobase_js::RouteLookup::Found(found) => found,
+            other => panic!("GET {path} finds no route: {other:?}"),
+        };
+        let request = ferrobase_js::RouteRequest {
+            matched,
+            method: "GET".to_string(),
+            url: format!("https://app.test{path}"),
+            headers: Vec::new(),
+            caller: None,
+            client: None,
+            body: None,
+            request_id: "request-1".to_string(),
+            session_slot: None,
+        };
+        let limits = ferrobase_js::RouteLimits { call: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
+        let pool = self.pool.clone();
+        let answer = tokio_runtime().block_on(async move {
+            tokio::time::timeout(support::HANG_GUARD, pool.route(request, limits)).await.expect("an answer in HANG_GUARD")
+        });
+        match answer {
+            ferrobase_js::RouteResponse::Head { status: 200, body: ferrobase_js::RouteResponseBody::Bytes(bytes), .. } => {
+                serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("GET {path}: the body is not JSON: {error}"))
+            }
+            ferrobase_js::RouteResponse::Head { status, .. } => panic!("GET {path}: status {status} or a body that is not bytes"),
+            ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("GET {path}: {status} {code}: {message}"),
+        }
+    }
+}
+
+/// The causes of the failed offboard steps of `notes` so far: the message of a failed delete of bars B1 and B3.
+fn offboard_causes() -> Vec<String> {
+    events::with_field("event", "offboard_failed")
+        .into_iter()
+        .filter(|event| event.fields.get("package").is_some_and(|package| package == "notes"))
+        .filter_map(|event| event.fields.get("cause").cloned())
+        .collect()
+}
+
+/// The ids of the rows of bars B1 and B3.
+fn large_ids() -> Vec<String> {
+    (0..ROWS).map(|n| test_id(&format!("n{n}"))).collect()
+}
+
+fn json_of(result: Result<String, CallError>) -> Json {
+    let text = result.unwrap_or_else(|error| panic!("the run failed: {error:?}"));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("the result {text} is not JSON: {error}"))
+}
+
+/// Bar B1: in an offboard hook at the default runtime memory, a batch of 20 updates of a small field on 20 rows that
+/// each hold 1 MiB of json text passes. With a record of each update in the answer, it ran out of memory at 4.
+#[test]
+fn a_batch_of_20_updates_beside_large_json_passes_in_an_offboard_hook() {
+    let server = server();
+    server.seed(&large_ids(), Some(large_json(r#"{"a":1}"#)));
+    let report = server.delete(json!({ "case": "title" }), false);
+    assert!(report.is_ok(), "the delete commits: {report:?}; causes: {:?}", offboard_causes());
+    assert_eq!(server.count_where("title", "x"), i64::try_from(ROWS).unwrap(), "each row has the new title");
+}
+
+/// Bar B3: the same hook moves `owner` to the new owner, as `offboardRules` does; the delete with the new owner commits.
+#[test]
+fn a_batch_moves_the_owner_as_offboard_rules_does() {
+    let server = server();
+    server.seed(&large_ids(), Some(large_json(r#"{"a":1}"#)));
+    let report = server.delete(json!({ "case": "owner" }), true);
+    assert!(report.is_ok(), "the delete commits: {report:?}; causes: {:?}", offboard_causes());
+    assert_eq!(server.count_where("owner", &test_id("heir")), i64::try_from(ROWS).unwrap(), "each row has the heir");
+}
+
+/// `db.batch` gives `undefined` outside and inside a transaction; `create` and `update` give the record as before.
+#[test]
+fn batch_gives_undefined_and_create_gives_the_record() {
+    let server = server();
+    assert_eq!(
+        server.route("/records"),
+        json!({
+            "made": ["a", 1, "string"],
+            "changed": ["b", 2, true],
+            "batched": true,
+            "inTx": { "made": ["e", 1], "changed": ["f", 2, true], "batched": true },
+        })
+    );
+    assert_eq!(server.count_where("title", "c"), 1, "the create of the batch is stored");
+    assert_eq!(server.count_where("title", "d"), 1, "the update of the batch is stored");
+    assert_eq!(server.count_where("title", "g"), 1, "the batch of the transaction is stored");
+}
+
+/// The stored answer of a job key of a batch has no rows, and `_writes.created` still has the create of the batch (a
+/// run after a divergence finds the rows of the run there). A run again writes nothing new; an update key still stores
+/// and gives the record.
+#[test]
+fn the_stored_answer_of_a_job_batch_key_has_no_rows() {
+    let server = server();
+    let id = test_id("b1");
+    server.seed(std::slice::from_ref(&id), None);
+    assert_eq!(server.run("batched", &json!({ "id": id })), Ok("\"undefined\"".to_string()));
+    let made = server.id_of("made");
+    let keys = server.job_keys();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].0.as_deref(), Some("[]"), "the answer of the batch key has no rows");
+    let created: Json = serde_json::from_str(keys[0].1.as_deref().expect("the key keeps the creates")).unwrap();
+    assert_eq!(created, json!([["notes/notes", made]]));
+    let seq = server.db.seq().unwrap();
+    assert_eq!(server.run("batched", &json!({ "id": id })), Ok("\"undefined\"".to_string()), "a run again");
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+    assert_eq!(server.count_where("title", "made"), 1, "a run again makes no row");
+
+    let server = self::server();
+    server.seed(std::slice::from_ref(&id), None);
+    let first = json_of(server.run("updated", &json!({ "id": id })));
+    assert_eq!(first, json!([id, "updated", 2]));
+    let keys = server.job_keys();
+    let answer: Json = serde_json::from_str(keys[0].0.as_deref().expect("an update key stores its answer")).unwrap();
+    assert_eq!(answer[0]["title"], "updated", "the answer of an update key has its record: {answer}");
+    let seq = server.db.seq().unwrap();
+    assert_eq!(json_of(server.run("updated", &json!({ "id": id }))), first, "a run again gets the stored record");
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+}
+
+/// G121 test 1: in a job (16 MiB), an update with `{ record: false }` of a row that holds 1 MiB of `{}` objects, then a
+/// create, passes on the first run. With the record, its parse ran the call out of memory.
+#[test]
+fn a_job_update_with_no_record_beside_large_json_then_a_create_passes() {
+    let server = server();
+    let id = test_id("big");
+    server.seed(std::slice::from_ref(&id), Some(large_json("{}")));
+    assert_eq!(server.run("large", &json!({ "id": id })), Ok("\"y\"".to_string()));
+    assert_eq!(server.count_where("title", "x"), 1, "the update is stored");
+    assert_eq!(server.count_where("title", "y"), 1, "the create is stored");
+}
+
+/// `create` and `update` with `{ record: false }` give `undefined`, outside and inside a transaction; the rows are written.
+#[test]
+fn create_and_update_with_no_record_give_undefined() {
+    let server = server();
+    assert_eq!(server.route("/no-record"), json!({ "made": true, "changed": true, "inTx": [true, true] }));
+    assert_eq!(server.count_where("title", "i"), 1, "the update outside a transaction is stored");
+    assert_eq!(server.count_where("title", "k"), 1, "the update in the transaction is stored");
+}
+
+/// The stored answer of a job update with `{ record: false }` is `[]`; the key of a create with `{ record: false }` keeps
+/// the create in `_writes.created`.
+#[test]
+fn the_stored_answer_of_a_job_update_with_no_record_is_empty() {
+    let server = server();
+    let id = test_id("u1");
+    server.seed(std::slice::from_ref(&id), None);
+    assert_eq!(json_of(server.run("no-record", &json!({ "id": id, "record": false }))), json!(["undefined", "undefined"]));
+    let made = server.id_of("nr-made");
+    let keys = server.job_keys();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0].0.as_deref(), Some("[]"), "the answer of the update key");
+    assert_eq!(keys[1].0.as_deref(), Some("[]"), "the answer of the create key");
+    let created: Json = serde_json::from_str(keys[1].1.as_deref().expect("the create key keeps the create")).unwrap();
+    assert_eq!(created, json!([["notes/notes", made]]));
+}
+
+/// A run again of a key with `{ record: false }` gives no rows and writes nothing, also when the key stores the record
+/// of a first run that asked for it (`records` is not in the hash of the key).
+#[test]
+fn a_run_again_of_a_key_with_no_record_gives_no_rows() {
+    let server = server();
+    let id = test_id("r1");
+    server.seed(std::slice::from_ref(&id), None);
+    assert_eq!(json_of(server.run("no-record", &json!({ "id": id, "record": false }))), json!(["undefined", "undefined"]));
+    let seq = server.db.seq().unwrap();
+    assert_eq!(json_of(server.run("no-record", &json!({ "id": id, "record": false }))), json!(["undefined", "undefined"]));
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+    assert_eq!(server.count_where("title", "nr-made"), 1, "a run again makes no row");
+
+    let server = self::server();
+    server.seed(std::slice::from_ref(&id), None);
+    assert_eq!(json_of(server.run("no-record", &json!({ "id": id, "record": true }))), json!(["nr", "undefined"]));
+    let stored: Json = serde_json::from_str(server.job_keys()[0].0.as_deref().unwrap()).unwrap();
+    assert_eq!(stored[0]["title"], "nr", "the first run stored the record: {stored}");
+    let seq = server.db.seq().unwrap();
+    assert_eq!(json_of(server.run("no-record", &json!({ "id": id, "record": false }))), json!(["undefined", "undefined"]));
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+}
+
+/// The write options are checked: `record` takes a boolean, an unknown key is a `TypeError` that names the key and the
+/// options, and `record` on `batch`, `delete` and `db.transaction` (which give no record) is a `TypeError`. Nothing of
+/// a refused call is written.
+#[test]
+fn the_record_option_is_checked() {
+    let server = server();
+    let id = test_id("o1");
+    server.seed(std::slice::from_ref(&id), None);
+    let out = json_of(server.run("options", &json!({ "id": id })));
+    let message = |label: &str| out[label].as_str().unwrap_or_else(|| panic!("no result for {label}: {out}")).to_string();
+    for label in ["zero", "records", "createRecords", "batch", "delete", "transaction"] {
+        assert!(message(label).starts_with("TypeError: "), "{label}: {out}");
+    }
+    assert!(message("zero").contains("record must be true or false"), "{out}");
+    for label in ["records", "createRecords"] {
+        assert!(message(label).contains("records is not an option of a write"), "{label}: {out}");
+        assert!(message(label).contains("the options are key and record"), "{label}: {out}");
+    }
+    for label in ["batch", "delete", "transaction"] {
+        assert!(message(label).contains("record is not an option here"), "{label}: {out}");
+        assert!(message(label).contains("the options are key"), "{label}: {out}");
+    }
+    assert_eq!(server.count_where("title", "q"), 0, "a refused call writes nothing");
+    assert!(server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().is_some(), "the refused delete left the row");
+}

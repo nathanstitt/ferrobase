@@ -1653,13 +1653,42 @@ function typeError(name, message) {
     return new TypeErrorConstructor(`${name}: ${message}`)
 }
 
+// The options of a write: `key` for each write, and `record` only for a write that gives a record (create, update).
+const KEY_OPTION = ObjectFreeze(['key'])
+const RECORD_OPTIONS = ObjectFreeze(['key', 'record'])
+
+/** The names of `allowed` as text: `key`, or `key and record`. */
+function optionNames(allowed) {
+    let text = ''
+    for (let i = 0; i < allowed.length; i++) text = i === 0 ? allowed[i] : `${text} and ${allowed[i]}`
+    return text
+}
+
+/**
+ * Refuses each own key of the write options `options` that is not in `allowed`, with a `TypeError` that names it and
+ * the options (decision D4 of G121): a typo such as `records` must not be ignored, or the record comes back after all.
+ * `record` on a write that gives no record (delete, batch, a transaction) has its own text (ruling R18).
+ */
+function checkWriteOptions(name, options, allowed) {
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        let known = false
+        for (let j = 0; j < allowed.length; j++) if (allowed[j] === own[i]) known = true
+        if (known) continue
+        if (own[i] === 'record') throw typeError(name, `record is not an option here: it gives no record; the options are ${optionNames(allowed)}`)
+        throw typeError(name, `${StringSlice(StringConstructor(own[i]), 0, 64)} is not an option of a write; the options are ${optionNames(allowed)}`)
+    }
+}
+
 /**
  * The own key of a write of a job run, from the options of the write (`{ key }`), or null. A key outside a job run, a
- * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`.
+ * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`. An option
+ * that is not in `allowed` is a `TypeError` too (`checkWriteOptions`).
  */
-function writeKeyOption(name, view, options) {
+function writeKeyOption(name, view, options, allowed) {
     if (options === undefined) return null
     if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    checkWriteOptions(name, options, allowed)
     const key = options.key
     if (key === undefined) return null
     if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
@@ -1668,6 +1697,19 @@ function writeKeyOption(name, view, options) {
         throw typeError(name, 'the key must be 16 to 64 characters of A-Z, a-z, 0-9, "_" and "-"')
     }
     return key
+}
+
+/**
+ * Whether a create or an update gives its record (decision D1 of G121): true with no options and with no `record`;
+ * `{ record: false }` reads and gives none, so a write beside a large row does not parse that row into the call. A
+ * `record` that is not a boolean is a `TypeError` that names it. `writeKeyOption` checked the options object first.
+ */
+function recordOption(name, options) {
+    if (options === undefined) return true
+    const record = ownOption(name, options, 'record')
+    if (record === undefined) return true
+    if (typeof record !== 'boolean') throw typeError(name, 'record must be true or false')
+    return record
 }
 
 /** Appends `value` to the array `list` with no call of a replaceable method. */
@@ -2277,11 +2319,12 @@ function makeView(P, view, as, prefix, actor = null) {
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
         return askIn(P, message)
     }
-    // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
+    // `key` is the own key of a write of a job run, or null (`writeKeyOption`). With `records` false the answer has no
+    // record: Rust reads none, and a key of a job stores none.
     // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
-    const write = async (fn, ops, key) => {
+    const write = async (fn, ops, key, records) => {
         assignIds(view, ops, writeScope(view, key))
-        return (await request(fn, 'write', { ops, key })).written
+        return (await request(fn, 'write', { ops, key, records })).written
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
@@ -2308,25 +2351,31 @@ function makeView(P, view, as, prefix, actor = null) {
             checkScope(name('create'), view)
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
-            const key = writeKeyOption(name('create'), view, options)
-            return (await write('create', [{ create: collection, record: row }], key))[0]
+            const key = writeKeyOption(name('create'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('create'), options)
+            const written = await write('create', [{ create: collection, record: row }], key, records)
+            return records ? written[0] : undefined
         },
         async update(collection, target, set, options) {
             checkScope(name('update'), view)
             const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
-            return (await write('update', [op], writeKeyOption(name('update'), view, options)))[0]
+            const key = writeKeyOption(name('update'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('update'), options)
+            const written = await write('update', [op], key, records)
+            return records ? written[0] : undefined
         },
         async delete(collection, target, options) {
             checkScope(name('delete'), view)
             const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
-            await write('delete', [op], writeKeyOption(name('delete'), view, options))
+            await write('delete', [op], writeKeyOption(name('delete'), view, options, KEY_OPTION), false)
         },
+        // A batch reads and gives no record (G118): its rows can be many and large, and the caller has the ids.
         async batch(items, options) {
             checkScope(name('batch'), view)
             if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
             const ops = []
             for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
-            await write('batch', ops, writeKeyOption(name('batch'), view, options))
+            await write('batch', ops, writeKeyOption(name('batch'), view, options, KEY_OPTION), false)
         },
         async sql(strings, ...values) {
             if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
@@ -2430,7 +2479,7 @@ function transactionOf(P, view, caller, fullName, actor = null) {
     return async function (run, options) {
         if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
         checkScope(fullName, view)
-        const key = writeKeyOption(fullName, view, options)
+        const key = writeKeyOption(fullName, view, options, KEY_OPTION)
         // The transaction takes its order number as the first run did, also when its key holds an answer.
         const scope = writeScope(view, key)
         // The actor of `db.withActor` goes with the begin: the commit of the transaction records it.

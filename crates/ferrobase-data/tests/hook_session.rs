@@ -448,7 +448,7 @@ fn a_batch_of_500_inserts_passes_and_each_record_gets_a_new_record_limit() {
 fn a_nested_write_runs_its_hooks_one_level_deeper_with_the_outer_deadline() {
     let fx = open();
     let outer = script(|call, tx, session, _| {
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("au")] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("au")] }, session);
         let TxReply::Written(rows) = reply else { panic!("{reply:?}") };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["_version"], Value::Int(1));
@@ -480,10 +480,10 @@ fn a_nested_write_that_fails_is_undone_and_the_hook_can_go_on() {
     let outer = script(|call, tx, session, _| {
         // The second op is refused by the create rule: the first op of the nested write must not stay.
         let ops = vec![author("gone"), note("frozen", "frozen")];
-        let reply = tx.serve(TxRequest::Write { authority: as_alice(), ops }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: as_alice(), ops }, session);
         let TxReply::Failed(error) = reply else { panic!("{reply:?}") };
         assert_eq!(error.code, "rule_denied");
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("kept")] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("kept")] }, session);
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -504,8 +504,8 @@ fn a_nested_user_write_runs_its_guards_and_rules_in_the_transaction() {
     let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
     let sink = replies.clone();
     let outer = script(move |call, tx, session, _| {
-        let user = tx.serve(TxRequest::Write { authority: as_alice(), ops: vec![author("u1")] }, session);
-        let full = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("f1")] }, session);
+        let user = tx.serve(TxRequest::Write { records: true, authority: as_alice(), ops: vec![author("u1")] }, session);
+        let full = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("f1")] }, session);
         sink.lock().unwrap().extend([user, full]);
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -541,7 +541,8 @@ fn depth_9_fails_with_the_chain() {
     let writes_again = script(move |call, tx, session, _| {
         let n = made.fetch_add(1, Ordering::SeqCst);
         // The hook ignores the reply: a depth above the limit fails the transaction all the same.
-        let _ = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![note(&format!("d{n}"), "deep")] }, session);
+        let _ =
+            tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![note(&format!("d{n}"), "deep")] }, session);
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![writes_again]);
@@ -638,7 +639,7 @@ fn every_refused_outcome_of_a_hook_leaves_the_database_as_it_was() {
         (
             "a nested write, then a refusal",
             script(|_, tx, session, _| {
-                let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("nested")] }, session);
+                let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("nested")] }, session);
                 assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
                 Err(HookError::Rejected { reason: "late".into(), message: "no".into(), field: None })
             }),
@@ -894,7 +895,7 @@ fn a_nested_call_does_not_add_to_the_time_of_the_batch() {
     let outer = script(move |call, tx, session, _| {
         mover.advance_writer(ms(10));
         let id = format!("au{}", made.fetch_add(1, Ordering::SeqCst));
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author(&id)] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author(&id)] }, session);
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -1030,10 +1031,10 @@ fn after_a_nested_write_that_ended_the_transaction_a_later_write_of_the_hook_run
     let later: Arc<Mutex<Vec<TxReply>>> = Arc::default();
     let slot = later.clone();
     let hook = script(move |call, tx, session, _| {
-        let first = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("boom")] }, session);
+        let first = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("boom")] }, session);
         assert!(matches!(&first, TxReply::Failed(DbError { code: "storage", .. })), "{first:?}");
         let mut later = slot.lock().unwrap();
-        later.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("after")] }, session));
+        later.push(tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("after")] }, session));
         later.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into() }, session));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -1067,7 +1068,7 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
             expand: None,
         };
         let mut replies = sink.lock().unwrap();
-        replies.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-guard")] }, session));
+        replies.push(tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("by-guard")] }, session));
         replies.push(tx.serve(find(Authority::Full), session));
         replies.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("x").into() }, session));
         replies.push(tx.serve(find(Authority::User(ferrobase_data::test_user(test_id("mallory"), "admin"))), session));
@@ -1075,7 +1076,7 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
         Ok(HookReply::Done)
     });
     let outer = script(|call, tx, session, _| {
-        let reply = tx.serve(TxRequest::Write { authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -1118,7 +1119,7 @@ fn a_guard_aggregates_only_as_its_caller() {
         Ok(HookReply::Done)
     });
     let outer = script(|call, tx, session, _| {
-        let reply = tx.serve(TxRequest::Write { authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -1231,9 +1232,10 @@ fn stopped_nested_write(
         let delete = TxRequest::Write {
             authority: Authority::Full,
             ops: vec![Op::Delete { collection: name("authors"), id: test_id("ann").into() }],
+            records: true,
         };
         let stopped = tx.serve(delete, session);
-        let later = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("bob")] }, session);
+        let later = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("bob")] }, session);
         slot.lock().unwrap().extend([stopped, later]);
         end(call)
     });
