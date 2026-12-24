@@ -284,7 +284,12 @@ hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'lo
     let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;
-    assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
+    // The reason is the name of the limit that ended the hook: here the CPU limit of one record.
+    assert_eq!(
+        (stuck["ok"].clone(), stuck["error"]["code"].clone(), stuck["error"]["reason"].clone()),
+        (json!(false), json!("hook_timeout"), json!("record")),
+        "{stuck}"
+    );
     let fine = alice.write("w2", insert(&test_id("n2"), "fine", &test_id("alice"), false)).await;
     assert_eq!(fine["ok"], true, "{fine}");
 }

@@ -262,7 +262,11 @@ fn f1_a_hook_that_never_ends() {
         let built = start(settings()).await;
         let mut alice = connect(&built, "alice").await;
         let looped = write_that_loops(&built, &mut alice, "w1", "k1k1k1k1k1k1k1k1", one("n1", "loop"), "mark:loop", 1).await;
-        assert_eq!(looped["error"], json!({"code": "hook_timeout", "message": "the server could not do this write in time"}), "{looped}");
+        assert_eq!(
+            looped["error"],
+            json!({"code": "hook_timeout", "message": "the server could not do this write in time", "reason": "record"}),
+            "{looped}"
+        );
         let next = alice.write("w2", one("n2", "fine")).await;
         assert_eq!(next["ok"], true, "the writer serves the next write: {next}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of the first write was rolled back");

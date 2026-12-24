@@ -461,13 +461,14 @@ pub struct DbError {
 
 impl From<&WriteError> for DbError {
     /// For `hook_timeout`, `reason` is the limit that ended (`Limit::as_str`), so that server code can tell the
-    /// limit of `db.transaction` from a hook limit. A client does not get it (spec section 14.2).
+    /// limit of `db.transaction` from a hook limit. A client gets the same name in the `reason` of its write error.
     fn from(error: &WriteError) -> DbError {
-        let reason = match error {
-            WriteError::HookTimeout { limit } => Some(limit.as_str().to_string()),
-            _ => error.reason().map(str::to_string),
-        };
-        DbError { code: error.code(), message: error.to_string(), field: error.field().map(str::to_string), reason }
+        DbError {
+            code: error.code(),
+            message: error.to_string(),
+            field: error.field().map(str::to_string),
+            reason: error.reason().map(str::to_string),
+        }
     }
 }
 

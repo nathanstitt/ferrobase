@@ -396,7 +396,33 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         expect(writeFrames(at(0))).toHaveLength(1)
     })
 
-    for (const code of ['server_busy', 'hook_timeout']) {
+    it('hook_timeout rejects a direct write at once, with no second send', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_timeout' && error.reason === 'commit'
+        )
+        const [first] = writeFrames(at(0))
+        at(0).receive({
+            t: 'writeResult',
+            id: first?.id,
+            ok: false,
+            error: { code: 'hook_timeout', message: 'the server could not do this write in time', reason: 'commit' },
+        })
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+        await rejection
+        const later = connection.write(insert('n2'))
+        const [, second] = writeFrames(at(0))
+        expect(second?.key).not.toBe(first?.key)
+        at(0).receive({ t: 'writeResult', id: second?.id, ok: true, seq: 1 })
+        at(0).receive({ t: 'commit', seq: 1 })
+        await expect(later).resolves.toBeUndefined()
+    })
+
+    for (const code of ['server_busy']) {
         it(`a write refused with ${code} (not stored with its key) is sent again with the same key, and resolves`, async () => {
             const { connection, at } = openFake()
             at(0).fireOpen()

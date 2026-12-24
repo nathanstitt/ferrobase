@@ -646,7 +646,8 @@ impl ErrorBody {
     }
 
     /// The error that a client sees for a failed write: its code, its message (the fixed text of `server_error`,
-    /// `hook_timeout` and `server_busy`; the app's message for `rejected`), and its field and reason when it has them.
+    /// `hook_timeout` and `server_busy`; the app's message for `rejected`), and its field and reason when it has them
+    /// (the reason of `hook_timeout` is the name of the limit).
     #[must_use]
     pub fn of(error: &WriteError) -> ErrorBody {
         ErrorBody {

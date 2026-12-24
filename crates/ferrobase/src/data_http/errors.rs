@@ -414,6 +414,8 @@ mod tests {
         let rejected =
             of_write(&WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, "api-1");
         assert_eq!((rejected.field.as_deref(), rejected.reason.as_deref()), (Some("title"), Some("guard_no")));
+        let late = of_write(&WriteError::HookTimeout { limit: ferrobase_data::Limit::Commit }, "api-1");
+        assert_eq!((late.status, late.code.as_str(), late.reason.as_deref()), (503, "hook_timeout", Some("commit")));
         assert!(!of_write(&WriteError::Storage("/secret/path".into()), "api-1").message.contains("secret"), "a fixed message");
         assert_eq!(of_write(&WriteError::Busy, "api-1").retry_after, Some(1));
     }

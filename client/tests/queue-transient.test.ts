@@ -106,7 +106,31 @@ describe('a transient refusal of a queued write', () => {
         })
     })
 
-    it.each(['storage', 'hook_timeout', 'server_busy'])('%s keeps the entry and sends it again with the same key', async (code) => {
+    it('hook_timeout refuses a queued write (the hook limit counts CPU time, so a repeat gives the same answer)', async () => {
+        const { queue, socket, write, frame } = await oneOnTheWire()
+        const seen: string[] = []
+        queue.onRefused((refused) => seen.push(`${refused.code}/${refused.reason}`))
+        socket.receive({
+            t: 'writeResult',
+            id: frame.id,
+            ok: false,
+            error: { code: 'hook_timeout', message: 'the server could not do this write in time', reason: 'record' },
+        })
+        // Past the first transient wait (1 s): a transient answer would have sent the write again by now.
+        vi.advanceTimersByTime(1000)
+        expect(framesOf(socket, write.key)).toHaveLength(1)
+        await expect(write.answered).rejects.toMatchObject({ code: 'hook_timeout', reason: 'record' })
+        const refused = (await queue.refused()).map((each) => ({ key: each.key, code: each.code, reason: each.reason }))
+        vi.advanceTimersByTime(60_000)
+        expect({ refused, seen, entries: queue.status().entries, frames: framesOf(socket, write.key).length }).toEqual({
+            refused: [{ key: write.key, code: 'hook_timeout', reason: 'record' }],
+            seen: ['hook_timeout/record'],
+            entries: 0,
+            frames: 1,
+        })
+    })
+
+    it.each(['storage', 'server_busy'])('%s keeps the entry and sends it again with the same key', async (code) => {
         const { queue, socket, write, frame, faults } = await oneOnTheWire()
         refuse(socket, frame, code)
         expect(queue.status().entries).toBe(1)

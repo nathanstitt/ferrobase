@@ -1115,11 +1115,13 @@ impl WriteError {
         }
     }
 
-    /// The app's code of a rejection (`rejected`, and a stored `rejected`), and the package's code of `offboard_refused`.
+    /// The app's code of a rejection (`rejected`, and a stored `rejected`), the package's code of `offboard_refused`, and
+    /// the name of the limit of `hook_timeout` (`Limit::as_str`, the names of the `error` event).
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
             WriteError::Rejected { reason, .. } => Some(reason),
+            WriteError::HookTimeout { limit } => Some(limit.as_str()),
             WriteError::Offboard { refusal: Some((code, _)), .. } => Some(code),
             WriteError::Stored { reason, .. } => reason.as_deref(),
             _ => None,

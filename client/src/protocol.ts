@@ -369,10 +369,12 @@ export type ServerMessage =
  * again until it gets an answer that it can keep (`TRANSIENT_CODES`).
  * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
  * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
- * `hook_timeout`: a hook of the write ran past its limit. The server does not keep it with the write key: the client
- * sends the write again with its key, as for `server_busy`. `server_error`: server code failed (a throw, the memory
- * limit); the message is fixed text. The server does not keep it either, but the client does not send the write again
- * (a hook that throws throws again): the app gets the error.
+ * `hook_timeout`: a hook of the write ran past its limit; `reason` is the name of that limit (`record`, `commit`,
+ * `transaction`, `guard`, `hook_wall`, ...). The server does not keep it with the write key, but the client does not
+ * send the write again: the hook limits count CPU time, so the same write runs past the same limit again. The app gets
+ * the error at once, and a write of the offline queue goes to the refused list. `server_error`: server code failed (a
+ * throw, the memory limit); the message is fixed text. The server does not keep it either, and the client does not send
+ * the write again (a hook that throws throws again): the app gets the error.
  * `invalid_search` (protocol 6): the server refuses the `search` of a `sub`: the collection has no search index; the sub
  * has `keys`, `expand` or `until`, or lacks `orderBy` or `limit`; the text is longer than 256 bytes, has a NUL or more
  * than 16 pieces; a name of `fields` or `snippets` is not a field of the index or is there two times; `fields` is

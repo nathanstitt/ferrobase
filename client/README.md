@@ -64,7 +64,7 @@ export default extendUsers({
 A failed write, and a failed subscription, give a `FerrobaseError`:
 
 - `code`: the error code. The codes that server code can cause are `rejected` (a hook refused the write with `reject`), `server_error` (a hook threw, ran out of memory, or the server could not do the write; the message has no detail), `hook_timeout` and `server_busy`. Server code also throws `limit_exceeded` (a call has too many timers, fetches or body streams open); a route turns it into a 500, and it never reaches a client of the sync connection.
-- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`.
+- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`. For `hook_timeout` it is the name of the limit that the hook passed (`record`, `commit`, `transaction`, `guard`, `hook_wall`, ...).
 - `field`: the name of the field at fault, when one field is. A form can put the error on that field. `invalid_row` and a unique index (`conflict`) also set it when one field is at fault.
 
 ```ts
@@ -77,7 +77,7 @@ try {
 }
 ```
 
-The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+The client sends a write again, with its key, after `server_busy`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error`, `hook_timeout` or `rejected`: the same write would give the same answer. The hook limits count CPU time, so a write that passed a limit passes it again.
 
 ## Server functions: `call()`
 

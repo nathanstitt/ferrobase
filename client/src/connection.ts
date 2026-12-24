@@ -615,8 +615,9 @@ const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
 // The refusals of a write that the server does not keep with the write key, and that load can clear (spec section 14.2
 // of the JS runtime): the write goes again with its key after a wait that doubles each time, BUSY_RETRY_ATTEMPTS times
 // at most in a row. `rate_limited` goes again with no such bound. `server_error` is not sent again: a hook that throws
-// throws again, and retries would only delay the app's error.
-const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout'])
+// throws again, and retries would only delay the app's error. `hook_timeout` is not sent again either: the hook limits
+// count CPU time, so the same write runs past the same limit again.
+const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy'])
 
 // The refusal of a write by a server in read-only mode (Ferrobase plan 9-1, ruling 14): the server did not run the write
 // and did not keep the refusal with the key. The write stays in the queue, with the later writes behind it, and goes out
