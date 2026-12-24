@@ -283,9 +283,10 @@ async fn a_partial_refusal_answers_the_refused_addresses() {
     ];
     let sink = SmtpSink::start(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }).await.unwrap();
     let scene = scene(&smtp_settings(sink.port()));
-    let request = many(&["r550@b.example", "ok@b.example"], &[], &["r450@b.example"]);
+    // The first address is in another case than the sink's: the answer holds the request's own text.
+    let request = many(&["R550@B.example", "ok@b.example"], &[], &["r450@b.example"]);
     let sent = send(&scene, request).await;
-    let refused = vec!["r550@b.example".to_owned(), "r450@b.example".to_owned()];
+    let refused = vec!["R550@B.example".to_owned(), "r450@b.example".to_owned()];
     assert_eq!(sent, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 3, refused }));
     assert!(!format!("{sent:?}").contains('@'), "{sent:?}");
     assert_eq!(sink.messages().len(), 1);
@@ -304,11 +305,17 @@ async fn a_partial_refusal_answers_the_refused_addresses() {
 /// with a rate of 1 the next send is `rate_limited`.
 #[tokio::test]
 async fn the_service_codes_follow_where_the_send_stood() {
+    // The port of a sink that is gone. A connect can still reach the old backlog and get a reset, and a parallel test can
+    // take the port as the local port of a socket that does not listen: each is `Network`, so `mail_deferred`. Only a
+    // listener of another test on this port would change the answer, which the large range of free ports makes unlikely.
     let gone = SmtpSink::start(SinkOptions::default()).await.unwrap();
     let gone_port = gone.port();
     drop(gone);
     let cases = [
         (Some(SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
+        (Some(SinkOptions { data_reply: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
+        (Some(SinkOptions { data_reply: Some(554), ..SinkOptions::default() }), "mail_refused", "554"),
+        (Some(SinkOptions { data_reply: Some(250), ..SinkOptions::default() }), "mail_deferred", "cannot be reached"),
         (Some(SinkOptions { refuse_data: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
         (Some(SinkOptions { refuse_data: Some(554), ..SinkOptions::default() }), "mail_refused", "554"),
         (Some(SinkOptions { close_after_dot: true, ..SinkOptions::default() }), "mail_failed", "the mail may be sent"),

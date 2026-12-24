@@ -251,18 +251,14 @@ async fn a_secret_change_reaches_the_next_send() {
 /// with `invalid_request` and adds no line.
 #[test]
 fn a_route_sends_a_mail() {
-    let app = example_copy();
-    let routes = "import { mail, routes } from 'ferrobase:server'\n\
+    let app = app_with_routes(
+        "import { mail, routes } from 'ferrobase:server'\n\
         routes.post('/mail/send', async () => Response.json({ sent: await mail.send({ to: 'ann@b.example', subject: 'Hi', text: 'Hello' }) }), { public: true })\n\
         routes.post('/mail/reset', async () => {\n\
             try { await mail.send({ to: 'ann@b.example', template: 'reset', data: { link: 'https://evil.example/x' } }); return Response.json({ sent: true }) }\n\
             catch (error) { return Response.json({ code: error.code }) }\n\
-        }, { public: true })\n";
-    std::fs::write(app.path().join("packages/notes/server/mail_route.ts"), routes).unwrap();
-    let index = app.path().join("packages/notes/server/index.ts");
-    let mut text = std::fs::read_to_string(&index).unwrap();
-    text.push_str("\nimport './mail_route'\n");
-    std::fs::write(index, text).unwrap();
+        }, { public: true })\n",
+    );
     let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_command(app.path(), data.path()));
 

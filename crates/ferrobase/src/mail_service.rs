@@ -451,13 +451,13 @@ async fn dispatch(
 }
 
 /// The address texts of the request at the envelope indexes `refused` (ruling C22), in request order. An index with no
-/// address is a bug: it is refused (ruling C29), and no address is invented.
+/// address is a bug, and no address is invented. It comes after the server took the mail for the other recipients, so
+/// the outcome is not "certainly not sent": `mail_failed` (ruling R12), with one `warn` line.
 fn refused_addresses(addresses: &[String], refused: &[usize]) -> Result<Vec<String>, AppMailRefusal> {
-    refused
-        .iter()
-        .map(|index| addresses.get(*index).cloned())
-        .collect::<Option<Vec<String>>>()
-        .ok_or_else(|| deferred_mail("refused", "the SMTP sender named a refused recipient that the mail does not have"))
+    refused.iter().map(|index| addresses.get(*index).cloned()).collect::<Option<Vec<String>>>().ok_or_else(|| {
+        tracing::warn!(kind = "app", code = "refused", "a mail of server code was not sent");
+        refusal("mail_failed", "the SMTP sender named a refused recipient that the mail does not have")
+    })
 }
 
 /// One mail of server code, after the limits and the rate. The order: the addresses, the content, the build and the
@@ -602,7 +602,7 @@ pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_mail, unbuilt};
+    use super::{deferred_mail, refused_addresses, unbuilt};
 
     /// Each failure that is no SMTP error is `mail_deferred` (ruling C29) and one warn line with the kind and a reason,
     /// and no value.
@@ -618,5 +618,21 @@ mod tests {
             assert_eq!(event.level, tracing::Level::WARN);
             assert_eq!((event.field("kind"), event.field("code")), (Some("app"), Some(code)), "{:?}", event.fields);
         }
+    }
+
+    /// A refused index with no address is a bug after the server took the mail for the other recipients: the outcome
+    /// is not "certainly not sent", so it is `mail_failed`, with one warn line and no address.
+    #[test]
+    fn a_refused_index_with_no_address_is_mail_failed() {
+        let log = ferrobase_testlog::Capturing::start();
+        let addresses = vec!["ann@b.example".to_owned()];
+        assert_eq!(refused_addresses(&addresses, &[0]), Ok(addresses.clone()));
+        let refusal = refused_addresses(&addresses, &[0, 1]).expect_err("index 1 has no address");
+        assert_eq!(refusal.code, "mail_failed");
+        assert!(!refusal.message.contains('@'), "{}", refusal.message);
+        let events = log.all();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!((events[0].level, events[0].field("code")), (tracing::Level::WARN, Some("refused")));
+        assert!(!format!("{:?}", events[0].fields).contains('@'), "{:?}", events[0].fields);
     }
 }
