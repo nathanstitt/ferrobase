@@ -19,8 +19,8 @@
 //! it is logged in one `warn` line, with each word that holds `@` replaced by `<address>` (see `logged_reply`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lettre::address::Envelope;
@@ -415,15 +415,20 @@ impl Drop for SmtpSender {
 }
 
 async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
-    // The deadline and the cut read the flag when they fire: after the dot the server may have the mail.
-    let expired = || if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { SendError::Timeout };
-    let deadline =
-        async { tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message, &dot)).await.unwrap_or_else(|_| Err(expired())) };
+    // The deadline and the cut read the known outcome first: a server that stalls on `QUIT` cannot change it. Else they
+    // read the flag: after the dot the server may have the mail.
+    let known = Known::new();
+    let expired = || {
+        known.get().cloned().unwrap_or_else(|| Err(if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { SendError::Timeout }))
+    };
+    let deadline = async {
+        tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message, &dot, &known)).await.unwrap_or_else(|_| expired())
+    };
     #[cfg(feature = "test-support")]
     let outcome = match &inner.cut {
         Some(cut) => tokio::select! {
             outcome = deadline => outcome,
-            () = cut.notified() => Err(expired()),
+            () = cut.notified() => expired(),
         },
         None => deadline.await,
     };
@@ -435,7 +440,7 @@ async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message, dot: Arc<A
 }
 
 impl Inner {
-    async fn deliver(&self, lane: Lane, message: lettre::Message, dot: &AtomicBool) -> Result<Delivered, SendError> {
+    async fn deliver(&self, lane: Lane, message: lettre::Message, dot: &AtomicBool, known: &Known) -> Result<Delivered, SendError> {
         let waiting = Waiting::enter(&self.waiting);
         let _app = match lane {
             Lane::App => Some(self.app.clone().acquire_owned().await.map_err(|_| SendError::Closed)?),
@@ -447,7 +452,7 @@ impl Inner {
         // The connection lives in this future: a send that ends, or is cut or dropped, drops it, so the socket is gone
         // before the permit is, and no connection is reused.
         let mut connection = connector.open().await?;
-        send_on(&mut connection, lane, &message, dot, self.config.security).await
+        send_on(&mut connection, lane, &message, dot, known).await
     }
 
     /// The connector of the current password: read once for each generation.
@@ -503,20 +508,28 @@ impl Inner {
 struct Connector {
     host: String,
     port: u16,
-    security: Security,
+    tls: ConnectTls,
     timeout: Duration,
     hello: ClientId,
-    /// `None` for `Security::None`.
-    tls: Option<TlsParameters>,
     /// `None`: no `AUTH`.
     credentials: Option<SmtpCredentials>,
+}
+
+/// The TLS of a connection: each kind of `Security` with the parameters that it needs.
+enum ConnectTls {
+    None,
+    /// TLS from the first byte (`Security::Tls`).
+    Wrapper(TlsParameters),
+    /// `STARTTLS` after the first `EHLO` (`Security::StartTls`).
+    StartTls(TlsParameters),
 }
 
 impl Connector {
     fn new(config: &SmtpConfig, password: Option<&str>) -> Result<Connector, SendError> {
         let tls = match config.security {
-            Security::StartTls | Security::Tls => Some(tls_parameters(config)?),
-            Security::None => None,
+            Security::Tls => ConnectTls::Wrapper(tls_parameters(config)?),
+            Security::StartTls => ConnectTls::StartTls(tls_parameters(config)?),
+            Security::None => ConnectTls::None,
         };
         let credentials = match (&config.username, password) {
             (Some(username), Some(password)) => Some(SmtpCredentials::new(username.clone(), password.to_owned())),
@@ -525,10 +538,9 @@ impl Connector {
         Ok(Connector {
             host: config.host.clone(),
             port: config.port,
-            security: config.security,
+            tls,
             timeout: config.timeout,
             hello: client_id(&config.hello),
-            tls,
             credentials,
         })
     }
@@ -537,20 +549,19 @@ impl Connector {
     /// `Security::StartTls` (required: a server that does not offer it is a `Tls` error), then `AUTH` when a password is
     /// set. The `timeout` of `lettre` bounds only the TCP connect.
     async fn open(&self) -> Result<AsyncSmtpConnection, SendError> {
-        let fault = |error: lettre::transport::smtp::Error| map_error(&error, self.security);
-        let wrapper = match self.security {
-            Security::Tls => self.tls.clone(),
-            Security::StartTls | Security::None => None,
+        let wrapper = match &self.tls {
+            ConnectTls::Wrapper(tls) => Some(tls.clone()),
+            ConnectTls::StartTls(_) | ConnectTls::None => None,
         };
         let mut connection =
             AsyncSmtpConnection::connect_tokio1((self.host.as_str(), self.port), Some(self.timeout), &self.hello, wrapper, None)
                 .await
-                .map_err(fault)?;
-        if let (Security::StartTls, Some(tls)) = (self.security, &self.tls) {
-            connection.starttls(tls.clone(), &self.hello).await.map_err(fault)?;
+                .map_err(|error| map_error(&error))?;
+        if let ConnectTls::StartTls(tls) = &self.tls {
+            connection.starttls(tls.clone(), &self.hello).await.map_err(|error| map_error(&error))?;
         }
         if let Some(credentials) = &self.credentials {
-            connection.auth(DEFAULT_MECHANISMS, credentials).await.map_err(fault)?;
+            connection.auth(DEFAULT_MECHANISMS, credentials).await.map_err(|error| auth_error(&error))?;
         }
         Ok(connection)
     }
@@ -610,13 +621,30 @@ fn mail_parameters(info: &ServerInfo, envelope: &Envelope, body: &[u8]) -> Resul
     Ok(parameters)
 }
 
-/// Ends a send that failed on `error`: after a 4xx or 5xx reply the connection is in step, so it ends with `QUIT` (as
-/// `lettre`'s `abort`); after an error with no reply it is dropped by the caller with no `QUIT`.
-async fn failed(connection: &mut AsyncSmtpConnection, error: &lettre::transport::smtp::Error, security: Security) -> SendError {
+/// The outcome of a send once it is known, before `QUIT`: the deadline and the cut of `run` give it in place of their
+/// own error, so a server that never answers `QUIT` cannot change it.
+type Known = OnceLock<Result<Delivered, SendError>>;
+
+/// Records `outcome` in `known`, then ends the connection with `QUIT` (`lettre`'s `abort` waits for the reply).
+async fn quit(connection: &mut AsyncSmtpConnection, known: &Known, outcome: Result<Delivered, SendError>) -> Result<Delivered, SendError> {
+    // Each send records one outcome: the slot is empty here, so the set cannot fail.
+    let _ = known.set(outcome.clone());
+    connection.abort().await;
+    outcome
+}
+
+/// Ends a send that failed on `error`: after a 4xx or 5xx reply the connection is in step, so it ends with `QUIT`;
+/// after an error with no reply it is dropped by the caller with no `QUIT`.
+async fn failed(
+    connection: &mut AsyncSmtpConnection,
+    known: &Known,
+    error: &lettre::transport::smtp::Error,
+) -> Result<Delivered, SendError> {
+    let fault = Err(map_error(error));
     if reply_code(error).is_some() {
-        connection.abort().await;
+        return quit(connection, known, fault).await;
     }
-    map_error(error, security)
+    fault
 }
 
 /// Sends `message` on an open connection: `MAIL`, one `RCPT` for each envelope address, and `DATA` and the message when
@@ -628,14 +656,14 @@ async fn send_on(
     lane: Lane,
     message: &lettre::Message,
     dot: &AtomicBool,
-    security: Security,
+    known: &Known,
 ) -> Result<Delivered, SendError> {
     let envelope = message.envelope();
     // The same copy of the message that `lettre`'s `send` makes.
     let body = message.formatted();
     let parameters = mail_parameters(connection.server_info(), envelope, &body)?;
     if let Err(error) = connection.command(Mail::new(envelope.from().cloned(), parameters)).await {
-        return Err(failed(connection, &error, security).await);
+        return failed(connection, known, &error).await;
     }
 
     let mut refused = Vec::new();
@@ -644,7 +672,7 @@ async fn send_on(
     for (index, address) in envelope.to().iter().enumerate() {
         let Err(error) = connection.command(Rcpt::new(address.clone(), vec![])).await else { continue };
         let Some(code) = reply_code(&error) else {
-            return Err(failed(connection, &error, security).await);
+            return failed(connection, known, &error).await;
         };
         refused.push(index);
         if error.is_permanent() {
@@ -657,13 +685,13 @@ async fn send_on(
         tracing::warn!(kind = lane_kind(lane), index, smtp_code = code, reply, "the SMTP server refused a recipient");
     }
     if refused.len() == envelope.to().len() {
-        connection.abort().await;
-        return Err(match (last_permanent, last_transient) {
+        let fault = match (last_permanent, last_transient) {
             (Some(code), _) => SendError::Refused { code },
             (None, Some(code)) => SendError::Deferred { code },
             // An envelope always has a recipient, so this is never reached; nothing was sent.
             (None, None) => SendError::Network,
-        });
+        };
+        return quit(connection, known, Err(fault)).await;
     }
 
     match connection.command(Data).await {
@@ -671,18 +699,17 @@ async fn send_on(
         // A positive reply of another class is the reply to another command: the connection is out of step, so it is
         // dropped with no `QUIT`. No byte of the message was sent.
         Ok(_) => return Err(SendError::Network),
-        Err(error) => return Err(failed(connection, &error, security).await),
+        Err(error) => return failed(connection, known, &error).await,
     }
     let unconfirmed = |fallback: SendError| if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { fallback };
     match connection.message_iter(DotWatch { body: Some(&body), sent: dot }).await {
         Ok(response) if response.code().severity == Severity::PositiveCompletion => {
             let code = positive_code(&response).ok_or(SendError::Unconfirmed)?;
-            connection.abort().await;
-            Ok(Delivered { code, refused })
+            quit(connection, known, Ok(Delivered { code, refused })).await
         }
         Ok(_) => Err(unconfirmed(SendError::Network)),
-        Err(error) if reply_code(&error).is_some() => Err(failed(connection, &error, security).await),
-        Err(error) => Err(unconfirmed(map_error(&error, security))),
+        Err(error) if reply_code(&error).is_some() => failed(connection, known, &error).await,
+        Err(error) => Err(unconfirmed(map_error(&error))),
     }
 }
 
@@ -717,14 +744,23 @@ fn tls_parameters(config: &SmtpConfig) -> Result<TlsParameters, SendError> {
     builder.build_rustls().map_err(|_| SendError::Tls)
 }
 
-/// The kind and the SMTP code of a `lettre` error, and nothing of its text.
-fn map_error(error: &lettre::transport::smtp::Error, security: Security) -> SendError {
+/// The reply to `AUTH`: 535 is the server refusing the user name or the password; the rest follows `map_error`.
+fn auth_error(error: &lettre::transport::smtp::Error) -> SendError {
+    match map_error(error) {
+        SendError::Refused { code: 535 } => SendError::Credentials,
+        other => other,
+    }
+}
+
+/// The kind and the SMTP code of a `lettre` error, and nothing of its text. A 535 is `Refused` here like any 5xx: only
+/// the reply to `AUTH` is a credentials fault (`auth_error`). The two client faults come only from the `STARTTLS` and
+/// `AUTH` steps of `Connector::open`.
+fn map_error(error: &lettre::transport::smtp::Error) -> SendError {
     let code = || error.status().and_then(|code| code.to_string().parse::<u16>().ok());
     if error.is_permanent()
         && let Some(code) = code()
     {
-        // 535: the server refused the user name or the password.
-        return if code == 535 { SendError::Credentials } else { SendError::Refused { code } };
+        return SendError::Refused { code };
     }
     if error.is_transient()
         && let Some(code) = code()
@@ -739,9 +775,9 @@ fn map_error(error: &lettre::transport::smtp::Error, security: Security) -> Send
     }
     if error.is_client() {
         return match client_fault(error) {
-            ClientFault::StartTlsNotOffered if security == Security::StartTls => SendError::Tls,
+            ClientFault::StartTlsNotOffered => SendError::Tls,
             ClientFault::NoAuthMechanism => SendError::Credentials,
-            _ => SendError::Network,
+            ClientFault::Other => SendError::Network,
         };
     }
     SendError::Network

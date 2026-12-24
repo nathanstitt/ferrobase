@@ -40,6 +40,10 @@ pub struct SinkOptions {
     pub silent: bool,
     /// After the line `.` of the data the sink closes the socket with no reply, and takes no message.
     pub close_after_dot: bool,
+    /// The reply code to the `DATA` command itself, in place of 354; the data is then not read.
+    pub data_reply: Option<u16>,
+    /// `QUIT` gets no reply: the sink reads and drops the input until the client closes.
+    pub stall_quit: bool,
 }
 
 /// The refusal of one `RCPT TO` address: the reply is `"{code} {text}"`.
@@ -113,6 +117,8 @@ struct Shared {
     most: watch::Sender<usize>,
     /// The count of sessions that ended.
     ended: watch::Sender<usize>,
+    /// The count of `QUIT` commands of all sessions.
+    quits: watch::Sender<usize>,
     /// The count of sessions that waited at the gate (with a whole message read).
     held: watch::Sender<usize>,
     gate: watch::Sender<Gate>,
@@ -208,6 +214,7 @@ impl SmtpSink {
             open: Mutex::new(0),
             most: watch::channel(0).0,
             ended: watch::channel(0).0,
+            quits: watch::channel(0).0,
             held: watch::channel(0).0,
             gate: watch::channel(Gate::default()).0,
             auth: Mutex::new(None),
@@ -270,6 +277,11 @@ impl SmtpSink {
     /// Ends when `count` sessions have sat at the gate, each with a whole message read.
     pub async fn held_reach(&self, count: usize) {
         let _ = self.shared.held.subscribe().wait_for(|held| *held >= count).await;
+    }
+
+    /// Ends when the sink has had `count` `QUIT` commands.
+    pub async fn quits_reach(&self, count: usize) {
+        let _ = self.shared.quits.subscribe().wait_for(|quits| *quits >= count).await;
     }
 
     /// Ends when `count` sessions have ended (the client closed the socket).
@@ -483,6 +495,12 @@ impl Session {
             "NOOP" => self.say("250 ok").await?,
             "QUIT" => {
                 self.shared.event(SinkEvent::Quit);
+                self.shared.quits.send_modify(|quits| *quits += 1);
+                if self.shared.options.stall_quit {
+                    // No reply: the input is read and dropped until the client closes.
+                    tokio::io::copy(&mut self.reader, &mut tokio::io::sink()).await?;
+                    return Ok(Next::End);
+                }
                 self.say("221 bye").await?;
                 return Ok(Next::End);
             }
@@ -633,6 +651,10 @@ impl Session {
             return self.say("503 bad sequence").await;
         };
         self.shared.event(SinkEvent::Data);
+        if let Some(code) = self.shared.options.data_reply {
+            self.reset_transaction();
+            return self.say(&format!("{code} the data reply")).await;
+        }
         self.say("354 end with a dot").await?;
         let Some(data) = self.read_data().await? else {
             return Err(io::Error::other("message too long"));

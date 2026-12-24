@@ -298,6 +298,28 @@ async fn k6_set_auth_turns_the_advert_on() {
     assert!(after.iter().any(|line| line.contains("AUTH PLAIN LOGIN")), "{after:?}");
 }
 
+/// The knobs of fix round 1: `data_reply` answers the `DATA` command itself, `stall_quit` never answers `QUIT`.
+#[tokio::test]
+async fn k_data_reply_and_stall_quit() {
+    let options = SinkOptions { data_reply: Some(451), stall_quit: true, ..SinkOptions::default() };
+    let sink = SmtpSink::start(options).await.expect("sink");
+    let (mut raw, _) = Raw::greeted(sink.port()).await;
+    raw.say("MAIL FROM:<a@b.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("RCPT TO:<c@d.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("DATA\r\n").await;
+    assert_eq!(raw.line().await, "451 the data reply");
+    raw.say("QUIT\r\n").await;
+    guarded("the QUIT", sink.quits_reach(1)).await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    raw.reader.get_mut().shutdown().await.expect("shutdown");
+    let mut rest = Vec::new();
+    guarded("the end of the session", raw.reader.read_to_end(&mut rest)).await.expect("read");
+    assert!(rest.is_empty(), "QUIT got a reply: {rest:?}");
+    assert!(sink.messages().is_empty());
+}
+
 #[tokio::test]
 async fn k7_a_line_over_the_limit_ends_the_session() {
     let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");

@@ -681,7 +681,10 @@ async fn the_auth_lane_with_one_refused_rcpt_is_refused() {
 /// `Unconfirmed`.
 #[tokio::test]
 async fn the_code_follows_where_the_send_stood() {
-    // Connect: the port of a sink that is gone.
+    // Connect: the port of a sink that is gone. The drop aborts the listener task, which the runtime drops later, so
+    // the connect can reach the old backlog first and get a reset: that is `Network` too. A parallel test can bind the
+    // port (an outgoing socket gets it as its local port): no listener, so still `Network`. Only a listener of another
+    // test on this port would change the answer; the OS gives free ports from a large range, so that is very unlikely.
     let gone = SmtpSink::start(SinkOptions::default()).await.unwrap();
     let port = gone.port();
     drop(gone);
@@ -734,4 +737,52 @@ async fn a_cut_before_the_dot_is_a_timeout() {
     guarded("the silent session", sink.sessions_reach(1)).await;
     cut.notify_one();
     assert_eq!(guarded("send", send).await.unwrap(), Err(SendError::Timeout));
+}
+
+/// Fix round 1: once the outcome of a send is known, a server that never answers `QUIT` cannot change it. The test cut
+/// fires while the sink holds the `QUIT`, as the deadline would.
+#[tokio::test]
+async fn a_known_outcome_survives_a_stalled_quit() {
+    let cases = [
+        (
+            SinkOptions { refuse_rcpt_to: vec![refusal("r550@b.example", 550, "unknown")], ..SinkOptions::default() },
+            Ok(Delivered { code: 250, refused: vec![0] }),
+        ),
+        (SinkOptions { refuse_rcpt: Some(550), ..SinkOptions::default() }, Err(SendError::Refused { code: 550 })),
+        (SinkOptions { refuse_data: Some(451), ..SinkOptions::default() }, Err(SendError::Deferred { code: 451 })),
+    ];
+    for (options, expected) in cases {
+        let sink = SmtpSink::start(SinkOptions { stall_quit: true, ..options }).await.unwrap();
+        let cut = Arc::new(tokio::sync::Notify::new());
+        let sender = Arc::new(SmtpSender::start_with_cut(plain(sink.port()), TestCredentials::new(None), cut.clone()).unwrap());
+        let send = {
+            let sender = sender.clone();
+            ferrobase_log::spawn(async move { sender.send(Lane::App, message_to("Hi", &["r550@b.example", "ok@b.example"])).await })
+        };
+        guarded("the QUIT", sink.quits_reach(1)).await;
+        cut.notify_one();
+        assert_eq!(guarded("send", send).await.unwrap(), expected);
+    }
+}
+
+/// Fix round 1: a 535 after `AUTH` (to `MAIL` here) is a refusal like any 5xx; only the reply to `AUTH` is a
+/// credentials fault.
+#[tokio::test]
+async fn a_535_after_auth_is_a_refusal() {
+    let (sent, _sink) = send_to_sink(SinkOptions { refuse_mail: Some(535), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Refused { code: 535 }));
+}
+
+/// Fix round 1: a 4xx or 5xx reply to the `DATA` command itself defers or refuses; a positive reply that is not 354 is
+/// a connection out of step: `Network` (no byte of the mail went), and the connection is dropped with no `QUIT`.
+#[tokio::test]
+async fn the_reply_to_the_data_command() {
+    let (sent, _sink) = send_to_sink(SinkOptions { data_reply: Some(451), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 451 }));
+    let (sent, _sink) = send_to_sink(SinkOptions { data_reply: Some(554), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Refused { code: 554 }));
+    let (sent, sink) = send_to_sink(SinkOptions { data_reply: Some(250), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Network));
+    guarded("the socket closes", sink.sessions_end(1)).await;
+    assert!(!sink.events().contains(&SinkEvent::Quit), "{:?}", sink.events());
 }
