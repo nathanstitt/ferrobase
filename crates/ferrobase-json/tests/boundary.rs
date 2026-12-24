@@ -65,6 +65,20 @@ fn assert_accepted(json: &str) {
     }
 }
 
+/// The attack path: plain serde_json (with `raw_value` and `arbitrary_precision`, as the dev-dependency turns on) reads
+/// the token keys as its markers; the boundary refuses both.
+#[test]
+fn plain_serde_json_honors_the_tokens_and_the_boundary_refuses_them() {
+    let raw = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#;
+    let number = r#"{"$serde_json::private::Number":"12"}"#;
+    let plain = |json: &str| serde_json::from_str::<Value>(json).map_err(|error| error.to_string());
+    assert_eq!(plain(raw), Ok(json!({ "a": 1 })));
+    assert_eq!(plain(number), Ok(json!(12)));
+    let ours = |json: &str| ferrobase_json::from_str::<Value>(json).map_err(|error| error.to_string());
+    assert_eq!(ours(raw), Err(refusal(RAW)));
+    assert_eq!(ours(number), Err(refusal(NUMBER)));
+}
+
 #[test]
 fn a_token_key_is_refused() {
     assert_refused(r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#, RAW);

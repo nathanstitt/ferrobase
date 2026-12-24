@@ -9,5 +9,10 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+# The tests turn on the two features that make serde_json read the token keys, so they test the real attack path even if
+# the product's feature unification changes.
+[dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value", "arbitrary_precision"] }
+
 [lints]
 workspace = true
