@@ -7,7 +7,7 @@
 //!
 //! The channels of the active Rust packages (plan 2d-2, Task 8; rulings 17-20) are in a table of their own,
 //! [`RustChannels`], which `LiveChannels` reads after the JS table. A Rust function rule runs as a task of the runtime
-//! under the call limit, with a `CallerDb` that acts for the user; a Rust package publishes through `HubChannels` too.
+//! under the wall backstop of the call limit, with a `CallerDb` that acts for the user; a Rust package publishes through `HubChannels` too.
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
@@ -266,7 +266,8 @@ impl ChannelService for LiveChannels {
         let in_js = pool.as_ref().is_some_and(|pool| pool.find_channel(&request.channel).is_some());
         if !in_js && let Some(entry) = self.rust.find(&request.channel) {
             let parts = (self.authenticator.clone(), self.code.clone());
-            return Box::pin(decide_rust(entry, request, parts, self.limits.call));
+            // A Rust rule has no CPU meter: it ends at the wall backstop of the call limit (ruling 15 of g88).
+            return Box::pin(decide_rust(entry, request, parts, self.limits.call_wall));
         }
         let Some(pool) = pool else {
             tracing::warn!(channel = %request.channel, "channel_rule_refused: the server stops, so the function rule refuses");

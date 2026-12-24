@@ -234,8 +234,8 @@ impl Pool {
     }
 
     /// Runs the function of `found` on a place of the class `Route` with the limits `limits` (the route limits): it waits
-    /// at most `limits.wait` for a place (else `server_busy`), then runs with the limit `limits.call` on the generation
-    /// that `found` held. The drop of this future cuts the call.
+    /// at most `limits.wait` for a place (else `server_busy`), then runs with the CPU limit `limits.call` and the wall
+    /// backstop `limits.call_wall` on the generation that `found` held. The drop of this future cuts the call.
     ///
     /// # Errors
     ///
@@ -268,7 +268,7 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
-            wall_limit: crate::call_backstop(limits.call),
+            wall_limit: limits.call_wall,
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),
             seq: Some(seq.clone()),

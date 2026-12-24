@@ -91,7 +91,12 @@ fn caller(name: &str, role: &str) -> RouteIdentity {
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 struct Server {

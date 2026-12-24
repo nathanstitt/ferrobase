@@ -1011,7 +1011,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         // A job run acts for no user: its writes are `job` in the audit log.
         origin: Origin { mark: job.mark.clone(), kind: ferrobase_data::ActorKind::Job, ..Origin::new(request_id, None) },
         limit: inner.pool().call_limit(),
-        wall_limit: crate::call_backstop(inner.pool().call_limit()),
+        wall_limit: inner.pool().call_wall_limit(),
         job: Some(job.id.clone()),
         route: None,
         seq: None,
@@ -1077,7 +1077,7 @@ async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: 
         input: run.input_text(&job.id, job.attempts, job.created_at_ms),
         origin: run.origin.clone(),
         limit: inner.pool().call_limit(),
-        wall_limit: crate::call_backstop(inner.pool().call_limit()),
+        wall_limit: inner.pool().call_wall_limit(),
         // The writes of the run have keys, as those of a job (ruling 7 of g88): a run again does not repeat a write that
         // committed.
         job: Some(job.id.clone()),

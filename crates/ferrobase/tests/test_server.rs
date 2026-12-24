@@ -315,6 +315,32 @@ fn test_server_reads_the_call_limit_of_its_environment() {
     }
 }
 
+/// Ruling 16 of g88: `test-server` reads the wall backstop of the call limit from its environment and from its flag
+/// `--call-wall-limit-ms`, as `serve` does; with neither it is three times the call limit of the environment. The start
+/// event of the settings of server code has the value. Mutation: the env name is not read → 3702 in the first case.
+#[test]
+fn the_env_sets_the_wall_limit_of_test_server() {
+    /// The environment of a start: names and values.
+    type Env<'a> = &'a [(&'a str, &'a str)];
+    let harness = harness();
+    let call = ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "1234");
+    let cases: [(Env, &[&str], &str); 3] = [
+        (&[("RUST_LOG", "info"), call, ("FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS", "45678")], &[], "45678"),
+        (&[("RUST_LOG", "info"), call], &["--call-wall-limit-ms", "5678"], "5678"),
+        (&[("RUST_LOG", "info"), call], &[], "3702"),
+    ];
+    for (env, more, expected) in cases {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, more, stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        assert!(line.contains(&format!("call_wall_limit_ms={expected}")), "{line}");
+    }
+}
+
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777

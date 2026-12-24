@@ -201,7 +201,7 @@ async fn protocol_8_gets_ready_with_every_field() {
             "maxFrameBytes": 1_048_576, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 10_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
+            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
         }),
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
@@ -445,7 +445,8 @@ async fn ready_limits_have_the_call_keys() {
     let server = serve().await;
     let ready = ready_of(&server, json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token("alice")})).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    assert_eq!(ready["limits"]["callLimitMs"], 10_000, "{ready}");
+    // The wall backstop of the call limit: three times the CPU limit of 10 s (ruling 16 of g88).
+    assert_eq!(ready["limits"]["callLimitMs"], 30_000, "{ready}");
     assert_eq!(ready["limits"]["maxCallsInFlight"], 16, "{ready}");
 }
 

@@ -178,7 +178,12 @@ impl Server {
 
     fn route(&self, request: RouteRequest) -> tokio::task::JoinHandle<RouteResponse> {
         let pool = self.pool.clone();
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
     }
 

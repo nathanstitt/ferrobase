@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 35] = [
+const FLAGS: [&str; 36] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -38,6 +38,7 @@ const FLAGS: [&str; 35] = [
     "--hook-wall-limit-ms",
     "--guard-limit-ms",
     "--call-limit-ms",
+    "--call-wall-limit-ms",
     "--transaction-limit-ms",
     "--migration-step-limit-ms",
     "--hook-depth",
@@ -108,6 +109,7 @@ fn the_defaults_are_those_of_the_spec() {
         hook_wall_limit,
         guard_limit,
         call_limit,
+        call_wall_limit,
         transaction_limit,
         migration_step_limit,
         hook_depth,
@@ -148,6 +150,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(hook_wall_limit, ms(5000));
     assert_eq!(guard_limit, ms(100));
     assert_eq!(call_limit, ms(10_000));
+    assert_eq!(call_wall_limit, ms(30_000));
     assert_eq!(transaction_limit, ms(1000));
     assert_eq!(migration_step_limit, ms(600_000));
     assert_eq!(hook_depth, 8);
@@ -210,6 +213,63 @@ fn a_wall_limit_for_hooks_below_the_transaction_limit_for_hooks_is_refused() {
     assert!(error.contains("--hook-wall-limit-ms (299)") && error.contains("--transaction-hook-limit-ms (300)"), "{error}");
     let equal = settings_of(&["--transaction-hook-limit-ms", "300", "--hook-wall-limit-ms", "300"]);
     assert_eq!((equal.transaction_hook_limit, equal.hook_wall_limit), (ms(300), ms(300)));
+}
+
+/// Ruling 16 of g88: the wall backstop of the call limit is three call limits when it is not given, and a given value
+/// wins. It reaches the pool (the `after` runs and the jobs) and the routes (also the functions and the function rules of
+/// channels, JS and Rust). Mutation: the default follows the call limit (×1) → 4000.
+#[test]
+fn the_wall_limit_is_three_times_the_call_limit_by_default() {
+    let followed = settings_of(&["--call-limit-ms", "4000"]);
+    assert_eq!((followed.call_limit, followed.call_wall_limit), (ms(4000), ms(12_000)));
+    assert_eq!(followed.pool_of(&[]).call_wall_limit, Some(ms(12_000)));
+    assert_eq!((followed.routes().limits.call, followed.routes().limits.call_wall), (ms(4000), ms(12_000)));
+    let given = settings_of(&["--call-limit-ms", "4000", "--call-wall-limit-ms", "5000"]);
+    assert_eq!(given.call_wall_limit, ms(5000));
+    assert_eq!(given.pool_of(&[]).call_wall_limit, Some(ms(5000)));
+    assert_eq!(given.routes().limits.call_wall, ms(5000));
+    // Three call limits that do not fit a `u64` of milliseconds saturate; the start log and `config show` read it.
+    let large = settings_of(&["--call-limit-ms", &u64::MAX.to_string()]);
+    assert_eq!(large.call_wall_limit, Duration::from_millis(u64::MAX).saturating_mul(3));
+}
+
+/// Ruling 16 of g88: a given wall limit below the call limit refuses the start, with a message that names both flags.
+/// The twin: an equal value passes. Mutation: no check → the start goes on with a backstop below the CPU limit.
+#[test]
+fn a_wall_limit_below_the_call_limit_refuses_the_start() {
+    let below_default = parse(&["--call-wall-limit-ms", "9999"]).unwrap();
+    let error = format!("{:#}", below_default.settings().unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms (9999)") && error.contains("--call-limit-ms (10000)"), "{error}");
+    let below_given = parse(&["--call-limit-ms", "300", "--call-wall-limit-ms", "299"]).unwrap();
+    let error = format!("{:#}", below_given.settings().unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms (299)") && error.contains("--call-limit-ms (300)"), "{error}");
+    let equal = settings_of(&["--call-limit-ms", "300", "--call-wall-limit-ms", "300"]);
+    assert_eq!((equal.call_limit, equal.call_wall_limit), (ms(300), ms(300)));
+}
+
+/// The key `serverCode.callWallLimitMs` of the configuration file sets the wall backstop of the call limit; the default
+/// follows `serverCode.callLimitMs` of the file; a value of the file below the call limit refuses the start, and the
+/// message names both settings and the file.
+#[test]
+fn the_config_key_sets_the_wall_limit_of_the_call_limit() {
+    let given = code_of_file("[serverCode]\ncallWallLimitMs = 40000\n").unwrap();
+    assert_eq!(given.call_wall_limit, ms(40_000));
+    let followed = code_of_file("[serverCode]\ncallLimitMs = 6000\n").unwrap();
+    assert_eq!(followed.call_wall_limit, ms(18_000));
+    let error = format!("{:#}", code_of_file("[serverCode]\ncallLimitMs = 6000\ncallWallLimitMs = 5999\n").unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms") && error.contains("--call-limit-ms") && error.contains("ferrobase.toml"), "{error}");
+}
+
+/// Ruling 16 of g88 (owner answer Q11): the `ready` of `serve` tells as `callLimitMs` the wall backstop of the call
+/// limit, the longest time that a call can take, so the wait of the client for a call still covers it. Mutation: the
+/// hub gets the CPU limit → 4000.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ready_call_limit_of_serve_is_the_wall_backstop() {
+    let app = crate::server_code::fixture_copy("rpc");
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--call-limit-ms", "4000"]);
+    let (_client, ready) = connect_as(server.port(), data.path(), "alice", None).await;
+    assert_eq!(ready["limits"]["callLimitMs"], 12_000, "{ready}");
 }
 
 /// A start whose data directory holds `ferrobase.toml` with `text`: the settings of server code, or the error.
@@ -403,6 +463,7 @@ fn each_flag_sets_its_field() {
         "6001",
         "25",
         "27",
+        "30001",
         "29",
         "61",
         "4",
@@ -444,6 +505,7 @@ fn each_flag_sets_its_field() {
         hook_wall_limit: ms(6001),
         guard_limit: ms(25),
         call_limit: ms(27),
+        call_wall_limit: ms(30_001),
         transaction_limit: ms(29),
         migration_step_limit: ms(61),
         hook_depth: 4,
@@ -542,6 +604,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         hook_wall_limit: ms(26),
         guard_limit: ms(21),
         call_limit: ms(23),
+        call_wall_limit: ms(67),
         transaction_limit: ms(25),
         hook_depth: 3,
         runtime_queue_limit: 27,
@@ -564,6 +627,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         turn_limit,
         idle_runtimes,
         call_limit,
+        call_wall_limit,
         queue_limit,
         queue_wait,
         server_sessions,
@@ -608,6 +672,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(turn_limit, ms(11));
     assert_eq!(idle_runtimes, 4);
     assert_eq!(call_limit, ms(23));
+    assert_eq!(call_wall_limit, Some(ms(67)));
     assert_eq!(queue_limit, 27);
     assert_eq!(queue_wait, ms(29));
     assert_eq!(server_sessions, 1);
@@ -659,10 +724,13 @@ fn the_route_flags_are_the_limits_of_the_http_side() {
         "9",
         "--call-limit-ms",
         "11",
+        "--call-wall-limit-ms",
+        "13",
     ])
     .routes();
     assert_eq!((routes.body_limit, routes.stream_limit), (3 * MIB as u64, 5 * MIB as u64));
     assert_eq!((routes.limits.wait, routes.limits.stream_call, routes.limits.call), (ms(7), ms(9), ms(11)));
+    assert_eq!(routes.limits.call_wall, ms(13));
 }
 
 /// `--fetch-allow-cidr` is repeatable, takes IPv4 and IPv6 ranges, and reaches the limits of `fetch` and the pool.

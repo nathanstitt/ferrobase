@@ -148,8 +148,9 @@ pub struct TopCall {
     /// backstop) and `wall_limit` bound it. A `stream` route and a seed count no CPU time (ruling 15): their limit is
     /// `wall_limit` alone, and a constructor gives the two the same value.
     pub limit: Duration,
-    /// The wall backstop of the call ([`call_backstop`] of `limit`), from its first attempt (when it first has a
-    /// place). It covers each later attempt of the call and each wait for a new place when a thread ended before it
+    /// The wall backstop of the call, from its first attempt (when it first has a place): `--call-wall-limit-ms` for a
+    /// call that uses `--call-limit-ms` (ruling 16 of g88), else [`call_backstop`] of `limit` (a listener call, a
+    /// registry call). It covers each later attempt of the call and each wait for a new place when a thread ended before it
     /// started the call.
     pub wall_limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the

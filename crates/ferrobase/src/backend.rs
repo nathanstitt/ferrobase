@@ -859,7 +859,8 @@ fn hub_limits(settings: &Settings) -> Limits {
         max_connections_per_user: sync.max_connections_per_user,
         max_closing_sockets: sync.max_closing_sockets,
         max_calls_in_flight: sync.max_calls_in_flight,
-        call_limit: server_code.call_limit,
+        // `ready.limits.callLimitMs` is the longest time that a call can take: the wall backstop (ruling 16 of g88).
+        call_limit: server_code.call_wall_limit,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,

@@ -2230,6 +2230,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         hook_wall_limit_ms = ms(settings.hook_wall_limit),
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
+        call_wall_limit_ms = ms(settings.call_wall_limit),
         transaction_limit_ms = ms(settings.transaction_limit),
         migration_step_limit_ms = ms(settings.migration_step_limit),
         hook_depth = settings.hook_depth,

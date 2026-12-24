@@ -352,14 +352,20 @@ pub struct RouteSettings {
 }
 
 impl RouteSettings {
-    /// The defaults of the rulings 9 and 12: 1 MiB, 1 GiB, a wait of 5 s for a place, a call limit of `call`, and a call
-    /// limit of 10 min for a `stream` route.
+    /// The defaults of the rulings 9 and 12: 1 MiB, 1 GiB, a wait of 5 s for a place, a call limit of `call` with a wall
+    /// backstop of three times `call` (the default of `--call-wall-limit-ms`), and a call limit of 10 min for a
+    /// `stream` route.
     #[must_use]
     pub fn standard(call: Duration) -> RouteSettings {
         RouteSettings {
             body_limit: 1024 * 1024,
             stream_limit: 1024 * 1024 * 1024,
-            limits: RouteLimits { call, stream_call: Duration::from_secs(600), wait: Duration::from_secs(5) },
+            limits: RouteLimits {
+                call,
+                call_wall: ferrobase_js::call_backstop(call),
+                stream_call: Duration::from_secs(600),
+                wait: Duration::from_secs(5),
+            },
             body_wait: Duration::from_secs(60),
             stream_idle: Duration::from_secs(30),
             drain_bytes: 2 * 1024 * 1024,

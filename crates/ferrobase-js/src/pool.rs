@@ -67,8 +67,12 @@ pub struct PoolSettings {
     pub turn_limit: Duration,
     /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
     pub idle_runtimes: usize,
-    /// The limit of an `after` hook and of a job step: 10 s.
+    /// The CPU limit of a call that uses the call limit (a route that is not a `stream` route, a function, a function
+    /// rule of a channel, an `after` run, a job run): 10 s.
     pub call_limit: Duration,
+    /// The wall backstop of those calls (`--call-wall-limit-ms`, ruling 16 of g88). `None`: three call limits
+    /// ([`crate::call_backstop`]).
+    pub call_wall_limit: Option<Duration>,
     /// The client sessions that can wait for a write runtime: 1,000.
     pub queue_limit: usize,
     /// The longest wait of a client session for a write runtime, in wall time: 5 s.
@@ -145,6 +149,7 @@ impl Default for PoolSettings {
             turn_limit: Duration::from_secs(1),
             idle_runtimes: 0,
             call_limit: Duration::from_secs(10),
+            call_wall_limit: None,
             queue_limit: 1000,
             queue_wait: Duration::from_secs(5),
             server_sessions: default_server_sessions(write_runtimes),
@@ -684,6 +689,7 @@ pub struct Pool {
     swapping: Mutex<()>,
     guard_limits: HookLimits,
     call_limit: Duration,
+    call_wall_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
     /// True while the pool publishes the `after` hooks of its current generation to its database (ruling 4 of g88): at
     /// `attach` and at each swap. `Pool::defer_after_hooks` turns it off, `Pool::publish_after_hooks` on again.
@@ -803,6 +809,7 @@ impl Pool {
             swapping: Mutex::new(()),
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
+            call_wall_limit: settings.call_wall_limit.unwrap_or_else(|| crate::call_backstop(settings.call_limit)),
             database: Mutex::new(None),
             after_hooks: AtomicBool::new(true),
             token_key: Mutex::new(None),
@@ -1046,7 +1053,7 @@ impl Pool {
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
             origin: ferrobase_data::Origin::new("test".to_string(), None),
             limit: self.call_limit,
-            wall_limit: crate::call_backstop(self.call_limit),
+            wall_limit: self.call_wall_limit,
             job: id.map(str::to_string),
             route: None,
             seq: None,
@@ -1665,6 +1672,13 @@ impl Pool {
     #[must_use]
     pub fn call_limit(&self) -> Duration {
         self.call_limit
+    }
+
+    /// The wall backstop of an `after` hook run and of a job step (`PoolSettings::call_wall_limit`, else three call
+    /// limits): the `wall_limit` of their `TopCall`.
+    #[must_use]
+    pub fn call_wall_limit(&self) -> Duration {
+        self.call_wall_limit
     }
 
     /// Takes a write runtime for the session of a client batch. It waits at most `queue_wait`; `Busy` beyond the

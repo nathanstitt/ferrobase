@@ -66,7 +66,12 @@ fn identity(name: &str) -> RouteIdentity {
 
 /// The limit of a call is 10 seconds of the held timer: only `advance` ends it.
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 struct Server {

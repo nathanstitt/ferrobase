@@ -141,6 +141,9 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.afterHookConcurrency", Ceiling::AfterHookConcurrency),
     ("serverCode.beforeCommitLimitMs", Ceiling::Fixed("100")),
     ("serverCode.callLimitMs", Ceiling::Fixed("10000")),
+    // The wall backstop of the call limit (ruling 16 of g88): a file of the org could raise it to hold a place long. A
+    // plan that raises `serverCode.callLimitMs` above it also gives this key, or the org does not start.
+    ("serverCode.callWallLimitMs", Ceiling::Fixed("30000")),
     ("serverCode.guardLimitMs", Ceiling::Fixed("100")),
     ("serverCode.hookDepth", Ceiling::Fixed("8")),
     ("serverCode.hookLimitMs", Ceiling::Fixed("100")),

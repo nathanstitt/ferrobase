@@ -69,8 +69,9 @@ pub const MAX_SEARCH_SUBSCRIPTIONS: usize = 8;
 /// `too_many_calls`.
 pub const MAX_CALLS_IN_FLIGHT: usize = 16;
 
-/// The longest time that a server function runs by default (`serverCode.callLimitMs`): 10 seconds.
-pub const CALL_LIMIT: Duration = Duration::from_secs(10);
+/// The longest time that a server function runs by default: the wall backstop of the call limit
+/// (`serverCode.callWallLimitMs`, ruling 16 of g88), three times the CPU limit of 10 seconds.
+pub const CALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// The most channel subscriptions of one connection (`channels.maxSubscriptions`). A `chsub` beyond it gets
 /// `too_many_channels`.
@@ -164,7 +165,8 @@ pub struct Limits {
     pub search_ops: u64,
     /// The most calls of one connection that have no answer yet ([`MAX_CALLS_IN_FLIGHT`]).
     pub max_calls_in_flight: usize,
-    /// The longest time that a server function runs ([`CALL_LIMIT`]); `ready` tells it as `callLimitMs`.
+    /// The longest time that a server function runs: the wall backstop of the call limit ([`CALL_LIMIT`]); `ready` tells
+    /// it as `callLimitMs`, with no change of the protocol version (owner answer Q11 of g88).
     pub call_limit: Duration,
     /// The most channel subscriptions of one connection ([`MAX_CHANNELS`]); `ready` tells it as `maxChannels`.
     pub max_channels: usize,

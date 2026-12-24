@@ -183,8 +183,12 @@ pub struct RouteRequest {
 /// The limits of a route call.
 #[derive(Debug, Clone, Copy)]
 pub struct RouteLimits {
-    /// The limit of a route call.
+    /// The CPU limit of a route call, of a call of a function and of a run of a function rule of a channel
+    /// (`--call-limit-ms`).
     pub call: Duration,
+    /// The wall backstop of those calls (`--call-wall-limit-ms`, ruling 16 of g88). A Rust function and a Rust rule
+    /// have no CPU meter: they end at this limit (ruling 15).
+    pub call_wall: Duration,
     /// The limit of a route call of a route with `stream`.
     pub stream_call: Duration,
     /// The longest wait for a place.
@@ -585,7 +589,8 @@ impl Pool {
     }
 
     /// Runs one route call: waits at most `limits.wait` for a place of `Class::Route` (else `server_busy` 503), runs
-    /// the call with the limit `limits.call` (or `limits.stream_call` for a route with `stream`), and gives the answer
+    /// the call with the CPU limit `limits.call` and the wall backstop `limits.call_wall` (or the wall limit
+    /// `limits.stream_call` alone for a route with `stream`), and gives the answer
     /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
     /// that holds the place. The drop of this future before the head cuts the call.
     pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
@@ -644,7 +649,7 @@ impl Pool {
             origin: Origin { mark, ..Origin::new(request_id, user) },
             limit: if entry.stream { limits.stream_call } else { limits.call },
             // A `stream` route counts no CPU time: its limit is wall time alone (ruling 15 of g88).
-            wall_limit: if entry.stream { limits.stream_call } else { crate::call_backstop(limits.call) },
+            wall_limit: if entry.stream { limits.stream_call } else { limits.call_wall },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
             seq: None,

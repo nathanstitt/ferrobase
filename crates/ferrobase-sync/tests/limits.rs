@@ -185,9 +185,23 @@ async fn ready_tells_the_limits_of_the_server() {
             "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 25, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 10_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
+            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
         }),
     );
+}
+
+/// Ruling 16 of g88 (owner answer Q11): `ready.limits.callLimitMs` is the wall backstop of the call limit, the longest
+/// time that a call can take, with no change of the protocol version: by default three times the CPU limit of 10 s.
+/// The binary gives the hub `--call-wall-limit-ms` (`settings::the_ready_call_limit_of_serve_is_the_wall_backstop`).
+/// Mutation: the default stays the CPU limit → 10000.
+#[tokio::test]
+async fn ready_limits_call_limit_ms_is_the_wall_backstop() {
+    let server = serve(Limits::default()).await;
+    let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    assert_eq!(ready["limits"]["callLimitMs"], 30_000, "{ready}");
+    let server = serve(Limits { call_limit: Duration::from_millis(12_345), ..Limits::default() }).await;
+    let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    assert_eq!(ready["limits"]["callLimitMs"], 12_345, "{ready}");
 }
 
 #[tokio::test]

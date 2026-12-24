@@ -1,6 +1,7 @@
 //! The call service of the sync socket (plan 2d-1, Tasks 5 and 8; spec 2d section 8): a `call` frame runs a function of the
 //! live generation on the pool, as a route runs, with the caller of the connection. A function of a Rust package runs
-//! as a task of the runtime of the binary, with the same scope, limit, recheck and commit sequence.
+//! as a task of the runtime of the binary, with the same scope, recheck and commit sequence; it has no CPU meter, so its
+//! limit is the wall backstop of the call limit.
 //!
 //! The pool comes from a source, as for the route service (`RouteService::pool`): `serve` gives the pool of the live
 //! generation, which holds the live value weakly (the hub is held by the start, and the live value holds the pool, which
@@ -238,7 +239,8 @@ impl Calls for LiveCalls {
             return Box::pin(call_js(pool, found, request, authenticator, limits));
         }
         if let Some(entry) = self.rust.find(&request.name) {
-            return Box::pin(call_rust(entry, request, (authenticator, self.code.clone()), limits.call));
+            // A Rust function has no CPU meter: it ends at the wall backstop of the call limit (ruling 15 of g88).
+            return Box::pin(call_rust(entry, request, (authenticator, self.code.clone()), limits.call_wall));
         }
         // A pool that is gone is a server that stops; a pool with no such function is a swap that took it away.
         let stopping = pool.is_none();

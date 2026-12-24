@@ -179,6 +179,7 @@ mod route_keys;
 mod route_settings;
 mod routes_auth;
 mod routes_http;
+mod routes_under_load;
 mod rpc;
 mod rpc_auth;
 mod rust_basic;
