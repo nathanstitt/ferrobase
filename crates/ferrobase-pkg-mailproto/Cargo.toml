@@ -86,6 +86,9 @@ http-body.workspace = true
 # The JSON form of a part list entry (spec 10.2).
 serde.workspace = true
 serde_json.workspace = true
+# The client of rspamd (ruling 19), with the `rustls` configuration of the `ring` provider (`ferrobase_client_tls::ring_tls`).
+reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

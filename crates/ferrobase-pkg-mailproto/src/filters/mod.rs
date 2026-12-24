@@ -1,23 +1,49 @@
 //! The filter chain of an inbound message (spec 14.1; plan mail-3 rulings 14-17): the built-in filter
-//! ([`builtin::score_message`]), then ClamAV, rspamd and the `mailproto.filters` registry. Each step gets the result of
-//! the steps before it, and a step can end the chain. The thresholds `junkScore` and `rejectScore` apply after the last
+//! ([`builtin::score_message`]), then ClamAV ([`clamav`]), rspamd ([`rspamd`]) and the `mailproto.filters` registry.
+//! Each step gets the result of the steps before it, and a step can end the chain. The thresholds `junkScore` and `rejectScore` apply after the last
 //! step ([`apply_thresholds`]).
 
 pub mod builtin;
+pub mod clamav;
+pub mod rspamd;
 
 use crate::auth_results::AuthResults;
 use crate::dnsbl::DnsblResult;
 use crate::instance::MailInstance;
 use crate::model::Verdict;
-use crate::settings::MailSettings;
+use crate::settings::{FailureAction, MailSettings};
 use crate::smtp::Envelope;
 use crate::store::parse::ParsedMessage;
+
+use clamav::{Clamd, ScanResult};
+use rspamd::{Rspamd, RspamdAction};
 
 /// The enhanced status code of a refusal when the step gives no code of its own (ruling 17): `550 5.7.1`.
 pub const REJECT_CODE: &str = "5.7.1";
 
-/// The reply text of a refusal for a score above `rejectScore`.
+/// The SMTP reply code of a refusal (ruling 17).
+pub const REJECT_REPLY: u16 = 550;
+
+/// The reply text of a refusal for a score above `rejectScore`, and of the rspamd action `reject`.
 pub const SCORE_REJECT_TEXT: &str = "Message refused by the spam filter";
+
+/// The SMTP reply code of a virus on port 25 (spec 14.1 step 2): `554 5.7.1 Virus found`.
+pub const VIRUS_REPLY: u16 = 554;
+
+/// The reply text of a virus on port 25.
+pub const VIRUS_TEXT: &str = "Virus found";
+
+/// The reason code of a virus (ruling 18).
+pub const VIRUS_REASON: &str = "virus";
+
+/// The SMTP reply code of a `tempfail` (ruling 17): `451 4.7.1`.
+pub const TEMPFAIL_REPLY: u16 = 451;
+
+/// The enhanced status code of a `tempfail` (ruling 17).
+pub const TEMPFAIL_CODE: &str = "4.7.1";
+
+/// The reply text of a `tempfail`.
+pub const TEMPFAIL_TEXT: &str = "Temporary failure of the message filters, try again later";
 
 /// How the message came in (ruling 17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +57,9 @@ pub enum InboundPath {
 /// What the filters read of one message. It has no `Debug`, so that no log line can show the bytes of the message.
 #[derive(Clone, Copy)]
 pub struct FilterInput<'a> {
+    /// The transaction id (`Transaction::id`; on the webhook path the id of the message): the header `Queue-Id` of
+    /// rspamd and the id of each log line of the chain.
+    pub id: &'a str,
     /// The envelope of the transaction.
     pub envelope: &'a Envelope,
     /// The bytes of the message (`Prepared::stripped`, ruling 28).
@@ -59,10 +88,13 @@ pub struct FilterResult {
     pub score: f64,
     /// The reason codes, at most [`builtin::MAX_REASONS`], in the order of the steps.
     pub reasons: Vec<String>,
-    /// The enhanced status code of a `reject` (`5.7.1`); `None` for each other verdict.
+    /// The SMTP reply code of a `reject` ([`REJECT_REPLY`], or [`VIRUS_REPLY`] for a virus on port 25) or of a
+    /// `tempfail` ([`TEMPFAIL_REPLY`]); `None` for each other verdict.
+    pub smtp_reply: Option<u16>,
+    /// The enhanced status code of a `reject` (`5.7.1`) or of a `tempfail` (`4.7.1`); `None` for each other verdict.
     pub smtp_code: Option<String>,
-    /// The reply text of a `reject` (for example `DMARC policy of a.test rejects the message`); `None` for each other
-    /// verdict. It holds no address of a user.
+    /// The reply text of a `reject` (for example `DMARC policy of a.test rejects the message`) or of a `tempfail`;
+    /// `None` for each other verdict. It holds no address of a user.
     pub smtp_text: Option<String>,
     /// The auth results of the input, with the ARC override of the DMARC action when it applies (ruling 15). The index
     /// row stores these results.
@@ -74,18 +106,50 @@ impl FilterResult {
     fn reject_action(&mut self, text: &str) {
         self.action = Verdict::Reject;
         self.verdict = Verdict::Reject;
+        self.smtp_reply = Some(REJECT_REPLY);
         self.smtp_code = Some(REJECT_CODE.to_string());
         self.smtp_text = Some(text.to_string());
     }
 
-    /// True when no later step runs (ruling 16, fix round 1): a `tempfail` action, and on port 25 a `reject` action.
-    /// On the webhook path the message is stored (as `junk`), so a `reject` action does not end the chain: ClamAV
-    /// scans the copy, and a virus is stored as `virus`. A score above `rejectScore` never ends the chain: a later step
-    /// can replace the score.
+    /// The action `tempfail` with `451 4.7.1` ([`TEMPFAIL_TEXT`]), unless the action is stronger already
+    /// ([`action_rank`]).
+    fn tempfail_action(&mut self) {
+        if action_rank(self.action) < action_rank(Verdict::Tempfail) {
+            self.action = Verdict::Tempfail;
+            self.verdict = Verdict::Tempfail;
+            self.smtp_reply = Some(TEMPFAIL_REPLY);
+            self.smtp_code = Some(TEMPFAIL_CODE.to_string());
+            self.smtp_text = Some(TEMPFAIL_TEXT.to_string());
+        }
+    }
+
+    /// The action `junk`, unless the action is stronger already.
+    fn junk_action(&mut self) {
+        if action_rank(self.action) < action_rank(Verdict::Junk) {
+            self.action = Verdict::Junk;
+            self.verdict = Verdict::Junk;
+        }
+    }
+
+    /// The action `virus` with the reason [`VIRUS_REASON`]. No later step changes it (spec 14.1 item 4).
+    fn virus_action(&mut self) {
+        self.action = Verdict::Virus;
+        self.verdict = Verdict::Virus;
+        self.smtp_reply = None;
+        self.smtp_code = None;
+        self.smtp_text = None;
+        self.reasons.truncate(builtin::MAX_REASONS.saturating_sub(1));
+        self.reasons.push(VIRUS_REASON.to_string());
+    }
+
+    /// True when no later step runs (ruling 16, fix round 1): a `tempfail` action, and on port 25 a `reject` or a
+    /// `virus` action. On the webhook path the message is stored (as `junk` or `virus`), so a `reject` action does not
+    /// end the chain: ClamAV scans the copy, and a virus is stored as `virus`. A score above `rejectScore` never ends
+    /// the chain: a later step can replace the score.
     fn ends_chain(&self, path: InboundPath) -> bool {
         match self.action {
             Verdict::Tempfail => true,
-            Verdict::Reject => path == InboundPath::Smtp,
+            Verdict::Reject | Verdict::Virus => path == InboundPath::Smtp,
             _ => false,
         }
     }
@@ -97,6 +161,40 @@ fn rank(verdict: Verdict) -> u8 {
         Verdict::Accept => 0,
         Verdict::Junk => 1,
         _ => 2,
+    }
+}
+
+/// The order of the actions of the steps: a step never replaces an action with a weaker one. `accept` < `junk` <
+/// `tempfail` < `reject` and `discard` < `virus`.
+fn action_rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Accept => 0,
+        Verdict::Junk => 1,
+        Verdict::Tempfail => 2,
+        Verdict::Reject | Verdict::Discard => 3,
+        Verdict::Virus => 4,
+    }
+}
+
+/// The clients of the external steps, made one time from the settings (spec 14.1 steps 2 and 3).
+#[derive(Debug)]
+pub(crate) struct External {
+    /// The clamd client; `None` when `clamav.address` is not set. An address that the settings check let through and
+    /// that [`Clamd::parse`] refuses cannot occur; it is a failure of each scan.
+    clamd: Option<Result<Clamd, &'static str>>,
+    /// The rspamd client; `None` when `rspamd.url` is not set. A client that cannot be made is a failure of each check.
+    rspamd: Option<Result<Rspamd, &'static str>>,
+}
+
+impl External {
+    /// The clients of `settings`.
+    pub(crate) fn new(settings: &MailSettings) -> External {
+        let clamd = settings
+            .clamav_address
+            .as_deref()
+            .map(|text| Clamd::parse(text).map(|address| Clamd::new(address, settings.clamav_timeout)).ok_or("address"));
+        let rspamd = settings.rspamd_url.as_deref().map(|url| Rspamd::new(url, settings.rspamd_timeout, &settings.hostname));
+        External { clamd, rspamd }
     }
 }
 
@@ -115,12 +213,80 @@ enum Step {
 const LATER_STEPS: [Step; 3] = [Step::Clamav, Step::Rspamd, Step::Registry];
 
 impl Step {
-    /// The result after this step. ClamAV and rspamd (Task 9) and the registry (Task 10) are not built in this part of
-    /// the plan: each one gives `current` with no change.
-    async fn run(self, _inst: &MailInstance, _input: &FilterInput<'_>, current: FilterResult) -> FilterResult {
+    /// The result after this step. The registry (Task 10) is not built in this part of the plan: it gives `current`
+    /// with no change.
+    async fn run(self, inst: &MailInstance, input: &FilterInput<'_>, current: FilterResult) -> FilterResult {
         match self {
-            Step::Clamav | Step::Rspamd | Step::Registry => current,
+            Step::Clamav => clamav_step(inst, input, current).await,
+            Step::Rspamd => rspamd_step(inst, input, current).await,
+            Step::Registry => current,
         }
+    }
+}
+
+/// The ClamAV step (spec 14.1 step 2, ruling 18): a virus is the action `virus`; a failure is `clamav.onError`.
+async fn clamav_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> FilterResult {
+    let Some(clamd) = &inst.external.clamd else {
+        return current;
+    };
+    let scan = match clamd {
+        Ok(clamd) => clamd.scan(input.raw).await,
+        Err(kind) => ScanResult::Failed(kind),
+    };
+    match scan {
+        ScanResult::Clean => {}
+        ScanResult::Virus => {
+            // The name of the virus is not logged (ruling 18).
+            tracing::info!(event = "mail_virus_found", id = input.id, "clamd found a virus in a message");
+            current.virus_action();
+        }
+        ScanResult::Failed(kind) => {
+            tracing::warn!(event = "mail_clamav_failed", code = kind, id = input.id, "the clamd scan of a message failed");
+            on_error(&mut current, inst.settings.clamav_on_error);
+        }
+    }
+    current
+}
+
+/// The rspamd step (spec 14.1 step 3, ruling 19): the score of rspamd replaces the score (the reasons stay), and its
+/// action maps to an action of the chain, which never lowers the action before it. A failure is `rspamd.onError`.
+async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> FilterResult {
+    let Some(rspamd) = &inst.external.rspamd else {
+        return current;
+    };
+    let answer = match (rspamd, inst.cx.secret("rspamd.password")) {
+        (Ok(rspamd), Ok(password)) => rspamd.check(input, password.as_deref().map(String::as_str), input.id).await,
+        (Err(kind), _) => Err(*kind),
+        // The error of the secret store is not logged: it is not needed to find the cause, and it can name a key.
+        (Ok(_), Err(_)) => Err("secret"),
+    };
+    match answer {
+        Ok(answer) => {
+            current.score = answer.score;
+            match answer.action {
+                RspamdAction::Reject => {
+                    if action_rank(current.action) < action_rank(Verdict::Reject) {
+                        current.reject_action(SCORE_REJECT_TEXT);
+                    }
+                }
+                RspamdAction::SoftReject | RspamdAction::Greylist => current.tempfail_action(),
+                RspamdAction::AddHeader | RspamdAction::RewriteSubject => current.junk_action(),
+                RspamdAction::NoAction => {}
+            }
+        }
+        Err(kind) => {
+            tracing::warn!(event = "mail_rspamd_failed", code = kind, id = input.id, "the rspamd check of a message failed");
+            on_error(&mut current, inst.settings.rspamd_on_error);
+        }
+    }
+    current
+}
+
+/// The result of a failure of an external step: `accept` changes nothing, `tempfail` is the action `tempfail`.
+fn on_error(current: &mut FilterResult, action: FailureAction) {
+    match action {
+        FailureAction::Accept => {}
+        FailureAction::Tempfail => current.tempfail_action(),
     }
 }
 
@@ -164,10 +330,12 @@ pub fn apply_thresholds(mut result: FilterResult, settings: &MailSettings) -> Fi
     match (result.verdict, result.action) {
         (Verdict::Reject, Verdict::Reject) => {}
         (Verdict::Reject, _) => {
+            result.smtp_reply = Some(REJECT_REPLY);
             result.smtp_code = Some(REJECT_CODE.to_string());
             result.smtp_text = Some(SCORE_REJECT_TEXT.to_string());
         }
         _ => {
+            result.smtp_reply = None;
             result.smtp_code = None;
             result.smtp_text = None;
         }
@@ -175,13 +343,26 @@ pub fn apply_thresholds(mut result: FilterResult, settings: &MailSettings) -> Fi
     result
 }
 
-/// `result` for the path of the message: on the webhook path a `reject` or a `tempfail` is `junk`, with no SMTP code
-/// (ruling 17).
+/// `result` for the path of the message (ruling 17, spec 14.1 step 2). On port 25 a `virus` is the verdict `reject`
+/// with `554 5.7.1 Virus found` (the action stays `virus`). On the webhook path a `reject` or a `tempfail` is `junk`,
+/// and a `virus` stays `virus`, each with no SMTP code.
 fn on_path(mut result: FilterResult, path: InboundPath) -> FilterResult {
-    if path == InboundPath::Webhook && matches!(result.verdict, Verdict::Reject | Verdict::Tempfail) {
-        result.verdict = Verdict::Junk;
-        result.smtp_code = None;
-        result.smtp_text = None;
+    match (path, result.verdict) {
+        (InboundPath::Smtp, Verdict::Virus) => {
+            result.verdict = Verdict::Reject;
+            result.smtp_reply = Some(VIRUS_REPLY);
+            result.smtp_code = Some(REJECT_CODE.to_string());
+            result.smtp_text = Some(VIRUS_TEXT.to_string());
+        }
+        (InboundPath::Webhook, Verdict::Reject | Verdict::Tempfail | Verdict::Virus) => {
+            if result.verdict != Verdict::Virus {
+                result.verdict = Verdict::Junk;
+            }
+            result.smtp_reply = None;
+            result.smtp_code = None;
+            result.smtp_text = None;
+        }
+        _ => {}
     }
     result
 }

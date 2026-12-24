@@ -59,12 +59,12 @@ pub fn private_up() -> &'static str {
     up.split_once(PRIVATE_MARK).map_or("", |(_, private)| private)
 }
 
-/// No secret has a value in the harness.
-struct NoSecrets;
+/// The secrets of the harness: by key. A key that is not in the map has no value.
+struct HarnessSecrets(BTreeMap<String, String>);
 
-impl PackageSecrets for NoSecrets {
-    fn get(&self, _package: &PackageName, _key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
-        Ok(None)
+impl PackageSecrets for HarnessSecrets {
+    fn get(&self, _package: &PackageName, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        Ok(self.0.get(key).map(|value| Zeroizing::new(value.clone())))
     }
 }
 
@@ -125,7 +125,15 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
-        MailHarness::build(settings, managers, None, None).await
+        MailHarness::build(settings, managers, None, None, &[]).await
+    }
+
+    /// As [`MailHarness::start`], with the secrets `secrets` (key and value; each other secret has no value).
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_secrets(settings: &[(&str, &str)], secrets: &[(&str, &str)]) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, None, None, secrets).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -134,7 +142,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None, &[]).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -144,7 +152,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None, &[]).await
     }
 
     /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
@@ -158,16 +166,18 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert())).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert()), &[]).await
     }
 
     /// The harness of each constructor.
-    /// `registry`: the code of the JS pool, and whether the registry calls have one place and no wait.
+    /// `registry`: the code of the JS pool, and whether the registry calls have one place and no wait. `secrets`: the
+    /// secrets that have a value.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
         registry: Option<(&str, bool)>,
         convert: Option<PackageConvert>,
+        secrets: &[(&str, &str)],
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
@@ -206,7 +216,7 @@ impl MailHarness {
             PackageDb::new(database.clone(), scope.clone()),
             pool_source,
             settings_map(settings),
-            Arc::new(NoSecrets),
+            Arc::new(HarnessSecrets(secrets.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect())),
             BTreeMap::new(),
         )
         .with_seal(PackageSeal::new(package.clone(), service.clone(), database.clone(), scope))
@@ -671,5 +681,282 @@ impl SmtpClient {
         let tls =
             tokio::time::timeout(CLIENT_HANG_GUARD, connect).await.expect("the handshake ends in the hang guard").expect("the handshake");
         SmtpClient { stream: ClientStream::Tls(Box::new(tls)), buffer: Vec::new() }
+    }
+}
+
+/// The EICAR test text: each virus scanner finds it as a virus (mail-3 Task 9).
+pub const EICAR: &str = r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+/// The most bytes of one `INSTREAM` chunk that [`FakeClamd`] takes (ruling 18).
+const FAKE_CLAMD_MAX_CHUNK: usize = 64 * 1024;
+
+/// What [`FakeClamd`] read of one scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClamdScan {
+    /// True when the first bytes were `zINSTREAM\0`.
+    pub command_ok: bool,
+    /// The length of each chunk, in order (the zero length of the end not included).
+    pub chunks: Vec<usize>,
+    /// True when the zero length of the end came.
+    pub ended: bool,
+    /// The bytes of the chunks.
+    pub bytes: Vec<u8>,
+}
+
+/// How [`FakeClamd`] answers.
+#[derive(Debug, Clone, Copy)]
+enum ClamdMode {
+    /// As clamd: `stream: OK`, or `stream: Eicar-Test-Signature FOUND` when the bytes hold [`EICAR`]; an error text
+    /// for a command or a chunk that the protocol does not permit.
+    Answer,
+    /// It reads the scan and never answers.
+    Silent,
+    /// It reads the scan and answers this text (with the `\0` end).
+    Text(&'static str),
+}
+
+/// An in-process clamd of the tests on loopback, port 0 (mail-3 Task 9). It records each scan. Its drop stops it and
+/// closes each connection.
+pub struct FakeClamd {
+    scans: Arc<Mutex<Vec<ClamdScan>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for FakeClamd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeClamd").finish_non_exhaustive()
+    }
+}
+
+impl Drop for FakeClamd {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FakeClamd {
+    /// A clamd that answers as clamd does, and its address.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn start() -> (FakeClamd, std::net::SocketAddr) {
+        FakeClamd::tcp(ClamdMode::Answer).await
+    }
+
+    /// A clamd that reads each scan and never answers.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn silent() -> (FakeClamd, std::net::SocketAddr) {
+        FakeClamd::tcp(ClamdMode::Silent).await
+    }
+
+    /// A clamd that answers `text` to each scan (for example `INSTREAM size limit exceeded`).
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn answering(text: &'static str) -> (FakeClamd, std::net::SocketAddr) {
+        FakeClamd::tcp(ClamdMode::Text(text)).await
+    }
+
+    /// A clamd that answers as clamd does on the unix socket `path`.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    #[must_use]
+    pub fn start_unix(path: &std::path::Path) -> FakeClamd {
+        let listener = tokio::net::UnixListener::bind(path).expect("the fake clamd binds its socket");
+        let scans = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&scans);
+        let task = ferrobase_spawn::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                ferrobase_spawn::spawn_in(&mut connections, fake_clamd_session(stream, ClamdMode::Answer, Arc::clone(&recorded)));
+            }
+        });
+        FakeClamd { scans, task }
+    }
+
+    async fn tcp(mode: ClamdMode) -> (FakeClamd, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("the fake clamd binds");
+        let addr = listener.local_addr().expect("the address of the fake clamd");
+        let scans = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&scans);
+        let task = ferrobase_spawn::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                ferrobase_spawn::spawn_in(&mut connections, fake_clamd_session(stream, mode, Arc::clone(&recorded)));
+            }
+        });
+        (FakeClamd { scans, task }, addr)
+    }
+
+    /// Each scan that the fake read up to its end or the close of the client, in order. The fake records a scan before
+    /// it answers, so a scan that got its answer is in the list.
+    #[must_use]
+    pub fn scans(&self) -> Vec<ClamdScan> {
+        self.scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// One connection of [`FakeClamd`].
+async fn fake_clamd_session<S>(mut stream: S, mode: ClamdMode, scans: Arc<Mutex<Vec<ClamdScan>>>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut scan = ClamdScan::default();
+    let mut command = [0_u8; 10];
+    let mut framing_ok = stream.read_exact(&mut command).await.is_ok() && command == *b"zINSTREAM\0";
+    scan.command_ok = framing_ok;
+    while framing_ok {
+        let mut length = [0_u8; 4];
+        if stream.read_exact(&mut length).await.is_err() {
+            break;
+        }
+        let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+        if length == 0 {
+            scan.ended = true;
+            break;
+        }
+        scan.chunks.push(length);
+        framing_ok = length <= FAKE_CLAMD_MAX_CHUNK;
+        let mut chunk = vec![0_u8; length.min(FAKE_CLAMD_MAX_CHUNK)];
+        if !framing_ok || stream.read_exact(&mut chunk).await.is_err() {
+            break;
+        }
+        scan.bytes.extend_from_slice(&chunk);
+    }
+    let answer = match mode {
+        ClamdMode::Silent => None,
+        ClamdMode::Text(text) => Some(text.to_string()),
+        ClamdMode::Answer if !scan.command_ok => Some("UNKNOWN COMMAND".to_string()),
+        ClamdMode::Answer if !framing_ok || !scan.ended => Some("INSTREAM: framing error".to_string()),
+        ClamdMode::Answer if scan.bytes.windows(EICAR.len()).any(|window| window == EICAR.as_bytes()) => {
+            Some("stream: Eicar-Test-Signature FOUND".to_string())
+        }
+        ClamdMode::Answer => Some("stream: OK".to_string()),
+    };
+    scans.lock().unwrap_or_else(PoisonError::into_inner).push(scan);
+    let Some(answer) = answer else {
+        // Silent: the connection stays open until the client closes it or the fake stops.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        return;
+    };
+    let _ = stream.write_all(format!("{answer}\0").as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// One request that [`FakeRspamd`] got.
+#[derive(Debug, Clone, Default)]
+pub struct RspamdRequest {
+    /// The method.
+    pub method: String,
+    /// The path.
+    pub path: String,
+    /// Each header, in order: the name in lower case and the value.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl RspamdRequest {
+    /// Each value of the header `name` (lower case), in order.
+    #[must_use]
+    pub fn values(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(key, _)| key == name).map(|(_, value)| value.as_str()).collect()
+    }
+}
+
+/// How [`FakeRspamd`] answers.
+#[derive(Debug, Clone)]
+enum RspamdMode {
+    /// `200` with this body.
+    Body(String),
+    /// It records the request and never answers.
+    Silent,
+}
+
+/// An in-process rspamd of the tests on loopback, port 0 (mail-3 Task 9). It records each request. Its drop stops it.
+pub struct FakeRspamd {
+    requests: Arc<Mutex<Vec<RspamdRequest>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for FakeRspamd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeRspamd").finish_non_exhaustive()
+    }
+}
+
+impl Drop for FakeRspamd {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FakeRspamd {
+    /// An rspamd that answers each request with the JSON `{"action": action, "score": score}`, and its address.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn start(action: &str, score: f64) -> (FakeRspamd, std::net::SocketAddr) {
+        let body = serde_json::json!({ "action": action, "score": score, "required_score": 15.0 }).to_string();
+        FakeRspamd::serve(RspamdMode::Body(body)).await
+    }
+
+    /// An rspamd that answers each request with `body` as it is (for example a body that is not JSON).
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn answering(body: &str) -> (FakeRspamd, std::net::SocketAddr) {
+        FakeRspamd::serve(RspamdMode::Body(body.to_string())).await
+    }
+
+    /// An rspamd that records each request and never answers.
+    ///
+    /// # Panics
+    /// When the bind fails: this is a test helper.
+    pub async fn silent() -> (FakeRspamd, std::net::SocketAddr) {
+        FakeRspamd::serve(RspamdMode::Silent).await
+    }
+
+    async fn serve(mode: RspamdMode) -> (FakeRspamd, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("the fake rspamd binds");
+        let addr = listener.local_addr().expect("the address of the fake rspamd");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handler = move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: bytes::Bytes| {
+            let recorded = Arc::clone(&recorded);
+            let mode = mode.clone();
+            async move {
+                let request = RspamdRequest {
+                    method: method.to_string(),
+                    path: uri.path().to_string(),
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+                        .collect(),
+                    body: body.to_vec(),
+                };
+                recorded.lock().unwrap_or_else(PoisonError::into_inner).push(request);
+                match mode {
+                    RspamdMode::Body(body) => body,
+                    RspamdMode::Silent => std::future::pending().await,
+                }
+            }
+        };
+        let router = axum::Router::new().fallback(handler);
+        let task = ferrobase_spawn::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (FakeRspamd { requests, task }, addr)
+    }
+
+    /// Each request that the fake got, in order. The fake records a request before it answers.
+    #[must_use]
+    pub fn requests(&self) -> Vec<RspamdRequest> {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }

@@ -143,8 +143,8 @@ pub struct ParsedMessage {
     pub snippet: String,
     /// A part with disposition `attachment`, or a named part that is not `text/*` (ruling 16).
     pub has_attachments: bool,
-    /// Each file name of each entry of the part list: the `filename` of Content-Disposition and the `name` of
-    /// Content-Type (both, when both are given), decoded (RFC 2231, RFC 2047). A name above [`MAX_ID_BYTES`] keeps its
+    /// Each file name of each entry of the part list: the `filename` and the `name` of Content-Disposition and of
+    /// Content-Type (each one that is given, one time), decoded (RFC 2231, RFC 2047). A name above [`MAX_ID_BYTES`] keeps its
     /// last bytes, so its extension stays. The built-in filter reads them (ruling 14, `executable_attachment`); a client
     /// can show and save either name.
     pub file_names: Vec<String>,
@@ -416,12 +416,26 @@ fn walk<'m>(raw: &[u8], root: MessagePart<'m>, max_parts: usize) -> Vec<Walked> 
     out
 }
 
-/// The file names of `part`: the `filename` of Content-Disposition and the `name` of Content-Type, each one not empty,
-/// each cut to its last [`MAX_ID_BYTES`] bytes (the extension is at the end).
+/// The file names of `part`: the `filename` and the `name` of Content-Disposition and of Content-Type (a sender can put
+/// either parameter on either header, and a client can show either), each one not empty, each cut to its last
+/// [`MAX_ID_BYTES`] bytes (the extension is at the end). The same name two times is kept one time.
 fn file_names(part: MessagePart<'_>) -> Vec<String> {
-    let disposition = part.content_disposition().and_then(|disposition| disposition.attribute("filename"));
-    let content_type = part.content_type().and_then(|content_type| content_type.attribute("name"));
-    [disposition, content_type].into_iter().flatten().filter(|name| !name.is_empty()).map(|name| cut_front(name, MAX_ID_BYTES)).collect()
+    let disposition = part.content_disposition();
+    let content_type = part.content_type();
+    let fields = [
+        disposition.and_then(|disposition| disposition.attribute("filename")),
+        disposition.and_then(|disposition| disposition.attribute("name")),
+        content_type.and_then(|content_type| content_type.attribute("name")),
+        content_type.and_then(|content_type| content_type.attribute("filename")),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for name in fields.into_iter().flatten().filter(|name| !name.is_empty()) {
+        let name = cut_front(name, MAX_ID_BYTES);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The last at most `max` bytes of the text, from a character boundary.

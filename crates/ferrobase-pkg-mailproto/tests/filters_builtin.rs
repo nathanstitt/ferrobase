@@ -104,7 +104,7 @@ fn score(raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, settings: &MailSet
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = ours();
-    let input = FilterInput { envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
+    let input = FilterInput { id: "tx-1", envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     score_message(&input, settings)
 }
 
@@ -480,6 +480,34 @@ fn executable_names() {
     }
 }
 
+/// Task 9 (fold-in of the Task 8 review): each name field counts, also `name` on Content-Disposition and `filename` on
+/// Content-Type; a decode error of mail-parser (a charset that it does not know, a bad `%` escape) keeps the name with
+/// its extension. The twins: the same fields with a `.txt` name do not count.
+#[test]
+fn attachment_name_fields() {
+    let settings = settings(&[]);
+    let pass = passing("b.test");
+    let none = DnsblResult::default();
+    let cases = [
+        ("name=\"a.txt\"", "filename=\"a.txt\"; name=\"a.exe\"", true, "a.exe"),
+        ("name=\"a.txt\"; filename=\"a.exe\"", "filename=\"a.txt\"", true, "a.exe"),
+        ("name=\"a.txt\"", "filename*=x-unknown-charset''report%2Eexe", true, ".exe"),
+        ("name=\"a.txt\"", "filename*=UTF-8''report%ZZ.exe", true, ".exe"),
+        ("name=\"a.txt\"", "filename=\"a.txt\"; name=\"b.txt\"", false, "b.txt"),
+        ("name=\"a.txt\"; filename=\"b.txt\"", "filename=\"a.txt\"", false, "b.txt"),
+        ("name=\"a.txt\"", "filename*=x-unknown-charset''report%2Etxt", false, ".txt"),
+        ("name=\"a.txt\"", "filename*=UTF-8''report%ZZ.txt", false, ".txt"),
+    ];
+    for (type_params, disposition_params, counts, name_end) in cases {
+        let raw = with_name_fields(type_params, disposition_params);
+        let parsed = parse(&raw);
+        let case = format!("{type_params} / {disposition_params}");
+        assert!(parsed.file_names.iter().any(|name| name.ends_with(name_end)), "{case}: {:?}", parsed.file_names);
+        let result = score(&raw, &pass, &none, &settings);
+        assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{case}: {result:?}");
+    }
+}
+
 /// A message from `b.test` with one attachment whose Content-Type has the parameters `type_params` and whose
 /// Content-Disposition has the parameters `disposition_params`.
 fn with_name_fields(type_params: &str, disposition_params: &str) -> Vec<u8> {
@@ -590,6 +618,6 @@ async fn chain_with(inst: &MailInstance, raw: &[u8], auth: &AuthResults, dnsbl: 
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = ours();
-    let input = FilterInput { envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
+    let input = FilterInput { id: "tx-1", envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
 }

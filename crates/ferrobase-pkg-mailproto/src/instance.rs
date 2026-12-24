@@ -35,6 +35,8 @@ pub struct MailInstance {
     pub dns: Arc<dyn Dns>,
     /// The DNSBL client of `dnsbl.zones` on [`MailInstance::dns`] (spec 12.3).
     pub dnsbl: Dnsbl,
+    /// The clients of clamd and rspamd of the filter chain (spec 14.1), made one time from the settings.
+    pub(crate) external: crate::filters::External,
     /// A test seam (feature `test-support`): the bound of the DNSBL wait of the sessions, in place of
     /// [`crate::dnsbl::WAIT`].
     #[cfg(feature = "test-support")]
@@ -207,11 +209,13 @@ impl MailInstance {
         let (stop, _) = watch::channel(false);
         let (passes, _) = watch::channel(0);
         let dnsbl = Dnsbl::new(Arc::clone(&dns), settings.dnsbl_zones.clone());
+        let external = crate::filters::External::new(&settings);
         Arc::new(MailInstance {
             cx,
             settings: Arc::new(settings),
             dns,
             dnsbl,
+            external,
             #[cfg(feature = "test-support")]
             dnsbl_wait: Mutex::default(),
             #[cfg(feature = "test-support")]

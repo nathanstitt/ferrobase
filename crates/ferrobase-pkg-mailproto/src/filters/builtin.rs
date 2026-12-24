@@ -64,6 +64,7 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
         action: Verdict::Accept,
         score: 0.0,
         reasons: Vec::new(),
+        smtp_reply: None,
         smtp_code: None,
         smtp_text: None,
         auth: input.auth.clone(),

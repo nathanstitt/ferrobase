@@ -9,6 +9,7 @@ mod dns;
 mod dnsbl;
 mod extract;
 mod filters_builtin;
+mod filters_external;
 mod follow;
 mod http;
 mod instance;
