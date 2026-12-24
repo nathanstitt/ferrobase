@@ -24,6 +24,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
+    GuardedOp,
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     audit::{ActorKind, AuditActor, AuditCommit, AuditSet},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
@@ -2231,6 +2232,8 @@ pub(crate) struct Writing<'a, 'f> {
     /// The active ends of the progress handler of `conn` (`crate::progress`): one for each request of server code that
     /// the writer serves now, and one for a raw statement. Shared, so that a request holds its end while it runs.
     pub(crate) ends: std::rc::Rc<crate::progress::Ends>,
+    /// The write guards of the Rust packages: the guards of a user's op inside the transaction (`Place::guards_in_tx`).
+    pub(crate) guards: &'a crate::WriteGuards,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2249,6 +2252,8 @@ pub(crate) struct Tools<'t> {
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
     pub(crate) marks: MarksTable<'t>,
+    /// The write guards of the Rust packages (`Database::write_guards`).
+    pub(crate) guards: &'t crate::WriteGuards,
 }
 
 impl Tools<'_> {
@@ -2293,6 +2298,7 @@ impl<'t> Tools<'t> {
             seat: crate::seat::SeatSlot::Absent,
             seat_cause: None,
             ends: std::rc::Rc::default(),
+            guards: self.guards,
         }
     }
 }
@@ -2347,15 +2353,27 @@ pub(crate) fn apply(
     if crate::audit::is_audit(target) {
         return Err(WriteError::AuditReadOnly);
     }
-    let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
+    // The JS guards need a session; the guards of the Rust packages run with or without one, after the JS guards.
+    let guard_user = authority.user().filter(|_| place.guards_in_tx).cloned();
     // The time of this op's hooks and guards: the record limit covers their CPU time together.
     let mut time = OpTime::default();
     let hook_authority = HookAuthority::of(authority);
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Create,
+                    values: Some(&row),
+                    old: None,
+                };
+                w.guards.check_op(&guarded)?;
             }
             let (sent, row) = prepare_insert(spec, row);
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
@@ -2390,8 +2408,19 @@ pub(crate) fn apply(
             let spec = unknown(w.schema, &collection)?;
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Update,
+                    values: Some(&set),
+                    old: stored.as_ref(),
+                };
+                w.guards.check_op(&guarded)?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
@@ -2423,8 +2452,19 @@ pub(crate) fn apply(
         Op::Delete { collection, id } => {
             let spec = unknown(w.schema, &collection)?;
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Delete, user, None, stored.as_ref())?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Delete, user, None, stored.as_ref())?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Delete,
+                    values: None,
+                    old: stored.as_ref(),
+                };
+                w.guards.check_op(&guarded)?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
@@ -4281,6 +4321,9 @@ pub struct Database {
     readers_opened: AtomicU64,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
+    /// The write guards of the Rust packages (`Database::write_guards`); the writer thread holds the same table, for the
+    /// guards of a user's op inside a transaction.
+    pub(crate) write_guards: crate::WriteGuards,
 }
 
 /// See `Database::use_state`.
@@ -4904,6 +4947,8 @@ struct WriterSide {
     read_only: crate::ReadOnly,
     /// The statistics generation (`Database::stats`): the writer raises it after an optimize that analyzed a table.
     stats: Arc<AtomicU64>,
+    /// The write guards of the Rust packages (`Database::write_guards`).
+    guards: crate::WriteGuards,
 }
 
 fn writer_loop(
@@ -4915,7 +4960,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, stats } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, stats, guards } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4977,6 +5022,7 @@ fn writer_loop(
         next_job: &next_job,
         wake,
         marks: None,
+        guards: &guards,
     };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
@@ -6914,6 +6960,8 @@ impl Database {
         let writer_read_only = read_only.clone();
         let stats = Arc::new(AtomicU64::new(0));
         let writer_stats = stats.clone();
+        let write_guards = crate::WriteGuards::default();
+        let writer_guards = write_guards.clone();
         // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
         let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
@@ -6955,6 +7003,7 @@ impl Database {
                                 next_job: writer_next_job,
                                 read_only: writer_read_only,
                                 stats: writer_stats,
+                                guards: writer_guards,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -7009,6 +7058,7 @@ impl Database {
             #[cfg(any(test, feature = "test-support"))]
             readers_opened: AtomicU64::new(0),
             seat_code: Mutex::new(None),
+            write_guards,
         })
     }
 

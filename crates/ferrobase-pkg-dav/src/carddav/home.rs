@@ -158,8 +158,12 @@ pub const MAX_MEMBERS: usize = 1_000;
 /// the same book that the user reads. A hidden card, a card of another book and a UID of no card get this one answer.
 #[must_use]
 pub fn group_member_invalid() -> DavError {
-    DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: "dav_group_member_invalid" }
+    DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: GROUP_MEMBER_INVALID }
 }
+
+/// The code of [`group_member_invalid`]: also the reason of the refusal of the write guard of cards
+/// (the module `carddav::guard`) on each other write path.
+pub const GROUP_MEMBER_INVALID: &str = "dav_group_member_invalid";
 
 /// True when the `kind` index column of the card `row` of `entry` is `group` (fix round 2 of Task 3). False for an entry
 /// with no `kind` column and for a row of another value.

@@ -56,6 +56,7 @@ pub mod uninstall;
 mod user_read;
 mod users_fields;
 mod wire;
+mod write_guard;
 mod write_key;
 
 pub use aggregate::{
@@ -139,4 +140,5 @@ pub use user_read::{
 };
 pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
+pub use write_guard::{GuardedOp, WriteGuard, WriteGuards};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};

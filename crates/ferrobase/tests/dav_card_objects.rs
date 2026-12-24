@@ -542,6 +542,98 @@ fn a_moved_group_needs_its_members_in_the_target() {
     assert_eq!(team["book"], json!(seeded.shared_book), "the group moved");
 }
 
+/// A web card of the book `book` with the test id of `key`, the `.vcf` text of the fixture `file` and the `kind` column
+/// `kind`.
+fn web_vcf_card(book: &str, key: &str, file: &str, kind: &str) -> Value {
+    let mut row = web_card(book, key, key);
+    row["vcf"] = json!(String::from_utf8(fixture(file)).unwrap_or_default());
+    row["kind"] = json!(kind);
+    row
+}
+
+/// The `writeResult` of a web insert of `row` into `contacts/cards` by `user`.
+fn web_insert(dav: &DavApp, user: &str, row: Value) -> Value {
+    dav.sync_write(user, json!([{ "op": "insert", "collection": "contacts/cards", "row": row }]))
+}
+
+/// The refusal of a write guard of a group member (plan dav-4, Task 3c): `rejected` with the reason
+/// `dav_group_member_invalid`.
+fn member_refusal(answer: &Value) -> Value {
+    assert_eq!(answer["error"]["code"], "rejected", "{answer}");
+    assert_eq!(answer["error"]["reason"], "dav_group_member_invalid", "{answer}");
+    answer["error"].clone()
+}
+
+/// V12c (plan dav-4, Task 3c, condition 2; ruling 11; S1): a web write (the record API) of a group card runs the member
+/// check too. A group whose member is a card of Bob's book that Ann cannot read, a card of `Shared` (another book), or a
+/// UID of no card is refused with one refusal, and no row is stored. A change of `kind` to `group` on a card whose text
+/// has a MEMBER line of no card is refused too, and the card keeps its kind. The twins: a group of two cards of Ann's
+/// book is stored, and the same change of `kind` on a card whose members are cards of Ann's book passes. A batch that
+/// makes a card and changes its kind to `group` is refused: the update has no stored row (fail closed).
+#[test]
+fn a_web_write_of_a_group_checks_its_members() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, book) = (&seeded.ann, &seeded.ann_book);
+    let mut refusals = BTreeSet::new();
+    for (key, file) in [("v12c-bob", "g02-member-bob.vcf"), ("v12c-shared", "g01-member-shared.vcf"), ("v12c-none", "g03-member-none.vcf")]
+    {
+        let answer = web_insert(&dav, ann, web_vcf_card(book, key, file, "group"));
+        refusals.insert(member_refusal(&answer).to_string());
+        assert!(card_row(&dav, ann, &test_id(key)).is_none(), "{file}: no row");
+    }
+    assert_eq!(refusals.len(), 1, "one refusal for each case: {refusals:#?}");
+    let twin = web_insert(&dav, ann, web_vcf_card(book, "v12c-ann", "g04-members-4.0.vcf", "group"));
+    assert!(twin["error"].is_null(), "the twin: {twin}");
+    assert!(card_row(&dav, ann, &test_id("v12c-ann")).is_some(), "the twin is stored");
+
+    let to_group = |key: &str| {
+        dav.sync_write(ann, json!([{ "op": "update", "collection": "contacts/cards", "id": test_id(key), "set": { "kind": "group" } }]))
+    };
+    let stored = web_insert(&dav, ann, web_vcf_card(book, "v12c-later", "g08-nokind-member-none.vcf", "individual"));
+    assert!(stored["error"].is_null(), "a card that is no group has no member to check: {stored}");
+    assert!(refusals.contains(&member_refusal(&to_group("v12c-later")).to_string()), "the same refusal");
+    let later = card_row(&dav, ann, &test_id("v12c-later")).unwrap_or_else(|| panic!("no row"));
+    assert_eq!(later["kind"], "individual", "the refused update changed nothing");
+    let stored = web_insert(&dav, ann, web_vcf_card(book, "v12c-good", "g09-nokind-members-ann.vcf", "individual"));
+    assert!(stored["error"].is_null(), "{stored}");
+    let twin = to_group("v12c-good");
+    assert!(twin["error"].is_null(), "the twin: {twin}");
+    let later = card_row(&dav, ann, &test_id("v12c-good")).unwrap_or_else(|| panic!("no row"));
+    assert_eq!(later["kind"], "group", "the twin changed the kind");
+
+    // One batch that makes a card that is no group and then changes its kind: the guard of the update has no stored
+    // row to read the text from, so it refuses (fail closed). The twin is the two writes above, one after the other.
+    let card = web_vcf_card(book, "v12c-batch", "g08-nokind-member-none.vcf", "individual");
+    let batch = json!([
+        { "op": "insert", "collection": "contacts/cards", "row": card },
+        { "op": "update", "collection": "contacts/cards", "id": test_id("v12c-batch"), "set": { "kind": "group" } },
+    ]);
+    assert!(refusals.contains(&member_refusal(&dav.sync_write(ann, batch)).to_string()), "the same refusal");
+    assert!(card_row(&dav, ann, &test_id("v12c-batch")).is_none(), "the batch stored no row");
+}
+
+/// V12d (plan dav-4, Task 3c; ruling 11; S1): the member read of the guard of a web write is made as the user. A read
+/// rule hides the card `Hidden` of Ann's own book, so the book filter does not refuse it: a web group whose member is
+/// its UID is refused. The twin: with no rule edit, the same group is stored.
+#[test]
+fn a_web_group_of_a_hidden_card_of_the_same_book_is_refused() {
+    let group_answer = |dav: &DavApp| {
+        let (ann, client) = (&dav.seeded.ann, dav.client(ANN));
+        let book = &dav.seeded.ann_book;
+        let hidden = put(&client, &card(ann, book, "hidden.vcf"), &fixture("h03-hidden.vcf"), &[]);
+        assert_eq!(hidden.status, 201, "{}", shown(&hidden));
+        web_insert(dav, ann, web_vcf_card(book, "v12d-group", "g06-member-hidden.vcf", "group"))
+    };
+    let dav = DavApp::start_edited(hide_named, &[]);
+    member_refusal(&group_answer(&dav));
+    assert!(card_row(&dav, &dav.seeded.ann, &test_id("v12d-group")).is_none(), "no row");
+
+    let twin = DavApp::start();
+    let answer = group_answer(&twin);
+    assert!(answer["error"].is_null(), "the twin: {answer}");
+}
+
 /// The `dav.hooks` entry of the copy of V13: it refuses a `beforeWrite` of an address book card with the full name
 /// `Refuse me`; its `read` hook gives the full name `Busy` for the card `Busy me`, a `kind` of a wrong value for the card
 /// `Wrong type` and a calendar key for the card `Wrong key`.

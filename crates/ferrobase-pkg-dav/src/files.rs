@@ -105,6 +105,9 @@ pub(crate) fn refusal(status: u16, code: &'static str) -> DavError {
 /// The refusal of a write of a data handle that is not `Stale` (the caller judges a stale row itself).
 pub(crate) fn write_refusal(error: &DataError) -> DavError {
     match error {
+        // The write guard of cards (plan dav-4, Task 3c) refused a group member that the check of the DAV write passed
+        // (a member changed between the two): the answer of that check, with the same code.
+        DataError::Hook { code, .. } if code == crate::carddav::home::GROUP_MEMBER_INVALID => crate::carddav::home::group_member_invalid(),
         DataError::Rule | DataError::Hook { .. } => need_privileges(),
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),

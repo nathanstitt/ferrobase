@@ -26,7 +26,7 @@ use crate::{
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
     packages::PackageAccess,
-    scalar::{Row, User, Value},
+    scalar::{Row, User},
     session::{Origin, ServerCode, Written},
 };
 
@@ -301,28 +301,18 @@ impl PackageDb {
             None => (code, None),
         };
         let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
-        if let Some(held) = session.as_mut() {
-            let ids: Vec<(CollectionName, RowId)> = ops
-                .iter()
-                .map(|op| match op {
-                    Op::Insert { collection, row } => {
-                        let id = match row.get("id") {
-                            Some(Value::Text(id)) => id.clone(),
-                            _ => String::new(),
-                        };
-                        (collection.clone(), RowId::from(id))
-                    }
-                    Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-                })
-                .collect();
-            let stored = self.database.stored_rows(user, &ids).map_err(|error| match error {
+        // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c).
+        let guards = self.database.write_guards();
+        if session.is_some() || guards.covers(&ops) {
+            // An insert has no `old` record; a row that the user cannot read is `None` too.
+            let old = self.database.guard_olds(user, &ops).map_err(|error| match error {
                 QueryError::Stopped => WriteError::Busy,
                 other => WriteError::Storage(other.to_string()),
             })?;
-            // An insert has no `old` record; a row that the user cannot read is `None` too.
-            let old: Vec<Option<Row>> =
-                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin, &ops, &old)?;
+            if let Some(held) = session.as_mut() {
+                code.guard(held.as_mut(), user, &origin, &ops, &old)?;
+            }
+            guards.check_batch(user, &origin, &ops, &old)?;
         }
         self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }

@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:group-8@example.test
+FN:Kind Later None
+MEMBER:urn:uuid:ffffffff-0000-4000-8000-000000000000
+END:VCARD

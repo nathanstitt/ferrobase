@@ -221,6 +221,11 @@ impl RustPackage for Dav {
     fn registry_types(&self) -> Option<&'static str> {
         Some(include_str!("../dav-registries.d.ts"))
     }
+
+    /// The group member check of cards on every write path (plan dav-4, Task 3c; the module `carddav::guard`).
+    fn guard(&self, cx: &Arc<PackageContext>) -> Option<Arc<dyn ferrobase_packages::package_guard::RustGuard>> {
+        Some(Arc::new(carddav::guard::CardGuard::new(cx.clone())))
+    }
 }
 
 /// The predicate of spec 10.3: the method is not `GET` or `HEAD`, or the scheme of `Authorization` is `Basic` (any case).

@@ -9,6 +9,7 @@ pub mod build;
 pub mod codec;
 pub mod convert;
 pub mod entry;
+pub(crate) mod guard;
 pub mod home;
 pub mod index;
 pub mod merge;

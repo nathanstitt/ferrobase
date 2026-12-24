@@ -406,6 +406,66 @@ fn a_package_writes_in_its_start_after_a_set_change() {
     assert_eq!((status, &body["row"]["title"]), (200, &json!("start")), "{body}");
 }
 
+/// The `writeResult` of a sync write of `ops` by the user `name` (the record API of the web app).
+fn sync_write(running: &Running, name: &str, ops: Value) -> Value {
+    let answer = auth_json(running.data.path(), &["token", "--user", &test_id(name)], "");
+    assert_eq!(answer["ok"], true, "no token for {name}");
+    let token = answer["result"]["accessToken"].as_str().unwrap_or_default().to_string();
+    let port = running.server.port();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let (mut client, ready) = ferrobase_sync::test_support::Client::connect_with_token(port, &token).await;
+        assert_eq!(ready["t"], "ready", "the sync socket of {name} did not get ready: {ready}");
+        tokio::time::timeout(HANG_GUARD, client.write("write", ops)).await.expect("no writeResult of the write")
+    })
+}
+
+/// The reason of the refusal of a sync write (`null` for a write that passed).
+fn sync_reason(answer: &Value) -> &Value {
+    &answer["error"]["reason"]
+}
+
+/// K8 (plan dav-4, Task 3c, condition 3): the JS guard of `crm` and the Rust guard of `fbtest` both run on `crm/deals`
+/// (which a `fbtest.labels` value of `crm` maps to `fbtest`), on a write of the user handle of a Rust package and on a
+/// sync write: the refusal of each is seen, and the twin passes both. No refused row is stored. The guard of `fbtest`
+/// does not run on `other/stuff`, which `fbtest` may not address, and no guard runs for a system write.
+#[test]
+fn a_js_guard_and_a_rust_guard_both_run() {
+    use ferrobase_pkg_fbtest::{GUARD_REASON, GUARD_TITLE};
+    let running = start();
+    let refused_by = |status: u16, body: &Value| {
+        assert!((400..500).contains(&status), "{status} {body}");
+        assert_eq!(body["error"]["kind"], "hook", "{body}");
+        body["error"]["code"].as_str().unwrap_or_default().to_string()
+    };
+    let (status, body) = insert(&running, Some("alice"), "crm/deals", deal("alice", "k8-js", "no"));
+    assert_eq!(refused_by(status, &body), "crm_no");
+    let (status, body) = insert(&running, Some("alice"), "crm/deals", deal("alice", "k8-rust", GUARD_TITLE));
+    assert_eq!(refused_by(status, &body), GUARD_REASON);
+    let (status, body) = insert(&running, Some("alice"), "crm/deals", deal("alice", "k8-ok", "ok"));
+    assert_eq!(status, 200, "the twin: {body}");
+
+    let sync_insert = |key: &str, title: &str| {
+        sync_write(&running, "alice", json!([{ "op": "insert", "collection": "crm/deals", "row": deal("alice", key, title) }]))
+    };
+    assert_eq!(sync_reason(&sync_insert("k8-sjs", "no")), "crm_no");
+    assert_eq!(sync_reason(&sync_insert("k8-srust", GUARD_TITLE)), GUARD_REASON);
+    let twin = sync_insert("k8-sok", "ok");
+    assert!(twin["error"].is_null(), "the sync twin: {twin}");
+    let update = json!([{ "op": "update", "collection": "crm/deals", "id": test_id("k8-sok"), "set": { "title": GUARD_TITLE } }]);
+    assert_eq!(sync_reason(&sync_write(&running, "alice", update)), GUARD_REASON, "an update runs the guard too");
+    for key in ["k8-js", "k8-rust", "k8-sjs", "k8-srust"] {
+        assert_eq!(get(&running, None, "crm/deals", &test_id(key)).1["row"], Value::Null, "{key}: a refused write stored no row");
+    }
+    assert_eq!(get(&running, None, "crm/deals", &test_id("k8-sok")).1["row"]["title"], "OK", "the refused update changed nothing");
+
+    let stuff = json!([{ "op": "insert", "collection": "other/stuff", "row": { "id": test_id("k8-stuff"), "title": GUARD_TITLE } }]);
+    let stuff = sync_write(&running, "alice", stuff);
+    assert!(stuff["error"].is_null(), "fbtest may not address other/stuff, so its guard does not run: {stuff}");
+    let (status, body) = insert(&running, None, "crm/deals", deal("bob", "k8-system", GUARD_TITLE));
+    assert_eq!(status, 200, "no guard runs for a system write: {body}");
+}
+
 /// K7 (fix round 1): an empty user id is a bad request in each route; it never reaches `as_user`. The twin: the id of a
 /// user passes.
 #[test]

@@ -358,23 +358,6 @@ pub fn decl_values(registries: &[RegistryDecl], read: impl Fn(&str) -> Result<Ve
     values
 }
 
-/// The id of each op's row, for `Database::stored_rows`: an insert names the id of its row (or an empty id, which no stored
-/// row has).
-fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
-    ops.iter()
-        .map(|op| match op {
-            Op::Insert { collection, row } => {
-                let id = match row.get("id") {
-                    Some(Value::Text(id)) => id.clone(),
-                    _ => String::new(),
-                };
-                (collection.clone(), RowId::from(id))
-            }
-            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-        })
-        .collect()
-}
-
 /// A client write after its checks and its guards: what the writer gets.
 struct Ready {
     ops: Vec<Op>,
@@ -438,6 +421,19 @@ impl PackageData {
             return None;
         }
         Some(PackageData { mark, may_write, ..self })
+    }
+
+    /// The same handle with no write: each write is refused with `Scope`. The handle of a write guard of a Rust package
+    /// (`crate::package_guard`) is one, so that a guard cannot write (a write would wait for the writer, which can be
+    /// the thread of the guard).
+    pub(crate) fn read_only(self) -> PackageData {
+        PackageData { may_write: false, ..self }
+    }
+
+    /// True when the package of the handle may address `collection` now (ruling 9): its own, a peer's, or one that a
+    /// data registry value names for it.
+    pub(crate) fn may_address(&self, collection: &CollectionName) -> bool {
+        self.reach.check(collection).is_ok()
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
@@ -619,13 +615,18 @@ impl PackageData {
         // A write of server code (a Rust package): the source `Server`.
         let origin =
             Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
-        if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
+        // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c), only for a user.
+        let guards = self.database().write_guards();
+        if let Authority::User(user) = &self.authority
+            && (session.is_some() || guards.covers(&ops))
+        {
             // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
             // oracle), and `None` for an insert.
-            let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
-            let old: Vec<Option<Row>> =
-                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
+            let old = self.database().guard_olds(user, &ops).map_err(query_error)?;
+            if let Some(held) = session.as_mut() {
+                code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
+            }
+            guards.check_batch(user, &origin, &ops, &old).map_err(write_error)?;
         }
         Ok(Ready { ops, expect, session, decided, origin })
     }

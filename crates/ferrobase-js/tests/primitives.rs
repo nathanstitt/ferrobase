@@ -1305,6 +1305,54 @@ jobs.define('out', async ({ payload }) => {
     assert_eq!(server.run("tx", &payload), Ok("\"rejected 1\"".to_string()));
 }
 
+/// The write guard of a Rust package in the tests (plan dav-4, Task 3c): it refuses a create of a note with the title
+/// `rust-no`.
+struct TitleGuard;
+
+impl ferrobase_data::WriteGuard for TitleGuard {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == notes() && operation == ferrobase_data::Operation::Create
+    }
+
+    fn check(&self, op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        match op.values.and_then(|values| values.get("title")) {
+            Some(Value::Text(title)) if title == "rust-no" => {
+                Err(WriteError::Rejected { reason: "rust_no".into(), message: "no".into(), field: Some("title".into()) })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Plan dav-4, Task 3c: the guard of a Rust package runs for a write of `db.as(user)` (before the transaction) and of
+/// `tx.as(user)` (inside it), also in a bundle with no hook (no session). Its refusal is the refusal of the write, and
+/// no row is stored. The twins: another title passes, and a system write (`db` with full authority) runs no guard.
+#[test]
+fn a_rust_guard_runs_for_db_as_user_and_tx_as_user() {
+    let server = server(
+        "jobs.define('out', async ({ payload }) => {
+    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('tx', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('system', async ({ payload }) => {
+    try { await db.create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+",
+    );
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(run("tx", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(count(), 0, "a refused write stored a row");
+    assert_eq!(run("out", "ok"), Ok("\"ran\"".to_string()), "the twin of db.as(user)");
+    assert_eq!(run("tx", "ok"), Ok("\"ran\"".to_string()), "the twin of tx.as(user)");
+    assert_eq!(run("system", "rust-no"), Ok("\"ran\"".to_string()), "no guard runs for a system write");
+    assert_eq!(count(), 3);
+}
+
 /// F2: a record write of a job whose call ended (its limit) while the write waited for the writer is not stored, and
 /// its server session is given back. Spec 8.9: the job runs again, so a late commit would store the write twice.
 #[test]

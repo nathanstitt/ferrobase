@@ -672,6 +672,45 @@ impl MappingCache {
     }
 }
 
+/// The `dav.addressbooks` entries of one pool generation, for the write guard of cards (plan dav-4, Task 3c;
+/// [`crate::carddav::guard`]).
+type CachedBooks = Option<(PoolKey, u64, Arc<Vec<Arc<BookEntryTyped>>>)>;
+
+/// The checked `dav.addressbooks` entries of the current pool generation for the write guard of cards (plan dav-4, Task
+/// 3c). The guard runs inside a write, also on the writer thread, so it cannot wait at the gate of [`MappingCache`]: a
+/// build there holds the gate while its `watch` waits for the writer. This cache builds the entries with no watch (a
+/// build that reads only the registries and the schema) and logs no fault: the build of [`MappingCache`] logs them. An
+/// entry that the watch of that build refuses is still here, so the guard checks more writes, not fewer.
+#[derive(Default)]
+pub struct GuardBooks {
+    cached: Mutex<CachedBooks>,
+}
+
+impl GuardBooks {
+    /// The entries of the current generation of `cx`; `None` when no pool runs or the context has no data parts. No lock
+    /// is held during the build: two builds of one generation give the same entries.
+    pub(crate) fn current(&self, cx: &PackageContext) -> Option<Arc<Vec<Arc<BookEntryTyped>>>> {
+        let pool = cx.pool()?;
+        let (key, generation) = (pool.pool_key(), pool.generation());
+        {
+            let held = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((held_key, held_generation, books)) = held.as_ref()
+                && serves(held_key, *held_generation, &key, generation, PoolKey::same)
+            {
+                return Some(books.clone());
+            }
+        }
+        let data = cx.system()?;
+        let (mapping, _faults) = build(&pool, &data, None, Duration::ZERO);
+        let books = Arc::new(mapping.books);
+        let mut held = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if replaces(held.as_ref().map(|(other, other_generation, _)| (other, *other_generation)), &key, generation, PoolKey::same) {
+            *held = Some((key, generation, books.clone()));
+        }
+        Some(books)
+    }
+}
+
 /// Runs `work` in `spawn_blocking` behind `gate`. The owned guard moves into the blocking task, so the gate is released
 /// only when `work` ends, also when the future of the caller is dropped while `work` runs.
 ///

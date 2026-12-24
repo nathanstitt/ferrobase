@@ -1953,26 +1953,21 @@ fn with_session(
     ends: Instant,
     claim: &Arc<WriteClaim>,
 ) -> Result<Written, DbError> {
-    let Ready { authority, origin, ops, key, .. } = ready;
+    let Ready { authority, origin, ops, key, replayed } = ready;
     let authority = &authority;
-    if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
-        let ids: Vec<(CollectionName, RowId)> = ops
-            .iter()
-            .map(|op| match op {
-                Op::Insert { collection, row } => {
-                    let id = match row.get("id") {
-                        Some(RowValue::Text(id)) => id.clone(),
-                        _ => String::new(),
-                    };
-                    (collection.clone(), RowId::from(id))
-                }
-                Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-            })
-            .collect();
-        let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
-        let old: Vec<Option<Row>> =
-            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = pool.guard_until(lease, user, &origin, &ops, &old, ends) {
+    // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c). A replayed key runs no
+    // guard: it gives its stored answer.
+    let guards = database.write_guards();
+    if let Authority::User(user) = authority
+        && !replayed
+        && (session.is_some() || guards.covers(&ops))
+    {
+        let old = database.guard_olds(user, &ops).map_err(|cause| DbError::from(&cause))?;
+        let checked = match session.as_mut() {
+            Some(lease) => pool.guard_until(lease, user, &origin, &ops, &old, ends),
+            None => Ok(()),
+        };
+        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, &origin, &ops, &old)) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),
