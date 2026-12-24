@@ -1223,6 +1223,7 @@ impl Hub {
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
         let counters = self.counters.clone();
+        let rooms = Arc::downgrade(&self.rooms);
         Box::new(move |commit| {
             counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
             let mut index = locked(&connections);
@@ -1235,6 +1236,12 @@ impl Hub {
             for id in dropped {
                 // The feed and its closer go with no value: the task closes with 1013 (`fell_behind`).
                 index.remove(id);
+            }
+            // After the feeds, and with the lock of the index released: no code calls into the rooms while it holds
+            // `connections` (the lock order of `rooms::room`). The rooms only queue the commit for their recheck task.
+            drop(index);
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.on_commit(&commit);
             }
         })
     }

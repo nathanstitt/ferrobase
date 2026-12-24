@@ -1728,6 +1728,20 @@ impl Schema {
             .collect()
     }
 
+    /// The collections whose update rule names `collection` in an `exists`, sorted. A change to a row of `collection`
+    /// can change which of their rows a user may edit: a Yjs room checks the edit right of its connections again
+    /// (plan 2d-3 Task 12). As `dependents_of`, it reads the rules on each call.
+    #[must_use]
+    pub fn update_dependents_of(&self, collection: &CollectionName) -> Vec<CollectionName> {
+        self.collections
+            .iter()
+            .filter(|(_, definition)| {
+                definition.rules.update.as_ref().is_some_and(|rule| self.rule_dependencies(rule).contains(collection))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The collections that the read rule of `collection` reads: those of its `exists` nodes, and for an `_auditTarget`
     /// those of [`Schema::audit_scope`] for each registered collection. Empty for a pure rule or an unknown collection.
     #[must_use]

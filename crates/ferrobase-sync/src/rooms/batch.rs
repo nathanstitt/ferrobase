@@ -209,6 +209,9 @@ pub(crate) fn message_of(code: &str) -> &'static str {
         "server_busy" => "the server is busy; send the update again later",
         "read_only" => "the connection may not write this document; its updates are dropped",
         "not_allowed" => "the connection may no longer write this document",
+        "refused_read_only" => {
+            "the server refused an update of the connection; it is read-only for this document until the client opens it again"
+        }
         _ => "the server could not store the update; sync again",
     }
 }

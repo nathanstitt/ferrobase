@@ -112,9 +112,30 @@ fn insert_pair(server: &TestServer, name: &str, owner: &str, editor: &str) {
 }
 
 /// Gives the row `name` of `collection` to `owner`: the update rule of the row changes.
-fn give(server: &TestServer, collection: &str, name: &str, owner: &str) {
+async fn give(server: &TestServer, collection: &str, name: &str, owner: &str) {
     let op = json!({"op": "update", "collection": format!("notes/{collection}"), "id": test_id(name), "set": {"owner": test_id(owner)}});
-    server.write_full(json!([op])).unwrap();
+    write_rechecked(server, json!([op])).await;
+}
+
+/// Writes `ops` with full authority, and waits until the rooms have checked the access of their connections again
+/// after the commit (Task 12): each connection whose role changed has its new `state_reply` in its queue.
+async fn write_rechecked(server: &TestServer, ops: Value) {
+    let seq = server.write_full(ops).unwrap();
+    server.hub.rooms().until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+}
+
+/// Reads the `state_reply` of a role change (Task 12), and gives its read-only flag.
+async fn role(client: &mut Client) -> bool {
+    let reply = next_yjs(client).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    read_state_reply(&reply.payload).unwrap().read_only
+}
+
+/// Reads the frames of ruling 48 that follow a lasting `not_allowed`: the read-only `state_reply`, then the `error`
+/// `refused_read_only` with seq 0.
+async fn refused_for_good(client: &mut Client) {
+    assert!(role(client).await, "the connection is read-only until it opens the document again");
+    assert_eq!(error_code(&next_yjs(client).await, 0), "refused_read_only");
 }
 
 /// A lib0 unsigned varint.
@@ -454,12 +475,21 @@ async fn a_user_who_lost_the_right_is_refused_and_others_commit() {
     open(&mut bob, &first).await;
     send(&mut alice, &first, 1, item(A_ID, 0, None, "x")).await;
     send(&mut alice, &second, 2, item(A_ID, 0, None, "y")).await;
-    give(&server, "shared", "s1", "bob");
+    give(&server, "shared", "s1", "bob").await;
+    assert!(role(&mut alice).await, "alice no longer edits s1");
+    assert!(!role(&mut bob).await, "bob edits s1 now");
     clock.advance(WINDOW);
-    let mut frames = [next_yjs(&mut alice).await, next_yjs(&mut alice).await];
-    frames.sort_by_key(|frame| frame.seq);
-    assert_eq!(error_code(&frames[0], 1), "not_allowed");
-    assert_eq!((frames[1].kind, read_ack(&frames[1].payload).unwrap()), (FrameKind::Ack, 1), "{:?}", frames[1]);
+    // The frames of each document keep their order; the two documents' frames can mix.
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.push(next_yjs(&mut alice).await);
+    }
+    let (of_first, of_second): (Vec<YjsFrame>, Vec<YjsFrame>) = frames.into_iter().partition(|frame| frame.document == bits(&first));
+    assert_eq!(of_first.len(), 3, "{of_first:?}");
+    assert_eq!(error_code(&of_first[0], 1), "not_allowed");
+    assert_eq!(of_first[1].kind, FrameKind::StateReply, "ruling 48: {:?}", of_first[1]);
+    assert_eq!(error_code(&of_first[2], 0), "refused_read_only");
+    assert_eq!((of_second[0].kind, read_ack(&of_second[0].payload).unwrap()), (FrameKind::Ack, 1), "{of_second:?}");
     probe(&mut bob).await;
     assert_eq!((rows(&server, &first), rows(&server, &second)), (0, 1));
     assert_eq!(stored(&server, &first), in_room(&server, &first), "the refused room rebuilt");
@@ -673,7 +703,8 @@ async fn a_server_append_of_a_user_who_lost_the_right_is_not_allowed() {
     let as_alice = || AppendOptions { source: BatchSource::Users(vec![test_user(test_id("alice"), "user")]), ..server_options() };
     assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 0, None, "a"), as_alice()).await, Ok(1));
     assert_eq!(broadcast(&mut a).await, 1);
-    give(&server, "shared", "d1", "bob");
+    give(&server, "shared", "d1", "bob").await;
+    assert!(role(&mut a).await, "alice no longer edits d1");
     let before = in_room(&server, &document);
     let refused = rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "b"), as_alice()).await;
     assert_eq!(refused, Err(ServerAppendError::NotAllowed));
@@ -971,7 +1002,8 @@ async fn a_dependant_of_a_refused_batch_is_not_committed() {
             tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, on_a).await.expect("the server append waited for a commit");
         assert_eq!(on_a, Err(ServerAppendError::InvalidUpdate), "a server append depends only on the committed state");
         if refuse {
-            give(&server, "shared", "d1", "bob");
+            give(&server, "shared", "d1", "bob").await;
+            assert!(role(&mut a).await && role(&mut b).await, "alice no longer edits d1");
         }
         gate.release();
         if refuse {
@@ -1024,7 +1056,8 @@ async fn one_append_call_holds_one_batch_of_a_room() {
     rooms
         .until("both batches close", |rooms| rooms.room(&DocumentId::from(document.as_str())).is_some_and(|room| room.uncommitted() == 2))
         .await;
-    give(&server, "shared", "d1", "bob");
+    give(&server, "shared", "d1", "bob").await;
+    assert!(role(&mut a).await && role(&mut b).await, "alice no longer edits d1");
     gate.release();
     assert_eq!(ack(&mut c, 1).await, 1);
     assert_eq!(error_code(&next_yjs(&mut a).await, 1), "not_allowed");
@@ -1140,7 +1173,8 @@ async fn a_rebuild_keeps_an_open_restore_batch() {
                 rooms.room(&DocumentId::from(document.as_str())).is_some_and(|room| room.uncommitted() == 2)
             })
             .await;
-        give(&server, "shared", "d1", "bob");
+        give(&server, "shared", "d1", "bob").await;
+        assert!(role(&mut a).await, "alice no longer edits d1");
         if fails {
             rooms.fail_next_loads(1);
         }
@@ -1278,9 +1312,11 @@ async fn an_honest_user_in_a_refused_batch_gets_storage() {
     send(&mut alice, &document, 1, item(A_ID, 0, None, "a")).await;
     send(&mut bob, &document, 1, item(B_ID, 0, None, "b")).await;
     let op = json!({"op": "update", "collection": "notes/pair", "id": test_id("d1"), "set": {"editor": test_id("carol")}});
-    server.write_full(json!([op])).unwrap();
+    write_rechecked(&server, json!([op])).await;
+    assert!(role(&mut bob).await, "bob no longer edits d1");
     clock.advance(WINDOW);
     assert_eq!(error_code(&next_yjs(&mut bob).await, 1), "not_allowed", "the user who lost the right");
+    refused_for_good(&mut bob).await;
     assert_eq!(error_code(&next_yjs(&mut alice).await, 1), "storage", "the honest user sends again");
     assert_eq!(rows(&server, &document), 0);
     send(&mut alice, &document, 2, item(A_ID, 0, None, "a")).await;
@@ -1448,7 +1484,9 @@ async fn a_room_edit_after_a_reload_continues() {
 }
 
 /// W-noloop, case 1 (ruling 37): B's diff sent again after `storage` is checked as a new update; it carries A's content,
-/// and B's rights now refuse it: B gets `not_allowed`, sends 2 update frames in all, and the room has no batch after it.
+/// and B's rights now refuse it. Since Task 12 the recheck of the rights change made B read-only before the diff came:
+/// B gets the lasting `read_only` (it keeps the diff until its role changes), sends 2 update frames in all, and the room
+/// has no batch after it.
 #[tokio::test]
 async fn a_resent_diff_that_the_rights_refuse_is_not_allowed() {
     let (server, clock) = server_with(|_| {}).await;
@@ -1464,16 +1502,17 @@ async fn a_resent_diff_that_the_rights_refuse_is_not_allowed() {
     gate.reached().await;
     open(&mut b, &document).await;
     send(&mut b, &document, 1, item(B_ID, 0, Some((A_ID, 0)), "b")).await;
-    give(&server, "shared", "d1", "bob");
+    give(&server, "shared", "d1", "bob").await;
+    assert!(role(&mut a).await && role(&mut b).await, "alice no longer edits d1");
     gate.release();
     assert_eq!(error_code(&next_yjs(&mut a).await, 1), "not_allowed");
     assert_eq!(error_code(&next_yjs(&mut b).await, 1), "storage");
     let diff = YDoc::new(1);
     diff.apply(&item(A_ID, 0, None, "a")).unwrap();
     diff.apply(&item(B_ID, 0, Some((A_ID, 0)), "b")).unwrap();
-    send(&mut b, &document, 2, diff.encode_state().unwrap()).await;
+    let refusal = refused(&mut b, &document, 2, diff.encode_state().unwrap()).await;
+    assert_eq!(refusal, "read_only", "a lasting refusal, so B does not send again");
     clock.advance(WINDOW);
-    assert_eq!(error_code(&next_yjs(&mut b).await, 2), "not_allowed", "a lasting refusal, so B does not send again");
     probe(&mut b).await;
     let room = rooms.room(&DocumentId::from(document.as_str())).unwrap();
     assert_eq!(room.uncommitted(), 0);
@@ -1501,7 +1540,8 @@ async fn a_client_update_on_a_refused_restore_is_storage() {
     // The room's document holds the restore's blocks: a client update of its full state holds them too.
     let state = rooms.room(&DocumentId::from(document.as_str())).unwrap().encode_state().unwrap();
     send(&mut a, &document, 1, state).await;
-    give(&server, "shared", "d1", "bob");
+    give(&server, "shared", "d1", "bob").await;
+    assert!(role(&mut a).await, "alice no longer edits d1");
     gate.release();
     assert_eq!(restore.await.unwrap(), Err(ServerAppendError::NotAllowed));
     assert_eq!(error_code(&next_yjs(&mut a).await, 1), "storage", "the server blocks left with the refused restore");

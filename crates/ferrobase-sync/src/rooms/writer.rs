@@ -302,12 +302,16 @@ impl Rooms {
                 work.flight_dropped = false;
                 self.rebuild(room, &mut work);
                 let refused_users = self.refused_users(room, &batch, refusal);
+                let mut refused_conns = Vec::new();
                 for entry in batch.entries {
                     match entry.from {
                         From::Client { conn, counter, user } => {
                             // Ruling 45: only a user whose rule refuses gets the lasting `not_allowed`; each other sender of
                             // the batch gets `storage` and sends its update again.
                             let code = if refused_users.as_ref().is_none_or(|refused| refused.contains(&user.id)) {
+                                if !refused_conns.contains(&conn) {
+                                    refused_conns.push(conn);
+                                }
                                 "not_allowed"
                             } else {
                                 "storage"
@@ -316,6 +320,11 @@ impl Rooms {
                         }
                         From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_refusal(refusal))),
                     }
+                }
+                // Ruling 48: after its lasting `not_allowed`, each refused connection is read-only for the document until it
+                // opens it again.
+                for conn in refused_conns {
+                    self.refuse_for_good(room, &work, conn);
                 }
             }
             Outcome::Failed(failure) => {

@@ -11,6 +11,8 @@
 //! - The write path is in `batch` (the client updates and the rebuild) and `writer` (the Yjs writer task, server
 //!   appends and restores, the store notice); compaction and the apply budget are in `compact`.
 //! - The binary frames of one connection are in [`socket`].
+//! - The access recompute after each commit (spec 14.1) is in `access`.
+mod access;
 mod batch;
 mod compact;
 pub(crate) mod open;
@@ -20,7 +22,7 @@ mod writer;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, atomic::AtomicU64},
     time::Duration,
 };
 
@@ -175,6 +177,8 @@ struct Hooks {
     held_frames: std::sync::atomic::AtomicUsize,
     /// The gate that the next park checkpoint waits at after its read (`hold_next_park`).
     held_park: Mutex<Option<LoadGate>>,
+    /// The rule checks of the access rechecks.
+    checks: std::sync::atomic::AtomicUsize,
     /// Woken at each change of the state of a room, for `until`.
     changed: Arc<tokio::sync::Notify>,
 }
@@ -199,8 +203,19 @@ pub struct Rooms {
     parks: Mutex<Vec<DocumentId>>,
     /// Wakes the writer.
     wake: Arc<Notify>,
-    /// Set once the writer task runs.
+    /// Set once the writer task and the recheck task run.
     writer: OnceLock<()>,
+    /// The commits and the rooms that the recheck task checks (spec 14.1).
+    rechecks: access::Queue,
+    /// Wakes the recheck task.
+    recheck_wake: Arc<Notify>,
+    /// The count of the commits that `on_commit` saw: an open that reads it before its rules and again at its join
+    /// knows whether a commit came between.
+    access_epoch: AtomicU64,
+    /// The highest commit sequence whose recheck has ended.
+    rechecked_through: AtomicU64,
+    /// The number of the last join of a connection: a recheck changes only the member of the join that it checked.
+    joins: AtomicU64,
     #[cfg(feature = "test-support")]
     hooks: Hooks,
 }
@@ -222,8 +237,9 @@ fn time_of(clock: &dyn Clock) -> Duration {
 
 impl Drop for Rooms {
     fn drop(&mut self) {
-        // The writer task holds the rooms weakly: it wakes, finds them gone, and ends.
+        // The writer task and the recheck task hold the rooms weakly: each wakes, finds them gone, and ends.
         self.wake.notify_one();
+        self.recheck_wake.notify_one();
     }
 }
 
@@ -244,6 +260,11 @@ impl Rooms {
             parks: Mutex::new(Vec::new()),
             wake: Arc::new(Notify::new()),
             writer: OnceLock::new(),
+            rechecks: Mutex::new(std::collections::VecDeque::new()),
+            recheck_wake: Arc::new(Notify::new()),
+            access_epoch: AtomicU64::new(0),
+            rechecked_through: AtomicU64::new(0),
+            joins: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             hooks: Hooks::default(),
         })
@@ -334,14 +355,26 @@ impl Rooms {
     /// The connection `conn_id` leaves the room of `document` (a `close`), and the others get the synthetic leave of its
     /// awareness ids. After the last leave the room is idle.
     pub fn leave(&self, conn_id: u64, document: &DocumentId) {
+        self.leave_member(conn_id, document, None);
+    }
+
+    /// [`Rooms::leave`]; with `joined`, only when the connection is in the room with the join of that number (a recheck
+    /// leaves alone a connection that opened the document again since its check). True when it left.
+    pub(crate) fn leave_member(&self, conn_id: u64, document: &DocumentId, joined: Option<u64>) -> bool {
         let mut table = lock_table(&self.table);
+        let room = table.rooms.get(document).cloned();
+        if let Some(joined) = joined
+            && !room.as_ref().is_some_and(|room| room.lock().conns.get(&conn_id).is_some_and(|member| member.joined == joined))
+        {
+            return false;
+        }
         if let Some(open) = table.open_by.get_mut(&conn_id) {
             open.remove(document);
             if open.is_empty() {
                 table.open_by.remove(&conn_id);
             }
         }
-        let Some(room) = table.rooms.get(document).cloned() else { return };
+        let Some(room) = room else { return true };
         let used = self.next_use(&mut table);
         let mut inner = room.lock();
         inner.conns.remove(&conn_id);
@@ -352,6 +385,12 @@ impl Rooms {
         // frame, an access loss), after the connection left the room, so that it gets no frame of its own leave.
         room.leave_awareness(conn_id);
         self.idle_if_unused(&room);
+        true
+    }
+
+    /// The number of a new join of a connection.
+    pub(crate) fn next_join(&self) -> u64 {
+        self.joins.fetch_add(1, std::sync::atomic::Ordering::SeqCst).saturating_add(1)
     }
 
     /// The connection `conn_id` leaves each room that it has open: the end of the connection.
@@ -368,10 +407,11 @@ impl Rooms {
         table.next_use
     }
 
-    /// Starts the Yjs writer task once, in the runtime of the first open.
+    /// Starts the Yjs writer task and the recheck task once, in the runtime of the first open.
     fn start_writer(&self) {
         self.writer.get_or_init(|| {
             drop(ferrobase_spawn::spawn(writer::run(self.this(), self.wake.clone())));
+            drop(ferrobase_spawn::spawn(access::run(self.this(), self.recheck_wake.clone())));
         });
     }
 

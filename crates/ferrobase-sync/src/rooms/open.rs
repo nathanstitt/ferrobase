@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// The answers of the read rule and of the update rule of the row of `target` for a user.
-fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
+pub(crate) fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
     let refusal = |failure: WriteError| match failure {
         WriteError::Busy => OpenRefusal::ServerBusy,
         _ => OpenRefusal::Storage,
@@ -90,7 +90,7 @@ impl Drop for Reserved<'_> {
 
 impl Rooms {
     /// Opens the room of `document` for `conn` (spec 12.3 steps 2 to 4), in this order: the row of the document (one
-    /// small read), the user, the read rule of the row (Task 12 adds the recompute), the count of the connection; only
+    /// small read), the user, the read rule of the row (checked again after commits, `access`), the count of the connection; only
     /// then the load of the room when the hub holds none, and the connection joins the room. It gives the `seq` and the
     /// payload of the `state_reply`: the flags (bit 0 when the update rule refuses the user or the connection may not
     /// write), the server's state vector, and the diff of the full state against `client_sv` (spec 11.4); and the awareness
@@ -103,6 +103,8 @@ impl Rooms {
         // The log answer of spec 11.4 (a `seq` at or above the checkpoint) is not built: the full-state diff is always
         // correct.
         let _ = client_seq;
+        // Read before the rules: the join reads them again when a commit came after this (spec 14.1).
+        let epoch = self.access_epoch();
         let database = self.database()?;
         let target = {
             let (database, document) = (database.clone(), document.clone());
@@ -136,7 +138,8 @@ impl Rooms {
         let Some(rooms) = self.this().upgrade() else { return Err(OpenRefusal::Storage) };
         let (joined, joiner, client_sv) = (room.clone(), conn.clone(), client_sv.to_vec());
         // The encode of a large document is CPU work: on a blocking thread, under the work lock of the room.
-        let reply = blocking(move || rooms.join(&joined, joiner, read_only, &client_sv)).await.unwrap_or(Err(OpenRefusal::Storage))?;
+        let reply =
+            blocking(move || rooms.join(&joined, joiner, read_only, &client_sv, epoch)).await.unwrap_or(Err(OpenRefusal::Storage))?;
         // The connection is in the room: the count stays with it until it leaves.
         reserved.new = false;
         Ok(reply)
@@ -145,7 +148,11 @@ impl Rooms {
     /// The join of `conn` to `room` under its work lock: the `seq` of the committed state, the encode of the reply (of the
     /// committed state only, ruling 47), and the connection in the room, in one critical section that each commit's
     /// bookkeeping also takes.
-    fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8]) -> Result<Joined, OpenRefusal> {
+    ///
+    /// `epoch` is the access epoch that the open read before it read the rules (spec 14.1): when a commit came after it,
+    /// the join reads the rules again here, as the recheck of that commit can have run before the connection was in the
+    /// room. When one more commit comes during this read, the room is queued for a recheck.
+    fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8], epoch: u64) -> Result<Joined, OpenRefusal> {
         let work = room.work();
         #[cfg(feature = "test-support")]
         self.hold_join();
@@ -153,6 +160,16 @@ impl Rooms {
             return Err(OpenRefusal::Storage);
         }
         let opened = room.opened()?;
+        let seen = self.access_epoch();
+        let read_only = if seen == epoch {
+            read_only
+        } else {
+            let database = self.database()?;
+            match self.checked_rights(&database, &conn, &opened.target)? {
+                (false, _) => return Err(OpenRefusal::NotAllowed),
+                (true, writable) => !(writable && conn.may_write),
+            }
+        };
         // Ruling 47: no connection gets content before its commit. With no batch in progress the room's document is the
         // committed state; else the reply is built on a copy of the committed state from the store, with the room's
         // server id and the apply weight of its parts, and the joiner gets the edits in progress with their commit's
@@ -195,8 +212,12 @@ impl Rooms {
         // is in the snapshot or goes to the new connection after it, never both and never neither.
         let awareness = room.awareness();
         let snapshot = awareness.snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES);
-        room.lock().conns.insert(conn.id, Member { conn, read_only, warned: false, first_diff: true });
+        let joined = self.next_join();
+        room.lock().conns.insert(conn.id, Member { conn, joined, read_only, sticky: false, warned: false, first_diff: true });
         drop(awareness);
+        if self.access_epoch() != seen {
+            self.queue_room_recheck(room.document().clone());
+        }
         drop(work);
         Ok(Joined { seq, payload, awareness: snapshot })
     }

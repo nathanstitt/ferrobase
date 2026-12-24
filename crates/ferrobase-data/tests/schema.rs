@@ -1138,6 +1138,29 @@ fn dependents_of_lists_the_collections_whose_read_rule_names_a_collection() {
     assert!(!schema.is_dependent(&address("notes/tasks")) && !schema.is_dependent(&address("notes/members")));
 }
 
+/// Plan 2d-3 Task 12: a Yjs room asks `update_dependents_of` which commits can change the edit right of its
+/// connections. Only an `exists` in the update rule counts; an `exists` in another rule does not.
+#[test]
+fn update_dependents_of_lists_the_collections_whose_update_rule_names_a_collection() {
+    let on = |collection: &str| exists_on(collection, r#""user":{"_user":"id"}"#);
+    let fields = r#""user":{"type":"text","required":false}"#;
+    let either = format!(r#"{{"_or":[{},{}]}}"#, on("members"), on("editors"));
+    let json = compiled(&[
+        ("members", with_rules(fields, ["null", "null", "null", "null"])),
+        ("editors", with_rules(fields, ["null", "null", "null", "null"])),
+        ("docs", with_rules(fields, [&on("members"), "null", &on("editors"), "null"])),
+        ("pads", with_rules(fields, ["null", "null", &either, "null"])),
+        // an exists in a read, create or delete rule does not count
+        ("tasks", with_rules(fields, [&on("editors"), &on("editors"), r#"{"user":{"_eq":{"_user":"id"}}}"#, &on("editors")])),
+    ]);
+    let mut schema = Schema::from_compiled(&package("notes"), &json).unwrap();
+    schema.validate().unwrap();
+    assert_eq!(schema.update_dependents_of(&address("notes/editors")), [address("notes/docs"), address("notes/pads")]);
+    assert_eq!(schema.update_dependents_of(&address("notes/members")), [address("notes/pads")]);
+    assert!(schema.update_dependents_of(&address("notes/docs")).is_empty());
+    assert!(schema.update_dependents_of(&address("notes/nope")).is_empty());
+}
+
 /// The change feed asks `dependents_of` which subscriptions a commit can change: an empty answer for a
 /// schema that was never validated, or that changed after `validate`, would silently stop that feed.
 #[test]

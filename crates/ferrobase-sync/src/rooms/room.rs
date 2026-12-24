@@ -59,8 +59,13 @@ pub(crate) struct Opened {
 pub(crate) struct Member {
     /// The connection.
     pub(crate) conn: RoomConn,
-    /// True when the connection may not write this document (its update rule, or its token's scopes).
+    /// The number of the join (`Rooms::joins`): a recheck changes only the member of the join that it checked.
+    pub(crate) joined: u64,
+    /// True when the connection may not write this document (its update rule, its token's scopes, or `sticky`).
     pub(crate) read_only: bool,
+    /// True once the store refused an update of the connection with the lasting `not_allowed` (ruling 48): the
+    /// connection stays read-only for this document until it opens it again, whatever a recheck finds.
+    pub(crate) sticky: bool,
     /// True once the connection got its `read_only` error for this document.
     pub(crate) warned: bool,
     /// True until the first update after the `state_reply`: only that update may be larger than `yjs.maxUpdateBytes`,
