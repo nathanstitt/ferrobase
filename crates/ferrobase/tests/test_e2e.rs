@@ -2,7 +2,8 @@
 //! `node_modules/.bin/playwright` is a stand-in script. The stand-in records its arguments, its env values and the
 //! signals that it gets, prints `ready`, and then waits for a line on its stdin (the stdin of `ferrobase`, which the test
 //! holds): `exit <code>` ends it with that code. No step waits for a time: each wait is on a line of the process, and
-//! `HANG_GUARD` only fails a run that hangs.
+//! `HANG_GUARD` only fails a run that hangs. A failed wait kills the process group of the run (`ferrobase` and the
+//! stand-in), so that the pipes close and the failure message comes.
 use crate::common;
 
 use std::{
@@ -25,7 +26,10 @@ use nix::{
 const INSTALL: &str = "install @playwright/test (or flashwright-test) in the app project";
 
 /// The stand-in of Playwright. Only builtins of bash, so that the empty `PATH` of the test commands is enough. A trapped
-/// signal ends the `read` with a status above 128, and the loop reads again; the end of stdin ends it with 99.
+/// signal ends the `read` with a status above 128, and the loop reads again; the end of stdin ends it with 99. Bash
+/// looks for a trapped signal before the system call of the `read`, and a signal that comes between that check and the
+/// call runs its trap only when the call returns, that is when the next line comes. So a test does not wait for the
+/// output of a trap before it sends the next line.
 const STUB: &str = r#"#!/bin/bash
 record='@RECORD@'
 on_term() {
@@ -147,10 +151,10 @@ struct Run {
 }
 
 impl Run {
-    /// `ferrobase test e2e --app <app> [more]` with the app as its directory and `TMPDIR` the test's. With `group`, the
-    /// command is the leader of a process group of its own (the group of a terminal), so that a signal to the group
-    /// reaches it and its children only.
-    fn start(app: &E2eApp, more: &[&str], group: bool, env: &[(&str, &str)]) -> Run {
+    /// `ferrobase test e2e --app <app> [more]` with the app as its directory and `TMPDIR` the test's. The command is the
+    /// leader of a process group of its own (the group of a terminal), so that a signal to the group reaches it and its
+    /// children only, and a failed wait can kill them all.
+    fn start(app: &E2eApp, more: &[&str], env: &[(&str, &str)]) -> Run {
         let mut command = ferrobase(&["test", "e2e", "--app", app.app.to_str().unwrap()]);
         command
             .args(more)
@@ -160,10 +164,8 @@ impl Run {
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if group {
-            command.process_group(0);
-        }
+            .stderr(Stdio::piped())
+            .process_group(0);
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = lines(child.stdout.take().unwrap());
@@ -177,11 +179,7 @@ impl Run {
             match self.stdout.recv_timeout(HANG_GUARD) {
                 Ok(line) if line == wanted => return,
                 Ok(line) => self.seen.push(format!("stdout: {line}")),
-                Err(_) => {
-                    let _ = self.child.kill();
-                    self.drain();
-                    panic!("no stdout line {wanted:?}:\n{}", self.seen.join("\n"))
-                }
+                Err(_) => self.fail(&format!("no stdout line {wanted:?} within {HANG_GUARD:?}")),
             }
         }
     }
@@ -197,11 +195,7 @@ impl Run {
                         return;
                     }
                 }
-                Err(_) => {
-                    let _ = self.child.kill();
-                    self.drain();
-                    panic!("no stderr line with {wanted:?}:\n{}", self.seen.join("\n"))
-                }
+                Err(_) => self.fail(&format!("no stderr line with {wanted:?} within {HANG_GUARD:?}")),
             }
         }
     }
@@ -217,17 +211,53 @@ impl Run {
         Pid::from_raw(i32::try_from(self.child.id()).unwrap())
     }
 
-    /// The exit code of the command, and its output.
+    /// The exit code of the command, and its output. Both pipes close when the command ends: a process of the group that
+    /// holds one open after that fails the test.
     fn end(mut self) -> (Option<i32>, String) {
-        let status = wait_guarded(&mut self.child).unwrap();
-        self.drain();
+        let status = match wait_guarded(&mut self.child) {
+            Ok(status) => status,
+            Err(error) => self.fail(&error),
+        };
+        // The test holds stdin, so a stand-in that the command did not wait for holds the pipes: the drain fails on it.
+        if !self.drain() {
+            self.fail("the command ended, and a pipe of it stayed open");
+        }
         (status.code(), self.seen.join("\n"))
     }
 
-    fn drain(&mut self) {
-        // Both threads end at the end of their pipe, after the process ended.
-        self.seen.extend(self.stdout.iter().map(|line| format!("stdout: {line}")));
-        self.seen.extend(self.stderr.iter().map(|line| format!("stderr: {line}")));
+    /// Kills the process group of the run (the command is its leader, and the stand-in is in it), so that no process
+    /// holds a pipe, and fails the test with `what` and the output.
+    fn fail(&mut self, what: &str) -> ! {
+        // The group id is the pid of the command. The system gives that id to no new process while the group has a
+        // member, also after the command was reaped.
+        let _ = killpg(self.pid(), Signal::SIGKILL);
+        let _ = wait_guarded(&mut self.child);
+        drop(self.stdin.take());
+        let closed = self.drain();
+        panic!("{what} (the pipes closed: {closed}):\n{}", self.seen.join("\n"))
+    }
+
+    /// Reads the rest of both pipes; each thread ends at the end of its pipe. False when a pipe gave no line and did not
+    /// close within `HANG_GUARD`.
+    fn drain(&mut self) -> bool {
+        let stdout = drain_pipe(&self.stdout, "stdout", &mut self.seen);
+        let stderr = drain_pipe(&self.stderr, "stderr", &mut self.seen);
+        stdout && stderr
+    }
+}
+
+/// Moves the lines of `lines` into `seen` until the pipe closes; false when no line came within `HANG_GUARD` and the pipe
+/// is still open.
+fn drain_pipe(lines: &mpsc::Receiver<String>, name: &str, seen: &mut Vec<String>) -> bool {
+    loop {
+        match lines.recv_timeout(HANG_GUARD) {
+            Ok(line) => seen.push(format!("{name}: {line}")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                seen.push(format!("{name}: <open after {HANG_GUARD:?}>"));
+                return false;
+            }
+        }
     }
 }
 
@@ -248,7 +278,7 @@ fn lines(pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
 #[test]
 fn without_playwright_the_command_exits_2_with_the_install_text() {
     let app = e2e_app(false);
-    let run = Run::start(&app, &[], false, &[]);
+    let run = Run::start(&app, &[], &[]);
     let (code, output) = run.end();
     assert_eq!(code, Some(2), "{output}");
     assert!(output.contains(INSTALL), "{output}");
@@ -263,7 +293,7 @@ fn without_playwright_the_command_exits_2_with_the_install_text() {
 #[test]
 fn playwright_gets_the_arguments_and_the_env_and_gives_its_exit_code() {
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &["--", "--project=one", "-g", "a b", "--"], false, &[]);
+    let mut run = Run::start(&app, &["--", "--project=one", "-g", "a b", "--"], &[]);
     run.stdout_line("ready");
     let args: Vec<String> = app.record().iter().filter_map(|line| line.strip_prefix("arg=").map(str::to_string)).collect();
     assert_eq!(args, ["test", "--project=one", "-g", "a b", "--"]);
@@ -294,7 +324,7 @@ fn playwright_gets_the_arguments_and_the_env_and_gives_its_exit_code() {
 fn playwright_gets_the_tz_of_the_caller() {
     let zone = "NZST-12NZDT,M9.5.0,M4.1.0/3";
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &[], false, &[("TZ", zone)]);
+    let mut run = Run::start(&app, &[], &[("TZ", zone)]);
     run.stdout_line("ready");
     assert_eq!(app.value("tz").as_deref(), Some(zone), "{:?}", app.record());
     assert_eq!(app.value("caller_tz").as_deref(), Some("<unset>"), "{:?}", app.record());
@@ -308,7 +338,7 @@ fn playwright_gets_the_tz_of_the_caller() {
 #[test]
 fn a_sigterm_goes_to_playwright_and_the_build_directory_goes() {
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &[], false, &[]);
+    let mut run = Run::start(&app, &[], &[]);
     run.stdout_line("ready");
     kill(run.pid(), Signal::SIGTERM).unwrap();
     let (code, output) = run.end();
@@ -324,10 +354,11 @@ fn a_sigterm_goes_to_playwright_and_the_build_directory_goes() {
 #[test]
 fn a_sigint_to_the_group_waits_for_playwright() {
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &[], true, &[]);
+    let mut run = Run::start(&app, &[], &[]);
     run.stdout_line("ready");
+    // The signal is pending in each process of the group when `killpg` returns, so the stand-in takes it before it takes
+    // the exit line below: at once, or when its read returns with that line (see STUB).
     killpg(run.pid(), Signal::SIGINT).unwrap();
-    run.stdout_line("interrupted");
     // The command logs the SIGINT when it has taken it; only then can a wrong signal of it have come.
     run.stderr_line("waits for Playwright");
     run.send("exit 5");
@@ -335,7 +366,7 @@ fn a_sigint_to_the_group_waits_for_playwright() {
     assert_eq!(code, Some(5), "the exit code of Playwright, after the SIGINT:\n{output}");
     // The stand-in prints `interrupted` at each SIGINT that it takes: one, from the group, until its exit.
     let interrupted = output.lines().filter(|line| *line == "stdout: interrupted").count();
-    assert_eq!(interrupted, 0, "the line of the one SIGINT was read above, and no second one came:\n{output}");
+    assert_eq!(interrupted, 1, "the stand-in took the one SIGINT of the group, and no second one came:\n{output}");
     let signals: Vec<String> = app.record().into_iter().filter(|line| line.starts_with("signal=")).collect();
     assert_eq!(signals, ["signal=INT"], "the SIGINT of the group only; ferrobase sends no signal:\n{output}");
     assert_eq!(app.value("build_at_exit").as_deref(), Some("yes"), "the build stays until Playwright ends: {:?}", app.record());
@@ -346,7 +377,7 @@ fn a_sigint_to_the_group_waits_for_playwright() {
 /// pid. It stops the build in order, starts no Playwright, removes the build directory, and the exit code is `code`.
 fn a_signal_during_the_build(signal: Signal, group: bool, code: i32) {
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &[], group, &[("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")]);
+    let mut run = Run::start(&app, &[], &[("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")]);
     run.stderr_line("test hook: the schema evaluation is held");
     let left = app.left();
     // The whole set: exactly one name, and it is the build directory of the run.
