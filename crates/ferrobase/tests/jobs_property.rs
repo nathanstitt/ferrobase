@@ -100,7 +100,7 @@ struct Observed {
     named: BTreeSet<String>,
     /// The job ids with a `done` row.
     done: BTreeSet<String>,
-    /// The rows of `_jobs` that are left: (id, state).
+    /// The rows of `_jobs` of the kind `job` that are left: (id, state).
     rows: Vec<(String, String)>,
 }
 
@@ -209,7 +209,9 @@ async fn one_case(schema: &str, bundle: &Bundle, script: &[Step]) -> Observed {
         .server
         .database
         .read_for_tests(|conn| {
-            let mut statement = conn.prepare("SELECT id, state FROM _jobs ORDER BY id")?;
+            // Only the jobs: each note write also stores an `after` row (g88), and a stop can cut its run and count the
+            // attempt, so a case with many stops can end an after row `failed`. The after runs are not the subject here.
+            let mut statement = conn.prepare("SELECT id, state FROM _jobs WHERE kind = 'job' ORDER BY id")?;
             statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
         })
         .unwrap();
