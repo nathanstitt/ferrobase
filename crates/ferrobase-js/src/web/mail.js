@@ -338,3 +338,23 @@ async function sendMail(P, options) {
     if (answer.error !== undefined) throw new FerrobaseError(answer.error.code, answer.error.message)
     return { transport: answer.transport, code: answer.code, recipients: answer.recipients }
 }
+
+// `mail.limits()` (g14, ruling C10): the side request `mail.limits`, refused in each place that refuses `mail.send`.
+function mailLimits(P) {
+    // Not an async function, for the same reason as `mailSend`: a refusal throws at once.
+    checkNotInSeed('mail.limits')
+    checkTimers('mail.limits')
+    return readMailLimits(P)
+}
+
+async function readMailLimits(P) {
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('mail.limits', newSideHandle()))
+    return {
+        maxRecipients: answer.maxRecipients,
+        maxAttachments: answer.maxAttachments,
+        maxAttachmentBytes: answer.maxAttachmentBytes,
+        maxMessageBytes: answer.maxMessageBytes,
+        sendsPerMinute: answer.sendsPerMinute,
+    }
+}

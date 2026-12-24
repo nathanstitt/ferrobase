@@ -558,6 +558,21 @@ fn slices(declared: Option<Vec<Declared>>, bytes: Option<Bytes>, sum: u64) -> Re
         .collect()
 }
 
+/// The answer of `mail.limits`: the five limits of the settings of the mail service, or `unavailable_here` when the
+/// call has no mail service. The request text holds nothing that this reads.
+pub(crate) fn limits_answer(context: &SideContext) -> String {
+    let Some(mail) = context.mail.as_ref() else { return unavailable() };
+    let limits = mail.limits();
+    json!({
+        "maxRecipients": limits.max_recipients,
+        "maxAttachments": limits.max_attachments,
+        "maxAttachmentBytes": limits.max_attachment_bytes,
+        "maxMessageBytes": limits.max_message_bytes,
+        "sendsPerMinute": limits.sends_per_minute,
+    })
+    .to_string()
+}
+
 /// The answer of a mail that the service sent.
 fn sent_answer(sent: &AppMailSent) -> String {
     json!({ "transport": sent.transport, "code": sent.code, "recipients": sent.recipients }).to_string()

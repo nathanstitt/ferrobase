@@ -199,7 +199,7 @@ pub(crate) fn refused_in_a_seed(kind: SideKind) -> String {
 
 /// True for the kinds that a seed call refuses (ruling 10).
 pub(crate) fn is_refused_in_a_seed(kind: SideKind) -> bool {
-    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::PushSend)
+    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::MailLimits | SideKind::PushSend)
 }
 
 fn invalid(message: &str) -> String {

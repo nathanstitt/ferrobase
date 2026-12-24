@@ -76,14 +76,9 @@ impl AppMail for RecordingMail {
     }
 
     fn limits(&self) -> AppMailLimits {
-        AppMailLimits {
-            max_recipients: 50,
-            max_attachments: 10,
-            // The ceiling: no setting refuses before the memory of the call does (`attachments_over_the_call_memory_...`).
-            max_attachment_bytes: 26_214_400,
-            max_message_bytes: 15_728_640,
-            sends_per_minute: 60,
-        }
+        // Values that are not the defaults, so that `limits_gives_the_settings` sees that each one comes from here. The
+        // service applies the limits, not the JS half or the Rust read, so no other test of this file depends on them.
+        AppMailLimits { max_recipients: 7, max_attachments: 3, max_attachment_bytes: 1000, max_message_bytes: 2000, sends_per_minute: 9 }
     }
 }
 
@@ -284,23 +279,27 @@ async fn not_in_a_transaction_a_hook_or_the_load() {
     let server = server(
         r"
         const send = () => mail.send({ to: 'a@b.example', subject: 's', text: 't' })
+        const limits = () => mail.limits()
         const code = async (run) => { try { await run(); return 'worked' } catch (error) { return error.code } }
         hooks.before('notes/notes', 'create', async () => {
-            throw reject('seen', await code(send))
+            throw reject('seen', `${await code(send)},${await code(limits)}`)
         })
-        jobs.define('tx', async () => code(() => db.transaction(async () => send())))
+        jobs.define('tx', async () => [
+            await code(() => db.transaction(async () => send())),
+            await code(() => db.transaction(async () => limits())),
+        ])
         jobs.define('hook', async () => {
             try { await db.create('notes/notes', {}); return 'created' } catch (error) { return `${error.code}:${error.reason}:${error.message}` }
         })
-        jobs.define('twin', async () => code(send))
+        jobs.define('twin', async () => [await code(send), await code(limits)])
         ",
     );
-    assert_eq!(server.json("tx", "{}").await, json!("unavailable_here"));
+    assert_eq!(server.json("tx", "{}").await, json!(["unavailable_here", "unavailable_here"]));
     let hook = server.json("hook", "{}").await;
-    assert!(hook.as_str().unwrap().starts_with("rejected:seen:unavailable_here"), "{hook}");
+    assert!(hook.as_str().unwrap().starts_with("rejected:seen:unavailable_here,unavailable_here"), "{hook}");
     assert!(server.mail.recorded().is_empty(), "no send reached the service");
-    // The twin: the same call outside a transaction works.
-    assert_eq!(server.json("twin", "{}").await, json!("worked"));
+    // The twin: the same calls outside a transaction work.
+    assert_eq!(server.json("twin", "{}").await, json!(["worked", "worked"]));
     assert_eq!(server.mail.recorded().len(), 1);
 
     let timer = TestTimer::held();
@@ -309,8 +308,30 @@ async fn not_in_a_transaction_a_hook_or_the_load() {
     assert!(error.to_string().contains("mail.send does not work here"), "{error}");
     // A load error is text, with no code: the refusal is the one that `unavailable` throws (the code `unavailable_here`).
     assert!(error.to_string().contains("at unavailable ("), "the load refusal is the unavailable_here error: {error}");
+    let load = start_pool("await mail.limits()\njobs.define('j', () => 1)\n", &timer);
+    let Err(error) = load else { panic!("a module that calls mail.limits at its load started") };
+    assert!(error.to_string().contains("mail.limits does not work here"), "{error}");
+    assert!(error.to_string().contains("at unavailable ("), "the load refusal is the unavailable_here error: {error}");
     let twin = start_pool("jobs.define('j', () => 1)\n", &timer);
     assert!(twin.is_ok(), "twin: the same module with no call starts");
+}
+
+/// Task 5 of g14: `mail.limits()` gives the five settings of the service; with no mail service it is `unavailable_here`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_gives_the_settings() {
+    let code = r"
+        jobs.define('j', async () => {
+            try { return await mail.limits() } catch (error) { return `${error.name}:${error.code}` }
+        })
+        ";
+    let server = server(code);
+    assert_eq!(
+        server.json("j", "{}").await,
+        json!({ "maxRecipients": 7, "maxAttachments": 3, "maxAttachmentBytes": 1000, "maxMessageBytes": 2000, "sendsPerMinute": 9 })
+    );
+    assert!(server.mail.recorded().is_empty(), "a read of the limits sends no mail");
+    let twin = server_with(code, false);
+    assert_eq!(twin.json("j", "{}").await, json!("FerrobaseError:unavailable_here"));
 }
 
 /// J6.

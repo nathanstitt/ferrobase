@@ -957,10 +957,10 @@ function filesOf(P) {
     })
 }
 
-// `mail` (plan 1e-3, ruling 17): the function is in `web/mail.js`. It is a side request of full authority and throws
+// `mail` (plan 1e-3, ruling 17): the functions are in `web/mail.js`. Each is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function mailOf(P) {
-    return ObjectFreeze({ send: (options) => mailSend(P, options) })
+    return ObjectFreeze({ send: (options) => mailSend(P, options), limits: () => mailLimits(P) })
 }
 
 // `ctx.auth` of a route call and of a call of `rpc.define` (the read of the auth event log by managers, Task 4): `events`

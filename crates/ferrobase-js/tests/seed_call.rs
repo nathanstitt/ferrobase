@@ -611,13 +611,15 @@ fn the_guards_of_the_js_half_throw_at_once_in_a_seed() {
     at_once('setInterval', () => setInterval(() => {}, 1))
     at_once('clearTimeout', () => clearTimeout(1))
     at_once('mail', () => mail.send({ to: 'a@example.test', subject: 's', text: 't' }))
+    at_once('mailLimits', () => mail.limits())
     at_once('push', () => push.send({}))
     ctx.log.info('codes', codes.join(','))
 })
 ";
     let server = seeded(body, Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
-    let expected = ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "push"].map(|name| format!("{name}:unavailable_here"));
+    let expected =
+        ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "mailLimits", "push"].map(|name| format!("{name}:unavailable_here"));
     assert!(server.logged(&expected.join(",")), "{:?}", server.events.all());
 }
 
