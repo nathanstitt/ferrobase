@@ -14,7 +14,7 @@ use ferrobase_auth::{
     app_passwords::BasicProtocol,
     events::{EVENTS, EventFields, Source, record},
     events_read::{EventFilter, EventQuery, EventReader, MANAGER_EVENTS, USER_BYTES},
-    operator::OPERATOR_EVENTS,
+    operator::{OPERATOR_EVENTS, OperatorEvent, record_operator_in},
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
@@ -1140,4 +1140,221 @@ async fn manager_payloads_hold_no_secret() {
     }
     // The positive control of the search: a text that is not a secret is found.
     assert!(text.contains("x.moved@example.test"), "the page holds the new email");
+}
+
+/// The settings of the tests of the operator view (owner answer S8): a member holds `backups`, an admin is the only
+/// manager role and holds `settings:*`, an owner holds no group and is not a manager.
+fn operator_roles() -> SettingsPatch {
+    SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member")
+        .set("auth.managerRoles", "admin")
+        .set("auth.firstRole", "owner")
+        .set("operator.permissions", r#"{"member": ["backups"], "admin": ["settings:*"]}"#)
+}
+
+/// The actor of a session of `user`, as the operator routes read it.
+fn user_actor(user: &TestUser, superuser: bool, role: &str, api_token: bool) -> Actor {
+    Actor::User {
+        id: UserId::from(user.id.clone()),
+        session: format!("session-of-{}", user.id),
+        superuser,
+        role: role.to_string(),
+        api_token,
+    }
+}
+
+/// Operator rows `(kind, actor, group)`, written with the writer of the operator events in one system write. Returns
+/// the row ids, in order.
+async fn write_operator(auth: &TestAuth, rows: Vec<(&'static str, Actor, &'static str)>) -> Vec<i64> {
+    let db = auth.database().clone();
+    ferrobase_spawn::spawn_blocking(move || {
+        db.system_write(Vec::new(), move |tx| {
+            let source = source();
+            let mut ids = Vec::new();
+            for (kind, actor, group) in &rows {
+                let event = OperatorEvent { at: 1_000, actor, source: &source, group, function: None, outcome: "ok", extra: Value::Null };
+                record_operator_in(tx, kind, event)?;
+                ids.push(tx.last_insert_rowid());
+            }
+            Ok(ids)
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the write")
+    .1
+}
+
+fn ids_in(auth: &TestAuth, reader: &EventReader, query: &EventQuery) -> BTreeSet<i64> {
+    read_all(auth, reader, query).iter().map(|event| event.id).collect()
+}
+
+/// A role reads the operator events of the groups that it holds, also the rows of a superuser and of the CLI, and no
+/// other row: no filter or page shows more. R48 and the server call give the same rows. A manager with a group reads
+/// its manager view and the operator rows of its groups. A superuser reads each row.
+#[tokio::test]
+async fn a_role_reads_the_operator_events_of_its_groups() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let root = auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    let admin = auth.make_user("admin").await;
+    let other = auth.make_user("member").await;
+    let by_root = user_actor(&root, true, "owner", false);
+    let ids = write_operator(
+        &auth,
+        vec![
+            ("operator.grant.created", by_root.clone(), "backups"),
+            ("operator.grant.created", by_root.clone(), "restore"),
+            ("operator.grant.created", by_root.clone(), "settings:mail"),
+            ("operator.grant.used", CLI, "backups"),
+            ("operator.grant.created", by_root.clone(), "secrets:mail"),
+        ],
+    )
+    .await;
+    let [backups, restore, settings_mail, cli_backups, secrets_mail] = ids[..] else { panic!("five rows: {ids:?}") };
+    let sign_in = write_rows(&auth, vec![Row::new("sign_in", Some(&other.id), 1_000)]).await[0];
+    let all = EventQuery::default();
+
+    let as_member = reader_of(&auth, &member).await;
+    assert!(as_member.is_ok(), "a role with a group reads: {as_member:?}");
+    let as_member = as_member.expect("checked above");
+    let by_user = auth.auth().event_reader_of_user(&member.id);
+    assert!(by_user.is_ok(), "the server call: a role with a group reads: {by_user:?}");
+    let by_user = by_user.expect("checked above");
+    let expected = BTreeSet::from([backups, cli_backups]);
+    assert_eq!(ids_in(&auth, &as_member, &all), expected, "R48: the rows of backups");
+    assert_eq!(ids_in(&auth, &by_user, &all), expected, "the server call: the rows of backups");
+    assert_eq!(ids_in(&auth, &as_member, &EventQuery { limit: 1, ..all.clone() }), expected, "pages of one row");
+    let by_kind = |kind: &str| EventQuery { event: Some(kind.to_string()), ..all.clone() };
+    let by_subject = |user: &str| EventQuery { user: Some(user.to_string()), ..all.clone() };
+    assert!(ids_in(&auth, &as_member, &by_kind("sign_in")).is_empty(), "no other kind through a filter");
+    assert_eq!(ids_in(&auth, &as_member, &by_kind("operator.grant.created")), BTreeSet::from([backups]));
+    assert_eq!(ids_in(&auth, &as_member, &by_subject(&root.id)), BTreeSet::from([backups]), "the rows of a superuser");
+    assert!(ids_in(&auth, &as_member, &by_subject(&other.id)).is_empty(), "no row of another member");
+    assert!(ids_in(&auth, &as_member, &by_subject(&member.id)).is_empty(), "not a manager: no row of the own sign-in");
+
+    // The sign-in of the admin's reader writes a row: make the reader before the full read.
+    let as_admin = reader_of(&auth, &admin).await.expect("a manager");
+    let full = read_all(&auth, &EventReader::Superuser, &all);
+    let full_ids: BTreeSet<i64> = full.iter().map(|event| event.id).collect();
+    let written = BTreeSet::from([backups, restore, settings_mail, cli_backups, secrets_mail, sign_in]);
+    assert!(written.is_subset(&full_ids), "a superuser reads each row");
+
+    let manager_view: BTreeSet<i64> = full
+        .iter()
+        .filter(|event| listed(&event.event).is_some() && event.user.as_deref().is_some_and(|user| user != root.id))
+        .map(|event| event.id)
+        .collect();
+    assert!(manager_view.contains(&sign_in), "the manager view holds the sign-in of the member");
+    let mut expected = manager_view;
+    expected.insert(settings_mail);
+    assert_eq!(ids_in(&auth, &as_admin, &all), expected, "R48: the manager view and settings:mail, not secrets:mail");
+    let admin_by_user = auth.auth().event_reader_of_user(&admin.id).expect("a manager");
+    assert_eq!(ids_in(&auth, &admin_by_user, &all), expected, "the server call: the same rows");
+}
+
+/// The operator view shows only the detail keys of the kind in `OPERATOR_EVENTS`, and blanks the address, the user
+/// agent, the session and the token of a row of another actor. The reader's own row keeps them.
+#[tokio::test]
+async fn the_operator_view_projects_the_detail_and_blanks_another_actors_request() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let root = auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    let kind = "operator.grant.created";
+    let detail = json!({
+        "group": "backups", "fn": "now", "outcome": "ok", "reason": "r", "grantId": "g1", "singleUse": true,
+        "expiresAt": 5, "runId": "run-1", "count": 2, "secretish": "s3cret-planted",
+    });
+    let row = |user: Option<&str>, actor: Actor, session: &str| Row {
+        actor: Some(actor),
+        session: Some(session.to_string()),
+        api_token: Some("token-id-1".to_string()),
+        detail: detail.clone(),
+        ..Row::new(kind, user, 1_000)
+    };
+    let cases = [
+        ("a superuser", true, row(Some(&root.id), user_actor(&root, true, "owner", false), "root-session")),
+        ("the CLI", true, row(None, CLI, "cli-session")),
+        ("the reader", false, row(Some(&member.id), user_actor(&member, false, "member", false), "own-session")),
+    ];
+    let ids = write_rows(&auth, cases.iter().map(|(_, _, row)| row.clone()).collect()).await;
+    let as_member = reader_of(&auth, &member).await;
+    assert!(as_member.is_ok(), "a role with a group reads: {as_member:?}");
+    let as_member = as_member.expect("checked above");
+    let seen: BTreeMap<i64, EventView> =
+        read_all(&auth, &as_member, &EventQuery::default()).into_iter().map(|event| (event.id, event)).collect();
+    let full: BTreeMap<i64, EventView> =
+        read_all(&auth, &EventReader::Superuser, &EventQuery::default()).into_iter().map(|event| (event.id, event)).collect();
+    let union: BTreeSet<String> = ["group", "fn", "outcome", "reason", "grantId", "singleUse", "expiresAt", "runId", "count"]
+        .iter()
+        .map(|key| (*key).to_string())
+        .collect();
+    let of_kind: BTreeSet<String> = OPERATOR_EVENTS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, keys)| keys.iter().map(|key| (*key).to_string()).collect())
+        .expect("a listed kind");
+    let stored = source();
+    for ((name, blank, row), id) in cases.iter().zip(&ids) {
+        let event = seen.get(id).unwrap_or_else(|| panic!("{name}: the member reads the row"));
+        let keys = key_set(&event.detail);
+        assert!(keys.is_subset(&union), "{name}: only the operator keys: {}", event.detail);
+        assert_eq!(keys, of_kind, "{name}: the keys of the kind");
+        assert!(!event.detail.to_string().contains("s3cret-planted"), "{name}: the planted key is gone");
+        let as_stored = (stored.ip.clone(), stored.user_agent.clone(), row.session.clone(), row.api_token.clone());
+        let expected = if *blank { (String::new(), String::new(), None, None) } else { as_stored.clone() };
+        assert_eq!((event.ip.clone(), event.user_agent.clone(), event.session.clone(), event.api_token.clone()), expected, "{name}");
+        let root_row = full.get(id).unwrap_or_else(|| panic!("{name}: the superuser reads the row"));
+        assert_eq!(root_row.detail.get("secretish"), Some(&json!("s3cret-planted")), "{name}: the superuser reads each key");
+        assert_eq!((root_row.ip.clone(), root_row.user_agent.clone(), root_row.session.clone(), root_row.api_token.clone()), as_stored);
+    }
+}
+
+/// A role with no group and no manager role reads nothing: both readers are `forbidden`, and a reader of such a role
+/// is `forbidden` at the read. A token of a role with a group is `forbidden`: a token reads only while its user is a
+/// superuser. The positive control: the member, with a group, reads.
+#[tokio::test]
+async fn a_role_with_no_group_and_no_manager_role_is_forbidden() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let owner = auth.make_user("owner").await;
+    let member = auth.make_user("member").await;
+    let error = reader_of(&auth, &owner).await.expect_err("an owner");
+    assert_eq!(code(&error), "forbidden");
+    let error = auth.auth().event_reader_of_user(&owner.id).expect_err("an owner");
+    assert_eq!(code(&error), "forbidden");
+    let error = EventReader::of(auth.auth().settings(), &user_actor(&member, false, "member", true)).expect_err("a token");
+    assert_eq!(code(&error), "forbidden", "a token of a role with a group");
+    let not_a_reader = EventReader::manager_for_tests(&owner.id, "owner");
+    let error = auth.auth().read_events(&not_a_reader, EventQuery::default()).expect_err("an owner reader");
+    assert_eq!(code(&error), "forbidden");
+    let as_member = reader_of(&auth, &member).await;
+    assert!(as_member.is_ok(), "the positive control: {as_member:?}");
+}
+
+/// The read checks the reader's own users row again, also for the operator rows: a reader of a member that then got
+/// another role (also a manager role with other groups), was disabled or was deleted reads an empty page. The twin:
+/// before the change the same reader reads the row.
+#[tokio::test]
+async fn a_reader_whose_role_changed_reads_nothing() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let root = auth.make_superuser().await;
+    let ids = write_operator(&auth, vec![("operator.grant.created", user_actor(&root, true, "owner", false), "backups")]).await;
+    type Change = fn(&ferrobase_auth::Auth, &str) -> ferrobase_auth::AuthResult<()>;
+    let changes: [(&str, Change); 4] = [
+        ("a role with no group", |service, id| ferrobase_auth::ops::user_set_role(service, &CLI, id, "owner").map(|_| ())),
+        ("a manager role", |service, id| ferrobase_auth::ops::user_set_role(service, &CLI, id, "admin").map(|_| ())),
+        ("disabled", |service, id| ferrobase_auth::ops::user_set_disabled(service, &CLI, id, true).map(|_| ())),
+        ("deleted", |service, id| ferrobase_auth::ops::user_delete(service, &CLI, id)),
+    ];
+    for (name, change) in changes {
+        let member = auth.make_user("member").await;
+        let reader = reader_of(&auth, &member).await;
+        assert!(reader.is_ok(), "{name}: a role with a group reads: {reader:?}");
+        let reader = reader.expect("checked above");
+        assert!(ids_in(&auth, &reader, &EventQuery::default()).contains(&ids[0]), "{name}: the row before the change");
+        let id = member.id.clone();
+        cli(&auth, move |service| change(service, &id)).await;
+        let page = auth.auth().read_events(&reader, EventQuery::default()).expect("a page");
+        assert!(page.events.is_empty() && page.next.is_none(), "{name}: the old reader reads nothing: {page:?}");
+    }
 }

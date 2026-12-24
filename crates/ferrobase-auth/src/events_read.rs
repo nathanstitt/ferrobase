@@ -2,8 +2,10 @@
 //! `ctx.auth.events`). A superuser reads each row. A manager reads the manager view: the kinds of [`MANAGER_EVENTS`]
 //! about the own user and about each user that is not a superuser, of any role (spec 23.1 term 2, owner decision
 //! 2026-12-23; the act-on rule of spec 6 is narrower and stays for acts), with no row of a superuser time, the request
-//! fields of another actor blank, and only the listed detail keys. Each term of the view is in one static SQL
-//! statement with bound values; the projection of the detail is in Rust after the read.
+//! fields of another actor blank, and only the listed detail keys. A role that holds operator groups
+//! (`operator.permissions`) reads the operator events of those groups, of each actor, with only the keys of
+//! [`OPERATOR_EVENTS`] (owner answer S8; plan G16 PR 2, ruling 13). Each term is in one static SQL statement with bound
+//! values; the projection of the detail is in Rust after the read.
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Map, Value};
 
@@ -12,6 +14,7 @@ use crate::{
     account::{EVENTS_PAGE, EventView, EventsPage},
     events::EVENTS,
     manage::is_manager,
+    operator::{GroupSet, OPERATOR_EVENTS},
     service::{Actor, Auth},
     sessions::storage,
     settings::AuthSettings,
@@ -61,20 +64,26 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
 ];
 
 /// Who reads the auth event log, read again from the caller's session at the call. Outside this module only
-/// [`EventReader::of`] makes a manager reader.
+/// [`EventReader::of`] and [`Auth::event_reader_of_user`] make a manager reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventReader {
     /// A superuser: each row, as stored.
     Superuser,
-    /// A manager (a role in `auth.managerRoles` and in `auth.roles`): the manager view.
+    /// A user that is not a superuser, with a manager role (a role in `auth.managerRoles` and in `auth.roles`) or with
+    /// an operator group: the manager view for a manager role, and the operator events of its groups.
     Manager(ManagerReader),
 }
 
-/// A manager that reads the auth event log. Its fields are private: only [`EventReader::of`] makes one.
+/// A user that reads the auth event log and is not a superuser. Its fields are private: only [`EventReader::of`] and
+/// [`Auth::event_reader_of_user`] make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerReader {
     id: String,
     role: String,
+    /// True when the role is a manager role: the reader reads the manager view.
+    manager: bool,
+    /// The operator groups of the role: the reader reads the operator events of these groups.
+    groups: GroupSet,
 }
 
 impl ManagerReader {
@@ -89,17 +98,49 @@ impl ManagerReader {
     pub fn role(&self) -> &str {
         &self.role
     }
+
+    /// True when the role is a manager role, so the reader reads the manager view.
+    #[must_use]
+    pub fn manager(&self) -> bool {
+        self.manager
+    }
+
+    /// The operator groups of the role, whose operator events the reader reads.
+    #[must_use]
+    pub fn groups(&self) -> &GroupSet {
+        &self.groups
+    }
+
+    /// True when the reader may read: a manager role, or at least one group.
+    fn reads(&self) -> bool {
+        self.manager || self.groups.holds_any()
+    }
 }
 
 fn forbidden() -> AuthError {
-    AuthError::new("forbidden", 403, "only a superuser or a manager can read the auth event log")
+    AuthError::new("forbidden", 403, "only a superuser, a manager or a role with an operator group can read the auth event log")
+}
+
+/// The reader of the user `id` with `role`, which is not a superuser: a manager role reads the manager view, and the
+/// groups of the role (`operator.permissions`) give the operator events. A role with neither is `forbidden`.
+fn role_reader(settings: &AuthSettings, id: &str, role: &str) -> AuthResult<EventReader> {
+    let reader = ManagerReader {
+        id: id.to_string(),
+        role: role.to_string(),
+        manager: is_manager(settings, role),
+        groups: settings.operator_permissions.of_role(role),
+    };
+    if !reader.reads() {
+        return Err(forbidden());
+    }
+    Ok(EventReader::Manager(reader))
 }
 
 impl EventReader {
     /// The reader of `actor`: a superuser is [`EventReader::Superuser`]; a manager (the `manager` term of
-    /// [`allow`](crate::manage::allow)) is [`EventReader::Manager`]. An API token reads only while its user is a
-    /// superuser (spec 22). Each other actor, also the CLI, the system and a package, is `forbidden`: the CLI reads
-    /// through its own op.
+    /// [`allow`](crate::manage::allow)) or a role with an operator group is [`EventReader::Manager`]. An API token
+    /// reads only while its user is a superuser (spec 22). Each other actor, also the CLI, the system and a package, is
+    /// `forbidden`: the CLI reads through its own op.
     ///
     /// # Errors
     ///
@@ -109,18 +150,18 @@ impl EventReader {
         if *superuser {
             return Ok(EventReader::Superuser);
         }
-        if *api_token || !is_manager(settings, role) {
+        if *api_token {
             return Err(forbidden());
         }
-        Ok(EventReader::Manager(ManagerReader { id: id.to_string(), role: role.clone() }))
+        role_reader(settings, id.as_str(), role)
     }
 
-    /// A manager reader with any `role`, for the test of the check of [`Auth::read_events`] that refuses a role that is
-    /// not a manager role. Only in a build with the feature `test-support`.
+    /// A manager reader with any `role` and no group, for the test of the check of [`Auth::read_events`] that refuses
+    /// a role that is not a manager role. Only in a build with the feature `test-support`.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn manager_for_tests(id: &str, role: &str) -> EventReader {
-        EventReader::Manager(ManagerReader { id: id.to_string(), role: role.to_string() })
+        EventReader::Manager(ManagerReader { id: id.to_string(), role: role.to_string(), manager: true, groups: GroupSet::default() })
     }
 }
 
@@ -213,31 +254,49 @@ const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.ses
      AND (?4 IS NULL OR e.at < ?4) AND e.id < ?5 \
      ORDER BY e.id DESC LIMIT ?6";
 
-/// The read of a manager: the terms of the manager view. `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`],
-/// `?8` the manager's id, `?9` the manager's role. The reader's own users row is read again in the same statement: it
-/// must still hold that role, with no superuser flag, not disabled and not deleted, or the page is empty. So a reader
-/// that was read before a change of its user cannot read after the change. The role of the subject does not count
-/// (owner decision 2026-12-23): each user with no superuser flag is in the view, also a peer and a higher role. The last
-/// column is true when the request fields are another actor's: the actor is not the subject, or the row is marked as a
-/// row of an impersonation session (its own mark: the session row can be gone after the trim).
+/// The read of a user that is not a superuser (plan G16 PR 2, ruling 13). It has two terms. The manager view applies
+/// only when `?12 = 1` (a manager role). `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`], `?8` the reader's
+/// id, `?9` the reader's role. The operator term holds each `operator.%` row whose detail `group` is in `?10` (the
+/// exact groups of the reader) or starts with a prefix of `?11` (`settings:`, `secrets:` for a family with `*`). An
+/// operator row is in the term whoever the actor is, also a superuser or the CLI (owner item O3): a `backups` role must
+/// see who restored. The filters `?1` to `?6` apply to both terms. The reader's own users row is read again in the same
+/// statement: it must still hold that role, with no superuser flag, not disabled and not deleted, or the page is empty.
+/// So a reader that was read before a change of its user cannot read after the change. In the manager view the role of
+/// the subject does not count (owner decision 2026-12-23): each user with no superuser flag is in the view, also a peer
+/// and a higher role. The last column is true when the request fields are another actor's. For an operator row that is
+/// an actor other than the reader; for another row, an actor other than the subject. A row marked as a row of an
+/// impersonation session is always another actor's (its own mark: the session row can be gone after the trim).
 const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.session, e.api_token, e.ip, e.user_agent, e.detail, \
-     (e.actor IS NOT NULL AND e.actor IS NOT e.user) OR e.impersonation = 1 \
+     CASE WHEN e.event LIKE 'operator.%' THEN e.actor IS NOT ?8 OR e.impersonation = 1 \
+         ELSE (e.actor IS NOT NULL AND e.actor IS NOT e.user) OR e.impersonation = 1 END \
      FROM _auth_events e \
      WHERE EXISTS (SELECT 1 FROM users r WHERE r.id = ?8 AND r.role = ?9 AND r.superuser = 0 AND r.disabled = 0 \
          AND r.deleted = 0) \
      AND (?1 IS NULL OR e.user = ?1) AND (?2 IS NULL OR e.event = ?2) AND (?3 IS NULL OR e.at >= ?3) \
      AND (?4 IS NULL OR e.at < ?4) AND e.id < ?5 \
-     AND e.event IN (SELECT value FROM json_each(?7)) \
-     AND e.user IS NOT NULL \
-     AND e.subject_superuser = 0 \
-     AND (e.user = ?8 OR EXISTS (SELECT 1 FROM users u WHERE u.id = e.user AND u.superuser = 0 \
-         AND NOT (u.deleted = 1 AND EXISTS (SELECT 1 FROM _auth_events x WHERE x.user = u.id AND x.subject_superuser = 1)))) \
+     AND ((?12 = 1 \
+         AND e.event IN (SELECT value FROM json_each(?7)) \
+         AND e.user IS NOT NULL \
+         AND e.subject_superuser = 0 \
+         AND (e.user = ?8 OR EXISTS (SELECT 1 FROM users u WHERE u.id = e.user AND u.superuser = 0 \
+             AND NOT (u.deleted = 1 AND EXISTS (SELECT 1 FROM _auth_events x WHERE x.user = u.id AND x.subject_superuser = 1))))) \
+       OR (e.event LIKE 'operator.%' \
+         AND (json_extract(e.detail, '$.group') IN (SELECT value FROM json_each(?10)) \
+           OR EXISTS (SELECT 1 FROM json_each(?11) p \
+             WHERE substr(json_extract(e.detail, '$.group'), 1, length(p.value)) = p.value)))) \
      ORDER BY e.id DESC LIMIT ?6";
 
-/// The detail of a row of `kind` as a manager reads it: only the keys of the kind in [`MANAGER_EVENTS`]. An unknown
-/// kind, or a detail that is not an object, keeps no key.
+/// The detail keys that a non-superuser reader reads for `kind`: the keys of [`OPERATOR_EVENTS`] for an operator kind,
+/// else the keys of [`MANAGER_EVENTS`]. An unknown kind keeps no key.
+fn listed_keys(kind: &str) -> &'static [&'static str] {
+    let table = if kind.starts_with("operator.") { OPERATOR_EVENTS } else { MANAGER_EVENTS };
+    table.iter().find(|(name, _)| *name == kind).map_or(&[][..], |(_, keys)| *keys)
+}
+
+/// The detail of a row of `kind` as a reader that is not a superuser reads it: only the keys of `listed_keys`. A
+/// detail that is not an object keeps no key.
 fn projected(kind: &str, detail: Value) -> Value {
-    let keys = MANAGER_EVENTS.iter().find(|(name, _)| *name == kind).map_or(&[][..], |(_, keys)| *keys);
+    let keys = listed_keys(kind);
     let Value::Object(mut map) = detail else { return Value::Object(Map::new()) };
     Value::Object(keys.iter().filter_map(|key| map.remove(*key).map(|value| ((*key).to_string(), value))).collect())
 }
@@ -252,8 +311,8 @@ const READER_ROW: &str = "SELECT superuser, role, disabled, deleted FROM users W
 impl Auth {
     /// The reader of the user `user_id`, read again from its users row in one read: the reader of the server call
     /// `ctx.auth.events`, whose caller has no session id for [`Auth::actor_of`]. The rule is the rule of
-    /// [`EventReader::of`]: a superuser is [`EventReader::Superuser`], a manager is [`EventReader::Manager`]. A user that
-    /// is disabled, deleted or not there, and each other user, is `forbidden`.
+    /// [`EventReader::of`]: a superuser is [`EventReader::Superuser`], a manager or a role with an operator group is
+    /// [`EventReader::Manager`]. A user that is disabled, deleted or not there, and each other user, is `forbidden`.
     ///
     /// # Errors
     ///
@@ -273,23 +332,21 @@ impl Auth {
         if superuser {
             return Ok(EventReader::Superuser);
         }
-        if !is_manager(&self.settings, &role) {
-            return Err(forbidden());
-        }
-        Ok(EventReader::Manager(ManagerReader { id: user_id.to_string(), role }))
+        role_reader(&self.settings, user_id, &role)
     }
 
     /// A page of the auth event log for `reader`, newest first by id: at most `query.limit` rows (1 to
-    /// [`EVENTS_PAGE`]) that pass the filters. A superuser reads each row as stored; a manager reads the manager view (see the module).
+    /// [`EVENTS_PAGE`]) that pass the filters. A superuser reads each row as stored. Another reader reads the manager
+    /// view when its role is a manager role, and the operator events of its groups (see `MANAGER_READ`).
     /// The filters are in the SQL, so a page is full when enough rows pass; a `user` outside the view is an empty page.
-    /// The read is one statement in one read transaction. For a manager that statement reads the reader's users row
-    /// again: when that row changed after the reader was made (another role, disabled, deleted, or now a superuser),
-    /// the page is empty.
+    /// The read is one statement in one read transaction. For a [`EventReader::Manager`] that statement reads the
+    /// reader's users row again: when that row changed after the reader was made (another role, disabled, deleted, or
+    /// now a superuser), the page is empty.
     ///
     /// # Errors
     ///
-    /// `forbidden` (a [`EventReader::Manager`] whose role is not a manager role of the settings), `invalid_request`
-    /// (`since` at or after `until`), `storage`.
+    /// `forbidden` (a [`EventReader::Manager`] whose role is neither a manager role nor holds a group of the settings),
+    /// `invalid_request` (`since` at or after `until`), `storage`.
     pub fn read_events(&self, reader: &EventReader, query: EventQuery) -> AuthResult<EventsPage> {
         let EventQuery { user, event, since, until, before, limit } = query;
         if matches!((since, until), (Some(since), Some(until)) if since >= until) {
@@ -299,12 +356,19 @@ impl Auth {
         let limit = i64::from(limit.clamp(1, EVENTS_PAGE));
         let manager = match reader {
             EventReader::Superuser => None,
-            EventReader::Manager(ManagerReader { id, role }) => {
-                if !is_manager(&self.settings, role) {
+            EventReader::Manager(ManagerReader { id, role, manager, groups }) => {
+                // The reader keeps only the rights that these settings still give its role, so a reader made from
+                // other settings can read no more than these allow.
+                let manager = *manager && is_manager(&self.settings, role);
+                let groups = groups.held_by(&self.settings.operator_permissions.of_role(role));
+                if !manager && !groups.holds_any() {
                     return Err(forbidden());
                 }
                 let kinds = json_list(MANAGER_EVENTS.iter().map(|(name, _)| *name))?;
-                Some((kinds, id.clone(), role.clone()))
+                let (exact, prefixes) = groups.exact_and_prefixes();
+                let exact = json_list(exact.iter().map(String::as_str))?;
+                let prefixes = json_list(prefixes.iter().map(String::as_str))?;
+                Some((kinds, id.clone(), role.clone(), exact, prefixes, i64::from(manager)))
             }
         };
         let view = manager.is_some();
@@ -329,9 +393,9 @@ impl Auth {
                 };
                 match manager {
                     None => conn.prepare(SUPERUSER_READ)?.query_map(params![user, event, since, until, before, limit + 1], read)?.collect(),
-                    Some((kinds, id, role)) => conn
+                    Some((kinds, id, role, exact, prefixes, manager)) => conn
                         .prepare(MANAGER_READ)?
-                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, role], read)?
+                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, role, exact, prefixes, manager], read)?
                         .collect(),
                 }
             })

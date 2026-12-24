@@ -181,6 +181,12 @@ impl GroupSet {
         (exact, prefixes)
     }
 
+    /// The groups of the set that `other` holds. A reader of the events keeps only the rights of the settings of the
+    /// read.
+    pub(crate) fn held_by(&self, other: &GroupSet) -> GroupSet {
+        GroupSet(self.0.iter().filter(|group| other.holds(group)).cloned().collect())
+    }
+
     pub(crate) fn insert(&mut self, group: OperatorGroup) -> bool {
         self.0.insert(group)
     }
