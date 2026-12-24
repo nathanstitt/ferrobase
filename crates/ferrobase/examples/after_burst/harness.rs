@@ -1,5 +1,6 @@
 //! The real-clock burst of `after` hooks of G105: a database whose commits go to a pool with the binary's defaults, a
-//! burst of creates that each fire two empty `after` hooks, and probes of a public route while the runs drain.
+//! burst of creates that each fire two `after` hooks that each add 1 to a KV counter, and probes of a public route while
+//! the runs drain.
 //!
 //! Also the real-clock burst of transactions of G107 (`run_tx_burst`): route calls at one time on one shared thread,
 //! each with one small `db.transaction`.
@@ -59,11 +60,13 @@ pub struct BuiltBundle {
     pub unpadded_bytes: usize,
 }
 
-/// What a burst did. `probes` counts the statuses of the route probes; `probe_ms` is the median and the largest time
+/// What a burst did. `ok_runs` is the KV counter `n` after the settle: each `after` run that ended well added 1 to it in
+/// its own `db.transaction`, so a run that never started or never ended is not in it. `probes` counts the statuses of the route probes; `probe_ms` is the median and the largest time
 /// of one probe; `settle_ms` is the time from the first write to the settle of the pool; `cpu_s` is the user and
 /// system time of the process in the burst.
 #[derive(Debug)]
 pub struct BurstOutcome {
+    pub ok_runs: i64,
     pub failed: usize,
     pub lost: usize,
     pub dropped: usize,
@@ -79,12 +82,16 @@ fn package() -> PackageName {
     PackageName::parse("burst").unwrap_or_else(|error| panic!("the package name: {error}"))
 }
 
-/// The server code of the burst: two empty `after` hooks of a create of `burst/users`, the public route `GET /ping`,
-/// which checks a row with a zod schema, and `pad_bytes` of functions that no one calls. The route reads the pad, so
-/// the build keeps it.
+/// The server code of the burst: two `after` hooks of a create of `burst/users`, the public route `GET /ping`, which
+/// checks a row with a zod schema, and `pad_bytes` of functions that no one calls. The route reads the pad, so the build
+/// keeps it.
+///
+/// Each hook adds 1 to the KV key `n` in one `db.transaction`, as `POST /tx` of [`tx_code`] does: the transaction holds
+/// the single writer, so no count is lost to a race, and the harness reads the count of the runs that ended well. That
+/// is one write for each run, which an empty hook does not do.
 fn code(pad_bytes: usize) -> String {
     let mut code = String::from(
-        "import { hooks, routes } from 'ferrobase:server'
+        "import { db, hooks, kv, routes } from 'ferrobase:server'
 import { z } from 'zod'
 
 const User = z.object({
@@ -95,8 +102,9 @@ const User = z.object({
     created: z.iso.datetime().optional(),
 })
 const parts: Record<string, () => string> = {}
-hooks.after('burst/users', 'create', async () => {})
-hooks.after('burst/users', 'create', async () => {})
+const count = () => db.transaction(async () => { const n = (await kv.get('n')) ?? 0; await kv.set('n', n + 1) })
+hooks.after('burst/users', 'create', count)
+hooks.after('burst/users', 'create', count)
 routes.get('/ping', () => Response.json({ ok: User.safeParse({ id: 'a', name: 'b' }).success, parts: Object.keys(parts).length }), {
     public: true,
 })
@@ -318,6 +326,7 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
         _ => panic!("an after_hook_dropped event with no count of runs: {event:?}"),
     };
     BurstOutcome {
+        ok_runs: kv_counter(&db),
         failed: events.named("after_hook_failed").len(),
         lost: events.named("after_hook_lost").len(),
         dropped: events.named("after_hook_dropped").iter().map(runs).sum(),
@@ -419,6 +428,15 @@ pub fn run_tx_burst(burst: &TxBurst) -> TxOutcome {
     for status in taken {
         *statuses.entry(status).or_insert(0) += 1;
     }
+    TxOutcome { statuses, counter: kv_counter(&db), abandoned: pool.counts().abandoned }
+}
+
+/// The KV counter `n` of the package `burst`: 0 when no call set it.
+///
+/// # Panics
+///
+/// The counter cannot be read or is not a number.
+fn kv_counter(db: &Database) -> i64 {
     let counter = db
         .read_for_tests(|conn| {
             let mut statement = conn.prepare("SELECT value FROM _kv WHERE package = 'burst' AND key = 'n'")?;
@@ -426,6 +444,5 @@ pub fn run_tx_burst(burst: &TxBurst) -> TxOutcome {
             Ok(values.into_iter().next())
         })
         .unwrap_or_else(|error| panic!("the read of the KV counter: {error}"));
-    let counter = counter.map_or(0, |text| text.parse().unwrap_or_else(|error| panic!("the KV counter {text}: {error}")));
-    TxOutcome { statuses, counter, abandoned: pool.counts().abandoned }
+    counter.map_or(0, |text| text.parse().unwrap_or_else(|error| panic!("the KV counter {text}: {error}")))
 }

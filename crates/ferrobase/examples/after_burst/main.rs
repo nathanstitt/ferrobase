@@ -9,8 +9,10 @@
 //!
 //! `--after` is the total `--after-hook-concurrency` of the pool, not a value for each thread. The bundle is the server
 //! build of a package that imports zod (`--zod`, default: the zod of `fixture/`, after `pnpm install --frozen-lockfile`
-//! in `crates/ferrobase/examples/after_burst/fixture`), padded to the size of TinyCld's server code. With `--users 0` the probes run one after the other, so their p50 is the time of one route call:
-//! with a new runtime at `--idle 0`, with an idle runtime at `--idle 2`.
+//! in `crates/ferrobase/examples/after_burst/fixture`), padded to the size of TinyCld's server code. Each `after` run adds
+//! 1 to a KV counter in a transaction, and `ok_runs` is that counter: the runs that ended well. With `--users 0` the
+//! probes run one after the other, so their p50 is the time of one route call: with a new runtime at `--idle 0`, with an
+//! idle runtime at `--idle 2`.
 //!
 //! Burst of transactions (G107): `--tx 20 --threads 1 --idle 0 --tx-limit-ms 1000`.
 //!
@@ -134,9 +136,10 @@ fn main() {
     println!("bundle bytes={} unpadded_bytes={} build_ms={}", built.bytes, built.unpadded_bytes, began.elapsed().as_millis());
     let outcome = run_burst(&Burst { users: args.users, writers: WRITERS, flags, bundle: built.bundle });
     println!(
-        "load={before}/{} users={} {settings} failed={} lost={} dropped={} abandoned={} probes={:?} probe_ms={:.1}/{:.1} settle_ms={} cpu_s={:.1}",
+        "load={before}/{} users={} {settings} ok_runs={} failed={} lost={} dropped={} abandoned={} probes={:?} probe_ms={:.1}/{:.1} settle_ms={} cpu_s={:.1}",
         load(),
         args.users,
+        outcome.ok_runs,
         outcome.failed,
         outcome.lost,
         outcome.dropped,
