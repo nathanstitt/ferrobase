@@ -146,7 +146,10 @@ pub struct TopCall {
     /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). The load of
     /// the call's new runtime is not in a turn, so this limit does not count it: the load limit (CPU, with its wall
     /// backstop) and `wall_limit` bound it. A `stream` route and a seed count no CPU time (ruling 15): their limit is
-    /// `wall_limit` alone, and a constructor gives the two the same value.
+    /// `wall_limit` alone, and a constructor gives the two the same value. Each attempt of the call (`Place::attempt`)
+    /// gets the whole of this budget again: a call that moves to a new thread after its thread ended runs again from
+    /// its start, so the CPU time of the earlier attempt does not count. The wall backstop (`wall_limit`, from the first
+    /// attempt) still bounds the call, so the attempts together cannot run past it.
     pub limit: Duration,
     /// The wall backstop of the call, from its first attempt (when it first has a place): `--call-wall-limit-ms` for a
     /// call that uses `--call-limit-ms` (ruling 16 of g88), else [`call_backstop`] of `limit` (a listener call, a
