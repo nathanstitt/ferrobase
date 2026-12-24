@@ -56,6 +56,13 @@ export interface TestServer {
         /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
         advance(ms: number): Promise<number>
     }
+    readonly mail: {
+        /**
+         * The last 100 mails that the server captured (auth mail and `mail.send` of server code), the oldest first. A bcc
+         * recipient is only in `recipients.bcc`: the server never writes it in a header. Empty when the server sends by SMTP.
+         */
+        captured(): Promise<CapturedMail[]>
+    }
     /**
      * Makes a user (a role of `options.role`, `member` when absent) and a session of it, with the code of the auth service,
      * and gives its id and an access token. `fetch` is `server.fetch` with `Authorization: Bearer <token>`.
@@ -71,6 +78,33 @@ export interface TestServer {
     signInAs(email: string): Promise<SignedIn>
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
     stop(): Promise<void>
+}
+
+/** A mail of `TestServer.mail.captured()`. The fields after `link` are those of a mail of server code. */
+export interface CapturedMail {
+    /** The first `to` address. */
+    to: string
+    /** What the mail is for (`reset`, `verify`, … for auth mail). */
+    kind: string
+    subject: string
+    text: string
+    html?: string
+    link: string | null
+    replyTo?: string
+    replyToName?: string
+    /** The name that replaces the name of `mail.from`. */
+    fromName?: string
+    recipients?: { to: CapturedAddress[]; cc?: CapturedAddress[]; bcc?: CapturedAddress[] }
+    /** The headers that the server adds (`Auto-Submitted`, `X-Ferrobase-Origin`). */
+    headers?: Record<string, string>
+    /** What each attachment is: its size in bytes and the lower-hex SHA-256 of its content, never the content. */
+    attachments?: { filename: string; contentType: string; bytes: number; sha256: string }[]
+}
+
+/** A recipient of a `CapturedMail`. */
+export interface CapturedAddress {
+    email: string
+    name?: string
 }
 
 /** The address of a JS listener of a `TestServer`. */
@@ -323,6 +357,46 @@ function serverFetch(url: string, path: string, init?: TestFetchInit): Promise<R
     return fetch(new URL(path, url), { ...rest, headers })
 }
 
+// The capture file and `/_test/mail` use snake_case keys; `CapturedMail` uses camelCase. A key that is not in a map is dropped.
+const MAIL_KEYS = new Map<string, keyof CapturedMail>([
+    ['to', 'to'],
+    ['kind', 'kind'],
+    ['subject', 'subject'],
+    ['text', 'text'],
+    ['html', 'html'],
+    ['link', 'link'],
+    ['reply_to', 'replyTo'],
+    ['reply_to_name', 'replyToName'],
+    ['from_name', 'fromName'],
+    ['recipients', 'recipients'],
+    ['headers', 'headers'],
+    ['attachments', 'attachments'],
+])
+const ATTACHMENT_KEYS = new Map<string, string>([
+    ['filename', 'filename'],
+    ['content_type', 'contentType'],
+    ['bytes', 'bytes'],
+    ['sha256', 'sha256'],
+])
+
+/** `value` with each key renamed by `keys`; a key that `keys` does not have is dropped. */
+function renamed(value: unknown, keys: ReadonlyMap<string, string>, what: string): Record<string, unknown> {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`/_test/mail answered ${what} that is no object: ${JSON.stringify(value)}`)
+    const out: Record<string, unknown> = {}
+    for (const [key, field] of Object.entries(value)) {
+        const name = keys.get(key)
+        if (name !== undefined) out[name] = field
+    }
+    return out
+}
+
+/** A line of the capture file as a `CapturedMail`. */
+function capturedMail(line: unknown): CapturedMail {
+    const mail = renamed(line, MAIL_KEYS, 'a mail')
+    if (Array.isArray(mail.attachments)) mail.attachments = mail.attachments.map((attachment) => renamed(attachment, ATTACHMENT_KEYS, 'an attachment'))
+    return mail as unknown as CapturedMail
+}
+
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
     const response = await fetch(new URL(path, url), {
@@ -374,6 +448,15 @@ export async function startServer(options: { app: string; prebuilt?: string; env
                     throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
                 }
                 return answer.now
+            },
+        },
+        mail: {
+            async captured() {
+                const answer = await control(url, '/_test/mail', {})
+                if (typeof answer !== 'object' || answer === null || !('mails' in answer) || !Array.isArray(answer.mails)) {
+                    throw new Error(`/_test/mail answered ${JSON.stringify(answer)}`)
+                }
+                return answer.mails.map(capturedMail)
             },
         },
         async signIn(options) {

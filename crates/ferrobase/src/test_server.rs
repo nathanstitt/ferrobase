@@ -44,6 +44,9 @@ pub trait Control: Send + Sync {
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
     /// Makes a session of the user that has `email` (a seeded user, whose password the test does not need).
     fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
+    /// The last captured mails, `{"transport": "capture" | "smtp", "mails": [...]}`, the oldest first, in the form of the
+    /// capture file; with `smtp` the list is empty.
+    fn mails(&self) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>>;
 }
 
 /// A user that `/_test/user` made: its id and an access token of a new session of it.
@@ -230,6 +233,7 @@ pub(crate) struct Running {
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) clock: Arc<ShiftedClock>,
     pub(crate) auth: Arc<Auth>,
+    pub(crate) mailer: Arc<crate::mail_service::MailService>,
 }
 
 impl Control for Running {
@@ -278,7 +282,36 @@ impl Control for Running {
         let auth = self.auth.clone();
         Box::pin(async move { session_of(&auth, email).await })
     }
+
+    fn mails(&self) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>> {
+        let mailer = self.mailer.clone();
+        Box::pin(async move { mails_of(mailer).await })
+    }
 }
+
+/// The last [`MAILS`] captured mails, read on a blocking thread (the read of the capture file blocks).
+async fn mails_of(mailer: Arc<crate::mail_service::MailService>) -> Result<serde_json::Value, UserRefusal> {
+    let transport = ferrobase_auth::mail::Mailer::transport(&*mailer);
+    let read = ferrobase_log::spawn_blocking(move || mailer.captured(MAILS)).await;
+    match read {
+        Ok(Ok(mails)) => Ok(json!({"transport": transport, "mails": mails})),
+        Ok(Err(error)) => Err(unread("the capture file cannot be read", &error)),
+        Err(error) => Err(unread("the read task failed", &error)),
+    }
+}
+
+/// The 500 of `/_test/mail`. The error goes to the log only: the text of an I/O error holds no mail value.
+fn unread(what: &str, error: &dyn std::fmt::Display) -> UserRefusal {
+    tracing::warn!(%error, "/_test/mail failed: {what}");
+    UserRefusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "server_error".to_string(),
+        message: "the captured mails cannot be read".to_string(),
+    }
+}
+
+/// The most mails that `/_test/mail` gives.
+const MAILS: usize = 100;
 
 /// A user and a session of it, made by the operations of 1c that `ferrobase auth create-user` and `ferrobase auth token` run,
 /// as the system (the user row, its credentials and the session row are written by 1c's code, not by a raw write). The
@@ -365,8 +398,9 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
-/// for the user that has the email (404 `not_found` for none). Each route is behind `control_guard`.
-/// `port` is the port that the server listens on.
+/// for the user that has the email (404 `not_found` for none), `/_test/mail` `{}` answers `{"transport", "mails"}` (the last
+/// 100 captured mails, the oldest first, in the form of the capture file; 500 `server_error` when the file cannot be read).
+/// Each route is behind `control_guard`. `port` is the port that the server listens on.
 pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
     Router::new()
         .route("/_test/settled", post(settled))
@@ -374,6 +408,7 @@ pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
         .route("/_test/clock", post(clock))
         .route("/_test/user", post(user))
         .route("/_test/session", post(session))
+        .route("/_test/mail", post(mail))
         .layer(middleware::from_fn_with_state(port, guard))
         .with_state(control)
 }
@@ -484,6 +519,20 @@ struct SessionBody {
 async fn session(State(control): State<Arc<dyn Control>>, Json(body): Json<SessionBody>) -> Response {
     match control.session(body.email).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
+        Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
+    }
+}
+
+/// The body of `/_test/mail`: `{}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailBody {}
+
+/// `{}`: the last captured mails (C8). The mails hold live links and tokens, so the route is in [`control_router`] only,
+/// which only `test-server` serves, never `serve` or `dev`.
+async fn mail(State(control): State<Arc<dyn Control>>, Json(MailBody {}): Json<MailBody>) -> Response {
+    match control.mails().await {
+        Ok(mails) => Json(mails).into_response(),
         Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
     }
 }

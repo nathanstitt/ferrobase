@@ -812,3 +812,65 @@ fn capture_mailer() {
     drop(CaptureMailer::new(dir.path()).expect("a mailer"));
     assert_eq!(std::fs::metadata(&path).expect("the file").permissions().mode() & 0o777, 0o600);
 }
+
+/// The `to` of each line that `tail` gave.
+fn tos(lines: &[Value]) -> Vec<String> {
+    lines.iter().map(|line| line["to"].as_str().expect("a to").to_owned()).collect()
+}
+
+fn users(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|n| format!("user{n}@example.test")).collect()
+}
+
+/// `/_test/mail` of the test server: `tail` reads the last `limit` lines of the capture file, the oldest first, from the end
+/// of the file; it stops at `max_bytes`; a line over `max_line` is an error (not a cut mail); an empty file gives none; a
+/// symlink in place of the file is refused.
+#[test]
+fn capture_tail() {
+    const MIB: u64 = 1024 * 1024;
+    let dir = ferrobase_testlog::private_tempdir();
+    let mailer = CaptureMailer::new(dir.path()).expect("a mailer");
+    assert_eq!(mailer.tail(100, 64 * MIB, 16 * MIB).expect("read"), Vec::<Value>::new(), "an empty file gives none");
+    for n in 0..5 {
+        mailer.send(mail(n)).expect("sent");
+    }
+    assert_eq!(tos(&mailer.tail(3, 64 * MIB, 16 * MIB).expect("read")), users(2..5), "the last 3, the oldest first");
+    assert_eq!(tos(&mailer.tail(100, 64 * MIB, 16 * MIB).expect("read")), users(0..5), "fewer lines than the limit");
+    assert_eq!(mailer.tail(0, 64 * MIB, 16 * MIB).expect("read"), Vec::<Value>::new());
+
+    let path = dir.path().join("captured-mail.jsonl");
+    let text = std::fs::read_to_string(&path).expect("the file");
+    let sizes: Vec<u64> = text.split_inclusive('\n').map(|line| line.len() as u64).collect();
+    // `max_bytes` that holds the last two lines and one byte less than the third: two lines.
+    let two = sizes[3] + sizes[4];
+    assert_eq!(tos(&mailer.tail(100, two + sizes[2] - 1, 16 * MIB).expect("read")), users(3..5), "it stops at max_bytes");
+    assert_eq!(tos(&mailer.tail(100, two + sizes[2], 16 * MIB).expect("read")), users(2..5), "a line that fits exactly is read");
+
+    let longest = sizes.iter().max().copied().expect("lines") - 1;
+    assert_eq!(mailer.tail(3, 64 * MIB, longest).expect("read").len(), 3, "a line of max_line bytes is read");
+    let error = mailer.tail(3, 64 * MIB, longest - 1).expect_err("a line over max_line");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!error.to_string().contains("example.test"), "the error holds no value: {error}");
+
+    // 10 000 more lines before the last ones give the same answer.
+    let deep = ferrobase_testlog::private_tempdir();
+    let many = CaptureMailer::new(deep.path()).expect("a mailer");
+    for n in 0..10_000 {
+        many.send(mail(n)).expect("sent");
+    }
+    for n in 0..5 {
+        many.send(mail(n)).expect("sent");
+    }
+    assert_eq!(tos(&many.tail(3, 64 * MIB, 16 * MIB).expect("read")), users(2..5), "it reads from the end");
+    assert_eq!(many.tail(100, 64 * MIB, 16 * MIB).expect("read").len(), 100);
+
+    // A line that is not JSON is an error.
+    std::fs::OpenOptions::new().append(true).open(&path).expect("open").write_all(b"not json\n").expect("write");
+    assert_eq!(mailer.tail(3, 64 * MIB, 16 * MIB).expect_err("a bad line").kind(), std::io::ErrorKind::InvalidData);
+
+    // A symlink in place of the file is refused (`O_NOFOLLOW`).
+    let other = dir.path().join("other.jsonl");
+    std::fs::rename(&path, &other).expect("rename");
+    std::os::unix::fs::symlink(&other, &path).expect("symlink");
+    assert!(mailer.tail(3, 64 * MIB, 16 * MIB).is_err(), "a symlink is refused");
+}

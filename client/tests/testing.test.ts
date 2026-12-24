@@ -321,6 +321,20 @@ it('signIn of a role that is not a role name rejects with the answer of the serv
     await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
 })
 
+it('mail.captured gives the mails of the server, with bcc only in the envelope', async () => {
+    const server = await start()
+    const sent = await server.fetch('/api/notes/mail', { method: 'POST' })
+    expect(sent.status).toBe(200)
+    const [mail] = await server.mail.captured()
+    if (mail === undefined) throw new Error('the server captured no mail')
+    expect(mail.recipients?.bcc).toEqual([{ email: 'bob@example.test' }])
+    expect(mail.headers?.['X-Ferrobase-Origin']).toBe('package/notes')
+    expect(mail.fromName).toBe('Harness')
+    expect(mail.attachments?.[0]).toMatchObject({ filename: 'a.txt', contentType: 'text/plain', bytes: 2 })
+    expect(mail).not.toHaveProperty('from_name')
+    expect(mail.attachments?.[0]).not.toHaveProperty('content_type')
+})
+
 it('serve has no /_test/user', async () => {
     const served = await startServe()
     try {

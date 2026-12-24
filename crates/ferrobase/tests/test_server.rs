@@ -394,7 +394,7 @@ fn the_control_routes_are_not_on_serve() {
     let harness = harness();
     let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock"] {
+    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock", "/_test/mail"] {
         let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
         // The static-file fallback of `serve` answers a method that is not GET or HEAD with 405 and its `Allow`.
         match answer {
@@ -466,6 +466,10 @@ impl Control for Stub {
     fn session(&self, _email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
         Box::pin(async { Ok(NewUser { id: "u1".to_string(), token: "t1".to_string() }) })
     }
+
+    fn mails(&self) -> Pin<Box<dyn Future<Output = Result<Value, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(json!({"transport": "capture", "mails": []})) })
+    }
 }
 
 /// The real control router, served on a socket of the test with the peer address `peer` for each connection.
@@ -480,12 +484,13 @@ async fn serve_control(peer: &str) -> u16 {
     port
 }
 
-const CONTROL_ROUTES: [(&str, &str); 5] = [
+const CONTROL_ROUTES: [(&str, &str); 6] = [
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
     ("/_test/clock", "{\"advanceMs\":5}"),
     ("/_test/user", "{\"role\":\"member\"}"),
     ("/_test/session", "{\"email\":\"ann@example.test\"}"),
+    ("/_test/mail", "{}"),
 ];
 
 async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
@@ -535,6 +540,8 @@ async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_o
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
     let (status, text) = post(port, "/_test/clock", &overflow, Some(&host), "application/json").await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
+    let (_, text) = post(port, "/_test/mail", "{}", Some(&host), "application/json").await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"transport": "capture", "mails": []}));
 }
 
 /// The status and the body of an answer; a body that is not JSON is its text, so that an assertion shows it.
@@ -656,6 +663,62 @@ fn the_session_route_is_not_on_serve() {
         }
         other => panic!("/_test/session is not a route of serve: {other:?}"),
     }
+}
+
+/// `serve` has no `/_test/mail`: its static-file fallback answers a POST with 405 and its `Allow`, as for the other control
+/// routes (X4, X9, X10).
+#[test]
+fn the_mail_route_is_not_on_serve() {
+    let harness = harness();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
+    let answer = ureq::post(&format!("{}/_test/mail", server.url)).set("Content-Type", "application/json").send_string("{}");
+    match answer {
+        Err(ureq::Error::Status(code, response)) => {
+            assert_eq!(code, 405);
+            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
+        }
+        other => panic!("/_test/mail is not a route of serve: {other:?}"),
+    }
+}
+
+/// `/_test/mail` gives the captured mails of the test server in the form of the capture file: the bcc only under
+/// `recipients.bcc`, the origin header, the SHA-256 of each attachment. It gives the last 100, the oldest first. Each send
+/// of the fixture has 3 recipients and `mail.sendsPerMinute` is 60, so the test moves the clock by a minute after each 20
+/// sends (the mail service counts on the shifted clock).
+#[test]
+fn the_mail_route_gives_the_captured_mails() {
+    use sha2::Digest as _;
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let sent = server.post("/api/notes/mail");
+    assert_eq!(sent["recipients"], 3, "{sent}");
+    let captured = server.control("/_test/mail", &json!({}));
+    assert_eq!(captured["transport"], "capture", "{captured}");
+    let mails = captured["mails"].as_array().unwrap();
+    assert_eq!(mails.len(), 1, "{captured}");
+    let mail = &mails[0];
+    assert_eq!(mail["to"], "ann@example.test", "{mail}");
+    assert_eq!(mail["subject"], "Hello", "{mail}");
+    assert_eq!(mail["recipients"]["to"], json!([{"email": "ann@example.test", "name": "Ann"}]), "{mail}");
+    assert_eq!(mail["recipients"]["cc"], json!([{"email": "cat@example.test"}]), "{mail}");
+    assert_eq!(mail["recipients"]["bcc"], json!([{"email": "bob@example.test"}]), "{mail}");
+    assert_eq!(mail["headers"]["X-Ferrobase-Origin"], "package/notes", "{mail}");
+    assert_eq!(mail["from_name"], "Harness", "{mail}");
+    let sha: String = sha2::Sha256::digest(b"hi").iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(mail["attachments"], json!([{"filename": "a.txt", "content_type": "text/plain", "bytes": 2, "sha256": sha}]), "{mail}");
+    // 100 more sends, 101 in all: the list holds the last 100, the oldest first, so the first one is gone.
+    for n in 1..=100 {
+        if n % 20 == 0 {
+            server.control("/_test/clock", &json!({"advanceMs": 60_000}));
+        }
+        let sent = server.post(&format!("/api/notes/mail?n={n}"));
+        assert_eq!(sent["recipients"], 3, "send {n}: {sent}");
+    }
+    let captured = server.control("/_test/mail", &json!({}));
+    let subjects: Vec<&str> = captured["mails"].as_array().unwrap().iter().map(|mail| mail["subject"].as_str().unwrap()).collect();
+    let expected: Vec<String> = (1..=100).map(|n| format!("Hello {n}")).collect();
+    assert_eq!(subjects, expected, "the last 100, the oldest first");
 }
 
 /// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private

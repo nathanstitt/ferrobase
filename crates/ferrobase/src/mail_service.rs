@@ -179,7 +179,25 @@ impl MailService {
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
+
+    /// The last `limit` lines of the capture file, the oldest first, for `/_test/mail` of the test server; none for SMTP.
+    /// It blocks (it reads the file under the file lock of the writer): call it on a blocking thread.
+    ///
+    /// # Errors
+    /// The file cannot be read, its last 64 MiB do not hold the lines, a line is over 16 MiB or is not JSON.
+    pub fn captured(&self, limit: usize) -> std::io::Result<Vec<serde_json::Value>> {
+        match &self.transport {
+            Transport::Capture(capture) => capture.mailer.tail(limit, CAPTURED_MAX_BYTES, CAPTURED_MAX_LINE),
+            Transport::Smtp(_) => Ok(Vec::new()),
+        }
+    }
 }
+
+/// The most bytes of the capture file that [`MailService::captured`] reads, from its end.
+const CAPTURED_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The longest line of the capture file that [`MailService::captured`] reads: a longer line is an error, not a cut mail.
+const CAPTURED_MAX_LINE: u64 = 16 * 1024 * 1024;
 
 /// The error of a send: the fixed text of `SendError` or `MessageError`.
 fn failed(error: impl std::fmt::Display) -> MailError {
