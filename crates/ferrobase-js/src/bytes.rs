@@ -48,6 +48,14 @@ impl SavedGetters {
     }
 }
 
+/// Calls the macro `$each` with every element type of a typed array of the engine. [`js_bytes_to_vec`] and
+/// [`js_bytes_len`] both use this one list, so the two cannot read different classes.
+macro_rules! each_typed_array {
+    ($each:ident) => {
+        $each!(u8, i8, U8Clamped, u16, i16, u32, i32, u64, i64, f32, f64)
+    };
+}
+
 /// Copies the bytes of an `ArrayBuffer`, or of the window of a typed array or `DataView`, into a `Vec`. Gives `None`
 /// for another value, for a detached buffer, and for a window that is out of its buffer. It leaves no exception pending
 /// in the context.
@@ -85,7 +93,7 @@ pub fn js_bytes_to_vec<'js>(value: &Value<'js>, views: &DataViewGetters<'js>) ->
             }
         )*};
     }
-    typed_array!(u8, i8, U8Clamped, u16, i16, u32, i32, u64, i64, f32, f64);
+    each_typed_array!(typed_array);
     // `from_value` throws for a value that is not an `ArrayBuffer`, and a getter throws for a value that is not a
     // `DataView`: the exception is dropped before the next call into the engine.
     let copied = if let Some(buffer) = ArrayBuffer::from_value(value.clone()) {
@@ -117,7 +125,7 @@ pub(crate) fn js_bytes_len<'js>(value: &Value<'js>, views: &DataViewGetters<'js>
             }
         )*};
     }
-    typed_array!(u8, i8, U8Clamped, u16, i16, u32, i32, u64, i64, f32, f64);
+    each_typed_array!(typed_array);
     let length = if let Some(buffer) = ArrayBuffer::from_value(value.clone()) {
         buffer.as_raw().map(std::ptr::NonNull::len)
     } else {

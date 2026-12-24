@@ -117,16 +117,19 @@ function mailRecipientCount(value) {
     return ArrayIsArray(value) ? value.length : 1
 }
 
-/** The recipients of the option `field` (one recipient or an array of them) as the JSON text of a list; null when absent. */
-function mailRecipientList(field, value) {
+/**
+ * The recipients of the option `field` (one recipient or an array of them) as the JSON text of a list; null when absent.
+ * `count` is the `mailRecipientCount` of `value`, read once: a `length` that changes between two reads (a `Proxy`) cannot
+ * pass the cap with one value and be read with another.
+ */
+function mailRecipientList(field, value, count) {
     if (value === undefined) return null
     const list = nullList()
     if (!ArrayIsArray(value)) {
         append(list, mailRecipient(`${field}[0]`, value))
         return JSONStringify(list)
     }
-    const length = value.length
-    for (let i = 0; i < length; i++) {
+    for (let i = 0; i < count; i++) {
         const descriptor = ReflectGetOwnPropertyDescriptor(value, i)
         if (descriptor === undefined || ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) {
             throw typeError('mail.send', `${field} has a hole or a getter`)
@@ -274,12 +277,16 @@ function mailFields(options) {
     const bccOption = ownOption('mail.send', options, 'bcc')
     if (toOption === undefined) throw typeError('mail.send', 'to is required')
     // The count comes before any recipient is read.
-    const count = mailRecipientCount(toOption) + mailRecipientCount(ccOption) + mailRecipientCount(bccOption)
-    if (count > MAX_MAIL_RECIPIENTS) throw new FerrobaseError('limit_exceeded', `a mail has at most ${MAX_MAIL_RECIPIENTS} recipients: to, cc and bcc`)
-    if (mailRecipientCount(toOption) === 0) throw new FerrobaseError('invalid_request', 'to has no recipient: a mail needs at least one')
-    const to = mailRecipientList('to', toOption)
-    const cc = mailRecipientList('cc', ccOption)
-    const bcc = mailRecipientList('bcc', bccOption)
+    const toCount = mailRecipientCount(toOption)
+    const ccCount = mailRecipientCount(ccOption)
+    const bccCount = mailRecipientCount(bccOption)
+    if (toCount + ccCount + bccCount > MAX_MAIL_RECIPIENTS) {
+        throw new FerrobaseError('limit_exceeded', `a mail has at most ${MAX_MAIL_RECIPIENTS} recipients: to, cc and bcc`)
+    }
+    if (toCount === 0) throw new FerrobaseError('invalid_request', 'to has no recipient: a mail needs at least one')
+    const to = mailRecipientList('to', toOption, toCount)
+    const cc = mailRecipientList('cc', ccOption, ccCount)
+    const bcc = mailRecipientList('bcc', bccOption, bccCount)
     const replyToOption = ownOption('mail.send', options, 'replyTo')
     const replyTo = replyToOption === undefined ? null : JSONStringify(mailRecipient('replyTo', replyToOption))
     const fromName = mailTextOption(options, 'fromName')

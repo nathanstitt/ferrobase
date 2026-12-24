@@ -579,6 +579,31 @@ async fn the_new_checks() {
     assert_eq!(server.mail.recorded().len(), 2);
 }
 
+/// G14: the JS half reads the `length` of a recipient list once, so a `Proxy` whose `length` trap answers 1 and then 600
+/// cannot pass the cap with one answer and be read with the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_length_of_a_recipient_list_is_read_once() {
+    let server = server(
+        r"
+        jobs.define('j', async () => {
+            let reads = 0
+            const to = new Proxy(['a@b.example'], {
+                get(target, key, receiver) {
+                    if (key === 'length') { reads += 1; return reads === 1 ? 1 : 600 }
+                    return Reflect.get(target, key, receiver)
+                },
+            })
+            let outcome
+            try { await mail.send({ to, subject: 's', text: 't' }); outcome = 'sent' } catch (error) { outcome = `${error.name}:${error.code}` }
+            return [outcome, reads]
+        })
+        ",
+    );
+    assert_eq!(server.json("j", "{}").await, json!(["sent", 1]));
+    let recorded = server.mail.recorded();
+    assert_eq!((recorded.len(), recorded[0].to.clone()), (1, vec![recipient("a@b.example")]));
+}
+
 /// The ranges of the set of `hidden_in_header` (the Global Constraints of g14), as the security checklist lists them.
 const HIDDEN_RANGES: [(u32, u32); 11] = [
     (0x00, 0x1f),

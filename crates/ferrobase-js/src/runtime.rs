@@ -1741,7 +1741,8 @@ impl State {
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String, asker: Asker) -> rquickjs::Result<Promise<'js>> {
-        self.send_request(ctx, "request", text, None, (false, asker, false))
+        let kind = self.check_request("request", &text, &asker)?;
+        self.send_request(ctx, "request", (text, None, kind), (false, asker, false))
     }
 
     /// The native `requestBytes(text, view)`: as `request`, with the bytes of `view` (an `ArrayBuffer`, a typed array or
@@ -1756,7 +1757,7 @@ impl State {
             Parts::TooLarge(limit) => return parts_too_large(ctx, kind, limit),
             Parts::NotAList => (self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from), false),
         };
-        self.send_request(ctx, "requestBytes", text, bytes, (true, asker, fit))
+        self.send_request(ctx, "requestBytes", (text, bytes, kind), (true, asker, fit))
     }
 
     /// The bytes of the views of `list`, in order, in one buffer, when `list` is a real `Array` (not a `Proxy`) of at
@@ -1860,17 +1861,16 @@ impl State {
         Ok(kind)
     }
 
-    /// The body of `request` and `request_bytes`. With `fit` (a buffer of parts), a request that does not fit the free
-    /// bytes of the call is refused (`parts_too_large`) and the call goes on.
+    /// The body of `request` and `request_bytes`, after `check_request` gave `kind`, the side kind of `text`. With `fit`
+    /// (a buffer of parts), a request that does not fit the free bytes of the call is refused (`parts_too_large`) and the
+    /// call goes on.
     fn send_request<'js>(
         &self,
         ctx: &Ctx<'js>,
         function: &'static str,
-        text: String,
-        bytes: Option<::bytes::Bytes>,
+        (text, bytes, kind): (String, Option<::bytes::Bytes>, Option<crate::side::SideKind>),
         (pair, asker, fit): (bool, Asker, bool),
     ) -> rquickjs::Result<Promise<'js>> {
-        let kind = self.check_request(function, &text, &asker)?;
         let (call, request) = self.new_request(function)?;
         let package = asker.package();
         // A cancel of a read statement (`read.cancel`) is answered at once, as a `cancel` is: it is no work in flight.
@@ -2014,16 +2014,21 @@ fn parts_too_large<'js>(ctx: &Ctx<'js>, kind: Option<crate::side::SideKind>, lim
     if kind != Some(crate::side::SideKind::MailSend) {
         return Err(native_error("requestBytes", "the parts of the buffer do not fit the memory of this call"));
     }
-    let message = format!(
-        "the attachments of mail.send do not fit the memory of this call ({} MiB); send less, or raise routeMemoryMb for a route or rpc function",
-        limit / (1024 * 1024)
-    );
     let (promise, resolve, _reject) = ctx.promise()?;
     let pair = rquickjs::Array::new(ctx.clone())?;
-    pair.prop(0, Property::from(crate::side::error_message("attachment_too_large", &message)))?;
+    pair.prop(0, Property::from(crate::side::error_message("attachment_too_large", &too_large_message(limit))))?;
     pair.prop(1, Property::from(Value::new_null(ctx.clone())))?;
     resolve.call::<_, ()>((pair,))?;
     Ok(promise)
+}
+
+/// The message of `attachment_too_large` for a call whose limit is `limit` bytes. The MiB are rounded up, so the text
+/// never names less memory than the call has.
+fn too_large_message(limit: usize) -> String {
+    format!(
+        "the attachments of mail.send do not fit the memory of this call ({} MiB); send less, or raise routeMemoryMb for a route or rpc function",
+        limit.div_ceil(1024 * 1024)
+    )
 }
 
 pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::Error {
@@ -2359,5 +2364,19 @@ mod first_load_wait_tests {
         assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
         assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
         assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
+}
+
+#[cfg(test)]
+mod too_large_message_tests {
+    use super::too_large_message;
+
+    /// The MiB of the `attachment_too_large` message are rounded up: a limit one byte over 16 MiB is never "16 MiB".
+    #[test]
+    fn the_memory_of_the_message_is_rounded_up() {
+        let mib = 1024 * 1024;
+        assert!(too_large_message(16 * mib).contains("(16 MiB)"));
+        assert!(too_large_message(16 * mib + 1).contains("(17 MiB)"), "{}", too_large_message(16 * mib + 1));
+        assert!(too_large_message(1).contains("(1 MiB)"));
     }
 }
