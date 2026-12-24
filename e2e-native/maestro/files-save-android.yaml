@@ -1,24 +1,29 @@
 # saveFile of @ferrobase/client/files on Android (app/files.tsx): the system's DocumentsUI (ACTION_CREATE_DOCUMENT).
-# The page downloads the 300 MiB body (G95: a big file through the save dialog), then opens the dialog with the name
-# fixture-save-<nonce of the run>.bin. Save 1: Back cancels (`save-1:cancelled`). Save 2: the Downloads folder, then
-# the dialog's Save button (`save-2:saved`). The runner then reads the SHA-256 of the saved file on the device and
-# deletes it (run.sh, lib/android.sh). The system dialogs differ, so each platform has its own file (as
-# location-*.yaml).
+# Each dialog has the name fixture-save-<nonce of the run>.bin. Before a flow taps a text of the dialog, it waits for
+# that name, which only the dialog shows (Maestro matches text with case ignored, and the page's labels match no text
+# of the dialog).
+#  Save 1: a small file of the documents directory (the files dir: the readlink path rule accepts that root), then
+#          Back (`save-1:cancelled`).
+#  Then the page downloads the 300 MiB body (G95: a big file through the save dialog).
+#  Save 2: Back cancels (`save-2:cancelled`).
+#  Save 3: the Downloads folder, then the dialog's Save button (`save-3:saved`).
+# The runner then reads the SHA-256 of the saved file on the device and deletes it (run.sh, lib/android.sh). The
+# system dialogs differ, so each platform has its own file (as location-*.yaml).
 appId: ${APP_ID}
 ---
 - clearState
 - runFlow: files-open.yaml
+# Save 1: from the documents directory.
 - tapOn:
-    id: "files-save-prepare"
+    id: "files-save-prepare-documents"
 - extendedWaitUntil:
     visible:
-        id: "files-result-save-prepare"
-        text: "save-prepare:(pass|fail)"
-    timeout: 600000
+        id: "files-result-save-prepare-documents"
+        text: "save-prepare-documents:(pass|fail)"
+    timeout: 60000
 - assertVisible:
-    id: "files-result-save-prepare"
-    text: "save-prepare:pass"
-# Save 1: the dialog shows the suggested name; Back closes it with no document.
+    id: "files-result-save-prepare-documents"
+    text: "save-prepare-documents:pass"
 - tapOn:
     id: "files-save"
 - extendedWaitUntil:
@@ -33,7 +38,33 @@ appId: ${APP_ID}
 - assertVisible:
     id: "files-result-save"
     text: "save-1:cancelled"
-# Save 2: the Downloads folder (the runner reads /sdcard/Download/<name>), then Save.
+# The big file for saves 2 and 3.
+- tapOn:
+    id: "files-save-prepare"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save-prepare"
+        text: "save-prepare:(pass|fail)"
+    timeout: 600000
+- assertVisible:
+    id: "files-result-save-prepare"
+    text: "save-prepare:pass"
+# Save 2: the dialog shows the suggested name; Back closes it with no document.
+- tapOn:
+    id: "files-save"
+- extendedWaitUntil:
+    visible: "fixture-save-.*\\.bin"
+    timeout: 30000
+- back
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save"
+        text: "save-2:.*"
+    timeout: 30000
+- assertVisible:
+    id: "files-result-save"
+    text: "save-2:cancelled"
+# Save 3: the Downloads folder (the runner reads /sdcard/Download/<name>), then Save.
 - tapOn:
     id: "files-save"
 - extendedWaitUntil:
@@ -49,9 +80,9 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible:
         id: "files-result-save"
-        text: "save-2:.*"
+        text: "save-3:.*"
     timeout: 600000
 - assertVisible:
     id: "files-result-save"
-    text: "save-2:saved"
+    text: "save-3:saved"
 - runFlow: mark.yaml

@@ -17,12 +17,13 @@ import {
     reloadCheck,
     save,
     savePrepare,
+    savePrepareDocuments,
     slowDownload,
     slowStop,
 } from '../lib/files-cases'
 
 const CASES = Object.keys(cases)
-const STEPS = ['cancel', 'reload', 'reload-check', 'slow-stop', 'save-prepare', 'save']
+const STEPS = ['cancel', 'reload', 'reload-check', 'slow-stop', 'save-prepare', 'save-prepare-documents', 'save']
 const RESULTS = [...CASES, ...STEPS]
 
 function Button({ id, label, onPress, disabled }: { id: string; label: string; onPress: () => void; disabled: boolean }) {
@@ -95,14 +96,24 @@ export default function FilesScreen() {
                 {CASES.map((name) => (
                     <Button key={name} id={`files-run-${name}`} label={name} onPress={runCase(name)} disabled={off} />
                 ))}
-                <Button id="files-cancel-start" label="cancel start" onPress={startCancel} disabled={off} />
-                <Button id="files-cancel" label="cancel" onPress={() => abort.current?.abort()} disabled={off} />
+                {/*
+                    Maestro matches text with case ignored. No label may match a text of the system save dialogs that
+                    the save flows wait for or tap: Cancel, Save, Move, Browse, On My iPhone, Show roots, Downloads,
+                    and the suggested name fixture-save-<nonce>.bin.
+                */}
+                <Button id="files-cancel-start" label="start slow download" onPress={startCancel} disabled={off} />
+                <Button id="files-cancel" label="abort download" onPress={() => abort.current?.abort()} disabled={off} />
                 <Button id="files-reload-start" label="reload start" onPress={startReload} disabled={off} />
                 <Button id="files-reload" label="reload" onPress={doReload} disabled={off} />
                 <Button id="files-reload-check" label="reload check" onPress={() => info && settle('reload-check', reloadCheck(info))} disabled={off} />
                 <Button id="files-slow-stop" label="slow stop" onPress={() => info && settle('slow-stop', slowStop(info))} disabled={off} />
-                {/* No "Save" in these labels: the save flows tap the "Save" button of the system dialog by its text. */}
                 <Button id="files-save-prepare" label="prepare file" onPress={() => info && settle('save-prepare', savePrepare(info))} disabled={off} />
+                <Button
+                    id="files-save-prepare-documents"
+                    label="prepare documents file"
+                    onPress={() => info && settle('save-prepare-documents', savePrepareDocuments(info))}
+                    disabled={off}
+                />
                 <Button id="files-save" label="open dialog" onPress={nextSave} disabled={off} />
             </View>
             {RESULTS.map((name) => (

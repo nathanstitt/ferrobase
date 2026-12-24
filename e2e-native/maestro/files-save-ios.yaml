@@ -1,28 +1,34 @@
 # saveFile of @ferrobase/client/files on iOS (app/files.tsx): the Files export (UIDocumentPickerViewController for
-# exporting, as a copy). The page downloads the 300 MiB body (G95), then opens the dialog with the name
-# fixture-save-<nonce of the run>.bin. Save 1: Cancel (`save-1:cancelled`). Save 2: a swipe down closes the sheet with
-# no delegate call (`save-2:cancelled`, settled once, and the next save is not Busy). Save 3: On My iPhone, then Save
-# (`save-3:saved`). After each save the page checks that the private copy is gone. The runner then reads the SHA-256
-# of the saved file in the simulator's Files storage on the host and deletes it (run.sh, lib/ios.sh).
+# exporting, as a copy). Each dialog has the name fixture-save-<nonce of the run>.bin. Before a flow taps a text of
+# the sheet, it waits for that name, which only the sheet shows (Maestro matches text with case ignored, and the
+# page's labels match no text of the sheet).
+#  Save 1: a small file of the documents directory (the save's path rule accepts that root), then Cancel.
+#  Then the page downloads the 300 MiB body (G95).
+#  Save 2: Cancel (`save-2:cancelled`).
+#  Save 3: a swipe down closes the sheet with no delegate call (`save-3:cancelled`, settled once, and the next save is
+#          not Busy).
+#  Save 4: On My iPhone, then Save (`save-4:saved`).
+# After each save the page checks that the private copy is gone. The runner then reads the SHA-256 of the saved file in
+# the simulator's Files storage on the host and deletes it (run.sh, lib/ios.sh).
 appId: ${APP_ID}
 ---
 - clearState
 - runFlow: files-open.yaml
+# Save 1: from the documents directory.
 - tapOn:
-    id: "files-save-prepare"
+    id: "files-save-prepare-documents"
 - extendedWaitUntil:
     visible:
-        id: "files-result-save-prepare"
-        text: "save-prepare:(pass|fail)"
-    timeout: 600000
+        id: "files-result-save-prepare-documents"
+        text: "save-prepare-documents:(pass|fail)"
+    timeout: 60000
 - assertVisible:
-    id: "files-result-save-prepare"
-    text: "save-prepare:pass"
-# Save 1: Cancel.
+    id: "files-result-save-prepare-documents"
+    text: "save-prepare-documents:pass"
 - tapOn:
     id: "files-save"
 - extendedWaitUntil:
-    visible: "Cancel"
+    visible: "fixture-save-.*\\.bin"
     timeout: 30000
 - tapOn: "Cancel"
 - extendedWaitUntil:
@@ -33,15 +39,24 @@ appId: ${APP_ID}
 - assertVisible:
     id: "files-result-save"
     text: "save-1:cancelled"
-# Save 2: a swipe down on the sheet.
+# The big file for saves 2 to 4.
+- tapOn:
+    id: "files-save-prepare"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save-prepare"
+        text: "save-prepare:(pass|fail)"
+    timeout: 600000
+- assertVisible:
+    id: "files-result-save-prepare"
+    text: "save-prepare:pass"
+# Save 2: Cancel.
 - tapOn:
     id: "files-save"
 - extendedWaitUntil:
-    visible: "Cancel"
+    visible: "fixture-save-.*\\.bin"
     timeout: 30000
-- swipe:
-    start: 50%, 15%
-    end: 50%, 95%
+- tapOn: "Cancel"
 - extendedWaitUntil:
     visible:
         id: "files-result-save"
@@ -50,11 +65,28 @@ appId: ${APP_ID}
 - assertVisible:
     id: "files-result-save"
     text: "save-2:cancelled"
-# Save 3: the local folder of the Files app, then Save.
+# Save 3: a swipe down on the sheet.
 - tapOn:
     id: "files-save"
 - extendedWaitUntil:
-    visible: "Cancel"
+    visible: "fixture-save-.*\\.bin"
+    timeout: 30000
+- swipe:
+    start: 50%, 15%
+    end: 50%, 95%
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save"
+        text: "save-3:.*"
+    timeout: 30000
+- assertVisible:
+    id: "files-result-save"
+    text: "save-3:cancelled"
+# Save 4: the local folder of the Files app, then Save. The sheet is on the screen before each `when` is tested.
+- tapOn:
+    id: "files-save"
+- extendedWaitUntil:
+    visible: "fixture-save-.*\\.bin"
     timeout: 30000
 - runFlow:
     when:
@@ -70,9 +102,9 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible:
         id: "files-result-save"
-        text: "save-3:.*"
+        text: "save-4:.*"
     timeout: 600000
 - assertVisible:
     id: "files-result-save"
-    text: "save-3:saved"
+    text: "save-4:saved"
 - runFlow: mark.yaml

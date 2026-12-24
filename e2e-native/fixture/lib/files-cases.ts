@@ -288,15 +288,22 @@ export const cases: Record<string, (info: Info) => Promise<Outcome>> = {
         ),
     exists: async (info) => {
         const first = await whole(`${info.a}/small`, 'exists.bin', info.small, String(info.small.size))
-        if (first.verdict !== 'pass') return fail(`first: ${first.detail}`)
+        if (first.verdict !== 'pass' || first.path === undefined) return fail(`first: ${first.detail}`)
+        // Another body (/echo), so that a replaced file would show as another size and sha256.
         try {
-            await downloadToFile({ url: `${info.a}/small`, fileName: 'exists.bin' })
+            await downloadToFile({ url: `${info.a}/echo`, fileName: 'exists.bin' })
             return fail('no error (want Exists)')
         } catch (error) {
             if (codeOf(error) !== 'Exists') return fail(`error ${errorText(error)} (want Exists)`)
         }
         const left = await leftOf('exists.bin')
-        return left.length === 1 && left[0] === 'exists.bin' ? pass('Exists') : fail(`left: ${left.join(',')}`)
+        if (left.length !== 1 || left[0] !== 'exists.bin') return fail(`left: ${left.join(',')}`)
+        const size = (await One.FileSystem.getInfo(fileUri(first.path))).size
+        const digest = await sha256(first.path)
+        if (size !== info.small.size || digest !== info.small.sha256) {
+            return fail(`the first file changed: size=${String(size)} sha256=${digest}`)
+        }
+        return pass(`Exists; the first file is unchanged (size=${size} sha256=${digest})`)
     },
 }
 
@@ -375,6 +382,27 @@ export async function savePrepare(info: Info): Promise<Outcome> {
     const { path, ...outcome } = await whole(`${info.a}/big`, 'save.bin', info.big, String(info.big.size))
     savePath = path
     return outcome
+}
+
+/**
+ * Downloads the small body into the documents directory for a save from there: the path rule of the save (on Android
+ * the kernel's path of the open file, readlink of /proc/self/fd) must accept the documents root too. The flows cancel
+ * that dialog; a refused path gives `fail` (InvalidPath) before any dialog.
+ */
+export async function savePrepareDocuments(info: Info): Promise<Outcome> {
+    savePath = undefined
+    let result: Awaited<ReturnType<typeof downloadToFile>>
+    try {
+        result = await downloadToFile({ url: `${info.a}/small`, fileName: 'save-documents.bin', dir: 'documents', overwrite: true })
+    } catch (error) {
+        return fail(errorText(error))
+    }
+    const digest = await sha256(result.path)
+    if (result.size !== info.small.size || digest !== info.small.sha256) {
+        return fail(`size=${result.size} sha256=${digest} (want ${info.small.size} ${info.small.sha256})`)
+    }
+    savePath = result.path
+    return pass(`path=${result.path}`)
 }
 
 /** The private copies of iOS's save dialog (`ferrobase-save-<uuid>` in the temporary directory); none on Android. */
