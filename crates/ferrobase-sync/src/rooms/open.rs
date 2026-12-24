@@ -1,36 +1,24 @@
 //! The open of a room for a connection (spec 2d section 12.3 steps 2 to 4): the document's row, the read rule, the
 //! count of the connection, then the load of the room and the `state_reply`. The checks come before the load: a refused
 //! open makes no room and reads no document.
+//!
+//! The join of the connection runs under the work lock of the room, which also orders the bookkeeping of each commit
+//! (Task 9 review M2, N1): the `seq` of the reply and the state that it encodes agree with the updates that the room
+//! broadcasts after it, so no update is lost or sent twice between the `state_reply` and the first broadcast. A room
+//! that broke or parks takes no join.
 use std::sync::Arc;
 
 use ferrobase_data::{
     CheckOperation, Database, Row, Value, WriteError,
-    yjs::{DocTarget, DocumentId, StoreError},
+    yjs::{DocTarget, DocumentId},
 };
-use ferrobase_yjs::{ReadLimits, YDoc, server_client_id};
 
-use super::{Idler, OpenRefusal, RoomConn, Rooms, room::Opened};
+use super::{
+    OpenRefusal, RoomConn, RoomState, Rooms,
+    compact::{load_document, store_refusal},
+    room::{Member, Opened, Room},
+};
 use crate::{server::blocking, yjs_wire::state_reply_payload};
-
-/// The refusal of a failure of the store: a stop round of the WAL ceiling is `server_busy` (try again), another failure
-/// `storage`.
-fn store_refusal(failure: &StoreError) -> OpenRefusal {
-    match failure {
-        StoreError::UnknownDocument(_) => OpenRefusal::UnknownDocument,
-        StoreError::Busy => OpenRefusal::ServerBusy,
-        _ => OpenRefusal::Storage,
-    }
-}
-
-/// Reads the document of `document` from the store and builds it, with the server client id of the database id now
-/// (ruling 9) and the read limits of the hub (ruling 25). It runs on a blocking thread: the replay is CPU work.
-fn load(database: &Database, document: &DocumentId, limits: ReadLimits) -> Result<Opened, OpenRefusal> {
-    let loaded = database.yjs_load(document).map_err(|failure| store_refusal(&failure))?;
-    let server_id = server_client_id(database.database_id().map_err(|_| OpenRefusal::Storage)?);
-    let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, update)| update).collect();
-    let doc = YDoc::load_with_limits(server_id, limits, loaded.checkpoint.as_deref(), &log).map_err(|_| OpenRefusal::Storage)?;
-    Ok(Opened { doc, seq: loaded.seq, server_id })
-}
 
 /// The answers of the read rule and of the update rule of the row of `target` for a user.
 fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
@@ -48,16 +36,23 @@ fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) 
     Ok((true, update))
 }
 
-/// An open in progress: the room counts it as an opener until its drop, also when the open is dropped at an await (its
-/// connection ended).
-struct Opener<'a> {
+/// An open in progress (or a call of server code): the room counts it as an opener until its drop, also when the open
+/// is dropped at an await (its connection ended).
+pub(crate) struct Opener<'a> {
     rooms: &'a Rooms,
-    room: &'a Arc<super::Room>,
+    room: Arc<Room>,
+}
+
+impl<'a> Opener<'a> {
+    /// The opener of `room`, which [`Rooms::enter`] counted.
+    pub(crate) fn new(rooms: &'a Rooms, room: Arc<Room>) -> Opener<'a> {
+        Opener { rooms, room }
+    }
 }
 
 impl Drop for Opener<'_> {
     fn drop(&mut self) {
-        self.rooms.end_open(self.room);
+        self.rooms.end_open(&self.room);
     }
 }
 
@@ -118,74 +113,97 @@ impl Rooms {
         }
         let mut reserved = Reserved { rooms: self, conn_id: conn.id, document, new: self.reserve(conn.id, document)? };
         let (room, loads) = self.enter(document)?;
-        let _opener = Opener { rooms: self, room: &room };
+        let _opener = Opener::new(self, room.clone());
         if loads {
             self.load_room(database, &room).await;
         } else {
             room.wait_loaded().await;
         }
-        let opened = match room.opened() {
-            Ok(opened) => opened,
-            Err(refusal) => {
-                self.drop_broken(&room);
-                return Err(refusal);
-            }
-        };
+        if let Err(refusal) = room.opened() {
+            self.drop_broken(&room);
+            return Err(refusal);
+        }
         let read_only = !(writable && conn.may_write);
-        let client_sv = client_sv.to_vec();
-        let encoded = opened.clone();
+        let Some(rooms) = self.this().upgrade() else { return Err(OpenRefusal::Storage) };
+        let (joined, joiner, client_sv) = (room.clone(), conn.clone(), client_sv.to_vec());
+        // The encode of a large document is CPU work: on a blocking thread, under the work lock of the room.
+        let reply = blocking(move || rooms.join(&joined, joiner, read_only, &client_sv)).await.unwrap_or(Err(OpenRefusal::Storage))?;
+        // The connection is in the room: the count stays with it until it leaves.
+        reserved.new = false;
+        Ok(reply)
+    }
+
+    /// The join of `conn` to `room` under its work lock: the `seq` of the committed state, the encode of the reply, and
+    /// the connection in the room, in one critical section that each commit's bookkeeping also takes.
+    fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8]) -> Result<(u64, Vec<u8>), OpenRefusal> {
+        let work = room.work();
+        #[cfg(feature = "test-support")]
+        self.hold_join();
+        if matches!(room.state(), RoomState::Broken | RoomState::Parking | RoomState::Loading) {
+            return Err(OpenRefusal::Storage);
+        }
+        let opened = room.opened()?;
         #[cfg(feature = "test-support")]
         let poisoned = self.take_poisoned_encode();
         #[cfg(not(feature = "test-support"))]
         let poisoned = false;
-        // The encode of a large document is CPU work: on a blocking thread, with no lock of the room held.
-        let reply = blocking(move || {
-            if poisoned {
-                return Err(ferrobase_yjs::DocError::Poisoned);
-            }
-            let state_vector = encoded.doc.state_vector()?;
-            let diff = encoded.doc.encode_diff(&client_sv)?;
-            Ok(state_reply_payload(read_only, &state_vector, &diff))
-        })
-        .await
-        .unwrap_or(Err(ferrobase_yjs::DocError::Poisoned));
+        let reply = if poisoned {
+            Err(ferrobase_yjs::DocError::Poisoned)
+        } else {
+            opened.doc.state_vector().and_then(|state_vector| {
+                let diff = opened.doc.encode_diff(client_sv)?;
+                Ok(state_reply_payload(read_only, &state_vector, &diff))
+            })
+        };
         let payload = match reply {
             Ok(payload) => payload,
             Err(ferrobase_yjs::DocError::InvalidUpdate) => return Err(OpenRefusal::InvalidStateVector),
             Err(_) => {
                 // A poisoned document is never used again (ruling 27): the next open makes a new room and loads again.
-                self.break_room(&room);
+                self.break_room(room);
                 return Err(OpenRefusal::Storage);
             }
         };
-        room.lock().conns.insert(conn.id, conn.clone());
-        // The connection is in the room: the count stays with it until it leaves.
-        reserved.new = false;
-        Ok((opened.seq, payload))
+        let seq = work.seq;
+        room.lock().conns.insert(conn.id, Member { conn, read_only, warned: false, first_diff: true });
+        drop(work);
+        Ok((seq, payload))
     }
 
     /// The load of a new room, in a task of its own: an open that goes away (its connection ended) does not stop it, so
     /// the opens that wait for it always go on. When all the opens went away during the load, the loaded room is idle.
-    async fn load_room(&self, database: Arc<Database>, room: &Arc<super::Room>) {
+    pub(crate) async fn load_room(&self, database: Arc<Database>, room: &Arc<Room>) {
         let document = room.document().clone();
         let limits = self.limits().read_limits.clone();
         #[cfg(feature = "test-support")]
         let (fails, gate) = (self.take_failing_load(), self.take_held_load());
         #[cfg(not(feature = "test-support"))]
         let fails = false;
-        let (loader, idler): (_, Idler) = (room.clone(), self.idler());
+        let (loader, rooms) = (room.clone(), self.this());
         let task = ferrobase_spawn::spawn(async move {
             #[cfg(feature = "test-support")]
             if let Some(gate) = gate {
                 gate.wait().await;
             }
+            let (held, counter) = (loader.clone(), rooms.clone());
             let outcome = if fails {
                 Err(OpenRefusal::Storage)
             } else {
-                blocking(move || load(&database, &document, limits)).await.unwrap_or(Err(OpenRefusal::Storage))
+                blocking(move || {
+                    if let Some(rooms) = counter.upgrade() {
+                        rooms.count_load();
+                    }
+                    let load = load_document(&database, &document, &limits, None)?;
+                    held.work().take_load(&load);
+                    Ok(Opened { doc: load.doc, server_id: load.server_id, target: load.target })
+                })
+                .await
+                .unwrap_or(Err(OpenRefusal::Storage))
             };
             loader.end_load(outcome);
-            idler.idle_if_unused(&loader);
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.idle_if_unused(&loader);
+            }
         });
         // The task ends the load also when this wait is dropped; a panic of the task leaves the room in `Loading`, so the
         // room is ended here too.

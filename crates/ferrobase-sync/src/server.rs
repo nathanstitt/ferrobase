@@ -642,8 +642,8 @@ pub struct Hub {
     /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
     /// at the next upgrade.
     tasks: Mutex<JoinSet<()>>,
-    /// The Yjs rooms of the hub (plan 2d-3 ruling 24), with the reassembly budget of its connections.
-    rooms: Rooms,
+    /// The Yjs rooms of the hub (plan 2d-3 ruling 24), with the reassembly budget of its connections and its Yjs writer.
+    rooms: Arc<Rooms>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -904,8 +904,30 @@ impl Hub {
     /// The Yjs rooms of this hub. They read the hub's clock (`attach_clock`) for the park time, the transfer times and
     /// the binary bucket.
     #[must_use]
-    pub fn rooms(&self) -> &Rooms {
+    pub fn rooms(&self) -> &Arc<Rooms> {
         &self.rooms
+    }
+
+    /// The closer of the connection `id` for the rooms (ruling 44): it drops the connection from the index, and its task
+    /// closes with 1013 `fell_behind`, as for a commit feed that is full.
+    pub(crate) fn closer(&self, id: u64) -> crate::rooms::Closer {
+        let (connections, slots) = (self.connections.clone(), self.slots.clone());
+        crate::rooms::Closer::new(move || {
+            locked(&connections).remove(id);
+            slots.changed();
+        })
+    }
+
+    /// For `ferrobase_data::Options::on_yjs_append`: the appends that a row transaction committed (ruling 14). Each open
+    /// room of their documents loads again from the store. It runs on the writer thread and never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_yjs_append(&self) -> ferrobase_data::yjs::OnYjsAppend {
+        let rooms = Arc::downgrade(&self.rooms);
+        Box::new(move |appended| {
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.store_notice(appended);
+            }
+        })
     }
 
     /// The time of the hub's clock, in milliseconds since the Unix epoch.
@@ -1226,7 +1248,13 @@ impl Hub {
     #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn on_raise(&self) -> Box<dyn Fn(u64) + Send> {
         let connections = self.connections.clone();
+        let rooms = Arc::downgrade(&self.rooms);
         Box::new(move |seq| {
+            // Rows of open documents can have changed with no Yjs write (a data step of a migration): each open room loads
+            // again from the store (ruling 43).
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.reload_all();
+            }
             let mut index = locked(&connections);
             let all: Vec<u64> = index.feeds.keys().copied().collect();
             if !all.is_empty() {

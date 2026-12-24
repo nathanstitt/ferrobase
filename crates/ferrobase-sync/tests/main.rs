@@ -51,3 +51,4 @@ mod write_keys;
 mod yjs_rooms;
 mod yjs_schema;
 mod yjs_wire;
+mod yjs_write;

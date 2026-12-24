@@ -1755,7 +1755,10 @@ async fn start_with_options(
     let options = Options {
         on_commit: on_commit(&hub, pool),
         on_raise: hub.on_raise(),
+        on_yjs_append: hub.on_yjs_append(),
         on_rules: hub.on_rules(),
+        // Off until a test calls `Database::mark_yjs_append_fault`: then the next `yjs_append` transaction rolls back.
+        yjs_append_fault: Some(ferrobase_data::yjs::YjsAppendFault { nth: 1 }),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
@@ -1838,6 +1841,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -1940,6 +1944,7 @@ impl TestServer {
         let options = Options {
             on_commit: on_commit(&hub, Some(&pool)),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -1973,6 +1978,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -2271,6 +2277,28 @@ impl Client {
                     return Err(frame.map(|frame| u16::from(frame.code)));
                 }
                 None | Some(Err(_)) => return Err(None),
+                Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The frames that come before the socket closes, and the close code (`None` for a close with no code or an end with
+    /// no close frame). Panics when the socket does not close within `HANG_GUARD` (a hang).
+    pub async fn frames_until_close(&mut self) -> (Vec<Frame>, Option<u16>) {
+        let mut frames: Vec<Frame> = self.backlog.drain(..).map(Frame::Json).collect();
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            match tokio::time::timeout_at(end, self.socket.next()).await.expect("the socket did not close within the hang guard") {
+                Some(Ok(Message::Text(text))) => frames.push(Frame::Json(serde_json::from_str(text.as_str()).unwrap())),
+                Some(Ok(Message::Binary(bytes))) => {
+                    frames.push(Frame::Binary(crate::yjs_wire::decode_frame(&bytes).expect("a binary frame is a Yjs frame")));
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return (frames, frame.map(|frame| u16::from(frame.code)));
+                }
+                None | Some(Err(_)) => return (frames, None),
                 Some(Ok(other)) => panic!("unexpected frame {other:?}"),
             }
         }

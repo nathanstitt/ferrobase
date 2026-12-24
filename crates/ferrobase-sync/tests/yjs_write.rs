@@ -1,0 +1,1145 @@
+//! The Yjs write path (plan 2d-3 Task 10; spec 2d sections 11.2, 11.3, 15.1): the batch of a room, its commit with the
+//! ack after it, the refusals of a client update, the rebuild, compaction and park, and the server appends and restores.
+//! Each refusal has a pass twin. The batch window and the park time run on a `TestClock`; the Yjs client ids are fixed.
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::{
+    test_user,
+    yjs::{AppendBatch, BatchSource, DocTarget, DocumentId},
+};
+use ferrobase_sync::{
+    limits::{HubConfig, Limits, YjsLimits},
+    rooms::{AppendOptions, ServerAppendError},
+    test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
+    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, read_ack, read_chunk_ack, read_state_reply, ulid_bytes},
+};
+use ferrobase_yjs::{YDoc, server_client_id};
+use serde_json::{Value, json};
+
+/// `docs`: the owner reads and edits. `shared`: every user reads, the owner edits. `guarded`: as `docs`, with the
+/// protected root `meta`.
+const SCHEMA: &str = r#"{
+    "formatVersion": 7,
+    "collections": {
+        "docs": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "body": { "type": "yjs", "required": true, "protectedKeys": [] }
+            },
+            "indexes": [],
+            "rules": { "read": { "owner": { "_eq": { "_user": "id" } } }, "create": {},
+                       "update": { "owner": { "_eq": { "_user": "id" } } }, "delete": {} }
+        },
+        "shared": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "body": { "type": "yjs", "required": true, "protectedKeys": [] }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": { "owner": { "_eq": { "_user": "id" } } }, "delete": {} }
+        },
+        "guarded": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "body": { "type": "yjs", "required": true, "protectedKeys": ["meta"] }
+            },
+            "indexes": [],
+            "rules": { "read": { "owner": { "_eq": { "_user": "id" } } }, "create": {},
+                       "update": { "owner": { "_eq": { "_user": "id" } } }, "delete": {} }
+        }
+    }
+}"#;
+
+/// The batch window of the tests.
+const WINDOW: Duration = Duration::from_millis(20);
+
+/// The fixed Yjs client ids of the two clients of the tests.
+const A_ID: u64 = 7;
+const B_ID: u64 = 8;
+
+/// A server whose Yjs limits are the defaults with the window `WINDOW`, changed by `tune`, on a test clock.
+async fn server_with(tune: impl FnOnce(&mut YjsLimits)) -> (TestServer, TestClock) {
+    server_with_limits(|limits| tune(&mut limits.yjs)).await
+}
+
+/// A server whose limits are the defaults with the window `WINDOW`, changed by `tune`, on a test clock.
+async fn server_with_limits(tune: impl FnOnce(&mut Limits)) -> (TestServer, TestClock) {
+    let clock = TestClock::at(1_800_000_000_000);
+    let mut limits = Limits { yjs: YjsLimits { batch_window: WINDOW, ..YjsLimits::default() }, ..Limits::default() };
+    tune(&mut limits);
+    let config = HubConfig { limits, ..HubConfig::default() };
+    (start_with_config_and_clock(SCHEMA, config, clock.clone()).await, clock)
+}
+
+/// The document id of the row `name`.
+fn document_of(name: &str) -> String {
+    test_id(&format!("b{name}"))
+}
+
+/// The 128 bits of a document id.
+fn bits(document: &str) -> [u8; 16] {
+    ulid_bytes(&DocumentId::from(document)).expect("a test id is a ULID")
+}
+
+/// Inserts the rows `names` of `collection`, owned by `owner`.
+fn insert(server: &TestServer, collection: &str, names: &[&str], owner: &str) {
+    let ops: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let row = json!({"id": test_id(name), "owner": test_id(owner), "body": document_of(name)});
+            json!({"op": "insert", "collection": format!("notes/{collection}"), "row": row})
+        })
+        .collect();
+    server.write_full(Value::Array(ops)).unwrap();
+}
+
+/// Gives the row `name` of `collection` to `owner`: the update rule of the row changes.
+fn give(server: &TestServer, collection: &str, name: &str, owner: &str) {
+    let op = json!({"op": "update", "collection": format!("notes/{collection}"), "id": test_id(name), "set": {"owner": test_id(owner)}});
+    server.write_full(json!([op])).unwrap();
+}
+
+/// A lib0 unsigned varint.
+fn varuint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = u8::try_from(value & 0x7f).unwrap();
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// A lib0 string.
+fn varstring(text: &str, out: &mut Vec<u8>) {
+    varuint(u64::try_from(text.len()).unwrap(), out);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// A Yjs v1 update of one string item (ASCII `text`) of `client` at `clock`: after `origin`, or at the start of the
+/// root `root` when there is none. Its delete set is empty.
+fn item_in(root: &str, client: u64, clock: u64, origin: Option<(u64, u64)>, text: &str) -> Vec<u8> {
+    let mut update = Vec::new();
+    varuint(1, &mut update);
+    varuint(1, &mut update);
+    varuint(client, &mut update);
+    varuint(clock, &mut update);
+    match origin {
+        Some((origin_client, origin_clock)) => {
+            update.push(4 | 0x80);
+            varuint(origin_client, &mut update);
+            varuint(origin_clock, &mut update);
+        }
+        None => {
+            update.push(4);
+            varuint(1, &mut update);
+            varstring(root, &mut update);
+        }
+    }
+    varstring(text, &mut update);
+    varuint(0, &mut update);
+    update
+}
+
+/// [`item_in`] of the root `t`.
+fn item(client: u64, clock: u64, origin: Option<(u64, u64)>, text: &str) -> Vec<u8> {
+    item_in("t", client, clock, origin, text)
+}
+
+/// A Yjs v1 update with no struct and one delete range: `len` clocks of `client` from `clock`.
+fn delete(client: u64, clock: u64, len: u64) -> Vec<u8> {
+    let mut update = Vec::new();
+    varuint(0, &mut update);
+    varuint(1, &mut update);
+    varuint(client, &mut update);
+    varuint(1, &mut update);
+    varuint(clock, &mut update);
+    varuint(len, &mut update);
+    update
+}
+
+/// A frame of the client.
+fn frame(kind: FrameKind, document: &str, seq: u64, payload: Vec<u8>) -> YjsFrame {
+    YjsFrame { kind, document: bits(document), seq, payload: Bytes::from(payload) }
+}
+
+/// Opens `document` with the empty state vector and gives the `state_reply`.
+async fn open(client: &mut Client, document: &str) -> YjsFrame {
+    client.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    let reply = next_yjs(client).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    reply
+}
+
+/// The next binary frame; the `commit` frames of the row writes of a test come between and are skipped.
+async fn next_yjs(client: &mut Client) -> YjsFrame {
+    loop {
+        match client.next_frame().await {
+            Frame::Binary(frame) => return frame,
+            Frame::Json(message) if message["t"] == "commit" => {}
+            Frame::Json(message) => panic!("expected a binary frame, got {message}"),
+        }
+    }
+}
+
+/// Sends a `ping`, and gives the binary frames that came before its `pong` (with no `commit` frame).
+async fn before_pong(client: &mut Client) -> Vec<YjsFrame> {
+    client.send(json!({"t": "ping"})).await;
+    let mut frames = Vec::new();
+    loop {
+        match client.next_frame().await {
+            Frame::Json(message) if message == json!({"t": "pong"}) => return frames,
+            Frame::Json(message) if message["t"] == "commit" => {}
+            Frame::Json(message) => panic!("an unexpected message {message}"),
+            Frame::Binary(frame) => frames.push(frame),
+        }
+    }
+}
+
+/// Asserts that nothing came: the `pong` of a probe is the next frame.
+async fn probe(client: &mut Client) {
+    let frames = before_pong(client).await;
+    assert!(frames.is_empty(), "a frame came before the pong: {frames:?}");
+}
+
+/// Sends the update `update` with the counter `counter`, and asserts that the server took it (no frame came).
+async fn send(client: &mut Client, document: &str, counter: u64, update: Vec<u8>) {
+    client.send_yjs(&frame(FrameKind::Update, document, counter, update)).await;
+    probe(client).await;
+}
+
+/// Sends the update `update` with the counter `counter`, and gives the code of its `error`.
+async fn refused(client: &mut Client, document: &str, counter: u64, update: Vec<u8>) -> String {
+    client.send_yjs(&frame(FrameKind::Update, document, counter, update)).await;
+    let frames = before_pong(client).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    error_code(&frames[0], counter)
+}
+
+/// The code of an `error` frame with the counter `counter`.
+fn error_code(frame: &YjsFrame, counter: u64) -> String {
+    assert_eq!((frame.kind, frame.seq), (FrameKind::Error, counter), "{frame:?}");
+    let body: Value = serde_json::from_slice(&frame.payload).unwrap();
+    body["code"].as_str().unwrap().to_string()
+}
+
+/// Reads the `ack` of the counter `counter`, and gives its document sequence.
+async fn ack(client: &mut Client, counter: u64) -> u64 {
+    let ack = next_yjs(client).await;
+    assert_eq!((ack.kind, ack.seq), (FrameKind::Ack, counter), "{ack:?}");
+    read_ack(&ack.payload).unwrap()
+}
+
+/// Reads an `update` of the room, and gives its document sequence.
+async fn broadcast(client: &mut Client) -> u64 {
+    let update = next_yjs(client).await;
+    assert_eq!(update.kind, FrameKind::Update, "{update:?}");
+    update.seq
+}
+
+/// Sends `data` as the chunks of one `update` with the counter `seq`, `size` bytes each, and reads each `chunk_ack`.
+async fn send_chunked(client: &mut Client, document: &str, seq: u64, transfer: u32, data: &[u8], size: usize) {
+    let parts: Vec<&[u8]> = data.chunks(size).collect();
+    let count = u32::try_from(parts.len()).unwrap();
+    for (index, part) in parts.iter().enumerate() {
+        let index = u32::try_from(index).unwrap();
+        let header = ChunkHeader { inner: FrameKind::Update, transfer, index, count, total_bytes: u64::try_from(data.len()).unwrap() };
+        client.send_yjs(&frame(FrameKind::Chunk, document, seq, header.write(part))).await;
+        let chunk_ack = next_yjs(client).await;
+        assert_eq!(chunk_ack.kind, FrameKind::ChunkAck, "{chunk_ack:?}");
+        assert_eq!(read_chunk_ack(&chunk_ack.payload).unwrap(), (transfer, index));
+    }
+}
+
+/// The rows of the log of `document`.
+fn rows(server: &TestServer, document: &str) -> u64 {
+    server.database.yjs_load(&DocumentId::from(document)).unwrap().log_rows
+}
+
+/// The state vector of the committed state of `document`, loaded from the store.
+fn stored(server: &TestServer, document: &str) -> Vec<u8> {
+    let loaded = server.database.yjs_load(&DocumentId::from(document)).unwrap();
+    let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, data)| data).collect();
+    let doc = YDoc::load(1, loaded.checkpoint.as_deref(), &log).unwrap();
+    assert!(!doc.has_pending().unwrap(), "no row holds pending content");
+    doc.state_vector().unwrap()
+}
+
+/// The text of the root `t` of the committed state of `document`, loaded from the store.
+fn stored_text(server: &TestServer, document: &str) -> String {
+    let loaded = server.database.yjs_load(&DocumentId::from(document)).unwrap();
+    let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, data)| data).collect();
+    let doc = YDoc::load(1, loaded.checkpoint.as_deref(), &log).unwrap();
+    ferrobase_yjs::extract_text(&doc, &ferrobase_data::Extractor::Text("t".to_string())).unwrap()
+}
+
+/// The state vector of the document of the room of `document`.
+fn in_room(server: &TestServer, document: &str) -> Vec<u8> {
+    let room = server.hub.rooms().room(&DocumentId::from(document)).expect("the room is open");
+    let state = room.encode_state().expect("the room is loaded");
+    YDoc::load(1, Some(&state), &[]).unwrap().state_vector().unwrap()
+}
+
+/// The target of the document of the row `name`.
+fn target(server: &TestServer, name: &str) -> DocTarget {
+    server.database.yjs_target(&DocumentId::from(document_of(name))).unwrap()
+}
+
+/// The options of a server-code `apply` with full authority.
+fn server_options() -> AppendOptions {
+    AppendOptions {
+        expect_seq: None,
+        version_label: None,
+        notify_from: None,
+        check_server_id: true,
+        source: BatchSource::Server { notify_from: None },
+    }
+}
+
+/// Appends `update` to `document` in the store, as the server and with no room (a commit whose notice has not come).
+fn store_append(server: &TestServer, document: &str, update: Vec<u8>) -> u64 {
+    let batch = AppendBatch {
+        document: DocumentId::from(document),
+        data: update,
+        source: BatchSource::Server { notify_from: None },
+        expect_seq: None,
+        version: None,
+    };
+    server.database.yjs_append(vec![batch]).unwrap()[0].outcome.unwrap()
+}
+
+/// The server id that a room of `server` takes at its load.
+fn server_id(server: &TestServer) -> u64 {
+    server_client_id(server.database.database_id().unwrap())
+}
+
+/// A server with the row `d1` of `collection` owned by alice, and two connections of alice that have its document open.
+async fn two_clients(collection: &str, tune: impl FnOnce(&mut YjsLimits)) -> (TestServer, TestClock, String, Client, Client) {
+    let (server, clock) = server_with(tune).await;
+    insert(&server, collection, &["d1"], "alice");
+    let document = document_of("d1");
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    open(&mut b, &document).await;
+    (server, clock, document, a, b)
+}
+
+/// W1: no ack and no broadcast go out before the commit; after it the sender gets its ack and the other its update.
+#[tokio::test]
+async fn ack_and_broadcast_after_the_commit() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    let gate = server.hub.rooms().hold_next_append();
+    send(&mut a, &document, 5, item(A_ID, 0, None, "hi")).await;
+    clock.advance(WINDOW);
+    gate.reached().await;
+    probe(&mut a).await;
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 0, "the append waits at the gate");
+    gate.release();
+    assert_eq!(ack(&mut a, 5).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+    probe(&mut a).await;
+    assert_eq!(rows(&server, &document), 1);
+}
+
+/// W2: three updates in the window make one row and one broadcast.
+#[tokio::test]
+async fn a_batch_merges_updates_in_the_window() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+    clock.advance(Duration::from_millis(5));
+    send(&mut a, &document, 2, item(A_ID, 1, Some((A_ID, 0)), "b")).await;
+    clock.advance(Duration::from_millis(5));
+    send(&mut a, &document, 3, item(A_ID, 2, Some((A_ID, 1)), "c")).await;
+    probe(&mut b).await;
+    clock.advance(Duration::from_millis(10));
+    for counter in 1..=3 {
+        assert_eq!(ack(&mut a, counter).await, 1);
+    }
+    assert_eq!(broadcast(&mut b).await, 1);
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 1);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// W3: a read-only connection gets one `read_only` error, and its later updates are dropped with none; the owner
+/// writes.
+#[tokio::test]
+async fn a_read_only_update_is_dropped_with_one_error() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "shared", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert!(read_state_reply(&open(&mut bob, &document).await.payload).unwrap().read_only);
+    open(&mut alice, &document).await;
+    assert_eq!(refused(&mut bob, &document, 1, item(B_ID, 0, None, "x")).await, "read_only");
+    send(&mut bob, &document, 2, item(B_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    probe(&mut bob).await;
+    assert_eq!(rows(&server, &document), 0);
+    // The twin: the owner writes.
+    send(&mut alice, &document, 1, item(A_ID, 0, None, "y")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut alice, 1).await, 1);
+    assert_eq!(broadcast(&mut bob).await, 1);
+}
+
+/// W4: a client update of a protected root is `protected_key`; another root passes.
+#[tokio::test]
+async fn a_protected_root_from_a_client_is_refused() {
+    let (server, clock, document, mut a, mut b) = two_clients("guarded", |_| {}).await;
+    assert_eq!(refused(&mut a, &document, 1, item_in("meta", A_ID, 0, None, "x")).await, "protected_key");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    send(&mut a, &document, 2, item_in("t", A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 2).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+}
+
+/// W5: the batch of a user who lost the update right is `not_allowed`; the batch of another room in the same window
+/// commits.
+#[tokio::test]
+async fn a_user_who_lost_the_right_is_refused_and_others_commit() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "shared", &["s1", "s2"], "alice");
+    let (first, second) = (document_of("s1"), document_of("s2"));
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut alice, &first).await;
+    open(&mut alice, &second).await;
+    open(&mut bob, &first).await;
+    send(&mut alice, &first, 1, item(A_ID, 0, None, "x")).await;
+    send(&mut alice, &second, 2, item(A_ID, 0, None, "y")).await;
+    give(&server, "shared", "s1", "bob");
+    clock.advance(WINDOW);
+    let mut frames = [next_yjs(&mut alice).await, next_yjs(&mut alice).await];
+    frames.sort_by_key(|frame| frame.seq);
+    assert_eq!(error_code(&frames[0], 1), "not_allowed");
+    assert_eq!((frames[1].kind, read_ack(&frames[1].payload).unwrap()), (FrameKind::Ack, 1), "{:?}", frames[1]);
+    probe(&mut bob).await;
+    assert_eq!((rows(&server, &first), rows(&server, &second)), (0, 1));
+    assert_eq!(stored(&server, &first), in_room(&server, &first), "the refused room rebuilt");
+}
+
+/// W6: a transaction that rolls back gives `storage`; the room's state is the store's, and the client sends again.
+#[tokio::test]
+async fn a_rollback_rebuilds_and_storage_is_sent() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    server.database.mark_yjs_append_fault();
+    send(&mut a, &document, 1, item(A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(error_code(&next_yjs(&mut a).await, 1), "storage");
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    send(&mut a, &document, 2, item(A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 2).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+}
+
+/// W7: a whole update over `yjs.maxUpdateBytes` is `update_too_large`, also a chunked one after the first diff; the first
+/// update after a `state_reply`, through chunks, passes.
+#[tokio::test]
+async fn update_too_large_outside_the_first_diff() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| {
+        yjs.max_update_bytes = 64;
+        yjs.chunk_bytes = 100;
+    })
+    .await;
+    let large = "x".repeat(120);
+    assert_eq!(refused(&mut a, &document, 1, item(A_ID, 0, None, &large)).await, "update_too_large");
+    // The twin: the first update of b after its state reply, through chunks.
+    send_chunked(&mut b, &document, 1, 1, &item(B_ID, 0, None, &large), 100).await;
+    probe(&mut b).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut b, 1).await, 1);
+    assert_eq!(broadcast(&mut a).await, 1);
+    // After the first diff, a chunked update over the bound is refused.
+    send_chunked(&mut b, &document, 2, 2, &item(B_ID, 120, Some((B_ID, 119)), &large), 100).await;
+    let frames = before_pong(&mut b).await;
+    assert_eq!(error_code(&frames[0], 2), "update_too_large");
+    assert_eq!(rows(&server, &document), 1);
+}
+
+/// W8: an update that takes the state over `yjs.maxStateBytes` is `document_too_large`; one under it passes.
+#[tokio::test]
+async fn document_too_large() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.max_state_bytes = 60).await;
+    send(&mut a, &document, 1, item(A_ID, 0, None, "short")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+    let long = "y".repeat(80);
+    assert_eq!(refused(&mut a, &document, 2, item(A_ID, 5, Some((A_ID, 4)), &long)).await, "document_too_large");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 1);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// W9: compaction runs while the client types: the acks keep their order, and a new client loads the same state.
+#[tokio::test]
+async fn compaction_during_constant_typing() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.compact_max_rows = 3).await;
+    for counter in 0..8u64 {
+        let origin = counter.checked_sub(1).map(|before| (A_ID, before));
+        send(&mut a, &document, counter + 1, item(A_ID, counter, origin, "k")).await;
+        clock.advance(WINDOW);
+        assert_eq!(ack(&mut a, counter + 1).await, counter + 1, "the acks keep their order");
+        assert_eq!(broadcast(&mut b).await, counter + 1);
+    }
+    let rooms = server.hub.rooms().clone();
+    rooms.until("a compaction", |rooms| rooms.checkpoints() >= 2).await;
+    let loaded = server.database.yjs_load(&DocumentId::from(document.as_str())).unwrap();
+    assert!(loaded.checkpoint.is_some(), "a checkpoint was written");
+    assert!(loaded.log_rows < 8, "the log was pruned: {}", loaded.log_rows);
+    let mut c = Client::connect(server.port, &test_id("alice")).await;
+    let reply = open(&mut c, &document).await;
+    let parts = read_state_reply(&reply.payload).unwrap();
+    assert_eq!(parts.state_vector, stored(&server, &document).as_slice());
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// W10: a room parks after the park time and writes a checkpoint of its log; a room with no log writes none.
+#[tokio::test]
+async fn park_writes_a_checkpoint() {
+    let park = Duration::from_secs(60);
+    let (server, clock) = server_with(|yjs| yjs.park_after = park).await;
+    insert(&server, "docs", &["d1", "d2"], "alice");
+    let (written, empty) = (document_of("d1"), document_of("d2"));
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &written).await;
+    open(&mut a, &empty).await;
+    send(&mut a, &written, 1, item(A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 1);
+    a.send_yjs(&frame(FrameKind::Close, &written, 0, Vec::new())).await;
+    a.send_yjs(&frame(FrameKind::Close, &empty, 0, Vec::new())).await;
+    probe(&mut a).await;
+    clock.advance(park);
+    let rooms = server.hub.rooms().clone();
+    rooms.until("the parks", |rooms| rooms.count() == 0 && rooms.checkpoints() == 1).await;
+    let loaded = server.database.yjs_load(&DocumentId::from(written.as_str())).unwrap();
+    assert!(loaded.checkpoint.is_some());
+    assert_eq!(loaded.log_rows, 0, "the checkpoint pruned the log");
+    assert!(server.database.yjs_load(&DocumentId::from(empty.as_str())).unwrap().checkpoint.is_none(), "an empty log writes none");
+}
+
+/// W11: a server append with a stale `expect_seq` is `Stale { seq }` and sends nothing; with the right one it commits.
+#[tokio::test]
+async fn server_append_with_a_stale_expect_seq() {
+    let (server, _clock, document, mut a, _b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    let options = AppendOptions { expect_seq: Some(5), ..server_options() };
+    let stale = rooms.server_append(&target(&server, "d1"), item(9, 0, None, "s"), options).await;
+    assert_eq!(stale, Err(ServerAppendError::Stale { seq: 0 }));
+    probe(&mut a).await;
+    assert_eq!(rows(&server, &document), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    let options = AppendOptions { expect_seq: Some(0), ..server_options() };
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 0, None, "s"), options).await, Ok(1));
+    assert_eq!(broadcast(&mut a).await, 1);
+}
+
+/// W12: a client update with a new block of the room's server id is `invalid_update`; another id commits, and a block of
+/// the server id that the room holds is a duplicate that passes.
+#[tokio::test]
+async fn a_client_block_of_the_current_server_id_is_invalid_update() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let id = server_id(&server);
+    store_append(&server, &document, item(id, 0, None, "s"));
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    open(&mut b, &document).await;
+    assert_eq!(server.hub.rooms().server_id(&DocumentId::from(document.as_str())), Some(id));
+    let (before, decodes) = (in_room(&server, &document), server.hub.rooms().decodes());
+    assert_eq!(refused(&mut a, &document, 1, item(id, 1, Some((id, 0)), "n")).await, "invalid_update");
+    assert_eq!(server.hub.rooms().decodes(), decodes, "refused by the scan, before the engine");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!((rows(&server, &document), in_room(&server, &document)), (1, before));
+    // The twins: another id commits; the block that the room holds passes.
+    send(&mut a, &document, 2, item(A_ID, 0, None, "c")).await;
+    send(&mut a, &document, 3, item(id, 0, None, "s")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 2).await, 2);
+    assert_eq!(ack(&mut a, 3).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+}
+
+/// W14: a client id of `server_id + 2^53`, whole and through chunks, is `invalid_update` before any engine decode; a
+/// client id below 2^53 commits.
+#[tokio::test]
+async fn a_client_id_of_2_pow_53_plus_the_server_id_is_refused_before_any_engine_decode() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.chunk_bytes = 16).await;
+    let rooms = server.hub.rooms().clone();
+    let id = server_id(&server) + (1 << 53);
+    let decodes = rooms.decodes();
+    assert_eq!(refused(&mut a, &document, 1, item(id, 0, None, "x")).await, "invalid_update");
+    send_chunked(&mut a, &document, 2, 1, &item(id, 0, None, "xxxxxxxxxxxxxxxxxx"), 16).await;
+    let frames = before_pong(&mut a).await;
+    assert_eq!(error_code(&frames[0], 2), "invalid_update");
+    assert_eq!(rooms.decodes(), decodes, "no engine decode ran");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 0);
+    send(&mut a, &document, 3, item((1 << 53) - 1, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 3).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+}
+
+/// W15: a client delete of clocks of the server id beyond the room's state is `invalid_update` before any engine decode;
+/// a delete of a server item that the room holds commits.
+#[tokio::test]
+async fn a_client_delete_beyond_the_state_of_the_server_id_is_invalid_update() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let id = server_id(&server);
+    store_append(&server, &document, item(id, 0, None, "abc"));
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    open(&mut b, &document).await;
+    let rooms = server.hub.rooms().clone();
+    let (decodes, before) = (rooms.decodes(), in_room(&server, &document));
+    assert_eq!(refused(&mut a, &document, 1, delete(id, 2, 5)).await, "invalid_update");
+    assert_eq!(rooms.decodes(), decodes, "no engine decode ran");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!((rows(&server, &document), in_room(&server, &document)), (1, before));
+    send(&mut a, &document, 2, delete(id, 1, 1)).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 2).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+}
+
+/// W17: a server append with the source of a user who lost the update right is `NotAllowed`; before the change it
+/// commits, and with the source of the server after it.
+#[tokio::test]
+async fn a_server_append_of_a_user_who_lost_the_right_is_not_allowed() {
+    let (server, _clock, document, mut a, _b) = two_clients("shared", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    let as_alice = || AppendOptions { source: BatchSource::Users(vec![test_user(test_id("alice"), "user")]), ..server_options() };
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 0, None, "a"), as_alice()).await, Ok(1));
+    assert_eq!(broadcast(&mut a).await, 1);
+    give(&server, "shared", "d1", "bob");
+    let before = in_room(&server, &document);
+    let refused = rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "b"), as_alice()).await;
+    assert_eq!(refused, Err(ServerAppendError::NotAllowed));
+    probe(&mut a).await;
+    assert_eq!((rows(&server, &document), in_room(&server, &document)), (1, before));
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "b"), server_options()).await, Ok(2));
+    assert_eq!(broadcast(&mut a).await, 2);
+}
+
+/// W20: an apply whose weight takes the applies over `yjs.applyBudgetBytes` is `server_busy` at once; sent again after
+/// the first, it commits.
+#[tokio::test]
+async fn an_apply_over_the_budget_is_server_busy() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.apply_budget_bytes = 600).await;
+    let rooms = server.hub.rooms().clone();
+    let gate = rooms.hold_next_apply();
+    a.send_yjs(&frame(FrameKind::Update, &document, 1, item(A_ID, 0, None, "a"))).await;
+    gate.reached().await;
+    assert_eq!(refused(&mut b, &document, 1, item(B_ID, 0, None, "b")).await, "server_busy");
+    gate.release();
+    probe(&mut a).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+    send(&mut b, &document, 2, item(B_ID, 0, None, "b")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut b, 2).await, 2);
+    assert_eq!(rows(&server, &document), 2);
+}
+
+/// W20, the pass twin: with room in the budget, the second apply waits for the first and both commit in one batch.
+#[tokio::test]
+async fn an_apply_under_the_budget_waits_and_commits() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.apply_budget_bytes = 1_000).await;
+    let rooms = server.hub.rooms().clone();
+    let gate = rooms.hold_next_apply();
+    a.send_yjs(&frame(FrameKind::Update, &document, 1, item(A_ID, 0, None, "a"))).await;
+    gate.reached().await;
+    b.send_yjs(&frame(FrameKind::Update, &document, 1, item(B_ID, 0, None, "b"))).await;
+    gate.release();
+    probe(&mut a).await;
+    probe(&mut b).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 1);
+    assert_eq!(ack(&mut b, 1).await, 1);
+    assert_eq!(rows(&server, &document), 1);
+}
+
+/// W-pending: an update with a struct after a missing clock, and one that deletes missing clocks, are `invalid_update`
+/// with no row; with held origins and ranges they commit. A server append whose origin never comes is `InvalidUpdate`,
+/// and an honest client update then commits.
+#[tokio::test]
+async fn a_pending_update_is_refused_and_the_room_rebuilds() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    assert_eq!(refused(&mut a, &document, 1, item(9, 2, Some((9, 1)), "z")).await, "invalid_update");
+    assert_eq!(refused(&mut a, &document, 2, delete(9, 0, 1)).await, "invalid_update");
+    clock.advance(WINDOW);
+    probe(&mut b).await;
+    assert_eq!(rows(&server, &document), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    send(&mut a, &document, 3, item(9, 0, None, "ab")).await;
+    send(&mut a, &document, 4, delete(9, 0, 1)).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 3).await, 1);
+    assert_eq!(ack(&mut a, 4).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+    let rooms = server.hub.rooms().clone();
+    let pending = rooms.server_append(&target(&server, "d1"), item(10, 0, Some((12, 0)), "q"), server_options()).await;
+    assert_eq!(pending, Err(ServerAppendError::InvalidUpdate));
+    probe(&mut a).await;
+    assert_eq!(rows(&server, &document), 1);
+    send(&mut a, &document, 5, item(A_ID, 0, None, "h")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 5).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+}
+
+/// W23: a server append whose origin is in content that the store committed with no notice yet: the room loads first
+/// and the append commits. The twin: an origin in content that the room holds commits with no load.
+#[tokio::test]
+async fn a_server_append_after_a_transaction_reloads_first() {
+    let (server, _clock, document, mut a, _b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    assert_eq!(rooms.loads(), 1);
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 0, None, "r"), server_options()).await, Ok(1));
+    assert_eq!(broadcast(&mut a).await, 1);
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "s"), server_options()).await, Ok(2));
+    assert_eq!(broadcast(&mut a).await, 2);
+    assert_eq!(rooms.loads(), 1, "content that the room holds needs no load");
+    store_append(&server, &document, item(11, 0, None, "t"));
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 2, Some((11, 0)), "u"), server_options()).await, Ok(4));
+    assert_eq!(rooms.loads(), 2, "the room loaded first");
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// M2, N1: a join and the bookkeeping of a commit take the same lock: a connection whose join holds it while a commit
+/// waits gets a reply without the commit, then the commit's update, once.
+#[tokio::test]
+async fn a_join_and_a_commit_do_not_cross() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    let rooms = server.hub.rooms().clone();
+    let append = rooms.hold_next_append();
+    send(&mut a, &document, 1, item(A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    append.reached().await;
+    let join = rooms.hold_next_join();
+    b.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    join.reached().await;
+    // The bookkeeping of the commit waits for the join, which holds the lock.
+    append.release();
+    join.release();
+    assert_eq!(ack(&mut a, 1).await, 1);
+    let reply = next_yjs(&mut b).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    let seen = YDoc::new(99);
+    seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
+    if reply.seq == 0 {
+        assert_eq!(broadcast(&mut b).await, 1, "the update of the commit comes once, after the reply");
+    } else {
+        assert_eq!(reply.seq, 1, "{reply:?}");
+    }
+    probe(&mut b).await;
+    assert_eq!(stored(&server, &document), seen.state_vector().unwrap());
+}
+
+/// Ruling 44: the `closed` of a room that breaks is never lost: a connection whose queue is full is closed with
+/// `fell_behind`. The twin: with room in its queue it gets `closed` `storage`.
+#[tokio::test]
+async fn a_full_queue_closes_with_fell_behind() {
+    let (server, _clock) = server_with_limits(|limits| limits.commit_buffer = 1).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &document).await;
+    let rooms = server.hub.rooms().clone();
+    // The twin first: the room breaks with room in the queue.
+    rooms.fail_next_loads(1);
+    rooms.reload_all();
+    let closed = next_yjs(&mut b).await;
+    assert_eq!(closed.kind, FrameKind::Close, "{closed:?}");
+    let body: Value = serde_json::from_slice(&closed.payload).unwrap();
+    assert_eq!(body["code"], "storage");
+    open(&mut b, &document).await;
+    // B's task waits at the gate of its next client frame, so it does not read the frames of the room.
+    let hold = server.hub.hold_frame_handles().await;
+    b.send(json!({"t": "ping"})).await;
+    let hub = server.hub.clone();
+    hub.until("the ping waits at the gate", |hub| hub.frames_at_handle() == 1).await;
+    // One update fills the queue of one frame.
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 0, None, "f"), server_options()).await, Ok(1));
+    rooms.fail_next_loads(1);
+    rooms.reload_all();
+    rooms.until("the room breaks", |rooms| rooms.count() == 0).await;
+    hub.until("the full queue drops the connection", |hub| hub.connection_count() == 0).await;
+    drop(hold);
+    let (frames, code) = b.frames_until_close().await;
+    assert_eq!(code, Some(1013), "{frames:?}");
+}
+
+/// Ruling 42: an update of an impersonation connection whose actor ended is refused with the close of spec 9.3; the
+/// twin of a live actor commits.
+#[tokio::test]
+async fn an_impersonation_update_whose_actor_ended_is_refused() {
+    use ferrobase_sync::{auth::SessionKind, test_support::TestAuthenticator};
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let alice = test_id("alice");
+    let good = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, "good");
+    let gone = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, "gone");
+    server.authenticator.mark_session(&good);
+    server.authenticator.mark_session(&gone);
+    let (mut twin, _) = Client::connect_with_token(server.port, &good).await;
+    let (mut client, _) = Client::connect_with_token(server.port, &gone).await;
+    let document = document_of("d1");
+    open(&mut twin, &document).await;
+    open(&mut client, &document).await;
+    server.authenticator.end_actor(&gone);
+    client.send_yjs(&frame(FrameKind::Update, &document, 1, item(A_ID, 0, None, "x"))).await;
+    let Frame::Json(answer) = client.next_frame().await else { panic!("a JSON refusal") };
+    assert_eq!(answer["code"].as_str(), Some("session_ended"), "{answer}");
+    assert_eq!(client.next_or_close().await.err(), Some(Some(4003)), "the connection closes");
+    send(&mut twin, &document, 1, item(A_ID, 0, None, "x")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut twin, 1).await, 1);
+    assert_eq!(rows(&server, &document), 1);
+}
+
+/// W13: after an unclean start the database has a new id; a client block of the old server id commits.
+#[tokio::test]
+async fn a_client_block_of_an_old_server_id_is_accepted() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let old = server_id(&server);
+    store_append(&server, &document, item(old, 0, None, "o"));
+    let server = server.restart_unclean(ferrobase_sync::test_support::TEST_SCHEMA_VERSION).await;
+    assert_ne!(server_id(&server), old);
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    open(&mut b, &document).await;
+    send(&mut a, &document, 1, item(old, 1, Some((old, 0)), "p")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+}
+
+/// One update of `client`: a string of `2 n + 1` characters at the start of `t`, and `n` delete ranges inside it. The
+/// scan sees one struct; the integration splits the item `2 n + 1` times.
+fn split_by_deletes(client: u64, n: u64) -> Vec<u8> {
+    let mut update = Vec::new();
+    varuint(1, &mut update);
+    varuint(1, &mut update);
+    varuint(client, &mut update);
+    varuint(0, &mut update);
+    update.push(4);
+    varuint(1, &mut update);
+    varstring("t", &mut update);
+    varstring(&"a".repeat(usize::try_from(2 * n + 1).unwrap()), &mut update);
+    varuint(1, &mut update);
+    varuint(client, &mut update);
+    varuint(n, &mut update);
+    for index in 0..n {
+        varuint(2 * index + 1, &mut update);
+        varuint(1, &mut update);
+    }
+    update
+}
+
+/// W16 (ruling 27): an update that passes the scan and fails the integration poisons the document: its sender gets
+/// `invalid_update`, the room loads again, and the update of the other client in the window commits. The twin, with
+/// fewer splits, commits. The step budget of the engine does not follow `max_structs` of the read limits, so the
+/// refused update splits one item 150,000 times (as K13 of `ferrobase-yjs`), over the default budget.
+#[tokio::test]
+async fn an_integration_error_poisons_and_reloads_the_room() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |yjs| yjs.max_update_bytes = 1 << 20).await;
+    let rooms = server.hub.rooms().clone();
+    send(&mut b, &document, 1, item(B_ID, 0, None, "b")).await;
+    assert_eq!(refused(&mut a, &document, 1, split_by_deletes(A_ID, 150_000)).await, "invalid_update");
+    assert_eq!((rooms.poisons(), rooms.loads()), (1, 2));
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut b, 1).await, 1);
+    assert_eq!(broadcast(&mut a).await, 1);
+    assert_eq!(rows(&server, &document), 1);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    let (server, clock, document, mut a, _b) = two_clients("docs", |yjs| yjs.max_update_bytes = 1 << 20).await;
+    send(&mut a, &document, 1, split_by_deletes(A_ID, 1_000)).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 1);
+    assert_eq!(server.hub.rooms().poisons(), 0);
+}
+
+/// W-rebuild: B's update and a server append built on A's content that is not committed; A's batch is refused, B gets
+/// `storage`, and the server append is `InvalidUpdate` (it depends only on the committed state).
+#[tokio::test]
+async fn a_dependant_of_a_refused_batch_is_not_committed() {
+    for refuse in [true, false] {
+        let (server, clock) = server_with(|_| {}).await;
+        insert(&server, "shared", &["d1"], "alice");
+        let document = document_of("d1");
+        let rooms = server.hub.rooms().clone();
+        let mut a = Client::connect(server.port, &test_id("alice")).await;
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut a, &document).await;
+        let gate = rooms.hold_next_append();
+        send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+        clock.advance(WINDOW);
+        gate.reached().await;
+        let reply = open(&mut b, &document).await;
+        let seen = YDoc::new(99);
+        seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
+        assert_ne!(seen.state_vector().unwrap(), vec![0], "the reply holds A's content");
+        send(&mut b, &document, 1, item(B_ID, 0, Some((A_ID, 0)), "b")).await;
+        // The answer comes at once; a server append that took A's content would wait for a commit behind the gate.
+        let d1 = target(&server, "d1");
+        let on_a = rooms.server_append(&d1, item(9, 0, Some((A_ID, 0)), "s"), server_options());
+        let on_a =
+            tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, on_a).await.expect("the server append waited for a commit");
+        assert_eq!(on_a, Err(ServerAppendError::InvalidUpdate), "a server append depends only on the committed state");
+        if refuse {
+            give(&server, "shared", "d1", "bob");
+        }
+        gate.release();
+        if refuse {
+            assert_eq!(error_code(&next_yjs(&mut a).await, 1), "not_allowed");
+            assert_eq!(error_code(&next_yjs(&mut b).await, 1), "storage");
+            clock.advance(WINDOW);
+            probe(&mut b).await;
+            assert_eq!(rows(&server, &document), 0);
+        } else {
+            assert_eq!(ack(&mut a, 1).await, 1);
+            assert_eq!(broadcast(&mut b).await, 1);
+            let committed = rooms.server_append(&target(&server, "d1"), item(9, 0, Some((A_ID, 0)), "s"), server_options()).await;
+            assert_eq!(committed, Ok(2));
+            assert_eq!(broadcast(&mut a).await, 2);
+            assert_eq!(broadcast(&mut b).await, 2);
+            clock.advance(WINDOW);
+            assert_eq!(ack(&mut b, 1).await, 3);
+            assert_eq!(broadcast(&mut a).await, 3);
+            assert_eq!(rows(&server, &document), 3);
+        }
+        // `stored` asserts that no row holds pending content.
+        assert_eq!(stored(&server, &document), in_room(&server, &document));
+    }
+}
+
+/// W-rebuild, the I-1 case: two closed batches of one room, the second built on the first, never go in one append call:
+/// A's is refused, and B's gets `storage` and does not commit.
+#[tokio::test]
+async fn one_append_call_holds_one_batch_of_a_room() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "shared", &["d1"], "alice");
+    insert(&server, "docs", &["d2"], "alice");
+    let (document, other) = (document_of("d1"), document_of("d2"));
+    let rooms = server.hub.rooms().clone();
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    let mut c = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    open(&mut c, &other).await;
+    let gate = rooms.hold_next_append();
+    send(&mut c, &other, 1, item(9, 0, None, "c")).await;
+    clock.advance(WINDOW);
+    gate.reached().await;
+    send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+    clock.advance(WINDOW);
+    open(&mut b, &document).await;
+    send(&mut b, &document, 1, item(B_ID, 0, Some((A_ID, 0)), "b")).await;
+    clock.advance(WINDOW);
+    rooms
+        .until("both batches close", |rooms| rooms.room(&DocumentId::from(document.as_str())).is_some_and(|room| room.uncommitted() == 2))
+        .await;
+    give(&server, "shared", "d1", "bob");
+    gate.release();
+    assert_eq!(ack(&mut c, 1).await, 1);
+    assert_eq!(error_code(&next_yjs(&mut a).await, 1), "not_allowed");
+    assert_eq!(error_code(&next_yjs(&mut b).await, 1), "storage");
+    assert_eq!(rows(&server, &document), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// W-noloop, case 2 (ruling 37): an update that a rebuild applies again and that now meets a protected root gets
+/// `protected_key`, not `storage`. The twin: B's dependent update gets `storage`, and its diff sent again, with the
+/// content that it depends on, commits.
+#[tokio::test]
+async fn a_lasting_refusal_in_a_rebuild_is_not_storage() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    let gate = rooms.hold_next_append();
+    send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+    clock.advance(WINDOW);
+    gate.reached().await;
+    send(&mut b, &document, 1, item_in("u", B_ID, 0, None, "u")).await;
+    send(&mut b, &document, 2, item(B_ID + 1, 0, Some((A_ID, 0)), "d")).await;
+    rooms.set_protected_roots(vec!["u".to_string()]);
+    server.database.mark_yjs_append_fault();
+    gate.release();
+    assert_eq!(error_code(&next_yjs(&mut a).await, 1), "storage");
+    let mut codes = [next_yjs(&mut b).await, next_yjs(&mut b).await];
+    codes.sort_by_key(|frame| frame.seq);
+    assert_eq!(error_code(&codes[0], 1), "protected_key", "a lasting refusal keeps its code");
+    assert_eq!(error_code(&codes[1], 2), "storage", "a pending one is storage");
+    // B syncs again: its diff carries A's content too, and commits.
+    send(&mut b, &document, 3, item(A_ID, 0, None, "a")).await;
+    send(&mut b, &document, 4, item(B_ID + 1, 0, Some((A_ID, 0)), "d")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut b, 3).await, 1);
+    assert_eq!(ack(&mut b, 4).await, 1);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// The state of a version that holds the text `text` of the client 9 in `t`.
+fn version_of(text: &str) -> Vec<u8> {
+    // A document takes no update with blocks of its own client id: the copy has another.
+    let version = YDoc::new(1);
+    version.apply(&item(9, 0, None, text)).unwrap();
+    version.encode_state().unwrap()
+}
+
+/// The options of a restore.
+fn restore_options() -> AppendOptions {
+    AppendOptions { check_server_id: false, ..server_options() }
+}
+
+/// W21 (I-2): a restore beside an open client batch is built on the committed state and commits, and the client edit
+/// commits after it. A second restore while the first is in commit is `ServerBusy` at once, and commits sent again.
+#[tokio::test]
+async fn a_restore_is_built_on_the_committed_state() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+    assert_eq!(rooms.server_restore(&target(&server, "d1"), version_of("v"), restore_options()).await, Ok(1));
+    assert_eq!(broadcast(&mut a).await, 1);
+    assert_eq!(broadcast(&mut b).await, 1);
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    let text = stored_text(&server, &document);
+    assert!(text.contains('v') && text.contains('a'), "the version's content and the client edit: {text:?}");
+    let gate = rooms.hold_next_append();
+    let first = {
+        let (rooms, target) = (rooms.clone(), target(&server, "d1"));
+        ferrobase_spawn::spawn(async move { rooms.server_restore(&target, version_of("w"), restore_options()).await })
+    };
+    gate.reached().await;
+    // The answer comes at once: a second restore that the room took would wait for a commit behind the gate.
+    let d1 = target(&server, "d1");
+    let second = rooms.server_restore(&d1, version_of("x"), restore_options());
+    let second = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, second).await.expect("the second restore waited");
+    assert_eq!(second, Err(ServerAppendError::ServerBusy), "one open server edit batch for each room");
+    gate.release();
+    assert_eq!(first.await.unwrap(), Ok(3));
+    assert_eq!(rooms.server_restore(&target(&server, "d1"), version_of("x"), restore_options()).await, Ok(4));
+    assert_eq!(rooms.poisons(), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// W22 (I-3): a rebuild applies an open restore batch again with `apply_server_edit`: no poison, and it commits. The
+/// twin: a server append that a rebuild drops (its load fails) is `Storage`.
+#[tokio::test]
+async fn a_rebuild_keeps_an_open_restore_batch() {
+    for fails in [false, true] {
+        let (server, clock) = server_with(|_| {}).await;
+        insert(&server, "shared", &["d1"], "alice");
+        let document = document_of("d1");
+        let rooms = server.hub.rooms().clone();
+        let mut a = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut a, &document).await;
+        let gate = rooms.hold_next_append();
+        send(&mut a, &document, 1, item(A_ID, 0, None, "a")).await;
+        clock.advance(WINDOW);
+        gate.reached().await;
+        let edit = {
+            let (rooms, target) = (rooms.clone(), target(&server, "d1"));
+            ferrobase_spawn::spawn(async move {
+                if fails {
+                    rooms.server_append(&target, item(9, 0, None, "s"), server_options()).await
+                } else {
+                    rooms.server_restore(&target, version_of("v"), restore_options()).await
+                }
+            })
+        };
+        rooms
+            .until("the edit batch closes", |rooms| {
+                rooms.room(&DocumentId::from(document.as_str())).is_some_and(|room| room.uncommitted() == 2)
+            })
+            .await;
+        give(&server, "shared", "d1", "bob");
+        if fails {
+            rooms.fail_next_loads(1);
+        }
+        gate.release();
+        let answer = next_yjs(&mut a).await;
+        if fails {
+            // The load of the rebuild failed: the room broke, and its connection got `closed` `storage`.
+            assert_eq!(answer.kind, FrameKind::Close, "{answer:?}");
+        } else {
+            assert_eq!(error_code(&answer, 1), "not_allowed");
+        }
+        if fails {
+            assert_eq!(edit.await.unwrap(), Err(ServerAppendError::Storage));
+            assert_eq!(rows(&server, &document), 0);
+        } else {
+            assert_eq!(edit.await.unwrap(), Ok(1));
+            assert_eq!(rooms.poisons(), 0, "the restore was applied again with apply_server_edit");
+            assert_eq!(stored(&server, &document), in_room(&server, &document));
+        }
+    }
+}
+
+/// W19 (ruling 31 (f), ruling 14): the notice of an append that a row transaction committed makes the room load again
+/// from the store; then a client edit and a server append commit, with no poison.
+#[tokio::test]
+async fn a_store_notice_reloads_the_room() {
+    let (server, clock, document, mut a, mut b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    let seq = store_append(&server, &document, item(9, 0, None, "v"));
+    rooms.store_notice(&[ferrobase_data::yjs::Appended { document: DocumentId::from(document.as_str()), outcome: Ok(seq) }]);
+    rooms.until("the reload", |rooms| rooms.loads() == 2).await;
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+    send(&mut a, &document, 1, item(A_ID, 0, Some((9, 0)), "a")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 2);
+    assert_eq!(broadcast(&mut b).await, 2);
+    assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "s"), server_options()).await, Ok(3));
+    assert_eq!(rooms.poisons(), 0);
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}
+
+/// Ruling 43: `reload_all` loads each open room again from the store, as after a data step of a migration.
+#[tokio::test]
+async fn reload_all_loads_each_open_room_again() {
+    let (server, _clock, document, _a, _b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    store_append(&server, &document, item(9, 0, None, "m"));
+    assert_ne!(stored(&server, &document), in_room(&server, &document));
+    rooms.reload_all();
+    rooms.until("the reload", |rooms| rooms.loads() == 2).await;
+    assert_eq!(stored(&server, &document), in_room(&server, &document));
+}

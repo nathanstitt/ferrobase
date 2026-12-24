@@ -352,6 +352,16 @@ impl Database {
         self.with_reader(|conn| Ok(known(conn, document).and_then(|row| target_of(row.target)))).map_err(read_failure)?
     }
 
+    /// The document sequence of `document` (the number of its last batch): one read of its `_yjs_documents` row. A room
+    /// reads it before a server append, to see a commit of a row transaction that its store notice has not brought yet.
+    ///
+    /// # Errors
+    ///
+    /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
+    pub fn yjs_seq(&self, document: &DocumentId) -> Result<u64, StoreError> {
+        self.with_reader(|conn| Ok(known(conn, document).map(|row| row.seq))).map_err(read_failure)?
+    }
+
     /// A document in one read transaction: its row, its checkpoint and the log after the checkpoint.
     ///
     /// # Errors

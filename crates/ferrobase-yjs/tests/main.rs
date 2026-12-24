@@ -4,4 +4,5 @@ mod doc_logic;
 mod engine;
 mod k11;
 mod record_tests;
+mod split;
 mod vendored;

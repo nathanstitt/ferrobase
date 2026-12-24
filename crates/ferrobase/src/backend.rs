@@ -923,6 +923,8 @@ pub(crate) fn open_backend_checking(
         }),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
+        // The Yjs appends of a row transaction make each open room of their documents load again (ruling 14).
+        on_yjs_append: hub.on_yjs_append(),
         // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
         on_rules: hub.on_rules(),
         tombstone_retention: retention.tombstones,

@@ -1,16 +1,22 @@
-//! The Yjs rooms of a hub (spec 2d sections 11 and 12.3; plan 2d-3 Task 9): one room for each open document, with the
-//! connections that opened it. The table of the rooms is a field of the [`crate::server::Hub`] (ruling 24): no `static`
-//! and no cache of the process.
+//! The Yjs rooms of a hub (spec 2d sections 11 and 12.3; plan 2d-3 Tasks 9 and 10): one room for each open document,
+//! with the connections that opened it and its batches. The table of the rooms is a field of the [`crate::server::Hub`]
+//! (ruling 24): no `static` and no cache of the process.
 //!
 //! - [`Rooms::open`] is the open of a `state_request` (spec 12.3 steps 2 to 4): the room loads, the read rule and the
 //!   count of the connection are checked, and the connection joins the room with its `state_reply`.
 //! - [`Rooms::leave`] is a `close`, and [`Rooms::leave_all`] the end of a connection. After the last leave a room is
-//!   idle, and parks after `yjs.parkAfterMs` on the hub's clock. At `yjs.maxOpenDocuments` an open parks the idle room
-//!   that was used least recently; with no idle room the open is `server_busy`.
+//!   idle, and parks after `yjs.parkAfterMs` on the hub's clock, with a checkpoint when its log has rows. At
+//!   `yjs.maxOpenDocuments` an open parks the idle room that was used least recently; with no idle room the open is
+//!   `server_busy`. A room with a batch that is not committed does not park.
+//! - The write path is in `batch` (the client updates and the rebuild) and `writer` (the Yjs writer task, server
+//!   appends and restores, the store notice); compaction and the apply budget are in `compact`.
 //! - The binary frames of one connection are in [`socket`].
-mod open;
+mod batch;
+mod compact;
+pub(crate) mod open;
 mod room;
 pub(crate) mod socket;
+mod writer;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,11 +25,13 @@ use std::{
 };
 
 use ferrobase_data::{Clock, Database, SystemClock, User, yjs::DocumentId};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
+pub(crate) use batch::UpdateAnswer;
 pub use room::{Room, RoomState};
+pub use writer::{AppendOptions, ServerAppendError};
 
-use crate::{chunks::ReassemblyBudget, limits::YjsLimits};
+use crate::{chunks::ReassemblyBudget, limits::YjsLimits, server::blocking};
 
 /// Why an open is refused. Each is a binary `closed` frame with its code (spec 12.2, 24).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +78,24 @@ impl OpenRefusal {
     }
 }
 
+/// Closes a connection with `fell_behind` (ruling 44): the hub drops it from its index, as for a commit feed that is
+/// full.
+#[derive(Clone)]
+pub struct Closer(Arc<dyn Fn() + Send + Sync>);
+
+impl Closer {
+    /// A closer that runs `close`.
+    pub fn new(close: impl Fn() + Send + Sync + 'static) -> Closer {
+        Closer(Arc::new(close))
+    }
+}
+
+impl std::fmt::Debug for Closer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Closer")
+    }
+}
+
 /// A connection as a room knows it.
 #[derive(Debug, Clone)]
 pub struct RoomConn {
@@ -80,8 +106,21 @@ pub struct RoomConn {
     /// False when the scopes of the connection's API token have no `write`: the role is read-only whatever the rule
     /// says.
     pub may_write: bool,
-    /// The binary frames that the room sends to the connection (Task 10: the updates of the room).
+    /// The binary frames that the room sends to the connection: acks, updates, errors and `closed`.
     pub out: mpsc::Sender<Vec<u8>>,
+    /// Closes the connection when its queue is full.
+    pub closer: Closer,
+}
+
+impl RoomConn {
+    /// Sends `frame` to the connection. A full queue loses no frame in silence (ruling 44): the connection is closed with
+    /// `fell_behind`, and its client syncs again after it connects.
+    pub(crate) fn send(&self, frame: Vec<u8>) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.out.try_send(frame) {
+            tracing::debug!(code = "fell_behind", "a connection did not read the frames of a room");
+            (self.closer.0)();
+        }
+    }
 }
 
 /// The rooms of one hub.
@@ -93,25 +132,57 @@ pub(crate) struct Table {
     pub(crate) next_use: u64,
 }
 
-/// The rooms of a hub, its Yjs limits, its database and clock, and the reassembly budget of its connections.
+/// The test hooks of the rooms.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Hooks {
+    /// The loads that fail before they read (`fail_next_loads`).
+    failing_loads: std::sync::atomic::AtomicUsize,
+    /// The gate that the next load waits at before it reads (`hold_next_load`).
+    held_load: Mutex<Option<LoadGate>>,
+    /// The next encode of a `state_reply` acts as on a poisoned document (`poison_next_encode`).
+    poisoned_encode: std::sync::atomic::AtomicBool,
+    /// The gate that the next append call of the writer waits at (`hold_next_append`).
+    held_append: Mutex<Option<LoadGate>>,
+    /// The gate that the next apply waits at, with its weight taken (`hold_next_apply`).
+    held_apply: Mutex<Option<LoadGate>>,
+    /// The gate that the next join of a connection waits at, under the work lock (`hold_next_join`).
+    held_join: Mutex<Option<LoadGate>>,
+    /// True while the check of new blocks of the server id is off (`skip_blocks_check`).
+    skip_blocks: std::sync::atomic::AtomicBool,
+    /// The protected roots that the rooms use in place of the schema's (`set_protected_roots`).
+    protected: Mutex<Option<Vec<String>>>,
+    /// The counts of the loads, the engine decodes, the poisons and the checkpoints.
+    loads: std::sync::atomic::AtomicUsize,
+    decodes: std::sync::atomic::AtomicUsize,
+    poisons: std::sync::atomic::AtomicUsize,
+    checkpoints: std::sync::atomic::AtomicUsize,
+    /// Woken at each change of the state of a room, for `until`.
+    changed: Arc<tokio::sync::Notify>,
+}
+
+/// The rooms of a hub, its Yjs limits, its database and clock, the reassembly budget of its connections, its apply
+/// budget and its Yjs writer task.
 pub struct Rooms {
+    /// The rooms, for the tasks that they start.
+    this: Weak<Rooms>,
     table: Arc<Mutex<Table>>,
     limits: YjsLimits,
     database: OnceLock<Arc<Database>>,
     clock: RwLock<Arc<dyn Clock>>,
     budget: Arc<ReassemblyBudget>,
-    /// The loads that fail before they read (a test hook: `fail_next_loads`).
+    /// `yjs.applyBudgetBytes` (ruling 32).
+    apply_budget: Arc<compact::ApplyBudget>,
+    /// The rooms that have a closed batch, for the writer.
+    queue: Mutex<Vec<Weak<Room>>>,
+    /// The documents of the store notices, for the writer.
+    notices: Mutex<Vec<DocumentId>>,
+    /// Wakes the writer.
+    wake: Arc<Notify>,
+    /// Set once the writer task runs.
+    writer: OnceLock<()>,
     #[cfg(feature = "test-support")]
-    failing_loads: std::sync::atomic::AtomicUsize,
-    /// The gate that the next load waits at before it reads (a test hook: `hold_next_load`).
-    #[cfg(feature = "test-support")]
-    held_load: Mutex<Option<LoadGate>>,
-    /// The next encode of a `state_reply` acts as on a poisoned document (a test hook: `poison_next_encode`).
-    #[cfg(feature = "test-support")]
-    poisoned_encode: std::sync::atomic::AtomicBool,
-    /// Woken at each change of the state of a room, for `until`.
-    #[cfg(feature = "test-support")]
-    changed: Arc<tokio::sync::Notify>,
+    hooks: Hooks,
 }
 
 /// The lock of a table; a lock that a panic poisoned is taken as it is (nothing in it is left half done).
@@ -119,30 +190,42 @@ fn lock_table(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
     table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The lock of a list.
+fn locked<T>(list: &Mutex<T>) -> MutexGuard<'_, T> {
+    list.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The time of `clock` as a length from the Unix epoch (a time before the epoch is 0).
 fn time_of(clock: &dyn Clock) -> Duration {
     Duration::from_millis(u64::try_from(clock.now_ms()).unwrap_or(0))
 }
 
+impl Drop for Rooms {
+    fn drop(&mut self) {
+        // The writer task holds the rooms weakly: it wakes, finds them gone, and ends.
+        self.wake.notify_one();
+    }
+}
+
 impl Rooms {
     /// The rooms of a hub with `limits`, no database yet and the clock of the system.
     #[must_use]
-    pub fn new(limits: YjsLimits) -> Rooms {
-        Rooms {
+    pub fn new(limits: YjsLimits) -> Arc<Rooms> {
+        Arc::new_cyclic(|this| Rooms {
+            this: this.clone(),
             table: Arc::new(Mutex::new(Table { rooms: HashMap::new(), open_by: HashMap::new(), next_use: 0 })),
             budget: Arc::new(ReassemblyBudget::new(limits.reassembly_bytes)),
+            apply_budget: Arc::new(compact::ApplyBudget::new(limits.apply_budget_bytes)),
             limits,
             database: OnceLock::new(),
             clock: RwLock::new(Arc::new(SystemClock)),
+            queue: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            wake: Arc::new(Notify::new()),
+            writer: OnceLock::new(),
             #[cfg(feature = "test-support")]
-            failing_loads: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "test-support")]
-            held_load: Mutex::new(None),
-            #[cfg(feature = "test-support")]
-            poisoned_encode: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "test-support")]
-            changed: Arc::default(),
-        }
+            hooks: Hooks::default(),
+        })
     }
 
     /// The database of the rooms; set once, by `Hub::attach`.
@@ -151,9 +234,14 @@ impl Rooms {
         let _ = self.database.set(database);
     }
 
-    /// The clock of the park time and of the transfer times; set by `Hub::attach_clock`.
+    /// The clock of the park time, of the batch windows and of the transfer times; set by `Hub::attach_clock`.
     pub(crate) fn attach_clock(&self, clock: Arc<dyn Clock>) {
         *self.clock.write().unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    /// The rooms, weakly: for the tasks that they start.
+    pub(crate) fn this(&self) -> Weak<Rooms> {
+        self.this.clone()
     }
 
     /// The clock of the rooms.
@@ -176,16 +264,32 @@ impl Rooms {
         &self.budget
     }
 
+    /// The apply budget of the hub (`yjs.applyBudgetBytes`, ruling 32).
+    pub(crate) fn apply_budget(&self) -> &Arc<compact::ApplyBudget> {
+        &self.apply_budget
+    }
+
     /// The bytes that the inbound transfers of all connections hold now. A test and diagnostic reading.
     #[must_use]
     pub fn reassembly_used(&self) -> u64 {
         self.budget.used()
     }
 
+    /// The apply weight that the applies hold now. A test and diagnostic reading.
+    #[must_use]
+    pub fn apply_used(&self) -> u64 {
+        self.apply_budget.used()
+    }
+
     /// The room of `document`, when the hub holds one.
     #[must_use]
     pub fn room(&self, document: &DocumentId) -> Option<Arc<Room>> {
         lock_table(&self.table).rooms.get(document).cloned()
+    }
+
+    /// The documents of the rooms that the hub holds now.
+    fn documents(&self) -> Vec<DocumentId> {
+        lock_table(&self.table).rooms.keys().cloned().collect()
     }
 
     /// The state of the room of `document`, or `None` when the hub holds no room for it (never opened, or parked).
@@ -221,6 +325,7 @@ impl Rooms {
         inner.conns.remove(&conn_id);
         inner.last_use = used;
         drop(inner);
+        drop(table);
         self.idle_if_unused(&room);
     }
 
@@ -238,12 +343,20 @@ impl Rooms {
         table.next_use
     }
 
+    /// Starts the Yjs writer task once, in the runtime of the first open.
+    fn start_writer(&self) {
+        self.writer.get_or_init(|| {
+            drop(ferrobase_spawn::spawn(writer::run(self.this(), self.wake.clone())));
+        });
+    }
+
     /// Takes the room of `document` for an open: the room that the hub holds (`false`), or a new room in `Loading` that
     /// the caller loads (`true`). The room counts the open as an opener until [`Rooms::end_open`].
     ///
-    /// At `yjs.maxOpenDocuments` rooms, the idle room that was used least recently parks; with no idle room the open is
-    /// [`OpenRefusal::ServerBusy`].
+    /// At `yjs.maxOpenDocuments` rooms, the idle room that was used least recently and has no batch that is not committed
+    /// parks; with no such room the open is [`OpenRefusal::ServerBusy`].
     pub(crate) fn enter(&self, document: &DocumentId) -> Result<(Arc<Room>, bool), OpenRefusal> {
+        self.start_writer();
         let mut table = lock_table(&self.table);
         let used = self.next_use(&mut table);
         // A room whose load failed is never used again: this open makes a new room and loads again (its waiters drop the
@@ -271,12 +384,12 @@ impl Rooms {
                 .iter()
                 .filter_map(|(id, room)| {
                     let inner = room.lock();
-                    matches!(inner.state, RoomState::Idle { .. }).then(|| (inner.last_use, id.clone()))
+                    (matches!(inner.state, RoomState::Idle { .. }) && inner.uncommitted == 0).then(|| (inner.last_use, id.clone()))
                 })
                 .min();
             let Some((_, parked)) = lru else { return Err(OpenRefusal::ServerBusy) };
             if let Some(room) = table.rooms.remove(&parked) {
-                park(&room);
+                self.park(&room);
             }
         }
         let room = Arc::new(Room::loading(document.clone(), used));
@@ -306,12 +419,13 @@ impl Rooms {
         self.notify_changed();
     }
 
-    /// A room whose document is poisoned (ruling 27) is never used again: it is `Broken` and leaves the table, and each
-    /// connection in it gets `closed` `storage` and no longer counts the document among its open documents (spec 11.1).
-    /// The next open makes a new room and loads again.
+    /// A room whose document is poisoned (ruling 27), or whose rebuild failed, is never used again: it is `Broken` and
+    /// leaves the table, and each connection in it gets `closed` `storage` and no longer counts the document among its
+    /// open documents (spec 11.1). A connection whose queue is full is closed with `fell_behind` (ruling 44), so the
+    /// `closed` is never lost. The next open makes a new room and loads again.
     pub(crate) fn break_room(&self, room: &Arc<Room>) {
         room.end_load(Err(OpenRefusal::Storage));
-        let conns: Vec<RoomConn> = room.lock().conns.drain().map(|(_, conn)| conn).collect();
+        let conns: Vec<RoomConn> = room.lock().conns.drain().map(|(_, member)| member.conn).collect();
         for conn in &conns {
             self.unreserve(conn.id, room.document());
         }
@@ -320,9 +434,7 @@ impl Rooms {
         let refusal = OpenRefusal::Storage;
         let closed = socket::coded(crate::yjs_wire::FrameKind::Close, document, 0, refusal.code(), refusal.message());
         for conn in conns {
-            // A full queue of the connection loses this frame (the queue holds `commitBuffer` frames, and a client that
-            // reads none of them is a slow client); the room no longer holds the connection either way.
-            let _ = conn.out.try_send(closed.clone());
+            conn.send(closed.clone());
         }
     }
 
@@ -359,26 +471,128 @@ impl Rooms {
     }
 
     /// A loaded room with no connection and no open in progress becomes idle, and its park task starts.
-    fn idle_if_unused(&self, room: &Arc<Room>) {
-        self.idler().idle_if_unused(room);
+    pub(crate) fn idle_if_unused(&self, room: &Arc<Room>) {
+        let since = self.now();
+        let mut inner = room.lock();
+        if inner.state != RoomState::Open || !inner.conns.is_empty() || inner.openers > 0 {
+            return;
+        }
+        inner.state = RoomState::Idle { since };
+        if let Some(park) = inner.park.take() {
+            park.abort();
+        }
+        let at_ms = since.saturating_add(self.limits.park_after);
+        let at_ms = i64::try_from(at_ms.as_millis()).unwrap_or(i64::MAX);
+        let wait = self.clock().sleep_until(at_ms);
+        let (rooms, weak) = (self.this(), Arc::downgrade(room));
+        let task = ferrobase_spawn::spawn(async move {
+            wait.await;
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.park_if_idle(&weak, since);
+                rooms.notify_changed();
+            }
+        });
+        inner.park = Some(task.abort_handle());
+        drop(inner);
+        self.notify_changed();
     }
 
-    /// What a task needs to make a room idle without the rooms: the load task, whose opens can all go away while it
-    /// runs.
-    pub(crate) fn idler(&self) -> Idler {
-        Idler {
-            table: Arc::downgrade(&self.table),
-            clock: self.clock(),
-            park_after: self.limits.park_after,
-            #[cfg(feature = "test-support")]
-            changed: self.changed.clone(),
+    /// The end of the park time of a room that went idle at `since`: the room parks when it is still in the table and idle
+    /// since that time (a room that was used again has another state or another time). A room with a batch that is not
+    /// committed waits one more park time.
+    fn park_if_idle(&self, room: &Weak<Room>, since: Duration) {
+        let Some(room) = room.upgrade() else { return };
+        let mut table = lock_table(&self.table);
+        if !table.rooms.get(room.document()).is_some_and(|held| Arc::ptr_eq(held, &room)) {
+            return;
         }
+        let mut inner = room.lock();
+        if inner.state != (RoomState::Idle { since }) || inner.openers > 0 || !inner.conns.is_empty() {
+            return;
+        }
+        // This task is the park task: its handle goes, and it is not aborted.
+        inner.park = None;
+        if inner.uncommitted > 0 {
+            inner.state = RoomState::Open;
+            drop(inner);
+            drop(table);
+            self.idle_if_unused(&room);
+            return;
+        }
+        drop(inner);
+        table.rooms.remove(room.document());
+        drop(table);
+        self.park(&room);
+    }
+
+    /// Parks `room`, which the caller took out of the table: its state is `Parking`, its park task stops, and a task
+    /// writes a checkpoint of the committed state when the log has rows (spec 11.1). Its memory goes with the last
+    /// reference.
+    fn park(&self, room: &Arc<Room>) {
+        {
+            let mut inner = room.lock();
+            inner.state = RoomState::Parking;
+            if let Some(park) = inner.park.take() {
+                park.abort();
+            }
+        }
+        let Ok(database) = self.database() else { return };
+        let (document, limits, rooms) = (room.document().clone(), self.limits.read_limits.clone(), self.this());
+        drop(ferrobase_spawn::spawn(async move {
+            let written = blocking(move || compact::checkpoint(&database, &document, &limits, true)).await;
+            if !matches!(written, Ok(Ok(_))) {
+                tracing::warn!(code = "storage", "the checkpoint of a park failed");
+            }
+            if let Some(rooms) = rooms.upgrade() {
+                if matches!(written, Ok(Ok(Some(_)))) {
+                    rooms.count_checkpoint();
+                }
+                rooms.notify_changed();
+            }
+        }));
+    }
+
+    /// Queues `room` for the writer: it has a closed batch.
+    pub(crate) fn queue_room(&self, room: &Arc<Room>) {
+        locked(&self.queue).push(Arc::downgrade(room));
+        self.wake.notify_one();
+        self.notify_changed();
+    }
+
+    /// The rooms that the writer looks at now.
+    fn take_queue(&self) -> Vec<Arc<Room>> {
+        std::mem::take(&mut *locked(&self.queue)).iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Queues the reloads of `documents` for the writer.
+    fn push_notices(&self, documents: Vec<DocumentId>) {
+        if documents.is_empty() {
+            return;
+        }
+        locked(&self.notices).extend(documents);
+        self.wake.notify_one();
+    }
+
+    /// The documents whose rooms the writer reloads now.
+    fn take_notices(&self) -> Vec<DocumentId> {
+        let mut seen = HashSet::new();
+        std::mem::take(&mut *locked(&self.notices)).into_iter().filter(|document| seen.insert(document.clone())).collect()
+    }
+
+    /// A new id of a version row: a ULID of the time now.
+    fn new_version_id(&self) -> String {
+        let now_ms = u64::try_from(self.clock().now_ms()).unwrap_or(0);
+        let mut random = [0u8; 10];
+        if getrandom::fill(&mut random).is_err() {
+            random[2..].copy_from_slice(&now_ms.to_be_bytes());
+        }
+        ferrobase_data::new_ulid(now_ms, random)
     }
 
     /// Wakes the waits of `until`.
     fn notify_changed(&self) {
         #[cfg(feature = "test-support")]
-        self.changed.notify_waiters();
+        self.hooks.changed.notify_waiters();
     }
 
     /// The database, or `Storage` before `Hub::attach`.
@@ -386,45 +600,158 @@ impl Rooms {
         self.database.get().cloned().ok_or(OpenRefusal::Storage)
     }
 
+    /// Counts a load of a room (a test reading).
+    fn count_load(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Counts an engine decode of an update (a test reading).
+    fn count_decode(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.decodes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Counts a poison of a document (a test reading).
+    fn count_poison(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.poisons.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Counts a checkpoint of a compaction or a park (a test reading).
+    fn count_checkpoint(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.checkpoints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True while a test turned off the check of new blocks of the server id (`skip_blocks_check`); false in
+    /// production.
+    fn skips_blocks_check(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self.hooks.skip_blocks.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        false
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Rooms {
     /// The next `count` loads fail before they read the store, as a failure of the store does (a test hook).
-    #[cfg(feature = "test-support")]
     pub fn fail_next_loads(&self, count: usize) {
-        self.failing_loads.store(count, std::sync::atomic::Ordering::SeqCst);
+        self.hooks.failing_loads.store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// True once for each load that `fail_next_loads` asked to fail.
-    #[cfg(feature = "test-support")]
     pub(crate) fn take_failing_load(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.failing_loads.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
+        self.hooks.failing_loads.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
     }
 
     /// The next load waits at the gate that this gives, before it reads the store, until [`LoadGate::release`] (a test
     /// hook: an event, not a time).
-    #[cfg(feature = "test-support")]
     pub fn hold_next_load(&self) -> LoadGate {
-        let gate = LoadGate(Arc::new(tokio::sync::Semaphore::new(0)));
-        *self.held_load.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate.clone());
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_load) = Some(gate.clone());
         gate
+    }
+
+    /// The gate of `hold_next_load`, once.
+    pub(crate) fn take_held_load(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_load).take()
+    }
+
+    /// The next append call of the writer waits at the gate that this gives, with its batches taken (a test hook).
+    pub fn hold_next_append(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_append) = Some(gate.clone());
+        gate
+    }
+
+    /// The gate of `hold_next_append`, once.
+    fn take_held_append(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_append).take()
+    }
+
+    /// The next client apply waits at the gate that this gives, with its weight taken and the work lock of its room held,
+    /// before the engine decode (a test hook).
+    pub fn hold_next_apply(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_apply) = Some(gate.clone());
+        gate
+    }
+
+    /// Waits at the gate of `hold_next_apply`, once, on a blocking thread.
+    fn hold_apply(&self) {
+        let gate = locked(&self.hooks.held_apply).take();
+        if let Some(gate) = gate {
+            tokio::runtime::Handle::current().block_on(gate.wait());
+        }
+    }
+
+    /// The next join of a connection waits at the gate that this gives, under the work lock of its room, before its
+    /// `state_reply` is encoded (a test hook).
+    pub fn hold_next_join(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_join) = Some(gate.clone());
+        gate
+    }
+
+    /// Waits at the gate of `hold_next_join`, once, on a blocking thread.
+    pub(crate) fn hold_join(&self) {
+        let gate = locked(&self.hooks.held_join).take();
+        if let Some(gate) = gate {
+            tokio::runtime::Handle::current().block_on(gate.wait());
+        }
+    }
+
+    /// Turns the check of new blocks of the room's server id off or on (a test hook of W18).
+    pub fn skip_blocks_check(&self, skip: bool) {
+        self.hooks.skip_blocks.store(skip, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The protected roots that the rooms use from now on in place of the schema's (a test hook).
+    pub fn set_protected_roots(&self, roots: Vec<String>) {
+        *locked(&self.hooks.protected) = Some(roots);
+    }
+
+    /// The protected roots of `set_protected_roots`.
+    fn protected_override(&self) -> Option<Vec<String>> {
+        locked(&self.hooks.protected).clone()
+    }
+
+    /// The loads of rooms so far: first loads and rebuilds.
+    #[must_use]
+    pub fn loads(&self) -> usize {
+        self.hooks.loads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The engine decodes of updates so far.
+    #[must_use]
+    pub fn decodes(&self) -> usize {
+        self.hooks.decodes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The poisons of documents so far.
+    #[must_use]
+    pub fn poisons(&self) -> usize {
+        self.hooks.poisons.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The checkpoints that compactions and parks wrote so far.
+    #[must_use]
+    pub fn checkpoints(&self) -> usize {
+        self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The next encode of a `state_reply` fails as the encode of a poisoned document does (a test hook: an engine panic
     /// cannot be made from a test).
-    #[cfg(feature = "test-support")]
     pub fn poison_next_encode(&self) {
-        self.poisoned_encode.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.hooks.poisoned_encode.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// True once after `poison_next_encode`.
-    #[cfg(feature = "test-support")]
     pub(crate) fn take_poisoned_encode(&self) -> bool {
-        self.poisoned_encode.swap(false, std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The gate of `hold_next_load`, once.
-    #[cfg(feature = "test-support")]
-    pub(crate) fn take_held_load(&self) -> Option<LoadGate> {
-        self.held_load.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.hooks.poisoned_encode.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Waits until `done` is true for the rooms. It is checked again at each change of the state of a room: an event,
@@ -433,11 +760,10 @@ impl Rooms {
     /// # Panics
     ///
     /// When `done` is not true within `HANG_GUARD`, with `what` in the message: a guard against a hang.
-    #[cfg(feature = "test-support")]
     pub async fn until(&self, what: &str, done: impl Fn(&Rooms) -> bool) {
         let wait = async {
             loop {
-                let changed = self.changed.notified();
+                let changed = self.hooks.changed.notified();
                 tokio::pin!(changed);
                 // Registered before the check: a change between the check and the wait is not lost.
                 changed.as_mut().enable();
@@ -453,90 +779,49 @@ impl Rooms {
     }
 }
 
-/// A gate that a load waits at (a test hook of [`Rooms::hold_next_load`]).
+/// A gate that a load, an append call, an apply or a join waits at (a test hook).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug)]
-pub struct LoadGate(Arc<tokio::sync::Semaphore>);
+pub struct LoadGate(Arc<(tokio::sync::Semaphore, tokio::sync::watch::Sender<bool>)>);
 
 #[cfg(feature = "test-support")]
 impl LoadGate {
-    /// Lets the load go on.
+    /// A closed gate.
+    fn new() -> LoadGate {
+        LoadGate(Arc::new((tokio::sync::Semaphore::new(0), tokio::sync::watch::Sender::new(false))))
+    }
+
+    /// Lets the waiter go on.
     pub fn release(&self) {
-        self.0.add_permits(1);
+        self.0.0.add_permits(1);
     }
 
-    /// Waits until the gate is released.
+    /// Waits until the waiter has come to the gate (an event, not a time).
+    ///
+    /// # Panics
+    ///
+    /// When no waiter comes within `HANG_GUARD`.
+    pub async fn reached(&self) {
+        let mut arrived = self.0.1.subscribe();
+        let wait = arrived.wait_for(|arrived| *arrived);
+        if tokio::time::timeout(crate::test_support::HANG_GUARD, wait).await.is_err() {
+            panic!("nothing came to the gate within the hang guard");
+        }
+    }
+
+    /// Waits until the gate is released, or until a handle of the gate drops (a test that failed before its release:
+    /// a waiter that waits for good would hold a blocking thread, and the end of the runtime would wait for it).
     pub(crate) async fn wait(&self) {
+        self.0.1.send_replace(true);
         // The semaphore is never closed: an error cannot come, and the wait ends with the release.
-        let _ = self.0.acquire().await;
+        let _ = self.0.0.acquire().await;
     }
 }
 
-/// The parts of [`Rooms`] that make a room idle and start its park task.
-pub(crate) struct Idler {
-    table: Weak<Mutex<Table>>,
-    clock: Arc<dyn Clock>,
-    park_after: Duration,
-    #[cfg(feature = "test-support")]
-    changed: Arc<tokio::sync::Notify>,
-}
-
-impl Idler {
-    /// A loaded room with no connection and no open in progress becomes idle, and its park task starts.
-    pub(crate) fn idle_if_unused(&self, room: &Arc<Room>) {
-        let since = time_of(self.clock.as_ref());
-        let mut inner = room.lock();
-        if inner.state != RoomState::Open || !inner.conns.is_empty() || inner.openers > 0 {
-            return;
-        }
-        inner.state = RoomState::Idle { since };
-        if let Some(park) = inner.park.take() {
-            park.abort();
-        }
-        let at_ms = since.saturating_add(self.park_after);
-        let at_ms = i64::try_from(at_ms.as_millis()).unwrap_or(i64::MAX);
-        let wait = self.clock.sleep_until(at_ms);
-        let (table, weak) = (self.table.clone(), Arc::downgrade(room));
-        #[cfg(feature = "test-support")]
-        let changed = self.changed.clone();
-        let task = ferrobase_spawn::spawn(async move {
-            wait.await;
-            park_if_idle(&table, &weak, since);
-            #[cfg(feature = "test-support")]
-            changed.notify_waiters();
-        });
-        inner.park = Some(task.abort_handle());
-        drop(inner);
-        #[cfg(feature = "test-support")]
-        self.changed.notify_waiters();
+#[cfg(feature = "test-support")]
+impl Drop for LoadGate {
+    fn drop(&mut self) {
+        // A gate is used once: a permit too many after its release lets nothing else through.
+        self.0.0.add_permits(1);
     }
-}
-
-/// Parks `room`: its state is `Parking` and its park task stops; the caller took it out of the table. Task 10 writes
-/// the checkpoint first.
-fn park(room: &Room) {
-    let mut inner = room.lock();
-    inner.state = RoomState::Parking;
-    if let Some(park) = inner.park.take() {
-        park.abort();
-    }
-}
-
-/// The end of the park time of a room that went idle at `since`: the room parks when it is still in the table and idle
-/// since that time (a room that was used again has another state or another time).
-fn park_if_idle(table: &Weak<Mutex<Table>>, room: &Weak<Room>, since: Duration) {
-    let (Some(table), Some(room)) = (table.upgrade(), room.upgrade()) else { return };
-    let mut table = lock_table(&table);
-    if !table.rooms.get(room.document()).is_some_and(|held| Arc::ptr_eq(held, &room)) {
-        return;
-    }
-    let mut inner = room.lock();
-    if inner.state != (RoomState::Idle { since }) || inner.openers > 0 || !inner.conns.is_empty() {
-        return;
-    }
-    inner.state = RoomState::Parking;
-    // This task is the park task: its handle goes, and it is not aborted.
-    inner.park = None;
-    drop(inner);
-    table.rooms.remove(room.document());
 }

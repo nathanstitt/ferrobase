@@ -204,10 +204,8 @@ impl<'a> Wire<'a> {
     }
 
     /// An id: a client and a clock.
-    fn id(&mut self) -> Result<(), DocError> {
-        self.client()?;
-        self.clock()?;
-        Ok(())
+    fn id(&mut self) -> Result<(u64, u64), DocError> {
+        Ok((self.client()?, self.clock()?))
     }
 
     /// One `Any` value at nesting `depth`.
@@ -278,41 +276,158 @@ impl<'a> Wire<'a> {
         }
     }
 
-    /// One struct; gives its clock length, and whether it is a Skip.
-    fn structure(&mut self) -> Result<(u64, bool), DocError> {
+    /// One struct: its clock length, whether it is a Skip, and the ids that it names.
+    fn structure(&mut self) -> Result<WireStruct, DocError> {
         let info = self.byte()?;
         let kind = info & 0x1f;
+        let mut found = WireStruct::default();
         if info == INFO_GC || info == INFO_SKIP {
             let length = self.clock()?;
             if length == 0 {
                 return invalid();
             }
-            return Ok((length, info == INFO_SKIP));
+            found.length = length;
+            found.skip = info == INFO_SKIP;
+            return Ok(found);
         }
         // GC or Skip with a high bit, and the bit 0x10: the engines read these bytes in different ways.
         if kind == INFO_GC || kind == INFO_SKIP || info & 0x10 != 0 {
             return invalid();
         }
         if info & HAS_ORIGIN != 0 {
-            self.id()?;
+            found.origin = Some(self.id()?);
         }
         if info & HAS_RIGHT_ORIGIN != 0 {
-            self.id()?;
+            found.right_origin = Some(self.id()?);
         }
         if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
             match self.var_u64()? {
                 1 => {
                     self.string()?;
                 }
-                0 => self.id()?,
+                0 => found.parent = Some(self.id()?),
                 _ => return invalid(),
             }
             if info & HAS_PARENT_SUB != 0 {
                 self.string()?;
             }
         }
-        Ok((self.content(kind)?, false))
+        found.length = self.content(kind)?;
+        Ok(found)
     }
+}
+
+/// One struct of the wire, as [`read_update`] reads it: its clock length, whether it is a Skip, and the ids that it
+/// names (the full raw values, each client below 2^53 and each clock below 2^32).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WireStruct {
+    /// The clock length.
+    pub(crate) length: u64,
+    /// True for a Skip struct (a gap of the update).
+    pub(crate) skip: bool,
+    /// The origin id, when the struct has one.
+    pub(crate) origin: Option<(u64, u64)>,
+    /// The right origin id, when the struct has one.
+    pub(crate) right_origin: Option<(u64, u64)>,
+    /// The parent id, when the parent is an item (not a root by name).
+    pub(crate) parent: Option<(u64, u64)>,
+}
+
+/// An Update V1, as [`read_update`] reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WireUpdate {
+    /// Each group: its client, its start clock and its structs, in wire order.
+    pub(crate) groups: Vec<(u64, u64, Vec<WireStruct>)>,
+    /// Each delete-set entry, as (client, ranges of (clock, len)), in wire order.
+    pub(crate) deletes: Vec<(u64, Vec<(u64, u64)>)>,
+}
+
+/// Reads the whole wire of `update` with the grammar of [`scan_update`], and keeps each struct with the ids that it
+/// names (for `check_dependencies`). The counts are bounded by the size of the input, as in the scan.
+///
+/// # Errors
+/// [`DocError::InvalidUpdate`] for each byte that [`scan_update`] refuses.
+pub(crate) fn read_update(update: &[u8]) -> Result<WireUpdate, DocError> {
+    let mut wire = Wire { bytes: update };
+    let mut read = WireUpdate::default();
+    let mut clients = std::collections::BTreeSet::new();
+    for _ in 0..wire.count(3)? {
+        let structs = wire.count(2)?;
+        let client = wire.client()?;
+        if !clients.insert(client) {
+            return invalid();
+        }
+        let start = wire.clock()?;
+        let mut clock = start;
+        let mut group = Vec::new();
+        for _ in 0..structs {
+            let found = wire.structure()?;
+            clock += found.length;
+            if clock >= CLOCK_END {
+                return invalid();
+            }
+            group.push(found);
+        }
+        read.groups.push((client, start, group));
+    }
+    for _ in 0..wire.count(2)? {
+        let client = wire.client()?;
+        let mut ranges = Vec::new();
+        for _ in 0..wire.count(2)? {
+            let clock = wire.clock()?;
+            let length = wire.clock()?;
+            if clock + length >= CLOCK_END {
+                return invalid();
+            }
+            ranges.push((clock, length));
+        }
+        read.deletes.push((client, ranges));
+    }
+    if !wire.bytes.is_empty() {
+        return invalid();
+    }
+    Ok(read)
+}
+
+/// The clock of each client of the state vector `state_vector` (lib0 v1), with the full `u64` of each client varint.
+///
+/// # Errors
+/// [`DocError::InvalidUpdate`] when `state_vector` is not a valid state vector.
+pub fn clocks_of(state_vector: &[u8]) -> Result<std::collections::BTreeMap<u64, u64>, DocError> {
+    let mut wire = Wire { bytes: state_vector };
+    let mut clocks = std::collections::BTreeMap::new();
+    for _ in 0..wire.count(2)? {
+        let client = wire.var_u64()?;
+        let clock = wire.var_u64()?;
+        clocks.insert(client, clock);
+    }
+    if !wire.bytes.is_empty() {
+        return invalid();
+    }
+    Ok(clocks)
+}
+
+/// The state vector (lib0 v1) of the clock of each client in `clocks`: the count, then each (client, clock) pair.
+#[must_use]
+pub fn state_vector_of(clocks: &std::collections::BTreeMap<u64, u64>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |mut value: u64| {
+        loop {
+            let low = u8::try_from(value & 0x7f).unwrap_or(0);
+            value >>= 7;
+            if value == 0 {
+                out.push(low);
+                return;
+            }
+            out.push(low | 0x80);
+        }
+    };
+    put(u64::try_from(clocks.len()).unwrap_or(u64::MAX));
+    for (client, clock) in clocks {
+        put(*client);
+        put(*clock);
+    }
+    out
 }
 
 /// Reads the Update V1 wire of `update` itself, with no engine decoder (ruling 9), by the normative grammar of the
@@ -353,7 +468,7 @@ pub fn scan_update(update: &[u8], limits: &ReadLimits) -> Result<UpdateScan, Doc
         let mut clock = wire.clock()?;
         let mut run: Option<u64> = None;
         for _ in 0..structs {
-            let (length, is_skip) = wire.structure()?;
+            let WireStruct { length, skip: is_skip, .. } = wire.structure()?;
             let end = clock + length;
             if end >= CLOCK_END {
                 return invalid();

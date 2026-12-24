@@ -15,6 +15,7 @@ mod restore;
 mod root_kinds;
 mod roots;
 mod server_id;
+mod split;
 
 pub use awareness::{Awareness, MAX_IDS_PER_CONNECTION};
 pub use doc::{
@@ -25,5 +26,7 @@ pub use limits::{INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits};
 pub use restore::restore_update;
 pub use roots::{AppliedUpdate, apply_with_roots, touches_protected};
 pub use server_id::{
-    SERVER_ID_END, SERVER_ID_MIN, ScannedUpdate, UpdateScan, has_new_blocks_of, has_new_deletes_of, scan_update, server_client_id,
+    SERVER_ID_END, SERVER_ID_MIN, ScannedUpdate, UpdateScan, clocks_of, has_new_blocks_of, has_new_deletes_of, scan_update,
+    server_client_id, state_vector_of,
 };
+pub use split::check_dependencies;

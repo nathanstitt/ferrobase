@@ -23,12 +23,12 @@ use ferrobase_data::yjs::DocumentId;
 use futures_util::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::mpsc;
 
-use super::{OpenRefusal, RoomConn};
+use super::{OpenRefusal, RoomConn, UpdateAnswer, batch::message_of};
 use crate::{
     chunks::{ChunkSender, Reassembly},
     limits::{TokenBucket, YjsLimits},
     protocol::ServerMessage,
-    server::{Connection, error},
+    server::{Connection, blocking, error},
     yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, decode_frame, encode_frame, error_payload, read_chunk_ack, ulid_text},
 };
 
@@ -69,6 +69,9 @@ pub(crate) struct ConnYjs {
     pub(crate) opens: FuturesUnordered<BoxFuture<'static, OpenDone>>,
     /// The frames of each document whose open runs, in the order of arrival (at most `RATE_BURST`).
     waiting: HashMap<[u8; 16], VecDeque<YjsFrame>>,
+    /// The `update` frames of the room of each document that came before its `state_reply` went out whole (the open
+    /// runs, or the reply goes as chunks): they go after the reply, in order (Task 9 review M2).
+    held: HashMap<[u8; 16], VecDeque<(u64, Vec<u8>)>>,
 }
 
 /// The end of an open: the document, and the `seq` and payload of its `state_reply`, or the refusal.
@@ -114,6 +117,7 @@ impl ConnYjs {
             pending: Vec::new(),
             opens: FuturesUnordered::new(),
             waiting: HashMap::new(),
+            held: HashMap::new(),
         }
     }
 
@@ -134,6 +138,7 @@ impl ConnYjs {
     pub(crate) fn clear(&mut self) {
         self.opens.clear();
         self.waiting.clear();
+        self.held.clear();
         self.open.clear();
         self.inbound.clear();
         self.outbound.clear();
@@ -142,6 +147,7 @@ impl ConnYjs {
 
     /// Forgets the document `document`: its transfers and its place in `open`.
     fn forget(&mut self, document: [u8; 16]) -> Option<DocumentId> {
+        self.held.remove(&document);
         self.inbound.remove(&document);
         self.outbound.remove(&document);
         self.open.remove(&document)
@@ -160,6 +166,14 @@ impl ConnYjs {
         }
         if outbound.sender.is_done() {
             self.outbound.remove(&document);
+            self.release_held(document);
+        }
+    }
+
+    /// Queues the held `update` frames of `document`: its `state_reply` went out whole.
+    fn release_held(&mut self, document: [u8; 16]) {
+        if let Some(held) = self.held.remove(&document) {
+            self.pending.extend(held.into_iter().map(|(_, frame)| frame));
         }
     }
 }
@@ -217,27 +231,39 @@ impl Connection {
                 }
                 Vec::new()
             }
-            FrameKind::Update => {
-                self.yjs_update(frame.document, frame.seq);
-                Vec::new()
-            }
-            FrameKind::Chunk => self.yjs_chunk(&frame, now),
+            FrameKind::Update => self.yjs_update(frame.document, frame.seq, frame.payload.to_vec(), false).await,
+            FrameKind::Chunk => self.yjs_chunk(&frame, now).await,
             FrameKind::ChunkAck => self.yjs_chunk_ack(&frame, now),
             // Task 11 relays awareness.
             FrameKind::Awareness => Vec::new(),
         }
     }
 
-    /// A whole or reassembled `update` of an open document. The write path is Task 10: until then the update is
-    /// refused, and the client keeps it.
-    fn yjs_update(&mut self, document: [u8; 16], seq: u64) {
-        let message = "this server does not take Yjs updates yet";
-        self.yjs.pending.push(coded(FrameKind::Error, document, seq, "not_allowed", message));
+    /// A whole or reassembled (`chunked`) `update` of an open document (spec 11.2 steps 1 to 4): the actor check of the
+    /// connection first (ruling 42), then the checks and the apply of the room on a blocking thread. An accepted update
+    /// gets its `ack` after the commit of its batch; a refused one gets `error` with its `seq` now.
+    async fn yjs_update(&mut self, document: [u8; 16], seq: u64, update: Vec<u8>, chunked: bool) -> Vec<ServerMessage> {
+        if let Some(refusal) = self.yjs_actor_refusal(document).await {
+            return refusal;
+        }
+        let Some(id) = self.yjs.open.get(&document).cloned() else { return Vec::new() };
+        let Some(room) = self.hub.rooms().room(&id) else {
+            self.yjs.pending.push(coded(FrameKind::Error, document, seq, "storage", message_of("storage")));
+            return Vec::new();
+        };
+        let (rooms, conn_id) = (self.hub.rooms().clone(), self.id);
+        let answer =
+            blocking(move || rooms.client_update(&room, conn_id, seq, update, chunked)).await.unwrap_or(UpdateAnswer::Refused("storage"));
+        if let UpdateAnswer::Refused(code) = answer {
+            tracing::debug!(code, "refused");
+            self.yjs.pending.push(coded(FrameKind::Error, document, seq, code, message_of(code)));
+        }
+        Vec::new()
     }
 
     /// The actor check of an impersonation connection (ruling 42) before a binary frame that reads or writes the document
-    /// `document`: a `state_request`, and in Task 10 an `update`. A refusal is the JSON `error` with the id `y:<ULID>` and
-    /// the close of spec 9.3; the frame does not run.
+    /// `document`: a `state_request` and an `update`. A refusal is the JSON `error` with the id `y:<ULID>` and the close
+    /// of spec 9.3; the frame does not run.
     pub(crate) async fn yjs_actor_refusal(&mut self, document: [u8; 16]) -> Option<Vec<ServerMessage>> {
         self.actor_check(document_ref(document)).await
     }
@@ -253,6 +279,7 @@ impl Connection {
             user: Some(session.user.clone()),
             may_write: scopes.is_none_or(|scopes| scopes.write),
             out: self.yjs.out_tx.clone(),
+            closer: self.hub.closer(self.id),
         };
         // A document is data: an API token with no `read` scope opens none.
         if scopes.is_some_and(|scopes| !scopes.read) {
@@ -298,7 +325,14 @@ impl Connection {
             Ok((seq, payload)) => {
                 self.yjs.open.insert(done.document, done.id);
                 self.yjs.outbound.remove(&done.document);
+                // The updates that the room sent before the join are in the state of the reply.
+                if let Some(held) = self.yjs.held.get_mut(&done.document) {
+                    held.retain(|(update_seq, _)| *update_seq > seq);
+                }
                 self.send_state_reply(done.document, seq, payload);
+                if !self.yjs.outbound.contains_key(&done.document) {
+                    self.yjs.release_held(done.document);
+                }
             }
             Err(refusal) => {
                 tracing::debug!(code = refusal.code(), "refused");
@@ -310,12 +344,18 @@ impl Connection {
         }
     }
 
-    /// A frame that a room sent to this connection. A `closed` (the room broke) also ends the document on this side.
+    /// A frame that a room sent to this connection. A `closed` (the room broke) also ends the document on this side. An
+    /// `update` of a document whose `state_reply` has not gone out whole waits for it (Task 9 review M2).
     pub(crate) fn yjs_room_frame(&mut self, frame: Vec<u8>) {
-        if let Ok(decoded) = decode_frame(&frame)
-            && decoded.kind == FrameKind::Close
-        {
-            self.yjs.forget(decoded.document);
+        if let Ok(decoded) = decode_frame(&frame) {
+            if decoded.kind == FrameKind::Close {
+                self.yjs.forget(decoded.document);
+            } else if decoded.kind == FrameKind::Update
+                && (self.yjs.waiting.contains_key(&decoded.document) || self.yjs.outbound.contains_key(&decoded.document))
+            {
+                self.yjs.held.entry(decoded.document).or_default().push_back((decoded.seq, frame));
+                return;
+            }
         }
         self.yjs.pending.push(frame);
     }
@@ -375,7 +415,7 @@ impl Connection {
 
     /// A `chunk` of an inbound transfer: its checks, its reassembly, its `chunk_ack`, and the whole frame at its last
     /// chunk.
-    fn yjs_chunk(&mut self, frame: &YjsFrame, now: Duration) -> Vec<ServerMessage> {
+    async fn yjs_chunk(&mut self, frame: &YjsFrame, now: Duration) -> Vec<ServerMessage> {
         let document = frame.document;
         let (header, data) = match ChunkHeader::read(&frame.payload) {
             Ok(read) => read,
@@ -428,9 +468,9 @@ impl Connection {
                     payload: Bytes::copy_from_slice(&chunk_ack_payload(header.transfer, header.index)),
                 };
                 self.yjs.pending.push(encode_frame(&ack));
-                if whole.is_some() {
+                if let Some(whole) = whole {
                     self.yjs.inbound.remove(&document);
-                    self.yjs_update(document, frame.seq);
+                    return self.yjs_update(document, frame.seq, whole, true).await;
                 }
             }
         }

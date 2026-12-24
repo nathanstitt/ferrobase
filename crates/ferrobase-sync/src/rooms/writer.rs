@@ -1,0 +1,605 @@
+//! The Yjs writer of a hub (spec 2d section 11.2 steps 5 to 7, 11.3; plan 2d-3 Task 10; ruling 13): one task that
+//! collects the closed batches of all rooms and commits them with one `Database::yjs_append` call, at most one batch of
+//! each room in a call (the oldest closed batch of the room; Task 7 fix round 6, I-1). After the commit each sender gets
+//! its `ack`, and each other connection of the room one `update` frame; nothing goes out before the commit. A refused or
+//! failed batch makes its room rebuild. Compaction runs on this task between the append calls.
+//!
+//! Server code writes through [`Rooms::server_append`] and [`Rooms::server_restore`], each in its own batch, closed at
+//! once. Both depend only on the committed state of the room (fix rounds 5 and 6): the room reloads first when the store
+//! is ahead of it (M-2), a server append checks its dependencies against the committed state vector (M-1), and a restore
+//! is built on the committed state, read from the store (I-2). The store notice of a row transaction
+//! ([`Rooms::store_notice`], ruling 14) makes the room load again from the store (ruling 31 (f)).
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
+
+use ferrobase_data::yjs::{AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, StoreError};
+use ferrobase_yjs::{
+    YDoc, apply_with_roots, check_dependencies, has_new_blocks_of, has_new_deletes_of, merge_updates_with_limits, restore_update,
+    scan_update,
+};
+use tokio::sync::{Notify, oneshot};
+
+use super::{
+    Rooms,
+    batch::{Batch, Entry, From, ServerPart, error_frame, frame_for, sync_count},
+    compact::{checkpoint, compaction_due, len_of, load_document, weight_of},
+    room::Room,
+};
+use crate::{
+    server::blocking,
+    yjs_wire::{FrameKind, ack_payload},
+};
+
+/// The options of a server append or a restore (spec 15.1).
+#[derive(Debug, Clone)]
+pub struct AppendOptions {
+    /// The document sequence that server code expects; another is [`ServerAppendError::Stale`].
+    pub expect_seq: Option<u64>,
+    /// With a label, a `before_apply` version of the committed state is written first.
+    pub version_label: Option<String>,
+    /// The `notified_seq` that the after-append trigger read (ruling 19), for a source of the server.
+    pub notify_from: Option<u64>,
+    /// True for an `apply` of server code (ruling 9 check); false for a restore of the room.
+    pub check_server_id: bool,
+    /// The origin of the batch (ruling 29): `BatchSource::Users(vec![user])` for a user's call (the store checks that
+    /// user's update rule), `BatchSource::Server { notify_from }` for full authority.
+    pub source: BatchSource,
+}
+
+/// Each refusal or failure that the store and the room can give a server append (ruling 29: each maps to one code of
+/// spec 24, which is the `cause` of a `partial_apply`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerAppendError {
+    /// The document sequence is not `expect_seq` (`stale_revision`).
+    Stale {
+        /// The document sequence.
+        seq: u64,
+    },
+    /// The document or its row is gone (`not_found`).
+    Gone,
+    /// The update is not valid on the committed state (`invalid_update`).
+    InvalidUpdate,
+    /// The document would be over `yjs.maxStateBytes` (`document_too_large`).
+    TooLarge,
+    /// The store failed, or the update was dropped in a rebuild; server code can call again (`storage`).
+    Storage,
+    /// The user of the source may not write the document (`not_allowed`).
+    NotAllowed,
+    /// The apply budget is full, the writer stopped, or a restore of the room is open (`server_busy`).
+    ServerBusy,
+    /// The app is read-only (`read_only`).
+    ReadOnly,
+    /// A hook of the transaction ran out of time (`hook_timeout`).
+    HookTimeout,
+    /// Another failure (`server_error`).
+    ServerError,
+}
+
+impl ServerAppendError {
+    /// The code of spec 24.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            ServerAppendError::Stale { .. } => "stale_revision",
+            ServerAppendError::Gone => "not_found",
+            ServerAppendError::InvalidUpdate => "invalid_update",
+            ServerAppendError::TooLarge => "document_too_large",
+            ServerAppendError::Storage => "storage",
+            ServerAppendError::NotAllowed => "not_allowed",
+            ServerAppendError::ServerBusy => "server_busy",
+            ServerAppendError::ReadOnly => "read_only",
+            ServerAppendError::HookTimeout => "hook_timeout",
+            ServerAppendError::ServerError => "server_error",
+        }
+    }
+
+    /// The error of a failed store call, by its code.
+    fn of_store(failure: &StoreError) -> ServerAppendError {
+        match failure.code() {
+            "storage" => ServerAppendError::Storage,
+            "server_busy" => ServerAppendError::ServerBusy,
+            "read_only" => ServerAppendError::ReadOnly,
+            "hook_timeout" => ServerAppendError::HookTimeout,
+            "unknown_document" => ServerAppendError::Gone,
+            code => {
+                tracing::warn!(code, "a server append failed in the store");
+                ServerAppendError::ServerError
+            }
+        }
+    }
+
+    /// The error of a refused batch.
+    fn of_refusal(refusal: AppendRefusal) -> ServerAppendError {
+        match refusal {
+            AppendRefusal::NotAllowed => ServerAppendError::NotAllowed,
+            AppendRefusal::Gone => ServerAppendError::Gone,
+            AppendRefusal::Stale { seq } => ServerAppendError::Stale { seq },
+            AppendRefusal::VersionTaken => {
+                tracing::warn!(code = "conflict", "the before_apply version of a server append has a used id");
+                ServerAppendError::ServerError
+            }
+        }
+    }
+}
+
+/// The outcome of one batch of an append call.
+enum Outcome {
+    Committed(u64),
+    Refused(AppendRefusal),
+    Failed(StoreError),
+}
+
+/// A batch that the writer took for a call: its room, and its merged update.
+struct Picked {
+    room: Arc<Room>,
+    merged: Vec<u8>,
+    append: AppendBatch,
+}
+
+/// The writer task: a round at each wake, until the rooms go.
+pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
+    loop {
+        let Some(held) = rooms.upgrade() else { return };
+        // The round takes the rooms and gives them back at its end: the wait below holds them only weakly.
+        let worked = held.writer_round().await;
+        if !worked {
+            wake.notified().await;
+        }
+    }
+}
+
+impl Rooms {
+    /// One round of the writer: the store notices first, then one append call. False when there was nothing to do.
+    async fn writer_round(self: Arc<Self>) -> bool {
+        let notices = self.take_notices();
+        let mut worked = !notices.is_empty();
+        for document in notices {
+            let Some(room) = self.room(&document) else { continue };
+            if room.opened().is_err() {
+                continue;
+            }
+            let rooms = self.clone();
+            let _ = blocking(move || {
+                let mut work = room.work();
+                rooms.rebuild(&room, &mut work);
+            })
+            .await;
+        }
+        let queued = self.take_queue();
+        let rooms = self.clone();
+        let picked = blocking(move || rooms.collect(queued)).await.unwrap_or_default();
+        if picked.is_empty() {
+            return worked;
+        }
+        worked = true;
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = self.take_held_append() {
+            gate.wait().await;
+        }
+        let appends: Vec<AppendBatch> = picked.iter().map(|picked| picked.append.clone()).collect();
+        let outcome = match self.database() {
+            Ok(database) => blocking(move || database.yjs_append(appends))
+                .await
+                .unwrap_or_else(|_| Err(StoreError::Storage("the append task failed".into()))),
+            Err(_) => Err(StoreError::Busy),
+        };
+        let mut due = Vec::new();
+        for (index, picked) in picked.into_iter().enumerate() {
+            let outcome = match &outcome {
+                Ok(appended) => match appended.get(index).map(|appended| appended.outcome) {
+                    Some(Ok(seq)) => Outcome::Committed(seq),
+                    Some(Err(refusal)) => Outcome::Refused(refusal),
+                    None => Outcome::Failed(StoreError::Storage("the store gave no outcome for a batch".into())),
+                },
+                Err(failure) => Outcome::Failed(failure.clone()),
+            };
+            let rooms = self.clone();
+            let room = picked.room.clone();
+            let compact = blocking(move || rooms.finish(&room, outcome, &picked.merged)).await.unwrap_or(false);
+            if compact {
+                due.push(picked.room);
+            }
+        }
+        for room in due {
+            self.compact(room).await;
+        }
+        worked
+    }
+
+    /// Takes the oldest closed batch of each queued room that has none in commit, with its merged update.
+    fn collect(&self, queued: Vec<Arc<Room>>) -> Vec<Picked> {
+        let limits = self.limits().read_limits.clone();
+        let mut seen = HashSet::new();
+        let mut picked = Vec::new();
+        for room in queued {
+            if !seen.insert(Arc::as_ptr(&room)) {
+                continue;
+            }
+            let mut work = room.work();
+            if work.flight.is_some() {
+                continue;
+            }
+            let Some(batch) = work.closed.pop_front() else { continue };
+            let updates: Vec<&[u8]> = batch.entries.iter().map(|entry| entry.update.as_slice()).collect();
+            let merged = match updates.as_slice() {
+                [one] => Ok(one.to_vec()),
+                many => merge_updates_with_limits(many, &limits),
+            };
+            let Ok(merged) = merged else {
+                // The updates applied to the document one by one, so their merge does not fail; if it does, the batch is
+                // answered as a failed transaction.
+                work.flight = Some(batch);
+                drop(work);
+                let _ = self.finish(&room, Outcome::Failed(StoreError::Storage("the merge of a batch failed".into())), &[]);
+                continue;
+            };
+            let append = append_of(room.document(), &batch, merged.clone());
+            work.flight = Some(batch);
+            drop(work);
+            picked.push(Picked { room, merged, append });
+        }
+        picked
+    }
+
+    /// The bookkeeping of one batch after its append call (spec 11.2 steps 6 and 7), under the work lock: a commit sends
+    /// the acks and the broadcast; a refusal or a failure answers its senders and rebuilds the room. True when the
+    /// compaction rule says that the room compacts now.
+    fn finish(&self, room: &Arc<Room>, outcome: Outcome, merged: &[u8]) -> bool {
+        let mut work = room.work();
+        let Some(batch) = work.flight.take() else { return false };
+        // The count of the room drops before any sender learns of the end of its batch: a room whose client has its ack
+        // and leaves can park at once.
+        sync_count(room, &work);
+        let document = room.document().clone();
+        let mut compact = false;
+        match outcome {
+            Outcome::Committed(seq) => {
+                work.seq = work.seq.max(seq);
+                if let Ok(scan) = scan_update(merged, &self.limits().read_limits) {
+                    for (client, _, end) in scan.groups {
+                        let clock = work.committed.entry(client).or_insert(0);
+                        *clock = (*clock).max(end);
+                    }
+                }
+                work.log_bytes = work.log_bytes.saturating_add(len_of(merged));
+                work.log_rows = work.log_rows.saturating_add(1);
+                self.send_commit(room, batch, seq, merged);
+                if std::mem::take(&mut work.flight_dropped) {
+                    self.rebuild(room, &mut work);
+                }
+                compact = compaction_due(self.limits(), work.log_bytes, work.log_rows, work.checkpoint_bytes);
+            }
+            Outcome::Refused(refusal) => {
+                tracing::debug!(code = "not_allowed", "a batch was refused");
+                // The room holds the committed state again before a sender learns of the refusal.
+                work.flight_dropped = false;
+                self.rebuild(room, &mut work);
+                for entry in batch.entries {
+                    match entry.from {
+                        From::Client { conn, counter, .. } => self.send_to(room, conn, error_frame(&document, counter, "not_allowed")),
+                        From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_refusal(refusal))),
+                    }
+                }
+            }
+            Outcome::Failed(failure) => {
+                tracing::debug!(code = failure.code(), "a batch was rolled back");
+                work.flight_dropped = false;
+                self.rebuild(room, &mut work);
+                for entry in batch.entries {
+                    match entry.from {
+                        From::Client { conn, counter, .. } => self.send_to(room, conn, error_frame(&document, counter, "storage")),
+                        From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_store(&failure))),
+                    }
+                }
+            }
+        }
+        if !work.closed.is_empty() {
+            self.queue_room(room);
+        }
+        sync_count(room, &work);
+        drop(work);
+        self.notify_changed();
+        compact
+    }
+
+    /// The frames of a committed batch: each client sender gets an `ack` for each of its updates (`seq` the client
+    /// counter, payload the document sequence), each server sender its answer, and each connection of the room that did
+    /// not send every update of the batch gets one `update` frame with the merged bytes and the document sequence.
+    fn send_commit(&self, room: &Arc<Room>, batch: Batch, seq: u64, merged: &[u8]) {
+        let document = room.document().clone();
+        let senders: Vec<Option<u64>> =
+            batch.entries.iter().map(|entry| if let From::Client { conn, .. } = entry.from { Some(conn) } else { None }).collect();
+        for entry in batch.entries {
+            match entry.from {
+                From::Client { conn, counter, .. } => {
+                    self.send_to(room, conn, frame_for(&document, FrameKind::Ack, counter, ack_payload(seq).to_vec()));
+                }
+                From::Server(reply) | From::Restore(_, reply) => answer(reply, Ok(seq)),
+            }
+        }
+        let Some(update) = frame_for(&document, FrameKind::Update, seq, merged.to_vec()) else { return };
+        let conns: Vec<_> = room.lock().conns.values().map(|member| member.conn.clone()).collect();
+        for conn in conns {
+            if senders.iter().any(|sender| *sender != Some(conn.id)) {
+                conn.send(update.clone());
+            }
+        }
+    }
+
+    /// The compaction of `room` (spec 11.3), on the writer task between append calls: a checkpoint of the committed state
+    /// from the store, and the log counters of the room start again.
+    async fn compact(self: &Arc<Self>, room: Arc<Room>) {
+        let Ok(database) = self.database() else { return };
+        let limits = self.limits().read_limits.clone();
+        let document = room.document().clone();
+        let written = blocking(move || checkpoint(&database, &document, &limits, false)).await;
+        let Ok(Ok(Some(bytes))) = written else {
+            tracing::warn!(code = "storage", "a compaction failed");
+            return;
+        };
+        let rooms = self.clone();
+        let _ = blocking(move || {
+            let mut work = room.work();
+            (work.log_bytes, work.log_rows, work.checkpoint_bytes) = (0, 0, bytes);
+            drop(work);
+            rooms.count_checkpoint();
+            rooms.notify_changed();
+        })
+        .await;
+    }
+
+    /// Starts the close of the open batch `id` of `room` at the end of its window, on the clock of the rooms.
+    pub(crate) fn close_later(&self, room: &Arc<Room>, id: u64) {
+        let at = self.now().saturating_add(self.limits().batch_window);
+        let at_ms = i64::try_from(at.as_millis()).unwrap_or(i64::MAX);
+        let wait = self.clock().sleep_until(at_ms);
+        let (rooms, room) = (self.this(), Arc::downgrade(room));
+        ferrobase_spawn::spawn(async move {
+            wait.await;
+            let (Some(rooms), Some(room)) = (rooms.upgrade(), room.upgrade()) else { return };
+            let _ = blocking(move || rooms.close_batch(&room, id)).await;
+        });
+    }
+
+    /// A server-code append (spec 15.1 `apply`): its own batch, closed at once.
+    ///
+    /// # Errors
+    /// The [`ServerAppendError`] of the first check that refuses it, or of its commit.
+    pub async fn server_append(&self, target: &DocTarget, update: Vec<u8>, options: AppendOptions) -> Result<u64, ServerAppendError> {
+        let (rooms, room, _opener) = self.room_for_server(target).await?;
+        let (reply, answered) = oneshot::channel();
+        let held = room.clone();
+        let refused = blocking(move || rooms.server_apply(&held, update, options, reply)).await.unwrap_or(Err(ServerAppendError::Storage));
+        refused?;
+        answered.await.unwrap_or(Err(ServerAppendError::Storage))
+    }
+
+    /// A restore outside a transaction (Task 7 fix round 6, I-2): the room builds `restore_update(committed, version)` on
+    /// its committed state (loaded from the store at its last seq with the room's `server_id`) and applies the
+    /// `ServerEdit` to its document with `YDoc::apply_server_edit`, in its own batch. One open server-edit batch for each
+    /// room: while one is open, a second restore is `ServerAppendError::ServerBusy` at once (no wait).
+    ///
+    /// # Errors
+    /// The [`ServerAppendError`] of the first check that refuses it, or of its commit.
+    pub async fn server_restore(
+        &self,
+        target: &DocTarget,
+        version_state: Vec<u8>,
+        options: AppendOptions,
+    ) -> Result<u64, ServerAppendError> {
+        let (rooms, room, _opener) = self.room_for_server(target).await?;
+        let (reply, answered) = oneshot::channel();
+        let held = room.clone();
+        let refused = blocking(move || rooms.server_restore_now(&held, &version_state, options, reply))
+            .await
+            .unwrap_or(Err(ServerAppendError::Storage));
+        refused?;
+        answered.await.unwrap_or(Err(ServerAppendError::Storage))
+    }
+
+    /// The notice of appends that a row transaction committed (ruling 14): the room loads its document again with
+    /// `YDoc::load*` from the store (ruling 31 (f)); it never applies the new log rows with `YDoc::apply` or
+    /// `YDoc::apply_server_edit`. It runs on the writer thread of the database, so it only queues the reloads for the
+    /// Yjs writer task.
+    pub fn store_notice(&self, appended: &[Appended]) {
+        let documents: Vec<DocumentId> =
+            appended.iter().filter(|appended| appended.outcome.is_ok()).map(|appended| appended.document.clone()).collect();
+        self.push_notices(documents);
+    }
+
+    /// Each open room loads again from the store (ruling 43): the entry point for a change of the rows of open documents
+    /// outside the Yjs writes, such as a data step of a live migration.
+    pub fn reload_all(&self) {
+        let documents = self.documents();
+        self.push_notices(documents);
+    }
+
+    /// The room of `target` for a call of server code: it opens the room when none is open (spec 11.1), and counts the
+    /// call as an opener until the guard drops.
+    async fn room_for_server(&self, target: &DocTarget) -> Result<(Arc<Rooms>, Arc<Room>, super::open::Opener<'_>), ServerAppendError> {
+        let rooms = self.this().upgrade().ok_or(ServerAppendError::ServerBusy)?;
+        let database = self.database().map_err(|_| ServerAppendError::Storage)?;
+        let lookup = {
+            let (database, target) = (database.clone(), target.clone());
+            blocking(move || database.yjs_document_of(&target)).await.map_err(|_| ServerAppendError::Storage)?
+        };
+        let document = lookup.map_err(|failure| ServerAppendError::of_store(&failure))?.ok_or(ServerAppendError::Gone)?;
+        let (room, loads) = self.enter(&document).map_err(|_| ServerAppendError::ServerBusy)?;
+        let opener = super::open::Opener::new(self, room.clone());
+        if loads {
+            self.load_room(database, &room).await;
+        } else {
+            room.wait_loaded().await;
+        }
+        if room.opened().is_err() {
+            self.drop_broken(&room);
+            return Err(ServerAppendError::Storage);
+        }
+        Ok((rooms, room, opener))
+    }
+
+    /// Loads the room again first when the store holds a later sequence than the room (M-2): a row transaction committed
+    /// and its store notice has not come yet.
+    fn reload_if_behind(&self, room: &Arc<Room>, work: &mut super::batch::Work) -> Result<(), ServerAppendError> {
+        let database = self.database().map_err(|_| ServerAppendError::Storage)?;
+        let stored = database.yjs_seq(room.document()).map_err(|failure| ServerAppendError::of_store(&failure))?;
+        if stored > work.seq {
+            self.rebuild(room, work);
+        }
+        Ok(())
+    }
+
+    /// The body of [`Rooms::server_append`], on a blocking thread: the checks, the apply and the batch.
+    fn server_apply(
+        &self,
+        room: &Arc<Room>,
+        update: Vec<u8>,
+        options: AppendOptions,
+        reply: oneshot::Sender<Result<u64, ServerAppendError>>,
+    ) -> Result<(), ServerAppendError> {
+        let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
+        let scanned = opened.doc.scan(&update).map_err(|_| ServerAppendError::InvalidUpdate)?;
+        let _weight = self.apply_budget().take(weight_of(scanned.scan())).ok_or(ServerAppendError::ServerBusy)?;
+        let mut work = room.work();
+        self.reload_if_behind(room, &mut work)?;
+        let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
+        if options.check_server_id {
+            let vector = opened.doc.state_vector().map_err(|_| ServerAppendError::Storage)?;
+            if has_new_blocks_of(&vector, scanned.scan(), opened.server_id).unwrap_or(true)
+                || has_new_deletes_of(&vector, scanned.scan(), opened.server_id).unwrap_or(true)
+            {
+                return Err(ServerAppendError::InvalidUpdate);
+            }
+        }
+        // A server append depends only on the committed state (fix round 6, M-1).
+        if check_dependencies(&update, &work.committed_vector()).is_err() {
+            return Err(ServerAppendError::InvalidUpdate);
+        }
+        let version = self.version_of(room, &options)?;
+        self.count_decode();
+        let refusal = match apply_with_roots(&opened.doc, &scanned) {
+            Err(_) => {
+                self.count_poison();
+                Some(ServerAppendError::InvalidUpdate)
+            }
+            Ok(applied) if applied.pending => Some(ServerAppendError::InvalidUpdate),
+            Ok(_) => self.over_state(&opened.doc, &mut work, scanned.scan(), len_of(&update)).then_some(ServerAppendError::TooLarge),
+        };
+        drop(scanned);
+        if let Some(refusal) = refusal {
+            self.rebuild(room, &mut work);
+            return Err(refusal);
+        }
+        let entry = Entry { update, from: From::Server(Some(reply)) };
+        self.push_server_batch(room, &mut work, entry, options, version);
+        Ok(())
+    }
+
+    /// The body of [`Rooms::server_restore`], on a blocking thread.
+    fn server_restore_now(
+        &self,
+        room: &Arc<Room>,
+        version_state: &[u8],
+        options: AppendOptions,
+        reply: oneshot::Sender<Result<u64, ServerAppendError>>,
+    ) -> Result<(), ServerAppendError> {
+        let database = self.database().map_err(|_| ServerAppendError::Storage)?;
+        let mut work = room.work();
+        if work.has_restore() {
+            return Err(ServerAppendError::ServerBusy);
+        }
+        self.reload_if_behind(room, &mut work)?;
+        let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
+        let limits = self.limits().read_limits.clone();
+        // The committed state, from the store with the room's server id (I-2); its load takes the apply weight of its
+        // parts (ruling 32).
+        let committed =
+            load_document(&database, room.document(), &limits, Some(opened.server_id)).map_err(|_| ServerAppendError::Storage)?;
+        let _weight = self.apply_budget().take(committed.weight).ok_or(ServerAppendError::ServerBusy)?;
+        let version =
+            YDoc::load_with_limits(opened.server_id, limits, Some(version_state), &[]).map_err(|_| ServerAppendError::InvalidUpdate)?;
+        let edit = restore_update(&committed.doc, &version).map_err(|_| ServerAppendError::InvalidUpdate)?;
+        let applied = opened.doc.apply_server_edit(&edit);
+        let refusal = match applied {
+            Err(_) => {
+                self.count_poison();
+                Some(ServerAppendError::InvalidUpdate)
+            }
+            Ok(()) => match opened.doc.has_pending() {
+                Ok(false) => None,
+                _ => Some(ServerAppendError::InvalidUpdate),
+            },
+        };
+        if let Some(refusal) = refusal {
+            self.rebuild(room, &mut work);
+            return Err(refusal);
+        }
+        let entry = Entry { update: edit.bytes().to_vec(), from: From::Restore(edit, Some(reply)) };
+        self.push_server_batch(room, &mut work, entry, options, None);
+        Ok(())
+    }
+
+    /// The `before_apply` version of a server append with a label: a new id, the committed state from the store.
+    fn version_of(&self, room: &Arc<Room>, options: &AppendOptions) -> Result<Option<(String, Vec<u8>, String)>, ServerAppendError> {
+        let Some(label) = options.version_label.clone() else { return Ok(None) };
+        let database = self.database().map_err(|_| ServerAppendError::Storage)?;
+        let committed =
+            load_document(&database, room.document(), &self.limits().read_limits, None).map_err(|_| ServerAppendError::Storage)?;
+        let state = committed.doc.encode_state().map_err(|_| ServerAppendError::Storage)?;
+        Ok(Some((self.new_version_id(), state, label)))
+    }
+
+    /// Puts the own batch of a server append or a restore at the end of the closed batches, and wakes the writer.
+    fn push_server_batch(
+        &self,
+        room: &Arc<Room>,
+        work: &mut super::batch::Work,
+        entry: Entry,
+        options: AppendOptions,
+        version: Option<(String, Vec<u8>, String)>,
+    ) {
+        let source = match options.source {
+            BatchSource::Server { notify_from } => BatchSource::Server { notify_from: notify_from.or(options.notify_from) },
+            other => other,
+        };
+        let id = work.new_id();
+        let bytes = entry.update.len();
+        let server = ServerPart { source, expect_seq: options.expect_seq, version };
+        work.closed.push_back(Batch { id, entries: vec![entry], bytes, server: Some(server) });
+        sync_count(room, work);
+        self.queue_room(room);
+    }
+}
+
+/// The store batch of `batch` of `document` with its merged update: a batch of clients names each distinct user.
+fn append_of(document: &DocumentId, batch: &Batch, data: Vec<u8>) -> AppendBatch {
+    match &batch.server {
+        Some(server) => AppendBatch {
+            document: document.clone(),
+            data,
+            source: server.source.clone(),
+            expect_seq: server.expect_seq,
+            version: server.version.clone(),
+        },
+        None => {
+            let mut users = Vec::new();
+            for entry in &batch.entries {
+                if let From::Client { user, .. } = &entry.from
+                    && !users.iter().any(|seen: &ferrobase_data::User| seen.id == user.id)
+                {
+                    users.push(user.clone());
+                }
+            }
+            AppendBatch { document: document.clone(), data, source: BatchSource::Users(users), expect_seq: None, version: None }
+        }
+    }
+}
+
+/// Sends the answer of a server append or a restore, when its caller still waits.
+fn answer(reply: super::batch::Reply, result: Result<u64, ServerAppendError>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(result);
+    }
+}
