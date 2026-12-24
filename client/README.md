@@ -492,7 +492,7 @@ Three options set the server code of the test server. If you do not give them, t
 - `afterHookConcurrency`: the `after` runs at one time (`FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` of the child). A whole number of 1 or more.
 - `alwaysReuseRuntimes: true`: starts the server with `--always-reuse-runtimes`, so each shared thread gives the runtime of each clean call to the next call. A fault that depends on module state then shows at once.
 
-`startServer` throws before it starts the child when a number is not valid.
+`startServer` throws before it starts the child when a number is not valid. A `FERROBASE_SERVER_CODE_*` variable of the test process also applies to the child, and an option of `startServer` wins over it.
 
 A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
 

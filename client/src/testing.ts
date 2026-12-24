@@ -170,7 +170,8 @@ interface Launched {
 
 /**
  * The child, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr; a ready
- * line with bad listeners rejects, and the child gets SIGTERM.
+ * line with bad listeners rejects, and the child gets SIGTERM. The child gets the environment of this process, with the
+ * variables of `env` over it.
  */
 function launch(binary: string, args: string[], env?: Record<string, string>): Promise<Launched> {
     const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env: env === undefined ? process.env : { ...process.env, ...env } })
@@ -296,7 +297,9 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
  * reads `X-Forwarded-For` of the test's own requests, so that `fetchFrom` can set the client address of a request.
  * `sharedIdleRuntimes` and `afterHookConcurrency` go to the child as `FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` and
  * `FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` (test-server reads them as `serve` does; left out: the defaults of
- * `serve`). `alwaysReuseRuntimes` adds `--always-reuse-runtimes`. A number that is not valid throws before the spawn.
+ * `serve`). A `FERROBASE_SERVER_CODE_*` variable of this process also applies to the child, and an option of
+ * `startServer` wins over it. `alwaysReuseRuntimes` adds `--always-reuse-runtimes`. A number that is not valid throws
+ * before the spawn.
  */
 export async function startServer(options: {
     app: string

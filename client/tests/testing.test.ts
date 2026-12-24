@@ -249,6 +249,27 @@ it('the server-code options reach the child as its env and its flag', async () =
     expect(readFileSync(out, 'utf8').trim()).toBe(`3 5 test-server --app ${app} --always-reuse-runtimes`)
 })
 
+// G105 fix round 1: an inherited FERROBASE_SERVER_CODE_* value reaches the child, and an option of startServer wins over
+// it. The variable is set on this process for the test only.
+it('an option of startServer wins over an inherited server-code variable', async () => {
+    const name = 'FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES'
+    const before = process.env[name]
+    process.env[name] = '7'
+    try {
+        const inherited = join(root, 'inherited-option.txt')
+        const plain = await startServer({ app, binary: recordingStub('inherited-server.sh', inherited) })
+        await plain.stop()
+        expect(readFileSync(inherited, 'utf8').trim()).toBe(`7  test-server --app ${app}`)
+        const given = join(root, 'given-option.txt')
+        const server = await startServer({ app, binary: recordingStub('given-server.sh', given), sharedIdleRuntimes: 3 })
+        await server.stop()
+        expect(readFileSync(given, 'utf8').trim()).toBe(`3  test-server --app ${app}`)
+    } finally {
+        if (before === undefined) delete process.env[name]
+        else process.env[name] = before
+    }
+})
+
 // Review Focus 4 of g105: a bad number is refused before the spawn (the stub writes nothing). The twin: the good values
 // above start the child.
 it('a bad server-code option is refused before the spawn', async () => {

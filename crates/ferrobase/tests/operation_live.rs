@@ -979,7 +979,11 @@ async fn a_prebuilt_server_refuses_an_operation() {
 async fn the_pool_after_an_operation_keeps_two_idle_runtimes_with_a_listen_grant() {
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&[], &[]);
-    assert_eq!(serving.live()["idleRuntimes"], 2, "the start set has no JS package with a listen grant");
+    assert_eq!(
+        serving.live()["idleRuntimes"],
+        2,
+        "the start set has no JS package with a listen grant, and its pool keeps the default of 2 idle runtimes all the same"
+    );
     fixture.op_async(&["install", &fixture.spec("listening"), "--grant", "listening:listen"]).await.done();
     let live = serving.live();
     assert_eq!((&live["number"], &live["idleRuntimes"]), (&json!(1), &json!(2)), "{live}");
