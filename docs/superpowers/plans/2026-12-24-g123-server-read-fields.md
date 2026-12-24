@@ -100,7 +100,7 @@
 
 **Interfaces:**
 - Produces:
-  - `pub enum ReadOptionError` (`#[non_exhaustive]`, `thiserror`, `Clone, PartialEq`): `UnknownField { collection: CollectionName, field: String }`, `DuplicateField { field: String }`, `VersionField`, `PathTwice { path: String }`, `MaxBytesRange { max: u64 }`, `MaxBytesWithExpand`.
+  - `pub enum ReadOptionError` (`#[non_exhaustive]`, `thiserror`, `Clone, PartialEq`): `UnknownField { collection: CollectionName, field: String }`, `DuplicateField { field: String }`, `PathTwice { path: String }`, `MaxBytesRange { max: u64 }`, `MaxBytesWithExpand`.
   - `QueryError::InvalidReadOption(ReadOptionError)` with `code() == "invalid_request"`.
   - `pub(crate) struct FieldList` (the validated names, as `BTreeSet<String>` of schema keys) and `pub(crate) fn field_list(collection: &CollectionName, definition: &Collection, names: &[String]) -> Result<FieldList, QueryError>` (R1).
   - `pub(crate) struct ReadColumns<'a>`: the selected fields in `Collection::fields` order (always with `id`), plus the set that is returned. `ReadColumns::all(&'a Collection)`; `ReadColumns::of(definition: &'a Collection, list: &FieldList, authority: &Authority, links: &[&str])` (R4 + R6); `fn names(&self) -> &[&'a str]`; `fn keeps(&self, key: &str) -> bool` (true for a listed field, `id`, `_version` and `expand`; always true for `all`); `fn strip(&self, row: &mut Row)` (`row.retain` with `keeps`).
@@ -125,10 +125,10 @@ fn select_statement_names_only_the_listed_and_needed_columns() {
 }
 
 #[test]
-fn a_field_list_refuses_an_unknown_name_a_duplicate_and_version() {
+fn a_field_list_refuses_an_unknown_name_and_a_duplicate() {
     // field_list(.., &["nope"]) == Err(InvalidReadOption(UnknownField { collection, field: "nope" }))
     // field_list(.., &["owner", "owner"]) == Err(InvalidReadOption(DuplicateField { field: "owner" }))
-    // field_list(.., &["_version"]) == Err(InvalidReadOption(VersionField))
+    // field_list(.., &["_version"]) == Ok (O5: accepted, no effect)
     // field_list(.., &["id"]) and field_list(.., &[]) are Ok; each error's code() == "invalid_request"
 }
 
@@ -181,7 +181,7 @@ fn where_and_order_by_can_use_a_field_that_is_not_listed() {
     // filter rank > 1, order rank desc, fields ["title"]: ids == [a1, b2] in that order, no row has "rank"
 }
 #[test]
-fn an_unknown_duplicate_or_version_name_is_invalid_request() { /* code() == "invalid_request" for get and find */ }
+fn an_unknown_or_duplicate_name_is_invalid_request() { /* code() == "invalid_request" for get and find */ }
 #[test]
 fn a_hidden_field_in_the_list_is_absent_as_in_a_read_with_no_list() {
     // as bob, fields ["title", "vault"]: no row has "vault" (bob is a member); as an admin user: b1 has "vault"
@@ -344,7 +344,7 @@ export type ExpandPath = string | { readonly path: string; readonly fields: read
 ```
 `get` and `find` each get two overloads; the overload with `fields` comes first (`const F extends readonly ReadField<NoInfer<A>>[]`, answer `Picked<A, F[number]>`), the plain one second (answer `Rec<A>`). `expand?: readonly ExpandPath[]`. The key `maxBytes` is added in Task 7, not here.
 
-- [ ] **Step 1: Write the failing tests.** `good.ts`: `const titles = await db.find('notes/notes', { fields: ['title'] }); const t: string = titles[0]!.title; const v: number = titles[0]!._version` and `const one = await db.get('notes/notes', id, { fields: [] }); const i: string | undefined = one?.id`. `bad-fields.ts` (refusal `['bad-fields.ts', 'TS2769', 'No overload matches this call']`): `await db.find('notes/notes', { fields: ['nope'] }) // error here`, `await db.get('notes/notes', id, { fields: ['_version'] }) // error here`. `bad-picked.ts` (refusal `['bad-picked.ts', 'TS2339', "Property 'count' does not exist on type"]`; `count` is a field of `notes/notes` in the fixture schema, so the error proves the narrowing): `const titles = await db.find('notes/notes', { fields: ['title'] }); titles[0]!.count // error here`. Check the exact message text of each with one tsc run before you write the refusal entry.
+- [ ] **Step 1: Write the failing tests.** `good.ts`: `const titles = await db.find('notes/notes', { fields: ['title'] }); const t: string = titles[0]!.title; const v: number = titles[0]!._version` and `const one = await db.get('notes/notes', id, { fields: [] }); const i: string | undefined = one?.id`. `bad-fields.ts` (refusal `['bad-fields.ts', 'TS2769', 'No overload matches this call']`): `await db.find('notes/notes', { fields: ['nope'] }) // error here`. `bad-picked.ts` (refusal `['bad-picked.ts', 'TS2339', "Property 'count' does not exist on type"]`; `count` is a field of `notes/notes` in the fixture schema, so the error proves the narrowing): `const titles = await db.find('notes/notes', { fields: ['title'] }); titles[0]!.count // error here`. Check the exact message text of each with one tsc run before you write the refusal entry.
 - [ ] **Step 2: Run red** — `pnpm --dir client exec vitest run tests/server-types.test.ts` → FAIL on `good.ts` (unknown option `fields`).
 - [ ] **Step 3: Implement** the types; README: one paragraph and one example (`fields` list, empty list, `where`/`orderBy` on other fields, expand objects, `invalid_request` rules R1/R5, hidden fields as in R4).
 - [ ] **Step 4: Run green** — the vitest file and `pnpm --dir client run typecheck`.
@@ -498,7 +498,7 @@ HTTP data API test (moved here from Task 9): `crates/ferrobase/tests/remote_reco
 - **Limits on size, time and count.** A field list has at most the collection's field count (duplicates and unknown names refused). `maxBytes` bounds the copied rows before they are copied (`select_rows_within` measures the raw columns); without `maxBytes` the bound stays `MAX_FIND_ROWS + 1` rows. The expand bounds (`ExpandLimits`) do not change. A text field with `maxBytes` bounds the stored and the transferred size of each value; the JS memory of a value is at most 2x it. The hook and call time limits still stop a long read (`hook_timeout`).
 - **Durability across restarts.** Parts A, C and D store nothing. Part B stores the limit in the compiled schema (`_packages` rows hold it, read again at each start) and in the table DDL (`CHECK`), so a restart keeps both; a migration that would leave a row above the limit rolls back as one transaction. A rollback to an older binary reads a schema with `maxBytes` on a text as an error (`only("maxBytes", "file")`), which is fail-closed; say it in the PR text.
 - **Descriptors and temp files.** No new file, descriptor or temp directory in production code. Tests use `ferrobase_testlog::private_tempdir()`; the 100 MiB rows of the proof test live in that directory and go with it.
-- **Fail-closed defaults.** An unknown or duplicate field, `_version`, a path given twice with a list, a bad `maxBytes`, and `maxBytes` with `expand` are refused, never ignored. An accessor or a prototype property named `fields` or `maxBytes` is not an option (`ownOption`). A path of `expand_fields` that the plan does not hold is `Internal`, not a silent full read. A text with no `maxBytes` keeps today's behavior; a schema value that is not an integer 1..2^53-1 refuses the schema at load. When a field read rule cannot be judged (a rule column missing), the field is hidden (`Expr::eval` reads null), so R4 reads the rule columns to keep the answer equal, never wider.
+- **Fail-closed defaults.** An unknown or duplicate field, a path given twice with a list, a bad `maxBytes`, and `maxBytes` with `expand` are refused, never ignored. An accessor or a prototype property named `fields` or `maxBytes` is not an option (`ownOption`). A path of `expand_fields` that the plan does not hold is `Internal`, not a silent full read. A text with no `maxBytes` keeps today's behavior; a schema value that is not an integer 1..2^53-1 refuses the schema at load. When a field read rule cannot be judged (a rule column missing), the field is hidden (`Expr::eval` reads null), so R4 reads the rule columns to keep the answer equal, never wider.
 
 ## Fact-check 2026-12-24
 
