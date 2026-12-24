@@ -194,6 +194,7 @@ The questions as asked (Q1-Q6 in the controller's report):
 - Test: `crates/ferrobase/tests/after_durable.rs` (module of the `integration` binary) gets `five_hundred_user_creates_under_a_held_runner_all_run` (the auth path is a system write, `ferrobase-auth/src/ops.rs:751-753`: answer 1) (hold the runner and the places, create 500 users through the auth path, release; all 500 hook effects are there, no `after_hook_dropped`, no `timeout`), and a client type test if the client has one for the hook context.
 
 - [ ] Step 1: Red test above; run it — FAIL only if a gap remains (it must pass with Tasks 1-5; if it passes at once, note it in the ledger as a guard test).
+- [ ] Step 2 (also, controller 2026-12-23): the README after-hooks section says "A waiting run runs with the values that the current build captures, so a handler reads what it needs from the record and the context, not from captured values", and "Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load."
 - [ ] Step 2: Write the docs with the README rule text of the report (below), in ASD-STE100.
 - [ ] Step 3: `buri-run … -- sh -c 'cd client && pnpm install --frozen-lockfile && pnpm exec tsc --noEmit -p .'` — PASS.
 - [ ] Step 4: Commit `docs: durable after hooks and the CPU call limit`.
