@@ -212,6 +212,12 @@ impl PoolSettings {
         self.shared_thread_memory_bytes.checked_div(self.shared_call_memory_bytes).unwrap_or(0)
     }
 
+    /// The idle runtimes that each shared thread keeps: every place with `always_reuse_runtimes`, else `idle_runtimes`.
+    #[must_use]
+    pub fn kept_runtimes(&self) -> usize {
+        if self.always_reuse_runtimes { self.places_of_a_thread() } else { self.idle_runtimes }
+    }
+
     /// The settings that cannot work, as the text of `PoolError::Settings`.
     fn refusal(&self) -> Option<String> {
         if self.write_runtimes == 0 {
@@ -606,7 +612,7 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
             calls: settings.places_of_a_thread(),
             call_memory_bytes: settings.shared_call_memory_bytes,
             turn_limit: settings.turn_limit,
-            idle_runtimes: if settings.always_reuse_runtimes { settings.places_of_a_thread() } else { settings.idle_runtimes },
+            idle_runtimes: settings.kept_runtimes(),
         },
     }
 }
@@ -842,7 +848,12 @@ impl Pool {
         if let Some(refusal) = settings.refusal() {
             return Err(PoolError::Settings(refusal));
         }
-        if settings.always_reuse_runtimes {
+        // A seed run starts a pool of its own with the same settings (`seed` is set only there).
+        if settings.always_reuse_runtimes && settings.seed.is_some() {
+            tracing::info!(
+                "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting; seed pool)"
+            );
+        } else if settings.always_reuse_runtimes {
             tracing::info!(
                 "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting)"
             );
@@ -1043,11 +1054,11 @@ impl Pool {
         self.shared.swaps.subscribe()
     }
 
-    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::idle_runtimes`).
+    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::kept_runtimes`).
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn idle_runtimes_for_tests(&self) -> usize {
-        self.settings.idle_runtimes
+        self.settings.kept_runtimes()
     }
 
     /// The number of the current generation (0 at the start) and its build id.

@@ -504,6 +504,18 @@ fn with_always_reuse_every_clean_runtime_is_kept() {
     assert_eq!(second_round_with(true), ["2", "2"], "each call of round 2 runs in a kept runtime of round 1");
 }
 
+/// G105 (e). The idle runtimes that the pool reports (`idle_runtimes_for_tests`, which `idleRuntimes` of the live state
+/// of the binary reads) are those that each thread keeps: every place with `always_reuse_runtimes`, else
+/// `idle_runtimes`.
+#[test]
+fn the_reported_idle_runtimes_are_those_that_a_thread_keeps() {
+    for (always_reuse_runtimes, kept) in [(false, 1), (true, 4)] {
+        let settings = PoolSettings { idle_runtimes: 1, always_reuse_runtimes, ..shared_settings(1, 4) };
+        let (pool, _timer) = support::pool_timed(COUNT, settings);
+        assert_eq!(pool.idle_runtimes_for_tests(), kept, "always_reuse_runtimes: {always_reuse_runtimes}");
+    }
+}
+
 /// The twin: with no flag, the thread keeps 1 runtime of round 1, so one call of round 2 gets a new runtime.
 #[test]
 fn without_always_reuse_only_the_idle_runtimes_are_kept() {
