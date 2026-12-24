@@ -30,7 +30,7 @@ use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
 use crate::runtime::{
-    Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives,
+    Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
 };
 use crate::seed_clock::{SEED_CLOCK_MODULE, SEED_CLOCK_TEXT};
@@ -952,6 +952,11 @@ impl Engine {
                 self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
             }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
+            Message::Prepare { reply } => {
+                let ready = self.prepare_write().await;
+                reply(ready);
+                Flow::Go
+            }
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
                 let answer = match &self.write {
@@ -1077,10 +1082,17 @@ impl Engine {
 
     async fn start_write(&mut self, begun: Begun) -> Flow {
         let id = begun.id;
+        // The slot takes no new session until the runtime settles again (`finish_one`). A nested call finds it busy
+        // already; the store is the same.
+        self.control.settle(Settle::Busy);
         self.control.send(id, CallEvent::Started);
+        // The take of a slot loads a runtime whose last load failed (`prepare_write`), so this load is a fallback only.
         if self.write.is_none()
             && let Err(end) = self.reload_write().await
         {
+            if self.calls.is_empty() {
+                self.control.settle(Settle::LoadFailed);
+            }
             self.control.end(id, end);
             return Flow::Go;
         }
@@ -1533,17 +1545,45 @@ impl Engine {
                 {
                     self.recreate(reason, calls).await;
                 }
+                // A runtime that stays loaded settles before the end goes out: the next session finds its slot ready.
+                if self.calls.is_empty() && self.write.is_some() {
+                    self.control.settle(Settle::Ready);
+                }
             }
         }
         if let Some(cpu) = used {
             self.control.send(id, CallEvent::Used { cpu });
         }
+        // The end goes out before the new load: the caller does not wait for it, and the load is not in its CPU time
+        // (ruling 12).
         self.control.end(id, end);
-        if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() && !self.control.stopping() {
-            // The next call finds the runtime ready; a load that fails is tried again at the next call.
-            let _ = self.reload_write().await;
+        if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() {
+            // The slot takes no new session until this load ends; a load that fails is tried again by the take of the
+            // slot (`prepare_write`), before the writer.
+            if !self.control.stopping() {
+                let _ = self.reload_write().await;
+            }
+            self.control.settle(if self.write.is_some() { Settle::Ready } else { Settle::LoadFailed });
         }
         Flow::Go
+    }
+
+    /// Loads the write runtime again for the take of a slot whose last load failed (`Settle::LoadFailed`): the session
+    /// gets its lease after the load, so the load is not in the writer and not in a hook limit. True when the runtime
+    /// is ready.
+    async fn prepare_write(&mut self) -> bool {
+        if self.start.kind != RuntimeKind::Write || !self.calls.is_empty() {
+            return false;
+        }
+        // The slot is not settled while the load runs: a take that stops its wait (past the wait for a load) frees a
+        // slot that no other session takes before the load ends.
+        self.control.settle(Settle::Busy);
+        if self.write.is_none() {
+            let _ = self.reload_write().await;
+        }
+        let ready = self.write.is_some();
+        self.control.settle(if ready { Settle::Ready } else { Settle::LoadFailed });
+        ready
     }
 
     /// Throws the write runtime away (through the rule of the drop) and counts it. The new load comes after the end of

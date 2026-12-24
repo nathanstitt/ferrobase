@@ -1464,6 +1464,7 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_
         .map(|package| ClientDirs {
             package: package.name.clone(),
             routes: package.routes.clone(),
+            public_routes: package.public_routes.clone(),
             help: package.help.clone(),
             components: package
                 .settings
@@ -3659,6 +3660,7 @@ mod client_dirs_tests {
             companion: None,
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
             help: None,

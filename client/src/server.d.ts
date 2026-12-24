@@ -638,7 +638,7 @@ declare module 'ferrobase:server' {
     export interface AuthContext {
         /**
          * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
-         * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
+         * manager view (the own events, and those of each user who is not a superuser, of any role, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
          * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`

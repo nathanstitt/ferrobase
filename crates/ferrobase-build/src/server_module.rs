@@ -2377,6 +2377,7 @@ mod tests {
             companion: companion.map(String::from),
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,

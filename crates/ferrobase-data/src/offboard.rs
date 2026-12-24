@@ -483,8 +483,9 @@ fn run_rust(w: &mut Writing<'_, '_>, origin: &Origin, input: &OffboardInput, ste
 }
 
 /// Runs the JS offboard hook `index` of `package` in `phase`, under the transaction limit for hooks (CPU) and the wall
-/// limit for hooks, and gives its counts. Its writes run their guards and `before` hooks; the delete runs no
-/// `beforeCommit` hook and no `after` hook.
+/// limit for hooks, and gives its counts. Its writes run their guards and `before` hooks. The delete runs no
+/// `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in caller of R44, and null for
+/// the CLI, a seed, `auth.admin.remove` and a self-delete.
 fn run_js(
     w: &mut Writing<'_, '_>,
     origin: &Origin,

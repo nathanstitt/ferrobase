@@ -1,0 +1,7 @@
+{
+    "name": "fixture-mounts",
+    "private": true,
+    "version": "0.0.0",
+    "type": "module",
+    "ferrobase": { "packageRoutes": { "dir": "a/(app)", "publicDir": "p" } }
+}
