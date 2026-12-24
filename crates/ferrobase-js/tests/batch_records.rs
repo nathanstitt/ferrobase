@@ -208,6 +208,18 @@ jobs.define('parse-message', async ({ payload }) => {
         return [e.code, e.seq, e.message]
     }
 })
+// The create at order 0 has the values of the payload: a run again with other values diverges there. The update
+// after it is answered with `diverged: true`.
+jobs.define('diverge', async ({ payload }) => {
+    await db.create('notes/notes', { title: payload.first })
+    if (payload.fail) throw new Error('again')
+    try {
+        await db.update('notes/notes', payload.id, { data: { a: 1 } })
+        return ['sent']
+    } catch (e) {
+        return [e.code, e.seq]
+    }
+})
 // A record with text that is not ASCII reads back equal (the reply escapes it as \\uXXXX).
 jobs.define('non-ascii', async ({ payload }) => {
     const made = await db.create('notes/notes', { title: payload.text, data: { text: payload.text } })
@@ -706,7 +718,8 @@ fn assert_not_sent(server: &Server, id: &str) -> String {
 }
 
 /// Ruling R31: the reply is ASCII only, so one character above U+00FF does not double the JS string of a reply just
-/// under the guard (about 7 MiB in a call of 16 MiB): the guard measures the real length and the error is caught.
+/// under the guard (about 7 MiB in a call of 16 MiB). The text is sent; its parse runs out of memory in
+/// `parseWritten`, and the job catches the error.
 #[test]
 fn a_reply_just_under_the_guard_with_one_wide_char_is_not_sent() {
     let server = server();
@@ -717,6 +730,7 @@ fn a_reply_just_under_the_guard_with_one_wide_char_is_not_sent() {
 }
 
 /// Ruling R31: one Latin-1 character in a reply of about 7.5 MiB makes no copy of the text when the native reads it.
+/// As above, the text is sent and the parse path gives the error.
 #[test]
 fn a_reply_just_under_the_guard_with_one_latin1_char_is_not_sent() {
     let server = server();
@@ -724,6 +738,36 @@ fn a_reply_just_under_the_guard_with_one_latin1_char_is_not_sent() {
     server.seed(std::slice::from_ref(&id), None);
     server.set_title(&id, format!("{}é", "t".repeat(7 * 1024 * 1024 + 512 * 1024)));
     assert_not_sent(&server, &id);
+}
+
+/// Ruling R31: the guard measures the escaped text. A title of 7 MiB of ASCII and 200 Ki characters `€` is 7.6 MiB of
+/// UTF-8, under half the call memory; escaped, each `€` is 6 bytes, and the text is 8.2 MiB, over it. The guard
+/// answers `written_not_sent` (`assert_not_sent` checks the seq and that the job goes on).
+#[test]
+fn a_reply_over_the_guard_only_when_escaped_is_not_sent() {
+    let server = server();
+    let id = test_id("escaped");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, format!("{}{}", "t".repeat(7 * 1024 * 1024), "€".repeat(200 * 1024)));
+    assert_not_sent(&server, &id);
+}
+
+/// Ruling R43: after a run again diverges, each answer carries `diverged: true`, and the write reply is still ASCII
+/// only. A reply of about 7 MiB of ASCII and one `€` is sent; its parse runs out of memory in `parseWritten`, and the
+/// job catches `written_not_sent` with the seq of the update.
+#[test]
+fn a_diverged_run_catches_written_not_sent_for_a_wide_char_reply() {
+    let server = server();
+    let id = test_id("wide");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, format!("{}€", "t".repeat(7 * 1024 * 1024)));
+    let first = server.run("diverge", &json!({ "id": id, "first": "one", "fail": true }));
+    assert!(matches!(&first, Err(CallError::Thrown { message, .. }) if message == "again"), "{first:?}");
+    // The create at order 0 has other values in this run: the run diverges there.
+    let answer = json_of(server.run("diverge", &json!({ "id": id, "first": "two", "fail": false })));
+    assert_eq!(answer, json!(["written_not_sent", server.db.seq().unwrap()]), "the seq of the update, the last commit");
+    let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().expect("the row");
+    assert_eq!(record.get("_version"), Some(&Value::Int(2)), "the update is stored");
 }
 
 /// The ASCII escape of the reply loses nothing: text with é, € and an emoji reads back equal, in a text field and in a

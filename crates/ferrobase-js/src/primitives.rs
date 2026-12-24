@@ -1504,6 +1504,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         },
         Err(refusal) => Err(refusal),
     };
+    let diverged = || outside.job.as_ref().is_some_and(JobRun::has_diverged);
     let text = match ruled {
         Ok(parsed) => match serve_parsed((scope, reads), outside, parsed).await {
             Answer::Reply(reply) => {
@@ -1514,19 +1515,24 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
                 }
                 reply_text(&reply)
             }
-            Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
+            // The stored result of a callback is the text of the app's value: in ASCII only, as a write reply.
+            Answer::Replayed(result) => ascii_json(&json!({ "replayed": result }))
+                .unwrap_or_else(|cause| error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}")))),
             Answer::Text(text) => text,
-            Answer::Written(written) => written_text(&written, outside.memory_bytes),
+            // A write reply says `diverged` itself, in its one serialization.
+            Answer::Written(written) => return written_text(&written, diverged(), outside.memory_bytes),
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
-    if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
+    if !diverged() {
         return text;
     }
+    // Each other answer gets the key here; it is written again in ASCII only, so that no answer of a diverged run
+    // brings back raw UTF-8 (ruling R43).
     match serde_json::from_str::<Map<String, Value>>(&text) {
         Ok(mut answer) => {
             answer.insert("diverged".to_string(), Value::Bool(true));
-            Value::Object(answer).to_string()
+            ascii_json(&answer).unwrap_or(text)
         }
         Err(_) => text,
     }
@@ -2263,28 +2269,45 @@ pub(crate) const WRITTEN_NOT_SENT_MESSAGE: &str =
 /// which takes a parse that runs out of memory. An ASCII text is an 8-bit JS string of its own length, and the native
 /// reads it with no copy; so a text longer than half the call memory cannot parse in the call (its JS string and its
 /// parse each take about its length or more). It is not sent: the answer is the error `written_not_sent` with the seq
-/// and no rows (ruling R17).
-fn written_text(written: &Written, memory_bytes: usize) -> String {
+/// and no rows (ruling R17). After a divergence of the job run the text has `"diverged":true` (`serve_outside`): it is
+/// written here, in the one serialization that the guard measures (ruling R43).
+fn written_text(written: &Written, diverged: bool, memory_bytes: usize) -> String {
     #[derive(serde::Serialize)]
     struct Reply<'a> {
         seq: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        diverged: bool,
         written: &'a [Row],
     }
-    let mut text = Vec::new();
-    let reply = Reply { seq: written.seq, written: &written.records };
-    let made = serde::Serialize::serialize(&reply, &mut serde_json::Serializer::with_formatter(&mut text, AsciiOnly));
-    match made.map_err(|cause| cause.to_string()).and_then(|()| String::from_utf8(text).map_err(|cause| cause.to_string())) {
+    match ascii_json(&Reply { seq: written.seq, diverged, written: &written.records }) {
         Ok(text) if text.len() <= memory_bytes / 2 => text,
-        Ok(_) => json!({ "error": {
-            "code": WRITTEN_NOT_SENT,
-            "message": WRITTEN_NOT_SENT_MESSAGE,
-            "field": null,
-            "reason": null,
-            "seq": written.seq,
-        } })
-        .to_string(),
+        Ok(_) => {
+            let mut answer = json!({ "error": {
+                "code": WRITTEN_NOT_SENT,
+                "message": WRITTEN_NOT_SENT_MESSAGE,
+                "field": null,
+                "reason": null,
+                "seq": written.seq,
+            } });
+            if diverged {
+                answer["diverged"] = Value::Bool(true);
+            }
+            answer.to_string()
+        }
         Err(cause) => error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
     }
+}
+
+/// The JSON text of `value` in ASCII only (`AsciiOnly`): the form of each answer text of `serve_outside` that can hold
+/// the text of a row (ruling R43).
+///
+/// # Errors
+///
+/// The text of the serialization error of `value`.
+fn ascii_json(value: &impl serde::Serialize) -> Result<String, String> {
+    let mut text = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(&mut text, AsciiOnly)).map_err(|cause| cause.to_string())?;
+    String::from_utf8(text).map_err(|cause| cause.to_string())
 }
 
 /// A compact JSON formatter that writes each character above U+007F as `\uXXXX` (a surrogate pair above U+FFFF).
@@ -2400,18 +2423,32 @@ mod tests {
     use super::*;
 
     /// Ruling R31: the write reply is ASCII only, each wide character as `\uXXXX` (a pair above U+FFFF), in a text
-    /// value, in a json value and in a key; a parse gives the same rows.
+    /// value, in a json value and in a key; a parse gives the same rows. After a divergence (ruling R43) the same text
+    /// has `diverged`, and the guard text has it too.
     #[test]
     fn the_write_reply_is_ascii_and_parses_to_the_same_rows() {
         let text = "é € 😀 \" \\ \n";
         let mut record = Row::new();
         record.insert("title".to_string(), RowValue::Text(text.to_string()));
         record.insert("data".to_string(), RowValue::Json(json!({ "ünï": text })));
-        let reply = written_text(&Written { seq: 7, records: vec![record] }, usize::MAX);
-        assert!(reply.is_ascii(), "{reply}");
-        assert!(reply.contains(r"\u00e9 \u20ac \ud83d\ude00"), "{reply}");
-        let parsed: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(parsed, json!({ "seq": 7, "written": [{ "title": text, "data": { "ünï": text } }] }));
+        let written = Written { seq: 7, records: vec![record] };
+        let rows = json!([{ "title": text, "data": { "ünï": text } }]);
+        for diverged in [false, true] {
+            let reply = written_text(&written, diverged, usize::MAX);
+            assert!(reply.is_ascii(), "{reply}");
+            assert!(reply.contains(r"\u00e9 \u20ac \ud83d\ude00"), "{reply}");
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            let mut expected = json!({ "seq": 7, "written": rows });
+            if diverged {
+                expected["diverged"] = Value::Bool(true);
+            }
+            assert_eq!(parsed, expected);
+        }
+        let guarded: Value = serde_json::from_str(&written_text(&written, true, 0)).unwrap();
+        assert_eq!(
+            (&guarded["error"]["code"], &guarded["error"]["seq"], &guarded["diverged"]),
+            (&json!(WRITTEN_NOT_SENT), &json!(7), &json!(true))
+        );
     }
 
     /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
