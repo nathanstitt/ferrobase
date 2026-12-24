@@ -289,6 +289,29 @@ it('a bad server-code option is refused before the spawn', async () => {
     }
 })
 
+// Review Minor 5 of g105: a number above the bound of the binary (`MAX_IDLE_RUNTIMES` 1024, `MAX_AFTER_HOOK_CONCURRENCY`
+// 1,000,000 in `crates/ferrobase/src/server_code_settings.rs`) is refused before the spawn too. The error names the
+// option, the value and the bounds. The twin: the largest values start the child.
+it('a server-code option above its bound is refused before the spawn', async () => {
+    const cases = [
+        { given: { sharedIdleRuntimes: 1025 }, error: 'startServer: sharedIdleRuntimes must be a whole number from 0 to 1024, not 1025' },
+        {
+            given: { afterHookConcurrency: 1_000_001 },
+            error: 'startServer: afterHookConcurrency must be a whole number from 1 to 1000000, not 1000001',
+        },
+    ]
+    for (const [index, { given, error }] of cases.entries()) {
+        const out = join(root, `above-bound-${index}.txt`)
+        const binary = recordingStub(`above-bound-${index}.sh`, out)
+        await expect(startServer({ app, binary, ...given }), JSON.stringify(given)).rejects.toThrow(error)
+        expect(readdirSync(root), JSON.stringify(given)).not.toContain(`above-bound-${index}.txt`)
+    }
+    const out = join(root, 'at-bound.txt')
+    const server = await startServer({ app, binary: recordingStub('at-bound.sh', out), sharedIdleRuntimes: 1024, afterHookConcurrency: 1_000_000 })
+    await server.stop()
+    expect(readFileSync(out, 'utf8').trim()).toBe(`1024 1000000 test-server --app ${app}`)
+})
+
 it('signIn gives a fetch that reaches a private route as that user', async () => {
     const server = await start()
     expect((await server.fetch('/api/notes/whoami')).status).toBe(401)

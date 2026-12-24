@@ -258,21 +258,31 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
 }
 
 /** `value` when it is a whole number of `least` or more; else an `Error` that names the option `name`. */
-function wholeNumber(name: string, value: number, least: number): string {
-    if (!Number.isSafeInteger(value) || value < least) {
-        throw new Error(`startServer: ${name} must be a whole number of ${least} or more`)
+function wholeNumber(name: string, value: number, least: number, most: number): string {
+    if (!Number.isSafeInteger(value) || value < least || value > most) {
+        throw new Error(`startServer: ${name} must be a whole number from ${least} to ${most}, not ${value}`)
     }
     return String(value)
 }
+
+/** The largest `--shared-idle-runtimes` of the binary (`MAX_IDLE_RUNTIMES` of `crates/ferrobase/src/server_code_settings.rs`). */
+const MAX_IDLE_RUNTIMES = 1024
+/** The largest `--after-hook-concurrency` of the binary (`MAX_AFTER_HOOK_CONCURRENCY` of the same file). */
+const MAX_AFTER_HOOK_CONCURRENCY = 1_000_000
 
 /** The env of the child for the server-code options of `startServer`. */
 function serverCodeEnv(options: { sharedIdleRuntimes?: number; afterHookConcurrency?: number }): Record<string, string> {
     const env: Record<string, string> = {}
     if (options.sharedIdleRuntimes !== undefined) {
-        env.FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES = wholeNumber('sharedIdleRuntimes', options.sharedIdleRuntimes, 0)
+        env.FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES = wholeNumber('sharedIdleRuntimes', options.sharedIdleRuntimes, 0, MAX_IDLE_RUNTIMES)
     }
     if (options.afterHookConcurrency !== undefined) {
-        env.FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY = wholeNumber('afterHookConcurrency', options.afterHookConcurrency, 1)
+        env.FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY = wholeNumber(
+            'afterHookConcurrency',
+            options.afterHookConcurrency,
+            1,
+            MAX_AFTER_HOOK_CONCURRENCY
+        )
     }
     return env
 }
@@ -298,8 +308,9 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
  * `sharedIdleRuntimes` and `afterHookConcurrency` go to the child as `FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` and
  * `FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` (test-server reads them as `serve` does; left out: the defaults of
  * `serve`). A `FERROBASE_SERVER_CODE_*` variable of this process also applies to the child, and an option of
- * `startServer` wins over it. `alwaysReuseRuntimes` adds `--always-reuse-runtimes`. A number that is not valid throws
- * before the spawn.
+ * `startServer` wins over it. `alwaysReuseRuntimes` adds `--always-reuse-runtimes`. A number that is not valid (not
+ * whole, or outside the bounds of the binary: 0 to 1024 idle runtimes, 1 to 1,000,000 `after` runs) throws before the
+ * spawn, with an error that names the option, the bounds and the value.
  */
 export async function startServer(options: {
     app: string
