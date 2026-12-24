@@ -104,6 +104,7 @@ fn bundle(notes: &str, crm: &str, grants: PackageGrants) -> Bundle {
         access: access(),
         grants,
         build_id: "capabilities".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
         route_memory: Default::default(),
     }
@@ -376,15 +377,19 @@ fn a_single_bundle_has_the_app_grant() {
     assert_eq!(Bundle::empty().grants, PackageGrants::default());
 }
 
-/// CS6 (ruling 35). The bundle of a stored step has no grant, and its `ctx.sql` still runs (the twin).
+/// CS6 (ruling 35). The bundle of a stored step has no grant, and its `ctx.sql` still runs (the twin). Plan G85: it has
+/// the build identity of the pool's bundle, so its `build` is the one of the server that runs it.
 #[test]
 fn a_stored_step_bundle_has_no_grant() {
-    let pool = Pool::start_with_timer(bundle("", "", grants(true)), Arc::new(schema()), settings(), TestTimer::held()).unwrap();
+    let mut running = bundle("", "", grants(true));
+    running.build.app.commit = Some("4444444444444444444444444444444444444444".to_string());
+    let pool = Pool::start_with_timer(running.clone(), Arc::new(schema()), settings(), TestTimer::held()).unwrap();
     let module = "import { __registerMigrationStep } from 'ferrobase:server/crm'
 __registerMigrationStep('crm/0002_step', async () => {}, async ({ sql }) => { await sql`UPDATE crm_items SET title = 'down'` })
 ";
     let stored = pool.stored_step_bundle_for_tests(&name("crm"), module);
     assert_eq!(stored.grants, PackageGrants::default());
+    assert_eq!(stored.build, running.build);
     let conn = items_table();
     pool.run_stored_step(&conn, &name("crm"), "crm/0002_step", module, Duration::from_secs(3600)).unwrap();
     assert_eq!(item_titles(&conn), ["down"]);

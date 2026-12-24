@@ -3,6 +3,10 @@
 // `@ferrobase/client/packages`.
 
 declare module 'ferrobase:packages' {
+    import type { BuildIdentity } from '@ferrobase/client/build-identity'
+    export type { BuildIdentity }
+    /** The build identity: the same value as `build` of `build.json`. Frozen. */
+    export const build: BuildIdentity
     /** An app widens this to give the type of a settings component: `interface ClientTypes { settingsComponent: ComponentType }`. */
     export interface ClientTypes {}
     type SettingsComponent = ClientTypes extends { settingsComponent: infer C } ? C : unknown

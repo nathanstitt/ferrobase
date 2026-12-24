@@ -2763,6 +2763,13 @@ impl DevSession {
         if imports_changed {
             self.watch.set_package_imports(package_imports);
         }
+        // A new build identity (a new commit or package version at this load, ruling 13 of plan G85) is a Routes batch
+        // too: `ferrobase:packages` holds it, and the full build reads it from the watch.
+        let build_identity = new.app.build_identity();
+        if build_identity != self.watch.build_identity() {
+            self.watch.set_build_identity(build_identity);
+            self.client_moved = true;
+        }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
             // Steps 2 and 3 are skipped when no backend runs.

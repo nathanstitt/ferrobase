@@ -185,6 +185,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         // Raw SQL needs its grant: the guard test proves the auth guard refuses it even then.
         grants: ferrobase_data::PackageGrants::app_code(entries.iter().map(|(package, _)| name(package))),
         build_id: "offboard".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
         route_memory: Default::default(),
     }

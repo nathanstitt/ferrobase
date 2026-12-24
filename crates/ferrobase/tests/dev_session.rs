@@ -1730,6 +1730,29 @@ async fn a_changed_nav_reaches_the_packages_module_in_one_batch() {
     h.stop().await;
 }
 
+/// A shell page that reads `build` of `ferrobase:packages` as well as the packages.
+const BUILD_PAGE: &str = "import { build, packages } from 'ferrobase:packages'\nexport default function Packages() {\n    return [build.app.commit, packages.map((p) => [p.name, p.settings.map((s) => s.load()), p.help.map((h) => h.load())])]\n}\n";
+
+/// Plan G85, ruling 13: a load of the app that reads a new commit (here a new HEAD, and the same manifest written again
+/// to start the load) is a Routes batch, and the new identity reaches `ferrobase:packages`.
+#[tokio::test]
+async fn a_new_commit_at_a_load_reaches_the_packages_module() {
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+    let old_ref = format!("{OLD}\n");
+    let mut added = client_added();
+    added.extend([("app/packages.tsx", BUILD_PAGE), (".git/HEAD", "ref: refs/heads/main\n"), (".git/refs/heads/main", old_ref.as_str())]);
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let before = packages_text(&mut h).await;
+    assert!(before.contains(OLD) && !before.contains(NEW), "{before}");
+    std::fs::write(h.path(".git/refs/heads/main"), format!("{NEW}\n")).unwrap();
+    h.send_one(h.write("packages/shelf/manifest.ts", NOTES_MANIFEST));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let after = packages_text(&mut h).await;
+    assert!(after.contains(NEW) && !after.contains(OLD), "{after}");
+    h.stop().await;
+}
+
 /// D4: an edit of a help topic is a Routes batch, and the new body is in the help chunk. A new image that the topic links
 /// is in the next build as an asset.
 #[tokio::test]

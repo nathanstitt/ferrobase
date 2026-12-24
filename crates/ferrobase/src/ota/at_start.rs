@@ -211,6 +211,8 @@ pub struct NativeBuildInputs<'a> {
     pub client_packages: &'a ferrobase_build::ClientPackages,
     /// The map of the imports between packages by npm name (plan package-imports).
     pub package_imports: &'a ferrobase_build::PackageImports,
+    /// The build identity of the load of the app (plan G85): each bundle holds it in `ferrobase:packages`.
+    pub build_identity: &'a ferrobase_data::BuildIdentity,
     /// The schema version of the set that the bundles are for: each bundle defines it for its client.
     pub schema_version: &'a str,
 }
@@ -268,7 +270,8 @@ pub async fn build_native_for(
             watch: CompileWatch::default()
                 .with_server_entries(inputs.server_entries.clone())
                 .with_client_packages(inputs.client_packages.clone())
-                .with_package_imports(inputs.package_imports.clone()),
+                .with_package_imports(inputs.package_imports.clone())
+                .with_build_identity(inputs.build_identity.clone()),
             known_bytecode,
             schema_version: Some(inputs.schema_version.to_string()),
         };
