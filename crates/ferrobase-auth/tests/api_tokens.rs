@@ -328,7 +328,7 @@ async fn api_token_limits() {
     let routes: Vec<_> = ROUTES
         .iter()
         .filter(|route| {
-            matches!(route.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
+            matches!(route.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::EventReader | RouteAuth::Superuser)
                 || ["R4", "R25", "R26"].contains(&route.id)
         })
         .collect();

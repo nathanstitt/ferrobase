@@ -1416,5 +1416,47 @@ async fn a_group_role_reads_its_operator_events_over_r48() {
     assert_eq!(kinds.json()["events"].as_array().map(Vec::len), Some(1), "a filter shows no row of restore");
     let owner_token = auth.sign_in(&owner).await.access_token;
     let refused = auth.http().with_bearer(&owner_token).get("/api/auth/admin/events").await;
-    assert_eq!((refused.status, refused.json()["error"]["code"].as_str()), (403, Some("forbidden")), "{refused:?}");
+    let body = refused.json();
+    assert_eq!((refused.status, body["error"]["code"].as_str()), (403, Some("forbidden")), "{refused:?}");
+    let keys = key_set(&body);
+    assert_eq!(keys, BTreeSet::from(["error".to_string()]), "the body holds no events and no next: {body}");
+}
+
+/// A manager role with no operator group reads the manager view as before the operator view: no operator row, also of
+/// its own family or of a user in its view. The settings are TinyCld's, which give no role a group.
+#[tokio::test]
+async fn a_manager_with_no_group_reads_no_operator_event() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let manager = auth.make_user("admin").await;
+    let member = auth.make_user("member").await;
+    let as_member = user_actor(&member, false, "member", false);
+    let operator_ids = write_operator(
+        &auth,
+        vec![
+            ("operator.grant.created", user_actor(&root, true, "owner", false), "backups"),
+            ("operator.grant.created", as_member.clone(), "settings:mail"),
+            ("operator.grant.revoked", as_member, "settings:mail"),
+            ("operator.grant.used", CLI, "mfa"),
+        ],
+    )
+    .await;
+    let sign_in = write_rows(&auth, vec![Row::new("sign_in", Some(&member.id), 1_000)]).await[0];
+    let reader = reader_of(&auth, &manager).await.expect("a manager");
+    let EventReader::Manager(of_manager) = &reader else { panic!("a manager reader: {reader:?}") };
+    assert!(of_manager.manager() && !of_manager.groups().holds_any(), "a manager with no group: {of_manager:?}");
+    let full = read_all(&auth, &EventReader::Superuser, &EventQuery::default());
+    let manager_view: BTreeSet<i64> = full
+        .iter()
+        .filter(|event| listed(&event.event).is_some() && event.user.as_deref().is_some_and(|user| user != root.id))
+        .map(|event| event.id)
+        .collect();
+    assert!(manager_view.contains(&sign_in), "the positive control: the sign-in of the member");
+    let seen = ids_in(&auth, &reader, &EventQuery::default());
+    assert_eq!(seen, manager_view, "the manager view, as before");
+    for id in &operator_ids {
+        assert!(!seen.contains(id), "no operator row: {id}");
+    }
+    let by_kind = EventQuery { event: Some("operator.grant.created".to_string()), ..EventQuery::default() };
+    assert!(ids_in(&auth, &reader, &by_kind).is_empty(), "no operator row through a filter");
 }

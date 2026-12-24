@@ -374,3 +374,50 @@ pub(crate) fn record_operator_refusal_in(
     }
     record_operator_in(tx, kind, event)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{OperatorEvent, record_operator_refusal_in};
+    use crate::{events::Source, service::Actor, sessions::FailureBound};
+
+    /// The refusal writer refuses a group that is not a group (`settings:` with no section) before its first SQL
+    /// statement. So the refusal holds below the bound and past it (a bound of 0). The database has no table. Thus a
+    /// valid group reaches the count and fails there: that is the twin.
+    #[test]
+    fn the_refusal_writer_refuses_a_group_with_no_section() {
+        let actor = Actor::User {
+            id: ferrobase_data::UserId::from("someone".to_string()),
+            session: "a-session".to_string(),
+            superuser: false,
+            role: "member".to_string(),
+            api_token: false,
+        };
+        let source = Source::default();
+        let write = |group: &str, limit: i64| {
+            let mut conn = ferrobase_data::connection::open_in_memory().map_err(|error| error.to_string())?;
+            let tx = conn.transaction().map_err(|error| error.to_string())?;
+            let event = OperatorEvent {
+                at: 1_000,
+                actor: &actor,
+                source: &source,
+                group,
+                function: None,
+                outcome: "forbidden",
+                extra: Value::Null,
+            };
+            record_operator_refusal_in(&tx, "operator.grant.created", event, FailureBound { limit, window_ms: 60_000 })
+                .map_err(|error| error.to_string())
+        };
+        for limit in [5, 0] {
+            for group in ["settings:", "secrets:", "settings", "nope"] {
+                let error = write(group, limit).expect_err(group);
+                assert!(error.contains("is not an operator group"), "{group} (bound {limit}): {error}");
+            }
+            let error = write("settings:mail", limit).expect_err("no table");
+            assert!(!error.contains("is not an operator group"), "the twin passes the check (bound {limit}): {error}");
+            assert!(error.contains("_auth_events"), "the twin reaches the count (bound {limit}): {error}");
+        }
+    }
+}

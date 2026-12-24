@@ -174,8 +174,9 @@ async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: 
     }
 }
 
-/// The caller of `route` and its actor, read from the session row, with no check of the role. An API token passes
-/// only while its user is a superuser (spec 22).
+/// The caller of `route` and its actor, read from the session row. An API token passes only while its user is a
+/// superuser (spec 22). This function does not check the role. The caller MUST make a role check next. `admin` calls
+/// `allow`, and R48 calls `EventReader::of`. Without that check, each signed-in user passes.
 async fn admin_actor(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
     let actor = if caller.kind == SessionKind::ApiToken {
@@ -419,10 +420,10 @@ async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, beare
 }
 
 /// R48: a page of the auth event log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser
-/// reads each row; a manager reads the manager view, and a role with an operator group the operator events of its
+/// reads each row. A manager reads the manager view. A role with an operator group reads the operator events of its
 /// groups ([`EventReader`]). Another caller is `forbidden`.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    // `EventReader::of` is the role check of this route: the manager check of `admin` would refuse a role that holds
+    // `EventReader::of` is the role check of this route. The manager check of `admin` would refuse a role that holds
     // only an operator group.
     let (_, actor) = admin_actor(&state, &bearer, "R48").await?;
     let reader = EventReader::of(&state.settings, &actor)?;
