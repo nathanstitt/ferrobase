@@ -903,18 +903,51 @@ async fn a_request_with_another_host_is_403_for_each_path() {
     }
 }
 
+/// The twin of `a_cross_site_request_for_a_public_file_or_a_file_download_passes`: a source module, a chunk, a dev
+/// path and data keep both checks (G117).
 #[tokio::test]
 async fn a_cross_site_request_is_403() {
     let h = start().await;
     let (socket, _) = h.socket().await;
     let host = format!("Host: 127.0.0.1:{}", h.port);
-    for (path, _) in each_path(&socket.client) {
+    let mut paths: Vec<String> = each_path(&socket.client).into_iter().map(|(path, _)| path).collect();
+    // Data: a record of the v1 data API, the limits of the file routes (a GET of the shape of a download path).
+    paths.extend(["/api/ferrobase/v1/records/users/x".to_string(), "/api/files/limits".to_string()]);
+    for path in paths {
         for header in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: http://evil.com"] {
             let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\n{header}")).await;
             assert_eq!(status, 403, "{path} with {header}");
             assert!(protected(&headers), "{path}: {headers:?}");
         }
     }
+}
+
+/// G117: a file of `public/` and a download or a thumbnail of `/api/files/` answer as `serve` does: another site may
+/// load them, with no `Cross-Origin-Resource-Policy`. A foreign `Origin` is still refused.
+#[tokio::test]
+async fn a_cross_site_request_for_a_public_file_or_a_file_download_passes() {
+    let h = start().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let corp = |headers: &[(String, String)]| headers.iter().any(|(name, _)| name == "cross-origin-resource-policy");
+    let nosniff = |headers: &[(String, String)]| headers.iter().any(|(n, v)| n == "x-content-type-options" && v == "nosniff");
+    for header in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site"] {
+        let head = format!("GET /hello.txt HTTP/1.1\r\n{host}\r\n{header}");
+        let (status, headers) = h.raw(&head).await;
+        assert_eq!(status, 200, "/hello.txt with {header}: {headers:?}");
+        assert!(!corp(&headers) && nosniff(&headers), "/hello.txt with {header}: {headers:?}");
+        let (status, text) = h.raw_text(&head).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(text.ends_with("\r\n\r\nHELLO_ONE\n"), "{text:?}");
+    }
+    let id = ferrobase_data::test_id("nofile");
+    for path in [format!("/api/files/{id}"), format!("/api/files/{id}/thumb/100x100")] {
+        let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site")).await;
+        assert_ne!(status, 403, "{path}: {headers:?}");
+        assert!(!corp(&headers) && nosniff(&headers), "{path}: {headers:?}");
+    }
+    let (status, headers) = h.raw(&format!("GET /hello.txt HTTP/1.1\r\n{host}\r\nOrigin: http://evil.com")).await;
+    assert_eq!(status, 403, "/hello.txt with a foreign Origin: {headers:?}");
+    assert!(!corp(&headers) && nosniff(&headers), "{headers:?}");
 }
 
 /// The review of Task 20: the router's layer gives each answer the headers of spec 17 rule 5, also the answers that are
