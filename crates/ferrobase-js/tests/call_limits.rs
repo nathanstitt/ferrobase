@@ -164,10 +164,62 @@ fn a_turn_past_three_times_the_turn_limit_of_wall_ends_timeout_turn() {
     assert_eq!(driver.ended(1), CallEnd::Timeout(TimeoutOf::Turn));
 }
 
+/// When the thread CPU clock cannot be read, the turn limit counts the wall time of the turn (fail closed, ruling 17
+/// of g88): a turn that waits one turn limit of wall time ends `turn`, before its wall backstop of three.
+#[test]
+fn an_unreadable_cpu_clock_ends_a_turn_at_one_turn_limit_of_wall_time() {
+    let timer = Arc::new(NoCpu { base: Instant::now(), wall: Mutex::new(Duration::ZERO) });
+    let thread = start(&code("jobs.define('a', () => { __test.block('g'); for (;;) {} })\n"), shared_with_turn(TURN), timer.clone());
+    let gate = Gate::new(&thread, "g");
+    let mut driver = Driver::new(timer.clone());
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    assert_eq!(driver.request(1).1, "block:g");
+    timer.advance_wall(TURN);
+    gate.open();
+    assert_eq!(driver.ended(1), CallEnd::Timeout(TimeoutOf::Turn));
+}
+
+/// A zero limit is a zero CPU budget and a zero wall end: the call ends with the one reason `call` (the controller's
+/// ruling of fix round 1 of Task 4), not `cpu`. The engine alone ends it here, with no timer of the pool.
+#[test]
+fn a_zero_limit_ends_with_reason_call() {
+    let timer = TestTimer::new();
+    let thread = start(&code("jobs.define('a', () => 'a')\n"), shared(), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let mut call = driver.call(1, None, job(0), "{}", timer.now());
+    call.cpu = Some(Duration::ZERO);
+    assert!(thread.begin(call).is_ok());
+    driver.started(1);
+    // A `Used` event can come first; the end is the one reason `call`.
+    let end = match driver.next(1) {
+        Some(CallEvent::Used { .. }) => driver.ended(1),
+        Some(CallEvent::Ended(end)) => end,
+        other => panic!("expected the end, got {other:?}"),
+    };
+    assert_eq!(end, CallEnd::Timeout(TimeoutOf::Call));
+}
+
 /// The bundle of the pool tests: `spin` holds its turn at the gate `g` and then loops; `wait` holds its turn at the
-/// gate `g` and then waits for the gate `w` of the pool's test server.
+/// gate `g` and then waits for the gate `w` of the pool's test server; `settle` holds its turn at the gate `g` and then
+/// returns.
 const POOL_BODY: &str = "jobs.define('spin', () => { __test.block('g'); for (;;) {} })\n\
-                         jobs.define('wait', async () => { __test.block('g'); await __test.wait('w'); return 'w' })\n";
+                         jobs.define('wait', async () => { __test.block('g'); await __test.wait('w'); return 'w' })\n\
+                         jobs.define('settle', () => { __test.block('g'); return 's' })\n";
+
+/// A call whose turn goes past its CPU limit and its wall backstop ends with the one reason `call`. The test does not
+/// wake the limits of the pool, so the end of the engine is the only end: the order of the two ends is forced.
+#[test]
+fn a_call_past_its_cpu_and_its_wall_backstop_ends_call() {
+    let runtime = tokio_runtime();
+    let (pool, timer) = pool();
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let result = spawn_job(&runtime, &pool, "settle", LIMIT);
+    seen(&pool, "block:g");
+    timer.advance(ferrobase_js::call_backstop(LIMIT));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&result, "the end of the call"), Err(CallError::Timeout(TimeoutOf::Call)));
+}
 
 /// A pool of one shared thread with the call limit `LIMIT`, on a held timer.
 fn pool() -> (Arc<ferrobase_js::Pool>, Arc<TestTimer>) {

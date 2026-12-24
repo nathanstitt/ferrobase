@@ -480,8 +480,9 @@ jobs.define('ok', () => 'ok')
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
 /// own limits: the write runtime that they hold is free again soon after the call ended. The guard never ends; its own
 /// limits are longer than the call limit, and the test moves the held timer past the wall backstop of the call limit
-/// only (the call waits off the CPU, ruling 14 of g88), when the guard holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
-/// timer never reaches, the server session stays, and the test fails at the hang guard of `wait_for`.
+/// only (the call waits off the CPU, ruling 14 of g88), when the guard holds its server session. Mutation: `guard`
+/// with no end of the call → the guard runs to its own limit, which the timer never reaches, the server session stays,
+/// and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
     let hour = Duration::from_secs(3600);

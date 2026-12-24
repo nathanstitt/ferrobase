@@ -1621,12 +1621,14 @@ impl Engine {
 }
 
 /// The end of a counted call (on a write runtime, or with a CPU budget on a shared thread) that is past at `now` (on the
-/// clock of the ends), at an edge of a turn: the CPU budget when its `rest` is used up, else the deadline of the chain.
+/// clock of the ends), at an edge of a turn: the deadline of the chain when it is past, else the CPU budget when its
+/// `rest` is used up. A call past the two ends names the deadline (`call`), as the interrupt handler does, so a zero
+/// limit has one reason (fix round 1 of Task 4 of g88).
 fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
-    if rest.is_some_and(|rest| rest.is_zero()) {
-        return Some(TimeoutOf::Cpu);
+    if deadline <= now {
+        return Some(TimeoutOf::Call);
     }
-    (deadline <= now).then_some(TimeoutOf::Call)
+    rest.is_some_and(|rest| rest.is_zero()).then_some(TimeoutOf::Cpu)
 }
 
 /// The end of a counted call that is past at the end of a turn (`past_end`), only for a call with a CPU
@@ -1731,6 +1733,14 @@ mod turn_end_tests {
         assert_eq!(past_end_of_turn(Some(Duration::ZERO), now, now, true), None);
         assert_eq!(past_end_of_turn(Some(hour), now, now, false), Some(TimeoutOf::Call));
         assert_eq!(past_end_of_turn(Some(Duration::ZERO), now + hour, now, false), Some(TimeoutOf::Cpu));
+    }
+
+    /// Fix round 1 of Task 4 of g88: a call past its deadline and its CPU budget ends `call`, the reason of the
+    /// interrupt handler, so a zero limit has one reason.
+    #[test]
+    fn a_call_past_its_deadline_and_its_cpu_budget_ends_call() {
+        let now = Instant::now();
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now, now, false), Some(TimeoutOf::Call));
     }
 
     /// Final review item 4: a call with no CPU budget (the data step of a migration) gets no check at the end of a turn.

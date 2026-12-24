@@ -13,8 +13,8 @@ use std::time::Duration;
 use ferrobase_data::{HookReply, HookTimer};
 use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, TimeoutOf};
 use support::{
-    CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema,
-    pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
+    CALL_MEMORY, CallUntil, HANG_GUARD, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note,
+    pool_schema, pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
 };
 
 /// One hour: the limit of a call that must not end by time.
@@ -825,8 +825,9 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
         timer.advance(ferrobase_js::call_backstop(CHURN_LIMIT));
         pool.wake_limits_for_tests();
     }
-    for handle in handles {
-        let _ = runtime.block_on(handle);
+    for (index, handle) in handles.into_iter().enumerate() {
+        let ended = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, handle).await });
+        assert!(ended.is_ok(), "the churn task {index} did not end in {HANG_GUARD:?}: {:?}", pool.counts());
     }
     wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
     // Each runtime of the engine is free: four calls wait at their gate, and a fifth waits in the pool. The caller of

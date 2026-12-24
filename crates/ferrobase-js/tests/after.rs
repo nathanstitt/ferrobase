@@ -463,10 +463,13 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(server.after.after_failures(), (4, 4));
 }
 
-/// Ruling 14 of g88: the CPU limit of an `after` run on its shared thread counts the CPU time of its own turns only. The
-/// `before` hook of the run's write holds its write runtime while the CPU clocks of the runtime threads (the shared
-/// thread too) move by two call limits, below the wall backstop of three: the run, which waits for its write off its
-/// turns, ends well. Mutation: the meter counts the thread CPU time since the first turn of the run → it ends `cpu`.
+/// Ruling 14 of g88: the CPU limit of an `after` run on its shared thread counts the CPU time of its own turns only, so
+/// time off its turns does not count. The `before` hook of the run's write holds its write runtime while the test
+/// timer moves the CPU clocks of all runtime threads (the shared thread too) by two call limits, below the wall
+/// backstop of three. The run waits for its write off its turns, and ends well. The test shows that this time does not
+/// count; it does not tell the CPU time of the hook from other CPU time of the thread, as the test timer moves the
+/// clocks of all runtime threads. Mutation: the meter counts the thread CPU time since the first turn of the run → it
+/// ends `cpu`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hooks_of_a_shared_calls_writes_do_not_count_in_its_budget() {
     let hour = Duration::from_secs(3600);

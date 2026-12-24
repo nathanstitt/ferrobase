@@ -143,9 +143,10 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). A `stream`
-    /// route and a seed count no CPU time (ruling 15): their limit is `wall_limit` alone, and a constructor gives the
-    /// two the same value.
+    /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). The load of
+    /// the call's new runtime is not in a turn, so this limit does not count it: the load limit (CPU, with its wall
+    /// backstop) and `wall_limit` bound it. A `stream` route and a seed count no CPU time (ruling 15): their limit is
+    /// `wall_limit` alone, and a constructor gives the two the same value.
     pub limit: Duration,
     /// The wall backstop of the call ([`call_backstop`] of `limit`), from its first attempt (when it first has a
     /// place). It covers each later attempt of the call and each wait for a new place when a thread ended before it
