@@ -5,7 +5,7 @@
 //!
 //! Each test starts `ferrobase shard` as a child process, with `shard.memoryMb` and `shard.maxOrgs` set so high that
 //! no ceiling of the shard stops the run (the memory check counts limits, not use: an org of the default sizes counts
-//! 144 MiB, so the default 8192 MiB lets only 56 orgs open). It opens orgs of the example app with no JS listener, each on a new data
+//! 160 MiB with its 2 idle runtimes, so the default 8192 MiB lets only 51 orgs open). It opens orgs of the example app with no JS listener, each on a new data
 //! directory, up to each count of [`COUNTS`]. After each count it sends one request to each open org on the HTTP socket
 //! (`GET /api/notes/digest/last`, which runs the server code of the org), and then reads the resident size and the
 //! thread count of the shard: from `/proc/<pid>/status` on Linux, from `ps` on macOS. It prints one line for each count.

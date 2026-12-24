@@ -6367,7 +6367,7 @@ The ceilings of the shard:
 | `shard.memoryMb` | 8192 | The sum of the memory limits of the orgs, in MiB. An open past it gets `memory_full`. |
 | `shard.maxKeptRuntimes` | 32 | The most runtimes that the engines of all orgs kept aside. Past it, the shard closes each org and exits with code 70. |
 
-The memory check counts limits, not use. With the default sizes an org counts 144 MiB: two runtimes of 64 MiB and one shared call of 16 MiB. Thus with the default `shard.memoryMb` the check stops the opens first, at 56 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` or smaller sizes. For 550 orgs, `shard.memoryMb` is about 79200. The count of kept runtimes only increases. A kept runtime is never freed, also when its org closes.
+The memory check counts limits, not use. With the default sizes an org counts 160 MiB: two runtimes of 64 MiB and two call places of 16 MiB on its shared thread, one for each idle runtime that it keeps (`serverCode.sharedIdleRuntimes` of the supervisor's settings, else 2; at least one place, at most the places of a thread). Thus with the default `shard.memoryMb` the check stops the opens first, at 51 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` or smaller sizes. For 550 orgs, `shard.memoryMb` is about 88000. The count of kept runtimes only increases. A kept runtime is never freed, also when its org closes.
 
 ### The convert service of the shard
 
