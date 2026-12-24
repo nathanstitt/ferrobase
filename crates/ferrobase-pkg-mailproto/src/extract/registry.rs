@@ -68,7 +68,9 @@ pub fn registry_text(answers: Vec<RegistryAnswer>, mime: &str) -> RegistryText {
 /// it is a job of the package.
 pub async fn call_extract(pool: &PackagePool, part: &PartEntry, bytes: &[u8]) -> RegistryText {
     let input = extract_input(part, bytes);
-    match pool.call_registry(EXTRACT.name, &input, None).await {
+    // Withheld (ruling T12-b): the input holds the bytes of an attachment, and a throw of an entry can copy them into the
+    // log line of the pool (security C50).
+    match pool.call_registry_withheld(EXTRACT.name, &input, None).await {
         Ok(answers) => registry_text(answers, &part.part_type),
         Err(error) => {
             tracing::debug!(

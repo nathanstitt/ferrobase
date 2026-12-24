@@ -9,6 +9,7 @@
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s), on a failure path only.
 //! The time is the test clock. A test that lists rows compares sets.
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_js::EntryOutcome;
 use ferrobase_js::push::AppPushTarget;
 use ferrobase_packages::rust_package::PackageFuture;
-use ferrobase_pkg_mailproto::after_commit::{AfterCommitHook, HookError, PendingCopy, RunnerCounts};
+use ferrobase_pkg_mailproto::after_commit::{AfterCommitHook, HookError, PassCause, PendingCopy, RunnerCounts};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
 use ferrobase_pkg_mailproto::filters::InboundPath;
 use ferrobase_pkg_mailproto::folders::ensure_special;
@@ -30,6 +31,7 @@ use ferrobase_pkg_mailproto::smtp::Envelope;
 use ferrobase_pkg_mailproto::store::deliver::CopyOutcome;
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 use serde_json::json;
+use tokio::sync::{Notify, watch};
 
 /// The limit of a wait on a failure path only.
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -258,6 +260,14 @@ async fn wait_counts(inst: &MailInstance, what: &str, done: impl Fn(&RunnerCount
         .expect("the runner is there");
 }
 
+/// Wakes the runner of `inst` (a new start), waits for its first pass, and checks that the first pass was the start
+/// pass: a runner with no start pass makes the wake its first pass (review M2).
+async fn first_pass_is_the_start(inst: &MailInstance) {
+    inst.after_commit.wake();
+    wait_counts(inst, "the first pass", |counts| counts.passes >= 1).await;
+    assert_eq!(inst.after_commit.counts().borrow().first, Some(PassCause::Start), "the first pass is the start pass");
+}
+
 /// Stops `inst` and waits for each of `tasks`.
 async fn stop(inst: &MailInstance, tasks: Vec<tokio::task::JoinHandle<()>>) {
     inst.stop();
@@ -326,6 +336,87 @@ impl AfterCommitHook for Recorder {
 
 fn hooks(list: &[&Arc<Recorder>]) -> Vec<Arc<dyn AfterCommitHook>> {
     list.iter().map(|hook| Arc::clone(*hook) as Arc<dyn AfterCommitHook>).collect()
+}
+
+/// A hook of the tests that holds its call: it wants each copy with the subject `only`. With `retry_first` its first
+/// call answers `Retry`. Each other call counts itself in `entered`, then waits for `release`. A call whose future is
+/// dropped before it ends sets `dropped`.
+struct GateHook {
+    only: &'static str,
+    retry_first: bool,
+    entered: watch::Sender<usize>,
+    release: Notify,
+    dropped: watch::Sender<bool>,
+    calls: AtomicUsize,
+}
+
+impl GateHook {
+    fn new(only: &'static str, retry_first: bool) -> Arc<GateHook> {
+        Arc::new(GateHook {
+            only,
+            retry_first,
+            entered: watch::Sender::new(0),
+            release: Notify::new(),
+            dropped: watch::Sender::new(false),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    /// Waits until `count` held calls have started.
+    async fn wait_entered(&self, count: usize) {
+        let mut entered = self.entered.subscribe();
+        tokio::time::timeout(HANG_GUARD, entered.wait_for(|entered| *entered >= count))
+            .await
+            .expect("the held call in the hang guard")
+            .expect("the hook is there");
+    }
+
+    /// Waits until a held call was dropped before its end.
+    async fn wait_dropped(&self) {
+        let mut dropped = self.dropped.subscribe();
+        tokio::time::timeout(HANG_GUARD, dropped.wait_for(|dropped| *dropped))
+            .await
+            .expect("the drop of the held call in the hang guard")
+            .expect("the hook is there");
+    }
+}
+
+/// Sets `dropped` of its hook at its drop, unless the call ended.
+struct DropFlag<'a> {
+    hook: &'a GateHook,
+    ended: bool,
+}
+
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.hook.dropped.send_replace(true);
+        }
+    }
+}
+
+impl AfterCommitHook for GateHook {
+    fn kind(&self) -> &'static str {
+        "test.gate"
+    }
+
+    fn wants(&self, copy: &PendingCopy<'_>) -> bool {
+        copy.parsed.subject == self.only
+    }
+
+    fn run<'a>(&'a self, _inst: &'a Arc<MailInstance>, _message: &'a str) -> PackageFuture<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.retry_first && call == 0 {
+                return Err(HookError::Retry);
+            }
+            let mut flag = DropFlag { hook: self, ended: false };
+            self.entered.send_modify(|entered| *entered += 1);
+            self.release.notified().await;
+            flag.ended = true;
+            Ok(())
+        })
+    }
 }
 
 /// The `warn` lines `event` of `log`, with the field `kind` when given.
@@ -515,7 +606,7 @@ async fn a_crash_after_the_commit_loses_no_work() {
     assert_eq!(inst.push_batch.pending(&fx.ann), 0);
 
     let (second, tasks) = fx.h.restart(&inst, Vec::new()).await;
-    wait_counts(&second, "the start pass", |counts| counts.passes >= 1).await;
+    first_pass_is_the_start(&second).await;
     let calls = second.after_commit.delivered_calls();
     let [answers] = calls.as_slice() else { panic!("one delivered call: {calls:?}") };
     let expected = json!({ "message": m1, "mailbox": ann_box(), "thread": thread, "users": [fx.ann], "verdict": "accept" });
@@ -534,7 +625,7 @@ async fn a_crash_after_the_commit_loses_no_work() {
     assert!(rows_of(&fx.h, &m1).is_empty(), "no row is left: {:?}", rows_of(&fx.h, &m1));
 
     let (third, tasks) = fx.h.restart(&second, tasks).await;
-    wait_counts(&third, "the start pass", |counts| counts.passes >= 1).await;
+    first_pass_is_the_start(&third).await;
     assert!(third.after_commit.delivered_calls().is_empty(), "the second restart runs nothing");
     assert_eq!(hook.messages(), [m1]);
     stop(&third, tasks).await;
@@ -687,13 +778,13 @@ async fn a_push_row_survives_a_restart() {
     assert_eq!(inst.push_batch.pending(&fx.ann), 1);
 
     let (second, tasks) = fx.h.restart(&inst, tasks).await;
-    wait_counts(&second, "the start pass", |counts| counts.passes >= 1).await;
+    first_pass_is_the_start(&second).await;
     assert_eq!(second.push_batch.pending(&fx.ann), 1, "loaded from its row");
     assert_eq!(second.push_batch.drain(&second).await, 1);
     assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "push"), "the row is gone");
 
     let (third, tasks) = fx.h.restart(&second, tasks).await;
-    wait_counts(&third, "the start pass", |counts| counts.passes >= 1).await;
+    first_pass_is_the_start(&third).await;
     assert_eq!(third.push_batch.pending(&fx.ann), 0);
     stop(&third, tasks).await;
 }
@@ -750,4 +841,84 @@ async fn a_failed_batch_writes_no_pending_row() {
             key("push", to_bob, &fx.bob)
         ])
     );
+}
+
+/// Review I2: a drain that runs while a pass is held sends each push one time. A batched push row is not read again by
+/// a later pass, so a pass cannot put back the entry of a row that the drain deleted. The held pass reads a page with
+/// a hook row (held) and, after it, the push row of a later message that an earlier pass batched.
+#[tokio::test]
+async fn a_drain_during_a_pass_sends_one_push() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let gate = GateHook::new("gated", true);
+    let inst = fx.h.offline_instance_with(vec![Arc::clone(&gate) as Arc<dyn AfterCommitHook>]);
+    verdict(&inst, Verdict::Accept);
+    one(&deliver(&inst, vec![bob()], "i2-a", "gated").await);
+    fx.h.clock().set(T0 + 1);
+    one(&deliver(&inst, vec![ann()], "i2-b", "plain").await);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!((inst.push_batch.pending(&fx.bob), inst.push_batch.pending(&fx.ann)), (1, 1), "both push rows batched");
+
+    // The hook row was retried; at its time the next pass holds in the hook.
+    fx.h.clock().set(T0 + 1 + MINUTE);
+    let held = Arc::clone(&inst);
+    let pass = ferrobase_spawn::spawn(async move { held.after_commit.run_due(&held).await });
+    gate.wait_entered(1).await;
+    assert_eq!(inst.push_batch.drain(&inst).await, 2, "one push for bob and one for ann");
+    gate.release.notify_one();
+    tokio::time::timeout(HANG_GUARD, pass).await.expect("the pass in the hang guard").expect("no panic");
+    assert_eq!(inst.push_batch.drain(&inst).await, 0, "the drain after the pass has no entry");
+    assert_eq!(fx.h.push().requests().len(), 2, "each push one time");
+}
+
+/// Review I3: a row whose delete fails (the read-only mode) does not make the runner spin. The runner holds the row in
+/// memory until the retry delay of its next attempt: a wake and a pass at the same test clock make no second call and
+/// no second `warn` line, and the task starts no pass of its own after them. When the clock moves 1 min, the row runs
+/// again.
+#[tokio::test]
+async fn a_failed_delete_does_not_spin() {
+    let fx = fixture(MailHarness::with_registry(&[], DELIVERED_CODE).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    one(&deliver(&inst, vec![ann()], "i3", "Read only").await);
+    fx.h.database().enter_read_only().await.expect("the read-only mode");
+    let (log, ()) = ferrobase_testlog::capture_async(async {
+        inst.after_commit.set_paused(false);
+        let tasks = inst.start_after_commit();
+        wait_counts(&inst, "the start pass", |counts| counts.passes >= 1).await;
+        inst.after_commit.wake();
+        wait_counts(&inst, "the pass of the wake", |counts| counts.passes >= 2).await;
+        // Two calls: a task that starts a pass at once again waits for the gate before the second call (the gate is
+        // fair), so its pass comes between them.
+        inst.after_commit.run_due(&inst).await;
+        inst.after_commit.run_due(&inst).await;
+        assert_eq!(inst.after_commit.counts().borrow().passes, 4, "no pass of the task between the calls");
+        // The timer of the task waits to the end of the hold (1 min), not 0.
+        assert_eq!(inst.after_commit.next_wait(&inst).await, Duration::from_millis(60_000));
+        assert_eq!(inst.after_commit.delivered_calls().len(), 1, "one call at the same clock");
+        stop(&inst, tasks).await;
+    })
+    .await;
+    let deletes: Vec<_> =
+        lines(&log, "mail_after_commit_failed", None).into_iter().filter(|line| line.field("code") == Some("delete")).collect();
+    assert_eq!(deletes.len(), 1, "{:?}", log.events);
+
+    fx.h.clock().set(T0 + MINUTE);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.delivered_calls().len(), 2, "the row runs again after the retry delay");
+}
+
+/// Review M1: the stop of the runner ends the task of a hook call that runs: the future of the held call is dropped,
+/// and no task of the old instance runs on after a restart.
+#[tokio::test]
+async fn the_stop_ends_a_running_hook() {
+    let fx = fixture(MailHarness::start(&[]).await);
+    let gate = GateHook::new("held", false);
+    let inst = fx.h.offline_instance_with(vec![Arc::clone(&gate) as Arc<dyn AfterCommitHook>]);
+    verdict(&inst, Verdict::Accept);
+    let tasks = inst.start_after_commit();
+    one(&deliver(&inst, vec![ann()], "m1", "held").await);
+    gate.wait_entered(1).await;
+    let (second, tasks) = fx.h.restart(&inst, tasks).await;
+    gate.wait_dropped().await;
+    stop(&second, tasks).await;
 }

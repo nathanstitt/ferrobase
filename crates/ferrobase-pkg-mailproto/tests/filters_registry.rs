@@ -41,7 +41,8 @@ const ID: &str = "01JTESTTRANSACTION000000010";
 /// The filters of the app: the first entry answers by the subject; the second entry refuses a message with the subject
 /// `virus`, and throws too for the subject `throw`. `sizes` gives the byte counts of `headers` (name and value bytes;
 /// the test values are ASCII) and of `text`. For `secret-q4-salaries` the first entry throws an error that holds the
-/// subject. For `loop-headers` and `loop-none` it answers a reason that shows the `auto-submitted` and
+/// subject; for `secret-q4-invalid` it answers an unknown key that holds the subject (the result check refuses it, and
+/// the path of the fault quotes the key). For `loop-headers` and `loop-none` it answers a reason that shows the `auto-submitted` and
 /// `x-tinycld-loop` values (`undef` for no key; the count, then the values) and whether a name has an upper-case letter.
 const FILTERS: &str = "import { registries } from 'ferrobase:server'
 const subject = (input) => (input.headers.subject || [''])[0]
@@ -51,6 +52,7 @@ const loopReason = (h) => 'g7_' + part(h['auto-submitted']) + '_' + part(h['x-ti
 registries.provide('mailproto.filters', (input) => {
     switch (subject(input)) {
         case 'secret-q4-salaries': throw new Error('SECRET-BODY-TEXT ' + subject(input))
+        case 'secret-q4-invalid': return { ['SECRET-BODY-TEXT ' + subject(input)]: 1 }
         case 'loop-headers':
         case 'loop-none': return { reason: loopReason(input.headers) }
         case 'reject-me': return { verdict: 'reject', smtpCode: '5.7.1', reason: 'app_rule' }
@@ -287,6 +289,22 @@ fn holds(log: &ferrobase_testlog::Captured, needle: &str) -> bool {
         .iter()
         .any(|event| event.message.contains(needle) || in_map(&event.fields) || event.spans.iter().any(|(_, fields)| in_map(fields)))
         || log.spans.iter().any(|span| in_map(&span.fields))
+}
+
+/// G3c (security C50): a refused answer of a filter logs a fixed code, never the path or the reason of the fault. The
+/// answer has a key that holds `SECRET-BODY-TEXT` and the subject: the capture has one line `mail_filter_failed` with
+/// the code `registry_result_invalid`, and no captured line holds the text or the subject.
+#[tokio::test]
+async fn an_invalid_answer_logs_no_message_text() {
+    let (_h, inst) = with_filters(&[]).await;
+    let (log, result) = ferrobase_testlog::capture_async(chain(&inst, &message("secret-q4-invalid"), InboundPath::Smtp)).await;
+    assert_eq!(reasons(&result), ["registry_error"], "{result:?}");
+    let codes: Vec<_> =
+        log.events.iter().filter(|event| event.field("event") == Some("mail_filter_failed")).map(|event| event.field("code")).collect();
+    assert_eq!(codes, [Some("registry_result_invalid")], "{:?}", log.events);
+    for needle in ["SECRET-BODY-TEXT", "secret-q4-invalid"] {
+        assert!(!holds(&log, needle), "a captured line holds {needle}: {:?}", log.events);
+    }
 }
 
 /// G7 (security C50 review; spec 23.1): an entry reads the loop headers. `Auto-Submitted: auto-replied` gives

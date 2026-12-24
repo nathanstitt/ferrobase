@@ -12,13 +12,17 @@
 //! again after 1, 5, 15, 30 min, then each hour; a row older than 24 h at a retry is dropped. Each read and delete of the
 //! table is a static statement with bound values on `PackageDb` (a private table: no rule, no audit row).
 //!
+//! A push row that goes into the push batch gets the `next_at` [`PARKED`], so no later pass reads it again (the drain
+//! deletes it). The first pass of a task loads each push row, parked or not, before the due rows. A row whose write
+//! fails (its delete, retry or park; the read-only mode) is held in memory until the retry delay of its next attempt:
+//! no pass runs it before then, and the task does not start a pass for it before then.
+//!
 //! The log lines hold the row kind, the message id, the package and codes: never a subject, a sender or body text
 //! (security C50).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "test-support")]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_js::{EntryOutcome, RegistryAnswer};
@@ -50,11 +54,23 @@ const CLOCK_CHECK: Duration = Duration::from_secs(300);
 /// The longest kind of a hook.
 const MAX_KIND: usize = 32;
 
+/// The `next_at` of a push row in the push batch: no pass reads it as due.
+pub const PARKED: i64 = i64::MAX;
+
 /// The due rows after a place in the order of the runner (`created_at`, `id`).
 const READ_DUE: &str = "SELECT \"id\", \"kind\", \"message\", \"mailbox\", \"user\", \"created_at\", \"attempts\" \
                         FROM \"_mailproto_after_commit\" WHERE \"next_at\" <= ?1 \
                         AND (\"created_at\" > ?2 OR (\"created_at\" = ?2 AND \"id\" > ?3)) \
                         ORDER BY \"created_at\", \"id\" LIMIT ?4";
+
+/// The push rows after a place in the order of the runner, parked or not: the load of a new task.
+const READ_PUSH: &str = "SELECT \"id\", \"kind\", \"message\", \"mailbox\", \"user\", \"created_at\", \"attempts\" \
+                         FROM \"_mailproto_after_commit\" WHERE \"kind\" = 'push' \
+                         AND (\"created_at\" > ?1 OR (\"created_at\" = ?1 AND \"id\" > ?2)) \
+                         ORDER BY \"created_at\", \"id\" LIMIT ?3";
+
+/// The park of one push row in the push batch.
+const PARK_ROW: &str = "UPDATE \"_mailproto_after_commit\" SET \"next_at\" = ?2 WHERE \"id\" = ?1";
 
 /// The first `next_at` of a row that is not a push row (a push row waits for the drain, not for the runner).
 const READ_NEXT: &str = "SELECT \"next_at\" FROM \"_mailproto_after_commit\" WHERE \"kind\" <> 'push' ORDER BY \"next_at\" LIMIT 1";
@@ -179,11 +195,26 @@ pub fn pending_rows(
     Ok(rows)
 }
 
+/// What started a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassCause {
+    /// The first pass of a task: it loads the push rows, then runs the due rows.
+    Start,
+    /// A `wake` after a commit.
+    Wake,
+    /// The time of the next due row came.
+    Clock,
+    /// A call of `run_due` (feature `test-support`).
+    Call,
+}
+
 /// What the runner did (feature `test-support` reads it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunnerCounts {
     /// The passes over the due rows that ended.
     pub passes: u64,
+    /// The cause of the first pass that ended.
+    pub first: Option<PassCause>,
     /// The rows whose work ended (done or failed) and that were deleted.
     pub done: u64,
     /// The push rows that went into the push batch.
@@ -205,6 +236,8 @@ pub struct AfterCommitRunner {
     /// The crash seam of the tests: the task does not start and `wake` does nothing. Always false without the feature
     /// `test-support`.
     paused: AtomicBool,
+    /// The rows whose last write failed, with the time (ms) before which no pass runs them.
+    held: Mutex<BTreeMap<String, i64>>,
     /// The answers of each `mailproto.delivered` call (feature `test-support`).
     #[cfg(feature = "test-support")]
     delivered: Mutex<Vec<Vec<RegistryAnswer>>>,
@@ -217,6 +250,7 @@ impl Default for AfterCommitRunner {
             gate: tokio::sync::Mutex::new(()),
             counts: watch::Sender::new(RunnerCounts::default()),
             paused: AtomicBool::new(false),
+            held: Mutex::default(),
             #[cfg(feature = "test-support")]
             delivered: Mutex::default(),
         }
@@ -282,7 +316,41 @@ impl AfterCommitRunner {
     /// Runs the due rows now, one pass (feature `test-support`). Gives the rows whose work ended or went into the batch.
     #[cfg(feature = "test-support")]
     pub async fn run_due(&self, inst: &Arc<MailInstance>) -> usize {
-        pass(inst).await
+        pass(inst, PassCause::Call).await
+    }
+
+    /// The wait of the task after a pass now (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub async fn next_wait(&self, inst: &Arc<MailInstance>) -> Duration {
+        next_wait(inst).await
+    }
+
+    /// Holds the rows `ids`, whose write failed, until `until` (ms of the clock of the instance).
+    pub(crate) fn hold(&self, ids: &[String], until: i64) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            held.insert(id.clone(), until);
+        }
+    }
+
+    /// True when the row `id` is held at `now`. A hold whose time came ends.
+    fn is_held(&self, id: &str, now: i64) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.get(id) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                held.remove(id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The time from `now` to the end of the first hold; `None` when no row is held.
+    fn held_wait(&self, now: i64) -> Option<Duration> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = held.values().min()?;
+        Some(Duration::from_millis(u64::try_from(first.saturating_sub(now)).unwrap_or(0)))
     }
 
     /// What the runner did (feature `test-support`): a test waits on it.
@@ -314,11 +382,13 @@ impl AfterCommitRunner {
 
 /// The loop of the task (see [`AfterCommitRunner::start`]).
 async fn run(inst: Arc<MailInstance>, mut stop: watch::Receiver<bool>) {
+    let mut cause = PassCause::Start;
     loop {
         // The task ends at the stop and does not wait for the pass: the rows of the pass stay and run at the next start.
+        // A hook call of the pass ends with it (`AbortOnDrop`).
         tokio::select! {
             _ = stop.wait_for(|stopped| *stopped) => return,
-            _ = pass(&inst) => {}
+            _ = pass(&inst, cause) => {}
         }
         if inst.settings.notify_batch.is_zero() {
             tokio::select! {
@@ -330,38 +400,69 @@ async fn run(inst: Arc<MailInstance>, mut stop: watch::Receiver<bool>) {
         tokio::select! {
             // A closed watch is a stop too: the instance that holds the sender is gone.
             _ = stop.wait_for(|stopped| *stopped) => return,
-            () = inst.after_commit.wake.notified() => {}
-            () = tokio::time::sleep(wait) => {}
+            () = inst.after_commit.wake.notified() => cause = PassCause::Wake,
+            () = tokio::time::sleep(wait) => cause = PassCause::Clock,
         }
     }
 }
 
-/// The time to the first `next_at` of a row that is not a push row, at most [`CLOCK_CHECK`].
+/// The time to the first `next_at` of a row that is not a push row, at most [`CLOCK_CHECK`]. A due row after a pass is
+/// a held row (a new row comes with a wake): the wait then lasts to the end of the first hold, so a failed write does
+/// not start a pass at once again.
 async fn next_wait(inst: &Arc<MailInstance>) -> Duration {
     let db = inst.cx.db().clone();
     let read =
         ferrobase_spawn::spawn_blocking(move || db.read(|conn| conn.query_row(READ_NEXT, [], |row| row.get::<_, i64>(0)).optional())).await;
-    match read {
-        Ok(Ok(Some(next))) => {
-            let left = u64::try_from(next.saturating_sub(inst.cx.clock().now_ms())).unwrap_or(0);
-            Duration::from_millis(left).min(CLOCK_CHECK)
-        }
+    let now = inst.cx.clock().now_ms();
+    let wait = match read {
+        Ok(Ok(Some(next))) => Duration::from_millis(u64::try_from(next.saturating_sub(now)).unwrap_or(0)).min(CLOCK_CHECK),
         _ => CLOCK_CHECK,
+    };
+    if wait.is_zero() {
+        return inst.after_commit.held_wait(now).map_or(wait, |held| held.min(CLOCK_CHECK));
     }
+    wait
 }
 
-/// One pass over the due rows: a page of [`PAGE`] rows at a time, after the last row of the page before, until no due
-/// row is left. A row that is retried gets a later `next_at`, so the pass does not read it again.
-async fn pass(inst: &Arc<MailInstance>) -> usize {
+/// One pass: for [`PassCause::Start`] first each push row (the load of a new task), then the due rows; a page of
+/// [`PAGE`] rows at a time, after the last row of the page before, until no row is left. A row that is retried gets a
+/// later `next_at` and a batched push row is parked, so the pass does not read them again. A held row is skipped.
+async fn pass(inst: &Arc<MailInstance>, cause: PassCause) -> usize {
     let _gate = inst.after_commit.gate.lock().await;
     let now = inst.cx.clock().now_ms();
+    let mut ended = 0;
+    if cause == PassCause::Start {
+        ended += pages(inst, Read::Push, now).await;
+    }
+    ended += pages(inst, Read::Due, now).await;
+    inst.after_commit.count(|counts| {
+        counts.passes = counts.passes.saturating_add(1);
+        counts.first.get_or_insert(cause);
+    });
+    ended
+}
+
+/// Which rows a page reads.
+#[derive(Debug, Clone, Copy)]
+enum Read {
+    /// The rows with `next_at <= now`.
+    Due,
+    /// Each push row.
+    Push,
+}
+
+/// Runs the rows of `read`, page after page. Gives the rows whose work ended or went into the batch.
+async fn pages(inst: &Arc<MailInstance>, read: Read, now: i64) -> usize {
     let mut after = (i64::MIN, String::new());
     let mut ended = 0;
     loop {
-        let Some(rows) = read_due(inst, now, after.clone()).await else { break };
+        let Some(rows) = read_page(inst, read, now, after.clone()).await else { break };
         let full = rows.len() == PAGE;
         for pending in rows {
             after = (pending.created_at, pending.id.clone());
+            if inst.after_commit.is_held(&pending.id, now) {
+                continue;
+            }
             if !matches!(run_row(inst, &pending, now).await, End::Skip) {
                 ended += 1;
             }
@@ -370,18 +471,36 @@ async fn pass(inst: &Arc<MailInstance>) -> usize {
             break;
         }
     }
-    inst.after_commit.count(|counts| counts.passes = counts.passes.saturating_add(1));
     ended
 }
 
-/// The due rows after `after` (`created_at`, `id`); `None` when there is none or the read failed (one `warn` line).
-async fn read_due(inst: &Arc<MailInstance>, now: i64, (created, id): (i64, String)) -> Option<Vec<Pending>> {
+/// The rows of `read` after `after` (`created_at`, `id`); `None` when there is none or the read failed (one `warn`
+/// line).
+async fn read_page(inst: &Arc<MailInstance>, read: Read, now: i64, (created, id): (i64, String)) -> Option<Vec<Pending>> {
     let db = inst.cx.db().clone();
     let limit = i64::try_from(PAGE).unwrap_or(i64::MAX);
     let read = ferrobase_spawn::spawn_blocking(move || {
         db.read(move |conn| {
-            let mut statement = conn.prepare(READ_DUE)?;
-            let rows = statement.query_map(rusqlite::params![now, created, id, limit], |row| {
+            let (mut statement, params) = match read {
+                Read::Due => (
+                    conn.prepare(READ_DUE)?,
+                    rusqlite::params_from_iter(vec![
+                        rusqlite::types::Value::Integer(now),
+                        rusqlite::types::Value::Integer(created),
+                        rusqlite::types::Value::Text(id),
+                        rusqlite::types::Value::Integer(limit),
+                    ]),
+                ),
+                Read::Push => (
+                    conn.prepare(READ_PUSH)?,
+                    rusqlite::params_from_iter(vec![
+                        rusqlite::types::Value::Integer(created),
+                        rusqlite::types::Value::Text(id),
+                        rusqlite::types::Value::Integer(limit),
+                    ]),
+                ),
+            };
+            let rows = statement.query_map(params, |row| {
                 Ok(Pending {
                     id: row.get(0)?,
                     kind: row.get(1)?,
@@ -425,7 +544,8 @@ async fn run_row(inst: &Arc<MailInstance>, pending: &Pending, now: i64) -> End {
                 code = code.as_str(),
                 "a row of after-commit work cannot read its message"
             );
-            return End::Skip;
+            // A retry: the row gets a later `next_at` (and the retry window), so the next pass does not read it at once.
+            return finish(inst, pending, End::Retry, now).await;
         }
     };
     let end = match index {
@@ -444,13 +564,17 @@ async fn run_row(inst: &Arc<MailInstance>, pending: &Pending, now: i64) -> End {
     finish(inst, pending, end, now).await
 }
 
-/// Ends a row: a delete, a retry (or a drop at the end of the retry window), or nothing.
+/// Ends a row: a delete, a retry (or a drop at the end of the retry window), a park, or nothing. A failed write holds
+/// the row until the retry delay of its next attempt.
 async fn finish(inst: &Arc<MailInstance>, pending: &Pending, end: End, now: i64) -> End {
     let runner = &inst.after_commit;
+    let hold = || runner.hold(std::slice::from_ref(&pending.id), now.saturating_add(retry_delay_ms(pending.attempts.saturating_add(1))));
     match end {
         End::Delete => {
             if delete_rows(inst, vec![pending.id.clone()]).await {
                 runner.count(|counts| counts.done = counts.done.saturating_add(1));
+            } else {
+                hold();
             }
             End::Delete
         }
@@ -463,6 +587,8 @@ async fn finish(inst: &Arc<MailInstance>, pending: &Pending, end: End, now: i64)
             );
             if delete_rows(inst, vec![pending.id.clone()]).await {
                 runner.count(|counts| counts.dropped = counts.dropped.saturating_add(1));
+            } else {
+                hold();
             }
             End::Delete
         }
@@ -487,11 +613,30 @@ async fn finish(inst: &Arc<MailInstance>, pending: &Pending, end: End, now: i64)
                     code = "retry_write",
                     "the retry of a row was not written"
                 );
+                hold();
             }
             End::Retry
         }
         End::Batched => {
             runner.count(|counts| counts.batched = counts.batched.saturating_add(1));
+            let (db, id) = (inst.cx.db().clone(), pending.id.clone());
+            let written = ferrobase_spawn::spawn_blocking(move || {
+                db.write(move |tx| {
+                    tx.execute(PARK_ROW, rusqlite::params![id, PARKED])?;
+                    Ok(())
+                })
+            })
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::warn!(
+                    event = "mail_after_commit_failed",
+                    kind = pending.kind.as_str(),
+                    id = pending.message.as_str(),
+                    code = "park",
+                    "a push row in the batch was not parked"
+                );
+                hold();
+            }
             End::Batched
         }
         End::Skip => End::Skip,
@@ -602,7 +747,11 @@ async fn hook(inst: &Arc<MailInstance>, pending: &Pending) -> End {
         return End::Retry;
     };
     let (owner, message) = (Arc::clone(inst), pending.message.clone());
-    let called = ferrobase_spawn::spawn(async move { hook.run(&owner, &message).await }).await;
+    let task = ferrobase_spawn::spawn(async move { hook.run(&owner, &message).await });
+    // A pass that ends at the stop drops this future: the guard then ends the hook's task too (no task of an old instance
+    // runs on after a stop).
+    let _abort = AbortOnDrop(task.abort_handle());
+    let called = task.await;
     let code = match called {
         Ok(Ok(())) => return End::Delete,
         Ok(Err(HookError::Retry)) => return End::Retry,
@@ -617,4 +766,13 @@ async fn hook(inst: &Arc<MailInstance>, pending: &Pending) -> End {
         "an after-commit hook failed"
     );
     End::Delete
+}
+
+/// Ends a task at its drop (an abort after the end of the task does nothing).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

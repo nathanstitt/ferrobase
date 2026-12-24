@@ -389,6 +389,26 @@ async fn a_retry_after_a_failure() {
     }
 }
 
+/// The number of rows of `_mailproto_after_commit` (the instance of the fixture starts no runner, so no row goes).
+fn after_commit_rows(fx: &Fx) -> i64 {
+    fx.h.cx()
+        .db()
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM _mailproto_after_commit", [], |row| row.get(0)))
+        .expect("the count of the pending rows")
+}
+
+/// The message ids of the rows of `_mailproto_after_commit`.
+fn after_commit_messages(fx: &Fx) -> BTreeSet<String> {
+    fx.h.cx()
+        .db()
+        .read(|conn| {
+            let mut statement = conn.prepare("SELECT message FROM _mailproto_after_commit")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<BTreeSet<_>>>()
+        })
+        .expect("the read of the pending rows")
+}
+
 /// D4b (carry 2, R-MAIL-2): a copy is `Duplicate` only when its mailbox has an inbound row of the last 7 days with the
 /// same `Message-ID` and the same `b=` of a verified DKIM signature aligned with the From domain. The twins are each
 /// stored: another `b=`, no DKIM signature, a signature that does not verify, a signature that is not aligned, another
@@ -402,7 +422,10 @@ async fn the_dedupe_needs_the_same_verified_signature() {
     let first_ids = stored_ids(&first);
     assert_eq!(first_ids.len(), 1, "{first:?}");
     assert_eq!(first_ids.iter().next().cloned(), jobs.try_recv().ok(), "the stored copy reaches the extraction queue");
+    let pending_before = after_commit_rows(&fx);
+    assert!(pending_before > 0, "the stored copy has its pending rows");
     let again = deliver(&fx, vec![ann()], signed.as_bytes()).await;
+    assert_eq!(after_commit_rows(&fx), pending_before, "a duplicate writes no pending row (Task 12 carry 1)");
     let again_copies = copies(&again);
     let [(_, CopyOutcome::Duplicate { message: same })] = again_copies.as_slice() else { panic!("a duplicate: {again:?}") };
     assert_eq!(BTreeSet::from([same.clone()]), first_ids, "the id of the stored copy");
@@ -432,8 +455,11 @@ async fn the_dedupe_needs_the_same_verified_signature() {
         let raw = unsigned_id.replacen("From: ", &format!("Message-ID: <{id}>\r\nFrom: "), 1);
         assert_eq!(stored_ids(&deliver(&fx, vec![ann()], raw.as_bytes()).await).len(), 1, "another Message-ID {id}");
     }
-    // Another mailbox.
-    assert_eq!(stored_ids(&deliver(&fx, vec![bob()], signed.as_bytes()).await).len(), 1, "another mailbox is stored");
+    // Another mailbox, in one delivery with a duplicate copy for ann: the batch writes the copy of bob, and no pending row
+    // of the duplicate copy (each pending row names a stored message; Task 12 carry 1).
+    assert_eq!(stored_ids(&deliver(&fx, vec![ann(), bob()], signed.as_bytes()).await).len(), 1, "another mailbox is stored");
+    let orphans: Vec<String> = after_commit_messages(&fx).into_iter().filter(|message| !fx.all_messages().contains(message)).collect();
+    assert!(orphans.is_empty(), "a pending row of a duplicate copy: {orphans:?}");
     // A row older than 7 days.
     fx.h.clock().advance(Duration::from_millis(7 * DAY_MS + 1));
     assert_eq!(stored_ids(&deliver(&fx, vec![ann()], signed.as_bytes()).await).len(), 1, "a row older than 7 days");
