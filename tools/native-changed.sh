@@ -7,9 +7,12 @@
 #   tools/native-changed.sh < paths         one changed path on each line
 #
 # The paths that count: native/ (its specs, its sources and the generator scripts), tools/native-module-templates/ (the
-# templates of the generator), client/src/files*, e2e-native/fixture/package.json and pnpm-lock.yaml, and the job
-# itself (.github/workflows/ci.yml, this script and its test). The diff starts at the merge base, so a change of the
-# base after the branch point does not count. --no-renames gives the old path of a move too.
+# templates of the generator), client/src/files*, the files of the fixture that change its native build (package.json,
+# pnpm-lock.yaml, pnpm-workspace.yaml, patches/, react-native.config.cjs, vite.config.ts, ios/, e2e-network/),
+# e2e-native/build-binaries.sh and the lib files that change the binary that it builds (android-network-config.py,
+# ios-network-config.sh, ios-prebuilt.sh; not its lock and record helpers), and the job itself
+# (.github/workflows/ci.yml, this script and its test). The diff starts at the merge base, so a change of the base after
+# the branch point does not count. --no-renames gives the old path of a move too.
 # Exit 0 with true or false; 2 on bad usage; another code, with no output, when git fails.
 set -eu
 
@@ -19,6 +22,11 @@ changed() {
         case "$path" in
             native/* | tools/native-module-templates/* | client/src/files* | \
                 e2e-native/fixture/package.json | e2e-native/fixture/pnpm-lock.yaml | \
+                e2e-native/fixture/pnpm-workspace.yaml | e2e-native/fixture/patches/* | \
+                e2e-native/fixture/react-native.config.cjs | e2e-native/fixture/vite.config.ts | \
+                e2e-native/fixture/ios/* | e2e-native/fixture/e2e-network/* | e2e-native/build-binaries.sh | \
+                e2e-native/lib/android-network-config.py | e2e-native/lib/ios-network-config.sh | \
+                e2e-native/lib/ios-prebuilt.sh | \
                 .github/workflows/ci.yml | tools/native-changed.sh | tools/native-changed-test.sh)
                 found=true
                 ;;
