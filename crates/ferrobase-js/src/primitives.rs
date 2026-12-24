@@ -467,7 +467,7 @@ fn aggregate_of(message: &Map<String, Value>, name: &str) -> Result<AggregateQue
     };
     let measures = match message.get("measures") {
         None | Some(Value::Null) => Vec::new(),
-        Some(value) => serde_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
+        Some(value) => ferrobase_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
     };
     Ok(AggregateQuery { group_by, measures })
 }
@@ -596,7 +596,7 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
 /// Parses one request of the package `package`, which can address what `access` says.
 fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
-        serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
+        ferrobase_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
     let view = match message.get("view").and_then(Value::as_str) {
         Some("global") => View::Global,
@@ -732,7 +732,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         // again (`serve_publish`).
         "publish" => Request::Publish {
             channel: text_of(&message, "channel", &name)?.to_string(),
-            data: serde_json::from_str(text_of(&message, "data", &name)?)
+            data: ferrobase_json::from_str(text_of(&message, "data", &name)?)
                 .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
         },
         // `db.auditLog(query)`: on the global `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`; never on a
@@ -1518,7 +1518,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
     if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
         return text;
     }
-    match serde_json::from_str::<Map<String, Value>>(&text) {
+    match ferrobase_json::from_str::<Map<String, Value>>(&text) {
         Ok(mut answer) => {
             answer.insert("diverged".to_string(), Value::Bool(true));
             Value::Object(answer).to_string()
@@ -1531,7 +1531,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
 /// call, `{"memoryBytes": n}`. `None` for each other request.
 #[cfg(feature = "test-support")]
 fn test_memory(outside: &Outside, request: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(request).ok()?;
+    let value: Value = ferrobase_json::from_str(request).ok()?;
     (value.get("op")?.as_str()? == "test.memory").then(|| json!({ "memoryBytes": outside.memory_bytes }).to_string())
 }
 

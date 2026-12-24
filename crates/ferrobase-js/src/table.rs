@@ -775,7 +775,7 @@ fn data_value(raw: &RawRegistration, decl: &RegistryDecl) -> Result<Value, Strin
     let Some(text) = &raw.payload else {
         return Err("is not JSON".to_string());
     };
-    let value: Value = serde_json::from_str(text).map_err(|_| "is not JSON".to_string())?;
+    let value: Value = ferrobase_json::from_str(text).map_err(|_| "is not JSON".to_string())?;
     (decl.check)(&value).map_err(|fault| format!("is not valid at `{}`: {}", shown(&fault.path), shown(&fault.why)))?;
     Ok(value)
 }
@@ -1036,7 +1036,7 @@ fn check_cron(
         return Err(refuse(format!("{function}: the job name of the schedule `{name}` is not a text"), position));
     };
     let payload = payload.as_deref().unwrap_or("null");
-    if payload.len() > ferrobase_data::MAX_JOB_PAYLOAD || serde_json::from_str::<serde_json::Value>(payload).is_err() {
+    if payload.len() > ferrobase_data::MAX_JOB_PAYLOAD || ferrobase_json::from_str::<serde_json::Value>(payload).is_err() {
         return Err(refuse(
             format!("{function}: the payload of the schedule `{name}` must be JSON of at most {} bytes", ferrobase_data::MAX_JOB_PAYLOAD),
             position,
@@ -1192,7 +1192,7 @@ fn check_channel(
 ) -> Result<ChannelEntry, LoadError> {
     let short = channel_name(raw, function, position)?;
     let full = format!("{}.{short}", raw.package);
-    let options = raw.payload.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let options = raw.payload.as_deref().and_then(|text| ferrobase_json::from_str::<Value>(text).ok());
     let Some(Value::Object(options)) = options else {
         return Err(refuse(format!("{function}: the registration of `{full}` is not complete"), position));
     };

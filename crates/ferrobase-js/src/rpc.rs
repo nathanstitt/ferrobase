@@ -283,7 +283,7 @@ impl Pool {
         record_end(&span, started, Outcome::of_result(&result));
         let (session_ended, seq) = (seq.caller_gone(), seq.get());
         match result {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(text) => match ferrobase_json::from_str::<Value>(&text) {
                 Ok(value) => Ok(RpcAnswer { value, seq, session_ended }),
                 Err(cause) => {
                     tracing::error!(error = %cause, "rpc_failed: the result of a function is not JSON");

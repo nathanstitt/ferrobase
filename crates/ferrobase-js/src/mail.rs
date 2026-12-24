@@ -149,7 +149,7 @@ fn content(json: &Value) -> Result<AppMailContent, String> {
             None => Value::Object(serde_json::Map::new()),
             Some(text) => {
                 let text = sized("data", text, 0, MAX_DATA_BYTES)?;
-                serde_json::from_str::<Value>(&text)
+                ferrobase_json::from_str::<Value>(&text)
                     .ok()
                     .filter(Value::is_object)
                     .ok_or_else(|| invalid("data is a JSON object of well-formed text"))?
@@ -171,7 +171,7 @@ fn content(json: &Value) -> Result<AppMailContent, String> {
 
 /// Reads the request `text` of `mail.send` again, and trusts none of it.
 fn read(text: &str) -> Result<AppMailRequest, String> {
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a mail request is a JSON object"));
     };
     let to = optional_text(&json, "to")?.ok_or_else(|| invalid("to is required"))?;

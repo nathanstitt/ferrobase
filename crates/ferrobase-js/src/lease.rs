@@ -603,7 +603,7 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
         return Ok(HookReply::Done);
     }
     let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
-    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let fields: Map<String, Value> = ferrobase_json::from_str(result).map_err(|_| bad())?;
     let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
     Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
@@ -612,7 +612,7 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
 /// it against its field.
 fn parse_row(text: &str) -> Result<Row, String> {
     let fields: Map<String, Value> =
-        serde_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
+        ferrobase_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 

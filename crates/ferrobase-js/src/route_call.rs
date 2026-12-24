@@ -432,7 +432,7 @@ fn head_of(json: &Value) -> Result<(u16, Vec<(String, String)>), String> {
 /// `{ "done": true }`.
 pub(crate) fn respond(text: &str, bytes: Option<Bytes>, streams: &StreamTable, head: &HeadSlot) -> String {
     let refuse = |why: &str| unavailable_here(format!("respond: {why}"));
-    let Ok(json) = serde_json::from_str::<Value>(text) else { return refuse("the request is not JSON") };
+    let Ok(json) = ferrobase_json::from_str::<Value>(text) else { return refuse("the request is not JSON") };
     let (status, headers) = match head_of(&json) {
         Ok(parts) => parts,
         Err(why) => return refuse(&why),
