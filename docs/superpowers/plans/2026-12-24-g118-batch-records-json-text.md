@@ -430,3 +430,14 @@ Task 3 (docs) adds: the `record` option, `written_not_sent` with `seq`, the rout
 | R22 | The native parse uses only safe rquickjs calls (`json_parse`, `catch`); no `unsafe`, no `JS_ResetUncatchableError`. | None if the facts test passes; if it fails, (ii) is dropped and the owner picks (i) or a cap. |
 | R23 | `create`/`update` with `record: false` give `undefined`, as `delete`/`batch` do. | A later wish for `{ id }` is an additive change. |
 | R24 | A write reply carries `seq` (`{"seq":N,"written":[…]}`); the text of the embedded module only, not a client wire. | None outside the binary. |
+
+---
+
+### Task 6: the stored-json scan uses the untrusted_json boundary of lane rawvalue-guard (coordinator, 2026-12-24)
+
+Starts only after the rawvalue-guard PR merges into main. `raw_value` stays on in the product (swc_sourcemap asks for it unconditionally); R14 stays (we do not add the feature), and no code relies on it being off.
+
+- [ ] **Step 1:** merge origin/main into the branch (one merge commit, both sides kept).
+- [ ] **Step 2: Write the tests (red first):** one per stored-json read path that the scan serves (`Value::from_stored` for a `json` field; the capture conversion `capture::convert_row`; `read_row` of the write path): a stored object whose first key is `$serde_json::private::Number` or `$serde_json::private::RawValue` gives the storage error of the untrusted_json refusal (from_stored `Err(StoredValueError::Json(_))`-equivalent; `read_row` a `storage` WriteError; `to_changes` an unreadable row).
+- [ ] **Step 3:** move the `Checked` scan and the R15/R25 fallbacks to the untrusted_json API (the token keys are refused there, so the fallbacks go). Keep the no-value scan and B2.
+- [ ] **Step 4:** run the new tests, `reassign_memory`, scalar/field_write tests, fmt, workspace clippy. Commit.
