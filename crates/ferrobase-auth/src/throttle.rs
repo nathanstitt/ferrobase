@@ -208,6 +208,21 @@ impl Map {
     }
 }
 
+/// Whether the auth service counts the limits of spec 14.2 ([`Throttles::Counted`], each server) or holds them
+/// ([`Throttles::Held`], only a start of `ferrobase test-server` by default, plan test-e2e Task 5c): one Playwright worker
+/// is one client address, and a long suite of it passes the limits of one address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Throttles {
+    /// Each class counts.
+    #[default]
+    Counted,
+    /// Each class of auth allows each request and counts nothing: A, M, T, P, S, G, R and K, and the ceilings of
+    /// [`Throttle::check_ceiling`] (the demo ceiling of a package). Class L (the connections of the
+    /// package listeners) is no limit of auth and still counts. The limits that the database holds (the wrong codes of a
+    /// second factor, `auth.mfa.*`) are not in the throttle and still apply.
+    Held,
+}
+
 /// The counters of the limits of spec 14.2.
 pub struct Throttle {
     timer: Arc<dyn Timer>,
@@ -215,6 +230,8 @@ pub struct Throttle {
     maps: HashMap<(LimitClass, KeyKind), Mutex<Map>>,
     /// The counters of [`Throttle::check_ceiling`].
     ceilings: Mutex<Map>,
+    /// [`Throttles::Held`]: each class but L, and each ceiling, allows each request and counts nothing.
+    held: bool,
 }
 
 impl Throttle {
@@ -250,17 +267,31 @@ impl Throttle {
         .into_iter()
         .collect();
         let maps = rules.keys().map(|key| (*key, Mutex::new(Map::default()))).collect();
-        Throttle { timer, rules, maps, ceilings: Mutex::new(Map::default()) }
+        Throttle { timer, rules, maps, ceilings: Mutex::new(Map::default()), held: false }
+    }
+
+    /// [`Throttle::new`] that counts as `throttles` says.
+    #[must_use]
+    pub fn with_throttles(settings: &AuthSettings, timer: Arc<dyn Timer>, throttles: Throttles) -> Throttle {
+        Throttle { held: throttles == Throttles::Held, ..Throttle::new(settings, timer) }
+    }
+
+    /// True when the throttle holds `class`: [`Throttles::Held`], and a class of auth (not L).
+    fn holds(&self, class: LimitClass) -> bool {
+        self.held && class != LimitClass::L
     }
 
     /// As [`Throttle::check`] for a rule that the caller gives at each call (each request counts): the demo ceiling of
     /// a package (`DEMO_STARTS_PER_HOUR`). One key is used with one limit and one window; the counters of all such keys are
-    /// in one map, bounded at [`MAX_KEYS`].
+    /// in one map, bounded at [`MAX_KEYS`]. [`Throttles::Held`] holds it as it holds a class of auth.
     ///
     /// # Errors
     ///
     /// `rate_limited` (429) with `retry_after`.
     pub fn check_ceiling(&self, key: &ThrottleKey, limit: u32, window: Duration) -> AuthResult<()> {
+        if self.held {
+            return Ok(());
+        }
         let rule = Rule { limit, window, each_request: true, lock: None };
         check_rule(rule, &self.ceilings, key, self.timer.now_ms())
     }
@@ -285,6 +316,9 @@ impl Throttle {
     ///
     /// `rate_limited` (429) with `retry_after`: the seconds until the count falls below the limit (or the lock ends).
     pub fn check(&self, class: LimitClass, key: &ThrottleKey) -> AuthResult<()> {
+        if self.holds(class) {
+            return Ok(());
+        }
         let Some((rule, map)) = self.lookup(class, key) else { return Ok(()) };
         check_rule(rule, map, key, self.timer.now_ms())
     }
@@ -297,6 +331,9 @@ impl Throttle {
     /// As [`Throttle::fail`], and true when this failure started the lock of `key` (class S). Under the map's mutex, so
     /// of two failures at once only one starts the lock: the caller writes one event for it.
     pub fn fail_locks(&self, class: LimitClass, key: &ThrottleKey) -> bool {
+        if self.holds(class) {
+            return false;
+        }
         let Some((rule, map)) = self.lookup(class, key) else { return false };
         let now = self.timer.now_ms();
         let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);

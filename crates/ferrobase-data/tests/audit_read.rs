@@ -14,8 +14,9 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    AuditEntry, AuditReaders, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName,
-    Row, RowId, RowRule, RuleTree, Schema, SchemaError, SessionKindValue, SessionValues, User, Value, condition_from_str, test_id,
+    AuditEntry, AuditInstall, AuditReaders, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options,
+    PackageName, Row, RowId, RowRule, RuleTree, Schema, SchemaError, SessionKindValue, SessionValues, User, Value, condition_from_str,
+    test_id,
 };
 
 /// The core: `users` (with `superuser`), `user_groups`, `group_members` and `audit` with its read rule.
@@ -186,11 +187,11 @@ fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only() {
         parent: None,
         readers: AuditReaders::Rule,
     };
-    assert!(db.install_audit(vec![loose], 1).unwrap());
+    assert_eq!(db.install_audit(vec![loose], 1).unwrap(), AuditInstall::Installed);
     db.write_as(&Authority::Full, vec![insert("demo/loose", "l1", &[("title", text("l")), ("group_id", text(&test_id("g1")))])]).unwrap();
     assert_eq!(read(&db, &user("bob"), "demo/loose"), [test_id("l1")], "registered: each user reads loose");
 
-    assert!(db.install_audit(Vec::new(), 2).unwrap());
+    assert_eq!(db.install_audit(Vec::new(), 2).unwrap(), AuditInstall::Installed);
 
     assert_eq!(all(&db, "demo/loose"), [test_id("l1")], "the row stays");
     assert_eq!(read(&db, &user("bob"), "demo/loose"), Vec::<String>::new());

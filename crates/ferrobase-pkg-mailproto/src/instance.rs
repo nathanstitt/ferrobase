@@ -50,6 +50,9 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
     #[cfg(feature = "test-support")]
     batch_hook: Mutex<Option<BatchHook>>,
+    /// A test seam (feature `test-support`): it runs in the follower before it sends each slim batch.
+    #[cfg(feature = "test-support")]
+    send_hook: Mutex<Option<SendHook>>,
     /// A test seam (feature `test-support`): the summaries of the thread task fail for each mailbox for which it gives
     /// `true` (see [`ThreadsFault`]).
     #[cfg(feature = "test-support")]
@@ -73,6 +76,11 @@ pub struct MailInstance {
 /// The test seam of the batches of the follow: it gets the task and the batch.
 #[cfg(feature = "test-support")]
 pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
+
+/// The test seam of the follower: it gets each slim batch before the follower sends it to the tasks and to
+/// [`MailInstance::changes`]. A hook that waits holds the follower, and so each later batch.
+#[cfg(feature = "test-support")]
+pub type SendHook = Arc<dyn Fn(&ChangeBatch) + Send + Sync>;
 
 /// The test seam of the thread task: it gets the id of a mailbox, and `true` makes the summaries of that mailbox fail, in
 /// a full pass and in a batch with a changed state row of the mailbox.
@@ -133,6 +141,8 @@ impl MailInstance {
             follow_counts: watch::Sender::new(FollowCounts::default()),
             #[cfg(feature = "test-support")]
             batch_hook: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            send_hook: Mutex::default(),
             #[cfg(feature = "test-support")]
             threads_fault: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
@@ -278,6 +288,26 @@ impl MailInstance {
     #[cfg(feature = "test-support")]
     pub fn set_batch_hook(&self, hook: BatchHook) {
         *self.batch_hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Sets the test seam of the follower (feature `test-support`): `hook` runs before the follower sends each later slim
+    /// batch.
+    #[cfg(feature = "test-support")]
+    pub fn set_send_hook(&self, hook: SendHook) {
+        *self.send_hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Runs the test seam of the follower for `batch` (feature `test-support`; else nothing).
+    pub(crate) fn send_hook(&self, batch: &ChangeBatch) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self.send_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(hook) = hook {
+                hook(batch);
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = batch;
     }
 
     /// Runs the test seam of the batches for `task` and `batch` (feature `test-support`; else nothing).

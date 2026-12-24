@@ -7,7 +7,7 @@ use std::time::Duration;
 use ferrobase_auth::{
     Actor,
     links::Template,
-    mail::{MAIL_QUEUE, MAIL_WORKERS, Mail, MailKind},
+    mail::{DropReason, DroppedMail, MAIL_QUEUE, MAIL_WORKERS, Mail, MailKind},
     test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{Clock as _, WriteError, test_id};
@@ -926,6 +926,121 @@ async fn a_hanging_mailer_fills_a_capped_queue() {
     assert!(!captured.contains("over@example.test"), "the dropped mail did not go");
 }
 
+/// Plan test-e2e, Task 5c (fix round 1, item 1): with the queue full, the mailer gets a note of each mail that the queue
+/// refused, with its target and kind and the reason `queue_full`: a mail of `send_mail` and the job of R13. Below the
+/// cap there is no note (the control).
+#[tokio::test]
+async fn a_full_queue_notes_each_refused_mail_with_its_target() {
+    let auth = TestAuth::start(tinycld()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("worker{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = ferrobase_spawn::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for n in 0..MAIL_QUEUE {
+        auth.auth().send_test_mail(&format!("queued{n}@example.test"));
+    }
+    assert_eq!(auth.dropped_mails(), Vec::new(), "no note below the cap");
+    // The note has the normal form of the address (fix round 2, item 6).
+    auth.auth().send_test_mail("Over@Example.test");
+    assert_eq!(reset_request(&auth, "Full@Example.test").await.status, 202);
+    let full = |to: &str, kind| DroppedMail { to: Some(to.to_string()), kind, reason: DropReason::QueueFull };
+    assert_eq!(
+        auth.dropped_mails(),
+        vec![full("over@example.test", MailKind::PasswordChanged), full("full@example.test", MailKind::Reset)]
+    );
+    drop(hold.release);
+    drop(reached);
+    auth.mails().await;
+    auth.mail_events_settled().await;
+}
+
+/// Plan test-e2e, Task 5c (fix round 1, item 3): R13 for text that is no address, and R15 of a user with no address,
+/// send no mail; each gives a note with no target and the reason `unknown_target`. The control: R15 of a user with an
+/// address sends its mail and gives no note.
+#[tokio::test]
+async fn a_request_with_no_valid_target_notes_a_dropped_mail() {
+    let auth = TestAuth::start(tinycld()).await;
+    assert_eq!(reset_request(&auth, "not an address").await.status, 202);
+    auth.mails().await;
+    let none = |kind| DroppedMail { to: None, kind, reason: DropReason::UnknownTarget };
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset)]);
+    let user = auth.make_user("member").await;
+    let token = auth.sign_in(&user).await.access_token;
+    let verify = |token: String| {
+        let auth = &auth;
+        async move { auth.http().with_bearer(&token).post("/api/auth/email/verify/request", &json!({})).await.status }
+    };
+    assert_eq!(verify(token.clone()).await, 202);
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Verify).await.len(), 1, "the control: the mail went");
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset)], "the control: no note");
+    remove_address(&auth, &user.id);
+    assert_eq!(verify(token).await, 202);
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset), none(MailKind::Verify)]);
+}
+
+/// Sets the address of the user `id` to NULL, with a write of the test.
+fn remove_address(auth: &TestAuth, id: &str) {
+    let id = id.to_string();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET email = NULL WHERE id = ?1", [&id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the address is gone");
+}
+
+/// Plan test-e2e, Task 5c (fix round 2, item 1): R45 with `sendMail` and no `sendTo` for a user with no address sends
+/// no mail and gives a note with no target and the reason `unknown_target`. The controls: with `sendTo` the mail goes,
+/// and with no `sendMail` there is no note.
+#[tokio::test]
+async fn a_manager_reset_for_a_user_with_no_address_notes_a_dropped_mail() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let member = auth.make_user("member").await;
+    remove_address(&auth, &member.id);
+    let reply = reset_link(&auth, &token, &member.id, &json!({"sendMail": true, "sendTo": "elsewhere@example.test"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(mails_to(&auth, "elsewhere@example.test", MailKind::Reset).await.len(), 1, "the control: the mail went");
+    assert_eq!(reset_link(&auth, &token, &member.id, &json!({})).await.status, 200);
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), Vec::new(), "the controls: no note");
+    let reply = reset_link(&auth, &token, &member.id, &json!({"sendMail": true})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), vec![DroppedMail { to: None, kind: MailKind::Reset, reason: DropReason::UnknownTarget }]);
+}
+
+/// Plan test-e2e, Task 5c (fix round 2, item 4): a storage error in the job of R13 sends no mail and gives a note with
+/// the target and the reason `failed`. The control: before the fault the mail goes and there is no note.
+#[tokio::test]
+async fn a_reset_that_fails_in_its_job_notes_a_failed_mail() {
+    let auth = TestAuth::start(tinycld()).await;
+    let user = auth.make_user("member").await;
+    assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Reset).await.len(), 1, "the control: the mail went");
+    assert_eq!(auth.dropped_mails(), Vec::new(), "the control: no note");
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute_batch("CREATE TRIGGER test_no_token BEFORE INSERT ON _auth_tokens BEGIN SELECT RAISE(ABORT, 'test'); END")
+                .map_err(WriteError::from)
+        })
+        .expect("the trigger");
+    assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Reset).await.len(), 1, "no second mail");
+    assert_eq!(auth.dropped_mails(), vec![DroppedMail { to: Some(user.email.clone()), kind: MailKind::Reset, reason: DropReason::Failed }]);
+}
+
 /// Review 22, item 4: at shutdown each queued mail is logged as dropped, and a mail after it is dropped. The mails that
 /// the workers hold still go.
 #[tokio::test]
@@ -1140,7 +1255,10 @@ async fn invite_by_mail_proves_the_address() {
     let owner = auth.make_user("owner").await;
     let token = auth.sign_in(&owner).await.access_token;
     let admin = auth.http().with_bearer(&token);
-    let invite = |name: &str, send_mail: bool| json!({"id": test_id(name), "email": format!("{name}@example.test"), "role": "member", "sendMail": send_mail});
+    let invite = |name: &str, send_mail: bool| {
+        let email = format!("{name}@example.test");
+        json!({"id": test_id(name), "email": email, "role": "member", "sendMail": send_mail})
+    };
     let accept = |invite_token: String| {
         let http = auth.http();
         async move {

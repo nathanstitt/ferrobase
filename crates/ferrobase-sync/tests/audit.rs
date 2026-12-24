@@ -8,7 +8,7 @@
 //!
 //! Test rules: no sleep, no time bound but `HANG_GUARD`. A count of the hub (`FeedCounts::full_queries`) shows the full
 //! queries of the change feed.
-use ferrobase_data::{AuditRegistration, PackageName, User};
+use ferrobase_data::{AuditInstall, AuditRegistration, PackageName, User};
 use ferrobase_sync::auth::SessionKind;
 use ferrobase_sync::test_support::{Client, Held, TestAuthenticator, TestServer, start, start_with_managers, test_id};
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ fn registrations(loose: bool) -> Vec<AuditRegistration> {
 }
 
 fn install(server: &TestServer, set: Vec<AuditRegistration>, stamp: u64) {
-    assert!(server.database.install_audit(set, stamp).unwrap(), "the install of stamp {stamp}");
+    assert_eq!(server.database.install_audit(set, stamp).unwrap(), AuditInstall::Installed, "the install of stamp {stamp}");
 }
 
 fn commit(server: &TestServer, user: &User, ops: Value) -> u64 {
