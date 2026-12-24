@@ -222,7 +222,7 @@ fn level_number(level: tracing::Level) -> i64 {
 }
 
 fn json_of(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+    ferrobase_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
 /// The newest `limit` rows that match, oldest first, and whether more rows match. `now_ms` is the time of

@@ -74,7 +74,7 @@ impl ServiceAccount {
         if json.len() > MAX_ACCOUNT_BYTES {
             return Err(fault);
         }
-        let Ok(Value::Object(mut members)) = serde_json::from_str::<Value>(json) else {
+        let Ok(Value::Object(mut members)) = ferrobase_json::from_str::<Value>(json) else {
             return Err(fault);
         };
         // The key leaves the parsed value at once, so it is erased when it is dropped.
@@ -343,7 +343,7 @@ impl Fcm {
             500..=599 => return Err(PushError::Unavailable),
             _ => return Err(PushError::BadAnswer),
         }
-        let Ok(Value::Object(mut answer)) = serde_json::from_slice::<Value>(&body) else {
+        let Ok(Value::Object(mut answer)) = ferrobase_json::from_slice::<Value>(&body) else {
             return Err(PushError::BadAnswer);
         };
         let value = match answer.remove("access_token") {
@@ -401,7 +401,7 @@ fn classify(reply: &Reply) -> Delivery {
 
 /// Whether `error.details[].errorCode` of the body is `UNREGISTERED`. The code is compared with the fixed word only.
 fn is_unregistered(body: &[u8]) -> bool {
-    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let value: Value = ferrobase_json::from_slice(body).unwrap_or(Value::Null);
     value["error"]["details"]
         .as_array()
         .is_some_and(|details| details.iter().any(|detail| detail["errorCode"].as_str() == Some("UNREGISTERED")))
