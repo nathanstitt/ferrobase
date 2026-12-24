@@ -101,6 +101,10 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 
+# `mkfifo`: a `HEAD` that is a FIFO, as a safe call (the build identity tests). The version of Cargo.lock.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
+
 # All integration tests in one binary: each test binary links the whole dependency tree.
 [[test]]
 name = "integration"

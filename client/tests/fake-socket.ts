@@ -144,7 +144,7 @@ export const READY_TIME = 1_800_000_000_000
 
 /** The `user` and the `auth` of the `ready` of `ready()` (1c spec section 9.2). */
 export const READY_USER = { id: '01JEXAMPLE0000000000000001', role: 'member' }
-export const READY_AUTH = { kind: 'user', mfa: false, scopes: null }
+export const READY_AUTH = { kind: 'user', mfa: false, scopes: null, package: null, reason: null }
 
 /** The token of a `hello` to a fake socket: `test:<user>` (the form of the Rust tests' authenticator). */
 export function fakeToken(user: string): string {

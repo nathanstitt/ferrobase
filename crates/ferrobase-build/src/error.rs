@@ -1024,6 +1024,14 @@ pub enum BuildError {
     /// (spec section 6). The build stops before it replaces the output.
     #[error("the bundle cannot be an update: {0}")]
     Update(crate::native::UpdateError),
+    /// The process environment has a `FERROBASE_BUILD_COMMIT` that is not 40 or 64 lower-case hex characters. The
+    /// message does not hold the value.
+    #[error("the environment variable FERROBASE_BUILD_COMMIT must be 40 or 64 lower-case hex characters")]
+    InvalidBuildCommit,
+    /// The process environment has a `SOURCE_DATE_EPOCH` that is not whole seconds from 0 to 253402300799. The
+    /// message does not hold the value.
+    #[error("the environment variable SOURCE_DATE_EPOCH must be whole seconds since 1970, from 0 to 253402300799")]
+    InvalidSourceDateEpoch,
 }
 
 impl BuildError {
@@ -1129,6 +1137,8 @@ impl BuildError {
             BuildError::IosLinkSetMissing => "ios_link_set_missing",
             BuildError::FingerprintMismatch { .. } => "fingerprint_mismatch",
             BuildError::Update(_) => "ota_bundle_invalid",
+            BuildError::InvalidBuildCommit => "invalid_build_commit",
+            BuildError::InvalidSourceDateEpoch => "invalid_source_date_epoch",
         }
     }
 
@@ -1259,6 +1269,8 @@ impl BuildError {
             | BuildError::IosLinkSetMissing
             | BuildError::FingerprintMismatch { .. }
             | BuildError::Update(_)
+            | BuildError::InvalidBuildCommit
+            | BuildError::InvalidSourceDateEpoch
             | BuildError::HelpTokenTaken { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
@@ -1477,6 +1489,8 @@ mod tests {
             BuildError::IosLinkSetMissing,
             BuildError::FingerprintMismatch { given: text(), computed: text(), link_set: text() },
             BuildError::Update(crate::native::UpdateError::NoFingerprint),
+            BuildError::InvalidBuildCommit,
+            BuildError::InvalidSourceDateEpoch,
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -1575,7 +1589,9 @@ mod tests {
                 | BuildError::IosLinkSetInvalid { .. }
                 | BuildError::IosLinkSetMissing
                 | BuildError::FingerprintMismatch { .. }
-                | BuildError::Update(_) => {}
+                | BuildError::Update(_)
+                | BuildError::InvalidBuildCommit
+                | BuildError::InvalidSourceDateEpoch => {}
             }
         }
         all

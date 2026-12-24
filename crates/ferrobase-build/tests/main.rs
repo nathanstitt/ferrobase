@@ -3,6 +3,7 @@
 //! (`tests/numbers/main.rs`).
 mod assets;
 mod build;
+mod build_identity;
 mod cancel;
 mod client_imports;
 mod client_packages;

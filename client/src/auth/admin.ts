@@ -83,8 +83,15 @@ export interface AdminHelpers {
     revokeInvite(id: string): Promise<void>
     /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. An enable, a role change or a superuser
      * grant runs the app's seat rule: `seat_refused` (402, with the app's message) or `seat_check_failed` (503) (see
-     * `SEAT_CODES`). */
-    update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
+     * `SEAT_CODES`). `{ demoPackage }` alone sets the demo marker of the user to a package name, or clears it with `null`
+     * (a superuser and a fresh proof; `invalid_target` for a superuser, a manager or a user of the first role). A role change
+     * or a superuser grant of a user with the marker to one of those is `demo_user_role` (409). */
+    update(
+        id: string,
+        patch:
+            | { name?: string; role?: string; disabled?: boolean; superuser?: boolean; demoPackage?: never }
+            | { demoPackage: string | null; name?: never; role?: never; disabled?: never; superuser?: never },
+    ): Promise<UserView>
     /** R44: deletes a user, with a fresh proof. `transferTo` (a user id) gets the rows that the packages declare;
      * with none, the rows stay. */
     remove(id: string, options?: DeleteOptions & { transferTo?: string }): Promise<DeleteResult>
@@ -96,7 +103,7 @@ export interface AdminHelpers {
     signOut(id: string): Promise<void>
     /**
      * R48: a page of the events of the auth event log, newest first. A superuser reads each event; a manager reads the
-     * manager view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * manager view: the events about the own user and about each user who is not a superuser, of any role, of the kinds
      * that a manager may read. Each other caller gets `forbidden`.
      */
     events(filter?: EventFilter): Promise<EventPage>

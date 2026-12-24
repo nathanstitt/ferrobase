@@ -306,6 +306,7 @@ struct AttachedServices {
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
     auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
     auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
@@ -1611,8 +1612,11 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
+        // The email proof of this attempt (R7): the side requests and each database request of the attempt share it, and
+        // no other attempt, call or `after()` run sees it.
+        let proof = Arc::new(crate::package_sessions::ProofSlot::default());
         let cancels = crate::user_reads::ReadCancels::default();
-        let context = self.side_context(services, call, &call_package, cancels.clone());
+        let context = self.side_context(services, call, &call_package, (&proof, cancels.clone()));
         // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
         // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
         let mut reads = crate::user_reads::UserReads::new(cancels);
@@ -1691,7 +1695,14 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive((&mut scope, &mut reads), call, deadline, &text, (claim.clone(), job.clone()), package);
+                    let primitive = self.primitive(
+                        (&mut scope, &mut reads),
+                        call,
+                        deadline,
+                        &text,
+                        (claim.clone(), job.clone(), proof.clone()),
+                        package,
+                    );
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1836,7 +1847,7 @@ impl Place {
         services: AttachedServices,
         call: &TopCall,
         package: &PackageName,
-        reads: crate::user_reads::ReadCancels,
+        (proof, reads): (&Arc<crate::package_sessions::ProofSlot>, crate::user_reads::ReadCancels),
     ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
@@ -1848,9 +1859,10 @@ impl Place {
             seed,
             listener: call.listener.clone(),
             // The caller of `ctx.auth.events` comes from the call, never from the text of a request.
-            route: call.route.as_ref().map(|route| route.scope()),
+            route: call.route.as_ref().map(|route| route.scope(proof.clone())),
             seq: call.seq.clone(),
             auth_events: services.auth_events,
+            sessions: services.sessions,
             auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
@@ -1882,6 +1894,7 @@ impl Place {
             push: pool.push(),
             convert: pool.convert(),
             auth_events: pool.auth_events(),
+            sessions: pool.sessions(),
             auth_delete: pool.auth_delete(),
             seed: pool.seed_services(),
         };
@@ -1918,7 +1931,7 @@ impl Place {
         call: &TopCall,
         ends: Instant,
         text: &str,
-        (claim, job): (Arc<WriteClaim>, Option<JobRun>),
+        (claim, job, proof): (Arc<WriteClaim>, Option<JobRun>, Arc<crate::package_sessions::ProofSlot>),
         package: PackageName,
     ) -> String {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
@@ -1933,7 +1946,7 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let route = call.route.as_ref().map(|route| route.scope());
+        let route = call.route.as_ref().map(|route| route.scope(proof));
         let access = self.generation.access.clone();
         let grants = self.generation.grants.clone();
         let registrations = self.generation.registrations.clone();

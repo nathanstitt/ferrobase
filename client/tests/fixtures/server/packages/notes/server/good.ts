@@ -34,6 +34,7 @@ import {
     type UserReadDb,
     type Where,
     authorize,
+    build,
     can,
     channels,
     convert,
@@ -62,6 +63,11 @@ import { fields } from './ferrobase-fields.ts'
 const note = fields['notes/notes']
 const author = fields['notes/authors']
 
+// The build identity: the commit of the app and the version of a package of the build.
+const appCommit: string | null = build.app.commit
+const notesVersion: string | undefined = build.packages['notes']?.version
+log.info('notes.build', 'the build', { appCommit, notesVersion })
+
 // The records of each address.
 const stored: Rec<'notes/notes'> = {
     id: 'n1',
@@ -77,8 +83,9 @@ const stored: Rec<'notes/notes'> = {
 }
 const draft: New<'notes/notes'> = { title: 'Milk', private: false, owner: 'u1' }
 // `role` is a private field of `users` (1c): `Rec<'users'>` has it as optional, and this record has it, so it is a `User`.
-// `deleted` has no field rule (1c, section 6a), so `Rec<'users'>` has it as required.
-const person = { id: 'u1', _version: 1, name: 'Ann', role: 'member', deleted: false } satisfies Rec<'users'>
+// `deleted` has no field rule (1c, section 6a), so `Rec<'users'>` has it as required. The demo marker `demo_package` is
+// private, as `role`: optional, and null when the user is no demo user.
+const person = { id: 'u1', _version: 1, name: 'Ann', role: 'member', deleted: false, demo_package: null } satisfies Rec<'users'>
 const order: OrderBy<'notes/notes'> = [{ field: 'title', direction: 'asc' }, { field: 'id', direction: 'desc', nulls: 'last' }]
 const values: SqlValue[] = [null, true, 1, 'a', ['a', 'b'], { a: 1 }]
 

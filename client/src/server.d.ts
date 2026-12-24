@@ -16,6 +16,7 @@
 
 declare module 'ferrobase:server' {
     import type { EventFilter, EventPage } from '@ferrobase/client/auth/events'
+    import type { BuildIdentity } from '@ferrobase/client/build-identity'
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
@@ -115,12 +116,28 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The user of a context (`ctx.user`): the id, the role and the session values that a rule reads (`session.kind`,
-     * `session.mfa`; 1c spec section 22a). It never holds a credential, a token or a secret. Server code that acts as a
-     * user (`db.as`) is a session of the kind `server` with no second factor, whatever `session` it is given.
+     * The user of a context (`ctx.user`): the id, the role and the session values (`session.kind`, `session.mfa`; 1c spec
+     * section 22a), with the package and the reason of a session of the kind `package` (null for each other kind). It
+     * never holds a credential, a token or a secret. Server code that acts as a user (`db.as`) is a session of the kind
+     * `server` with no second factor, whatever `session` it is given.
      */
     export interface Caller extends User {
-        readonly session: { readonly kind: 'user' | 'api_token' | 'impersonation' | 'server'; readonly mfa: boolean }
+        readonly session: {
+            readonly kind: 'user' | 'api_token' | 'impersonation' | 'package' | 'server'
+            readonly mfa: boolean
+            readonly package: string | null
+            readonly reason: string | null
+        }
+    }
+
+    /**
+     * `ctx.session` of a route and of a function of `rpc.define`: the kind of the caller's session, and the package that
+     * started a session of the kind `package` and its reason (null for each other kind). Frozen.
+     */
+    export interface CallSession {
+        readonly kind: 'user' | 'api_token' | 'impersonation' | 'package'
+        readonly package: string | null
+        readonly reason: string | null
     }
 
     /** A value of raw SQL. An array or an object binds as its JSON text, for `json_each`. */
@@ -638,7 +655,7 @@ declare module 'ferrobase:server' {
     export interface AuthContext {
         /**
          * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
-         * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
+         * manager view (the own events, and those of each user who is not a superuser, of any role, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
          * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`
@@ -651,6 +668,82 @@ declare module 'ferrobase:server' {
          * that has no caller, or a server with no auth service).
          */
         events(filter?: EventFilter): Promise<EventPage>
+        /** The users that the package signs in. Any package may use it: no capability is necessary. */
+        readonly users: {
+            /**
+             * The user of `email`, or a new one. The route call must first redeem an email-proof code of this package for
+             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. `role` must be in `auth.roles`, and must
+             * not be a manager role, `owner`, `admin` or `auth.firstRole` (else `invalid_target`, also for a user that
+             * exists). Give a constant role, never a value from the request.
+             * A user that is found (not deleted) comes back as it is, with no change, and `created` is false. A new user
+             * gets `role`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
+             * the seat check of the app (`hooks.beforeSeat`) sees the actor `package`. The event is `user.created`.
+             *
+             * It works only in a route call, outside a transaction (else `unavailable_here`). Other codes:
+             * `invalid_request` (a bad name, an unknown option), `invalid_email`, `invalid_target`, `rate_limited` (class K
+             * of the client address), `not_found` (the package is not installed now), `seat_refused` (402, the message of
+             * the app) and `conflict` (the email is taken outside the users of the server). Options that are not a plain
+             * object, and an `email`, a `role` or a `name` that is not a string, throw a `TypeError` (no code).
+             */
+            ensure(options: { readonly email: string; readonly role: string; readonly name?: string }): Promise<{
+                user: { id: string; role: string; name: string; email: string }
+                created: boolean
+            }>
+        }
+        /** The sessions that the package starts. Any package may use it: no capability is necessary. */
+        readonly sessions: {
+            /**
+             * Starts a session of the kind `package` for the user `userId`, and answers the sign-in answer for the route to
+             * put in its body. A browser request (one with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header)
+             * gets no `refreshToken`: the server adds the refresh cookie `__Host-fb_refresh` to the answer of the route.
+             * Another request gets `refreshToken` in the answer. The route call must first redeem an email-proof code of
+             * this package for the user's email now (`codes.issue` with `proof: 'email'`). With `demo: true` no proof is
+             * necessary, but the demo marker of the user must be this package. Else `proof_required`. A demo start counts
+             * in a fixed ceiling: 600 for one package and one user in 60 minutes. The session never passes
+             * step-up. `reason` is 1 to 200 bytes with no control, format or line character. `ttlMs` is from 300000
+             * (5 minutes) to `auth.sessionMaxDays`; with no `ttlMs` the normal limits hold. When the user has
+             * `auth.packageSessions.maxPerUser` live sessions of the package (default 1000), the oldest ends.
+             *
+             * When the route answers with a status of 500 or more, throws, or answers before the start ends (a start that it
+             * did not await), the session ends and no cookie goes. The promise of a start that the route did not await
+             * never settles.
+             *
+             * It works only in a route call of the method `POST`, `PUT`, `PATCH` or `DELETE`, outside a transaction, before
+             * the route answers, and one time for each call (else `unavailable_here`; `invalid_request` for another method;
+             * a second start is `conflict`). Other codes:
+             * - `invalid_request`: a bad option, `reason`, `ttlMs` or `demo`.
+             * - `origin_refused`: a browser request whose origin is not the app's own.
+             * - `not_found`: the package is not installed now, no such user, or a deleted one.
+             * - `user_disabled`.
+             * - `invalid_target`: a superuser, a manager role, the first role, or a role that is not in `auth.roles`.
+             * - `proof_required`: no email proof of the user in this call, or a demo start of a user without the marker of
+             *   this package.
+             * - `mfa_enrolled`: the user has a second factor.
+             * - `mfa_required`: the org requires a second factor.
+             * - `insecure_transport` and `rate_limited`.
+             *
+             * A `userId` or a `reason` that is not a string, options that are not a plain object, and a `ttlMs` that is
+             * not a whole number, and a `demo` that is not a boolean throw a `TypeError` (no code).
+             */
+            start(
+                userId: string,
+                options: { readonly reason: string; readonly ttlMs?: number; readonly demo?: boolean },
+            ): Promise<{
+                accessToken: string
+                expiresAt: number
+                refreshToken?: string
+                user: {
+                    id: string
+                    name: string
+                    email: string | null
+                    username: string | null
+                    role: string
+                    superuser: boolean
+                    emailVerified: boolean
+                }
+                session: { id: string; kind: 'package'; mfa: false; provedAt: 0; package: string; reason: string }
+            }>
+        }
     }
 
     /**
@@ -660,9 +753,15 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
+        /** The caller's session; `null` in a public route with no caller. */
+        readonly session: Public extends true ? CallSession | null : CallSession
         readonly db: CallerDb & ReadDb
         readonly admin: { readonly db: AdminDb }
-        /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
+        /**
+         * The auth of the call: `events` reads the auth event log for the caller (in a public route with no caller, a call
+         * throws `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (any package; a public route
+         * may call them).
+         */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
@@ -745,6 +844,8 @@ declare module 'ferrobase:server' {
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
+        /** The caller's session. */
+        readonly session: CallSession
         /**
          * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
          * write). `read` is a read with SQL as the caller.
@@ -752,7 +853,7 @@ declare module 'ferrobase:server' {
         readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
-        /** The read of the auth event log for the caller. */
+        /** The read of the auth event log for the caller. `users.ensure` and `sessions.start` throw `unavailable_here` in a call. */
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
@@ -1220,9 +1321,28 @@ declare module 'ferrobase:server' {
             readonly digits?: number
         }): Promise<{ id: string; code: string }>
         /**
+         * Makes an email-proof code and mails it: server code never sees the code. `subject` must be an email (else
+         * `invalid_email`); the server keeps its normal form. `ttl` is 1 second to 15 minutes. The mail is plain text only.
+         * `mail.text` holds `{code}` one time, as a word of its own: a space, a tab or a line end (or the start or end of the
+         * text) is on each side of it, so no URL holds the code. The server puts the code there. `mail.subject` is one
+         * line of 1 to 512 bytes. This works only in a route call (else `unavailable_here`). A redeem of the code in a route call proves
+         * the email for that call only (for `ctx.auth`). Each issue counts in class K: by the email (5 in 15 minutes by
+         * default) and by the client address; over the limit it is `rate_limited` and no mail goes. A value out of its
+         * limit is a `TypeError`.
+         */
+        issue(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly ttl: number
+            readonly digits?: number
+            readonly proof: 'email'
+            readonly mail: { readonly subject: string; readonly text: string }
+        }): Promise<{ id: string }>
+        /**
          * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for
          * each other case: no such `id`, another `purpose`, a wrong `code`, a used, ended or expired code, and a `code` that
-         * is not 6 to 10 digits.
+         * is not 6 to 10 digits. In a route call, each redeem checks class T of the client address first (`rate_limited`),
+         * and a wrong code of an email-proof code counts there.
          */
         redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
     }
@@ -1303,6 +1423,12 @@ declare module 'ferrobase:server' {
      * then the ids are random (spec section 11.4).
      */
     export function newId(): string
+
+    /**
+     * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What
+     * build.json holds"). Frozen; it works at load too.
+     */
+    export const build: BuildIdentity
 
     // Only the declarations above with `export` are the module's exports.
     export {}

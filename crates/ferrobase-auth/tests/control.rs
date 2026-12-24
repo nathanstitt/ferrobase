@@ -701,7 +701,7 @@ async fn control_password_reset_link_refuses_an_invited_user() {
 }
 
 /// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30, and the
-/// `api_token` ops of the remote CLI spec), compared as
+/// `api_token` ops of the remote CLI spec, and `user.set_demo` of the package-sessions plan), compared as
 /// sets, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
@@ -711,6 +711,7 @@ async fn control_ops_list() {
         "user.set_password",
         "user.set_role",
         "user.set_superuser",
+        "user.set_demo",
         "user.disable",
         "user.enable",
         "user.delete",

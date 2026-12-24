@@ -435,7 +435,12 @@ impl Instance {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(plain_http.clone())
-            .with_rust(rust_source.clone()),
+            .with_rust(rust_source.clone())
+            // A browser start of a route needs an origin that `/api/auth` allows: one list for both (checklist 7).
+            .with_origins({
+                let hub = hub.clone();
+                Box::new(move |origin| ferrobase_sync::server::origin_is_allowed(&hub, origin))
+            }),
         );
         // The claimed paths of the Rust packages follow the pool of the live generation (plan dav-1c, ruling 8): a reload
         // or an operation that changes the pool generation changes the claims at the next request.

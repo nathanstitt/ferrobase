@@ -20,7 +20,7 @@ use crate::{
     AuthError, AuthResult,
     events::{EventFields, Source, record_in},
     http::address::{limit_key, stored},
-    mfa, names,
+    mfa, names, package_sessions,
     password::{QueueKeys, Verified},
     random,
     secrets::{MacLabel, WrapLabel},
@@ -119,6 +119,10 @@ pub(crate) enum Grant {
     /// R33 (spec 21): a superuser with step-up acts as another user. Only `impersonation.rs` builds it. The session has
     /// no refresh token; its one access token lives to the session's end.
     Impersonation,
+    /// The route of a package starts a session of the kind `package` for a user with this proof (the package-sessions
+    /// design). The session has a refresh token (R3) and no step-up proof (`proved_at` is 0). Only
+    /// `package_sessions.rs` builds it (and the test support).
+    PackageStart(package_sessions::Proof),
 }
 
 impl Grant {
@@ -127,16 +131,22 @@ impl Grant {
         match self {
             Self::Cli => "token.cli",
             Self::Impersonation => "impersonation.start",
+            Self::PackageStart(_) => "session.package_start",
             Self::FirstFactorDone | Self::SecondFactorDone => "sign_in",
         }
     }
 
-    /// The detail of the event of [`Grant::event`] for the session `id` of `user`, started by `actor`.
-    fn detail(self, method: &str, mfa: bool, id: &str, user: &str, actor: Option<&Actor>) -> Value {
+    /// The detail of the event of [`Grant::event`] for the new session `id`, with the package and the reason of
+    /// [`package_of`].
+    fn detail(self, new: &NewSession<'_>, package: Option<&(String, String)>, id: &str) -> Value {
         match self {
             Self::Cli => json!({"session": id}),
-            Self::Impersonation => json!({"actor": actor_id(actor), "target": user}),
-            Self::FirstFactorDone | Self::SecondFactorDone => json!({"method": method, "mfa": mfa}),
+            Self::Impersonation => json!({"actor": actor_id(new.actor), "target": new.user.as_str()}),
+            Self::PackageStart(proof) => {
+                let (package, reason) = package.map(|(package, reason)| (package.as_str(), reason.as_str())).unzip();
+                json!({"package": package, "reason": reason, "proof": proof.as_str()})
+            }
+            Self::FirstFactorDone | Self::SecondFactorDone => json!({"method": new.method, "mfa": new.mfa}),
         }
     }
 }
@@ -160,6 +170,11 @@ pub(crate) struct Prepared {
     method: String,
     mfa: bool,
     now: i64,
+    /// The time of the step-up proof: `now`, or 0 for a package session, which never proves the user (the
+    /// package-sessions design).
+    proved_at: i64,
+    /// The package and the reason of a package session; `None` for each other kind.
+    package: Option<(String, String)>,
     family: Zeroizing<[u8; FAMILY_KEY_BYTES]>,
     refresh: Zeroizing<String>,
     hash: [u8; 32],
@@ -220,10 +235,14 @@ impl Prepared {
             _ => (None, None),
         };
         let seq = next_session_seq(tx)?;
+        let (package, reason) = match &self.package {
+            Some((package, reason)) => (Some(package.as_str()), Some(reason.as_str())),
+            None => (None, None),
+        };
         tx.execute(
             "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
-             expires_at, user_agent, ip, tokens_until, family_key, seq, actor, actor_session) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             expires_at, user_agent, ip, tokens_until, family_key, seq, actor, actor_session, package, reason) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?16, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?17, ?18)",
             params![
                 self.id,
                 self.user,
@@ -239,7 +258,10 @@ impl Prepared {
                 sealed_family,
                 seq,
                 actor,
-                actor_session
+                actor_session,
+                self.proved_at,
+                package,
+                reason
             ],
         )?;
         let fields = EventFields {
@@ -257,12 +279,13 @@ impl Prepared {
 
     /// The session answer, after the commit of [`Prepared::insert`].
     pub(crate) fn answer(self, user: UserView) -> SessionAnswer {
+        let (package, reason) = self.package.unzip();
         SessionAnswer {
             access_token: self.access_token,
             expires_at: self.expires_at,
             refresh_token: (!self.impersonation).then(|| self.refresh.to_string()),
             user,
-            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.now },
+            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.proved_at, package, reason },
         }
     }
 
@@ -296,6 +319,19 @@ pub struct NewSession<'a> {
     pub request: &'a Request<'a>,
     /// Who started the session, for its event; `None` for the user.
     pub actor: Option<&'a Actor>,
+    /// The package start of a session of the kind `package`; `None` for each other kind.
+    pub package: Option<PackageStart<'a>>,
+}
+
+/// What the route of a package gives for a session of the kind `package`.
+#[derive(Debug, Clone, Copy)]
+pub struct PackageStart<'a> {
+    /// The name of the package.
+    pub package: &'a str,
+    /// The reason: see [`package_sessions::check_reason`].
+    pub reason: &'a str,
+    /// The life of the session, in milliseconds; `None` for the normal limits.
+    pub ttl_ms: Option<i64>,
 }
 
 /// Which sessions [`Auth::end_sessions`] ends. Only sessions that did not end yet.
@@ -313,6 +349,11 @@ pub enum Which<'a> {
     ImpersonationOn(&'a UserId),
     /// Each impersonation session that the user started (the `actor` of the row).
     ImpersonationBy(&'a UserId),
+    /// Each package session of the package (a removal of the package or of its grant).
+    PackageSessionsOf(&'a str),
+    /// Each package session of the user and the package that started with no proof (`method` `demo`): a clear of the
+    /// user's demo marker.
+    DemoSessionsOf(&'a UserId, &'a str),
 }
 
 /// The event that an end records: one row, when a session ended (or always, with `always`).
@@ -355,7 +396,7 @@ pub(crate) fn invalid_credentials() -> AuthError {
     AuthError::new("invalid_credentials", 401, "the name or the password is wrong")
 }
 
-fn user_disabled() -> AuthError {
+pub(crate) fn user_disabled() -> AuthError {
     AuthError::new("user_disabled", 403, "the user is disabled")
 }
 
@@ -425,6 +466,17 @@ fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(
             "SELECT id, user, tokens_until FROM _sessions WHERE actor = ?1 AND kind = 'impersonation' AND ?2 = ?2 AND ended_at IS NULL",
             user.as_str(),
             "",
+        ),
+        Which::PackageSessionsOf(package) => (
+            "SELECT id, user, tokens_until FROM _sessions WHERE package = ?1 AND kind = 'package' AND ?2 = ?2 AND ended_at IS NULL",
+            package,
+            "",
+        ),
+        Which::DemoSessionsOf(user, package) => (
+            "SELECT id, user, tokens_until FROM _sessions \
+             WHERE user = ?1 AND package = ?2 AND kind = 'package' AND method = 'demo' AND ended_at IS NULL",
+            user.as_str(),
+            package,
         ),
     };
     tx.prepare(sql)?.query_map(params![value_a, value_b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
@@ -581,6 +633,8 @@ impl Auth {
         let ids: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
         self.ended.add(ended.into_iter().map(|session| (session.id, session.forget_after)), self.timer.now_ms());
         self.sockets.end_sessions(&ids);
+        #[cfg(feature = "test-support")]
+        self.session_ends.send_modify(|count| *count += 1);
     }
 
     /// Ends the sessions of `which` with `reason` (spec 9.4), and writes the event of `note` in the same transaction:
@@ -680,7 +734,8 @@ impl Auth {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
         // The kind of a session never changes, so the token carries it and no row of the session is read (spec 7.1, 9.4).
-        let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        // An unknown kind is refused (fail closed); `verify_access` refuses it first.
+        let kind = SessionKind::parse(&claims.knd).ok_or_else(|| refusal(&AuthRefusal::InvalidToken))?;
         if kind == SessionKind::Impersonation {
             let session = claims.sid.clone();
             let may = self
@@ -706,7 +761,7 @@ impl Auth {
             other => other,
         }
         .ok()?;
-        Some(if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User })
+        SessionKind::parse(&claims.knd)
     }
 
     /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
@@ -739,9 +794,18 @@ impl Auth {
         }
     }
 
-    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds.
+    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds. Only the test support
+    /// uses it: each session of the service caps its token at the session's end ([`Auth::access_token_until`]).
+    #[cfg(feature = "test-support")]
     pub(crate) fn access_token_of(&self, user: &str, session: &str, kind: SessionKind, now: i64) -> (String, i64) {
         let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000);
+        self.access_token_until(user, session, kind, now, end)
+    }
+
+    /// As `Auth::access_token_of` (a test-support helper), but the token never outlives `session_end`, the absolute end of its session (a
+    /// package session with a short ttl), so its `expiresAt` is true.
+    pub(crate) fn access_token_within(&self, user: &str, session: &str, kind: SessionKind, now: i64, session_end: i64) -> (String, i64) {
+        let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000).min(session_end);
         self.access_token_until(user, session, kind, now, end)
     }
 
@@ -788,9 +852,11 @@ impl Auth {
     ///
     /// `insecure_transport`; `storage` when the operating system gives no random bytes, or the service stopped.
     pub(crate) fn prepare_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<Prepared> {
-        if grant != Grant::Impersonation {
+        // A package start checks the transport last, in its write (ruling R13 of the package-sessions design).
+        if !matches!(grant, Grant::Impersonation | Grant::PackageStart(_)) {
             self.secure_transport(new.request)?;
         }
+        let package = package_of(grant, &new)?;
         let now = self.timer.now_ms();
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
         let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
@@ -802,20 +868,36 @@ impl Auth {
             let (token, exp) = self.access_token_until(new.user.as_str(), &id, new.kind, now, end);
             (token, exp, exp)
         } else {
-            let (token, exp) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
-            let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
-            (token, exp, now.saturating_add(max_ms))
+            let max_ms = package_sessions::max_session_ms(&self.settings);
+            // The ttl of a package start (R14): the smaller of now + ttl and the absolute limit.
+            let life = match (grant, new.package.and_then(|start| start.ttl_ms)) {
+                (Grant::PackageStart(_), Some(ttl)) => {
+                    package_sessions::check_ttl(&self.settings, ttl)?;
+                    ttl.min(max_ms)
+                }
+                _ => max_ms,
+            };
+            let end = now.saturating_add(life);
+            let (token, exp) = self.access_token_within(new.user.as_str(), &id, new.kind, now, end);
+            (token, exp, end)
+        };
+        // The method of a package session is its proof (decision D1), whatever the caller gave.
+        let method = match grant {
+            Grant::PackageStart(proof) => proof.as_str(),
+            _ => new.method,
         };
         Ok(Prepared {
             service: self.arc()?,
-            detail: grant.detail(new.method, new.mfa, &id, new.user.as_str(), new.actor),
+            detail: grant.detail(&new, package.as_ref(), &id),
             event: grant.event(),
             impersonation,
             user: new.user.to_string(),
             kind: new.kind,
-            method: new.method.to_string(),
+            method: method.to_string(),
             mfa: new.mfa,
             now,
+            proved_at: if matches!(grant, Grant::PackageStart(_)) { 0 } else { now },
+            package,
             family,
             refresh,
             hash,
@@ -862,12 +944,27 @@ impl Auth {
                 let master = auth.master();
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
-                type Row =
-                    (String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64, Option<Vec<u8>>);
+                type Row = (
+                    String,
+                    String,
+                    bool,
+                    i64,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    bool,
+                    bool,
+                    Option<Vec<u8>>,
+                    i64,
+                    i64,
+                    Option<Vec<u8>>,
+                    (Option<String>, Option<String>),
+                );
                 let found: Option<Row> = tx
                     .query_row(
                         "SELECT user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
-                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key \
+                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key, package, reason \
                          FROM _sessions WHERE id = ?1",
                         params![id, hash.as_slice()],
                         |row| {
@@ -886,6 +983,7 @@ impl Auth {
                                 row.get(11)?,
                                 row.get(12)?,
                                 row.get(13)?,
+                                (row.get(14)?, row.get(15)?),
                             ))
                         },
                     )
@@ -905,6 +1003,7 @@ impl Auth {
                     grace_replays,
                     generation,
                     family_key,
+                    (package, reason),
                 )) = found
                 else {
                     return refused(invalid_refresh());
@@ -942,6 +1041,12 @@ impl Auth {
                     }
                     Ok(Refreshed::Refused { error, ended })
                 };
+                // A verified token of a row whose kind is unknown, or the kind of an API token (whose row is not in
+                // `_sessions`), ends the row (fail closed): it is never a session of kind `user`.
+                let kind = match SessionKind::parse(&kind) {
+                    Some(kind @ (SessionKind::User | SessionKind::Impersonation | SessionKind::Package)) => kind,
+                    Some(SessionKind::ApiToken) | None => return end("unknown_kind", None, invalid_refresh()),
+                };
                 let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
                 // A verified token that is not the current one, and not the previous one in its grace time with a replay
                 // left for its channel, is reuse: an older generation, or the previous one past its grace time.
@@ -965,8 +1070,7 @@ impl Auth {
                 if disabled {
                     return end("disabled", None, user_disabled());
                 }
-                let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
+                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at, package, reason };
                 let wrap = master.wrap_key(WrapLabel::RefreshGrace);
                 if !current {
                     // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
@@ -990,7 +1094,7 @@ impl Auth {
                 }
                 let generation = generation.saturating_add(1);
                 let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
-                let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
+                let (access_token, expires_at) = auth.access_token_within(&user.id, &id, kind, now, expires_at);
                 let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
                 let sealed = if grace_ms > 0 {
                     let text = Zeroizing::new(
@@ -1107,6 +1211,35 @@ impl Auth {
                 .optional()
             })
             .map_err(storage)
+    }
+
+    /// The user who causes the writes of an admin route (R40 to R47): the signed-in user of `actor`, with the session
+    /// values of `caller` (its kind, and `mfa` of its session row), as the socket gives them. The `after` hooks of these
+    /// writes see this user, and their audit rows name it. Only `Actor::User` gives a user: `None` for each other actor.
+    /// The value comes from the session of the route, never from the body of the request, and it changes no authority.
+    ///
+    /// # Errors
+    ///
+    /// `session_ended` when the session row is gone, `storage`.
+    pub(crate) fn admin_writer(&self, caller: &Caller, actor: &Actor) -> AuthResult<Option<ferrobase_data::User>> {
+        let Actor::User { id, role, .. } = actor else { return Ok(None) };
+        // Only a session of the kind `user` has `mfa` (spec 22a); an API token and impersonation never do.
+        let mfa = if caller.kind == SessionKind::User {
+            let (session, user) = (caller.session.clone(), id.to_string());
+            self.db
+                .auth_read(move |conn| {
+                    conn.query_row("SELECT mfa_at IS NOT NULL FROM _sessions WHERE id = ?1 AND user = ?2", params![session, user], |row| {
+                        row.get::<_, bool>(0)
+                    })
+                    .optional()
+                })
+                .map_err(storage)?
+                .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?
+        } else {
+            false
+        };
+        // A package session never reaches an admin route, so the writer has no package and no reason.
+        Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), caller.kind, mfa, None, None)))
     }
 
     /// R2: a sign-in with a name and a password (spec 12.1, 13, 14). The order: a browser on a plain HTTP origin that
@@ -1431,6 +1564,26 @@ fn write_note(tx: &Transaction<'_>, note: Note, ended: &Ended, actor: &Actor, no
     record_in(tx, note.event, fields)
 }
 
+/// The package and the reason of the new session `new` of `grant`. Only a package start makes a session of the kind
+/// `package`, and it always has a package, a reason that passes [`package_sessions::check_reason`], and no second
+/// factor (fail closed: any other mix is refused, also where the row's check would refuse it later).
+///
+/// # Errors
+///
+/// `invalid_request` (the reason); `storage` (a mix that no caller may give).
+fn package_of(grant: Grant, new: &NewSession<'_>) -> AuthResult<Option<(String, String)>> {
+    let is_package = new.kind == SessionKind::Package;
+    match (grant, new.package) {
+        (Grant::PackageStart(_), Some(start)) if is_package && !new.mfa && !start.package.is_empty() => {
+            package_sessions::check_reason(start.reason)?;
+            Ok(Some((start.package.to_string(), start.reason.to_string())))
+        }
+        (Grant::PackageStart(_), _) => Err(AuthError::storage("a package start needs the kind package, a package and no second factor")),
+        (_, None) if !is_package => Ok(None),
+        _ => Err(AuthError::storage("only a package start makes a session of the kind package")),
+    }
+}
+
 /// [`Which`] with owned values, to move into the writer's closure.
 enum OwnedWhich {
     One(String),
@@ -1439,6 +1592,8 @@ enum OwnedWhich {
     StartedBy(String),
     ImpersonationOn(UserId),
     ImpersonationBy(UserId),
+    PackageSessionsOf(String),
+    DemoSessionsOf(UserId, String),
 }
 
 impl OwnedWhich {
@@ -1450,6 +1605,8 @@ impl OwnedWhich {
             OwnedWhich::StartedBy(id) => Which::StartedBy(id),
             OwnedWhich::ImpersonationOn(user) => Which::ImpersonationOn(user),
             OwnedWhich::ImpersonationBy(user) => Which::ImpersonationBy(user),
+            OwnedWhich::PackageSessionsOf(package) => Which::PackageSessionsOf(package),
+            OwnedWhich::DemoSessionsOf(user, package) => Which::DemoSessionsOf(user, package),
         }
     }
 }
@@ -1462,5 +1619,55 @@ fn owned_which(which: Which<'_>) -> OwnedWhich {
         Which::StartedBy(id) => OwnedWhich::StartedBy(id.to_string()),
         Which::ImpersonationOn(user) => OwnedWhich::ImpersonationOn(user.clone()),
         Which::ImpersonationBy(user) => OwnedWhich::ImpersonationBy(user.clone()),
+        Which::PackageSessionsOf(package) => OwnedWhich::PackageSessionsOf(package.to_string()),
+        Which::DemoSessionsOf(user, package) => OwnedWhich::DemoSessionsOf(user.clone(), package.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use ferrobase_data::UserId;
+    use ferrobase_sync::auth::SessionKind;
+
+    use super::{Grant, NewSession, PackageStart, package_of};
+    use crate::{package_sessions::Proof, service::Request};
+
+    /// The new session of `kind` with `mfa` and `package`, for [`package_of`].
+    fn check(grant: Grant, kind: SessionKind, mfa: bool, package: Option<PackageStart<'_>>) -> Result<Option<(String, String)>, String> {
+        let user = UserId::from("u1".to_string());
+        let request = Request { ip: IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+        let new = NewSession { user: &user, kind, method: "email", mfa, request: &request, actor: None, package };
+        package_of(grant, &new).map_err(|error| error.code.to_string())
+    }
+
+    /// `package_of` refuses each mix that is not a whole package start: a second factor, an empty package name, the kind
+    /// `package` from another grant, and a package start of another kind. The positive controls: a whole package start
+    /// (also with a ttl), and a sign-in of kind `user`.
+    #[test]
+    fn package_of_refuses_each_wrong_mix() {
+        let start = |package| Some(PackageStart { package, reason: "r", ttl_ms: None });
+        let grant = Grant::PackageStart(Proof::Email);
+        assert_eq!(check(grant, SessionKind::Package, false, start("demo")), Ok(Some(("demo".into(), "r".into()))), "the control");
+        let ttl = Some(PackageStart { package: "demo", reason: "r", ttl_ms: Some(300_000) });
+        assert_eq!(check(grant, SessionKind::Package, false, ttl), Ok(Some(("demo".into(), "r".into()))), "a start with a ttl");
+        assert_eq!(check(Grant::FirstFactorDone, SessionKind::User, false, None), Ok(None), "a sign-in");
+        let refused = [
+            ("mfa true", check(grant, SessionKind::Package, true, start("demo"))),
+            ("an empty package name", check(grant, SessionKind::Package, false, start(""))),
+            ("no package", check(grant, SessionKind::Package, false, None)),
+            ("kind package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, start("demo"))),
+            ("kind package with no package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, None)),
+            ("kind package from the CLI", check(Grant::Cli, SessionKind::Package, false, start("demo"))),
+            ("a package start of kind user", check(grant, SessionKind::User, false, start("demo"))),
+            ("a package start of kind impersonation", check(grant, SessionKind::Impersonation, false, start("demo"))),
+            ("a package on a sign-in of kind user", check(Grant::FirstFactorDone, SessionKind::User, false, start("demo"))),
+        ];
+        for (what, result) in refused {
+            assert_eq!(result, Err("storage".to_string()), "{what}");
+        }
+        let bad_reason = check(grant, SessionKind::Package, false, Some(PackageStart { package: "demo", reason: "a\nb", ttl_ms: None }));
+        assert_eq!(bad_reason, Err("invalid_request".to_string()), "a reason with a line break");
     }
 }

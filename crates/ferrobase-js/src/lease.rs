@@ -9,8 +9,18 @@ use std::time::{Duration, Instant};
 use ferrobase_data::DbError;
 
 /// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
-/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+/// reaches. The wait then cuts the call and ends with a failure of its own (`HANG_GUARD_FAILURE`), so the test fails at
+/// its assertion and does not hang.
 const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The failure of a held wait of a lease that reached `HELD_HANG_GUARD`.
+const HANG_GUARD_FAILURE: &str = "the held wait of the lease reached its hang guard (a test failure)";
+
+/// The request of `__test.mark('lease-wall-end')` (feature `test-support`): on a held timer, the lease ends its wait at
+/// it as at its wall end on the real clock, while the engine still runs the call. A test reaches the wall end of a lease
+/// with it and with no real time.
+#[cfg(feature = "test-support")]
+const HELD_WALL_END: &str = "mark:lease-wall-end";
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
@@ -60,6 +70,13 @@ impl Lease {
         generation: Arc<Generation>,
     ) -> Lease {
         Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false, charges: Vec::new() }
+    }
+
+    /// The number of the slot of the lease.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slot_for_tests(&self) -> usize {
+        self.slot
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -179,6 +196,8 @@ impl Lease {
                 events.recv_timeout(rest)
             };
             match event {
+                #[cfg(feature = "test-support")]
+                Ok(CallEvent::Request { text, .. }) if held && text == HELD_WALL_END => return Waited::Deadline,
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
@@ -192,6 +211,7 @@ impl Lease {
                 }
                 Ok(CallEvent::Used { cpu }) => used = Some(cpu),
                 Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
+                Err(RecvTimeoutError::Timeout) if held => return Waited::HangGuard,
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -205,6 +225,8 @@ enum Waited {
     Ended(CallEnd, Option<Duration>),
     Deadline,
     Gone,
+    /// A held wait reached `HELD_HANG_GUARD` (tests only): a failure that no test accepts.
+    HangGuard,
 }
 
 impl HookSession for Lease {
@@ -409,6 +431,10 @@ impl Lease {
                 let _ = self.on_thread(|thread| thread.cut(id));
                 Drove::refused(HookError::Timeout(TimeoutKind::Wall), None)
             }
+            Waited::HangGuard => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                Drove::refused(HookError::Failed(HANG_GUARD_FAILURE.to_string()), None)
+            }
             Waited::Gone => {
                 self.gone = true;
                 Drove::refused(HookError::Failed("the runtime thread of the session ended".to_string()), thread_ended)
@@ -590,13 +616,15 @@ fn parse_row(text: &str) -> Result<Row, String> {
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
-/// A user as server code sees it (`ctx.user`): the id, the role, and the session values that a rule reads
-/// (`session.kind`, `session.mfa`; 1c spec section 22a). Never a credential, a token or a secret of the session.
+/// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,
+/// `session.mfa`; 1c spec section 22a), with the package and the reason of a session of kind `package` (null for each
+/// other kind; the package-sessions design, R4). Never a credential, a token or a secret of the session.
 pub(crate) fn user_value(user: &User) -> Value {
+    let session = &user.session;
     json!({
         "id": user.id.as_str(),
         "role": user.role,
-        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+        "session": { "kind": session.kind.as_str(), "mfa": session.mfa, "package": session.package, "reason": session.reason },
     })
 }
 

@@ -25,6 +25,7 @@ use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::package_config::{PackageConfig, PackageSecrets};
+use crate::package_sessions::AppSessions;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
@@ -399,6 +400,32 @@ impl Generation {
     }
 }
 
+/// The answer of a `Message::Prepare` for the take that waits for it (`Pool::prepare`): `Some(true)` when the runtime
+/// is ready, `Some(false)` when its load failed, `None` when the thread dropped the reply with no answer (it ended).
+/// Each change wakes the waits of the pool.
+struct PrepareAnswer {
+    answer: Arc<Mutex<Option<Option<bool>>>>,
+    changes: Arc<Changes>,
+}
+
+impl PrepareAnswer {
+    /// Keeps the first answer, and wakes the waits.
+    fn give(&self, ready: Option<bool>) {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        if answer.is_none() {
+            *answer = Some(ready);
+        }
+        drop(answer);
+        self.changes.bump();
+    }
+}
+
+impl Drop for PrepareAnswer {
+    fn drop(&mut self) {
+        self.give(None);
+    }
+}
+
 /// What a write of server code needs a session for.
 #[derive(Debug, Clone, Copy)]
 pub enum SessionFor<'a> {
@@ -410,8 +437,9 @@ pub enum SessionFor<'a> {
 
 /// What the pool and its leases share.
 pub(crate) struct Shared {
-    /// The slots of the write runtimes and the sessions that wait.
-    pub(crate) queue: Queue,
+    /// The slots of the write runtimes and the sessions that wait. Each write thread holds a weak reference to it, for
+    /// its settle wake.
+    pub(crate) queue: Arc<Queue>,
     /// The clock of the deadlines of the calls.
     pub(crate) timer: Arc<dyn HookTimer>,
     /// The id of the next call; an id is not used again in the pool.
@@ -756,6 +784,8 @@ pub struct Pool {
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
     /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
+    /// The sessions service of `codes.issue` with a proof and of `ctx.auth` (`attach_sessions`).
+    sessions: Mutex<Option<Arc<dyn AppSessions>>>,
     /// The user delete of `auth.admin.remove` and `auth.removeSelf` (`attach_auth_delete`).
     auth_delete: Mutex<Option<Arc<dyn crate::auth_delete::AppAuthDelete>>>,
     /// What the seed calls need from the binary (`attach_seed`).
@@ -870,6 +900,7 @@ impl Pool {
             push: Mutex::new(None),
             convert: Mutex::new(None),
             auth_events: Mutex::new(None),
+            sessions: Mutex::new(None),
             auth_delete: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
@@ -1386,6 +1417,64 @@ impl Pool {
         receiver
     }
 
+    /// The gate `name` of `__test.block(name)` on the thread of the write slot `slot`. A block in a load (no call) sends
+    /// no request.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_gate_for_tests(&self, slot: usize, name: &str) -> std::sync::mpsc::Sender<()> {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        thread.lock().unwrap_or_else(PoisonError::into_inner).gate_for_tests(name)
+    }
+
+    /// Blocks until the JS on the thread of the write slot `slot` took the gate `name` of `__test.block`: it waits at
+    /// the gate from then on, also in a load, where the block sends no request.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the gate was not taken in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_write_gate_taken_for_tests(&self, slot: usize, name: &str) {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        assert!(control.wait_for_gate_taken(name, WAIT_GUARD), "the gate {name} of the write slot {slot} was not taken in {WAIT_GUARD:?}");
+    }
+
+    /// Sets or clears the flag `name` of `__test.flag(name)` on the thread of the write slot `slot` only.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    pub fn set_write_flag_for_tests(&self, slot: usize, name: &str, on: bool) {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        thread.lock().unwrap_or_else(PoisonError::into_inner).set_flag_for_tests(name, on);
+    }
+
+    /// The loads of the bundle on the thread of the write slot `slot`: its first load and each new load of its runtime.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_loads_for_tests(&self, slot: usize) -> u64 {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        control.loads.load(Ordering::SeqCst)
+    }
+
+    /// The write slots that no session holds and whose runtime is not settled: a call still runs on it, or its new
+    /// load runs. Such a slot takes no new session.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn settling_write_for_tests(&self) -> usize {
+        self.shared.queue.settling_for_tests()
+    }
+
     /// Ends the limit of each call whose limit started before now.
     #[cfg(feature = "test-support")]
     pub fn end_limits_for_tests(&self) {
@@ -1451,6 +1540,19 @@ impl Pool {
     /// The attached read of the auth event log.
     pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the sessions service (the package-sessions design): the checks and the mail of an email-proof code,
+    /// class T of a redeem in a route call, and `ctx.auth`. With none attached, `codes.issue` with a proof throws
+    /// `unavailable_here`.
+    pub fn attach_sessions(&self, sessions: Arc<dyn AppSessions>) {
+        *self.sessions.lock().unwrap_or_else(PoisonError::into_inner) = Some(sessions);
+    }
+
+    /// The attached sessions service. The HTTP side ends with it the session of a route call that no answer carries.
+    #[must_use]
+    pub fn sessions(&self) -> Option<Arc<dyn AppSessions>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the user delete of `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6). With
@@ -1639,6 +1741,8 @@ impl Pool {
         }
         // A data step needs no grant, and `single` would give an operator package each capability (plan 4f, ruling 35).
         bundle.grants = ferrobase_data::PackageGrants::default();
+        // The `build` of `ferrobase:server` in the step is the one of the server that runs it (plan G85).
+        bundle.build = self.shared.current().bundle.build.clone();
         bundle
     }
 
@@ -1803,9 +1907,10 @@ impl Pool {
         let shared = self.shared.clone();
         let grant = shared.queue.take_async(Kind::Server, shared.queue_limit, rest.min(shared.queue_wait), shared.timer.as_ref()).await?;
         match grant {
-            Grant::Live { .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
-            // A panic of the start is `Busy`, as a start that failed.
-            Grant::Dead { .. } => {
+            Grant::Live { prepare: false, .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
+            // The start of a new thread, or a new load of a runtime whose last load failed. A panic of it is `Busy`, as
+            // a load that failed.
+            Grant::Live { prepare: true, .. } | Grant::Dead { .. } => {
                 ferrobase_log::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
             }
         }
@@ -1851,11 +1956,26 @@ impl Pool {
         Pool::lease_of(shared, grant, kind)
     }
 
-    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first: a load of the
-    /// bundle, which blocks.
+    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first, and a slot whose
+    /// last load failed loads its runtime again first: a load of the bundle, which blocks. So no load is left for the
+    /// writer or for a hook limit.
+    ///
+    /// On the real clock, [`Pool::prepare`] waits up to the wall backstop of the load limit, not up to the rest of the
+    /// queue wait, as the restart of a dead slot does. Under `serve --test-held-limits` the held timer never moves, so a
+    /// prepare that hangs waits [`WAIT_GUARD`] (60 s); then the take fails with `Busy`.
     fn lease_of(shared: &Arc<Shared>, grant: Grant, kind: Kind) -> Result<Lease, Busy> {
         let (slot, thread, generation) = match grant {
-            Grant::Live { slot, thread, generation } => (slot, thread, generation),
+            Grant::Live { slot, thread, generation, prepare } => {
+                if prepare && let Err(gone) = Pool::prepare(shared, &thread) {
+                    // A thread that ended makes the slot dead: the next take starts a new thread.
+                    if let Some(ended) = shared.queue.give_back(slot, kind, gone) {
+                        crate::shared::drop_later(shared, ended);
+                    }
+                    shared.release(&generation);
+                    return Err(Busy);
+                }
+                (slot, thread, generation)
+            }
             Grant::Dead { slot, generation } => match shared.restart(&generation) {
                 Ok(thread) => match shared.queue.install(slot, thread) {
                     Ok(thread) => {
@@ -1888,6 +2008,39 @@ impl Pool {
             },
         };
         Ok(Lease::new(shared.clone(), slot, kind, thread, generation))
+    }
+
+    /// Loads the write runtime of the thread `thread` again (`Message::Prepare`), for the take of a slot whose last load
+    /// failed. The take waits until the wall backstop of the load limit, from before the load starts: a load past it is
+    /// stuck in native code, and the watchdog takes its thread out a grace later. The slot then stays `Busy` until the
+    /// thread settles or the watchdog takes it out. With a held timer (`HookTimer::held`) the end is on the clock of the
+    /// timer, and the wait ends only when the test moves the timer past it (then `Pool::wake_limits_for_tests`), or at
+    /// [`WAIT_GUARD`], a failure path. `Err(true)`: the thread ended; `Err(false)`: the load failed or did not end in
+    /// the wait.
+    fn prepare(shared: &Shared, thread: &Weak<Mutex<RuntimeThread>>) -> Result<(), bool> {
+        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
+        let backstop = crate::engine::load_backstop(shared.runtime.load_limit);
+        // The end is read before the load can start, so the load starts inside the wait.
+        let held_end = backstop.and_then(|backstop| shared.timer.now().checked_add(backstop));
+        let answer = Arc::new(Mutex::new(None));
+        let reply = PrepareAnswer { answer: answer.clone(), changes: shared.changes.clone() };
+        let asked = match thread.upgrade() {
+            Some(thread) => thread.lock().unwrap_or_else(PoisonError::into_inner).prepare(Box::new(move |ready| reply.give(Some(ready)))),
+            None => return Err(true),
+        };
+        if asked.is_err() {
+            return Err(true);
+        }
+        let answered = || answer.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        let past = || held && held_end.is_some_and(|end| shared.timer.now() >= end);
+        // A backstop too large for a `Duration` is a wait with no end.
+        let guard = if held { WAIT_GUARD } else { backstop.unwrap_or(Duration::MAX) };
+        shared.changes.wait_until(|| answered() || past(), guard);
+        match *answer.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(Some(true)) => Ok(()),
+            Some(None) => Err(true),
+            Some(Some(false)) | None => Err(false),
+        }
     }
 
     /// The settings that the pool started with: its sizes and its limits.
@@ -1941,9 +2094,12 @@ impl Pool {
         let Some(thread) = self.shared.queue.thread(slot) else {
             panic!("the slot {slot} has no thread");
         };
-        let thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
-        let ended = thread.ended_for_tests();
-        let _ = thread.panic_in_host_for_tests();
+        let guard = thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = guard.ended_for_tests();
+        let _ = guard.panic_in_host_for_tests();
+        // The end of the thread settles it, and its wake takes the lock of the queue, which holds a thread lock in its
+        // reads: the wait for the end holds no thread lock (the lock order is the queue, then the thread).
+        drop(guard);
         if let Some(ended) = ended {
             assert!(
                 matches!(ended.recv_timeout(Duration::from_secs(60)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),

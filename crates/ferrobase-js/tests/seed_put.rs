@@ -113,6 +113,7 @@ fn seeded(seed_body: &str, env: &'static str) -> Seeded {
         ),
         grants: ferrobase_data::PackageGrants::app_code([name("demo"), name("other")]),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
         route_memory: Default::default(),
     };

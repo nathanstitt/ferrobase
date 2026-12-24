@@ -7,12 +7,13 @@
 //! origins, which the test writes through a public route (no form of the app writes them).
 use crate::common;
 use crate::server_code::package_server;
-use crate::static_files::{Reply, manifest_of, navigate, request, request_with_body};
+use crate::static_files::{manifest_of, navigate};
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
 use std::sync::mpsc;
 
+use common::raw_http::{Reply, request, request_with_body};
 use common::{Server, example_copy, exit_output, ferrobase};
 use ferrobase_sync::test_support::HANG_GUARD;
 

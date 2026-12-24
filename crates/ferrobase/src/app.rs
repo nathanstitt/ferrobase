@@ -158,6 +158,9 @@ pub struct App {
     pub rust: RustPackages,
     /// The map of the imports between packages by npm name (plan package-imports), read at the load.
     pub(crate) package_imports: ferrobase_build::PackageImports,
+    /// The build identity of this load (plan G85, ruling 2): the client builds, the server bundle and `build.json` of
+    /// the load all hold this one value.
+    pub(crate) build: ferrobase_data::BuildIdentity,
 }
 
 /// What a scan of `packages/` found: the directories that can be packages, and the entries that cannot.
@@ -666,6 +669,37 @@ fn shell_optional_of(json: Option<&serde_json::Value>) -> anyhow::Result<BTreeMa
         found.insert(name.clone(), npm.as_str().to_string());
     }
     Ok(found)
+}
+
+/// The build identity of the app in `dir` with `packages` (plan G85): the env of the process ([`identity_env`]), the
+/// `.git` of the app and of each local package, the `gitHead` of each npm package, and the version of this binary.
+///
+/// # Errors
+/// A set `FERROBASE_BUILD_COMMIT` or `SOURCE_DATE_EPOCH` with a bad value (`invalid_build_commit`,
+/// `invalid_source_date_epoch`); the [`ferrobase_build::BuildError`] stays in the chain, and its message does not hold
+/// the value.
+pub(crate) fn build_identity_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_data::BuildIdentity> {
+    let list: Vec<ferrobase_build::IdentityPackage> = packages
+        .iter()
+        .map(|package| ferrobase_build::IdentityPackage {
+            name: package.name.as_str().to_string(),
+            version: package.manifest.version.clone(),
+            commit: match &package.source {
+                PackageSource::Local { dir } => ferrobase_build::CommitSource::Repository(dir.clone()),
+                PackageSource::Npm { dir, .. } => ferrobase_build::CommitSource::PackageJson(dir.clone()),
+                PackageSource::Rust(_) => ferrobase_build::CommitSource::None,
+            },
+        })
+        .collect();
+    Ok(ferrobase_build::read_build_identity(dir, &list, &identity_env(), env!("CARGO_PKG_VERSION"))?)
+}
+
+/// The two env values of the build identity, from the process environment (plan G85, ruling 3).
+fn identity_env() -> ferrobase_build::IdentityEnv {
+    ferrobase_build::IdentityEnv {
+        build_commit: std::env::var_os(ferrobase_build::BUILD_COMMIT_ENV),
+        source_date_epoch: std::env::var_os(ferrobase_build::SOURCE_DATE_EPOCH_ENV),
+    }
 }
 
 /// Checks `ferrobase.packageRoutes` of the app's parsed `package.json` `json` (ruling 4 of plan package-mounts) with the
@@ -1204,9 +1238,17 @@ impl App {
     ) -> anyhow::Result<App> {
         let packages = installed_set(dir, read, &rust, operator, data).await?;
         let package_imports = package_imports_of(dir, &packages)?;
+        let build = build_identity_of(dir, &packages)?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
-        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust, package_imports })
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust, package_imports, build })
+    }
+
+    /// The build identity of this load (plan G85): the app's commit and build time, each package's version and commit,
+    /// and the version of the binary.
+    #[must_use]
+    pub fn build_identity(&self) -> ferrobase_data::BuildIdentity {
+        self.build.clone()
     }
 
     /// The map of the imports between packages by npm name (plan package-imports): the npm name and the `exports` of
@@ -1246,6 +1288,13 @@ impl App {
             packages.insert(package.name.clone(), crate::schema::peers_of(package)?);
         }
         Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
+    }
+
+    /// The names of the JS packages of the app: only these can start a package session, and only their package sessions
+    /// stay live (R19). A Rust package has no route call that starts one.
+    #[must_use]
+    pub fn js_package_names(&self) -> BTreeSet<String> {
+        self.packages.iter().filter(|package| package.rust().is_none()).map(|package| package.name.as_str().to_string()).collect()
     }
 
     /// The grants in force of each JS package (ruling 10 of plan 4f; operator packages: ruling 4).

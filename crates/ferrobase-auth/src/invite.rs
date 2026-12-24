@@ -2,7 +2,7 @@
 //! reads it and R20 accepts it. There is no open sign-up. A user who has not accepted has no password and no provider
 //! identity, so the user cannot sign in. Each check of a manager on a target runs again inside the write (review 20,
 //! item 1).
-use ferrobase_data::{Op, Row, SeatKind, UserId, Value as DataValue, WriteError};
+use ferrobase_data::{ActorKind, Op, Row, SeatKind, User, UserId, Value as DataValue, WriteError};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -119,10 +119,12 @@ fn invalid_request(message: &str) -> AuthError {
 }
 
 /// True when the user `id` accepted the invite: a password or a provider identity (spec 16.1), or the mark of a forced
-/// remove of the user's last provider (`lost_method_at`, the ruling after Task 32).
+/// remove of the user's last provider (`lost_method_at`, the ruling after Task 32). A user that a package or a demo seed
+/// made with no password (`package_made_at`, the package-sessions design) is active too: it was never invited.
 pub(crate) fn active(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL FROM _credentials WHERE user = ?1), 0) \
+        "SELECT coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL OR package_made_at IS NOT NULL \
+         FROM _credentials WHERE user = ?1), 0) \
          OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = ?1)",
         [id],
         |row| row.get(0),
@@ -145,11 +147,12 @@ impl Auth {
     /// username or id is in use), `session_ended`, `user_disabled`, `seat_refused` (402, the app's message),
     /// `seat_check_failed` (503), `storage`.
     pub fn invite(&self, actor: &Actor, args: InviteArgs) -> AuthResult<Invited> {
-        self.invite_from(actor, args, &Source::default())
+        self.invite_from(actor, None, args, &Source::default())
     }
 
-    /// [`Auth::invite`] with the source of the request in the event.
-    pub(crate) fn invite_from(&self, actor: &Actor, args: InviteArgs, source: &Source) -> AuthResult<Invited> {
+    /// [`Auth::invite`] with the source of the request in the event, and `by`, the signed-in user who causes the write
+    /// (R40, [`Auth::admin_writer`]).
+    pub(crate) fn invite_from(&self, actor: &Actor, by: Option<User>, args: InviteArgs, source: &Source) -> AuthResult<Invited> {
         let email = names::email(&args.email)?;
         let username = args.username.as_deref().map(names::username).transpose()?;
         if let Some(name) = &args.name {
@@ -189,7 +192,7 @@ impl Auth {
         self.admin_write_step();
         let (_, issued) = self
             .db
-            .system_write_seated(cause, first, vec![Op::Insert { collection: users()?, row }], move |tx| {
+            .system_write_seated_by(cause, by, first, vec![Op::Insert { collection: users()?, row }], move |tx| {
                 tx.execute(
                     "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, NULL, 0)",
                     params![id, email, username],
@@ -248,11 +251,19 @@ impl Auth {
     /// `not_found`, `conflict` (the user is active), `forbidden`, `invalid_email`, `session_ended`, `user_disabled`,
     /// `storage`.
     pub fn invite_again(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
-        self.invite_again_from(actor, user, send, &Source::default())
+        self.invite_again_from(actor, None, user, send, &Source::default())
     }
 
-    /// [`Auth::invite_again`] with the source of the request in the event.
-    pub(crate) fn invite_again_from(&self, actor: &Actor, user: &str, send: SendMail, source: &Source) -> AuthResult<IssuedToken> {
+    /// [`Auth::invite_again`] with the source of the request in the event, and `by`, the signed-in user who causes the
+    /// write (R41).
+    pub(crate) fn invite_again_from(
+        &self,
+        actor: &Actor,
+        by: Option<User>,
+        user: &str,
+        send: SendMail,
+        source: &Source,
+    ) -> AuthResult<IssuedToken> {
         let send_to = send.send_to.as_deref().map(names::email).transpose()?;
         self.permit(actor, user, Act::Reinvite)?;
         let view = self.user_view(user)?;
@@ -279,7 +290,7 @@ impl Auth {
         self.admin_write_step();
         let (_, issued) = self
             .db
-            .system_write_checked(first, Vec::new(), move |tx| {
+            .system_write_checked_by(ActorKind::System, by, first, Vec::new(), move |tx| {
                 let new = NewToken { kind: MailTokenKind::Invite, user: &id, sent_to: &sent_to, new_email: None, created_by: &actor };
                 let issued = mail_tokens::issue(tx, new, now, &settings).map_err(|error| kept.refuse(error))?;
                 note_from(tx, "invite.created", Some(&id), &actor, now, json!({"role": role, "again": true}), &source)?;
@@ -299,11 +310,12 @@ impl Auth {
     ///
     /// `not_found`, `forbidden`, `session_ended`, `user_disabled`, `storage`.
     pub fn invite_revoke(&self, actor: &Actor, user: &str) -> AuthResult<()> {
-        self.invite_revoke_from(actor, user, &Source::default())
+        self.invite_revoke_from(actor, None, user, &Source::default())
     }
 
-    /// [`Auth::invite_revoke`] with the source of the request in the event.
-    pub(crate) fn invite_revoke_from(&self, actor: &Actor, user: &str, source: &Source) -> AuthResult<()> {
+    /// [`Auth::invite_revoke`] with the source of the request in the event, and `by`, the signed-in user who causes the
+    /// write (R42).
+    pub(crate) fn invite_revoke_from(&self, actor: &Actor, by: Option<User>, user: &str, source: &Source) -> AuthResult<()> {
         self.permit(actor, user, Act::Reinvite)?;
         let now = self.timer.now_ms();
         let refusal = Refusal::default();
@@ -317,7 +329,7 @@ impl Auth {
         let (actor, source, kept, id) = (actor.clone(), source.clone(), refusal.clone(), user.to_string());
         self.admin_write_step();
         self.db
-            .system_write_checked(first, Vec::new(), move |tx| {
+            .system_write_checked_by(ActorKind::System, by, first, Vec::new(), move |tx| {
                 if mail_tokens::revoke(tx, MailTokenKind::Invite, &id).map_err(|error| kept.refuse(error))? {
                     note_from(tx, "invite.revoked", Some(&id), &actor, now, json!({}), &source)?;
                 }

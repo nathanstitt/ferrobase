@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
 use crate::route_call::{
-    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report, session_input,
 };
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
@@ -260,6 +260,7 @@ impl Pool {
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
+            "session": session_input(&user),
             "call": { "id": call_id },
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });

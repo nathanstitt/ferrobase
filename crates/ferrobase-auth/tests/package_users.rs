@@ -290,7 +290,7 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
                 username: None,
                 role: "member".to_string(),
                 superuser: false,
-                password: Zeroizing::new("a long test password of this user".to_string()),
+                password: Some(Zeroizing::new("a long test password of this user".to_string())),
             };
             seed_user_reset(auth.auth(), id, values).await.err().map(|error| error.code.to_string())
         }

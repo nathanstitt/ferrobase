@@ -654,7 +654,7 @@ mod tests {
     }
 
     fn user(role: &str, kind: SessionKindValue, mfa: bool) -> User {
-        User { id: ME.to_string().into(), role: role.to_string(), session: SessionValues { kind, mfa } }
+        User { id: ME.to_string().into(), role: role.to_string(), session: SessionValues::of(kind, mfa) }
     }
 
     fn eq(a: Expr, b: Expr) -> Expr {

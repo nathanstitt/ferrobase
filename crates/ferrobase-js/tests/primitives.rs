@@ -299,6 +299,7 @@ fn route_body(server: &Server, path: &str) -> String {
         client: None,
         body: None,
         request_id: "request-1".to_string(),
+        session_slot: None,
     };
     let limits = ferrobase_js::RouteLimits { call: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
     let pool = server.pool.clone();

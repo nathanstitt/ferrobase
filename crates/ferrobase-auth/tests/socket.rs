@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 fn assert_ready(answer: &Value, user: &str) {
     assert_eq!(answer["t"], "ready", "{answer}");
     assert_eq!(answer["user"], json!({"id": user, "role": "member"}), "{answer}");
-    assert_eq!(answer["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{answer}");
+    assert_eq!(answer["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{answer}");
 }
 
 /// The refusal of a `hello`: the `error` with `code`, then the close with `close`.
