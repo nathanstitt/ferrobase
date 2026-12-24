@@ -1124,7 +1124,14 @@ impl SmtpSession {
         if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
             return refuse(codec::HEADER_TOO_BIG, "header_too_large", total);
         }
-        let outcome = crate::inbound::deliver(&self.inst, id, transaction.envelope.clone(), prepared, (InboundPath::Smtp, false)).await;
+        let outcome = crate::inbound::deliver(
+            &self.inst,
+            id,
+            transaction.envelope.clone(),
+            prepared,
+            (InboundPath::Smtp, crate::inbound::HeaderBlock::InLimit),
+        )
+        .await;
         let reply = outcome.reply(id);
         if reply.code >= 400 {
             return refuse(reply, "delivery", total);

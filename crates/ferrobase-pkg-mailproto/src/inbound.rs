@@ -159,22 +159,31 @@ pub async fn receive(inst: &Arc<MailInstance>, envelope: Envelope, raw: Bytes, p
     }
     // Owner answer Q4 (fix round 1, I2): port 25 refuses a header block that is too large; the provider of the webhook
     // path accepted the message already, so that path stores it as `junk` with the reason `header_too_large`.
-    let large_header = prepared.header_bytes > MAX_HEADER_BLOCK_BYTES;
-    if large_header && path == InboundPath::Smtp {
+    let header = if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES { HeaderBlock::TooLarge } else { HeaderBlock::InLimit };
+    if header == HeaderBlock::TooLarge && path == InboundPath::Smtp {
         return InboundOutcome::refused(&codec::HEADER_TOO_BIG);
     }
-    deliver(inst, &id, envelope, prepared, (path, large_header)).await
+    deliver(inst, &id, envelope, prepared, (path, header)).await
+}
+
+/// The size of the header block of a message that [`deliver`] gets, against `MAX_HEADER_BLOCK_BYTES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderBlock {
+    /// At or below the limit.
+    InLimit,
+    /// Above the limit: only the webhook path delivers it, and the verdict goes up to `junk` (owner answer Q4).
+    TooLarge,
 }
 
 /// The delivery of a message that passed the checks of the end of the data ([`receive`] after its checks; the session of
-/// port 25 after its own). `id` is the transaction id: the `Received` field names it. `large_header` is true for a
-/// header block above `MAX_HEADER_BLOCK_BYTES` on the webhook path: the verdict goes up to `junk`.
+/// port 25 after its own). `id` is the transaction id: the `Received` field names it. With [`HeaderBlock::TooLarge`]
+/// the verdict goes up to `junk` with the reason `header_too_large`.
 pub(crate) async fn deliver(
     inst: &Arc<MailInstance>,
     id: &str,
     mut envelope: Envelope,
     prepared: Prepared,
-    (path, large_header): (InboundPath, bool),
+    (path, header): (InboundPath, HeaderBlock),
 ) -> InboundOutcome {
     // Ruling 17, carry 4: the webhook path has no DNSBL listing (the client is the provider).
     if path == InboundPath::Webhook {
@@ -199,7 +208,7 @@ pub(crate) async fn deliver(
         our_domains: &domains,
     };
     let mut chain = run_chain(inst, &input, path).await;
-    if large_header {
+    if header == HeaderBlock::TooLarge {
         chain.header_too_large();
     }
     let filter = inst.filter_override(chain);

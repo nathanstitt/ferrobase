@@ -488,11 +488,7 @@ async fn the_webhook_path_keeps_reject_as_junk() {
     let smtp = receive(&fx.inst, envelope(vec![bob()]), Bytes::from(rejected), InboundPath::Smtp).await;
     assert!(matches!(smtp, InboundOutcome::Rejected { reply: 550, .. }), "the port-25 twin: {smtp:?}");
 
-    let virus = format!(
-        "From: Bob <x@b.test>\r\nTo: ann@a.test\r\nSubject: File\r\nMessage-ID: <d6-virus@b.test>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n\
-         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nSee the file.\r\n\
-         --m\r\nContent-Type: text/plain; name=\"eicar.txt\"\r\nContent-Disposition: attachment; filename=\"eicar.txt\"\r\n\r\n{EICAR}\r\n--m--\r\n"
-    );
+    let virus = eicar_message("d6-virus@b.test");
     let webhook = receive(&fx.inst, envelope(vec![bob()]), Bytes::from(virus.clone()), InboundPath::Webhook).await;
     let ids = stored_ids(&webhook);
     let [id] = ids.iter().collect::<Vec<_>>()[..] else { panic!("one copy: {webhook:?}") };
@@ -500,6 +496,21 @@ async fn the_webhook_path_keeps_reject_as_junk() {
     assert_eq!(text_of(&message_row, "verdict"), "virus");
     let smtp = receive(&fx.inst, envelope(vec![bob()]), Bytes::from(virus), InboundPath::Smtp).await;
     assert!(matches!(&smtp, InboundOutcome::Rejected { reply: 554, code, .. } if code == "5.7.1"), "the port-25 twin: {smtp:?}");
+}
+
+/// A message from `x@b.test` with the Message-ID `id` and the EICAR test file as an attachment.
+fn eicar_message(id: &str) -> String {
+    format!(
+        "From: Bob <x@b.test>\r\nTo: ann@a.test\r\nSubject: File\r\nMessage-ID: <{id}>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nSee the file.\r\n\
+         --m\r\nContent-Type: text/plain; name=\"eicar.txt\"\r\nContent-Disposition: attachment; filename=\"eicar.txt\"\r\n\r\n{EICAR}\r\n--m--\r\n"
+    )
+}
+
+/// The `X-Pad` fields that make a header block larger than 256 KiB (D6b, D6d).
+fn large_padding() -> String {
+    let line = format!("X-Pad: {}\r\n", "p".repeat(90));
+    line.repeat(256 * 1024 / line.len() + 2)
 }
 
 /// D7 (spec ruling 5): bytes that do not parse are stored, with one `application/octet-stream` part and a verdict.
@@ -774,9 +785,7 @@ async fn the_dedupe_key_covers_the_header_block() {
 #[tokio::test]
 async fn the_webhook_path_keeps_a_large_header_block_as_junk() {
     let fx = fixture(&[]).await;
-    let line = format!("X-Pad: {}\r\n", "p".repeat(90));
-    let padding = line.repeat(256 * 1024 / line.len() + 2);
-    let large = format!("{padding}{}", message("d6b@b.test", "x@b.test"));
+    let large = format!("{}{}", large_padding(), message("d6b@b.test", "x@b.test"));
     let smtp = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(large.clone()), InboundPath::Smtp).await;
     assert!(matches!(&smtp, InboundOutcome::Rejected { reply: 552, code, .. } if code == "5.3.4"), "port 25: {smtp:?}");
     assert!(fx.messages(&ann_box()).is_empty(), "port 25 stores nothing");
@@ -821,6 +830,21 @@ async fn the_webhook_path_keeps_the_other_checks() {
     assert_eq!(refused(&webhook(looped).await), (554, "5.4.6".to_string()), "a loop");
     let three = format!("{}{}", received(3), message("d6c-three@b.test", "x@b.test"));
     assert_eq!(stored_ids(&webhook(three).await).len(), 1, "the twin at the limit of Received fields");
+}
+
+/// D6d (fix round 2, N1): on the webhook path a virus with a header block above 256 KiB stays `virus` (its parts stay
+/// blocked), and the reasons hold both `virus` and `header_too_large`. The twin with a clean message is D6b (`junk`).
+#[tokio::test]
+async fn a_large_header_block_keeps_a_virus() {
+    let (_clamd, clamd_addr) = FakeClamd::start().await;
+    let clamav = format!("tcp://{clamd_addr}");
+    let fx = fixture(&[("clamav.address", &clamav)]).await;
+    let raw = format!("{}{}", large_padding(), eicar_message("d6d@b.test"));
+    let webhook = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(raw), InboundPath::Webhook).await;
+    let (verdict, reasons, _) = verdict_reasons_dmarc(&fx, &one_id(&webhook));
+    assert_eq!(verdict, "virus");
+    let reasons: BTreeSet<&str> = reasons.split(' ').collect();
+    assert!(reasons.contains("virus") && reasons.contains("header_too_large"), "{reasons:?}");
 }
 
 /// D15 (fix round 1, I1; pre-flight F18): with no admin at the end of the data, `postmaster@` alone is `550 5.1.1` with
