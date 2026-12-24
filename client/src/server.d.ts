@@ -266,11 +266,12 @@ declare module 'ferrobase:server' {
     export type AuditOp = 'create' | 'update' | 'delete' | 'event'
 
     /**
-     * A query of `auditLog`. Each field is optional; `undefined` and `null` are no filter, and the filters are ANDed.
-     * `actor` is a user id (1 to 255 bytes). `collections` holds 1 to 64 addresses; `record` (1 to 255 bytes) needs
-     * exactly one collection. `from` (inclusive) and `to` (exclusive) are times in ms, and `from` must be less than `to`.
-     * `ops` holds operations; `kinds` holds 1 to 64 event kinds (`[a-z][a-z0-9_.-]{0,63}`). `limit` is 1 to 200 (50 when
-     * not given). `before` is the `next` of a page: the next page starts after its last row.
+     * A query of `auditLog`. Each field is optional; `undefined`, `null` and an empty list are no filter, and the filters
+     * are ANDed. `actor` is a user id (1 to 255 bytes). `collections` holds at most 64 addresses; `record` (1 to 255
+     * bytes) needs exactly one collection. `from` (inclusive) and `to` (exclusive) are times in ms, and `from` must be
+     * less than `to`. `ops` holds at most 4 operations (a repeated one counts). `kinds` holds at most 64 event kinds
+     * (`^[a-z][a-z0-9_.-]{0,63}$`). `limit` is 1 to 200 (50 when not given). `before` is the `next` of a page, as it
+     * came (the text is opaque): the next page starts after its last row.
      */
     export interface AuditQuery {
         readonly actor?: string | null
@@ -292,15 +293,28 @@ declare module 'ferrobase:server' {
         readonly op: AuditOp
         /** The address of the collection; null for an event of no collection. */
         readonly collection: string | null
+        /** The id of the record; null for an event of no record. */
         readonly record: string | null
+        /** The value of the `parent` field of the registration (the last value for a delete); always null for an event. */
         readonly parent: string | null
+        /**
+         * `user` (a caller, an API token, an app password, an impersonated write (the target), or a user that
+         * `withActor` named), `job` (a job or a cron run, also through `db.as(user)`), `cli` (the control socket), else
+         * `system` (an `after` hook, a seed, an admin HTTP op of a superuser, and full authority with no `withActor`).
+         */
         readonly actor_kind: 'user' | 'system' | 'cli' | 'job'
+        /** The user id when `actor_kind` is `user`; else null. */
         readonly actor: string | null
-        /** The changed fields of a record write: each name with its old and its new value. */
+        /**
+         * The changed fields of a record write: each name with its old and its new value; null for an event. A redacted
+         * field has the marker `{ _redacted: true }` as its old and its new value.
+         */
         readonly changes: { readonly [field: string]: readonly [unknown, unknown] } | null
         /** The kind of an event; null for a record write. */
         readonly kind: string | null
+        /** The JSON object of an event; null for a record write. */
         readonly detail: unknown
+        /** The package of the code that wrote an event; null for a record write and for an event of the core. */
         readonly package: string | null
         readonly _seq: number
         readonly _version: number
@@ -317,13 +331,15 @@ declare module 'ferrobase:server' {
         /**
          * A page of the audit log, newest first (by `at`, then `_seq`, then `id`). The `db` of full authority (the module's
          * `db`, `ctx.admin.db`) reads each row. `db.as(user)` and `ctx.db` of a route read as the reader of the users row of
-         * the user, read again for each page: a superuser reads each row; a manager (a role of `auth.managerRoles`) reads the
-         * rows of the collections registered with `readers: 'managers'` and the events of no collection; a disabled or
-         * deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route also refuses an API token and
-         * a session that is not a sign-in or an impersonation session. Other codes: `audit_query` (a bad query),
-         * `audit_cursor` (a `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a
-         * hook, a guard, a data step, or while a transaction of the call is open). A query that is not a plain object
-         * throws a `TypeError`.
+         * the user, read again in the read transaction of each page: a superuser reads each row; a manager (a role that is
+         * in `auth.managerRoles` and in `auth.roles`) reads the rows of the collections registered with
+         * `readers: 'managers'` and the events of no collection (a collection of the query that a manager does not read
+         * gives no row); a disabled or deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route
+         * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). In a
+         * route, `ctx.db` and `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller
+         * ended, `server_busy` when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
+         * `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a
+         * data step, or while a transaction of the call is open). A query that is not a plain object throws a `TypeError`.
          */
         auditLog(query?: AuditQuery | null): Promise<AuditPage>
     }
@@ -338,7 +354,10 @@ declare module 'ferrobase:server' {
          * is read by each manager; an event of another registered collection only by a superuser.
          */
         readonly collection?: string | null
-        /** The id of the record that the event is about: 1 to 255 bytes. It needs `collection`. */
+        /**
+         * The id of the record that the event is about: 1 to 255 bytes. It needs `collection`. The event counts in the
+         * cap of the rows of that record (`audit.maxPerRecord`). An event never has a `parent`.
+         */
         readonly record?: string | null
         /** A JSON object of at most 1024 bytes of JSON text. */
         readonly detail: { readonly [key: string]: unknown }
@@ -357,7 +376,8 @@ declare module 'ferrobase:server' {
              * In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does:
              * a run again does not write it again. Codes:
              * `audit_event` (a bad kind, detail, collection or record, or more than 64 events in one commit),
-             * `unknown_actor`, `unavailable_here`. A value that is not a plain object throws a `TypeError`.
+             * `unknown_actor`, `unavailable_here` (in a hook and a guard: an event joins no savepoint). A value that is
+             * not a plain object throws a `TypeError`.
              */
             event(event: AuditEvent): Promise<void>
         }
@@ -1020,8 +1040,11 @@ declare module 'ferrobase:server' {
      * package, when two entries name the same collection, when a field of `fields` or `redact` is not a field of the
      * collection, is a system column or occurs two times, when a field is in `fields` and in `redact`, when a field of
      * `fields` has a field read rule, when `fields` and `redact` together have 0 or more than 64 fields, or when
-     * `parent` is not a required relation field of the collection. A bundle has at most 64 entries, for all its packages
-     * together.
+     * `parent` is not a required relation field of the collection, is in `redact`, has a field read rule (each reader of
+     * a row reads its `parent`), points to a collection of another package, or points to a collection that each
+     * signed-in user reads while not each user reads the record. An entry of a wrong shape (an unknown member, or a
+     * member of a wrong type or value) refuses the bundle with `registry_value`. A bundle has at most 64 entries, for all
+     * its packages together.
      */
     export interface AuditDecl {
         /** The short name of a collection of this package. */
