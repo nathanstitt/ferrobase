@@ -162,6 +162,42 @@ python3 -I "$HERE/assert-log.py" wait "$WORK/no-such-file" 0 'x' "$$" > /dev/nul
 if [ "$missing" = 5 ] && grep -q "^log file missing: .*no-such-file" "$WORK/missing.err"; then status=0; else status=1; fi
 check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: $(tail -1 "$WORK/missing.err"))" "$status"
 
+# 3f. The hang guard: the stream stays open (the server runs, as a dev server that hangs) and never gives the line.
+# The read must end with 1 and hang-guard after HANG_GUARD seconds (1 here: the guard is what this check tests). The
+# read runs in a subshell; the test waits for its result line with assert-log.py, whose own guard (30 s) ends a read
+# that the hang guard did not end, so that the check fails and does not hang.
+: > "$WORK/guard.out"
+(
+    code=0
+    HANG_GUARD=1 wait_event '.served == "never"' || code=$?
+    printf 'code=%s\t%s\n' "$code" "$WAIT_FAILURE" >> "$WORK/guard.out"
+) &
+reader=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/guard.out" 0 '^code=' "$reader" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    # The read did not end: stop it and its stream-read.py.
+    pkill -P "$reader" 2> /dev/null
+    kill "$reader" 2> /dev/null
+fi
+wait "$reader" 2> /dev/null
+result=$(head -1 "$WORK/guard.out")
+failure=${result#*$'\t'}
+check "an open stream with no line ends the read in its hang guard (outer guard exit $outer; got: ${result:-nothing})" \
+    "$([ "${result%%$'\t'*}" = code=1 ] && [ "$(jq -r .runner <<< "$failure" 2> /dev/null)" = hang-guard ] \
+        && [ "$(jq -r .seconds <<< "$failure" 2> /dev/null)" = 1 ] && echo 0)"
+# The guard of the reads is the guard of the other waits (lib/ota.sh), also when the runner sets none.
+# shellcheck disable=SC2016 # $1 and $HANG_GUARD are for the inner bash
+default=$(env -u HANG_GUARD "$BASH" -c 'source "$1" && echo "${HANG_GUARD:-}"' wait-default "$HERE/wait.sh")
+ota=$(sed -n 's/^export HANG_GUARD=\([0-9][0-9]*\)$/\1/p' "$HERE/ota.sh")
+check "with no HANG_GUARD set, wait.sh sets the one of lib/ota.sh (got: ${default:-none}, ota.sh: ${ota:-none})" \
+    "$([ -n "$ota" ] && [ "$default" = "$ota" ] && echo 0)"
+# The stream is still usable after a read that the guard ended: the next line is read.
+say '{"after":"guard"}'
+code=0
+wait_event '.after == "guard"' || code=$?
+check "after a guard, the next read gets its line (exit $code)" "$([ "$code" = 0 ] && echo 0)"
+
 # 4. The end of the stand-in server ends the read with 1.
 say end
 wait_event '.served == "never"'

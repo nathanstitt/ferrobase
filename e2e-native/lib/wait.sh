@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # The reads of a device runner (sourced; bash). A read never waits for ever: it ends on its line, and also on a line
 # of failure, on the end of the app (a watcher), on the end of the watcher's own source (logcat), and on the end of the
-# server. No deadline, no sleep, no poll.
+# server. No sleep, no poll. Its one bound is the hang guard HANG_GUARD (seconds): a server that hangs and does not end
+# (a dev server whose binary lost its code pages spun and wrote nothing) gives none of those events.
 #
 #   stream_open <file>             makes the stream: a file that each writer appends whole lines to
 #   stream_server <log> <cmd...>   starts the server in the background (STREAM_SERVER_PID); its stdout goes through
@@ -16,13 +17,17 @@
 #   app_unwatch                    stops the watcher (call it before the runner stops or starts the app itself)
 #   wait_event <jq> [<jq fail>]    reads lines until one matches <jq> (returns 0, with the line in WAIT_MATCH); returns
 #                                  1 with the line in WAIT_FAILURE on a line of <jq fail>, on app-ended, watcher-ended
-#                                  and server-ended
+#                                  and server-ended, and with {"runner":"hang-guard","seconds":<n>} when no line
+#                                  matches in HANG_GUARD seconds
 #
 # The stream is a file, so a writer never waits for a reader: a server that writes much while no read runs goes on.
 # wait_event keeps its place in the file (WAIT_LINE) and waits for the file to grow with lib/stream-read.py (a kernel
 # event of the file).
 
 WAIT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The hang guard of wait_event: the guard of the log waits (lib/ota.sh, the same value and the same meaning: it only
+# fails a run that hangs; it is not an assertion on time). A runner can set its own. Exported, as in lib/ota.sh.
+export HANG_GUARD="${HANG_GUARD:-120}"
 # The failure line of the last wait_event. Exported: only the callers read it, and a check of this file alone
 # (shellcheck) then sees that it is used outside it.
 export WAIT_FAILURE=
@@ -133,12 +138,21 @@ app_unwatch() {
 }
 
 wait_event() {
-    local want="$1" fail="${2:-false}" lines line verdict
+    local want="$1" fail="${2:-false}" lines line verdict left code=0
     local test="if ($want) then \"match\" elif (.runner == \"app-ended\" or .runner == \"server-ended\" or .runner == \"watcher-ended\") or ($fail) then \"fail\" else \"\" end"
+    # The guard bounds the whole read, not each read of stream-read.py: lines that never match do not extend it. SECONDS
+    # counts whole seconds, so the end is one more: the read waits at least HANG_GUARD seconds.
+    local guard="$HANG_GUARD" end=$((SECONDS + HANG_GUARD + 1))
     WAIT_FAILURE=
     WAIT_MATCH=
     [ -n "${WAIT_FILE:-}" ] || { WAIT_FAILURE='{"runner":"stream-closed"}'; return 1; }
-    while lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE"); do
+    while :; do
+        left=$((end - SECONDS))
+        [ "$left" -gt 0 ] || { WAIT_FAILURE="{\"runner\":\"hang-guard\",\"seconds\":$guard}"; return 1; }
+        code=0
+        lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE" "--guard=$left") || code=$?
+        [ "$code" != 4 ] || { WAIT_FAILURE="{\"runner\":\"hang-guard\",\"seconds\":$guard}"; return 1; }
+        [ "$code" = 0 ] || break
         while IFS= read -r line; do
             WAIT_LINE=$((WAIT_LINE + 1))
             verdict=$(jq -r "$test" <<< "$line" 2> /dev/null | head -1)
