@@ -200,7 +200,10 @@ const MAX_CRON_PAYLOAD_UNITS = 256 * 1024
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
 
-/** The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply. */
+/**
+ * The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply.
+ * `seq` is the sequence of the commit of a write whose record was not sent (`written_not_sent`), and only there.
+ */
 class FerrobaseError extends ErrorConstructor {
     constructor(code, message, options) {
         super(message)
@@ -208,8 +211,14 @@ class FerrobaseError extends ErrorConstructor {
         defineValue(this, 'code', code)
         if (options !== undefined && options.field !== undefined) defineValue(this, 'field', options.field)
         if (options !== undefined && options.reason !== undefined) defineValue(this, 'reason', options.reason)
+        if (options !== undefined && options.seq !== undefined) defineValue(this, 'seq', options.seq)
     }
 }
+
+// The message of `written_not_sent` when the parse of the reply ran out of memory. Rust gives the same text when the
+// reply is too long to send (`written_text`).
+const WRITTEN_NOT_SENT =
+    'the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }'
 
 function unavailable(name, why) {
     return new FerrobaseError('unavailable_here', `${name} does not work here: ${why}`)
@@ -1921,19 +1930,23 @@ function opValue(name, item) {
 
 /**
  * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
- * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
+ * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random. `parse` reads the answer
+ * text: `JSONParse`, or `native.parseWritten` for a committed write, whose answer `{ notSent: true }` says that the
+ * rows did not fit in the call.
  */
-async function askVia(send, message) {
+async function askVia(send, message, parse = JSONParse) {
     // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
     // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
     const request = safeCopy(message, 0, null)
-    const answer = JSONParse(await send(JSONStringify(request)))
+    const answer = parse(await send(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
+    if (answer.notSent === true) throw new FerrobaseError('written_not_sent', WRITTEN_NOT_SENT, { seq: answer.seq })
     if (answer.error !== undefined) {
         const error = answer.error
         throw new FerrobaseError(error.code, error.message, {
             field: error.field === null ? undefined : error.field,
             reason: error.reason === null ? undefined : error.reason,
+            seq: typeof error.seq === 'number' ? error.seq : undefined,
         })
     }
     return answer
@@ -1948,8 +1961,8 @@ function ask(message) {
 }
 
 /** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
-function askIn(P, message) {
-    return askVia(P.request, message)
+function askIn(P, message, parse) {
+    return askVia(P.request, message, parse)
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -2313,19 +2326,23 @@ function newReadSession(P, id, as, send) {
  */
 function makeView(P, view, as, prefix, actor = null) {
     const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}${actor === null ? '' : '.withActor(userId)'}.${fn}`
-    const request = (fn, op, fields) => {
+    const request = (fn, op, fields, parse) => {
         const message = { op, name: name(fn), view, as }
         if (actor !== null) defineValue(message, 'actor', actor)
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
-        return askIn(P, message)
+        return askIn(P, message, parse)
     }
+    // A write of these views is committed when its answer comes, so a record that does not fit in the call is the
+    // catchable `written_not_sent` (G121-(2)). In `tx` and `ctx` the write is not committed yet: running out of memory
+    // there ends the call, and the transaction rolls back (ruling R16).
+    const committed = view === 'global' || view === 'route' || view === 'admin'
     // `key` is the own key of a write of a job run, or null (`writeKeyOption`). With `records` false the answer has no
     // record: Rust reads none, and a key of a job stores none.
     // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
     const write = async (fn, ops, key, records) => {
         assignIds(view, ops, writeScope(view, key))
-        return (await request(fn, 'write', { ops, key, records })).written
+        return (await request(fn, 'write', { ops, key, records }, committed ? native.parseWritten : JSONParse)).written
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {

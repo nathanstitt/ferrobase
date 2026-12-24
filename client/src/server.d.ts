@@ -202,6 +202,11 @@ declare module 'ferrobase:server' {
      * resolves to `undefined`), so a write beside a large row does not hold that row in the call. This `record` is a
      * flag; the `record` of a create op of `batch` is the row. `delete` and `batch` give no record and refuse it, and
      * an unknown key is a `TypeError`.
+     *
+     * Outside a transaction, a write whose record does not fit in the memory of the call is still committed: it throws
+     * a [`FerrobaseError`] `written_not_sent` whose `seq` is the sequence of the commit. Read the row again, or write
+     * with `record: false`. A job run again gets the same error. Inside a transaction or a hook, running out of memory
+     * ends the call and the transaction rolls back.
      */
     export interface CreateOptions extends WriteOptions {
         readonly record?: boolean
@@ -1562,6 +1567,18 @@ declare module 'ferrobase:server' {
          * step-up proof (`reauth_required` otherwise). The last owner and the last superuser cannot.
          */
         removeSelf(options?: { readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }): Promise<DeleteAnswer>
+    }
+
+    /**
+     * The error of a primitive. `seq` is only on `written_not_sent`: the sequence of the commit of a write whose record
+     * was not sent to the call.
+     */
+    export interface FerrobaseError extends Error {
+        readonly name: 'FerrobaseError'
+        readonly code: string
+        readonly field?: string
+        readonly reason?: string
+        readonly seq?: number
     }
 
     /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */

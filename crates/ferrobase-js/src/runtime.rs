@@ -1936,6 +1936,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         "mathRandom",
         Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
+    // The parse of the reply of a committed write (G121-(2)). Its rows may not fit in the call.
+    natives.set("parseWritten", Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| parse_written(&ctx, &text))?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
@@ -2015,6 +2017,44 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     natives.set("test", test_natives(ctx, state)?)?;
     crate::web_natives::set_web_natives(ctx, &natives)?;
     ctx.globals().set("__ferrobaseNative", natives)
+}
+
+/// The fields of a write reply that `parse_written` reads when the parse fails. serde skips `written` with `IgnoredAny`,
+/// so no row is built.
+#[derive(serde::Deserialize)]
+struct WrittenHead {
+    seq: Option<u64>,
+    #[serde(default)]
+    diverged: bool,
+}
+
+/// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
+/// error as uncatchable, so a parse that runs out of memory would end the call. Here Rust takes that error from the
+/// context; the mark goes with the error object, and the partial tree is freed. The answer is then
+/// `{ notSent: true, seq, diverged }`, with no prototype and read-only fields: the write is stored, its rows are not
+/// sent. Each other exception is thrown again as it was (facts test
+/// `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust`; ruling R22).
+fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+    match ctx.json_parse(text) {
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            if !matches!(Thrown::read(thrown.clone(), false), Thrown::OutOfMemory) {
+                return Err(ctx.throw(thrown));
+            }
+            // Only a reply with a seq is of a committed write.
+            let Some((seq, head)) = serde_json::from_str::<WrittenHead>(text).ok().and_then(|head| Some((head.seq?, head))) else {
+                return Err(ctx.throw(thrown));
+            };
+            drop(thrown);
+            let not_sent = Object::new(ctx.clone())?;
+            not_sent.set_prototype(None)?;
+            not_sent.prop("notSent", Property::from(true))?;
+            not_sent.prop("seq", Property::from(seq))?;
+            not_sent.prop("diverged", Property::from(head.diverged))?;
+            Ok(not_sent.into_value())
+        }
+        parsed => parsed,
+    }
 }
 
 /// The natives of the package `package` (`register`, `request`, `requestBytes` and `log`), which Rust gives to the

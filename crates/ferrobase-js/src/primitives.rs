@@ -1516,6 +1516,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
             }
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
             Answer::Text(text) => text,
+            Answer::Written(written) => written_text(&written, outside.memory_bytes),
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
@@ -1548,6 +1549,8 @@ enum Answer {
     Replayed(String),
     /// The answer text of a request of `tokens` or `codes`.
     Text(String),
+    /// A committed record write outside a transaction, with its sequence (`written_text`).
+    Written(Written),
 }
 
 async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, parsed: Parsed) -> Answer {
@@ -1637,7 +1640,23 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Err(refusal) => TxReply::Failed(refusal),
             }
         }
-        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
+        // A record write keeps the sequence of its commit for its answer (`written_text`).
+        (None, _, Request::Data(TxRequest::Write { authority, ops, records })) => {
+            let target = Target {
+                authority,
+                origin: write_origin(outside, actor.as_ref()),
+                ops,
+                records,
+                key: job_key,
+                run: outside.job.clone(),
+                generated,
+            };
+            return match outside_write(outside, target).await {
+                Ok(written) => Answer::Written(written),
+                Err(refusal) => Answer::Reply(TxReply::Failed(refusal)),
+            };
+        }
+        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, actor.as_ref()).await,
     };
     Answer::Reply(reply)
 }
@@ -1902,14 +1921,28 @@ fn write_origin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Or
     }
 }
 
-/// A request of a call outside a transaction: a read on a reader connection, a write through a server session. `key`
-/// is the key of a record write of a job run; `generated` the places of its create ops whose id the run made; `actor`
-/// the user that `db.withActor` named for a write or a raw statement.
+/// A record write of a call outside a transaction, through a server session (`write`). At the limit of the call, the
+/// call gives the claim up: before the writer begins the write, the blocking task then writes nothing, and a write that
+/// waits for the writer does not run; after it, the end of the call waits for this future (`Place::attempt`). When this
+/// future is dropped another way, the drop abandons the claim.
+async fn outside_write(outside: &Outside, target: Target) -> Result<Written, DbError> {
+    let claim = AbandonOnDrop(outside.claim.clone());
+    let held = claim.0.clone();
+    let written = write(outside.pool.clone(), outside.database.clone(), target, outside.ends, held).await;
+    drop(claim);
+    if let Ok(written) = &written {
+        outside.note_commit(written.seq);
+    }
+    written
+}
+
+/// A request of a call outside a transaction, other than a record write (`outside_write`): a read on a reader
+/// connection, an enqueue, a KV operation, a raw statement or an audit event. `key` is the key of an audit event of a job
+/// run; `actor` the user that `db.withActor` named for a raw statement or an event.
 async fn outside_request(
     outside: &Outside,
     request: TxRequest,
     key: Option<JobWriteKey>,
-    generated: Vec<usize>,
     actor: Option<&ferrobase_data::UserId>,
 ) -> TxReply {
     let database = outside.database.clone();
@@ -1969,22 +2002,8 @@ async fn outside_request(
                 TxReply::SqlRows(rows)
             })
         }
-        TxRequest::Write { authority, ops, records } => {
-            let (pool, origin, ends) = (outside.pool.clone(), write_origin(outside, actor), outside.ends);
-            // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
-            // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
-            // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop abandons
-            // the claim.
-            let claim = AbandonOnDrop(outside.claim.clone());
-            let held = claim.0.clone();
-            let target = Target { authority, origin, ops, records, key, run: outside.job.clone(), generated };
-            let written = write(pool, database, target, ends, held).await;
-            drop(claim);
-            written.map(|written| {
-                outside.note_commit(written.seq);
-                TxReply::Written(written.records)
-            })
-        }
+        // Served by `serve_parsed` with `outside_write`: this arm is a defect of the caller, and it answers with an error.
+        TxRequest::Write { .. } => Err(invalid("db", "a record write was not served by outside_write")),
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
@@ -2230,6 +2249,33 @@ fn with_session(
         None => database.write_unless_gone(authority, origin, ops, session, records, claim.clone()),
     };
     written.map_err(|cause| DbError::from(&cause))
+}
+
+/// The code of a committed write whose rows are not sent to the call (G121-(2)).
+const WRITTEN_NOT_SENT: &str = "written_not_sent";
+
+/// The answer to a committed record write outside a transaction: `{"seq":N,"written":[…]}`, written straight from the
+/// rows with no `Value` tree. The JS half parses it with `parseWritten`, which takes a parse that runs out of memory. A
+/// text longer than half the call memory cannot parse in the call (its JS string and its parse each take about its size
+/// or more), so it is not sent: the answer is the error `written_not_sent` with the seq and no rows (ruling R17).
+fn written_text(written: &Written, memory_bytes: usize) -> String {
+    #[derive(serde::Serialize)]
+    struct Reply<'a> {
+        seq: u64,
+        written: &'a [Row],
+    }
+    match serde_json::to_string(&Reply { seq: written.seq, written: &written.records }) {
+        Ok(text) if text.len() <= memory_bytes / 2 => text,
+        Ok(_) => json!({ "error": {
+            "code": WRITTEN_NOT_SENT,
+            "message": "the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }",
+            "field": null,
+            "reason": null,
+            "seq": written.seq,
+        } })
+        .to_string(),
+        Err(cause) => error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+    }
 }
 
 /// The text of the answer to a request: a JSON object with one key that names the kind of the reply.

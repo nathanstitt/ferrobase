@@ -173,6 +173,44 @@ jobs.define('options', async ({ payload }) => {
     await attempt('inherited', () => db.update('notes/notes', id, { title: 'inherited' }, Object.create({ key: 'not a key' })))
     return out
 })
+// G121-(2): the record of a committed update does not fit in the call; the job catches the error and goes on.
+const catchNotSent = async (id) => {
+    try {
+        await db.update('notes/notes', id, { title: 'x' })
+        return 'sent'
+    } catch (e) {
+        const made = await db.create('notes/notes', { title: e.code + ':' + typeof e.seq })
+        return made.title
+    }
+}
+jobs.define('catch', async ({ payload }) => catchNotSent(payload.id))
+jobs.define('catch-again', async ({ payload }) => {
+    const title = await catchNotSent(payload.id)
+    if (payload.fail) throw new Error('again')
+    return title
+})
+jobs.define('not-sent-data', async ({ payload }) => {
+    try {
+        await db.update('notes/notes', payload.id, { data: { a: 1 } })
+        return 'sent'
+    } catch (e) {
+        return e.code + ':' + typeof e.seq
+    }
+})
+jobs.define('in-tx', async ({ payload }) => {
+    await db.transaction(async (tx) => {
+        await tx.update('notes/notes', payload.id, { title: 'x' })
+    })
+    return 'committed'
+})
+routes.get('/not-sent/:id', async (_request, ctx) => {
+    try {
+        await ctx.admin.db.update('notes/notes', ctx.params.id, { title: 'x' })
+        return Response.json({ code: 'sent' })
+    } catch (e) {
+        return Response.json({ code: e.code, seq: e.seq, own: Object.hasOwn(e, 'seq') })
+    }
+}, { public: true })
 ";
 
 /// The job id of the tests: a ULID, as the id of each row of `_jobs` is.
@@ -288,6 +326,21 @@ impl Server {
             })
             .unwrap()
             .unwrap();
+    }
+
+    /// Raw SQL writes `title` as the title of the note `id`.
+    fn set_title(&self, id: &str, title: String) {
+        let id = id.to_string();
+        self.db
+            .with_writer(move |conn| conn.execute("UPDATE notes_notes SET title = ?1 WHERE id = ?2", [title.as_str(), id.as_str()]))
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The title of the note `id`.
+    fn title_of(&self, id: &str) -> Option<String> {
+        let id = id.to_string();
+        self.db.read_for_tests(move |conn| conn.query_row("SELECT title FROM notes_notes WHERE id = ?1", [id], |row| row.get(0))).unwrap()
     }
 
     /// A user delete of the leaver with the options `options`, and with the new owner `heir` when `to_heir`.
@@ -562,4 +615,78 @@ fn the_record_option_is_checked() {
     assert_eq!(message("inherited"), "worked", "a key on the prototype is no key of the write: {out}");
     assert_eq!(server.count_where("title", "inherited"), 1);
     assert!(server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().is_some(), "the refused delete left the row");
+}
+
+/// The title that the catch of `catchNotSent` gives to its new row.
+const NOT_SENT: &str = "written_not_sent:number";
+
+/// G121 test 2: in a job (16 MiB), an update with the record of a row that holds 1 MiB of `{}` objects commits, and its
+/// record does not fit in the call. The job catches `written_not_sent` with a number `seq`, and creates a row.
+#[test]
+fn a_job_catches_written_not_sent_and_creates_a_row() {
+    let server = server();
+    let id = test_id("big");
+    server.seed(std::slice::from_ref(&id), Some(large_json("{}")));
+    assert_eq!(server.run("catch", &json!({ "id": id })), Ok(format!("\"{NOT_SENT}\"")));
+    assert_eq!(server.title_of(&id).as_deref(), Some("x"), "the update is stored");
+    assert_eq!(server.count_where("title", NOT_SENT), 1, "the create of the catch is stored");
+}
+
+/// Ruling R20: a run again of the job gets the same `written_not_sent` from the stored answer of the key, and the create
+/// of its catch replays: nothing is written again.
+#[test]
+fn a_run_again_gets_the_same_written_not_sent() {
+    let server = server();
+    let id = test_id("big");
+    server.seed(std::slice::from_ref(&id), Some(large_json("{}")));
+    let first = server.run("catch-again", &json!({ "id": id, "fail": true }));
+    assert!(matches!(&first, Err(CallError::Thrown { message, .. }) if message == "again"), "{first:?}");
+    let made = server.id_of(NOT_SENT);
+    let seq = server.db.seq().unwrap();
+    assert_eq!(server.run("catch-again", &json!({ "id": id, "fail": false })), Ok(format!("\"{NOT_SENT}\"")));
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+    let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id.clone())).unwrap().expect("the row");
+    assert_eq!(record.get("title"), Some(&text("x")));
+    assert_eq!(record.get("_version"), Some(&Value::Int(2)), "the update is written once");
+    assert_eq!(server.count_where("title", NOT_SENT), 1, "the create of the catch is written once");
+    assert_eq!(server.id_of(NOT_SENT), made, "the id of the create comes from the run");
+}
+
+/// A route that updates the row with `ctx.admin.db` catches `written_not_sent`; its own property `seq` is the sequence
+/// of the commit of the update.
+#[test]
+fn a_route_catches_written_not_sent_with_the_seq() {
+    let server = server();
+    let id = test_id("big");
+    server.seed(std::slice::from_ref(&id), Some(large_json("{}")));
+    let answer = server.route(&format!("/not-sent/{id}"));
+    let seq = server.db.seq().unwrap();
+    assert_eq!(answer, json!({ "code": "written_not_sent", "seq": seq, "own": true }));
+    assert_eq!(server.title_of(&id).as_deref(), Some("x"), "the update is stored");
+}
+
+/// Ruling R17: a write reply text longer than half the call memory is not sent: Rust answers `written_not_sent` with
+/// no rows. Here the row holds a text of 9 MiB, and the call has 16 MiB.
+#[test]
+fn a_reply_longer_than_half_the_call_memory_is_not_sent() {
+    let server = server();
+    let id = test_id("text");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, "t".repeat(9 * 1024 * 1024));
+    assert_eq!(server.run("not-sent-data", &json!({ "id": id })), Ok(format!("\"{NOT_SENT}\"")));
+    let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().expect("the row");
+    assert_eq!(record.get("_version"), Some(&Value::Int(2)), "the update is stored");
+}
+
+/// Ruling R16: in a transaction, a write whose record does not fit still ends the call, and the transaction rolls back.
+#[test]
+fn a_write_in_a_transaction_that_does_not_fit_still_rolls_back() {
+    let server = server();
+    let id = test_id("big");
+    server.seed(std::slice::from_ref(&id), Some(large_json("{}")));
+    let ended = server.run("in-tx", &json!({ "id": id }));
+    // The `null` form of the memory limit can leave the call with nothing to run (`NeverEnds`), as in
+    // `primitives::the_end_of_a_call_rolls_back_its_open_transaction_and_the_writer_goes_on`.
+    assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::NeverEnds)), "{ended:?}");
+    assert_eq!(server.title_of(&id), None, "the transaction rolled back");
 }
