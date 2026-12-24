@@ -751,7 +751,9 @@ fn a_hook_with_no_fingerprint_stops_the_load() {
         let refused = load_refusal(Bundle::single(notes(), code.clone(), None, "no-hash"));
         let Ok((refused, message)) = refused else { panic!("{code}: {refused:?}") };
         assert_eq!(refused, "after_hook_fingerprint", "{message}");
-        assert!(message.contains("hooks.after"), "{message}");
+        // Minor 2 of fix round 3: the message says what to write, not which tool to run.
+        assert!(message.contains("hooks.after(") && message.contains("ferrobase:server"), "{message}");
+        assert!(!message.contains("build"), "{message}");
     }
 }
 

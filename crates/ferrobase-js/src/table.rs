@@ -557,8 +557,8 @@ impl Registrations {
                 let Some(fingerprint) = after_fingerprint(&registration) else {
                     return Err(refuse_with(
                         "after_hook_fingerprint",
-                        "hooks.after: the call has no fingerprint of its function, which the server build adds; build the server code \
-                         with the ferrobase build"
+                        "after_hook_fingerprint: hooks.after: the call has no fingerprint of its function; call hooks.after(...) \
+                         on the hooks import of ferrobase:server, as `import { hooks } from 'ferrobase:server'`"
                             .to_string(),
                         &registration.position,
                     ));
@@ -577,8 +577,8 @@ impl Registrations {
                     return Err(refuse_with(
                         "after_hook_duplicate",
                         format!(
-                            "hooks.after: one function is registered two times for {} {} of the package {}, at {} and at {}; \
-                             register it one time",
+                            "after_hook_duplicate: hooks.after: one function is registered two times for {} {} of the package {}, \
+                             at {} and at {}; register it one time",
                             collection,
                             operation.as_str(),
                             registration.package,
