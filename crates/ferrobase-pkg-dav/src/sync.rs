@@ -28,17 +28,19 @@ use rusqlite::OptionalExtension as _;
 
 use crate::auth::server_error;
 use crate::caldav::home::CalendarRef;
-use crate::caldav::query::{Asked, Budget, By, Pages, live_in, response_of, row_propstats, split_data};
+use crate::caldav::query::{Asked, Budget, By, Pages, live_in, response_of, split_data};
+use crate::carddav::home::BookRef;
+use crate::carddav::query::{AnyAsked, CardAsked, split_address_data};
 use crate::error::{DavError, Precondition};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
 use crate::methods::lock::Walker;
 use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::parent::data_of;
-use crate::path::{DavPath, Href};
+use crate::path::Href;
 use crate::resolve::{Reread, Resource, blocking, read_error, reread, text_of};
 use crate::state::DavState;
-use crate::xml::names::{NS_CALDAV, PropName};
+use crate::xml::names::PropName;
 use crate::xml::read::PropRequest;
 use crate::xml::write::{MsResponse, PropStat, PropValue, response_xml};
 
@@ -124,6 +126,18 @@ impl SyncScope {
             collection: objects.collection.clone(),
             scope_column: objects.parent.clone(),
             scope: calendar.parent_id.clone(),
+        }
+    }
+
+    /// The scope of the address book `book`: (objects collection, `objects.parent`, book id) (plan dav-4, Task 4).
+    #[must_use]
+    pub fn of_book(book: &BookRef) -> SyncScope {
+        let objects = &book.entry.objects;
+        SyncScope {
+            entry: book.entry.name.clone(),
+            collection: objects.collection.clone(),
+            scope_column: objects.parent.clone(),
+            scope: book.parent_id.clone(),
         }
     }
 }
@@ -482,6 +496,16 @@ pub async fn calendar_values(state: &DavState, calendar: &CalendarRef) -> Result
     scope_values(state, &SyncScope::of_calendar(calendar), &calendar.entry.parent.collection).await
 }
 
+/// The `getctag` and the `sync-token` property of the address book `book` (spec 17.3), as those of a calendar: the ctag
+/// with the `_seq` of the book row, and the token of the newest number of the database, both read with full authority
+/// (spec 17.3: they show only that something changed).
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage.
+pub async fn book_values(state: &DavState, book: &BookRef) -> Result<(String, String), DavError> {
+    scope_values(state, &SyncScope::of_book(book), &book.entry.parent.collection).await
+}
+
 /// The ctag and the `sync-token` property of `scope`, whose scope row is the row `scope.scope` of `parents`: its `_seq` is
 /// the newest number of the scope `id` = scope id of `parents`, which only that row is in.
 async fn scope_values(state: &DavState, scope: &SyncScope, parents: &str) -> Result<(String, String), DavError> {
@@ -594,9 +618,9 @@ impl Answer {
 }
 
 /// The propstats of a member past the bound with no cut point (ruling T9c-A; S16): its `getetag` (200) when it was asked,
-/// and a fixed 404 `calendar-data` when that was asked (`wants_data`). Each other property is left out, so the response
-/// has a small fixed size. The client gets the text with `calendar-multiget`.
-fn short_form(propstats: Vec<PropStat>, wants_data: bool) -> Vec<PropStat> {
+/// and a fixed 404 data property (`calendar-data` or `address-data`) when that was asked (`data`). Each other property is
+/// left out, so the response has a small fixed size. The client gets the text with a multiget.
+fn short_form(propstats: Vec<PropStat>, data: Option<PropName>) -> Vec<PropStat> {
     let etag_name = PropName::dav("getetag");
     let etag = propstats
         .into_iter()
@@ -604,8 +628,8 @@ fn short_form(propstats: Vec<PropStat>, wants_data: bool) -> Vec<PropStat> {
         .flat_map(|propstat| propstat.props)
         .find(|(name, _)| *name == etag_name);
     let mut short: Vec<PropStat> = etag.into_iter().map(|prop| PropStat { status: 200, props: vec![prop], error: None }).collect();
-    if wants_data {
-        short.push(PropStat { status: 404, props: vec![(PropName::new(NS_CALDAV, "calendar-data"), PropValue::Empty)], error: None });
+    if let Some(data) = data {
+        short.push(PropStat { status: 404, props: vec![(data, PropValue::Empty)], error: None });
     }
     short
 }
@@ -663,21 +687,11 @@ pub(crate) async fn calendar_sync(
     limit: Option<usize>,
     props: Vec<PropName>,
 ) -> Result<String, DavError> {
-    let Target { state, user, root, path, .. } = *target;
-    let scope = SyncScope::of_calendar(calendar);
-    let first = token.is_none();
-    let read = read_page(state, &scope, token, limit).await?;
-    let items = calendar_items(&read.events);
-    let ids: Vec<String> = items.iter().map(|(_, id, _)| id.clone()).collect();
-    let db = state.cx.db().clone();
-    let (user_id, names_scope) = (user.id.as_str().to_string(), scope.clone());
-    let known = blocking(move || known_names(&db, &user_id, &names_scope, ids)).await?;
-
     let objects = ObjectEntry::of_calendar(&calendar.entry);
     let (props, data) = split_data(PropRequest::Prop(props), None);
     let wants_data = data.is_some();
     let data = Arc::new(data);
-    let asked = Asked {
+    let asked = AnyAsked::Calendar(Asked {
         by: By::Sync,
         target,
         calendar,
@@ -687,40 +701,81 @@ pub(crate) async fn calendar_sync(
         data: &data,
         props: &props,
         zone: calendar.zone(),
-    };
-    let gone_href = |name: &str| {
-        let path = DavPath::CalObject {
-            user: path_user.to_string(),
-            entry: calendar.entry.name.clone(),
-            parent: calendar.parent_id.clone(),
-            href: name.to_string(),
-        };
-        response_xml(&MsResponse::Status { href: Href::of(root, &path), status: 404, error: None })
-    };
+    });
+    object_sync(&asked, &SyncScope::of_calendar(calendar), token, limit, wants_data).await
+}
+
+/// `sync-collection` of the address book `book` (spec 17.2; plan dav-4, Task 4; S1, S16, S18), as [`calendar_sync`]:
+/// the scope is (objects collection, `objects.parent`, book id); a member's `getetag` and `address-data` are those of its
+/// GET (`carddav::query::card_propstats`: a text that does not parse gives its GET bytes, ruling T9-A); a failed `read`
+/// hook fails the REPORT with no token (FR-1); past `maxAnswerBytes` the answer is cut on a whole commit, or with no cut
+/// point a member has the short form with a 404 `address-data` (ruling T9c-A).
+///
+/// # Errors
+/// As [`calendar_sync`].
+pub(crate) async fn book_sync(
+    target: &Target<'_>,
+    book: &BookRef,
+    path_user: &str,
+    token: Option<&str>,
+    limit: Option<usize>,
+    props: Vec<PropName>,
+) -> Result<String, DavError> {
+    let objects = ObjectEntry::of_book(&book.entry);
+    let (props, data) = split_address_data(PropRequest::Prop(props), None);
+    let wants_data = data.is_some();
+    let data = Arc::new(data);
+    let asked =
+        AnyAsked::Book(CardAsked { by: By::Sync, target, book, path_user, objects: &objects, filter: None, data: &data, props: &props });
+    object_sync(&asked, &SyncScope::of_book(book), token, limit, wants_data).await
+}
+
+/// The sync of the objects of a calendar or a book (`asked`) in `scope`, as [`calendar_sync`] tells. `wants_data` is true
+/// when the request asks for the data property.
+async fn object_sync(
+    asked: &AnyAsked<'_>,
+    scope: &SyncScope,
+    token: Option<&str>,
+    limit: Option<usize>,
+    wants_data: bool,
+) -> Result<String, DavError> {
+    let Target { state, user, root, path, .. } = *asked.target();
+    let first = token.is_none();
+    let read = read_page(state, scope, token, limit).await?;
+    let items = calendar_items(&read.events);
+    let ids: Vec<String> = items.iter().map(|(_, id, _)| id.clone()).collect();
+    let db = state.cx.db().clone();
+    let (user_id, names_scope) = (user.id.as_str().to_string(), scope.clone());
+    let known = blocking(move || known_names(&db, &user_id, &names_scope, ids)).await?;
+
+    let objects = asked.objects();
+    let data_name = wants_data.then(|| asked.data_name());
+    let gone_href =
+        |name: &str| response_xml(&MsResponse::Status { href: Href::of(root, &asked.path_named(name)), status: 404, error: None });
     let handle = data_of(state, user)?;
     let mut budget = Budget::of(&state.settings);
     let mut walker = Walker::default();
     // RFC 6578 section 3.6: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
     let error = Some(Precondition::dav("number-of-matches-within-limits"));
     let cut_part = response_xml(&MsResponse::Status { href: Href::collection(root, path), status: 507, error });
-    let limit = state.settings.max_answer_bytes.saturating_sub(tail_bytes(&cut_part, &token_of(&read, &scope, u64::MAX)));
+    let limit = state.settings.max_answer_bytes.saturating_sub(tail_bytes(&cut_part, &token_of(&read, scope, u64::MAX)));
     let mut answer = Answer::new(crate::xml::write::multistatus_open(), limit);
     'commits: for commit in items.chunk_by(|a, b| a.0 == b.0) {
         let Some(&(seq, ..)) = commit.first() else { continue };
         let rows: Vec<&String> = commit.iter().filter(|(_, _, row)| *row).map(|(_, id, _)| id).collect();
         let mut members: BTreeSet<String> = BTreeSet::new();
         for group in rows.chunks(PAGE_ROWS) {
-            let mut terms = live_in(&objects, &calendar.parent_id);
+            let mut terms = live_in(objects, asked.parent_id());
             terms.push(Expr::In(Box::new(Expr::Field("id".to_string())), group.iter().map(|id| Scalar::Text((*id).clone())).collect()));
             let mut pages = Pages::new(Expr::And(terms));
-            while let Some(page) = pages.next(&handle, &objects).await? {
+            while let Some(page) = pages.next(&handle, objects).await? {
                 for row in page {
                     let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
                     let name = objects.name_of(&row);
                     let path = asked.path_of(&row);
                     // A row that a `read` hook refuses (S33) has no response: it is gone for the user. A failed hook
                     // fails the REPORT (`By::Sync`): a readable row is never sent as gone.
-                    let Some(propstats) = row_propstats(&asked, &path, row, &mut budget, &mut walker).await? else { continue };
+                    let Some(propstats) = asked.propstats(&path, row, &mut budget, &mut walker).await? else { continue };
                     // A member whose name changed is gone at its old name too. A first sync sends no gone member, so
                     // it counts none (final review A, M9).
                     if !first
@@ -739,7 +794,9 @@ pub(crate) async fn calendar_sync(
                     match (answer.place(part.len()), response) {
                         (Place::Fits, _) => {}
                         (Place::Cut, _) => break 'commits,
-                        (Place::Over, MsResponse::Props { href, propstats }) => part = response_of(href, short_form(propstats, wants_data)),
+                        (Place::Over, MsResponse::Props { href, propstats }) => {
+                            part = response_of(href, short_form(propstats, data_name.clone()));
+                        }
                         (Place::Over, _) => {}
                     }
                     answer.member(id.clone(), (name, false), &part);
@@ -770,10 +827,10 @@ pub(crate) async fn calendar_sync(
     if truncated {
         body.push_str(&cut_part);
     }
-    body.push_str(&token_xml(&token_of(&read, &scope, seq)));
+    body.push_str(&token_xml(&token_of(&read, scope, seq)));
     walker.report("REPORT", &crate::locks::lock_path(path));
     let db = state.cx.db().clone();
-    let (user_id, now) = (user.id.as_str().to_string(), state.clock.now_ms());
+    let (user_id, now, scope) = (user.id.as_str().to_string(), state.clock.now_ms(), scope.clone());
     blocking(move || keep_names(&db, &user_id, &scope, keep, now)).await?;
     Ok(body)
 }
@@ -797,6 +854,7 @@ fn calendar_items(events: &[Event]) -> Vec<(u64, String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xml::names::NS_CALDAV;
 
     fn ids(list: &[(&str, u64)]) -> Vec<(String, u64)> {
         list.iter().map(|(id, seq)| ((*id).to_string(), *seq)).collect()
@@ -920,12 +978,12 @@ mod tests {
                 PropStat { status: 404, props: vec![(PropName::new("urn:example", "unknown"), PropValue::Empty)], error: None },
             ]
         };
-        let short = short_form(propstats(), true);
+        let short = short_form(propstats(), Some(data.clone()));
         assert_eq!(short.len(), 2);
         assert_eq!((short[0].status, short[0].props.len()), (200, 1));
         assert_eq!(short[0].props[0].0, etag);
         assert_eq!((short[1].status, short[1].props.len(), short[1].props[0].0.clone()), (404, 1, data.clone()));
-        let no_data = short_form(propstats(), false);
+        let no_data = short_form(propstats(), None);
         assert_eq!((no_data.len(), no_data[0].props.len(), no_data[0].props[0].0.clone()), (1, 1, etag.clone()));
     }
 

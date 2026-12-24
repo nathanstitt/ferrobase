@@ -21,8 +21,8 @@ use crate::xml::names::{NS_CALSERVER, NS_CARDDAV, NS_DAV, PropName};
 use crate::xml::read::PatchOp;
 use crate::xml::write::PropValue;
 
-/// The live properties of an address book (spec 15), with `DAV:sync-token` ([`is_book_name`]). `getctag` and
-/// `sync-token` have no value until the book sync of Task 4 (404).
+/// The live properties of an address book (spec 15), with `DAV:sync-token` ([`is_book_name`]). The values of `getctag`
+/// and `sync-token` are read by `crate::sync::book_values` (spec 17.3).
 pub const BOOK_NAMES: [(&str, &str); 10] = [
     (NS_DAV, "resourcetype"),
     (NS_DAV, "displayname"),

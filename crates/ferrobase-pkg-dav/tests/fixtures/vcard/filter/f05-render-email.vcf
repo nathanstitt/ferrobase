@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:f05-render@example.test
+FN:Rita Render
+EMAIL;TYPE=work:rita.work@example.test
+item1.EMAIL;PREF=1:rita@example.test
+END:VCARD

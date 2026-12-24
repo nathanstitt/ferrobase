@@ -551,11 +551,17 @@ impl AnswerBody {
 /// The properties of a REPORT body and its `calendar-data` request: `calendar-data` is answered by the REPORT, the other
 /// properties by `prop_values`. The request is `None` when the body does not ask for `calendar-data`.
 pub(crate) fn split_data(props: PropRequest, data: Option<DataRequest>) -> (PropRequest, Option<DataRequest>) {
-    let data_name = PropName::new(NS_CALDAV, "calendar-data");
+    split_named(props, data, &PropName::new(NS_CALDAV, "calendar-data"))
+}
+
+/// The properties of a REPORT body and the request of its data property `data_name` (`calendar-data` or
+/// `address-data`): the data is answered by the REPORT, the other properties by `prop_values`. The request is `None` when
+/// the body does not ask for the data.
+pub(crate) fn split_named<T: Default>(props: PropRequest, data: Option<T>, data_name: &PropName) -> (PropRequest, Option<T>) {
     match props {
         PropRequest::Prop(names) => {
-            let wants_data = names.contains(&data_name);
-            let rest = names.into_iter().filter(|name| *name != data_name).collect();
+            let wants_data = names.contains(data_name);
+            let rest = names.into_iter().filter(|name| name != data_name).collect();
             (PropRequest::Prop(rest), if wants_data { Some(data.unwrap_or_default()) } else { None })
         }
         other => (other, None),
@@ -728,7 +734,9 @@ pub(crate) async fn row_propstats(
             By::Sync => return Err(error),
             By::Multiget => {
                 row.remove(&objects.map.raw);
-                return hook_failed_propstats(asked, path, row, walker).await.map(Some);
+                let resource = Resource::CalObject(Box::new(calendar.clone()), row);
+                let data_name = data.is_some().then(|| PropName::new(NS_CALDAV, "calendar-data"));
+                return hook_failed_propstats(target, path, &resource, props, data_name, walker).await.map(Some);
             }
             By::Query => {
                 tracing::warn!(event = "dav_read_hook_failed", entry = %objects.name, row = %id, "the read hook of a row failed: the query leaves it out");
@@ -784,8 +792,14 @@ pub(crate) async fn row_propstats(
     let known = Text::Known(etag, length);
     let resource = Resource::CalObject(Box::new(calendar.clone()), row);
     let mut propstats = prop_values_with(target, path, &resource, props, walker, known).await?;
-    let data_name = PropName::new(NS_CALDAV, "calendar-data");
-    match calendar_data {
+    add_data(&mut propstats, PropName::new(NS_CALDAV, "calendar-data"), calendar_data);
+    Ok(Some(propstats))
+}
+
+/// Adds the data property `data_name` (`calendar-data` or `address-data`) of one response to its `propstats`: a text to
+/// the 200 propstat, a failure in a 500 propstat of its own.
+pub(crate) fn add_data(propstats: &mut Vec<PropStat>, data_name: PropName, data: Data) {
+    match data {
         Data::None => {}
         Data::Text(text) => {
             let value = (data_name, PropValue::Text(text));
@@ -797,27 +811,31 @@ pub(crate) async fn row_propstats(
         // The other properties keep their status (RFC 4918 9.2: a status for each property).
         Data::Failed => propstats.push(PropStat { status: 500, props: vec![(data_name, PropValue::Empty)], error: None }),
     }
-    Ok(Some(propstats))
 }
 
-/// The propstats of a multiget row whose `read` hook failed (final review A, I1; ruling T9-A): the properties that need
-/// the text (`getetag`, `getcontentlength` and `calendar-data`) are in one 500 propstat with no value; the other
-/// properties keep their status. The hook is not called again for them.
+/// The propstats of a multiget row (`resource`, at `path`) whose `read` hook failed (final review A, I1; ruling T9-A):
+/// the properties that need the text (`getetag`, `getcontentlength` and the data property `data_name`, when the request
+/// asks for it) are in one 500 propstat with no value; the other properties keep their status. The hook is not called
+/// again for them.
 ///
 /// # Errors
 /// The faults of the reads.
-async fn hook_failed_propstats(asked: &Asked<'_>, path: &DavPath, row: Row, walker: &mut Walker) -> Result<Vec<PropStat>, DavError> {
+pub(crate) async fn hook_failed_propstats(
+    target: &Target<'_>,
+    path: &DavPath,
+    resource: &Resource,
+    props: &PropRequest,
+    data_name: Option<PropName>,
+    walker: &mut Walker,
+) -> Result<Vec<PropStat>, DavError> {
     let text_names = [PropName::dav("getetag"), PropName::dav("getcontentlength")];
-    let mut failed: Vec<PropName> = match asked.props {
+    let mut failed: Vec<PropName> = match props {
         PropRequest::Prop(names) => names.iter().filter(|name| text_names.contains(name)).cloned().collect(),
         PropRequest::AllProp { .. } => text_names.to_vec(),
         PropRequest::PropName => Vec::new(),
     };
-    if asked.data.is_some() {
-        failed.push(PropName::new(NS_CALDAV, "calendar-data"));
-    }
-    let resource = Resource::CalObject(Box::new(asked.calendar.clone()), row);
-    let mut propstats = prop_values_with(asked.target, path, &resource, asked.props, walker, Text::Failed).await?;
+    failed.extend(data_name);
+    let mut propstats = prop_values_with(target, path, resource, props, walker, Text::Failed).await?;
     // With no text the two properties are in the 404 propstat: they move to the 500 propstat.
     for propstat in &mut propstats {
         propstat.props.retain(|(name, _)| !failed.contains(name));
@@ -829,12 +847,12 @@ async fn hook_failed_propstats(asked: &Asked<'_>, path: &DavPath, row: Row, walk
     Ok(propstats)
 }
 
-/// The `calendar-data` of one response.
-enum Data {
+/// The data property (`calendar-data` or `address-data`) of one response.
+pub(crate) enum Data {
     /// Not asked.
     None,
     /// The text.
     Text(String),
-    /// Asked with an expansion that the text cannot give: a 500 propstat.
+    /// Asked, and the text cannot give it (an expansion of a text that does not parse): a 500 propstat.
     Failed,
 }

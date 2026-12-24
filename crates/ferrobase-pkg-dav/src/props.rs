@@ -565,6 +565,7 @@ pub(crate) async fn prop_values_with(
             None => None,
         },
         Resource::Calendar(calendar) if wants_sync => Some(crate::sync::calendar_values(state, calendar).await?),
+        Resource::Book(book) if wants_sync => Some(crate::sync::book_values(state, book).await?),
         _ => None,
     };
     let names_it = |ns: &str, local: &str| named(request).iter().any(|name| name.ns == ns && name.local == local);
