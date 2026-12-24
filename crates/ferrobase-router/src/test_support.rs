@@ -56,8 +56,14 @@ pub struct FakeState {
     pub opens: Vec<OpenBody>,
     /// Each close that came: the org and the drain.
     pub closes: Vec<CloseBody>,
-    /// The events that the next `GET /org/events` gives, by org.
+    /// The events that the next `GET /org/events` gives, by org. A poll of an org with no event and no `dropped` mark
+    /// waits until [`FakeShard::push_events`] or [`FakeShard::push_dropped`] (the long poll of a shard).
     pub events: BTreeMap<String, Vec<OrgEvent>>,
+    /// The orgs whose next answer of `GET /org/events` has `dropped: true`.
+    pub events_dropped: std::collections::BTreeSet<String>,
+    /// The number of the last poll of the events of each org: an older poll that still waits (its client went away)
+    /// answers with no event, so the events go to the newest poll only.
+    pub event_poll_numbers: BTreeMap<String, u64>,
     /// When set, each answer of the config socket has a body of this many bytes of JSON text.
     pub answer_bytes: Option<usize>,
     /// The HTTP socket: the request line (`GET /x HTTP/1.1`) of each request that came, in order.
@@ -100,6 +106,8 @@ struct Came {
     uploads_started: usize,
     /// Upgraded sockets whose client side ended.
     sockets_ended: usize,
+    /// Requests of `GET /org/events` that came (counted before the wait of the long poll).
+    event_polls: usize,
 }
 
 /// The size of each chunk of `/download`.
@@ -148,6 +156,8 @@ fn full_body(bytes: impl Into<Bytes>) -> ChannelBody {
 struct Shared {
     state: Mutex<FakeState>,
     came: watch::Sender<Came>,
+    /// A new value after each push of events: a long poll that waits reads the state again.
+    pushed: watch::Sender<u64>,
 }
 
 /// An in-process server on the three socket paths of a shard. The config socket serves the routes of the shard from
@@ -196,7 +206,7 @@ impl FakeShard {
     pub fn bind(config: &Path, http: &Path, listen: &Path, timer: Arc<dyn Timer>) -> std::io::Result<FakeShard> {
         let listener = UnixListener::bind(config)?;
         let state = FakeState { control_answer: serde_json::json!({"ok": true}), ..FakeState::default() };
-        let shared = Arc::new(Shared { state: Mutex::new(state), came: watch::channel(Came::default()).0 });
+        let shared = Arc::new(Shared { state: Mutex::new(state), came: watch::channel(Came::default()).0, pushed: watch::channel(0).0 });
         let served = Arc::clone(&shared);
         let task = ferrobase_spawn::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -282,6 +292,63 @@ impl FakeShard {
         let mut came = self.shared.came.subscribe();
         // The sender lives as long as `self`.
         let _ = came.wait_for(|came| came.closes >= n).await;
+    }
+
+    /// Adds `events` to the queue of the org `org`: a long poll of the org that waits answers now.
+    pub fn push_events(&self, org: &str, events: Vec<OrgEvent>) {
+        self.state().events.entry(org.to_string()).or_default().extend(events);
+        self.shared.pushed.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Marks the next answer of the events of `org` with `dropped: true` (the queue of the shard was full).
+    pub fn push_dropped(&self, org: &str) {
+        self.state().events_dropped.insert(org.to_string());
+        self.shared.pushed.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// The count of the requests of `GET /org/events` that came.
+    #[must_use]
+    pub fn event_polls(&self) -> usize {
+        self.shared.came.borrow().event_polls
+    }
+
+    /// Ends when at least `n` requests of `GET /org/events` came.
+    pub async fn event_polls_came(&self, n: usize) {
+        self.came(n, |came| came.event_polls).await;
+    }
+}
+
+/// `GET /org/events` of the org `org`: the long poll. It waits until the queue of the org has an event or a `dropped`
+/// mark, and then gives them (each one time). A newer poll of the org ends this one with no event.
+async fn events(org: Option<String>, shared: &Shared) -> Result<Response<Full<Bytes>>, Infallible> {
+    let Some(org) = org else { return refused(400, "invalid_request", lock(shared).answer_bytes) };
+    let mut pushed = shared.pushed.subscribe();
+    let number = {
+        let mut state = lock(shared);
+        let number = state.event_poll_numbers.get(&org).copied().unwrap_or(0).wrapping_add(1);
+        state.event_poll_numbers.insert(org.clone(), number);
+        number
+    };
+    shared.came.send_modify(|came| came.event_polls += 1);
+    // A newer poll wakes this one.
+    shared.pushed.send_modify(|count| *count = count.wrapping_add(1));
+    loop {
+        pushed.borrow_and_update();
+        {
+            let mut state = lock(shared);
+            if state.event_poll_numbers.get(&org) != Some(&number) {
+                return Ok(json(StatusCode::OK, &EventsAnswer { events: Vec::new(), dropped: false }, state.answer_bytes));
+            }
+            let dropped = state.events_dropped.remove(&org);
+            let events = state.events.remove(&org).unwrap_or_default();
+            if dropped || !events.is_empty() {
+                return Ok(json(StatusCode::OK, &EventsAnswer { events, dropped }, state.answer_bytes));
+            }
+        }
+        // The sender lives as long as `shared`.
+        if pushed.changed().await.is_err() {
+            return refused(503, "stopped", None);
+        }
     }
 }
 
@@ -384,6 +451,7 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
     match (&method, path.as_str()) {
         (&Method::POST, OPEN_PATH) => return open(&body, &shared, now).await,
         (&Method::POST, CLOSE_PATH) => return close(&body, &shared).await,
+        (&Method::GET, EVENTS_PATH) => return events(org, &shared).await,
         _ => {}
     }
     let mut state = lock(&shared);
@@ -421,11 +489,6 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
                 return refused(400, "invalid_request", bytes);
             };
             Ok(json(StatusCode::OK, &SnapshotAnswer { seq: 42, files: vec!["data.sqlite".to_string()] }, bytes))
-        }
-        (Method::GET, EVENTS_PATH) => {
-            let Some(org) = org else { return refused(400, "invalid_request", bytes) };
-            let events = state.events.remove(&org).unwrap_or_default();
-            Ok(json(StatusCode::OK, &EventsAnswer { events, dropped: false }, bytes))
         }
         (Method::POST, CONTROL_PATH) => {
             let Ok(control) = serde_json::from_slice::<ControlBody>(&body) else { return refused(400, "invalid_request", bytes) };

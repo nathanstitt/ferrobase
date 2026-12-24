@@ -146,6 +146,42 @@ enum OrgCommand {
         #[command(subcommand)]
         op: HostnameCommand,
     },
+    /// The mail domains of an org (for example `shop.example`): a domain routes MX mail only after its MX and TXT
+    /// proofs.
+    Domain {
+        #[command(subcommand)]
+        op: DomainCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DomainCommand {
+    /// Adds a pending mail domain; the answer gives its MX and TXT records.
+    Add {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// Checks the MX and TXT proofs of a mail domain now; a proof also moves a domain that another org holds.
+    Verify {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// Removes a mail domain of the org.
+    Remove {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// Each mail domain of the org, with its state and the records of its proof.
+    List {
+        /// The slug.
+        slug: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -218,6 +254,12 @@ fn org_op(command: OrgCommand) -> AdminOp {
             HostnameCommand::Remove { slug, name } => AdminOp::OrgHostnameRemove { slug, name },
             HostnameCommand::Primary { slug, name, clear: _ } => AdminOp::OrgHostnamePrimary { slug, name },
             HostnameCommand::List { slug } => AdminOp::OrgHostnameList { slug },
+        },
+        OrgCommand::Domain { op } => match op {
+            DomainCommand::Add { slug, name } => AdminOp::OrgDomainAdd { slug, name },
+            DomainCommand::Verify { slug, name } => AdminOp::OrgDomainVerify { slug, name },
+            DomainCommand::Remove { slug, name } => AdminOp::OrgDomainRemove { slug, name },
+            DomainCommand::List { slug } => AdminOp::OrgDomainList { slug },
         },
     }
 }

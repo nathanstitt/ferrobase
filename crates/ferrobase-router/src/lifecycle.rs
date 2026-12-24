@@ -39,7 +39,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -53,6 +53,7 @@ use crate::{
     admin::{AdminHooks, HookError, HookFuture},
     build_key::BuildKey,
     builds::{BuildError, BuildInUse, Builds},
+    org_events::{EventPoll, OrgEvents},
     org_files::{ENV_FILE, OrgFiles, OrgFilesContents, runtime_dir},
     place::{PlaceError, Placement},
     privileged::{PrivError, Privileged},
@@ -190,6 +191,9 @@ pub struct OpenOrg {
     id: String,
     handle: ShardHandle,
     _build: BuildInUse,
+    /// The long poll of the events of the org (9-3 ruling 14): the open owns it, and the route that leaves `Open`
+    /// stops it.
+    events: Mutex<EventPoll>,
 }
 
 impl std::fmt::Debug for OpenOrg {
@@ -209,6 +213,11 @@ impl OpenOrg {
     #[must_use]
     pub fn shard(&self) -> &ShardHandle {
         &self.handle
+    }
+
+    /// Stops the long poll of the events of the org.
+    fn stop_events(&self) {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner).stop();
     }
 }
 
@@ -369,18 +378,24 @@ impl Entry {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the route, and wakes each waiter.
+    /// Sets the route, and wakes each waiter. An open route that goes stops the poll of its events.
     fn set(&self, route: Route) {
-        self.state().route = route;
+        let old = std::mem::replace(&mut self.state().route, route);
+        if let Route::Open(open) = old {
+            open.stop_events();
+        }
         self.changed.send_modify(|count| *count = count.wrapping_add(1));
     }
 
     /// Sets the route `Closed` after the failed attempt `attempt`, and wakes each waiter with `error`.
     fn fail(&self, attempt: u64, error: GetError) {
-        {
+        let old = {
             let mut state = self.state();
-            state.route = Route::Closed;
             state.failed = Some((attempt, error));
+            std::mem::replace(&mut state.route, Route::Closed)
+        };
+        if let Route::Open(open) = old {
+            open.stop_events();
         }
         self.changed.send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -439,6 +454,9 @@ struct Inner {
     /// of C4).
     #[cfg(feature = "test-support")]
     end_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The events of the orgs: each open starts the poll of its events with them. A `Weak`, as the events hold the
+    /// lifecycle through the host names.
+    org_events: Mutex<Option<Weak<OrgEvents>>>,
 }
 
 /// The open and the close of the orgs of a router. A clone shares them.
@@ -501,6 +519,7 @@ impl Lifecycle {
             give_gate: Mutex::new(None),
             #[cfg(feature = "test-support")]
             end_gate: Mutex::new(None),
+            org_events: Mutex::new(None),
         };
         let inner = Arc::new(inner);
         // A weak link: the placement lives in `Inner`, so a strong one would keep `Inner` alive for ever.
@@ -519,6 +538,11 @@ impl Lifecycle {
             }
         }));
         Lifecycle { inner }
+    }
+
+    /// From now on each open of an org starts the long poll of its events with `events` (9-3 ruling 14).
+    pub fn set_org_events(&self, events: &Arc<OrgEvents>) {
+        *self.inner.org_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(events));
     }
 
     /// Sets the give gate (a test seam of I2): each try of an open sends [`LifeEvent::BeforeGive`] after its shard was
@@ -1150,7 +1174,9 @@ impl Inner {
     /// the placement, which holds the org until its close.
     fn set_open(&self, entry: &Entry, open: OpenParts) {
         let OpenParts { id, handle, build } = open;
-        let open = Arc::new(OpenOrg { slug: entry.slug.clone(), id, handle, _build: build });
+        let events = self.org_events.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(Weak::upgrade);
+        let poll = events.map_or_else(EventPoll::default, |events| events.poll(&entry.slug, handle.clone()));
+        let open = Arc::new(OpenOrg { slug: entry.slug.clone(), id, handle, _build: build, events: Mutex::new(poll) });
         {
             let mut state = entry.state();
             state.failed = None;
@@ -1657,6 +1683,7 @@ impl Inner {
                 Route::Open(open) if only.takes(open, state) => {
                     let open = Arc::clone(open);
                     state.route = Route::Closing;
+                    open.stop_events();
                     Some(open)
                 }
                 Route::Open(_) => return Ok(false),

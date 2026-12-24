@@ -152,15 +152,34 @@ impl HostTable {
     }
 }
 
-/// The answer of a DNS proof.
+/// The answer of a DNS proof (of a host name or of a mail domain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Proof {
+pub(crate) enum Proof {
     /// The CNAME or the TXT record names the org.
     Proved,
     /// Both answers are definitive, and neither names the org.
     NotProved,
     /// No proof, and an answer is not definitive: no state changes.
     Failed,
+}
+
+/// A row that a `Claim` added (9-3 ruling 14): the poll of the events checks its DNS proof at once.
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimCheck {
+    /// The new `pending` row.
+    pub(crate) row: NameRow,
+    /// Its org.
+    pub(crate) org: OrgRow,
+}
+
+/// The org `slug` that sends a `Claim` (9-3 ruling 14), read under its org lock: it must have a name (`active` or
+/// `suspended`, not hidden, not purged); a hidden, archived or purging org is `bad_status`.
+pub(crate) async fn claimer(store: &Store, slug: &str) -> Result<OrgRow, &'static str> {
+    match store.org_by_slug(slug).await {
+        Ok(Some(org)) if has_name(&org) => Ok(org),
+        Ok(_) => Err("bad_status"),
+        Err(error) => Err(error.code()),
+    }
 }
 
 /// What [`Hostnames`] shares.
@@ -455,6 +474,63 @@ impl Hostnames {
         }))
     }
 
+    /// A `Claim` of the kind `hostname` of the org `slug` (9-3 ruling 14; checklist 10): a new `pending` row when the
+    /// name rules and the limit pass. It never verifies a row and never takes a row of another org (also a `pending`
+    /// one of 7 days or more is replaced only as an add does). Gives the row to check at once, or `None` when the org
+    /// holds the row already (no change).
+    ///
+    /// # Errors
+    /// The code of the refusal: `not_configured`, `invalid_hostname`, `under_base`, `bad_status`, `hostname_taken`,
+    /// `limit`, or a code of the store.
+    pub(crate) async fn claim(&self, slug: &str, raw: &str) -> Result<Option<ClaimCheck>, &'static str> {
+        let name = self.name_for_op(raw).map_err(|error| error.code)?;
+        let now = self.inner.timer.now_ms();
+        let (org, added) = {
+            let _org = self.inner.lifecycle.hold(slug).await;
+            let org = claimer(&self.inner.store, slug).await?;
+            let limit = self.inner.settings.hostnames.per_org;
+            let added = self.inner.store.add_hostname(&org.id, &name, now, limit).await.map_err(|error| store_error(error).code)?;
+            (org, added)
+        };
+        if added == NameAdd::Held {
+            return Ok(None);
+        }
+        let detail = json!({ "name": name }).to_string();
+        if let NameAdd::Replaced { from } = &added {
+            self.event(from, "hostname_replaced", now, &detail).await;
+        }
+        self.event(&org.id, "hostname_added", now, &detail).await;
+        self.refresh(&name).await;
+        let row = self.inner.store.hostname(&name).await.map_err(|error| error.code())?.filter(|row| row.org == org.id);
+        Ok(row.map(|row| ClaimCheck { row, org }))
+    }
+
+    /// The check at once of a row that a claim added: as a check again (one transaction that reads the row again).
+    pub(crate) async fn check_claimed(&self, check: ClaimCheck) {
+        self.check_one(&check.row, &check.org).await;
+    }
+
+    /// A `Release` of the kind `hostname` of the org `slug` (9-3 ruling 14; checklist 10): removes the row only when the
+    /// org holds it. True when a row was removed.
+    ///
+    /// # Errors
+    /// A failure of the store.
+    pub(crate) async fn release_claim(&self, slug: &str, raw: &str) -> Result<bool, StoreError> {
+        let name = normal_name(raw);
+        let org = {
+            let _org = self.inner.lifecycle.hold(slug).await;
+            let Some(org) = self.inner.store.org_by_slug(slug).await? else { return Ok(false) };
+            match self.inner.store.remove_hostname(&name, &org.id).await {
+                Ok(()) => org,
+                Err(StoreError::UnknownName) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        };
+        self.event(&org.id, "hostname_removed", self.inner.timer.now_ms(), &json!({ "name": name }).to_string()).await;
+        self.refresh(&name).await;
+        Ok(true)
+    }
+
     /// `org hostname list`: each host name of the org `org`, with the records of its proof.
     ///
     /// # Errors
@@ -607,8 +683,9 @@ impl Hostnames {
         }
     }
 
-    /// One lookup: it waits for one of the [`MAX_LOOKUPS`] places, then has [`LOOKUP_TIME`] on the timer.
-    async fn lookup<'a>(&'a self, ask: impl FnOnce(&'a dyn DnsLookup) -> crate::dns::DnsFuture<'a>) -> Lookup<Vec<String>> {
+    /// One lookup: it waits for one of the [`MAX_LOOKUPS`] places, then has [`LOOKUP_TIME`] on the timer. The mail
+    /// domains use it too, so the host names and the mail domains share the places.
+    pub(crate) async fn lookup<'a>(&'a self, ask: impl FnOnce(&'a dyn DnsLookup) -> crate::dns::DnsFuture<'a>) -> Lookup<Vec<String>> {
         // The semaphore is never closed.
         let Ok(_place) = self.inner.lookups.acquire().await else { return Lookup::Failed };
         let limit = self.inner.timer.sleep(LOOKUP_TIME);

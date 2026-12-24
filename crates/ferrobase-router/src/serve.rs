@@ -24,6 +24,8 @@ use crate::{
     idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
+    mail_domains::MailDomains,
+    org_events::OrgEvents,
     packages::OrgOps,
     place::{Placement, binary_key},
     privileged::{PrivError, Privileged},
@@ -225,6 +227,14 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let hostnames = Hostnames::start(store.clone(), Arc::clone(&settings), dns, Arc::clone(&timer), lifecycle.clone(), tls.clone()).await?;
     let checks = hostnames.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let front = Front::with_hosts(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer), hostnames.table());
+    // The mail domains (9-3 ruling 16) share the DNS and its places with the host names.
+    let mail_domains =
+        MailDomains::start(store.clone(), Arc::clone(&settings), Arc::clone(&timer), lifecycle.clone(), tls.clone(), hostnames.clone())
+            .await?;
+    let domain_checks = mail_domains.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
+    // Each open org polls its events from here on (9-3 ruling 14); the open owns the poll.
+    let org_events = OrgEvents::new(Arc::clone(&timer), hostnames.clone(), mail_domains.clone());
+    lifecycle.set_org_events(&org_events);
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
@@ -232,9 +242,12 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         Some(tls) => Arc::new(TlsHooks::new(Arc::new(ops.clone()), Arc::clone(tls))),
         None => Arc::new(ops.clone()),
     };
-    let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer)).await?.with_hostnames(hostnames.clone());
+    let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer))
+        .await?
+        .with_hostnames(hostnames.clone())
+        .with_mail_domains(mail_domains.clone());
     for slug in admin.resume_purges() {
-        // `Hostnames::start` removed the custom host names of the org already.
+        // `Hostnames::start` and `MailDomains::start` removed the names and the mail domains of the org already.
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
@@ -290,6 +303,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     drop(sweep);
     drop(restores);
     drop(checks);
+    drop(domain_checks);
     stop(&front, &shards, &placement, &*timer).await;
     if let Some(tls) = &tls {
         // No write of the TLS store comes after this: the log writer and the lock of the root end after it.

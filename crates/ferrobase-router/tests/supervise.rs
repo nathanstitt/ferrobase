@@ -1403,7 +1403,10 @@ async fn the_other_calls_of_the_client() {
     assert_eq!(client.read_only("a", true).await.unwrap(), Some(42));
     assert_eq!(client.read_only("a", false).await.unwrap(), None);
     assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap().files, ["data.sqlite"]);
-    assert!(client.events("a").await.unwrap().events.is_empty());
+    // `GET /org/events` is a long poll: the fake answers when the queue of the org has an event.
+    let claim = ferrobase_shard_protocol::OrgEvent::Claim { kind: "hostname".into(), value: "shop.example".into() };
+    fake.push_events("a", vec![claim.clone()]);
+    assert_eq!(client.events("a").await.unwrap().events, [claim]);
     client.close("a", Duration::from_secs(10)).await.unwrap();
     assert_eq!(fake.state().closes[0].drain_ms, Some(10_000));
     assert_eq!(client.close("a", Duration::from_secs(10)).await.unwrap_err().code(), Some("not_open"));

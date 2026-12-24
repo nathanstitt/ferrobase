@@ -26,6 +26,8 @@ pub mod keys;
 pub mod lifecycle;
 pub mod lines;
 pub mod lock;
+pub mod mail_domains;
+pub mod org_events;
 pub mod org_files;
 pub mod packages;
 pub mod place;

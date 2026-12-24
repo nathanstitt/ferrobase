@@ -1288,14 +1288,25 @@ impl Store {
         at: i64,
         demote_after: u32,
     ) -> Result<HostCheck, StoreError> {
+        self.record_check(&HOSTNAMES, name, org, proved, at, demote_after).await
+    }
+
+    /// [`Store::record_hostname_check`] in the name table `table`, with its events.
+    async fn record_check(
+        &self,
+        table: &'static NameSql,
+        name: &str,
+        org: &str,
+        proved: bool,
+        at: i64,
+        demote_after: u32,
+    ) -> Result<HostCheck, StoreError> {
         let (name, org) = (name.to_owned(), org.to_owned());
         self.write(move |conn| {
             // A dropped transaction rolls back: an error after the update undoes it.
             let tx = conn.transaction()?;
-            let row: Option<(String, u32)> = tx
-                .prepare_cached("SELECT state, fails FROM hostnames WHERE name = ?1 AND org = ?2")?
-                .query_row(params![name, org], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?;
+            let row: Option<(String, u32)> =
+                tx.prepare_cached(table.state_of)?.query_row(params![name, org], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
             let Some((state, fails)) = row else { return Ok(HostCheck::Gone) };
             let state = NameState::parse(&state).ok_or(StoreError::BadRow(state))?;
             let (outcome, new_state, new_fails) = match (proved, state) {
@@ -1308,10 +1319,10 @@ impl Store {
                     (HostCheck::Failing { fails }, NameState::Verified, fails)
                 }
             };
-            tx.prepare_cached(HOSTNAMES.set_state)?.execute(params![name, org, new_state.as_str(), at, new_fails])?;
+            tx.prepare_cached(table.set_state)?.execute(params![name, org, new_state.as_str(), at, new_fails])?;
             let event = match outcome {
-                HostCheck::Verified { newly: true } => Some("hostname_verified"),
-                HostCheck::Demoted => Some("hostname_lost"),
+                HostCheck::Verified { newly: true } => Some(table.verified_event),
+                HostCheck::Demoted => Some(table.lost_event),
                 _ => None,
             };
             if let Some(kind) = event {
@@ -1334,35 +1345,33 @@ impl Store {
     /// [`StoreError::UnknownName`] when `from` no longer holds the row (then nothing changes), [`StoreError::TooMany`],
     /// [`StoreError::UnknownOrg`], or a failure of the store.
     pub async fn move_hostname(&self, name: &str, from: &str, to: &str, at: i64, limit: usize) -> Result<(), StoreError> {
+        self.move_name(&HOSTNAMES, name, from, to, at, limit).await
+    }
+
+    /// [`Store::move_hostname`] in the name table `table`, with its events.
+    async fn move_name(&self, table: &'static NameSql, name: &str, from: &str, to: &str, at: i64, limit: usize) -> Result<(), StoreError> {
         let (name, from, to) = (name.to_owned(), from.to_owned(), to.to_owned());
         self.write(move |conn| {
             // A dropped transaction rolls back: a refusal after the delete keeps the row of `from`.
             let tx = conn.transaction()?;
-            let holder: Option<String> =
-                tx.prepare_cached("SELECT org FROM hostnames WHERE name = ?1")?.query_row(params![name], |row| row.get(0)).optional()?;
+            let holder: Option<String> = tx.prepare_cached(table.holder_of)?.query_row(params![name], |row| row.get(0)).optional()?;
             if holder.as_deref() != Some(from.as_str()) {
                 return Err(StoreError::UnknownName);
             }
-            tx.prepare_cached(HOSTNAMES.delete_name)?.execute(params![name])?;
-            let held: i64 = tx.prepare_cached(HOSTNAMES.count)?.query_row(params![to], |row| row.get(0))?;
+            tx.prepare_cached(table.delete_name)?.execute(params![name])?;
+            let held: i64 = tx.prepare_cached(table.count)?.query_row(params![to], |row| row.get(0))?;
             if usize::try_from(held).unwrap_or(usize::MAX) >= limit {
                 return Err(StoreError::TooMany { limit });
             }
-            let inserted = tx
-                .prepare_cached(
-                    "INSERT INTO hostnames (name, org, state, primary_name, added_at, checked_at, verified_at, fails)
-                     VALUES (?1, ?2, 'verified', 0, ?3, ?3, ?3, 0)",
-                )?
-                .execute(params![name, to, at]);
-            match inserted {
+            match tx.prepare_cached(table.insert_verified)?.execute(params![name, to, at]) {
                 Ok(_) => {}
                 Err(error) if is_foreign_key_violation(&error) => return Err(StoreError::UnknownOrg),
                 Err(error) => return Err(StoreError::Sqlite(error)),
             }
             let to_from = serde_json::json!({ "name": name, "to": to }).to_string();
-            tx.prepare_cached(INSERT_EVENT)?.execute(params![from, "hostname_moved", at, to_from])?;
+            tx.prepare_cached(INSERT_EVENT)?.execute(params![from, table.moved_event, at, to_from])?;
             let from_to = serde_json::json!({ "name": name, "from": from }).to_string();
-            tx.prepare_cached(INSERT_EVENT)?.execute(params![to, "hostname_verified", at, from_to])?;
+            tx.prepare_cached(INSERT_EVENT)?.execute(params![to, table.verified_event, at, from_to])?;
             tx.commit()?;
             Ok(())
         })
@@ -1375,17 +1384,40 @@ impl Store {
     ///
     /// A failure of the store (then nothing is removed).
     pub async fn remove_hostnames_of(&self, org: &str) -> Result<Vec<String>, StoreError> {
+        self.remove_names_of(&HOSTNAMES, org).await
+    }
+
+    /// [`Store::move_hostname`] for a mail domain, with the events `mail_domain_moved` and `mail_domain_verified`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::move_hostname`].
+    pub async fn move_mail_domain(&self, name: &str, from: &str, to: &str, at: i64, limit: usize) -> Result<(), StoreError> {
+        self.move_name(&MAIL_DOMAINS, name, from, to, at, limit).await
+    }
+
+    /// [`Store::remove_hostnames_of`] for the mail domains of the org `org`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store (then nothing is removed).
+    pub async fn remove_mail_domains_of(&self, org: &str) -> Result<Vec<String>, StoreError> {
+        self.remove_names_of(&MAIL_DOMAINS, org).await
+    }
+
+    /// Removes each row of the org `org` of the name table `table` in one transaction, and gives their names.
+    async fn remove_names_of(&self, table: &'static NameSql, org: &str) -> Result<Vec<String>, StoreError> {
         let org = org.to_owned();
         self.write(move |conn| {
             let tx = conn.transaction()?;
             let mut names = Vec::new();
             {
-                let mut statement = tx.prepare_cached("SELECT name FROM hostnames WHERE org = ?1 ORDER BY name")?;
+                let mut statement = tx.prepare_cached(table.names_of_org)?;
                 for name in statement.query_map(params![org], |row| row.get::<_, String>(0))? {
                     names.push(name?);
                 }
             }
-            tx.prepare_cached("DELETE FROM hostnames WHERE org = ?1")?.execute(params![org])?;
+            tx.prepare_cached(table.delete_of_org)?.execute(params![org])?;
             tx.commit()?;
             Ok(names)
         })
@@ -1444,6 +1476,22 @@ impl Store {
     /// As [`Store::remove_hostname`].
     pub async fn remove_mail_domain(&self, name: &str, org: &str) -> Result<(), StoreError> {
         self.remove_name(&MAIL_DOMAINS, name, org).await
+    }
+
+    /// [`Store::record_hostname_check`] for a mail domain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::record_hostname_check`].
+    pub async fn record_mail_domain_check(
+        &self,
+        name: &str,
+        org: &str,
+        proved: bool,
+        at: i64,
+        demote_after: u32,
+    ) -> Result<HostCheck, StoreError> {
+        self.record_check(&MAIL_DOMAINS, name, org, proved, at, demote_after).await
     }
 
     /// The rows of the name table `table`: of the org `org` (an org id), or of each org.
@@ -1730,6 +1778,25 @@ impl Store {
         })
         .await
     }
+
+    /// From now on (`on`), or no longer, each delete of a row of `mail_domains` fails (a fault of the tests).
+    ///
+    /// # Errors
+    /// A failure of the store.
+    #[cfg(feature = "test-support")]
+    pub async fn fail_mail_domain_deletes(&self, on: bool) -> Result<(), StoreError> {
+        self.write(move |conn| {
+            let sql = if on {
+                "CREATE TEMP TRIGGER IF NOT EXISTS fault_mail_domain_delete BEFORE DELETE ON mail_domains \
+                 BEGIN SELECT RAISE(ABORT, 'a fault of the tests'); END"
+            } else {
+                "DROP TRIGGER IF EXISTS temp.fault_mail_domain_delete"
+            };
+            conn.execute_batch(sql)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// Makes the store file with mode 0600 when it is absent, and refuses a link or another kind of file at `path`.
@@ -1805,10 +1872,35 @@ struct NameSql {
     set_state: &'static str,
     /// Deletes the row `?1` of the org `?2`.
     remove: &'static str,
+    /// The state and the fails of the row `?1` of the org `?2`.
+    state_of: &'static str,
+    /// The holder of the row `?1`.
+    holder_of: &'static str,
+    /// Inserts the `verified` row `?1` of the org `?2` at `?3` (a move).
+    insert_verified: &'static str,
+    /// The names of the rows of the org `?1`, by name.
+    names_of_org: &'static str,
+    /// Deletes each row of the org `?1`.
+    delete_of_org: &'static str,
+    /// The kind of the event of a row that became `verified`.
+    verified_event: &'static str,
+    /// The kind of the event of a row that went back to `pending`.
+    lost_event: &'static str,
+    /// The kind of the event of the org that lost a row by a move.
+    moved_event: &'static str,
 }
 
 /// The statements of `hostnames`.
 static HOSTNAMES: NameSql = NameSql {
+    state_of: "SELECT state, fails FROM hostnames WHERE name = ?1 AND org = ?2",
+    holder_of: "SELECT org FROM hostnames WHERE name = ?1",
+    insert_verified: "INSERT INTO hostnames (name, org, state, primary_name, added_at, checked_at, verified_at, fails)
+                      VALUES (?1, ?2, 'verified', 0, ?3, ?3, ?3, 0)",
+    names_of_org: "SELECT name FROM hostnames WHERE org = ?1 ORDER BY name",
+    delete_of_org: "DELETE FROM hostnames WHERE org = ?1",
+    verified_event: "hostname_verified",
+    lost_event: "hostname_lost",
+    moved_event: "hostname_moved",
     holder: "SELECT org, state, added_at FROM hostnames WHERE name = ?1",
     delete_name: "DELETE FROM hostnames WHERE name = ?1",
     count: "SELECT count(*) FROM hostnames WHERE org = ?1",
@@ -1825,6 +1917,15 @@ static HOSTNAMES: NameSql = NameSql {
 
 /// The statements of `mail_domains`. A domain has no primary: its rows give 0 in that column.
 static MAIL_DOMAINS: NameSql = NameSql {
+    state_of: "SELECT state, fails FROM mail_domains WHERE name = ?1 AND org = ?2",
+    holder_of: "SELECT org FROM mail_domains WHERE name = ?1",
+    insert_verified: "INSERT INTO mail_domains (name, org, state, added_at, checked_at, verified_at, fails)
+                      VALUES (?1, ?2, 'verified', ?3, ?3, ?3, 0)",
+    names_of_org: "SELECT name FROM mail_domains WHERE org = ?1 ORDER BY name",
+    delete_of_org: "DELETE FROM mail_domains WHERE org = ?1",
+    verified_event: "mail_domain_verified",
+    lost_event: "mail_domain_lost",
+    moved_event: "mail_domain_moved",
     holder: "SELECT org, state, added_at FROM mail_domains WHERE name = ?1",
     delete_name: "DELETE FROM mail_domains WHERE name = ?1",
     count: "SELECT count(*) FROM mail_domains WHERE org = ?1",

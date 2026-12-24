@@ -1,0 +1,283 @@
+//! The events of an open org (plan 9-3, Task 6: E1-E8; ruling 14; checklist 1, 10, 19, 22).
+//!
+//! The org opens in a fake shard of the `World` of `tests/front.rs`; the open starts the long poll of `GET
+//! /org/events` with the `OrgEvents` of the `Mail` fixture of `tests/mail_domains.rs`. The fake shard answers a poll
+//! only when the test pushes events (the long poll of a shard). The events have a clock of their own (the rate limit
+//! and the wait after a failed poll).
+//!
+//! Test rules: no sleep, no poll, no fixed port; `HANG_GUARD` is a failure path only. Each refusal has a twin that
+//! passes.
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use ferrobase_router::{
+    admin::AdminOp,
+    dns::Lookup,
+    org_events::{MAX_PER_WINDOW, POLL_RETRY, RATE_WINDOW},
+    store::NameState,
+    supervise::client::MAX_ANSWER,
+};
+use ferrobase_shard_protocol::OrgEvent;
+use ferrobase_sync::test_support::HANG_GUARD;
+use ferrobase_testlog::Capturing;
+
+use crate::{
+    front::Attached,
+    mail_domains::{BASE, DOMAIN, Mail},
+};
+
+/// The custom host name of most tests.
+const SHOP: &str = "shop.example";
+
+/// Waits for `future` with the hang guard; a wait that does not end fails the assertion `what`.
+async fn came<T>(future: impl std::future::Future<Output = T>, what: &str) -> T {
+    let waited = tokio::time::timeout(HANG_GUARD, future).await;
+    assert!(waited.is_ok(), "{what}");
+    waited.unwrap_or_else(|_| unreachable!())
+}
+
+/// A claim of `value` of the kind `kind`.
+fn claim(kind: &str, value: &str) -> OrgEvent {
+    OrgEvent::Claim { kind: kind.to_owned(), value: value.to_owned() }
+}
+
+/// A release of `value` of the kind `kind`.
+fn release(kind: &str, value: &str) -> OrgEvent {
+    OrgEvent::Release { kind: kind.to_owned(), value: value.to_owned() }
+}
+
+/// The `warn` lines of `capture`.
+fn warns(capture: &Capturing) -> Vec<String> {
+    capture.all().into_iter().filter(|event| event.level == tracing::Level::WARN).map(|event| event.message).collect()
+}
+
+/// The `warn` lines of `capture` that hold `part`.
+fn warns_with(capture: &Capturing, part: &str) -> Vec<String> {
+    warns(capture).into_iter().filter(|line| line.contains(part)).collect()
+}
+
+impl Mail {
+    /// Opens the org `slug` (made ready with the build `n`) in the shard `shard` of the world (in the order of their
+    /// starts), and waits for the first poll of its events.
+    async fn open(&self, slug: &str, n: u8, shard: usize) -> Arc<Attached> {
+        self.world.ready(slug, n).await;
+        drop(self.world.lifecycle.get(slug).await.unwrap());
+        let attached = self.world.shard(shard).await;
+        came(attached.fake.event_polls_came(1), "the open starts the poll of the events").await;
+        attached
+    }
+
+    /// Pushes `events` to the queue of `slug` in `shard`, and waits until the router handled the answer `n`.
+    async fn push(&self, shard: &Attached, slug: &str, events: Vec<OrgEvent>, n: u64) {
+        shard.fake.push_events(slug, events);
+        came(self.events.answers(n), "the router handled the answer").await;
+    }
+
+    /// The state of the host name row `name` and the slug of its org.
+    async fn host_row(&self, name: &str) -> Option<(String, NameState)> {
+        let row = self.world.store.hostname(name).await.unwrap()?;
+        let orgs = self.world.store.orgs().await.unwrap();
+        Some((orgs.into_iter().find(|org| org.id == row.org).unwrap().slug, row.state))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// E1 (ruling 14): a `Claim` of the kind `hostname` adds a `pending` row for the org of the poll and starts a check at
+/// once (its CNAME and TXT lookups); with the DNS proof that check verifies the row (the proof, not the claim). A claim
+/// of a row that the org holds already changes nothing and starts no check.
+#[tokio::test]
+async fn e1_claim_adds_pending() {
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    mail.push(&shard, "a", vec![claim("hostname", SHOP)], 1).await;
+    assert_eq!(mail.host_row(SHOP).await, Some(("a".to_owned(), NameState::Pending)));
+    assert_eq!(mail.dns.asked(), 2, "a check at once: the CNAME and the TXT");
+
+    mail.dns.set_cname("other.example", Lookup::Records(vec![format!("a.{BASE}")]));
+    mail.push(&shard, "a", vec![claim("hostname", "Other.Example.")], 2).await;
+    assert_eq!(mail.host_row("other.example").await, Some(("a".to_owned(), NameState::Verified)), "the proof verifies");
+    assert_eq!(mail.hostnames.table().slug_of("other.example").as_deref(), Some("a"));
+
+    let asked = mail.dns.asked();
+    mail.push(&shard, "a", vec![claim("hostname", SHOP)], 3).await;
+    assert_eq!(mail.dns.asked(), asked, "a claim of a held row is a no-op");
+    assert_eq!(mail.host_row(SHOP).await, Some(("a".to_owned(), NameState::Pending)));
+}
+
+/// E2 (ruling 14): a `Claim` of the kind `mail-domain` adds a `pending` mail domain for the org of the poll and starts
+/// its check at once (the MX and the TXT); with both proofs the check verifies it.
+#[tokio::test]
+async fn e2_claim_mail_domain() {
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    mail.push(&shard, "a", vec![claim("mail-domain", DOMAIN)], 1).await;
+    assert_eq!(mail.row(DOMAIN).await, Some(("a".to_owned(), NameState::Pending, 0)));
+    assert_eq!(mail.dns.asked(), 2, "a check at once: the MX and the TXT");
+    mail.prove("other.example", "a");
+    mail.push(&shard, "a", vec![claim("mail-domain", "other.example")], 2).await;
+    assert_eq!(mail.row("other.example").await, Some(("a".to_owned(), NameState::Verified, 0)));
+    assert_eq!(mail.domains.org_of("other.example").as_deref(), Some("a"));
+}
+
+/// E3 (checklist 10): a claim cannot verify or take: a claim of a host name or of a mail domain that another org holds
+/// (verified or pending) changes nothing and gives one `warn` each, also when the DNS proof names the org of the
+/// claim (only a verify moves a name). A claim of a hidden org is refused with one `warn`. A claim past the limit of
+/// the org is refused. The twin: a claim of a free name adds it.
+#[tokio::test]
+async fn e3_claim_cannot_verify_or_take() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "").await;
+    mail.world.ready("b", 2).await;
+    mail.run(AdminOp::OrgHostnameAdd { slug: "b".into(), name: SHOP.into() }).await.unwrap();
+    mail.dns.set_cname(SHOP, Lookup::Records(vec![format!("b.{BASE}")]));
+    mail.run(AdminOp::OrgHostnameVerify { slug: "b".into(), name: SHOP.into() }).await.unwrap();
+    mail.run(AdminOp::OrgHostnameAdd { slug: "b".into(), name: "pending.example".into() }).await.unwrap();
+    mail.verified("b", DOMAIN).await;
+    let shard = mail.open("a", 1, 0).await;
+    // The proofs name a now: still no move by a claim.
+    mail.dns.set_cname(SHOP, Lookup::Records(vec![format!("a.{BASE}")]));
+    mail.prove(DOMAIN, "a");
+    let before = warns(&capture).len();
+    let events = vec![claim("hostname", SHOP), claim("hostname", "pending.example"), claim("mail-domain", DOMAIN)];
+    mail.push(&shard, "a", events, 1).await;
+    assert_eq!(mail.host_row(SHOP).await, Some(("b".to_owned(), NameState::Verified)));
+    assert_eq!(mail.host_row("pending.example").await, Some(("b".to_owned(), NameState::Pending)));
+    assert_eq!(mail.row(DOMAIN).await, Some(("b".to_owned(), NameState::Verified, 0)));
+    assert_eq!(warns(&capture).len() - before, 3, "one warn for each refused claim: {:?}", warns(&capture));
+
+    // The limit of the org (5 host names): the 6th claim is refused.
+    let names: Vec<OrgEvent> = (1..=6).map(|n| claim("hostname", &format!("n{n}.example"))).collect();
+    mail.push(&shard, "a", names, 2).await;
+    let held: BTreeSet<String> =
+        mail.world.store.hostnames_of(&mail.org("a").await.id).await.unwrap().into_iter().map(|row| row.name).collect();
+    assert_eq!(held.len(), 5, "{held:?}");
+
+    // A hidden org: its claims are refused.
+    mail.run(AdminOp::OrgHide { slug: "a".into() }).await.unwrap();
+    let before = warns(&capture).len();
+    mail.push(&shard, "a", vec![claim("mail-domain", "hidden.example")], 3).await;
+    assert_eq!(mail.row("hidden.example").await, None, "a hidden org claims nothing");
+    assert_eq!(warns(&capture).len() - before, 1, "{:?}", warns(&capture));
+    mail.run(AdminOp::OrgUnhide { slug: "a".into() }).await.unwrap();
+    mail.push(&shard, "a", vec![claim("mail-domain", "hidden.example")], 4).await;
+    assert_eq!(mail.row("hidden.example").await, Some(("a".to_owned(), NameState::Pending, 0)), "the twin");
+}
+
+/// E4 (checklist 10): a `Release` removes a row only when the org of the event holds it: a release of another org's
+/// host name or mail domain changes nothing; the twin: a release of its own removes it (and its route).
+#[tokio::test]
+async fn e4_release_only_own() {
+    let mail = Mail::start("", "").await;
+    mail.world.ready("b", 2).await;
+    mail.run(AdminOp::OrgHostnameAdd { slug: "b".into(), name: SHOP.into() }).await.unwrap();
+    mail.verified("b", DOMAIN).await;
+    let shard = mail.open("a", 1, 0).await;
+    mail.push(&shard, "a", vec![release("hostname", SHOP), release("mail-domain", DOMAIN)], 1).await;
+    assert_eq!(mail.host_row(SHOP).await, Some(("b".to_owned(), NameState::Pending)));
+    assert_eq!(mail.row(DOMAIN).await, Some(("b".to_owned(), NameState::Verified, 0)));
+    assert_eq!(mail.domains.org_of(DOMAIN).as_deref(), Some("b"));
+
+    mail.verified("a", "own.example").await;
+    mail.run(AdminOp::OrgHostnameAdd { slug: "a".into(), name: "own.example".into() }).await.unwrap();
+    mail.push(&shard, "a", vec![release("hostname", "own.example"), release("mail-domain", "Own.Example.")], 2).await;
+    assert_eq!(mail.host_row("own.example").await, None, "the twin: its own host name");
+    assert_eq!(mail.row("own.example").await, None, "the twin: its own mail domain");
+    assert_eq!(mail.domains.org_of("own.example"), None);
+}
+
+/// E5 (ruling 14, checklist 19): at most 60 events of one org in a minute on the router's clock: the 61st is dropped
+/// with one `warn`; 1 ms before the minute ends an event is still dropped, at its end one passes. An answer with
+/// `dropped` gives one `warn`.
+#[tokio::test]
+async fn e5_rate() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "domainsPerOrg = 100\n").await;
+    let shard = mail.open("a", 1, 0).await;
+    assert_eq!(MAX_PER_WINDOW, 60);
+    let events: Vec<OrgEvent> = (1..=61).map(|n| claim("mail-domain", &format!("n{n}.example"))).collect();
+    mail.push(&shard, "a", events, 1).await;
+    let held = mail.rows_of("a").await;
+    assert_eq!(held.len(), 60, "{held:?}");
+    assert!(!held.contains("n61.example"), "the 61st is dropped");
+    assert_eq!(warns_with(&capture, "60 events").len(), 1, "{:?}", warns(&capture));
+
+    mail.events_clock.advance(RATE_WINDOW - Duration::from_millis(1));
+    mail.push(&shard, "a", vec![claim("mail-domain", "late.example")], 2).await;
+    assert_eq!(mail.row("late.example").await, None, "1 ms before the minute ends");
+    assert_eq!(warns_with(&capture, "60 events").len(), 2);
+    mail.events_clock.advance(Duration::from_millis(1));
+    mail.push(&shard, "a", vec![claim("mail-domain", "late.example")], 3).await;
+    assert_eq!(mail.row("late.example").await.map(|row| row.1), Some(NameState::Pending), "the minute ended");
+
+    let before = warns(&capture).len();
+    shard.fake.push_dropped("a");
+    came(mail.events.answers(4), "the router handled the answer").await;
+    assert_eq!(warns(&capture).len() - before, 1, "dropped: one warn: {:?}", warns(&capture));
+}
+
+/// E6 (checklist 22): the poll is owned by the open: after the close of the org its task ends and the fake shard sees
+/// no more polls; the twin: the next open polls again. An answer over 1 MiB is refused (one `warn`, no change), and the
+/// poll goes on after its wait.
+#[tokio::test]
+async fn e6_poll_ends_at_close() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    assert_eq!(mail.events.running(), 1);
+
+    // An answer over 1 MiB.
+    shard.fake.state().answer_bytes = Some(MAX_ANSWER + 1);
+    mail.push(&shard, "a", vec![claim("hostname", SHOP)], 1).await;
+    assert_eq!(mail.host_row(SHOP).await, None, "the answer is refused");
+    assert_eq!(warns_with(&capture, "1 MiB").len(), 1, "{:?}", warns(&capture));
+    shard.fake.state().answer_bytes = None;
+    came(mail.events_clock.sleeping(1), "the poll waits after the refused answer").await;
+    mail.events_clock.advance(POLL_RETRY);
+    came(shard.fake.event_polls_came(2), "the poll goes on").await;
+    mail.push(&shard, "a", vec![claim("hostname", SHOP)], 2).await;
+    assert_eq!(mail.host_row(SHOP).await, Some(("a".to_owned(), NameState::Pending)), "the twin: an answer of 1 MiB or less");
+
+    let polls = shard.fake.event_polls();
+    came(mail.world.lifecycle.close("a"), "the close ends").await.unwrap();
+    came(mail.events.running_at_most(0), "the poll ends at the close").await;
+    shard.fake.push_events("a", vec![claim("hostname", "late.example")]);
+    mail.events_clock.advance(POLL_RETRY);
+    assert_eq!(shard.fake.event_polls(), polls, "no poll after the close");
+
+    drop(mail.world.lifecycle.get("a").await.unwrap());
+    came(shard.fake.event_polls_came(polls + 1), "the next open polls again").await;
+    came(mail.events.answers(3), "the router handled the answer").await;
+    assert_eq!(mail.host_row("late.example").await.map(|row| row.1), Some(NameState::Pending), "the queue of the shard stays");
+}
+
+/// E8 (checklist 19): a claim of a mail domain past `router.mail.domainsPerOrg` is refused with one `warn`; the twin:
+/// after a release of one domain the claim passes.
+#[tokio::test]
+async fn e8_claim_past_the_domain_limit() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "domainsPerOrg = 2\n").await;
+    let shard = mail.open("a", 1, 0).await;
+    let before = warns(&capture).len();
+    let claims = vec![claim("mail-domain", "n1.example"), claim("mail-domain", "n2.example"), claim("mail-domain", "n3.example")];
+    mail.push(&shard, "a", claims, 1).await;
+    let held: BTreeSet<String> = ["n1.example", "n2.example"].map(str::to_owned).into();
+    assert_eq!(mail.rows_of("a").await, held);
+    assert_eq!(warns(&capture).len() - before, 1, "{:?}", warns(&capture));
+    mail.push(&shard, "a", vec![release("mail-domain", "n1.example"), claim("mail-domain", "n3.example")], 2).await;
+    let held: BTreeSet<String> = ["n2.example", "n3.example"].map(str::to_owned).into();
+    assert_eq!(mail.rows_of("a").await, held, "the twin");
+}
+
+/// E7 (ruling 14): an event of an unknown kind is ignored with one `warn`; the other events of the answer apply.
+#[tokio::test]
+async fn e7_unknown_kind_is_ignored() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    let before = warns(&capture).len();
+    let events = vec![claim("certificate", SHOP), release("x".repeat(10_000).as_str(), SHOP), claim("hostname", SHOP)];
+    mail.push(&shard, "a", events, 1).await;
+    assert_eq!(warns(&capture).len() - before, 2, "one warn for each unknown kind: {:?}", warns(&capture));
+    assert_eq!(mail.row(SHOP).await, None, "no mail domain");
+    assert_eq!(mail.host_row(SHOP).await, Some(("a".to_owned(), NameState::Pending)), "the twin: the known kind applies");
+}

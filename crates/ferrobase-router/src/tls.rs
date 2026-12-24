@@ -121,7 +121,8 @@ impl std::fmt::Debug for RouterTls {
 /// each change of a custom host name (fix round 2 F4).
 pub(crate) struct RouterNames {
     /// The names that the router asks for: `<slug>.<base>` of each org with a TLS name ([`has_name`]),
-    /// `router.mail.mxHostname`, and each verified custom host name of an org with a TLS name.
+    /// `router.mail.mxHostname`, each verified custom host name of an org with a TLS name, and `mail.<domain>` of each
+    /// verified mail domain of such an org.
     pub(crate) wanted: BTreeSet<String>,
     /// The names that the router keeps but does not ask for: `<slug>.<base>` of a deleted org that is not hidden, until
     /// its purge (the purge path releases it). A hidden org has no name in each status (Task 4 ruling R-T4a).
@@ -150,6 +151,7 @@ pub(crate) async fn router_names(settings: &RouterSettings, store: &Store) -> Re
         .collect();
     wanted.extend(settings.mail.mx_hostname.iter().cloned());
     wanted.extend(crate::hostnames::Hostnames::wanted_tls_names(store).await?);
+    wanted.extend(crate::mail_domains::MailDomains::wanted_tls_names(store).await?);
     Ok(RouterNames { wanted, waiting })
 }
 

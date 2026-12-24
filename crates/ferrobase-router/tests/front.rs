@@ -60,9 +60,9 @@ exit 1"#;
 const TEN_MIB: usize = 10 * 1024 * 1024;
 
 /// A started shard and the fake that serves its sockets.
-struct Attached {
+pub(crate) struct Attached {
     _handle: ShardHandle,
-    fake: FakeShard,
+    pub(crate) fake: FakeShard,
 }
 
 /// The lifecycle of a test, with its root, clock and fake shards. `tests/tls.rs` uses it too.
@@ -162,7 +162,7 @@ impl World {
     }
 
     /// The `i`th shard that started (from 0), after it started.
-    async fn shard(&self, i: usize) -> Arc<Attached> {
+    pub(crate) async fn shard(&self, i: usize) -> Arc<Attached> {
         let mut count = self.count.clone();
         tokio::time::timeout(HANG_GUARD, count.wait_for(|count| *count > i)).await.expect("the shard started").unwrap();
         Arc::clone(&self.attached.lock().unwrap_or_else(PoisonError::into_inner)[i])

@@ -42,6 +42,7 @@ use tokio::{
 
 use crate::{
     hostnames::Hostnames,
+    mail_domains::MailDomains,
     packages::OPERATION_RESTORING,
     root::Root,
     settings::RouterSettings,
@@ -242,6 +243,36 @@ pub enum AdminOp {
     /// The custom host names of the org.
     #[serde(rename = "org.hostname.list")]
     OrgHostnameList {
+        /// The slug.
+        slug: String,
+    },
+    /// Adds a `pending` mail domain (plan 9-3, rulings 14 and 16).
+    #[serde(rename = "org.domain.add")]
+    OrgDomainAdd {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// Checks the DNS proof of a mail domain now (the MX record and the TXT record, plan 9-3 ruling 16).
+    #[serde(rename = "org.domain.verify")]
+    OrgDomainVerify {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// Removes a mail domain of the org.
+    #[serde(rename = "org.domain.remove")]
+    OrgDomainRemove {
+        /// The slug.
+        slug: String,
+        /// The mail domain.
+        name: String,
+    },
+    /// The mail domains of the org.
+    #[serde(rename = "org.domain.list")]
+    OrgDomainList {
         /// The slug.
         slug: String,
     },
@@ -446,6 +477,8 @@ pub struct Admin {
     heads: tokio::sync::watch::Sender<u64>,
     /// The custom host names (plan 9-3, Task 5); `None`: the ops `org hostname …` are `not_ready`.
     hostnames: Option<Hostnames>,
+    /// The mail domains (plan 9-3, Task 6); `None`: the ops `org domain …` are `not_ready`.
+    mail_domains: Option<MailDomains>,
 }
 
 impl std::fmt::Debug for Admin {
@@ -479,6 +512,7 @@ impl Admin {
             resume_purges,
             heads: tokio::sync::watch::Sender::new(0),
             hostnames: None,
+            mail_domains: None,
         })
     }
 
@@ -490,15 +524,35 @@ impl Admin {
         self
     }
 
-    /// After a change of the org `org`: its custom host names follow it.
-    ///
-    /// # Errors
-    /// The failure of the store when the rows of a purged org cannot be removed: the purge stops, and the org stays
-    /// `purging` for a second purge.
-    async fn names_follow(hostnames: Option<&Hostnames>, org: &OrgRow) -> Result<(), StoreError> {
-        match hostnames {
-            Some(hostnames) => hostnames.org_changed(org).await,
-            None => Ok(()),
+    /// The same ops with the mail domains `mail_domains` (plan 9-3, Task 6): the ops `org domain …`, and after each
+    /// change of the status or of the flag `hidden` of an org, its domains follow it ([`MailDomains::org_changed`]).
+    #[must_use]
+    pub fn with_mail_domains(mut self, mail_domains: MailDomains) -> Admin {
+        self.mail_domains = Some(mail_domains);
+        self
+    }
+
+    /// The names of the orgs that follow a change of an org.
+    fn names(&self) -> Names {
+        Names { hostnames: self.hostnames.clone(), mail_domains: self.mail_domains.clone() }
+    }
+
+    /// An op `org domain …` of the org `slug`, under the lock of the slug. An add and a verify need an org that is
+    /// `provisioning`, `active` or `suspended`; a remove and a list take any org.
+    async fn domain(&self, slug: &str, op: DomainOp<'_>) -> Result<Value, AdminError> {
+        let Some(domains) = &self.mail_domains else { return Err(AdminError::not_ready("org domain")) };
+        let _lock = self.lock_slug(slug).await;
+        let org = self.org(slug).await?;
+        let changes = matches!(op, DomainOp::Add(_) | DomainOp::Verify(_));
+        let live = !org.purged && matches!(org.status, OrgStatus::Provisioning | OrgStatus::Active | OrgStatus::Suspended);
+        if changes && !live {
+            return Err(AdminError::bad_status(&org, "org domain", "provisioning, active or suspended"));
+        }
+        match op {
+            DomainOp::Add(name) => domains.add(&org, name).await,
+            DomainOp::Verify(name) => domains.verify(&org, name).await,
+            DomainOp::Remove(name) => domains.remove(&org, name).await,
+            DomainOp::List => domains.list(&org).await,
         }
     }
 
@@ -653,13 +707,13 @@ impl Admin {
                 let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org suspend", &[OrgStatus::Active], OrgStatus::Suspended, "suspended").await?;
                 hooked(self.hooks.on_suspend(&org).await)?;
-                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
+                self.names().follow(&org).await?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgResume { slug } => {
                 let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org resume", &[OrgStatus::Suspended], OrgStatus::Active, "resumed").await?;
-                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
+                self.names().follow(&org).await?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgHide { slug } => self.set_hidden(&slug, true).await,
@@ -669,7 +723,7 @@ impl Admin {
                 let from = [OrgStatus::Provisioning, OrgStatus::Active, OrgStatus::Suspended];
                 let org = self.move_status(&slug, "org delete", &from, OrgStatus::Archived, "deleted").await?;
                 // The certificates of its names go before the close: an archived org has no TLS name.
-                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
+                self.names().follow(&org).await?;
                 hooked(self.hooks.on_delete(&org).await)?;
                 Ok(json!({ "org": org_view(&org) }))
             }
@@ -678,6 +732,10 @@ impl Admin {
             AdminOp::OrgHostnameRemove { slug, name } => self.hostname(&slug, HostnameOp::Remove(&name)).await,
             AdminOp::OrgHostnamePrimary { slug, name } => self.hostname(&slug, HostnameOp::Primary(name.as_deref())).await,
             AdminOp::OrgHostnameList { slug } => self.hostname(&slug, HostnameOp::List).await,
+            AdminOp::OrgDomainAdd { slug, name } => self.domain(&slug, DomainOp::Add(&name)).await,
+            AdminOp::OrgDomainVerify { slug, name } => self.domain(&slug, DomainOp::Verify(&name)).await,
+            AdminOp::OrgDomainRemove { slug, name } => self.domain(&slug, DomainOp::Remove(&name)).await,
+            AdminOp::OrgDomainList { slug } => self.domain(&slug, DomainOp::List).await,
             AdminOp::OrgPurge { slug, confirm } => {
                 if confirm != slug {
                     return Err(AdminError::new("confirm_mismatch", 400, "org purge needs --confirm with the slug of the org"));
@@ -698,8 +756,7 @@ impl Admin {
             return Err(AdminError::new("unknown_app", 400, format!("router.toml has no app {app}")));
         }
         let lock = self.lock_slug(slug).await;
-        let (store, hooks, timer, hostnames) =
-            (self.store.clone(), Arc::clone(&self.hooks), Arc::clone(&self.timer), self.hostnames.clone());
+        let (store, hooks, timer, names) = (self.store.clone(), Arc::clone(&self.hooks), Arc::clone(&self.timer), self.names());
         let (slug, plan, app, owner_email) = (slug.to_owned(), plan.to_owned(), app.to_owned(), owner_email.to_owned());
         // M6: the lock of the slug goes with the task of the create, so a client that goes away does not free the org
         // while the create runs.
@@ -721,7 +778,7 @@ impl Admin {
                 tracing::error!(org = %slug, error = %error, "the hook of the move to active failed; the org is active");
             }
             // A name that was verified while the org was `provisioning` gets its certificate now.
-            Admin::names_follow(hostnames.as_ref(), &active).await?;
+            names.follow(&active).await?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&active), "owner": owner }))
         });
         task.await.map_err(|error| op_stopped(&error))?
@@ -752,7 +809,7 @@ impl Admin {
     async fn purge(&self, slug: &str) -> Result<Value, AdminError> {
         let lock = self.lock_slug(slug).await;
         let (store, hooks, timer, slug) = (self.store.clone(), Arc::clone(&self.hooks), Arc::clone(&self.timer), slug.to_owned());
-        let hostnames = self.hostnames.clone();
+        let names = self.names();
         // Re-review M1, as M6 for a package: the lock of the slug goes with the task of the purge, so a client that goes
         // away does not free the slug while the delete runs, and a second purge waits for it.
         let task = ferrobase_spawn::spawn(async move {
@@ -763,8 +820,9 @@ impl Admin {
             }
             store.change_org(&slug, OrgChange::Status(OrgStatus::Purging), "purging", timer.now_ms(), None).await?;
             let org = org_of(&store, &slug).await?;
-            // The purge frees the custom host names of the org, and their certificates go after the rows.
-            Admin::names_follow(hostnames.as_ref(), &org).await?;
+            // The purge frees the custom host names and the mail domains of the org (under the org lock, before
+            // `on_purge`), and their certificates go after the rows. A failure stops the purge: the org stays `purging`.
+            names.follow(&org).await?;
             hooked(hooks.on_purge(&org).await)?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
         });
@@ -801,7 +859,7 @@ impl Admin {
         self.store.change_org(slug, OrgChange::Hidden(hidden), event, self.timer.now_ms(), None).await?;
         let org = self.org(slug).await?;
         // A hidden org's names get the one 404 and lose their certificates; a shown org's names get them again.
-        Admin::names_follow(self.hostnames.as_ref(), &org).await?;
+        self.names().follow(&org).await?;
         hooked(self.hooks.on_hidden(&org).await)?;
         Ok(json!({ "org": org_view(&org) }))
     }
@@ -839,6 +897,39 @@ enum HostnameOp<'a> {
     Remove(&'a str),
     Primary(Option<&'a str>),
     List,
+}
+
+/// One op `org domain …`, with its domain.
+#[derive(Debug, Clone, Copy)]
+enum DomainOp<'a> {
+    Add(&'a str),
+    Verify(&'a str),
+    Remove(&'a str),
+    List,
+}
+
+/// The names of the orgs that follow each change of the status or of the flag `hidden` of an org: the custom host
+/// names, then the mail domains.
+struct Names {
+    hostnames: Option<Hostnames>,
+    mail_domains: Option<MailDomains>,
+}
+
+impl Names {
+    /// After a change of the org `org`: its custom host names and its mail domains follow it.
+    ///
+    /// # Errors
+    /// The failure of the store when the rows of a purged org cannot be removed: the purge stops, and the org stays
+    /// `purging` for a second purge.
+    async fn follow(&self, org: &OrgRow) -> Result<(), StoreError> {
+        if let Some(hostnames) = &self.hostnames {
+            hostnames.org_changed(org).await?;
+        }
+        if let Some(mail_domains) = &self.mail_domains {
+            mail_domains.org_changed(org).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The held lock of one slug. Its drop frees the lock, and removes the entry of the slug when no other op holds or
