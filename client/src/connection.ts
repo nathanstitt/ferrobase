@@ -596,7 +596,8 @@ export const SESSION_CHANGED_JITTER_MS = 1000
 
 /**
  * The share of the server's message rate and burst (`ready.limits.ratePerSecond`, `rateBurst`) that the
- * client uses to pace its `sub` and `write` frames. The rest is a margin for the time that frames take on
+ * client uses to pace the frames of its send queue (`sub`, `agg`, `keys`, `write`, `call`, `token`, `chsub`
+ * and `chpub`). The rest is a margin for the time that frames take on
  * the network, so that the server refuses none with `rate_limited`.
  */
 export const RATE_MARGIN = 0.8
