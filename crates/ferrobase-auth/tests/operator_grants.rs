@@ -1,7 +1,7 @@
-//! The step-up grants of API tokens (plan G16 PR 2, rulings 7 to 9, 11 and 12): a signed-in session with a fresh proof
-//! makes a grant; only its hash is stored; it never outlives the proof; each end path of the user ends it; a revoke
-//! ends one; the trim deletes old rows; refused attempts are bounded events. No test waits on real time: the server's
-//! clock is a `TestClock`.
+//! The step-up grants of API tokens (plan G16 PR 2, rulings 7 to 9, 11 and 12). A signed-in session with a fresh
+//! proof makes a grant. Only its hash is stored. A grant never outlives the proof. Each end path of the user ends it.
+//! A revoke ends one grant. The trim deletes old rows. Refused attempts are bounded events. No test waits on real
+//! time: the server's clock is a `TestClock`.
 use std::{collections::BTreeSet, time::Duration};
 
 use ferrobase_auth::{
@@ -105,8 +105,8 @@ fn the_operator_kinds_are_the_operator_events() {
     assert_eq!(listed, BTreeSet::from(["operator.grant.created", "operator.grant.used", "operator.grant.revoked"]));
 }
 
-/// The writer refuses a kind that is not an operator event and a detail key that its kind does not list, so a secret
-/// cannot get into a row by a new key.
+/// The writer refuses a kind that is not an operator event. It also refuses a detail key that its kind does not list.
+/// Thus a new key cannot put a secret into a row.
 #[tokio::test]
 async fn the_writer_refuses_an_unlisted_kind_or_key() {
     let auth = TestAuth::start(patch()).await;
@@ -279,8 +279,8 @@ async fn reset_token(auth: &TestAuth, to: &str) -> String {
     mail.text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
 }
 
-/// Ends the grants of `who` by the end path `path`.
-async fn end_by(auth: &TestAuth, path: &str, who: &Person) {
+/// Ends the grants of `who` by the end path `path`. `grant` is the id of a live grant of `who`.
+async fn end_by(auth: &TestAuth, path: &str, who: &Person, grant: &str) {
     let bearer = auth.http().with_bearer(&who.signed.access_token);
     match path {
         "sign_out" => assert_eq!(bearer.post("/api/auth/sign-out", &json!({})).await.status, 204),
@@ -294,15 +294,30 @@ async fn end_by(auth: &TestAuth, path: &str, who: &Person) {
         }
         "disable" => {
             ferrobase_auth::ops::user_set_disabled(auth.auth(), &CLI, &who.user.id, true).expect("the disable");
+            // Before the change worker ends the sessions: the disable write ended the grant, at the time of the clock.
+            let now = auth.clock().now_ms();
+            assert_eq!(end_mark(auth, grant), (Some(now), Some("disabled".to_string())), "the end of the disable");
         }
         "delete" => ferrobase_auth::ops::user_delete(auth.auth(), &CLI, &who.user.id).expect("the delete"),
         "rotate" => {
             let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
             assert!(rotated.get("result").is_some(), "{rotated}");
+            let now = auth.clock().now_ms();
+            assert_eq!(end_mark(auth, grant), (Some(now), Some("key_rotated".to_string())), "the end of the rotation");
         }
         other => panic!("no end path {other}"),
     }
     auth.user_changes_settled().await;
+}
+
+/// The `ended_at` and the `ended_reason` of the grant `id`.
+fn end_mark(auth: &TestAuth, id: &str) -> (Option<i64>, Option<String>) {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT ended_at, ended_reason FROM _operator_grants WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .expect("the row of the grant")
 }
 
 #[tokio::test]
@@ -314,13 +329,58 @@ async fn each_end_path_ends_the_grants_of_the_user() {
         let mine = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
         let theirs = create(&auth, &other, json!({"group": "backups"})).expect("a grant");
         assert_eq!(live(&auth, &who.caller), BTreeSet::from([mine.id.clone()]), "{path}: the positive control");
-        end_by(&auth, path, &who).await;
+        end_by(&auth, path, &who, &mine.id).await;
         assert_eq!(live(&auth, &who.caller), BTreeSet::new(), "{path}: the grant ended");
         if path == "delete" {
             assert_eq!(rows_of(&auth, &who.user.id), 0, "{path}: the rows go with the user");
         }
         let kept = if path == "rotate" { BTreeSet::new() } else { BTreeSet::from([theirs.id.clone()]) };
         assert_eq!(live(&auth, &other.caller), kept, "{path}: the grant of another user");
+    }
+}
+
+/// Each way to disable a user ends the user's grants. The end has the time of the auth timer and the reason
+/// `disabled`. The CLI op is in `each_end_path_ends_the_grants_of_the_user`. This test has the admin route R43 and
+/// the disable of a package (`disable_with_reason`). It also has a system write of the field: the change worker ends
+/// those grants.
+#[tokio::test]
+async fn each_disable_path_ends_the_grants_with_the_time() {
+    let auth = TestAuth::start(patch()).await;
+    let admin = auth.make_superuser().await;
+    let admin_signed = auth.sign_in(&admin).await;
+    for path in ["R43", "package", "system_write"] {
+        let (who, other) = (person(&auth, "owner").await, person(&auth, "owner").await);
+        let mine = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
+        let theirs = create(&auth, &other, json!({"group": "backups"})).expect("a grant");
+        let now = auth.clock().now_ms();
+        match path {
+            "R43" => {
+                let bearer = auth.http().with_bearer(&admin_signed.access_token);
+                let url = format!("/api/auth/admin/users/{}", who.user.id);
+                let reply = bearer.send("PATCH", &url, Some("application/json"), br#"{"disabled": true}"#.to_vec()).await;
+                assert_eq!(reply.status, 200, "{reply:?}");
+                // The disable write ended the grant; the change worker has not run yet for this check to pass.
+                assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("disabled".to_string())), "{path}");
+            }
+            "package" => {
+                let package = Actor::Package { name: "mail".to_string() };
+                let changed = auth.auth().disable_with_reason(&package, &who.user.id, "bounces").await.expect("the disable");
+                assert!(changed);
+                assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("disabled".to_string())), "{path}");
+            }
+            _ => {
+                // A system write of the field, as the server may make one: no Rust disable path runs.
+                let users = ferrobase_data::CollectionName::parse("users").expect("users");
+                let set = [("disabled".to_string(), ferrobase_data::Value::Bool(true))].into_iter().collect();
+                let op = ferrobase_data::Op::Update { collection: users, id: who.user.id.clone().into(), set };
+                auth.database().system_write(vec![op], |_| Ok(())).expect("the system write");
+            }
+        }
+        auth.user_changes_settled().await;
+        assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("disabled".to_string())), "{path}: the end of the grant");
+        assert_eq!(live(&auth, &who.caller), BTreeSet::new(), "{path}");
+        assert_eq!(end_mark(&auth, &theirs.id), (None, None), "{path}: the grant of another user");
+        assert_eq!(live(&auth, &other.caller), BTreeSet::from([theirs.id.clone()]), "{path}");
     }
 }
 
@@ -382,17 +442,53 @@ async fn the_trim_deletes_old_grants() {
 
 #[tokio::test]
 async fn refusal_events_are_bounded() {
-    let auth = TestAuth::start(patch().set("auth.throttle.accountFailures", "3")).await;
+    // The window (5 minutes) is shorter than the proof (10 minutes), so one sign-in covers the move past the window.
+    let auth = TestAuth::start(patch().set("auth.throttle.accountFailures", "3").set("auth.throttle.windowMinutes", "5")).await;
     let owner = person(&auth, "owner").await;
+    let refused = |auth: &TestAuth| -> Vec<TestEvent> {
+        events_named(auth, "operator.grant.created").into_iter().filter(|event| event.detail["outcome"] == "forbidden").collect()
+    };
     for _ in 0..5 {
         assert_eq!(refusal(create(&auth, &owner, json!({"group": "restore"}))), ("forbidden", 403));
     }
-    let refused: Vec<TestEvent> =
-        events_named(&auth, "operator.grant.created").into_iter().filter(|event| event.detail["outcome"] == "forbidden").collect();
-    assert_eq!(refused.len(), 3, "{refused:?}");
-    assert_eq!(refused[2].detail["count"], 2, "the newest row counts the rest");
+    let rows = refused(&auth);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].detail["count"], 2, "the newest row counts the rest");
     // A grant that passes is written past the bound.
     create(&auth, &owner, json!({"group": "backups"})).expect("a grant");
     let ok = events_named(&auth, "operator.grant.created").into_iter().filter(|event| event.detail["outcome"] == "ok").count();
     assert_eq!(ok, 1);
+    // A new window starts new rows.
+    auth.clock().advance(6 * MINUTE);
+    assert_eq!(refusal(create(&auth, &owner, json!({"group": "restore"}))), ("forbidden", 403));
+    let rows = refused(&auth);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[3].detail.get("count"), None, "the first row of a new window has no count");
+    assert_eq!(rows[2].detail["count"], 2, "the old row keeps its count");
+}
+
+/// Two creates at the same time, at one below the limit. The count and the insert are one write, so exactly one
+/// passes.
+#[tokio::test]
+async fn two_creates_at_the_limit_pass_one_time() {
+    let auth = TestAuth::start(patch()).await;
+    let owner = person(&auth, "owner").await;
+    for _ in 1..MAX_LIVE_GRANTS {
+        create(&auth, &owner, json!({"group": "backups"})).expect("a grant below the bound");
+    }
+    let racers = (0..2).map(|_| {
+        let (service, caller, actor) = (auth.auth().clone(), owner.caller.clone(), owner.actor.clone());
+        ferrobase_spawn::spawn_blocking(move || {
+            service
+                .operator_grant_create(&caller, &actor, args(json!({"group": "backups"})), &Source::default())
+                .map_err(|error| error.code)
+        })
+    });
+    let mut outcomes = Vec::new();
+    for racer in racers.collect::<Vec<_>>() {
+        outcomes.push(racer.await.expect("the create ends").map(|created| created.id.is_empty()));
+    }
+    outcomes.sort();
+    assert_eq!(outcomes, vec![Ok(false), Err("too_many_grants")]);
+    assert_eq!(live(&auth, &owner.caller).len(), 50);
 }

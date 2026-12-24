@@ -229,9 +229,9 @@ impl Auth {
 /// The detail keys that the writer always puts in an operator event.
 const BASE_KEYS: [&str; 3] = ["group", "fn", "outcome"];
 
-/// Each operator event kind and the keys of its detail (plan G16 PR 2, rulings 11 and 13). The list is an allowlist:
-/// the writer refuses a kind or a key that is not here, so no secret gets into a row by a typo. A reader of the events
-/// of a group shows only these keys.
+/// Each operator event kind and the keys of its detail (plan G16 PR 2, rulings 11 and 13). The list is an allowlist.
+/// The writer refuses a kind or a key that is not here. Thus a typo cannot put a secret into a row. A reader of the
+/// events of a group shows only these keys.
 pub const OPERATOR_EVENTS: &[(&str, &[&str])] = &[
     ("operator.grant.created", &["group", "fn", "outcome", "grantId", "singleUse", "expiresAt", "count"]),
     ("operator.grant.used", &["group", "fn", "outcome", "reason", "grantId", "count"]),
@@ -293,7 +293,7 @@ fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::
 ///
 /// # Errors
 ///
-/// `Storage` for a kind or a detail key that is not in [`OPERATOR_EVENTS`], or a database error.
+/// `Storage`: a kind or a detail key that is not in [`OPERATOR_EVENTS`]. `Storage`: a database error.
 pub fn record_operator_in(tx: &Transaction<'_>, kind: &str, event: OperatorEvent<'_>) -> Result<(), WriteError> {
     let detail = operator_detail(kind, &event)?;
     let (session, api_token) = match event.actor {
@@ -313,9 +313,10 @@ pub fn record_operator_in(tx: &Transaction<'_>, kind: &str, event: OperatorEvent
     record_in(tx, kind, fields)
 }
 
-/// [`record_operator_in`] for a refused attempt, bounded as failed sign-ins are (plan G16 PR 2, ruling 12): at most
-/// `bound.limit` rows of the user with an outcome other than `ok`, of each operator kind, in `bound.window_ms`. Past
-/// it, the newest such row of the window counts one more in `detail.count`, so a script that loops cannot fill the log.
+/// [`record_operator_in`] for a refused attempt (plan G16 PR 2, ruling 12). The bound is the bound of failed sign-ins.
+/// A user has at most `bound.limit` such rows in `bound.window_ms`. The count includes all operator kinds together and
+/// each outcome other than `ok`. Past the bound, the newest such row of the window adds one to `detail.count`. Thus a
+/// script that loops cannot fill the log.
 ///
 /// # Errors
 ///

@@ -352,9 +352,9 @@ impl Auth {
         }
     }
 
-    /// The end of the step-up proof of `caller` (plan G16 PR 2, ruling 21): `proved_at + auth.stepUpMinutes` when
-    /// [`Auth::require_step_up`] passes, `None` when the proof is stale, lacks the second factor, or the caller is not
-    /// the session of a user.
+    /// The end of the step-up proof of `caller` (plan G16 PR 2, ruling 21). When [`Auth::require_step_up`] passes, it
+    /// is `proved_at + auth.stepUpMinutes`. It is `None` when the proof is stale or has no second factor. It is also
+    /// `None` when the caller is not the session of a user.
     ///
     /// # Errors
     ///

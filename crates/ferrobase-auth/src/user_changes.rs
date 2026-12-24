@@ -231,6 +231,13 @@ impl Auth {
                     {
                         return auth.end_older_in(tx, &user, upto, reason, now);
                     }
+                    // A system write of the field does not go through the disable write of `ops.rs`. For such a
+                    // disable, this run ends the step-up grants at the time of this run. The disable write ended its
+                    // grants with their time already. A user who is enabled again by now keeps the newer grants. The
+                    // grants of the ended sessions are not live, because their sessions ended.
+                    if reason == "disabled" && enabled != Some(true) {
+                        crate::operator_grants::end_grants_in(tx, Some(user.as_str()), reason, now)?;
+                    }
                     let mut ended = auth.end_all_in(tx, &user, reason, now)?;
                     ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&user), reason, now)?);
                     Ok(ended)

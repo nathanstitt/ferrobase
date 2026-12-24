@@ -602,6 +602,11 @@ impl Auth {
                     Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
                     _ => Vec::new(),
                 };
+                // Each disable of auth comes through this write. So the step-up grants end here, at the time of the auth
+                // timer (plan G16 PR 2, ruling 9). The change worker ends them for a system write of the field.
+                if disable == Some(true) {
+                    crate::operator_grants::end_grants_in(tx, Some(target_id.as_str()), "disabled", now)?;
+                }
                 // A disable, or the loss of `superuser`, ends each impersonation session that the user started, in this
                 // transaction (spec 21, 29a); the change row of the trigger does the same for each other path.
                 if disable == Some(true) || superuser_removed {
@@ -1922,9 +1927,9 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         // would look like a wrong password.
         tx.execute("DELETE FROM app_passwords", [])?;
         crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
-        // A rotation is a response to a key that may be known: each step-up grant ends with it (plan G16 PR 2, owner
-        // item O6), in this transaction, so no grant is used after the commit.
-        tx.execute("UPDATE _operator_grants SET ended_at = ?1, ended_reason = 'key_rotated' WHERE ended_at IS NULL", [now])?;
+        // A rotation is a response to a key that someone may know. So each step-up grant ends with it (plan G16 PR 2,
+        // owner item O6). The end is in this transaction, so no grant is used after the commit.
+        crate::operator_grants::end_grants_in(tx, None, "key_rotated", now)?;
         note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
         // The last step on the writer: a write after the commit seals with the new key.
         service.replace_master(sealed_by);

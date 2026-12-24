@@ -1,16 +1,17 @@
-//! The step-up grants of API tokens (plan G16 PR 2, rulings 7 to 9). A person in a signed-in session with a fresh
-//! step-up proof makes a grant of one group (and one function, when it names one). An API token of the same user then
-//! presents the grant to make an operator change. The text is `fb_grant_<id>_<secret>`: the id has 12 characters of
-//! `[a-z0-9]` and is public, and the secret is 32 random bytes in base64url (43 characters). Only the SHA-256 of the
-//! text is stored, as for API tokens.
+//! The step-up grants of API tokens (plan G16 PR 2, rulings 7 to 9). A person in a signed-in session makes a grant.
+//! The session must have a fresh step-up proof. A grant is for one group, and for one function when it names one. An
+//! API token of the same user then presents the grant to make an operator change.
 //!
-//! A grant is live while it is not revoked, not ended, not expired, not used when it is of one use, and the session
-//! that made it is live. So each path that ends the sessions of a user ends the grants made in them too. The delete
-//! triggers delete the rows, the disable trigger ends them, and a master key rotation ends each grant.
+//! The text is `fb_grant_<id>_<secret>`. The id has 12 characters of `[a-z0-9]` and is public. The secret is 32
+//! random bytes in base64url (43 characters). Only the SHA-256 of the text is stored, as for API tokens.
+//!
+//! A live grant is not revoked, not ended and not expired. A grant of one use is not live after its use. The session
+//! that made the grant must also be live. So each path that ends the sessions of a user also ends their grants. The
+//! delete triggers delete the rows. The disable trigger ends them. A master key rotation ends each grant.
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::WriteError;
 use ferrobase_sync::auth::SessionKind;
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -24,7 +25,7 @@ use crate::{
     service::{Actor, Auth, Caller},
 };
 
-/// The fixed prefix of a grant text (owner item O5): secret scanners and scripts depend on it, so no setting changes it.
+/// The fixed prefix of a grant text (owner item O5). Secret scanners and scripts use it, so no setting changes it.
 pub const GRANT_PREFIX: &str = "fb_grant";
 
 /// The most live grants of one user, as the default limit of API tokens.
@@ -38,7 +39,7 @@ const FUNCTION_BYTES: usize = 64;
 
 const MINUTE_MS: i64 = 60 * 1000;
 
-/// The terms of a live grant `g` at the time `?2`. Each statement that reads live grants uses this one text, so the
+/// The terms of a live grant `g` at the time `?2`. Each statement that reads live grants uses this one text. Thus the
 /// list, the count of the limit and the revoke agree.
 macro_rules! live_grant {
     () => {
@@ -106,9 +107,18 @@ fn invalid_request(message: impl Into<String>) -> AuthError {
     AuthError::new("invalid_request", 400, message)
 }
 
-fn not_allowed() -> AuthError {
-    AuthError::new("not_allowed", 403, "only a signed-in session of the user makes or ends a step-up grant")
+fn not_allowed(message: &'static str) -> AuthError {
+    AuthError::new("not_allowed", 403, message)
 }
+
+/// The refusal of a create by a caller that is not a signed-in session of a user.
+const CREATE_REFUSED: &str = "only a signed-in session of the user makes a step-up grant";
+
+/// The refusal of a list or a revoke by an impersonation session.
+const IMPERSONATION_REFUSED: &str = "an impersonation session cannot read or revoke step-up grants";
+
+/// The refusal of a revoke whose actor is not the user of the caller.
+const OTHER_ACTOR_REFUSED: &str = "the actor is not the user of the caller";
 
 fn storage(error: impl std::fmt::Display) -> AuthError {
     AuthError::storage(format!("the step-up grants cannot be read or written: {error}"))
@@ -122,10 +132,23 @@ fn is_function_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// True when `actor` is the user of `caller`. A route reads the actor from the row of the caller's credential; a
-/// mismatch is a fault of the route, and it must not let one user act for another.
+/// True when `actor` is the user of `caller`. A route reads the actor from the row of the caller's credential. A
+/// mismatch is a fault of the route. It must not let one user act for another user.
 fn actor_is_caller(actor: &Actor, caller: &Caller) -> bool {
     matches!(actor, Actor::User { id, .. } if *id == caller.user)
+}
+
+/// Ends in `tx` each grant of `user` that has not ended, or each grant of each user for `None`. `now` is the time of
+/// the auth timer, so a test clock controls it. Returns the count of grants that ended.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) fn end_grants_in(tx: &Transaction<'_>, user: Option<&str>, reason: &str, now: i64) -> Result<usize, WriteError> {
+    Ok(tx.execute(
+        "UPDATE _operator_grants SET ended_at = ?1, ended_reason = ?2 WHERE ended_at IS NULL AND (?3 IS NULL OR user = ?3)",
+        params![now, reason, user],
+    )?)
 }
 
 /// What the write of a new grant found.
@@ -136,19 +159,21 @@ enum Created {
 
 impl Auth {
     /// `POST operator/grants` (plan G16 PR 2, ruling 8): a new grant of the caller's user, with the event
-    /// `operator.grant.created`. Only the session of a user makes one, and only with a valid step-up proof; the user
-    /// must hold the group. A grant ends at `now + minutes` or at the end of the proof, whichever comes first. The text
-    /// is shown in the answer only.
+    /// `operator.grant.created`. Only the session of a user makes a grant. The session needs a valid step-up proof. The
+    /// user must hold the group. A grant ends at `now + minutes` or at the end of the proof, whichever is first. The
+    /// text is shown in the answer only.
     ///
     /// # Errors
     ///
-    /// `not_allowed` (an API token, an impersonation session, an actor of another user), `invalid_request` (an
-    /// unknown group, a wrong function name, minutes out of range), `reauth_required`, `session_ended`, `forbidden`
-    /// (the user does not hold the group; written as a bounded event), `too_many_grants`, `storage`.
+    /// - `not_allowed`: an API token, an impersonation session, or an actor of another user.
+    /// - `invalid_request`: an unknown group, a wrong function name, or minutes out of range.
+    /// - `reauth_required`, `session_ended`.
+    /// - `forbidden`: the user does not hold the group. This writes a bounded event.
+    /// - `too_many_grants`, `storage`.
     pub fn operator_grant_create(&self, caller: &Caller, actor: &Actor, args: NewGrant, source: &Source) -> AuthResult<CreatedGrant> {
         let own_session = matches!(actor, Actor::User { session, api_token: false, .. } if *session == caller.session);
         if caller.kind != SessionKind::User || !actor_is_caller(actor, caller) || !own_session {
-            return Err(not_allowed());
+            return Err(not_allowed(CREATE_REFUSED));
         }
         let group = OperatorGroup::parse(&args.group).ok_or_else(|| invalid_request("the group is not an operator group"))?;
         let function = match args.function {
@@ -249,7 +274,7 @@ impl Auth {
     /// `not_allowed` (an impersonation session), `storage`.
     pub fn operator_grants(&self, caller: &Caller) -> AuthResult<Vec<GrantView>> {
         if caller.kind == SessionKind::Impersonation {
-            return Err(not_allowed());
+            return Err(not_allowed(IMPERSONATION_REFUSED));
         }
         let (user, now) = (caller.user.to_string(), self.timer.now_ms());
         self.db
@@ -282,8 +307,11 @@ impl Auth {
     ///
     /// `not_allowed` (an impersonation session, an actor of another user), `storage`.
     pub fn operator_grant_revoke(&self, caller: &Caller, actor: &Actor, id: &str, source: &Source) -> AuthResult<bool> {
-        if caller.kind == SessionKind::Impersonation || !actor_is_caller(actor, caller) {
-            return Err(not_allowed());
+        if caller.kind == SessionKind::Impersonation {
+            return Err(not_allowed(IMPERSONATION_REFUSED));
+        }
+        if !actor_is_caller(actor, caller) {
+            return Err(not_allowed(OTHER_ACTOR_REFUSED));
         }
         let (user, id, now, actor, source) = (caller.user.to_string(), id.to_string(), self.timer.now_ms(), actor.clone(), source.clone());
         let (_, revoked) = self

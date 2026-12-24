@@ -18,7 +18,6 @@ use crate::{AuthError, AuthResult};
 /// item 2): a trigger has no clock, so the change worker writes the time of its run in place of it. Each check of a
 /// token reads `revoked_at IS NULL`, so the token is refused from the commit of the disable.
 pub const DISABLE_REVOKED: i64 = 0;
-
 /// The private tables of spec 5.2, `_auth_changes` and `_session_seq` included.
 pub const PRIVATE_TABLES: &[&str] = &[
     "_credentials",
@@ -239,8 +238,8 @@ END"#,
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
         // the ruling after Task 27), and revokes each API token of the user (review 28, item 2), so a re-enable does not
         // bring them back. A trigger has no clock: `revoked_at` is `DISABLE_REVOKED` until the change worker writes the
-        // time of its run. It also ends each step-up grant of the user (plan G16 PR 2, ruling 9); the end time 0 stays,
-        // because a grant that ended is never live again and the trim deletes it by its expiry.
+        // time of its run. This trigger does not end the step-up grants of the user. A trigger has no clock, and the end
+        // of a grant needs a real time. The disable write of `ops.rs` ends them at the time of the auth timer.
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
 BEGIN
@@ -248,7 +247,6 @@ BEGIN
  DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_otp" WHERE "user" = OLD."id";
  UPDATE "_api_tokens" SET "revoked_at" = 0 WHERE "user" = OLD."id" AND "revoked_at" IS NULL;
- UPDATE "_operator_grants" SET "ended_at" = 0, "ended_reason" = 'disabled' WHERE "user" = OLD."id" AND "ended_at" IS NULL;
 END"#,
     ),
     (

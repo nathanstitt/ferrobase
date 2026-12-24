@@ -224,8 +224,9 @@ impl Auth {
                      AND ((expires_at IS NOT NULL AND expires_at <= ?1) OR (revoked_at IS NOT NULL AND revoked_at <= ?1))",
                     params![api_cut, crate::schema::DISABLE_REVOKED],
                 )?;
-                // A grant lives at most `auth.stepUpMinutes`; a day after its expiry no read needs it. A revoked or
-                // ended grant goes by its expiry too, which is never later than its proof.
+                // A grant lives at most `auth.stepUpMinutes`. A day after its expiry, no read needs it. A revoked or
+                // an ended grant also goes by its expiry, which is never later than its proof. Rows that are not live
+                // stay until then; each create needs a fresh proof, so this bounds them.
                 report.grants_deleted = tx.execute("DELETE FROM _operator_grants WHERE expires_at <= ?1", [now.saturating_sub(DAY_MS)])?;
                 report.events_deleted = tx.execute("DELETE FROM _auth_events WHERE at <= ?1", [event_cut])?;
                 report.marks_deleted = tx.execute("DELETE FROM _impersonation_commits WHERE at <= ?1", [event_cut])?;

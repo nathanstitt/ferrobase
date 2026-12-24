@@ -656,9 +656,9 @@ fn covers_each_private_table_with_a_user_column(trigger: &str) {
 }
 
 /// The private tables that point at a user through a session (a `session` column) and whose rows go with the user's
-/// sessions. The refresh token family is the sealed family key of the session row (the ruling after Task 11), not rows
-/// of another table. A step-up grant names the session that made it, and its rows go by their `user` column (see
-/// [`USER_ROWS_DELETED`]).
+/// sessions. The refresh token family is the sealed family key of the session row (the ruling after Task 11). It is
+/// not in rows of another table. A step-up grant names the session that made it. Its rows go by their `user` column
+/// (see [`USER_ROWS_DELETED`]).
 const SESSION_ROWS_DELETED: &[&str] = &["_operator_grants"];
 
 /// The private tables with a `session` column whose rows stay after the user goes: history.
