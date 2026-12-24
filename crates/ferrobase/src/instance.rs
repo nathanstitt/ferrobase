@@ -711,13 +711,22 @@ impl Instance {
         self.database.hold_next_write_for_tests(kind)
     }
 
-    /// The settings of the pool of the live generation, the sizes of the pool of database readers, and the readers that
-    /// it holds idle now: a test reads the sizes that an open gave (plan 9-1, Task 3).
+    /// The settings of the pool of the live generation and the sizes of the pool of database readers: a test reads the
+    /// sizes that an open gave (plan 9-1, Task 3).
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn sizes_for_tests(&self) -> (ferrobase_js::PoolSettings, ferrobase_data::Readers, usize) {
+    pub fn sizes_for_tests(&self) -> (ferrobase_js::PoolSettings, ferrobase_data::Readers) {
         let pool = self.live.current().pool.settings().clone();
-        (pool, self.database.readers(), self.database.idle_readers_for_tests())
+        (pool, self.database.readers())
+    }
+
+    /// The readers that the pool of database readers holds idle at a moment when no read holds one, waited for at most
+    /// `guard` (`Database::idle_readers_when_free_for_tests`). The reads of an org after its open (jobs, hooks) hold
+    /// readers at times, so an instant count can be any number from 0 up.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn idle_readers_when_free_for_tests(&self, guard: std::time::Duration) -> Option<usize> {
+        self.database.idle_readers_when_free_for_tests(guard)
     }
 
     /// The job runner of the app, for the waits of a test (`Jobs::read_only_waits_for_tests`).
