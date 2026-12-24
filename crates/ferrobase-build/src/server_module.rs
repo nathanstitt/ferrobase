@@ -1434,7 +1434,10 @@ impl Plugin for ServerModulePlugin {
             ctx.add_watch_file(&path.to_string_lossy());
             std::fs::read_to_string(path).ok()
         };
-        let name = |path: &Path| self.owners.name(path);
+        // The label of a file in a hash is the name of its canonical path, as `label` above: a symlink in the path of a
+        // module or of an import does not change the hash. The imports still resolve from `file`, as the bundle resolves
+        // them.
+        let name = |path: &Path| self.owners.name(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
         // The step is synchronous, and an import resolves as the bundle resolves it (this plugin's `resolve_id`, with
         // its refusals), which is async. So the step runs again until it asks for no import that is not resolved yet: a
         // run that asks for one gets no file for it, and its result is not used. Each run resolves one import or more,
