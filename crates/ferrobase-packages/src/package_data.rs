@@ -501,9 +501,8 @@ impl PackageData {
             Authority::User(user) => {
                 // The handle of a route caller with an API token has the user of the token, of the kind `api_token`, and
                 // the token mark: each of the two refuses it.
-                let session =
-                    matches!(user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation | SessionKindValue::Server);
-                if self.token || !session {
+                // The same list as the manager and superuser branches of the read rule of `audit` (`reads_audit`).
+                if self.token || !user.session.kind.reads_audit() {
                     return Err(audit_error(AuditLogError::Forbidden));
                 }
                 self.database().audit_log_as(user.id.as_str(), query)

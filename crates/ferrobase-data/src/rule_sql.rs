@@ -29,7 +29,7 @@ use crate::{
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, PackageName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
-    scalar::{Row, Scalar, User},
+    scalar::{Row, Scalar, SessionKindValue, User},
     schema::{Collection, Field, FieldType, Schema},
 };
 
@@ -435,8 +435,9 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// The SQL of `_auditTarget` (design of the audit log, section 5.1): the `OR` of these branches, from the audit set of the
 /// schema, in address order.
 ///
-/// - The superuser: `(EXISTS (SELECT 1 FROM "users" AS o<N> WHERE o<N>."id" IS ? AND o<N>."superuser" IS ?))`, the
-///   `exists` node of `users` with `id = _user.id` and `superuser = true`.
+/// - The superuser: `((? IN (?, ?, ?)) AND (EXISTS (SELECT 1 FROM "users" AS o<N> WHERE o<N>."id" IS ? AND
+///   o<N>."superuser" IS ?)))`: the session kind may read the audit log ([`audit_session_sql`]), and the `exists` node of
+///   `users` with `id = _user.id` and `superuser = true`.
 /// - For each registered collection `c` with the read rule `R`:
 ///   `(<collection> IS ? AND EXISTS (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record> AND <R on t>))`.
 /// - For each registered `c` with a parent field into `p`, whose read rule is `P`: `(<collection> IS ? AND NOT EXISTS
@@ -449,6 +450,9 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// - When the set has manager roles: `((<op> COLLATE BINARY IS ?) AND (<collection> IS NULL) AND (? IN (SELECT value FROM
 ///   json_each(?))))`, with `event`, the role and the list bound: each manager reads each event of a package that names no
 ///   collection. An empty list gives no such branch.
+/// - Each manager branch also has the session term `(? IN (?, ?, ?))` ([`audit_session_sql`]): an API token of a manager
+///   or of a superuser reads no row through these branches, as the read API refuses it. It still reads the rows that a
+///   record branch or a parent branch gives it.
 ///
 /// The record branch and the parent branch also have `(<op> COLLATE BINARY IS NOT ?)` with `event` bound
 /// ([`not_event`]): the readers of a record do not read an event that names it. The superuser branch and the manager
@@ -465,7 +469,7 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
     let mut branches = Vec::new();
     if let Some(superuser) = superuser_sql(context, next) {
-        branches.push(superuser);
+        branches.push(joined(vec![audit_session_sql(context.user), superuser], " AND ").wrapped());
     }
     let managers = manager_list(context.schema.audit().managers());
     // An event of a package with no collection: each manager reads it. An event of a `managers` collection is read through
@@ -550,10 +554,23 @@ fn manager_list(managers: &[String]) -> Option<String> {
     serde_json::to_string(managers).ok()
 }
 
-/// `(? IN (SELECT value FROM json_each(?)))`: the role of the user (`_user.role`, bound as in each rule) is in `list`,
-/// the bound JSON list of the roles of a manager.
+/// `(? IN (SELECT value FROM json_each(?))) AND (? IN (?, ?, ?))`: the role of the user (`_user.role`, bound as in each
+/// rule) is in `list`, the bound JSON list of the roles of a manager, and the session may read the audit log
+/// ([`audit_session_sql`]).
 fn manager_sql(user: &User, list: &str) -> Sql {
-    Sql::new("(? IN (SELECT value FROM json_each(?)))", vec![Scalar::Text(user.role.clone()), Scalar::Text(list.to_string())])
+    let role = Sql::new("(? IN (SELECT value FROM json_each(?)))", vec![Scalar::Text(user.role.clone()), Scalar::Text(list.to_string())]);
+    joined(vec![role, audit_session_sql(user)], " AND ")
+}
+
+// The text of `audit_session_sql` has one `?` for each kind of the list.
+const _: () = assert!(SessionKindValue::AUDIT_READERS.len() == 3);
+
+/// `(? IN (?, ?, ?))`: the session kind of the user (`_session.kind`, bound as a `_session` rule binds it) is one of
+/// [`SessionKindValue::AUDIT_READERS`], each bound. The read API refuses each other kind (an API token) with the same
+/// list, so the manager and superuser branches give a token no row that `auditLog` refuses it.
+fn audit_session_sql(user: &User) -> Sql {
+    let kinds = SessionKindValue::AUDIT_READERS.iter().map(|kind| Scalar::Text(kind.as_str().to_string()));
+    Sql::new("(? IN (?, ?, ?))", std::iter::once(Scalar::Text(user.session.kind.as_str().to_string())).chain(kinds).collect())
 }
 
 /// The branch of a superuser: the `exists` node on `users` with `id = _user.id` and `superuser = true`; `None` when the

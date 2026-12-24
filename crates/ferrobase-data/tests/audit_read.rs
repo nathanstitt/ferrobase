@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use ferrobase_data::{
     AuditEntry, AuditReaders, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName,
-    Row, RowId, RowRule, RuleTree, Schema, SchemaError, User, Value, condition_from_str, test_id,
+    Row, RowId, RowRule, RuleTree, Schema, SchemaError, SessionKindValue, SessionValues, User, Value, condition_from_str, test_id,
 };
 
 /// The core: `users` (with `superuser`), `user_groups`, `group_members` and `audit` with its read rule.
@@ -387,4 +387,99 @@ fn the_manager_branch_binds_its_values_and_is_absent_with_no_roles() {
     let schema = schema_with(managed(&[]));
     let (sql, _) = rule.to_sql(&schema, &name("audit"), &ann());
     assert!(!sql.contains("json_each"), "{sql}");
+}
+
+/// `who` with the role `role` in a session of `kind`.
+fn of_kind(who: &str, role: &str, kind: SessionKindValue) -> User {
+    User { id: test_id(who).into(), role: role.into(), session: SessionValues { kind, mfa: false } }
+}
+
+/// The label of an audit row: `<op>:<record>`, or `<op>:<kind>` for an event with no record.
+fn label(op: Option<&str>, record: Option<&str>, kind: Option<&str>) -> String {
+    format!("{}:{}", op.unwrap_or_default(), record.or(kind).unwrap_or_default())
+}
+
+fn text_of<'a>(row: &'a Row, key: &str) -> Option<&'a str> {
+    match row.get(key) {
+        Some(Value::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn row_labels<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<String> {
+    let mut labels: Vec<String> = rows.map(|row| label(text_of(row, "op"), text_of(row, "record"), text_of(row, "kind"))).collect();
+    labels.sort();
+    labels
+}
+
+fn sql_labels(rows: Vec<ferrobase_data::SqlRow>) -> Vec<String> {
+    let mut labels: Vec<String> = rows.iter().map(|row| label(row["op"].as_str(), row["record"].as_str(), row["kind"].as_str())).collect();
+    labels.sort();
+    labels
+}
+
+/// The audit rows that `user` reads by each read path of a user, which must agree: the query of a sync `sub`, the find of
+/// server code as the user (`ctx.db.find`), and the fragment and a read statement of `ctx.db.read`.
+fn every_path(db: &Database, user: &User) -> Vec<String> {
+    let audit = name("audit");
+    let by_sub = row_labels(db.query(user, &audit, None).unwrap().rows.iter());
+    let found = db.find_records(&Authority::User(user.clone()), &audit, None, &[], None).unwrap();
+    assert_eq!(row_labels(found.iter()), by_sub, "the find as {user:?}");
+    assert_eq!(sql_labels(db.fragment_rows_for_tests(user, &audit).unwrap()), by_sub, "the fragment as {user:?}");
+    let demo = PackageName::parse("demo").unwrap();
+    let scope =
+        ferrobase_data::SqlScope { package: demo.clone(), access: std::sync::Arc::new(ferrobase_data::PackageAccess::single(demo)) };
+    let pieces = [ferrobase_data::Piece::Text("SELECT * FROM ".into()), ferrobase_data::Piece::Table(audit)];
+    assert_eq!(sql_labels(db.read_once_for_tests(user, &scope, &pieces, &[]).unwrap()), by_sub, "a read statement as {user:?}");
+    by_sub
+}
+
+/// The database of [`managed`] with the manager role `admin`, and one event of `demo` with no collection.
+fn open_with_event() -> (Database, tempfile::TempDir) {
+    let (db, dir) = open(managed(&["admin"]));
+    let event =
+        ferrobase_data::AuditEvent::new(&PackageName::parse("demo").unwrap(), "demo.seen", None, None, serde_json::json!({})).unwrap();
+    db.write_events(ferrobase_data::Origin::new("events".into(), None), vec![event], None).unwrap();
+    (db, dir)
+}
+
+fn labels(items: &[&str]) -> Vec<String> {
+    let mut labels: Vec<String> = items
+        .iter()
+        .map(|item| item.split_once(':').map_or_else(|| (*item).to_string(), |(op, rest)| format!("{op}:{}", short(rest))))
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// The test id of a short record name; an event kind (with a dot) stays as it is.
+fn short(rest: &str) -> String {
+    if rest.contains('.') { rest.to_string() } else { test_id(rest) }
+}
+
+/// Final review I1: the manager branches of `_auditTarget` (each `managers` collection, and the events with no
+/// collection) read the session kind, on each read path of a user. Ann (a manager) reads the manager view in a sign-in
+/// session, in an impersonation session, and as server code (`db.as`, the kind `server`, as `db.as(user).auditLog`
+/// reads). An API token of ann reads only what the record rules give (`memo`, which each user reads), as `db.auditLog`
+/// refuses the token. Bob (not a manager) reads the same.
+#[test]
+fn an_api_token_of_a_manager_reads_no_row_by_the_manager_branches() {
+    let (db, _dir) = open_with_event();
+    let manager_view = labels(&["create:s1", "create:x1", "create:o1", "event:demo.seen"]);
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::User)), manager_view, "a sign-in session");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::Impersonation)), manager_view, "impersonation");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::Server)), manager_view, "server code as ann");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::ApiToken)), labels(&["create:o1"]), "an API token");
+    assert_eq!(every_path(&db, &of_kind("bob", "member", SessionKindValue::User)), labels(&["create:o1"]), "not a manager");
+}
+
+/// Final review I1 (the superuser branch, ruled into this PR): dave (a superuser, in no group) reads each row in a
+/// sign-in session and as server code; an API token of dave reads only what the record rules give.
+#[test]
+fn an_api_token_of_a_superuser_reads_no_row_by_the_superuser_branch() {
+    let (db, _dir) = open_with_event();
+    let all = labels(&["create:s1", "create:c1", "create:o1", "create:x1", "event:demo.seen"]);
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::User)), all, "a sign-in session");
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::Server)), all, "server code as dave");
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::ApiToken)), labels(&["create:o1"]), "an API token");
 }

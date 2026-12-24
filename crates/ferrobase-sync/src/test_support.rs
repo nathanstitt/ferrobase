@@ -287,7 +287,7 @@ pub struct TestServer {
 
 /// The settings of a test server's database, kept for `TestServer::restart`.
 struct Reopen {
-    parts: Vec<Part>,
+    parts: Parts,
     /// The hub's limits at the start: a restart keeps them (an aggregate interval of 0, for example).
     limits: Limits,
     clock: Arc<dyn Clock>,
@@ -1674,7 +1674,8 @@ async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) 
 ///
 /// When a schema is not valid.
 pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
-    let parts: Vec<Part> = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let packages = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let parts = Parts { packages, managers: Vec::new() };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
@@ -1682,17 +1683,37 @@ pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
 /// A package of a test server: its name, its compiled schema and its peers.
 type Part = (String, String, Peers);
 
-/// The one package `notes` with `schema_json` and no peers.
-fn single(schema_json: &str) -> Vec<Part> {
-    vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())]
+/// The packages of a test server, and the roles of a manager of its audit set (`AuditSet::managers`; empty: no user is
+/// a manager).
+#[derive(Clone)]
+struct Parts {
+    packages: Vec<Part>,
+    managers: Vec<String>,
 }
 
-/// The server's schema: the packages of `parts`, merged with the core schema.
-fn test_schema(parts: &[Part]) -> Schema {
+/// The one package `notes` with `schema_json` and no peers, and no manager role.
+fn single(schema_json: &str) -> Parts {
+    Parts { packages: vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())], managers: Vec::new() }
+}
+
+/// Like `start`, with `managers` as the roles of a manager of the audit set, as the loader of the app gives them
+/// (`auth.managerRoles`). A user whose role is one of them reads each audit row of a collection registered with
+/// `readers: managers`. A restart keeps them.
+pub async fn start_with_managers(schema_json: &str, managers: &[&str]) -> TestServer {
+    let parts = Parts { managers: managers.iter().map(ToString::to_string).collect(), ..single(schema_json) };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
+}
+
+/// The server's schema: the packages of `parts`, merged with the core schema, with the manager roles of `parts` in its
+/// audit set.
+fn test_schema(parts: &Parts) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
-    for (package, json, peers) in parts {
+    for (package, json, peers) in &parts.packages {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }
+    let audit = schema.audit().clone().with_managers(parts.managers.clone());
+    schema.set_audit(audit);
     schema.validate().unwrap();
     schema
 }
@@ -1768,7 +1789,7 @@ fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + S
 type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
 async fn start_with_options(
-    parts: &[Part],
+    parts: &Parts,
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
@@ -1816,7 +1837,7 @@ async fn start_with_options(
     hub.attach_clock(clock.clone());
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
-    let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
+    let reopen = Some(Reopen { parts: parts.clone(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
     TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
 }
 
