@@ -13,6 +13,7 @@
 //!   chunks.
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -688,6 +689,22 @@ impl ServerModulePlugin {
         Some(self.entry_of(ctx, importer, importer_package, specifier, query, &label, judged).await)
     }
 
+    /// The file of the import `specifier` of `importer` for the step of the `after` fingerprints: the resolve of the bundle,
+    /// through this plugin's `resolve_id` (the map of the packages and its refusals), before the step reads the file.
+    /// `None`: the import has no file (it does not resolve, or it is external or virtual).
+    ///
+    /// # Errors
+    /// The refusal of `resolve_id`, which it also records for the report of the build.
+    async fn step_import(&self, ctx: &PluginContext, importer: &Path, specifier: &str) -> anyhow::Result<Option<PathBuf>> {
+        let options = PluginContextResolveOptions { import_kind: ImportKind::Import, skip_self: false, ..Default::default() };
+        let importer = importer.to_string_lossy();
+        let Ok(found) = ctx.resolve(specifier, Some(&importer), Some(options)).await? else { return Ok(None) };
+        if found.external.is_external() || found.id.starts_with('\0') {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(split_query(&found.id).0)))
+    }
+
     /// The judgement of [`Self::entry_step`], before the resolve: the importer as an error names it, the query of the
     /// import (none for `?optional`), and the judgement. `None`: the map does not judge the import.
     fn judged<'s>(
@@ -1018,19 +1035,41 @@ impl Plugin for ServerModulePlugin {
         // The syntax of the server's own parse: `.js` with no JSX.
         let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
         let label = self.owners.name(&canonical);
-        // The step reads the files of the imports that name a hook, with the resolver of the build: each read is a watch
-        // file of this module, so an edit of an imported hook builds this module again, with the new hash.
+        // The step reads the files of the imports that name a hook: each read is a watch file of this module, so an edit
+        // of an imported hook builds this module again, with the new hash.
         let read = |path: &Path| {
             ctx.add_watch_file(&path.to_string_lossy());
             std::fs::read_to_string(path).ok()
         };
-        let resolve = |importer: &Path, specifier: &str| {
-            ctx.resolver()
-                .resolve(Some(importer), specifier, ImportKind::Import, false)
-                .ok()
-                .map(|found| PathBuf::from(found.path.as_str()))
+        let name = |path: &Path| self.owners.name(path);
+        // The step is synchronous, and an import resolves as the bundle resolves it (this plugin's `resolve_id`, with
+        // its refusals), which is async. So the step runs again until it asks for no import that is not resolved yet: a
+        // run that asks for one gets no file for it, and its result is not used. Each run resolves one import or more,
+        // and the imports of the files of the app are finite.
+        let mut resolved: BTreeMap<(PathBuf, String), Option<PathBuf>> = BTreeMap::new();
+        let step = loop {
+            let (step, asked) = {
+                let asked = RefCell::new(Vec::new());
+                let resolve = |importer: &Path, specifier: &str| {
+                    let key = (importer.to_path_buf(), specifier.to_string());
+                    let found = resolved.get(&key).cloned();
+                    if found.is_none() {
+                        asked.borrow_mut().push(key);
+                    }
+                    found.flatten()
+                };
+                let step = crate::after_hooks::fingerprint_after_hooks(source_type, args.code, file, &resolve, &read, &name);
+                (step, asked.into_inner())
+            };
+            if asked.is_empty() {
+                break step;
+            }
+            for (importer, specifier) in asked {
+                let found = self.step_import(&ctx, &importer, &specifier).await?;
+                resolved.insert((importer, specifier), found);
+            }
         };
-        let fingerprinted = match crate::after_hooks::fingerprint_after_hooks(source_type, args.code, file, &resolve, &read) {
+        let fingerprinted = match step {
             Ok(fingerprinted) => fingerprinted,
             Err(refusal) => {
                 let error = BuildError::AfterHookFunction {

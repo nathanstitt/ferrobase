@@ -10,7 +10,9 @@
 //! - a name of a function declaration, or of a `const` with a function or an arrow function, of this module: the text of
 //!   that function. The binding is found with its scope (oxc semantic), so a name that hides another finds its own;
 //! - a name of an import that resolves to a file of the app or of a package: the text of the declaration of the export
-//!   in that file, through re-exports (`export { x } from`, `export { x as y }`, `export *`);
+//!   in that file, through re-exports (`export { x } from`, `export { x as y }`, `export *`). The import resolves as
+//!   the bundle resolves it, so an entry of a peer by its npm name is its file on the server (fix round 3). Each star
+//!   module is searched, and a loop of re-exports gives no export;
 //! - a name of an import that resolves under `node_modules` (an npm dependency): `import:<source>#<name>@<version>`, with
 //!   the version of the `package.json` of the dependency.
 //!
@@ -60,8 +62,9 @@ pub fn after_hook_fingerprint(text: &str) -> String {
 
 /// The step on the module text `code` of the file `file`, read with `source_type`: the text with the hash of each
 /// `hooks.after` call; `None` when there is nothing to change. `resolve` gives the file that an import of a module names
-/// (the resolver of the build), and `read` the text of a file. A module that does not parse is left as it is: the
-/// bundler reports the error itself.
+/// (the resolver of the build), `read` the text of a file, and `name` the name of a file in a reason (relative to the
+/// app, as the `file` of the error). A module that does not parse is left as it is: the bundler reports the error
+/// itself.
 ///
 /// # Errors
 /// A call whose function the step cannot name (see the module comment).
@@ -71,6 +74,7 @@ pub fn fingerprint_after_hooks(
     file: &Path,
     resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
     read: &dyn Fn(&Path) -> Option<String>,
+    name: &dyn Fn(&Path) -> String,
 ) -> Result<Option<String>, AfterHookRefusal> {
     if !code.contains(SERVER_MODULE) || !code.contains("after") {
         return Ok(None);
@@ -86,8 +90,9 @@ pub fn fingerprint_after_hooks(
     if hooks.is_empty() && namespaces.is_empty() {
         return Ok(None);
     }
-    let files = Files { resolve, read };
-    let module = Module { file, code, program: &parsed.program, semantic: &semantic };
+    let files = Files { resolve, read, name };
+    let trail = vec![file.to_path_buf()];
+    let module = Module { label: name(file), trail, code, program: &parsed.program, semantic: &semantic };
     let mut scan = Scan { module: &module, files: &files, hooks, namespaces, edits: Vec::new(), refusal: None };
     scan.visit_program(&parsed.program);
     if let Some(refusal) = scan.refusal {
@@ -119,7 +124,8 @@ pub struct AfterHookRefusal {
 /// # Errors
 /// The refusal of the step, as text.
 pub fn fingerprint_server_code(code: &str) -> Result<String, String> {
-    match fingerprint_after_hooks(SourceType::mjs(), code, Path::new("server/index.js"), &|_, _| None, &|_| None) {
+    let name = |path: &Path| path.display().to_string();
+    match fingerprint_after_hooks(SourceType::mjs(), code, Path::new("server/index.js"), &|_, _| None, &|_| None, &name) {
         Ok(text) => Ok(text.unwrap_or_else(|| code.to_string())),
         Err(refusal) => Err(format!("{}:{}: {}", refusal.line, refusal.column, refusal.reason)),
     }
@@ -146,15 +152,19 @@ fn server_bindings(program: &Program<'_>) -> (BTreeSet<SymbolId>, BTreeSet<Symbo
     (hooks, namespaces)
 }
 
-/// The resolver and the reader of the files of the build.
+/// The resolver, the reader and the names of the files of the build.
 struct Files<'f> {
     resolve: &'f dyn Fn(&Path, &str) -> Option<PathBuf>,
     read: &'f dyn Fn(&Path) -> Option<String>,
+    name: &'f dyn Fn(&Path) -> String,
 }
 
 /// One parsed module, with its scopes and bindings.
 struct Module<'m, 'a> {
-    file: &'m Path,
+    /// The name of the file in a reason.
+    label: String,
+    /// The chain of modules from the module of the call to this one (this one last).
+    trail: Vec<PathBuf>,
     code: &'m str,
     program: &'m Program<'a>,
     semantic: &'m Semantic<'a>,
@@ -165,7 +175,7 @@ impl Module<'_, '_> {
         self.code
             .get(span.start as usize..span.end as usize)
             .map(str::to_string)
-            .ok_or_else(|| format!("the build cannot read the text of a function of {}", self.file.display()))
+            .ok_or_else(|| format!("the build cannot read the text of a function of {}", self.label))
     }
 
     /// The symbol of the binding that the identifier `reference` of this module names, when it names one.
@@ -174,13 +184,13 @@ impl Module<'_, '_> {
     }
 
     /// The text to hash for the expression `expression`: an inline function or arrow function, or a name.
-    fn expression_text(&self, expression: &Expression<'_>, files: &Files<'_>, hops: usize) -> Result<String, String> {
+    fn expression_text(&self, expression: &Expression<'_>, files: &Files<'_>) -> Result<String, String> {
         match expression.get_inner_expression() {
             Expression::ArrowFunctionExpression(arrow) => self.text(arrow.span),
             Expression::FunctionExpression(function) => self.text(function.span),
             Expression::Identifier(name) => {
-                let symbol = self.symbol_of(name).ok_or_else(|| format!("{} is no binding of {}", name.name, self.file.display()))?;
-                self.binding_text(symbol, files, hops)
+                let symbol = self.symbol_of(name).ok_or_else(|| format!("{} is no binding of {}", name.name, self.label))?;
+                self.binding_text(symbol, files)
             }
             _ => Err("the function is not an inline function or a name".to_string()),
         }
@@ -188,7 +198,7 @@ impl Module<'_, '_> {
 
     /// The text to hash for the binding `symbol` of this module: the text of its function, or of the export that its
     /// import names.
-    fn binding_text(&self, symbol: SymbolId, files: &Files<'_>, hops: usize) -> Result<String, String> {
+    fn binding_text(&self, symbol: SymbolId, files: &Files<'_>) -> Result<String, String> {
         let scoping = self.semantic.scoping();
         let name = scoping.symbol_name(symbol);
         let node = self.semantic.symbol_declaration(symbol);
@@ -206,14 +216,14 @@ impl Module<'_, '_> {
                     _ => Err(format!("{name} is not a const with a function")),
                 }
             }
-            AstKind::ImportSpecifier(specifier) => self.imported(specifier.span, &export_name(&specifier.imported), files, hops),
-            AstKind::ImportDefaultSpecifier(specifier) => self.imported(specifier.span, "default", files, hops),
-            _ => Err(format!("{name} is not a function of {} or an import", self.file.display())),
+            AstKind::ImportSpecifier(specifier) => self.imported(specifier.span, &export_name(&specifier.imported), files),
+            AstKind::ImportDefaultSpecifier(specifier) => self.imported(specifier.span, "default", files),
+            _ => Err(format!("{name} is not a function of {} or an import", self.label)),
         }
     }
 
     /// The text to hash for the export `name` of the import whose specifier has the span `specifier`.
-    fn imported(&self, specifier: Span, name: &str, files: &Files<'_>, hops: usize) -> Result<String, String> {
+    fn imported(&self, specifier: Span, name: &str, files: &Files<'_>) -> Result<String, String> {
         let source = self
             .program
             .body
@@ -224,44 +234,42 @@ impl Module<'_, '_> {
             })
             .find(|import| import.span.start <= specifier.start && specifier.end <= import.span.end)
             .and_then(|import| import.source.value.as_str())
-            .ok_or_else(|| format!("the build cannot find the import of {name} in {}", self.file.display()))?;
-        follow(self.file, source, name, files, hops)
+            .ok_or_else(|| format!("the build cannot find the import of {name} in {}", self.label))?;
+        follow(&self.trail, source, name, files)
     }
 
     /// The text to hash for the export `name` of this module; `None` when the module has no such export.
-    fn export_text(&self, name: &str, files: &Files<'_>, hops: usize) -> Result<Option<String>, String> {
+    fn export_text(&self, name: &str, files: &Files<'_>) -> Result<Option<String>, String> {
         let mut stars = Vec::new();
         for statement in &self.program.body {
             let Some(declaration) = statement.as_module_declaration() else { continue };
             match declaration {
                 ModuleDeclaration::ExportDeclaration(export) => {
                     if let Some(symbol) = declared_symbol(&export.declaration, name) {
-                        return self.binding_text(symbol, files, hops).map(Some);
+                        return self.binding_text(symbol, files).map(Some);
                     }
                 }
                 ModuleDeclaration::ExportNamedDeclaration(export) => {
                     if let Some(item) = export.specifiers.iter().find(|item| export_name(&item.exported) == name) {
                         let ModuleExportName::IdentifierReference(local) = &item.local else {
-                            return Err(format!("the export {name} of {} is no binding", self.file.display()));
+                            return Err(format!("the export {name} of {} is no binding", self.label));
                         };
-                        let symbol =
-                            self.symbol_of(local).ok_or_else(|| format!("{} is no binding of {}", local.name, self.file.display()))?;
-                        return self.binding_text(symbol, files, hops).map(Some);
+                        let symbol = self.symbol_of(local).ok_or_else(|| format!("{} is no binding of {}", local.name, self.label))?;
+                        return self.binding_text(symbol, files).map(Some);
                     }
                 }
                 ModuleDeclaration::ExportFromDeclaration(export) => {
                     if let Some(item) = export.specifiers.iter().find(|item| export_name(&item.exported) == name) {
-                        let source =
-                            export.source.value.as_str().ok_or_else(|| format!("an export of {} has no source", self.file.display()))?;
-                        return follow(self.file, source, &export_name(&item.local), files, hops).map(Some);
+                        let source = export.source.value.as_str().ok_or_else(|| format!("an export of {} has no source", self.label))?;
+                        return follow(&self.trail, source, &export_name(&item.local), files).map(Some);
                     }
                 }
                 ModuleDeclaration::ExportDefaultDeclaration(export) if name == "default" => {
                     return match &export.declaration {
                         ExportDefaultDeclarationKind::FunctionDeclaration(function) => self.text(function.span).map(Some),
                         other => match other.as_expression() {
-                            Some(expression) => self.expression_text(expression, files, hops).map(Some),
-                            None => Err(format!("the default export of {} is not a function", self.file.display())),
+                            Some(expression) => self.expression_text(expression, files).map(Some),
+                            None => Err(format!("the default export of {} is not a function", self.label)),
                         },
                     };
                 }
@@ -271,23 +279,31 @@ impl Module<'_, '_> {
                 _ => {}
             }
         }
+        // Each star module is searched before the step fails: an error of one does not hide the export of the next.
+        let mut failed = None;
         for source in stars {
-            if let Some(text) = follow_export(self.file, source, name, files, hops)? {
-                return Ok(Some(text));
+            match follow_export(&self.trail, source, name, files) {
+                Ok(Some(text)) => return Ok(Some(text)),
+                Ok(None) => {}
+                Err(reason) => {
+                    failed.get_or_insert(reason);
+                }
             }
         }
-        Ok(None)
+        failed.map_or(Ok(None), Err)
     }
 }
 
-/// The text to hash for the export `name` of the module that `importer` imports as `source`.
-fn follow(importer: &Path, source: &str, name: &str, files: &Files<'_>, hops: usize) -> Result<String, String> {
-    follow_export(importer, source, name, files, hops)?.ok_or_else(|| format!("the module {source} has no export {name}"))
+/// The text to hash for the export `name` of the module that the last module of `trail` imports as `source`.
+fn follow(trail: &[PathBuf], source: &str, name: &str, files: &Files<'_>) -> Result<String, String> {
+    follow_export(trail, source, name, files)?.ok_or_else(|| format!("the module {source} has no export {name}"))
 }
 
-/// As `follow`; `None` when the module has no export `name`.
-fn follow_export(importer: &Path, source: &str, name: &str, files: &Files<'_>, hops: usize) -> Result<Option<String>, String> {
-    if hops >= MAX_HOPS {
+/// As `follow`; `None` when the module has no export `name`. `trail` is the chain of modules from the module of the
+/// call to the importer.
+fn follow_export(trail: &[PathBuf], source: &str, name: &str, files: &Files<'_>) -> Result<Option<String>, String> {
+    let Some(importer) = trail.last() else { return Ok(None) };
+    if trail.len() > MAX_HOPS {
         return Err(format!("the imports of {name} go through more than {MAX_HOPS} modules"));
     }
     let path = (files.resolve)(importer, source).ok_or_else(|| format!("the import {source} of {name} does not resolve"))?;
@@ -295,16 +311,22 @@ fn follow_export(importer: &Path, source: &str, name: &str, files: &Files<'_>, h
         let version = dependency_version(&path, files).ok_or_else(|| format!("the package of the import {source} has no version"))?;
         return Ok(Some(format!("import:{source}#{name}@{version}")));
     }
-    let code = (files.read)(&path).ok_or_else(|| format!("the build cannot read {}", path.display()))?;
-    let source_type = SourceType::from_path(&path).map_err(|_| format!("the build cannot parse {}", path.display()))?;
+    // A module that is on the chain already is a loop of re-exports, which gives no export.
+    if trail.contains(&path) {
+        return Ok(None);
+    }
+    let label = (files.name)(&path);
+    let code = (files.read)(&path).ok_or_else(|| format!("the build cannot read {label}"))?;
+    let source_type = SourceType::from_path(&path).map_err(|_| format!("the build cannot parse {label}"))?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &code, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        return Err(format!("{} does not parse", path.display()));
+        return Err(format!("{label} does not parse"));
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-    let module = Module { file: &path, code: &code, program: &parsed.program, semantic: &semantic };
-    module.export_text(name, files, hops + 1)
+    let trail = trail.iter().cloned().chain(std::iter::once(path.clone())).collect();
+    let module = Module { label, trail, code: &code, program: &parsed.program, semantic: &semantic };
+    module.export_text(name, files)
 }
 
 /// The `version` of the `package.json` of the npm package that holds `file`: the nearest one above it that has a
@@ -391,7 +413,7 @@ impl Scan<'_, '_, '_> {
         let Some(expression) = argument.as_expression() else {
             return Err((argument.span(), "the function is not an expression".to_string()));
         };
-        let text = self.module.expression_text(expression, self.files, 0).map_err(|reason| (argument.span(), reason))?;
+        let text = self.module.expression_text(expression, self.files).map_err(|reason| (argument.span(), reason))?;
         Ok((argument.span().end as usize, after_hook_fingerprint(&text)))
     }
 }
@@ -433,7 +455,8 @@ mod tests {
 
     /// The step on `code`, a module with no file around it: no import resolves.
     fn step(code: &str) -> Result<Option<String>, AfterHookRefusal> {
-        fingerprint_after_hooks(SourceType::ts(), code, Path::new("server/index.ts"), &|_, _| None, &|_| None)
+        let name = |path: &Path| path.display().to_string();
+        fingerprint_after_hooks(SourceType::ts(), code, Path::new("server/index.ts"), &|_, _| None, &|_| None, &name)
     }
 
     /// The hashes that the step added, in the order of the text.
@@ -458,7 +481,7 @@ mod tests {
     fn resolver(root: &Path) -> impl Fn(&Path, &str) -> Option<PathBuf> + '_ {
         move |importer, specifier| {
             if specifier.starts_with('.') {
-                let base = importer.parent()?.join(specifier);
+                let base = importer.parent()?.join(specifier.trim_start_matches("./"));
                 ["", ".ts", ".js"]
                     .iter()
                     .map(|extension| PathBuf::from(format!("{}{extension}", base.display())))
@@ -469,11 +492,53 @@ mod tests {
         }
     }
 
-    /// The step on `<root>/server/index.ts` with the resolver of `root`.
+    /// The step on `<root>/server/index.ts` with the resolver of `root`; a file in a reason is named relative to `root`.
     fn step_files(root: &Path) -> Result<Option<String>, AfterHookRefusal> {
         let file = root.join("server/index.ts");
         let code = std::fs::read_to_string(&file).unwrap();
-        fingerprint_after_hooks(SourceType::ts(), &code, &file, &resolver(root), &|path| std::fs::read_to_string(path).ok())
+        let name = |path: &Path| path.strip_prefix(root).unwrap_or(path).display().to_string();
+        fingerprint_after_hooks(SourceType::ts(), &code, &file, &resolver(root), &|path| std::fs::read_to_string(path).ok(), &name)
+    }
+
+    /// The import of `onCreate` from `./all`.
+    const IMPORTS_ALL: &str =
+        "import { hooks } from 'ferrobase:server'\nimport { onCreate } from './all'\nhooks.after('notes/notes', 'create', onCreate)\n";
+
+    /// Minor 3 of fix round 3: a reason names a file as the `file` of the error does, relative to the app. Red before
+    /// the fix: the absolute path.
+    #[test]
+    fn a_reason_names_a_file_relative_to_the_app() {
+        let root = files(&[("server/index.ts", IMPORTS_ALL), ("server/all.ts", "export const onCreate = (\n")]);
+        let refusal = step_files(root.path()).unwrap_err();
+        assert!(refusal.reason.contains("server/all.ts does not parse"), "{refusal:?}");
+        assert!(!refusal.reason.contains(&root.path().display().to_string()), "{refusal:?}");
+    }
+
+    /// Minor 4 of fix round 3: `export *` searches each star module before it fails, so a broken star module does not hide
+    /// the export of the next one. Red before the fix: the error of the first star.
+    #[test]
+    fn a_star_search_reads_each_star_module() {
+        let root = files(&[
+            ("server/index.ts", IMPORTS_ALL),
+            ("server/all.ts", "export * from './broken'\nexport * from './good'\n"),
+            ("server/broken.ts", "export * from './missing'\n"),
+            ("server/good.ts", HANDLER),
+        ]);
+        let text = step_files(root.path()).unwrap_or_else(|refusal| panic!("{refusal:?}")).unwrap_or_default();
+        assert_eq!(hashes_of(&text), [after_hook_fingerprint(handler_text())]);
+    }
+
+    /// Minor 4 of fix round 3: a loop of stars has no export. Red before the fix: "more than 32 modules".
+    #[test]
+    fn a_loop_of_stars_has_no_export() {
+        let root = files(&[
+            ("server/index.ts", IMPORTS_ALL),
+            ("server/all.ts", "export * from './loop'\n"),
+            ("server/loop.ts", "export * from './all'\n"),
+        ]);
+        let refusal = step_files(root.path()).unwrap_err();
+        assert!(refusal.reason.contains("the module ./all has no export onCreate"), "{refusal:?}");
+        assert!(!refusal.reason.contains("more than"), "{refusal:?}");
     }
 
     /// Writes the files `files` (path, text) under a new private directory.
