@@ -3696,7 +3696,7 @@ The read rule of `audit` gives each row to these readers, as the rules and the r
 - **A manager** is a user whose role is in `auth.managerRoles` and in `auth.roles` (the start refuses a manager role that is not in `auth.roles`). With `readers: 'managers'`, each manager reads each row of the collection, also when the record and its parent are gone. Each manager also reads the events with no collection, and the events of a `managers` collection. A role change closes the sync connection of the user (`session_changed`), and it counts at once for a page of the read API.
 - **An event** is never read through the rule of a record. A superuser reads each event. A manager reads an event with no collection or of a `managers` collection. An event of any other collection is read only by a superuser.
 - **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
-- **An API token** never reads as a manager or as a superuser, on each read path: sync, `db.get`, `db.find`, `db.read` and the read API. A token of a manager or of a superuser reads only the rows of the records that the token can read. A sign-in session, an impersonation session and `db.as(user)` read as the user.
+- **An API token** never reads as a manager or as a superuser, on each read path: sync, `db.get`, `db.find`, `db.read` and the read API. A token of a manager or of a superuser reads only the rows of the records that the token can read, and the rows of a deleted record whose `parent` row the token can read. A sign-in session, an impersonation session and `db.as(user)` read as the user.
 
 ### Read the log in server code
 

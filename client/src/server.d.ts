@@ -338,7 +338,8 @@ declare module 'ferrobase:server' {
          * gives no row); a disabled or deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route
          * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). This
          * refusal covers each read path of `audit`: through sync, `db.find`, `db.get` and `db.read`, an API token gets no
-         * row as a manager or as a superuser, only the rows of the records that it can read. In a route, `ctx.db` and
+         * row as a manager or as a superuser, only the rows of the records that it can read (and of a deleted record whose
+         * `parent` row it can read). In a route, `ctx.db` and
          * `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller ended, `server_busy`
          * when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
          * `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a
