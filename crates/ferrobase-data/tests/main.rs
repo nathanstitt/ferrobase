@@ -97,6 +97,7 @@ mod packages_table;
 mod page_read;
 mod projection;
 mod raw_sql;
+mod read_fields;
 mod read_fragment;
 mod read_layer;
 mod read_only;

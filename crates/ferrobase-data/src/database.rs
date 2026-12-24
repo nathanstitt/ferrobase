@@ -5,8 +5,8 @@ mod read_columns;
 mod search_read;
 
 pub use page_read::{Page, PageAfter, page_after_range};
-pub(crate) use read_columns::ReadColumns;
-pub use read_columns::ReadOptionError;
+pub(crate) use read_columns::{ReadColumns, field_list};
+pub use read_columns::{ReadOptionError, ReadShape};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -119,9 +119,13 @@ pub(crate) struct Condition<'a> {
 
 impl<'a> Condition<'a> {
     /// The condition with the columns of a field list (`ReadColumns::of`): the read rule, the filter and the order stay.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
     pub(crate) fn with_columns(self, columns: ReadColumns<'a>) -> Condition<'a> {
         Condition { columns, ..self }
+    }
+
+    /// The columns that the statement selects, and the keys that a row of the read keeps.
+    pub(crate) fn columns(&self) -> &ReadColumns<'a> {
+        &self.columns
     }
 }
 
@@ -5865,12 +5869,12 @@ fn each_row_measured(
 ) -> Result<(), QueryError> {
     let mut statement = conn.prepare(text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
+    let columns = condition.columns.columns();
     while let Some(raw) = rows.next().map_err(storage)? {
         if !measure(raw)? {
             break;
         }
         let mut row = Row::new();
-        let columns = condition.columns.columns();
         for (index, (field, spec)) in columns.iter().enumerate() {
             let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
                 .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;

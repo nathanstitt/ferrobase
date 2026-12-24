@@ -11,7 +11,8 @@ use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
     database::{
-        Condition, Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows, select_rows_within,
+        Condition, Database, QueryError, ReadColumns, ReadShape, aggregate_on, condition_in, expand_on, field_list, projected, rows_by_ids,
+        select_rows, select_rows_within,
     },
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
@@ -180,19 +181,68 @@ pub struct ByteStop {
     pub next_bytes: u64,
 }
 
+/// The query of `db.find` of server code: the filter, the order and the limit of `find_on`, the related records of
+/// `expand`, and the shape options of the rows.
+#[derive(Debug, Clone, Copy)]
+pub struct FindQuery<'a> {
+    /// The rows that match; `None`: every row that the authority may read.
+    pub filter: Option<&'a Expr>,
+    /// The order terms; empty: the order of `id`.
+    pub order: &'a [OrderTerm],
+    /// The most rows, 1 to [`MAX_FIND_ROWS`]; `None`: at most [`MAX_FIND_ROWS`], else `too_many_rows`.
+    pub limit: Option<usize>,
+    /// The related records of each row, under the key `expand`.
+    pub expand: Option<&'a ExpandPlan>,
+    /// The fields of the rows, the fields of the related rows and the byte bound.
+    pub shape: &'a ReadShape,
+}
+
+/// `condition` with the columns of the field list `fields` (ruling R1, R4) and the link columns `links` (R6); with no
+/// list, `condition` as it is (every field).
+fn with_fields<'a>(
+    condition: Condition<'a>,
+    collection: &CollectionName,
+    definition: &'a Collection,
+    authority: &Authority,
+    fields: Option<&[String]>,
+    links: &[&str],
+) -> Result<Condition<'a>, QueryError> {
+    let Some(names) = fields else {
+        return Ok(condition);
+    };
+    let list = field_list(collection, definition, names)?;
+    Ok(condition.with_columns(ReadColumns::of(definition, &list, authority, links)))
+}
+
+/// Removes from each row the keys that the read selected but does not return (the rule and link columns). Call it after
+/// the rows are projected: a field read rule needs those columns.
+fn strip_rows(condition: &Condition<'_>, rows: &mut [Row]) {
+    for row in rows {
+        condition.columns().strip(row);
+    }
+}
+
 /// The row `id` of `collection` as `authority` sees it, on `conn` (a reader's transaction, or the open
 /// transaction of the writer). `None` when there is no such row, or when the read rule refuses it for the
-/// user. A row is projected for the user (`project_row`).
+/// user. A row is projected for the user (`project_row`), then keeps only the fields of `fields` with `id` and
+/// `_version` (`None`: every field).
+///
+/// # Errors
+///
+/// An unknown collection; an unknown or duplicate name in `fields` (`invalid_request`); or a SQLite failure.
 pub(crate) fn get_on(
     conn: &Connection,
     schema: &Schema,
     authority: &Authority,
     collection: &CollectionName,
     id: &RowId,
+    fields: Option<&[String]>,
 ) -> Result<Option<Row>, QueryError> {
     let definition = definition(schema, collection)?;
     let condition = condition_in(schema, definition, authority, collection, None, CheckedOrder::ID)?;
-    let rows = rows_by_ids(conn, collection, &condition, authority, &[id], |_| Ok(()))?;
+    let condition = with_fields(condition, collection, definition, authority, fields, &[])?;
+    let mut rows = rows_by_ids(conn, collection, &condition, authority, &[id], |_| Ok(()))?;
+    strip_rows(&condition, &mut rows);
     Ok(rows.into_iter().next())
 }
 
@@ -241,15 +291,44 @@ pub(crate) fn find_on(
     order: &[OrderTerm],
     limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
+    let shape = ReadShape::default();
+    find_shaped_on(conn, schema, authority, collection, &FindQuery { filter, order, limit, expand: None, shape: &shape })
+}
+
+/// `find_on` with the related records of `query.expand` (`expanded_on`) and the field list `query.shape.fields`: each row
+/// is projected for `authority` first (a field read rule judges the same row as in a read with no list, ruling R4), then
+/// keeps only the listed fields, `id`, `_version` and `expand`. The root row also selects the forward link fields of
+/// the plan (ruling R6), which it does not return unless they are listed.
+///
+/// # Errors
+///
+/// As `find_on`; an unknown or duplicate name in `query.shape.fields` (`invalid_request`); and the errors of
+/// `expanded_on`.
+pub(crate) fn find_shaped_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    query: &FindQuery<'_>,
+) -> Result<Vec<Row>, QueryError> {
+    let FindQuery { filter, order, limit, expand, shape } = *query;
     let definition = definition(schema, collection)?;
     let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
+    let links = expand.map_or_else(Vec::new, |plan| plan.link_fields(None));
+    let condition = with_fields(condition, collection, definition, authority, shape.fields.as_deref(), &links)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
     let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
         tracing::debug!(collection = %collection, limit = MAX_FIND_ROWS, "a read of server code has too many rows");
         return Err(QueryError::TooManyRows { limit: MAX_FIND_ROWS });
     }
-    Ok(projected(definition, authority, rows))
+    let rows = projected(definition, authority, rows);
+    let mut rows = match expand {
+        Some(plan) => expanded_on(conn, schema, authority, collection, rows, plan)?,
+        None => rows,
+    };
+    strip_rows(&condition, &mut rows);
+    Ok(rows)
 }
 
 /// `find_on` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`, at most
@@ -282,8 +361,39 @@ impl Database {
     ///
     /// An unknown collection, or a SQLite failure.
     pub fn get_record(&self, authority: &Authority, collection: &CollectionName, id: &RowId) -> Result<Option<Row>, QueryError> {
+        self.get_record_shaped(authority, collection, id, None)
+    }
+
+    /// `get_record` with a field list: the row keeps the fields of `fields`, `id` and `_version` (`None`: every field).
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection; an unknown or duplicate name in `fields` (`invalid_request`); or a SQLite failure.
+    pub fn get_record_shaped(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        id: &RowId,
+        fields: Option<&[String]>,
+    ) -> Result<Option<Row>, QueryError> {
         let schema = self.schema();
-        self.with_reader(|conn| get_on(conn, &schema, authority, collection, id))
+        self.with_reader(|conn| get_on(conn, &schema, authority, collection, id, fields))
+    }
+
+    /// `db.find` of server code with its options outside a transaction: `find_shaped_on` on a reader connection, so the
+    /// rows and the related rows come from one read transaction.
+    ///
+    /// # Errors
+    ///
+    /// As `find_shaped_on`.
+    pub fn find_records_shaped(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        query: &FindQuery<'_>,
+    ) -> Result<Vec<Row>, QueryError> {
+        let schema = self.schema();
+        self.with_reader(|conn| find_shaped_on(conn, &schema, authority, collection, query))
     }
 
     /// `db.find` of server code outside a transaction: `find_on` on a reader connection.
@@ -340,11 +450,8 @@ impl Database {
         limit: Option<usize>,
         plan: &ExpandPlan,
     ) -> Result<Vec<Row>, QueryError> {
-        let schema = self.schema();
-        self.with_reader(|conn| {
-            let rows = find_on(conn, &schema, authority, collection, filter, order, limit)?;
-            expanded_on(conn, &schema, authority, collection, rows, plan)
-        })
+        let shape = ReadShape::default();
+        self.find_records_shaped(authority, collection, &FindQuery { filter, order, limit, expand: Some(plan), shape: &shape })
     }
 
     /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
@@ -399,8 +506,8 @@ impl Database {
         // the row with every field. Both are reads, so each error is the read's own `QueryError`.
         self.with_reader(|conn| {
             ids.iter()
-                .map(|(collection, id)| match get_on(conn, &schema, &as_user, collection, id)? {
-                    Some(_) => get_on(conn, &schema, &Authority::Full, collection, id),
+                .map(|(collection, id)| match get_on(conn, &schema, &as_user, collection, id, None)? {
+                    Some(_) => get_on(conn, &schema, &Authority::Full, collection, id, None),
                     None => Ok(None),
                 })
                 .collect()

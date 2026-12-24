@@ -22,13 +22,13 @@ pub enum ReadOptionError {
     UnknownField {
         /// The collection of the read.
         collection: CollectionName,
-        /// The name as the request gave it.
+        /// The name as the request gave it, cut to 64 characters.
         field: String,
     },
     /// A name of `fields` is given more than once.
     #[error("fields: the field \"{field}\" is given more than once")]
     DuplicateField {
-        /// The name given twice.
+        /// The name given twice, cut to 64 characters.
         field: String,
     },
     /// An expand path with a field list is given more than once.
@@ -48,8 +48,33 @@ pub enum ReadOptionError {
     MaxBytesWithExpand,
 }
 
+/// The shape options of a server read (`fields`, the field lists of expand paths, `maxBytes`), as the request gave them.
+/// The data core checks `fields` against the schema (`field_list`), so a bad name is refused, never ignored.
+/// `expand_fields` and `max_bytes` are not read yet (lane g123, Tasks 3 and 7).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadShape {
+    /// The field list of the root rows; `None`: every field.
+    pub fields: Option<Vec<String>>,
+    /// The field list of the last node of each expand path, by path.
+    pub expand_fields: Vec<(String, Vec<String>)>,
+    /// The most stored bytes of the rows of a find.
+    pub max_bytes: Option<u64>,
+}
+
 /// The name of the version column, which a field list may give with no effect (owner answer O5): it is always returned.
 const VERSION: &str = "_version";
+
+/// The most characters of a request's name that an error message repeats.
+const MAX_ECHOED_CHARS: usize = 64;
+
+/// `name` as an error message repeats it: at most [`MAX_ECHOED_CHARS`] characters, with "..." when it is cut, so a long
+/// name of a request cannot make a long message.
+fn echoed(name: &str) -> String {
+    match name.char_indices().nth(MAX_ECHOED_CHARS) {
+        Some((cut, _)) => format!("{}...", &name[..cut]),
+        None => name.to_string(),
+    }
+}
 
 /// A field list that [`field_list`] checked: each name is a key of `Collection::fields`.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,13 +87,12 @@ pub(crate) struct FieldList {
 ///
 /// # Errors
 /// `QueryError::InvalidReadOption` with `UnknownField` or `DuplicateField`.
-#[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
 pub(crate) fn field_list(collection: &CollectionName, definition: &Collection, names: &[String]) -> Result<FieldList, QueryError> {
     let mut seen = BTreeSet::new();
     let mut list = BTreeSet::new();
     for name in names {
         if !seen.insert(name.as_str()) {
-            return Err(QueryError::InvalidReadOption(ReadOptionError::DuplicateField { field: name.clone() }));
+            return Err(QueryError::InvalidReadOption(ReadOptionError::DuplicateField { field: echoed(name) }));
         }
         if name == VERSION {
             continue;
@@ -77,7 +101,7 @@ pub(crate) fn field_list(collection: &CollectionName, definition: &Collection, n
         let Some((key, _)) = definition.fields.get_key_value(name) else {
             return Err(QueryError::InvalidReadOption(ReadOptionError::UnknownField {
                 collection: collection.clone(),
-                field: name.clone(),
+                field: echoed(name),
             }));
         };
         list.insert(key.clone());
@@ -109,7 +133,6 @@ impl<'a> ReadColumns<'a> {
     /// The fields of `list` and `id`, which the row keeps, and the columns that the read needs but does not return: for a
     /// user, each field that the read rule of a listed field reads (ruling R4), so `Collection::project` judges the same
     /// row as in a read with no list; and each field of `links` (ruling R6), the link columns of an expansion.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
     pub(crate) fn of(definition: &'a Collection, list: &FieldList, authority: &Authority, links: &[&str]) -> Self {
         let mut returned: BTreeSet<&'a str> = definition
             .fields
@@ -150,7 +173,6 @@ impl<'a> ReadColumns<'a> {
 
     /// True when a row of the read keeps `key`: a listed field, `id`, `_version` and `expand`; every key for a read with
     /// no list.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 strips the rows of a read with a field list"))]
     pub(crate) fn keeps(&self, key: &str) -> bool {
         match &self.returned {
             None => true,
@@ -159,8 +181,25 @@ impl<'a> ReadColumns<'a> {
     }
 
     /// Removes from `row` each key that the read does not return (the rule and link columns of `of`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 strips the rows of a read with a field list"))]
     pub(crate) fn strip(&self, row: &mut Row) {
-        row.retain(|key, _| self.keeps(key));
+        if self.returned.is_some() {
+            row.retain(|key, _| self.keeps(key));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_echoed_name_is_at_most_64_characters() {
+        assert_eq!(echoed("title"), "title");
+        let exact = "a".repeat(MAX_ECHOED_CHARS);
+        assert_eq!(echoed(&exact), exact);
+        assert_eq!(echoed(&"a".repeat(MAX_ECHOED_CHARS + 1)), format!("{exact}..."));
+        // A cut falls on a character boundary: 64 characters of two bytes each, then "...".
+        let wide = "é".repeat(100);
+        assert_eq!(echoed(&wide), format!("{}...", "é".repeat(MAX_ECHOED_CHARS)));
     }
 }

@@ -121,7 +121,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn dispatch(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         let (conn, schema) = (self.w.conn, self.w.schema);
         match request {
-            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
+            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id, None) {
                 Ok(record) => TxReply::Record(record),
                 Err(error) => self.read_failure(error),
             },
