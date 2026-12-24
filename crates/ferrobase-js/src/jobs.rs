@@ -176,6 +176,10 @@ struct Inner {
     /// The hold of the runner after it got a place, before the check for `after` runs (feature `test-support`).
     #[cfg(feature = "test-support")]
     places: ClaimHold,
+    /// The hold of the runner with its place, after the check for `after` runs and before its claim (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    before_claims: ClaimHold,
 }
 
 /// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
@@ -293,6 +297,8 @@ impl Jobs {
             ends: ClaimHold::default(),
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            before_claims: ClaimHold::default(),
         });
         // The path form: `tracing::Instrument` is in scope and implemented for every type, so `inner.trace.instrument(..)`
         // would be its by-value method on the context, not the method of `TraceContext`.
@@ -415,6 +421,26 @@ impl Jobs {
         self.inner.places.released.send_modify(|count| *count += 1);
     }
 
+    /// Makes the runner stop each time it has its place and passed the check for `after` runs, before its claim, until
+    /// `release_before_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_before_claims_for_tests(&self) {
+        self.inner.before_claims.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` turns stopped at the hold of `hold_before_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_before_claims_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.before_claims.held)
+    }
+
+    /// Ends the hold before the claims: each held turn goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_before_claims_for_tests(&self) {
+        self.inner.before_claims.on.store(false, Ordering::SeqCst);
+        self.inner.before_claims.released.send_modify(|count| *count += 1);
+    }
+
     /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
     /// `release_ends_for_tests`.
     #[cfg(feature = "test-support")]
@@ -535,6 +561,8 @@ async fn run_loop(inner: Arc<Inner>) {
         if inner.after_open().await {
             continue;
         }
+        #[cfg(feature = "test-support")]
+        inner.hold_at(&inner.before_claims).await;
         let mut claim = Claim::new(&inner);
         let claimed = blocking({
             let (database, kind) = (inner.database.clone(), inner.settings.kind);
