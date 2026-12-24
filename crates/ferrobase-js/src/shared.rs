@@ -1834,6 +1834,8 @@ impl Place {
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
             // The package of the request, which the loop knows and the text does not say, must be the package of the read.
             Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
+            // The origin of a mail is the package of the natives that sent it (ruling C14), not a value of the text.
+            Some(SideKind::MailSend) => side.start_mail(request, (&text, bytes), package, context, taken),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }

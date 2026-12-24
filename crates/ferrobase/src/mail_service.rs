@@ -4,20 +4,27 @@
 //!
 //! The mail queue of auth does not retry a mail. That is on purpose for a send that gave `Timeout`: the server may have
 //! taken the mail late, and a second send would deliver it twice.
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use anyhow::{Context as _, anyhow};
 use ferrobase_auth::{
     Auth,
-    mail::{CaptureMailer, Mail, MailError, MailKind, Mailer},
+    mail::{CaptureMailer, CapturedAddress, CapturedAttachment, CapturedRecipients, Mail, MailError, MailKind, Mailer},
 };
 use ferrobase_data::Clock;
-use ferrobase_js::mail::{AppMail, AppMailContent, AppMailFuture, AppMailRefusal, AppMailRequest, AppMailSent};
-use ferrobase_mail::Address;
-use ferrobase_mail::message::{MessageError, OutgoingMail, Sender, build, parse_address, random_id, subject_is_valid};
+use ferrobase_js::mail::{
+    AppMail, AppMailAttachment, AppMailContent, AppMailFuture, AppMailLimits, AppMailRefusal, AppMailRequest, AppMailSent,
+    MailOrigin as AppMailOrigin, MailRecipient,
+};
+use ferrobase_mail::Message;
+use ferrobase_mail::message::{
+    Attachment, MailOrigin, MessageError, OutgoingMail, Recipient, Sender, build, parse_address, random_id, subject_is_valid,
+};
 use ferrobase_mail::smtp::{Credentials, Lane, SendError, SmtpSender};
 use ferrobase_mail::templates::{Rendered, TemplateError, Templates};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::mail_settings::{MailSettings, MailTransport};
@@ -68,13 +75,24 @@ impl Credentials for AuthCredentials {
     }
 }
 
+/// The From of the message that the capture transport builds when `mail.from` is not set (ruling C6). The domain
+/// `.invalid` never resolves, and the message is never sent.
+const CAPTURE_FROM: &str = "noreply@capture.invalid";
+
 /// Where the mails of the service go.
 #[derive(Clone)]
 enum Transport {
     /// The capture file and the last mails in memory.
-    Capture(Arc<CaptureMailer>),
+    Capture(Arc<CaptureParts>),
     /// An SMTP server.
     Smtp(Arc<SmtpParts>),
+}
+
+/// The capture mailer, and the From of the message that it builds for the checks of a mail of server code (ruling
+/// C6): so capture refuses the same mails as SMTP.
+struct CaptureParts {
+    mailer: CaptureMailer,
+    from: Sender,
 }
 
 /// The sender of the SMTP transport and the From of each mail.
@@ -89,7 +107,7 @@ pub struct MailService {
     templates: Arc<Templates>,
     settings: MailSettings,
     clock: Arc<dyn Clock>,
-    /// The sends of server code in the window of `mail.sendsPerMinute`.
+    /// The recipients of the mail of server code in the window of `mail.sendsPerMinute`.
     rate: Mutex<RateWindow>,
 }
 
@@ -119,7 +137,12 @@ impl MailService {
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Arc<MailService>> {
         let transport = match settings.transport {
-            MailTransport::Capture => Transport::Capture(Arc::new(CaptureMailer::new(data).map_err(|error| anyhow!(error.message))?)),
+            MailTransport::Capture => {
+                let mailer = CaptureMailer::new(data).map_err(|error| anyhow!(error.message))?;
+                let from = Sender::new(settings.from.as_deref().unwrap_or(CAPTURE_FROM), settings.reply_to.as_deref())
+                    .map_err(|error| anyhow!("mail.from or mail.replyTo: {error}"))?;
+                Transport::Capture(Arc::new(CaptureParts { mailer, from }))
+            }
             MailTransport::Smtp => {
                 let config = settings.smtp_config(hello)?;
                 let from = settings.from.as_deref().context("the setting mail.from is required when mail.transport is smtp")?;
@@ -173,7 +196,7 @@ impl Mailer for MailService {
     /// Runs on a worker of the mail queue (a thread of its own), so a wait on the sender blocks no async worker.
     fn send(&self, mail: Mail) -> Result<(), MailError> {
         match &self.transport {
-            Transport::Capture(capture) => capture.send(mail),
+            Transport::Capture(capture) => capture.mailer.send(mail),
             Transport::Smtp(parts) => {
                 let SmtpParts { sender, from } = &**parts;
                 let to = parse_address(&mail.to).map_err(failed)?;
@@ -202,12 +225,16 @@ fn invalid(message: &str) -> AppMailRefusal {
     refusal("invalid_request", message)
 }
 
+fn over_limit(message: &str) -> AppMailRefusal {
+    refusal("limit_exceeded", message)
+}
+
 /// The refusal for a message that the builder did not build: the fixed text of the error, no value.
 fn unbuilt(error: MessageError) -> AppMailRefusal {
     match error {
         MessageError::Build => failed_mail("build", error.to_string()),
-        MessageError::Address
-        | MessageError::Name
+        MessageError::Address => refusal("invalid_email", error.to_string()),
+        MessageError::Name
         | MessageError::Subject
         | MessageError::TooLarge
         | MessageError::Attachment
@@ -261,33 +288,90 @@ async fn content_of(templates: &Arc<Templates>, content: AppMailContent) -> Resu
     }
 }
 
-/// Hands the mail to the transport. `to` and `reply_to` passed `parse_address`.
-async fn dispatch(transport: &Transport, to: Address, reply_to: Option<Address>, content: Content) -> Result<AppMailSent, AppMailRefusal> {
+/// The recipients of `list` (the field `field`: `to`, `cc`, `bcc` or `replyTo`), each address checked with
+/// `parse_address`. A bad address is `invalid_email`; the message names the field, never the value.
+fn recipients_of(field: &str, list: Vec<MailRecipient>) -> Result<Vec<Recipient>, AppMailRefusal> {
+    list.into_iter()
+        .map(|recipient| match parse_address(&recipient.email) {
+            Ok(address) => Ok(Recipient { address, name: recipient.name }),
+            Err(_) => Err(refusal("invalid_email", format!("an address of {field} is not one bare address"))),
+        })
+        .collect()
+}
+
+/// The origin of the builder: `package/<name>` of a parsed package name, or `app`.
+fn origin_of(origin: &AppMailOrigin) -> MailOrigin {
+    match origin {
+        AppMailOrigin::App => MailOrigin::App,
+        AppMailOrigin::Package(name) => MailOrigin::Package(name.as_str().to_owned()),
+    }
+}
+
+/// The capture line of a mail of server code (ruling C7): `to` is the first `to` address, `recipients` holds each one,
+/// the headers are the two of server code, and each attachment is its name, type, length and SHA-256, never its bytes.
+/// It runs on a blocking thread: the hash of 25 MiB would block an async worker.
+fn captured(mail: OutgoingMail, origin: String) -> Mail {
+    let address = |recipient: &Recipient| CapturedAddress { email: recipient.address.to_string(), name: recipient.name.clone() };
+    let first = mail.to.first().map_or_default(|recipient| recipient.address.to_string());
+    let attachments = mail
+        .attachments
+        .iter()
+        .map(|attachment| CapturedAttachment {
+            filename: attachment.filename.clone(),
+            content_type: attachment.content_type.clone(),
+            bytes: u64::try_from(attachment.bytes.len()).unwrap_or(u64::MAX),
+            sha256: Sha256::digest(&attachment.bytes).iter().map(|byte| format!("{byte:02x}")).collect(),
+        })
+        .collect();
+    let recipients = CapturedRecipients {
+        to: mail.to.iter().map(address).collect(),
+        cc: mail.cc.iter().map(address).collect(),
+        bcc: mail.bcc.iter().map(address).collect(),
+    };
+    let mut line = Mail::auth(first, MailKind::App, mail.subject, mail.text, mail.html, None);
+    line.reply_to = mail.reply_to.as_ref().map(|recipient| recipient.address.to_string());
+    line.reply_to_name = mail.reply_to.and_then(|recipient| recipient.name);
+    line.recipients = Some(recipients);
+    line.from_name = mail.from_name;
+    line.headers = BTreeMap::from([("Auto-Submitted".to_owned(), "auto-generated".to_owned()), ("X-Ferrobase-Origin".to_owned(), origin)]);
+    line.attachments = attachments;
+    line
+}
+
+/// Builds the message of `outgoing` from `sender` and checks its encoded size against `max_bytes`
+/// (`mail.maxMessageBytes`). It runs on a blocking thread: lettre copies each attachment and writes its base64.
+fn built(sender: &Sender, outgoing: &OutgoingMail, max_bytes: u64) -> Result<Message, AppMailRefusal> {
+    let id = random_id().ok_or_else(|| failed_mail("random", "the system has no random source"))?;
+    let message = build(sender, outgoing, id).map_err(unbuilt)?;
+    // `formatted` is a copy of the whole message: it is dropped here, before the send.
+    let size = u64::try_from(message.formatted().len()).unwrap_or(u64::MAX);
+    if size > max_bytes {
+        return Err(over_limit("the encoded message is larger than mail.maxMessageBytes allows"));
+    }
+    Ok(message)
+}
+
+/// Hands the built mail to the transport: SMTP sends `message`; capture drops it and writes the line of `outgoing`.
+async fn dispatch(
+    transport: Transport,
+    (outgoing, message): (OutgoingMail, Message),
+    origin: String,
+    recipients: u32,
+) -> Result<AppMailSent, AppMailRefusal> {
     match transport {
         Transport::Capture(capture) => {
-            let capture = capture.clone();
-            let mail = Mail {
-                to: to.to_string(),
-                kind: MailKind::App,
-                subject: content.subject,
-                text: content.text,
-                html: content.html,
-                link: None,
-                reply_to: reply_to.map(|address| address.to_string()),
-            };
-            // A write of the capture file blocks, so it runs on a blocking thread.
-            let written = ferrobase_log::spawn_blocking(move || capture.send(mail)).await;
+            drop(message);
+            // The hash of the attachments and the write of the capture file block, so they run on a blocking thread.
+            let written = ferrobase_log::spawn_blocking(move || capture.mailer.send(captured(outgoing, origin))).await;
             match written {
-                Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None }),
+                Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None, recipients }),
                 Ok(Err(_)) | Err(_) => Err(failed_mail("capture", "the mail could not be captured")),
             }
         }
         Transport::Smtp(parts) => {
-            let outgoing = OutgoingMail::single(to, reply_to, content.subject, content.text, content.html);
-            let id = random_id().ok_or_else(|| failed_mail("random", "the system has no random source"))?;
-            let message = build(&parts.from, &outgoing, id).map_err(unbuilt)?;
+            drop(outgoing);
             match parts.sender.send(Lane::App, message).await {
-                Ok(delivered) => Ok(AppMailSent { transport: "smtp", code: Some(delivered.code) }),
+                Ok(delivered) => Ok(AppMailSent { transport: "smtp", code: Some(delivered.code), recipients }),
                 Err(error) => {
                     // The line holds the kind, the code and the SMTP code; never an address, a subject or the text of the server.
                     tracing::warn!(kind = "app", code = error.code(), smtp_code = ?error.smtp_code(), "a mail of server code was not sent");
@@ -298,38 +382,113 @@ async fn dispatch(transport: &Transport, to: Address, reply_to: Option<Address>,
     }
 }
 
-/// One mail of server code, after the rate check. The order: the addresses, the content, the build, the transport.
-async fn deliver(transport: Transport, templates: Arc<Templates>, request: AppMailRequest) -> Result<AppMailSent, AppMailRefusal> {
-    let AppMailRequest { to, reply_to, content } = request;
-    let to = parse_address(&to).map_err(|_| invalid("to is not one bare address"))?;
-    let reply_to = reply_to.as_deref().map(parse_address).transpose().map_err(|_| invalid("replyTo is not one bare address"))?;
-    let content = content_of(&templates, content).await?;
-    let sent = dispatch(&transport, to, reply_to, content).await?;
+/// One mail of server code, after the limits and the rate. The order: the addresses, the content, the build and the
+/// size (on each transport, so capture refuses what SMTP refuses), the transport.
+async fn deliver(
+    transport: Transport,
+    templates: Arc<Templates>,
+    max_message_bytes: u64,
+    request: AppMailRequest,
+    recipients: u32,
+) -> Result<AppMailSent, AppMailRefusal> {
+    let AppMailRequest { origin, to, cc, bcc, reply_to, from_name, content, attachments } = request;
+    let to = recipients_of("to", to)?;
+    let cc = recipients_of("cc", cc)?;
+    let bcc = recipients_of("bcc", bcc)?;
+    let reply_to = recipients_of("replyTo", reply_to.into_iter().collect())?.pop();
+    let origin = origin_of(&origin);
+    let origin_value = origin.header_value().map_err(unbuilt)?;
+    let Content { subject, text, html } = content_of(&templates, content).await?;
+    let attachments = attachments
+        .into_iter()
+        .map(|AppMailAttachment { filename, content_type, bytes }| Attachment { filename, content_type, bytes })
+        .collect();
+    let outgoing = OutgoingMail { to, cc, bcc, reply_to, from_name, subject, text, html, attachments, origin: Some(origin) };
+    let sender = match &transport {
+        Transport::Capture(capture) => capture.from.clone(),
+        Transport::Smtp(parts) => parts.from.clone(),
+    };
+    let checked = ferrobase_log::spawn_blocking(move || built(&sender, &outgoing, max_message_bytes).map(|message| (outgoing, message)))
+        .await
+        .map_err(|_| failed_mail("build", "the message cannot be built"))??;
+    let sent = dispatch(transport, checked, origin_value, recipients).await?;
     tracing::debug!(kind = "app", transport = sent.transport, "a mail of server code was sent");
     Ok(sent)
 }
 
+/// True when one address is in `to`, `cc` and `bcc` more than once, in ASCII lower case (ruling C3).
+fn has_a_twice(request: &AppMailRequest) -> bool {
+    let mut seen = HashSet::new();
+    let mut all = request.to.iter().chain(&request.cc).chain(&request.bcc);
+    all.any(|recipient| !seen.insert(recipient.email.to_ascii_lowercase()))
+}
+
 impl MailService {
-    /// Counts one send of server code in the window; the refusal when the window is full.
-    fn take_send(&self) -> Result<(), AppMailRefusal> {
+    /// The checks of a mail that need no build, in order: a `to`, no address twice (ruling C15: a direct `send` cannot
+    /// skip the checks of the read), the limits of the settings, and no more recipients than one window can hold (ruling
+    /// C2). Gives the number of recipients. A refusal takes no slot of the rate.
+    fn admit(&self, request: &AppMailRequest) -> Result<u32, AppMailRefusal> {
+        let settings = &self.settings;
+        if request.to.is_empty() {
+            return Err(invalid("a mail needs at least one to address"));
+        }
+        if has_a_twice(request) {
+            return Err(invalid("an address is in to, cc and bcc more than once"));
+        }
+        let count = u64::try_from(request.recipients()).unwrap_or(u64::MAX);
+        if count > u64::from(settings.max_recipients) {
+            return Err(over_limit("a mail has more recipients (to, cc and bcc) than mail.maxRecipients allows"));
+        }
+        if u64::try_from(request.attachments.len()).unwrap_or(u64::MAX) > u64::from(settings.max_attachments) {
+            return Err(over_limit("a mail has more attachments than mail.maxAttachments allows"));
+        }
+        if request.attachment_bytes() > settings.max_attachment_bytes {
+            return Err(over_limit("the attachments of a mail have more bytes than mail.maxAttachmentBytes allows"));
+        }
+        if count > u64::from(settings.sends_per_minute) {
+            return Err(over_limit("a mail has more recipients than mail.sendsPerMinute allows in one minute"));
+        }
+        // Under `mail.maxRecipients`, a `u32`: the conversion cannot fail.
+        u32::try_from(count).map_err(|_| over_limit("a mail has more recipients (to, cc and bcc) than mail.maxRecipients allows"))
+    }
+
+    /// Counts the `recipients` of one mail of server code in the window, all of them or none; the refusal when they do
+    /// not fit.
+    fn take_recipients(&self, recipients: u32) -> Result<(), AppMailRefusal> {
         let limit = self.settings.sends_per_minute;
-        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), 1, limit);
+        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), recipients, limit);
         if taken {
             return Ok(());
         }
-        Err(refusal("rate_limited", format!("server code sends at most {limit} mails a minute (mail.sendsPerMinute)")))
+        Err(refusal("rate_limited", format!("server code sends to at most {limit} recipients a minute (mail.sendsPerMinute)")))
     }
 }
 
-/// The mail of server code (ruling 18 to 20): one bare address, a template that is not a template of auth or a given
-/// subject and text, the From of `mail.from`, and the rate of `mail.sendsPerMinute`.
+/// The mail of server code (ruling 18 to 20): bare addresses in to, cc and bcc, a template that is not a template of auth
+/// or a given subject and text, the From of `mail.from` (with an optional name of the call), the limits of the
+/// settings, and one slot of `mail.sendsPerMinute` for each recipient.
 impl AppMail for MailService {
     fn send(&self, request: AppMailRequest) -> AppMailFuture {
-        // The rate is checked before the wait for a connection permit, and a send that fails later still counts.
-        if let Err(refused) = self.take_send() {
-            return Box::pin(std::future::ready(Err(refused)));
+        // The limits and the rate are checked before the build and the wait for a connection permit; a send that fails
+        // later still counts.
+        let admitted = self.admit(&request).and_then(|recipients| self.take_recipients(recipients).map(|()| recipients));
+        let recipients = match admitted {
+            Ok(recipients) => recipients,
+            Err(refused) => return Box::pin(std::future::ready(Err(refused))),
+        };
+        let max_message_bytes = self.settings.max_message_bytes;
+        Box::pin(deliver(self.transport.clone(), self.templates.clone(), max_message_bytes, request, recipients))
+    }
+
+    fn limits(&self) -> AppMailLimits {
+        let settings = &self.settings;
+        AppMailLimits {
+            max_recipients: settings.max_recipients,
+            max_attachments: settings.max_attachments,
+            max_attachment_bytes: settings.max_attachment_bytes,
+            max_message_bytes: settings.max_message_bytes,
+            sends_per_minute: settings.sends_per_minute,
         }
-        Box::pin(deliver(self.transport.clone(), self.templates.clone(), request))
     }
 }
 

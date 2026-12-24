@@ -677,6 +677,22 @@ impl Side {
         self.start_taken(request, text, bytes, context, None);
     }
 
+    /// Starts the side request `mail.send` `request` of the package `package`: the package of the natives that sent it,
+    /// which the loop of the call knows and the text does not say (ruling C14). It is the origin of the mail.
+    pub(crate) fn start_mail(
+        &mut self,
+        request: u64,
+        (text, bytes): (&str, Option<Bytes>),
+        package: &ferrobase_data::PackageName,
+        context: &SideContext,
+        taken: Taken,
+    ) {
+        match crate::mail::prepare(text, bytes, package, context, taken) {
+            Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+            Err(answer) => self.answer_now(request, answer),
+        }
+    }
+
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
     /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. `taken` is the permit that
@@ -708,10 +724,10 @@ impl Side {
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
                 self.files(request, kind, text, bytes, context, taken);
             }
-            Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
-                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
-                Err(answer) => self.answer_now(request, answer),
-            },
+            // The loop of the call serves `mail.send` (`start_mail`): it knows the package of the request (ruling C14).
+            Some(SideKind::MailSend) => {
+                self.answer_now(request, unavailable_here("mail.send is served by the loop of its call".to_string()));
+            }
             Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),

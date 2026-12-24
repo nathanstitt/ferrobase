@@ -201,15 +201,7 @@ async fn a_refusal_is_one_warning_and_mail_failed() {
 
 /// A mail of auth to `to`, as `Auth` makes it.
 fn mail(to: &str) -> Mail {
-    Mail {
-        to: to.to_owned(),
-        kind: MailKind::PasswordChanged,
-        subject: "Hello".to_owned(),
-        text: "Hello".to_owned(),
-        html: None,
-        link: None,
-        reply_to: None,
-    }
+    Mail::auth(to.to_owned(), MailKind::PasswordChanged, "Hello".to_owned(), "Hello".to_owned(), None, None)
 }
 
 /// Sends `mail` through `mailer` on a thread of its own (as a worker of the mail queue does), and waits for the answer

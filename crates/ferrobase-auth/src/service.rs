@@ -1095,9 +1095,7 @@ impl Auth {
         let MailDraft { kind, to, values, link } = draft;
         let rendered = self.templates.render(kind.name(), &values.json(&self.settings.issuer_name));
         match rendered {
-            Ok(rendered) => {
-                Some(Mail { to, kind, subject: rendered.subject, text: rendered.text, html: rendered.html, link, reply_to: None })
-            }
+            Ok(rendered) => Some(Mail::auth(to, kind, rendered.subject, rendered.text, rendered.html, link)),
             Err(error) => {
                 self.report_render_fault(kind, &error);
                 None

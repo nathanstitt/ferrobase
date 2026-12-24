@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
-use ferrobase_js::mail::{AppMail, AppMailContent, AppMailFuture, AppMailRefusal, AppMailRequest, AppMailSent};
+use ferrobase_js::mail::{
+    AppMail, AppMailContent, AppMailFuture, AppMailLimits, AppMailRefusal, AppMailRequest, AppMailSent, MailOrigin, MailRecipient,
+};
 use ferrobase_js::{Pool, PoolError, PoolSettings};
 use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle};
@@ -61,16 +63,25 @@ impl AppMail for RecordingMail {
             return Box::pin(async move {
                 // The sender lives as long as the service, which outlives each call.
                 let _ = gate.wait_for(|open| *open).await;
-                Ok(AppMailSent { transport: "smtp", code: Some(250) })
+                Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 1 })
             });
         }
-        let answer = self
-            .answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
-            .unwrap_or(Ok(AppMailSent { transport: "smtp", code: Some(250) }));
+        let answer = self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or(Ok(AppMailSent {
+            transport: "smtp",
+            code: Some(250),
+            recipients: 1,
+        }));
         Box::pin(async move { answer })
+    }
+
+    fn limits(&self) -> AppMailLimits {
+        AppMailLimits {
+            max_recipients: 50,
+            max_attachments: 10,
+            max_attachment_bytes: 5_242_880,
+            max_message_bytes: 15_728_640,
+            sends_per_minute: 60,
+        }
     }
 }
 
@@ -170,12 +181,22 @@ async fn send_given() {
     assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250 }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
+    // The origin is the package of the natives that sent the request (ruling C14).
     let expected = AppMailRequest {
-        to: "ann@b.example".to_string(),
-        reply_to: Some("r@b.example".to_string()),
+        origin: MailOrigin::Package(PackageName::parse("notes").unwrap()),
+        to: vec![recipient("ann@b.example")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Some(recipient("r@b.example")),
+        from_name: None,
         content: AppMailContent::Given { subject: "Hi".to_string(), text: "Hello".to_string(), html: Some("<p>x</p>".to_string()) },
+        attachments: Vec::new(),
     };
     assert_eq!(recorded[0], expected);
+}
+
+fn recipient(email: &str) -> MailRecipient {
+    MailRecipient { email: email.to_string(), name: None }
 }
 
 /// J2.
@@ -189,7 +210,7 @@ async fn send_a_template() {
     assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250 }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].to, "ann@b.example");
+    assert_eq!(recorded[0].to, vec![recipient("ann@b.example")]);
     assert_eq!(recorded[0].reply_to, None);
     assert_eq!(recorded[0].content, AppMailContent::Template { name: "welcome".to_string(), data: json!({"name": "Ann", "n": [1, 2]}) });
 }
@@ -323,7 +344,7 @@ async fn the_request_has_no_prototype() {
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 2);
     for request in &recorded {
-        assert_eq!(request.to, "ann@b.example");
+        assert_eq!(request.to, vec![recipient("ann@b.example")]);
         assert_eq!(request.reply_to, None);
         assert_eq!(request.content, AppMailContent::Template { name: "welcome".to_string(), data: json!({"list": [1]}) });
     }
