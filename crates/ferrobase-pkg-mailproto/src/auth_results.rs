@@ -55,7 +55,7 @@ use bytes::Bytes;
 use crate::dns::{Dns, DnsError, is_lookup_name};
 use crate::instance::MailInstance;
 use crate::smtp::Envelope;
-use crate::store::parse::ParsedMessage;
+use crate::store::parse::{ParsedMessage, a_label};
 
 /// The most `_domainkey` names of the ARC sets of one message that the bridge looks up (a chain of 50 sets has 51
 /// names). Each later name is a negative answer with the code `Refused` (no lookup): the ARC check is `permerror`,
@@ -1614,12 +1614,6 @@ fn fqdn(name: &str) -> Box<str> {
 fn dns_name(key: &str) -> String {
     let name = key.strip_suffix('.').unwrap_or(key);
     if name.is_ascii() { name.to_string() } else { idna::domain_to_ascii(name).unwrap_or_else(|_| name.to_string()) }
-}
-
-/// The A-label form of a domain, in lower case, with no last dot (the form of the DMARC names of `mail-auth`).
-fn a_label(domain: &str) -> String {
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
-    if domain.is_ascii() { domain.to_ascii_lowercase() } else { idna::domain_to_ascii(domain).unwrap_or_else(|_| domain.to_lowercase()) }
 }
 
 /// The address of the SPF check: `mail-auth` checks an IPv4-mapped IPv6 address as its IPv4 address.

@@ -8,6 +8,7 @@ mod deliver;
 mod dns;
 mod dnsbl;
 mod extract;
+mod filters_builtin;
 mod follow;
 mod http;
 mod instance;

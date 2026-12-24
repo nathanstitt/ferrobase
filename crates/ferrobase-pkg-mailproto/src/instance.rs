@@ -114,6 +114,10 @@ pub struct MailInstance {
     /// The spool bytes of each message whose spool a session of this instance read, in order (feature `test-support`).
     #[cfg(feature = "test-support")]
     smtp_messages: watch::Sender<Vec<Vec<u8>>>,
+    /// The number of filter steps after the built-in filter that the filter chain of this instance started (feature
+    /// `test-support`; [`crate::filters::run_chain`]).
+    #[cfg(feature = "test-support")]
+    filter_steps: watch::Sender<u64>,
 }
 
 /// The count of one end of data that waits for a place (feature `test-support`): its drop ends the count, also when the
@@ -252,7 +256,24 @@ impl MailInstance {
             spool_paths: watch::Sender::new(Vec::new()),
             #[cfg(feature = "test-support")]
             smtp_messages: watch::Sender::new(Vec::new()),
+            #[cfg(feature = "test-support")]
+            filter_steps: watch::Sender::new(0),
         })
+    }
+
+    /// Tells the probe that the filter chain starts a step after the built-in filter (feature `test-support`; else
+    /// nothing).
+    pub(crate) fn note_filter_step(&self) {
+        #[cfg(feature = "test-support")]
+        self.filter_steps.send_modify(|steps| *steps = steps.saturating_add(1));
+    }
+
+    /// The number of filter steps after the built-in filter (ClamAV, rspamd, the registry) that the filter chain of this
+    /// instance started (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn filter_steps(&self) -> watch::Receiver<u64> {
+        self.filter_steps.subscribe()
     }
 
     /// One of the places of the ends of data (ruling 7): at once when one is free, else after a wait. `None` only when

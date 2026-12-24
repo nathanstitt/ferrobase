@@ -114,7 +114,8 @@ pub struct ParsedMessage {
     pub from_name: String,
     /// The address of the first `From` mailbox, lower case.
     pub from_address: String,
-    /// The different domains of the mailboxes of all `From` fields, in order, lower case with no last dot, at most
+    /// The different domains of the mailboxes of all `From` fields, in order, in A-label form (lower case, punycode for
+    /// an IDN) with no last dot, at most
     /// [`MAX_FROM_DOMAINS`]. More than one is the DMARC cause `two_domains` (ruling 28).
     pub from_domains: Vec<String>,
     /// The first `Reply-To` address, lower case.
@@ -311,13 +312,21 @@ fn from_domains(root: MessageRef<'_>) -> Vec<String> {
             let Some((_, domain)) = address.rsplit_once('@') else {
                 continue;
             };
-            let domain = address_key(domain.strip_suffix('.').unwrap_or(domain));
+            // The A-label form, so that the Unicode form and the punycode form of one domain are one domain.
+            let domain = cut_bytes(&a_label(domain), MAX_ID_BYTES);
             if domains.len() < MAX_FROM_DOMAINS && !domains.contains(&domain) {
                 domains.push(domain);
             }
         }
     }
     domains
+}
+
+/// The A-label form of a domain, in lower case, with no last dot (the form of the DMARC names of `mail-auth`). A domain
+/// that IDNA refuses is kept in lower case.
+pub(crate) fn a_label(domain: &str) -> String {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_ascii() { domain.to_ascii_lowercase() } else { idna::domain_to_ascii(domain).unwrap_or_else(|_| domain.to_lowercase()) }
 }
 
 /// The addresses of a list, lower case.
