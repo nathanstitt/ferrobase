@@ -151,7 +151,7 @@ fn session() -> Box<dyn HookSession> {
 }
 
 fn dry_run(db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Vec<Option<Row>>, WriteError> {
-    db.write_dry_run(&alice(), origin(request_id), ops, Some(session()), None, None)
+    db.write_dry_run(&alice(), origin(request_id), ops, Some(session()), None, ferrobase_data::Decided::default())
 }
 
 /// The real write of the same ops by the same user with a session of the same hooks.
@@ -259,7 +259,7 @@ fn the_writer_logs_no_error() {
     let dir = private_tempdir();
     let db = open(dir.path());
 
-    let stale = Some(db.write_generation() + 1);
+    let stale = ferrobase_data::Decided::generation(Some(db.write_generation() + 1));
     let busy = db.write_dry_run(&alice(), origin("d4-busy"), vec![note("n4", "four")], Some(session()), None, stale);
     assert!(matches!(busy, Err(WriteError::Busy)), "{busy:?}");
     assert!(!capture.named(OLD_GENERATION_EVENT).is_empty(), "the capture sees the events of the writer thread");

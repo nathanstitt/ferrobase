@@ -668,6 +668,52 @@ fn a_batch_gives_each_guard_the_row_after_the_earlier_ops() {
     assert_eq!(new["kind"], "group", "the twin made the group");
 }
 
+/// The answers of two sync writes of the card `key` of Ann that come at the same time: W1 sets `first` and is held after
+/// its guards; W2 sets `second` and commits; then W1 goes on. The server holds the first write after its guards that
+/// comes after the arm (`--test-hold-after-guards`).
+fn race(dav: &DavApp, log: &dav_support::ServerLog, stdin: &mut std::process::ChildStdin, key: &str, sets: [Value; 2]) -> [Value; 2] {
+    use std::io::Write as _;
+    let ann = &dav.seeded.ann;
+    let [first, second] = sets;
+    writeln!(stdin).unwrap();
+    log.first_of(&["guards_armed"]);
+    std::thread::scope(|scope| {
+        let w1 = ferrobase_log::spawn_scoped(scope, || dav.sync_write(ann, json!([card_update(key, first)])));
+        log.first_of(&["guards_held"]);
+        let w2 = dav.sync_write(ann, json!([card_update(key, second)]));
+        writeln!(stdin).unwrap();
+        [w1.join().unwrap(), w2]
+    })
+}
+
+/// V12g (plan dav-4, Task 3d; S2): two writes of one card that come at the same time cannot make a bad group. W1 sets
+/// `kind` to `group` on a card whose text has no MEMBER line (it passes its guard) and waits after its guard. W2 sets the
+/// text to one with a MEMBER of no card and no KIND line (no group: it passes) and commits. Before Task 3d, W1 then
+/// committed too, and the card was a group with a bad member. Now the writer refuses W1 with `write_conflict`, its guard
+/// runs again on the new text, and it is refused with `dav_group_member_invalid`. The twin: W2 sets a text whose members
+/// are cards of Ann's book, and W1 is stored after its retry.
+#[test]
+fn two_writes_at_the_same_time_cannot_make_a_bad_group() {
+    let cases = [("bad", "g08-nokind-member-none.vcf"), ("twin", "g09-nokind-members-ann.vcf")];
+    for (case, text) in cases {
+        let (dav, log, mut stdin) = DavApp::start_held_guards();
+        let (ann, book) = (&dav.seeded.ann, &dav.seeded.ann_book);
+        let stored = web_insert(&dav, ann, web_card(book, "v12g-card", "Race Card"));
+        assert!(stored["error"].is_null(), "{case}: {stored}");
+        let [w1, w2] = race(&dav, &log, &mut stdin, "v12g-card", [json!({ "kind": "group" }), json!({ "vcf": vcf_of(text) })]);
+        assert!(w2["error"].is_null(), "{case}: W2 passes its guard: {w2}");
+        let card = card_row(&dav, ann, &test_id("v12g-card")).unwrap_or_else(|| panic!("{case}: no row"));
+        assert_eq!(card["vcf"], vcf_of(text), "{case}: W2 is stored");
+        if case == "bad" {
+            member_refusal(&w1);
+            assert_eq!(card["kind"], "individual", "the bad group is not stored");
+        } else {
+            assert!(w1["error"].is_null(), "the twin is stored after its retry: {w1}");
+            assert_eq!(card["kind"], "group", "the twin changed the kind");
+        }
+    }
+}
+
 /// V12f (plan dav-4, Task 3c, fix round 1, item 2; fail closed): a web write of a card text that does not parse is refused
 /// with the reason of the DAV answer 400 `valid-address-data` (`dav_vcard_invalid`), and nothing is stored: a group text
 /// with a MEMBER of no card and a line after its END (a lenient client reads the first card), a text of two cards, and

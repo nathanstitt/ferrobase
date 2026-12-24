@@ -82,7 +82,16 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
         // A batch with no op whose `also` step writes (`Database::write_checked_also`) is a write too.
         (
             "write_also",
-            code(db.write_checked_also(&Authority::Full, origin(), (Vec::new(), Vec::new()), (None, None), also_write), write_code),
+            code(
+                db.write_checked_also(
+                    &Authority::Full,
+                    origin(),
+                    (Vec::new(), Vec::new()),
+                    (None, ferrobase_data::Decided::default()),
+                    &ferrobase_data::WriteAlso::new(also_write),
+                ),
+                write_code,
+            ),
         ),
         ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())), write_code)),
         ("kv", code(db.kv(kv_set(tag), None), |e| e.code.to_string())),

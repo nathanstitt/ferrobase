@@ -308,6 +308,11 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_hold_job_ends: bool,
+        /// A test setting (feature `test-support`): the first user's write whose guards ran waits after its guards, until a
+        /// line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_after_guards: bool,
         /// A test setting (feature `test-support`): the main thread panics at the stop signal.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -1978,6 +1983,8 @@ async fn run(
             #[cfg(feature = "test-support")]
             test_hold_job_ends,
             #[cfg(feature = "test-support")]
+            test_hold_after_guards,
+            #[cfg(feature = "test-support")]
             test_panic_at_stop,
             #[cfg(feature = "test-support")]
             test_acme_root,
@@ -2052,6 +2059,7 @@ async fn run(
                     held_limits: test_held_limits,
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
+                    hold_after_guards: test_hold_after_guards,
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
                     without_rust: Vec::new(),

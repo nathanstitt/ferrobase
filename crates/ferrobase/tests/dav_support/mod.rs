@@ -215,10 +215,25 @@ impl DavApp {
         (DavApp { app, data, server, seeded, seed_log }, log)
     }
 
+    /// As [`DavApp::start_logged`] with no edit, and the hold after the guards of a write (`--test-hold-after-guards`): a
+    /// first line on the third value arms the hold (the log says `guards_armed`), the next user's write whose guards ran
+    /// waits after them (the log says `guards_held`), and a second line lets it go on.
+    pub fn start_held_guards() -> (DavApp, ServerLog, std::process::ChildStdin) {
+        let (app, data, seed_log) = DavApp::seeded_copy(|_| {});
+        let (mut server, log) = DavApp::serve_logged_with(&app, &data, &[], &["--test-hold-after-guards"]);
+        let stdin = server.child.stdin.take().expect("the stdin of the server is a pipe");
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log, stdin)
+    }
+
     /// A running `serve` on `app` and `data` with the environment `env` and its log in JSON (level `info`).
     fn serve_logged(app: &tempfile::TempDir, data: &tempfile::TempDir, env: &[(&str, &str)]) -> (Server, ServerLog) {
+        DavApp::serve_logged_with(app, data, env, &[])
+    }
+
+    /// As [`DavApp::serve_logged`], with the arguments `args` and a pipe on the standard input of the server.
+    fn serve_logged_with(app: &tempfile::TempDir, data: &tempfile::TempDir, env: &[(&str, &str)], args: &[&str]) -> (Server, ServerLog) {
         let mut serve = serve_command(app.path(), data.path());
-        serve.args(["--log-format", "json"]).env("RUST_LOG", "info");
+        serve.args(["--log-format", "json"]).args(args).env("RUST_LOG", "info").stdin(std::process::Stdio::piped());
         for (name, value) in env {
             serve.env(name, value);
         }

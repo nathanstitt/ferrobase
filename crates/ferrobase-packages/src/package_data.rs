@@ -16,8 +16,8 @@ use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Decided, Expr, Op, OrderTerm, Origin, PackageAccess,
+    PackageName, QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError, with_guard_retries,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -135,6 +135,10 @@ pub enum DataError {
     /// The row changed after the caller read it.
     #[error("the row changed after it was read")]
     Stale,
+    /// A row that a guard read changed before the writer reached the write, in each of the attempts of the write
+    /// (`write_conflict`): nothing was written, and the caller can send the write again.
+    #[error("a row that a guard read changed before the write")]
+    WriteConflict,
     /// The server is busy (no pool, no free runtime, or a stopped read); the caller can try again.
     #[error("the server is busy")]
     Busy,
@@ -178,6 +182,7 @@ impl DataError {
             DataError::Conflict => "conflict",
             DataError::Validation { .. } => "invalid_row",
             DataError::Stale => "stale",
+            DataError::WriteConflict => "write_conflict",
             DataError::Busy => "server_busy",
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
@@ -201,6 +206,7 @@ fn write_error(error: WriteError) -> DataError {
             DataError::Validation { field: error.field().map(str::to_string), message: error.to_string() }
         }
         "stale" => DataError::Stale,
+        "write_conflict" => DataError::WriteConflict,
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
@@ -375,8 +381,20 @@ struct Ready {
     ops: Vec<Op>,
     expect: Vec<Option<i64>>,
     session: Option<Box<dyn ferrobase_data::HookSession>>,
-    decided: Option<u64>,
+    decided: Decided,
     origin: Origin,
+}
+
+/// The error of one attempt of a write: a refusal before the writer, or the writer's error (a `write_conflict` of it
+/// runs the attempt again).
+enum Attempt {
+    Data(DataError),
+    Write(WriteError),
+}
+
+/// True for the error of an attempt that the writer refused because a row that the guards read changed.
+fn is_conflict(attempt: &Attempt) -> bool {
+    matches!(attempt, Attempt::Write(WriteError::WriteConflict { .. }))
 }
 
 /// The act-as-user handle (spec 8.2; ruling 2): [`crate::rust_package::PackageContext::as_user`] gives one with the rules
@@ -467,7 +485,6 @@ impl PackageData {
         ops: Vec<DataOp>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Result<T, R>, WriteError> + Send + 'static,
     ) -> Result<Result<(Vec<Row>, T), R>, DataError> {
-        let ready = self.ready(ops)?;
         // A refusal of `also` must roll the ops back, so it is an error on the writer; the reason comes out on this
         // channel, which only that path writes.
         let (refused_tx, refused_rx) = std::sync::mpsc::channel();
@@ -478,13 +495,20 @@ impl PackageData {
                 Err(WriteError::ServerError("the also step of the write refused it".into()))
             }
         });
-        let answer = self.database().write_checked_also(
-            &self.authority,
-            ready.origin,
-            (ready.ops, ready.expect),
-            (ready.session, ready.decided),
-            job,
-        );
+        // One step for all attempts: the writer takes it out only after the check of the guarded rows, so an attempt
+        // that gets `write_conflict` leaves it for the next one, and it runs at most one time.
+        let job = ferrobase_data::WriteAlso::new(job);
+        let answer = with_guard_retries(is_conflict, |_| {
+            let ready = self.ready(ops.clone()).map_err(Attempt::Data)?;
+            self.database()
+                .write_checked_also(&self.authority, ready.origin, (ready.ops, ready.expect), (ready.session, ready.decided), &job)
+                .map_err(Attempt::Write)
+        });
+        let answer = match answer {
+            Ok(answer) => Ok(answer),
+            Err(Attempt::Data(error)) => return Err(error),
+            Err(Attempt::Write(error)) => Err(error),
+        };
         match answer {
             Ok((written, value)) => Ok(Ok((written.records, value))),
             // The refusal of the scope is the first refusal: the reason of the step comes after it.
@@ -582,14 +606,20 @@ impl PackageData {
         self.write(vec![op])?.into_iter().next().ok_or_else(|| DataError::Storage("the write gave no stored row".to_string()))
     }
 
-    /// The path of a client write (ruling 4).
+    /// The path of a client write (ruling 4). A `write_conflict` of the writer (a row that the guards read changed) runs
+    /// the guards and the write again, at most `GUARD_ATTEMPTS` attempts in all (plan dav-4, Task 3d).
     fn write(&self, data_ops: Vec<DataOp>) -> Result<Vec<Row>, DataError> {
-        let ready = self.ready(data_ops)?;
-        let written = self
-            .database()
-            .write_checked(&self.authority, ready.origin, ready.ops, ready.expect, ready.session, ready.decided)
-            .map_err(write_error)?;
-        Ok(written.records)
+        let written = with_guard_retries(is_conflict, |_| {
+            let ready = self.ready(data_ops.clone()).map_err(Attempt::Data)?;
+            self.database()
+                .write_checked(&self.authority, ready.origin, ready.ops, ready.expect, ready.session, ready.decided)
+                .map_err(Attempt::Write)
+        });
+        match written {
+            Ok(written) => Ok(written.records),
+            Err(Attempt::Data(error)) => Err(error),
+            Err(Attempt::Write(error)) => Err(write_error(error)),
+        }
     }
 
     /// The parts of a client write before the writer gets it: the address check of each op, the session of the current
@@ -618,10 +648,11 @@ impl PackageData {
         // The code of this write is read one time, as the hub does (fact D7): its session and its guards are of one
         // generation, and the writer refuses the write (`server_busy`) when another generation is live when it runs.
         let pinned = current.pinned();
-        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        let (code, generation): (&dyn ServerCode, Option<u64>) = match &pinned {
             Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
             None => (current.as_ref(), None),
         };
+        let mut decided = Decided::generation(generation);
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let request_id = format!("{}:{number}", self.reach.package);
@@ -635,11 +666,14 @@ impl PackageData {
         {
             // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
             // oracle), and `None` for an insert.
-            let old = self.database().guard_olds(user, &ops).map_err(query_error)?;
+            let read = self.database().guard_read(user, &ops, session.as_deref()).map_err(query_error)?;
             if let Some(held) = session.as_mut() {
-                code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
+                code.guard(held.as_mut(), user, &origin, &ops, &read.olds).map_err(write_error)?;
             }
-            guards.check_batch(user, &origin, &ops, &old).map_err(write_error)?;
+            guards.check_batch(user, &origin, &ops, &read.olds).map_err(write_error)?;
+            // The writer checks that the rows that the guards read did not change (plan dav-4, Task 3d).
+            decided.read = read.read;
+            self.database().guards_passed();
         }
         Ok(Ready { ops, expect, session, decided, origin })
     }

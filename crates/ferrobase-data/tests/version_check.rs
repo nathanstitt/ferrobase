@@ -81,7 +81,7 @@ fn delete(name: &str) -> Op {
 }
 
 fn checked(db: &Database, authority: &Authority, ops: Vec<Op>, expect: Vec<Option<i64>>) -> Result<u64, ferrobase_data::WriteError> {
-    db.write_checked(authority, origin(), ops, expect, None, None).map(|written| written.seq)
+    db.write_checked(authority, origin(), ops, expect, None, ferrobase_data::Decided::default()).map(|written| written.seq)
 }
 
 /// The stored row of `name`, as alice sees it.
@@ -192,4 +192,78 @@ fn no_list_is_no_check() {
     db.write(&alice(), vec![update("n1", "second")]).unwrap();
     checked(&db, &Authority::User(alice()), vec![update("n1", "third")], Vec::new()).unwrap();
     assert_eq!(stored(&db, "n1").unwrap()["title"], text("third"));
+}
+
+/// The decision of guards that read the rows `read` (name and `_version`; `None`: no row).
+fn decided(read: &[(&str, Option<i64>)]) -> ferrobase_data::Decided {
+    let read = read.iter().map(|(name, version)| ferrobase_data::GuardedVersion { collection: notes(), id: id(name), version: *version });
+    ferrobase_data::Decided { generation: None, read: read.collect() }
+}
+
+/// A write of alice whose guards read `read`.
+fn guarded(db: &Database, ops: Vec<Op>, read: &[(&str, Option<i64>)]) -> Result<u64, ferrobase_data::WriteError> {
+    db.write_checked(&Authority::User(alice()), origin(), ops, Vec::new(), None, decided(read)).map(|written| written.seq)
+}
+
+/// Plan dav-4, Task 3d: the writer checks the rows that the guards of a write read before its first op. A row whose
+/// version moved, a row that was made after the read, and a row that was deleted after the read each give
+/// `write_conflict`, and no op of the batch runs (an insert before the changed row is not stored). The twin: with the
+/// versions of the rows now, the write commits.
+#[test]
+fn a_guarded_row_that_changed_is_a_write_conflict_before_the_first_op() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = seeded(dir.path());
+    let conflict = |name: &str| Err(ferrobase_data::WriteError::WriteConflict { collection: notes(), id: id(name) });
+    let ops = || vec![insert("n2", &alice(), "new"), update("n1", "changed")];
+    assert_eq!(guarded(&db, ops(), &[("n1", Some(0))]), conflict("n1"), "a version that moved");
+    assert_eq!(guarded(&db, ops(), &[("n1", None)]), conflict("n1"), "a row made after the read");
+    db.write_as(&Authority::Full, vec![insert("n3", &alice(), "gone")]).unwrap();
+    db.write_as(&Authority::Full, vec![delete("n3")]).unwrap();
+    assert_eq!(guarded(&db, ops(), &[("n1", Some(1)), ("n3", Some(1))]), conflict("n3"), "a row deleted after the read");
+    assert!(stored(&db, "n2").is_none(), "no op of a refused batch ran");
+    assert_eq!(stored(&db, "n1").unwrap()["title"], text("first"));
+
+    guarded(&db, ops(), &[("n1", Some(1)), ("n3", None)]).unwrap();
+    assert_eq!(stored(&db, "n1").unwrap()["title"], text("changed"), "the twin commits");
+    assert!(stored(&db, "n2").is_some());
+}
+
+/// S1 (no existence oracle): the guards of alice read bob's row as no row (`None`), and the writer compares the row as
+/// alice reads it. A change of the row while it stays hidden is no conflict: the write gets `not_found`, as a write of a
+/// missing row does. The twin: when the row becomes readable to alice (its owner changes), the write is `write_conflict`.
+#[test]
+fn a_hidden_row_conflicts_only_when_it_becomes_readable() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = seeded(dir.path());
+    db.write_as(&Authority::Full, vec![insert("b1", &bob(), "bob's")]).unwrap();
+    db.write_as(&Authority::Full, vec![update("b1", "bob's again")]).unwrap();
+    let hidden = guarded(&db, vec![update("b1", "mine")], &[("b1", None)]);
+    assert_eq!(hidden.map_err(|error| error.code()), Err("not_found"), "a hidden row that changed is no conflict");
+
+    let set = row(&[("owner", text(alice().id.as_str()))]);
+    db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: id("b1"), set }]).unwrap();
+    let readable = guarded(&db, vec![update("b1", "mine")], &[("b1", None)]);
+    assert_eq!(readable, Err(ferrobase_data::WriteError::WriteConflict { collection: notes(), id: id("b1") }));
+}
+
+/// A write key that holds an answer gives it before the check of the guarded rows: a twin that committed gets its
+/// stored number, also when its guarded row changed since (by its own commit). A `write_conflict` is not stored with the
+/// key: the same write with the same key commits when it is sent again with the versions of now.
+#[test]
+fn a_key_replay_comes_before_the_check_and_a_conflict_is_not_stored() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = seeded(dir.path());
+    let keyed = |key: &str, title: &str, read: &[(&str, Option<i64>)]| {
+        let key = ferrobase_data::WriteKey::parse(key).unwrap();
+        let ops = vec![update("n1", title)];
+        db.write_keyed_marked_stamped(&Authority::User(alice()), origin(), Some(&key), ops, None, None, decided(read))
+            .map(|written| written.seq)
+    };
+    let first = keyed("guarded-key-00001", "keyed", &[("n1", Some(1))]).unwrap();
+    assert_eq!(keyed("guarded-key-00001", "keyed", &[("n1", Some(1))]), Ok(first), "the replay gets the stored number");
+
+    let conflict = keyed("guarded-key-00002", "second", &[("n1", Some(1))]);
+    assert_eq!(conflict.map_err(|error| error.code()), Err("write_conflict"), "the version moved to 2");
+    let again = keyed("guarded-key-00002", "second", &[("n1", Some(2))]);
+    assert!(again.as_ref().is_ok_and(|seq| *seq > first), "the key stored no answer: {again:?}");
 }

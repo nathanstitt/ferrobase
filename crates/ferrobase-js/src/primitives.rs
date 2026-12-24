@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
-    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece, QueryError, ReadOptions, Row,
-    RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue, WriteClaim, WriteKey, Written,
-    condition_from_str,
+    AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, Decided, ExpandPlan, GUARD_ATTEMPTS, HookSession,
+    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece,
+    QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue,
+    WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -1896,13 +1896,30 @@ async fn write(
 ) -> Result<Written, DbError> {
     let read = (database.clone(), claim.clone());
     let ready = blocking(move || before_session(&read.0, target, &read.1)).await?;
-    let session =
-        if ready.replayed { None } else { pool.server_session(SessionFor::Write(&ready.ops), ends).await.map_err(|_| busy("write"))? };
-    blocking(move || with_session(&pool, &database, ready, session, ends, &claim)).await
+    // A row that the guards read can change before the writer reaches the write: the writer refuses it with
+    // `write_conflict`, and the attempt runs again with a new session and the guards on the new state, at most
+    // `GUARD_ATTEMPTS` attempts in all (plan dav-4, Task 3d). All attempts share the end and the claim of the call.
+    let mut attempt = 1;
+    loop {
+        let session = if ready.replayed {
+            None
+        } else {
+            pool.server_session(SessionFor::Write(&ready.ops), ends).await.map_err(|_| busy("write"))?
+        };
+        let (pool, database, claim, ready) = (pool.clone(), database.clone(), claim.clone(), ready.clone());
+        match blocking(move || with_session(&pool, &database, ready, session, ends, &claim)).await {
+            Err(error) if error.code == "write_conflict" && attempt < GUARD_ATTEMPTS => {
+                tracing::debug!(event = "write_conflict", attempt, "a row that a guard read changed; the guards run again");
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// A record write after the reads of `before_session`: its ops (some creates of a run again can be updates now), its
 /// key (`None` after a divergence), and whether the key is stored (a replay takes no session).
+#[derive(Clone)]
 struct Ready {
     authority: Authority,
     origin: Origin,
@@ -1958,16 +1975,20 @@ fn with_session(
     // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c). A replayed key runs no
     // guard: it gives its stored answer.
     let guards = database.write_guards();
+    let mut decided = Decided::default();
     if let Authority::User(user) = authority
         && !replayed
         && (session.is_some() || guards.covers(&ops))
     {
-        let old = database.guard_olds(user, &ops).map_err(|cause| DbError::from(&cause))?;
+        let read = database
+            .guard_read(user, &ops, session.as_ref().map(|lease| lease as &dyn HookSession))
+            .map_err(|cause| DbError::from(&cause))?;
+        let old = &read.olds;
         let checked = match session.as_mut() {
-            Some(lease) => pool.guard_until(lease, user, &origin, &ops, &old, ends),
+            Some(lease) => pool.guard_until(lease, user, &origin, &ops, old, ends),
             None => Ok(()),
         };
-        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, &origin, &ops, &old)) {
+        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, &origin, &ops, old)) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),
@@ -1975,6 +1996,9 @@ fn with_session(
             };
             return Err(DbError::from(&answer));
         }
+        // The writer checks that the rows that the guards read did not change (plan dav-4, Task 3d).
+        decided.read = read.read;
+        database.guards_passed();
     }
     if claim.is_gone() {
         // The session ends here, with this function.
@@ -1982,8 +2006,8 @@ fn with_session(
     }
     let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
     let written = match &key {
-        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, claim.clone()),
-        None => database.write_unless_gone(authority, origin, ops, session, claim.clone()),
+        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, (claim.clone(), decided)),
+        None => database.write_unless_gone(authority, origin, ops, session, (claim.clone(), decided)),
     };
     written.map_err(|cause| DbError::from(&cause))
 }

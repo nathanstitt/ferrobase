@@ -40,8 +40,8 @@ impl CardGuard {
 }
 
 impl RustGuard for CardGuard {
-    /// A create or an update of the card collection of an entry. A delete has no member to check. With no pool (the
-    /// package stops), the entries of the last build decide, so the write is still covered and its check fails closed.
+    /// A create or an update of the card collection of an entry. A delete has no member to check. With no pool (for
+    /// example when the server stops), the entries of the last build decide, so the write is still covered and its check fails closed.
     fn covers(&self, collection: &str, operation: Operation) -> bool {
         operation != Operation::Delete
             && self.books.current_or_last(&self.cx).is_some_and(|books| books.iter().any(|book| book.objects.collection == collection))
@@ -63,11 +63,15 @@ impl RustGuard for CardGuard {
 /// The member check of one write of a card of `entry` (ruling 11), as the user of `data`.
 ///
 /// An update that sets none of the columns that decide the members (the text, the `kind` column, the book and the soft
-/// delete) is not checked: it does not change the group. An update of such a column with no stored row (a row that the
-/// batch makes, or that the user cannot read) is refused: the guard cannot see the text or the book of the row (fail
-/// closed; a hidden row and a missing row get the same answer). A soft-deleted card is no live card and is not checked.
-/// `input.old` is the row after the earlier ops of the batch on the same row (`Database::guard_olds`), so two ops of one
-/// batch cannot each pass with half of a bad group.
+/// delete) is not checked: it does not change the group. An update of such a column with no `old` row (a row that the
+/// user cannot read, a missing row, or a row that an earlier op of the batch deleted) is refused: the guard cannot see
+/// the text or the book of the row (fail closed; a hidden row and a missing row get the same answer). A soft-deleted
+/// card is no live card and is not checked.
+///
+/// `input.old` is the row after the earlier ops of the batch on the same row (`Database::guard_read`): for a row that
+/// the batch makes, the values that its insert sent. So two ops of one batch cannot each pass with half of a bad group
+/// when their sent values make it; a value that a default or a `before` hook gives is not in `old`. Two writes that come
+/// at the same time are checked by the writer (`write_conflict`, then the guard runs again on the new row).
 ///
 /// A text that does not parse is refused ([`VCARD_INVALID`], fail closed: a lenient client can read members from it)
 /// when the write sets the text, or when the row is a group by its `kind` column. A write that sets only the book, or

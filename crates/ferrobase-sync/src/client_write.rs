@@ -1,6 +1,8 @@
 //! The write of a client batch under its write key, with the server code, and the error body of a failed write. The
 //! socket's `write` message and the HTTP API both call it, so that a write has the same rules on each path.
-use ferrobase_data::{Authority, CommitMark, Database, Op, Origin, QueryError, Row, ServerCode, User, WriteError, WriteKey, Written};
+use ferrobase_data::{
+    Authority, CommitMark, Database, Decided, Op, Origin, QueryError, Row, ServerCode, User, WriteError, WriteKey, Written,
+};
 
 use crate::protocol::ErrorBody;
 
@@ -33,6 +35,11 @@ pub enum ClientWritten {
 /// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored. A
 /// refusal that is not stored is the answer only when the key still holds no answer (`Database::store_refusal_for`).
 ///
+/// When a row that the guards read changed before the writer reached the write, the writer refuses it with
+/// `write_conflict` before its first op and does not store it. The session, the guards and the write then run again on
+/// the new state, at most [`ferrobase_data::GUARD_ATTEMPTS`] attempts in all, each with the server code read again; after
+/// the last one the answer is `write_conflict`.
+///
 /// `mark` is the mark of a connection of an impersonation session (1c spec section 21): the commit writes it, so it
 /// marks the writes of the batch's hooks too.
 ///
@@ -63,35 +70,55 @@ pub fn write_batch(
     {
         return answer.map(ClientWritten::Committed);
     }
-    // The server code of this write is read one time: its session and its guards are of one generation, and the writer
-    // refuses the write when an operation installed another generation before the write reaches it (I1 of the review of
-    // Task 12 of plan 4c).
+    // The one place that makes the origin of a client batch: its hooks see the origin `client`.
+    let origin = Origin::client(request_id, user.clone());
+    // A row that the guards read can change before the writer reaches the write: the writer then refuses it with
+    // `write_conflict`, which is not stored, and the guards run again on the new state (plan dav-4, Task 3d).
+    ferrobase_data::with_guard_retries(
+        |error| matches!(error, WriteError::WriteConflict { .. }),
+        |_| attempt(database, code, (user, mark.clone()), (key, &origin), ops.clone()),
+    )
+}
+
+/// One attempt of [`write_batch`] after the stored answer: the session, the guards and the write.
+fn attempt(
+    database: &Database,
+    code: &dyn ServerCode,
+    (user, mark): (&User, Option<CommitMark>),
+    (key, origin): (Option<&WriteKey>, &Origin),
+    ops: Vec<Op>,
+) -> Result<ClientWritten, WriteError> {
+    // The server code of this attempt is read one time: its session and its guards are of one generation, and the
+    // writer refuses the write when an operation installed another generation before the write reaches it (I1 of the
+    // review of Task 12 of plan 4c).
     let pinned = code.pinned();
-    let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+    let (code, generation): (&dyn ServerCode, Option<u64>) = match &pinned {
         Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
         None => (code, None),
     };
+    let mut decided = Decided::generation(generation);
     // A twin of the write can commit the key while this one waits for a write runtime.
     let Ok(mut session) = code.session(&ops) else {
         return refused(database, (user, key), &ops, WriteError::Busy);
     };
-    // The one place that makes the origin of a client batch: its hooks see the origin `client`.
-    let origin = Origin::client(request_id, user.clone());
     // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c), before the transaction.
     let guards = database.write_guards();
     if session.is_some() || guards.covers(&ops) {
         // An insert has no `old` record; an update or a delete gets the row after the earlier ops of the batch on it
         // (`None` for a row that the user cannot read, or that an earlier op deleted).
-        let old = database.guard_olds(user, &ops).map_err(read_failure)?;
+        let read = database.guard_read(user, &ops, session.as_deref()).map_err(read_failure)?;
         let checked = match session.as_mut() {
-            Some(held) => code.guard(held.as_mut(), user, &origin, &ops, &old),
+            Some(held) => code.guard(held.as_mut(), user, origin, &ops, &read.olds),
             None => Ok(()),
         };
-        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, &origin, &ops, &old)) {
+        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, origin, &ops, &read.olds)) {
             drop(session);
             return refused(database, (user, key), &ops, refusal);
         }
+        decided.read = read.read;
+        database.guards_passed();
     }
+    let origin = origin.clone();
     match key {
         Some(key) => database
             .write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)

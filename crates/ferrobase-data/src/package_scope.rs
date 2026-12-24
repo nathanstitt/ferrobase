@@ -291,28 +291,47 @@ impl PackageDb {
         ops: Vec<Op>,
         (code, claim): (&dyn ServerCode, Arc<WriteClaim>),
     ) -> Result<Written, WriteError> {
+        // Each attempt takes the server code, the session and the guards again: after a `write_conflict` the guards run
+        // on the new state (plan dav-4, Task 3d).
+        crate::with_guard_retries(
+            |error| matches!(error, WriteError::WriteConflict { .. }),
+            |_| self.write_for_user_once(user, (origin.clone(), mark.clone()), ops.clone(), (code, claim.clone())),
+        )
+    }
+
+    /// One attempt of [`PackageDb::write_for_user`].
+    fn write_for_user_once(
+        &self,
+        user: &User,
+        (origin, mark): (Origin, Option<CommitMark>),
+        ops: Vec<Op>,
+        (code, claim): (&dyn ServerCode, Arc<WriteClaim>),
+    ) -> Result<Written, WriteError> {
         if claim.is_gone() {
             return Err(WriteError::ServerError("the call ended before its write ran".into()));
         }
         // The session and the guards are of one generation of the server code, which the writer checks (`pinned`).
         let pinned = code.pinned();
-        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        let (code, generation): (&dyn ServerCode, Option<u64>) = match &pinned {
             Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
             None => (code, None),
         };
+        let mut decided = crate::Decided::generation(generation);
         let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
         // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c).
         let guards = self.database.write_guards();
         if session.is_some() || guards.covers(&ops) {
             // An insert has no `old` record; a row that the user cannot read is `None` too.
-            let old = self.database.guard_olds(user, &ops).map_err(|error| match error {
+            let read = self.database.guard_read(user, &ops, session.as_deref()).map_err(|error| match error {
                 QueryError::Stopped => WriteError::Busy,
                 other => WriteError::Storage(other.to_string()),
             })?;
             if let Some(held) = session.as_mut() {
-                code.guard(held.as_mut(), user, &origin, &ops, &old)?;
+                code.guard(held.as_mut(), user, &origin, &ops, &read.olds)?;
             }
-            guards.check_batch(user, &origin, &ops, &old)?;
+            guards.check_batch(user, &origin, &ops, &read.olds)?;
+            decided.read = read.read;
+            self.database.guards_passed();
         }
         self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }

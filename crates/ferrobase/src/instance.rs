@@ -278,7 +278,8 @@ impl Instance {
         let tls_settings = settings.tls.clone();
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
-        let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
+        let (kill_writer, hold_job_ends, hold_after_guards) =
+            (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.hold_after_guards);
         let (supervisor, shard_convert) = match &embedding {
             Embedding::Standalone { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
@@ -370,6 +371,31 @@ impl Instance {
         // (`Instance::kill_writer_for_tests`, `Instance::jobs_for_tests`).
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (kill_writer && port.is_some(), hold_job_ends && port.is_some());
+        #[cfg(feature = "test-support")]
+        if hold_after_guards && port.is_some() {
+            // The first line arms the hold (the writes of the setup of a test run before it), the second one lets the
+            // held write go on. A database that has gone ends the seam.
+            let held = Arc::downgrade(&database);
+            ferrobase_log::spawn(async move {
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut line = String::new();
+                let _ = tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await;
+                let Some(ferrobase_data::GuardHold { reached, release }) =
+                    held.upgrade().map(|database| database.hold_after_guards_for_tests(1))
+                else {
+                    return;
+                };
+                tracing::info!(event = "guards_armed", "the next write after its guards waits (--test-hold-after-guards)");
+                ferrobase_log::spawn_blocking(move || {
+                    if reached.recv().is_ok() {
+                        tracing::info!(event = "guards_held", "a write waits after its guards (--test-hold-after-guards)");
+                    }
+                });
+                line.clear();
+                let _ = tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await;
+                let _ = release.send(());
+            });
+        }
         #[cfg(feature = "test-support")]
         if kill_writer {
             let killed = database.clone();

@@ -101,11 +101,12 @@ pub(crate) fn not_found() -> DavError {
     DavError::Status { status: 404, precondition: None, code: "not_found" }
 }
 
-/// The refusal of a read of a data handle: 503 for a stopped read or a write in read-only mode (the fallback of
-/// `write_refusal`), else 500.
+/// The refusal of a read of a data handle: 503 for a stopped read, a write whose guarded rows changed in each attempt
+/// (`write_conflict`: a DAV client sends a 503 again) or a write in read-only mode (the fallback of `write_refusal`),
+/// else 500.
 pub(crate) fn read_error(error: &DataError) -> DavError {
     match error {
-        DataError::Busy => return DavError::Busy { retry_after: 1 },
+        DataError::Busy | DataError::WriteConflict => return DavError::Busy { retry_after: 1 },
         DataError::ReadOnly => return DavError::ReadOnly,
         _ => {}
     }
