@@ -338,7 +338,7 @@ The commit of a write stores one run for each `after` hook of each changed recor
 - Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load (`after_hook_duplicate`). The load finds a duplicate by its fingerprint. Thus two inline functions with the same source text in one module are also refused. The same text in two modules is not a duplicate. The fingerprint of an inline function holds the path of its module, so a move of the file ends the waiting runs of its hooks as gone (`after_hook_gone`).
 - An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import. The import can be of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops (`after_hook_function`).
 - Call `hooks.after(...)` on the `hooks` import of `ferrobase:server`. A call of another form (for example `const { after } = hooks`) has no fingerprint, and the load stops (`after_hook_fingerprint`).
-- The fingerprint of an npm import is its version. An update of the npm package ends the waiting runs of its hooks as gone (`after_hook_gone`).
+- The fingerprint of an npm import is the import source, the export name and the version. An update of the npm package ends the waiting runs of its hooks as gone (`after_hook_gone`).
 
 ### The DAV package: `dav.files`, `dav.calendars` and `dav.hooks`
 
