@@ -158,6 +158,8 @@ server.listen(0, '127.0.0.1', () => {
         env: { ...process.env, SECOND_CLIENT_PASSWORD: 'pw' },
         stdio: ['ignore', 'pipe', 'inherit'],
     })
+    // FAKE_CHILD_PID=<file>: the client's pid, known at once after the spawn (it does not wait for the client's start).
+    if (process.env.FAKE_CHILD_PID) writeFileSync(process.env.FAKE_CHILD_PID, String(child.pid))
     let stdout = ''
     child.stdout.on('data', (chunk) => {
         stdout += chunk
@@ -193,15 +195,17 @@ client_end() {
         "$WORK/fake.out" 2> /dev/null
 }
 
-# standin.mjs <ws url> ...: a client that writes its pid to $STANDIN_PID, then by $STANDIN_MODE: `hang` never connects
-# and never ends; each other mode opens the socket and sends one raw frame (mask 0), then keeps the socket open.
+# standin.mjs <ws url> ...: a client that by $STANDIN_MODE: `slow` blocks in its start-up (the fifo $STANDIN_FIFO, which
+# no one opens to write); `hang` never connects and never ends; each other mode opens the socket and sends one raw frame
+# (mask 0), then keeps the socket open.
 cat > "$WORK/standin.mjs" << 'EOF'
 import { randomBytes } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { request } from 'node:http'
 
-writeFileSync(process.env.STANDIN_PID, String(process.pid))
 const mode = process.env.STANDIN_MODE
+// `slow`: a stand-in that never gets past its start-up; the open of a fifo with no writer blocks it.
+if (mode === 'slow') readFileSync(process.env.STANDIN_FIFO)
 const frames = {
     binary: [0x82, 0x82, 0, 0, 0, 0, 0x7b, 0x7d],
     nofin: [0x01, 0x82, 0, 0, 0, 0, 0x7b, 0x7d],
@@ -226,21 +230,25 @@ if (mode === 'hang') {
 }
 EOF
 
-# run_standin <name> <mode> <expected exit> <expected stderr text>: runs fake-server.mjs with standin.mjs as the client
-# and a HANG_GUARD of 2 seconds; then no stand-in process may be left (its pid, `kill -0`).
+# run_standin <name> <mode> <guard> <expected exit> <expected stderr text>: runs fake-server.mjs with standin.mjs as the
+# client and HANG_GUARD=<guard>; then no stand-in process may be left (its pid from fake-server, `kill -0`). Only the
+# modes that test the guard give a short one; the others end by themselves.
 run_standin() {
     local dir="$WORK/standin-$2" status pid
     mkdir -p "$dir"
-    STANDIN_PID="$dir/pid" STANDIN_MODE="$2" HANG_GUARD=2 "$REAL_NODE" "$WORK/fake-server.mjs" "$WORK/standin.mjs" \
-        "$dir/out" 2> "$dir/err"
+    STANDIN_FIFO="$WORK/never.fifo" STANDIN_MODE="$2" FAKE_CHILD_PID="$dir/pid" HANG_GUARD="$3" "$REAL_NODE" \
+        "$WORK/fake-server.mjs" "$WORK/standin.mjs" "$dir/out" 2> "$dir/err"
     status=$?
     pid=$(cat "$dir/pid" 2> /dev/null)
-    check "$1: fake-server exits $3 (got $status)" "$([ "$status" = "$3" ] && echo 0)"
-    check "$1: stderr says \"$4\" (got: $(tr '\n' ' ' < "$dir/err" | cut -c1-200))" "$(grep -qF "$4" "$dir/err" && echo 0)"
-    check "$1: the stand-in wrote its pid (got: $pid)" "$([ -n "$pid" ] && echo 0)"
+    check "$1: fake-server exits $4 (got $status)" "$([ "$status" = "$4" ] && echo 0)"
+    check "$1: stderr says \"$5\" (got: $(tr '\n' ' ' < "$dir/err" | cut -c1-200))" "$(grep -qF "$5" "$dir/err" && echo 0)"
+    check "$1: fake-server recorded the client's pid (got: $pid)" "$([ -n "$pid" ] && echo 0)"
     if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
         check "$1: no stand-in process is left (pid $pid still runs)" 1
-        kill -9 "$pid" 2> /dev/null
+        # Only a process that is the stand-in: the OS can give a free pid to another process.
+        if ps -o command= -p "$pid" | grep -qF "$WORK/standin.mjs"; then
+            kill -9 "$pid" 2> /dev/null
+        fi
     else
         check "$1: no stand-in process is left" 0
     fi
@@ -270,11 +278,13 @@ fi
 
 echo "== fake-server.mjs stops its client on each exit, and fails loudly on a frame it does not read"
 if [ -n "$REAL_NODE" ]; then
-    run_standin "a client that never ends" hang 3 "no end of the client in HANG_GUARD seconds"
-    run_standin "a binary frame" binary 4 "not a text frame"
-    run_standin "a frame with no FIN" nofin 4 "not a final frame"
-    run_standin "an unmasked frame" unmasked 4 "not masked"
-    run_standin "a 64-bit length" len127 4 "64-bit length"
+    mkfifo -m 0600 "$WORK/never.fifo"
+    run_standin "a client that never ends" hang 2 3 "no end of the client in HANG_GUARD seconds"
+    run_standin "a client that never ends its start-up" slow 2 3 "no end of the client in HANG_GUARD seconds"
+    run_standin "a binary frame" binary "${HANG_GUARD:-120}" 4 "not a text frame"
+    run_standin "a frame with no FIN" nofin "${HANG_GUARD:-120}" 4 "not a final frame"
+    run_standin "an unmasked frame" unmasked "${HANG_GUARD:-120}" 4 "not masked"
+    run_standin "a 64-bit length" len127 "${HANG_GUARD:-120}" 4 "64-bit length"
 fi
 
 echo "== no good PROTOCOL_VERSION line: exit 2 and the file named on stderr"
