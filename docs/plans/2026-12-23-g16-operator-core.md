@@ -813,6 +813,22 @@ git commit -m "client: @ferrobase/client/operator, the typed operator functions"
 
 ---
 
+### Task 11: An org write of a key that the plan sets is refused
+
+Coordinator ruling (2026-12-23): PR 2 ships the plan override, so the refusal ships with it. Fact: a plan value reaches the org as a supervisor flag (`set_by_supervisor`), and `held_keys` (`crates/ferrobase/src/shard_settings.rs:437`) already holds each key of `set` and of the supervisor env. `ops::settings_set` (`crates/ferrobase-auth/src/ops.rs:2091`) calls `Auth::refuse_held_key` (`service.rs:806`) before its key check, and that refusal is `shard_level_key` (403) with the key name. Ruling: keep that code; a new code (`setting_set_by_deployment`) would name the same case two ways. Cost if wrong: one rename of the code before a client reads it.
+
+**Files:**
+- Test: `crates/ferrobase/tests/shard_settings.rs` (next to `:369-384`).
+- Modify: only if a test shows a gap (for example, a key of a plan that `held_keys` misses).
+
+- [ ] **Step 1: Write the tests first.** For each of `operator.permissions` and `api.tokenStepUp`:
+  - the supervisor sets the key: `settings.set` of that key on the control socket of the org gives `shard_level_key`, and the message names the key;
+  - the twin, the supervisor does not set the key: the refusal is not `shard_level_key`. In PR 2 the org has no write of either key, so the refusal is `invalid_request` (`operator.permissions` is never an org write, S2; the app write of `api.tokenStepUp` comes in PR 3, whose twin asserts that the write works).
+- [ ] **Step 2: Run.** `$BR cargo test -p ferrobase --test integration -- shard_settings::`. If they pass at once, show RED by a temporary change that removes the key from `held_keys`, and record it in the report. Then put the code back.
+- [ ] **Step 3: Checks** of Global Constraints. **Step 4: Commit** `shard: tests that a plan key is held from an org write`.
+
+---
+
 ## Self-review notes
 
 - Spec coverage: namespace and log line (Task 6); client (Task 10); groups and `operator.permissions` (Task 1); superuser, `forbidden`, impersonation, token `admin` (Task 6); session step-up, grants, header, reasons, ends, events (Tasks 2, 3, 6); `api.tokenStepUp` (Tasks 1, 3, 6); audit writer and readers (Tasks 2, 4); runs, long-poll, list, visibility, marks, retention (Tasks 5, 7); each read (Tasks 6, 8, 9); shard: reads use the same paths (no refusal added).
