@@ -219,10 +219,14 @@ impl Rooms {
         let snapshot = awareness.snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES);
         let joined = self.next_join();
         room.lock().conns.insert(conn.id, Member { conn, joined, read_only, sticky: false, warned: false, first_diff: true });
-        drop(awareness);
+        // Ruling 50: the mark comes before the awareness lock goes, so that no awareness relay reaches the new member
+        // before the hold of its recheck starts. The hold lock comes after the awareness lock in the lock order.
         if self.access_epoch() != seen {
             self.queue_room_recheck(room);
         }
+        drop(awareness);
+        #[cfg(feature = "test-support")]
+        self.hold_join_end();
         drop(work);
         Ok(Joined { seq, payload, awareness: snapshot })
     }

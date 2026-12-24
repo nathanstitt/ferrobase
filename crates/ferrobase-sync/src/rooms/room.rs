@@ -105,14 +105,24 @@ pub(crate) struct Inner {
 /// The frames of a room that wait for the end of its access recheck (ruling 50).
 #[derive(Default)]
 struct Hold {
-    /// The highest access epoch of a commit (or a join) that needs a recheck of the room.
+    /// The highest access epoch of a commit that needs a recheck of the room.
     wanted: u64,
     /// The highest access epoch whose recheck of the room has ended.
     checked: u64,
+    /// The rechecks of joins of the room that have not ended. They count apart from the commit epochs: the shared epoch
+    /// moves only with commits, so a join in one room never makes a join in another room recheck it.
+    joins: usize,
     /// The frames that wait, in order: the connection, the number of its join, the frame.
     frames: Vec<(RoomConn, u64, Vec<u8>)>,
     /// The count of the frames that wait for each connection, bounded by its queue.
     counts: HashMap<u64, usize>,
+}
+
+impl Hold {
+    /// True while a recheck of a commit or of a join of the room has not ended: the frames wait.
+    fn due(&self) -> bool {
+        self.checked < self.wanted || self.joins > 0
+    }
 }
 
 /// One room. Its inner lock is taken after the lock of the table of the rooms, never before it.
@@ -159,11 +169,18 @@ impl Room {
         self.hold.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A commit (or a join) at the access epoch `epoch` needs a recheck of the room: its frames wait from now until the
-    /// recheck of that epoch ends (ruling 50).
+    /// A commit at the access epoch `epoch` needs a recheck of the room: its frames wait from now until the recheck of
+    /// that epoch ends (ruling 50).
     pub(crate) fn mark(&self, epoch: u64) {
         let mut hold = self.hold();
         hold.wanted = hold.wanted.max(epoch);
+    }
+
+    /// A join needs a recheck of the room: its frames wait from now until that recheck ends ([`Room::release_join`]).
+    /// The end of the recheck of a commit does not end this hold.
+    pub(crate) fn mark_join(&self) {
+        let mut hold = self.hold();
+        hold.joins = hold.joins.saturating_add(1);
     }
 
     /// Sends `frame` to the connection `conn` of the join `joined`, or keeps it in the hold while a recheck of the room
@@ -171,7 +188,7 @@ impl Room {
     pub(crate) fn deliver(&self, conn: &RoomConn, joined: u64, frame: Vec<u8>) {
         let mut hold = self.hold();
         // The send under the hold lock: a frame never passes the held frames of a release that runs.
-        if hold.checked >= hold.wanted {
+        if !hold.due() {
             conn.send(frame);
             return;
         }
@@ -189,7 +206,20 @@ impl Room {
     pub(crate) fn release(&self, epoch: u64) {
         let mut hold = self.hold();
         hold.checked = hold.checked.max(epoch);
-        if hold.checked < hold.wanted {
+        self.send_held(hold);
+    }
+
+    /// The recheck of a join ([`Room::mark_join`]) has ended; the held frames go as for [`Room::release`].
+    pub(crate) fn release_join(&self) {
+        let mut hold = self.hold();
+        hold.joins = hold.joins.saturating_sub(1);
+        self.send_held(hold);
+    }
+
+    /// When no recheck is due, sends the held frames, in order, to each connection that is still in the room with the
+    /// same join.
+    fn send_held(&self, mut hold: MutexGuard<'_, Hold>) {
+        if hold.due() {
             return;
         }
         hold.counts.clear();

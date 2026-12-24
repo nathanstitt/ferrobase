@@ -59,9 +59,9 @@ fn role_frame(document: [u8; 16], work: &Work, read_only: bool) -> Vec<u8> {
 pub(crate) enum Recheck {
     /// Commits that wait for the task: their highest sequence and access epoch, and the rooms that they marked.
     Commit { seq: u64, epoch: u64, rooms: Vec<Arc<Room>> },
-    /// A room whose join read the rules before a commit that the recheck task did not check it for, marked at the access
-    /// epoch `epoch`.
-    Room { room: Arc<Room>, epoch: u64 },
+    /// A room whose join read the rules before a commit that the recheck task did not check it for, marked with
+    /// [`Room::mark_join`].
+    Room { room: Arc<Room> },
 }
 
 /// The rooms of one entry that are checked at the same time, at most: a slow room (a large join encode that holds its
@@ -123,13 +123,13 @@ impl Rooms {
         self.access_epoch.load(Ordering::SeqCst)
     }
 
-    /// Marks `room` at a new access epoch of its own and queues a recheck of it: its frames wait for that recheck
-    /// (ruling 50). The epoch is new, so the end of the recheck of an earlier commit (which may have run before the
-    /// member entered the room) does not end the hold; an open that runs now reads the rules again at its join.
+    /// Marks `room` for the recheck of a join and queues that recheck: its frames wait for it (ruling 50). The mark is
+    /// the room's own, so the end of the recheck of an earlier commit (which may have run before the member entered the
+    /// room) does not end the hold, and the shared access epoch does not move: a join in another room does not read the
+    /// rules again or queue a recheck because of it.
     pub(crate) fn queue_room_recheck(&self, room: &Arc<Room>) {
-        let epoch = self.access_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        room.mark(epoch);
-        locked(&self.rechecks).push_back(Recheck::Room { room: room.clone(), epoch });
+        room.mark_join();
+        locked(&self.rechecks).push_back(Recheck::Room { room: room.clone() });
         self.recheck_wake.notify_one();
     }
 
@@ -149,8 +149,8 @@ impl Rooms {
             }
         }
         let (rooms, epoch, seq) = match entry {
-            Recheck::Commit { seq, epoch, rooms } => (rooms, epoch, Some(seq)),
-            Recheck::Room { room, epoch } => (vec![room], epoch, None),
+            Recheck::Commit { seq, epoch, rooms } => (rooms, Some(epoch), Some(seq)),
+            Recheck::Room { room } => (vec![room], None, None),
         };
         futures_util::stream::iter(rooms).for_each_concurrent(PARALLEL_RECHECKS, |room| self.clone().recheck_one(room, epoch)).await;
         if let Some(seq) = seq {
@@ -159,9 +159,10 @@ impl Rooms {
         self.notify_changed();
     }
 
-    /// The recheck of `room` for the access epoch `epoch`, on a blocking thread; then its held frames go (ruling 50). A
-    /// recheck that panics closes each connection of the room with `storage` (fail closed).
-    async fn recheck_one(self: Arc<Self>, room: Arc<Room>, epoch: u64) {
+    /// The recheck of `room` for the access epoch `epoch` of a commit (`None`: for a join), on a blocking thread; then
+    /// its held frames go (ruling 50). A recheck that panics closes each connection of the room with `storage` (fail
+    /// closed).
+    async fn recheck_one(self: Arc<Self>, room: Arc<Room>, epoch: Option<u64>) {
         let (rooms, checked) = (self.clone(), room.clone());
         if blocking(move || rooms.recheck_room(&checked)).await.is_err() {
             tracing::error!(code = "storage", "the access recheck of a room failed; each connection of the room is closed");
@@ -169,7 +170,10 @@ impl Rooms {
                 self.close_member(&room, joined, &conn, OpenRefusal::Storage);
             }
         }
-        room.release(epoch);
+        match epoch {
+            Some(epoch) => room.release(epoch),
+            None => room.release_join(),
+        }
     }
 
     /// The loaded rooms whose row collection is in a change of `commit`, or that read one of its collections in their

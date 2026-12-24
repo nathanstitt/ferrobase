@@ -1048,3 +1048,87 @@ async fn a_joiner_that_lost_the_read_right_gets_nothing_before_its_recheck() {
     let kinds: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.document)).collect();
     assert_eq!(kinds, [(FrameKind::Awareness, bits(&document)), (FrameKind::Update, bits(&document))], "{frames:?}");
 }
+
+/// Ruling 50 on the join path (re-review M-B): the room is marked for the recheck of a join before the awareness lock
+/// of the join goes. An awareness relay just after the member entered the room does not reach a joiner that lost the
+/// read right: it gets only `closed` `not_allowed`. The pass twin: a connection that keeps the right gets the relay.
+#[tokio::test]
+async fn a_relay_just_after_a_join_waits_for_the_recheck_of_the_join() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut keeper, &document).await;
+    let insert = rooms.hold_next_join_insert();
+    let end = rooms.hold_next_join_end();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    insert.reached().await;
+    // The recheck of this commit ends before bob is in the room.
+    unlink(&server, "members", "d1", "bob").await;
+    // The recheck of the join waits, so that its `closed` comes after the reply (else it would replace the reply).
+    let gate = rooms.hold_next_recheck();
+    insert.release();
+    end.reached().await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    // alice's task handles her frames in order: the answer of this frame comes after the relay of the awareness.
+    alice.send_yjs(&frame(FrameKind::Update, &document_of("none"), 1, vec![0])).await;
+    assert_eq!(next_json(&mut alice).await["code"], "invalid_message", "the relay ran");
+    end.release();
+    let reply = next_yjs(&mut bob).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    gate.reached().await;
+    gate.release();
+    // The recheck task takes its entries in order: once a later commit is checked, the recheck of the join has ended.
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert_eq!(frames.len(), 1, "only the closed: {frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "not_allowed");
+    let frames = before_mark(&mut keeper).await;
+    let kinds: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.document)).collect();
+    assert_eq!(kinds, [(FrameKind::Awareness, bits(&document))], "{frames:?}");
+}
+
+/// Re-review M-A: the recheck of a join holds only its own room. A join in room A whose rules a commit changed does not
+/// make a join in room B, which read the rules after that commit, queue a recheck of room B.
+#[tokio::test]
+async fn a_join_recheck_in_one_room_does_not_recheck_another_room() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    insert_doc(&server, "d2", "alice", &["alice"]).await;
+    let (first, second) = (document_of("d1"), document_of("d2"));
+    let rooms = server.hub.rooms().clone();
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &second).await;
+    let in_first = rooms.hold_next_join_insert();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &first, 0, vec![0])).await;
+    in_first.reached().await;
+    // A commit that no rule of a document reads: the join in room A reads the rules again, and queues a recheck of A.
+    other(&server, "o1").await;
+    let in_second = rooms.hold_next_join_insert();
+    keeper.send_yjs(&frame(FrameKind::StateRequest, &second, 0, vec![0])).await;
+    in_second.reached().await;
+    let before = rooms.rechecks();
+    in_first.release();
+    assert_eq!(next_yjs(&mut bob).await.kind, FrameKind::StateReply);
+    // No commit here: it would move the epoch that the join in room B read. The recheck of A checks bob's two rules.
+    rooms.until("the recheck of room A", |rooms| rooms.rechecks() >= before + 2).await;
+    let checks = rooms.rechecks();
+    assert_eq!(checks, before + 2, "the recheck of A");
+    in_second.release();
+    assert_eq!(next_yjs(&mut keeper).await.kind, FrameKind::StateReply);
+    other(&server, "o3").await;
+    assert_eq!(rooms.rechecks(), checks, "the join in room B queued no recheck of room B");
+}
+
+/// Inserts the row `name` of `other`, which no rule of a document reads, and waits for its recheck.
+async fn other(server: &TestServer, name: &str) -> u64 {
+    write(server, json!([{"op": "insert", "collection": "notes/other", "row": {"id": test_id(name), "name": name}}])).await
+}
