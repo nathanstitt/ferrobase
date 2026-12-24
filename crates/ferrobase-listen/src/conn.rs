@@ -189,7 +189,8 @@ impl Conn {
     /// # Errors
     /// `NotStartTls` when the listener is not a `StartTls` listener (an `Implicit` connection too), `AlreadyTls` on a
     /// connection after STARTTLS, `NoTls` when the listener has no TLS configuration: each of the three writes nothing.
-    /// `Handshake` when the handshake fails or takes too long, `Io` for an error of the socket. After an error the
+    /// `Handshake` when the handshake fails or takes too long, and when the write and flush of `reply` and the wait for
+    /// a handshake place together take longer than the handshake limit. `Io` for an error of the socket. After an error the
     /// connection is closed.
     pub async fn start_tls(mut self, reply: &[u8]) -> Result<Conn, ListenError> {
         if self.mode != TlsMode::StartTls {
@@ -204,11 +205,34 @@ impl Conn {
             Counters::add_many(&self.counters.dropped_before_tls, dropped);
             tracing::debug!(event = "listen_dropped_before_tls", peer = %self.peer, bytes = dropped, "the bytes before a STARTTLS handshake were dropped");
         }
+        // One deadline for the reply and the wait for a place: a client that does not read the reply, or a flood that
+        // takes each place, cannot hold the connection open with no limit. The handshake then has its own limit.
+        let end = tokio::time::Instant::now() + self.handshakes.limit();
         // The drop comes before the reply: a client sends its ClientHello only after it reads the reply.
-        self.write_all(reply).await.map_err(|error| ListenError::Io(error.kind()))?;
-        self.flush().await.map_err(|error| ListenError::Io(error.kind()))?;
-        let place = self.handshakes.place().await.ok_or(ListenError::Handshake)?;
+        let sent = tokio::time::timeout_at(end, async {
+            self.write_all(reply).await?;
+            self.flush().await
+        })
+        .await;
+        match sent {
+            Ok(sent) => sent.map_err(|error| ListenError::Io(error.kind()))?,
+            Err(_) => return Err(self.handshake_timeout("reply_timeout")),
+        }
+        // A cancelled wait takes no place: the place stays free for the next connection.
+        let place = match tokio::time::timeout_at(end, self.handshakes.place()).await {
+            Ok(place) => place.ok_or(ListenError::Handshake)?,
+            Err(_) => return Err(self.handshake_timeout("place_timeout")),
+        };
         self.upgrade(&tls, place).await
+    }
+
+    /// The end of a STARTTLS whose reply or wait for a place passed the handshake limit: it counts in
+    /// `closed_handshake` and writes one `debug` line with no byte of the client, then the connection closes.
+    fn handshake_timeout(self, reason: &'static str) -> ListenError {
+        Counters::add(&self.counters.closed_handshake);
+        tracing::debug!(event = "listen_handshake_failed", peer = %self.peer, reason, "a TLS handshake failed");
+        drop(self);
+        ListenError::Handshake
     }
 
     /// Waits until the socket has bytes that the connection has not read (feature `test-support`): a test knows then

@@ -158,6 +158,14 @@ impl Handler for StartTls {
     }
 }
 
+/// The event of the result of a `start_tls`.
+fn started(result: Result<Conn, ListenError>) -> Seen {
+    match result {
+        Ok(tls) => Seen::Tls { server_name: server_name(&tls), can_start_tls: tls.can_start_tls() },
+        Err(error) => Seen::Refused(error),
+    }
+}
+
 /// A handler that calls `start_tls` at once.
 struct Probe {
     events: mpsc::UnboundedSender<Seen>,
@@ -168,9 +176,26 @@ impl Handler for Probe {
         let events = self.events.clone();
         Box::pin(async move {
             let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
-            if let Err(error) = conn.start_tls(GO).await {
-                let _ = events.send(Seen::Refused(error));
-            }
+            let _ = events.send(started(conn.start_tls(GO).await));
+        })
+    }
+}
+
+/// The size of the reply of `BigReply`: more than the send and receive buffers of a loopback socket hold together, so
+/// its write waits while the client does not read.
+const BIG_REPLY: usize = 64 * 1024 * 1024;
+
+/// A handler that calls `start_tls` at once with a reply of `BIG_REPLY` bytes.
+struct BigReply {
+    events: mpsc::UnboundedSender<Seen>,
+}
+
+impl Handler for BigReply {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
+            let _ = events.send(started(conn.start_tls(&vec![b'x'; BIG_REPLY]).await));
         })
     }
 }
@@ -325,6 +350,61 @@ async fn the_handshake_limit_cuts_a_silent_client() {
     let mut stream = tls_client(&client, tcp).await;
     assert_eq!(echo(&mut stream, b"later\r\n").await, b"later\r\n");
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_reply_that_the_client_does_not_read_ends_at_the_limit() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) =
+        serve(TlsMode::StartTls, Some(tls.clone()), limits(1, Duration::ZERO), Arc::new(BigReply { events: sender }));
+    let _silent = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::Handshake));
+    assert_eq!(listener.counts().closed_handshake, 1);
+    assert_eq!(*listener.handshakes_started().borrow(), 0, "a handshake started after a reply that was not read");
+
+    // The twin: one hour. The client reads the whole reply, then its handshake passes.
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, HOUR), Arc::new(BigReply { events: sender }));
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, BIG_REPLY).await.len(), BIG_REPLY);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_wait_for_a_handshake_place_ends_at_the_limit() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) =
+        serve(TlsMode::StartTls, Some(tls.clone()), limits(1, Duration::ZERO), Arc::new(Probe { events: sender }));
+    let held = listener.hold_handshake_place();
+    assert!(held.is_some(), "the only place was free");
+    let _client = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::Handshake));
+    assert_eq!(*listener.waiting_for_place().borrow(), 0, "a wait for a place did not end");
+    assert_eq!(*listener.handshakes_started().borrow(), 0, "a handshake started with no place");
+    assert_eq!(listener.counts().closed_handshake, 1);
+    drop(held);
+
+    // The twin: one hour. The connection waits for the place, gets it when the test lets it go, and its handshake passes.
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, HOUR), Arc::new(Probe { events: sender }));
+    let held = listener.hold_handshake_place();
+    assert!(held.is_some(), "the only place was free");
+    let mut waiting = listener.waiting_for_place();
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, GO.len()).await, GO);
+    assert_eq!(reaches(&mut waiting, 1).await, 1);
+    drop(held);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
     assert_eq!(listener.counts().closed_handshake, 0);
 }
 

@@ -216,6 +216,14 @@ impl Listener {
         self.shared.handshakes.probes().waiting.subscribe()
     }
 
+    /// A free handshake place, held until the permit drops (feature `test-support`): a test takes each place with no
+    /// handshake. `None` when each place is taken.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_handshake_place(&self) -> Option<OwnedSemaphorePermit> {
+        self.shared.handshakes.try_place()
+    }
+
     /// Stops the accepts only: the connections that are open go on, and `stopping` does not change. The sockets stay
     /// open while another holder keeps them, so a peer that connects now waits in the backlog for the next listener on
     /// those sockets. A later [`Listener::stop`] stops the connections.
