@@ -87,8 +87,9 @@ fn parse_line(line: &'static str) -> Option<Key> {
 }
 
 /// The families of keys that a plan cannot set (ruling 7): the keys of the listeners, the TLS and the HTTP front of the
-/// shard, its convert service, its own sizes and its Sentry.
-const REFUSED_FAMILIES: &[&str] = &["http.", "tls.", "listeners.", "convert.", "shard.", "log.sentry."];
+/// shard, its convert service, its own sizes and its Sentry; and the keys that only the router sets (`supervisor.*`,
+/// plan 9-3 Q9).
+const REFUSED_FAMILIES: &[&str] = &["http.", "tls.", "listeners.", "convert.", "shard.", "log.sentry.", "supervisor."];
 
 /// The single keys that a plan cannot set (ruling 7): the disk and the sizes that the shard gives to each org.
 const REFUSED_KEYS: &[&str] = &[

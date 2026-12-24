@@ -13,8 +13,8 @@ use std::{
 use ferrobase_router::{
     keys::{KEYS, Level, refused},
     org_files::{
-        BACKUP_PREFIX_KEY, CEILINGS, Ceiling, FILES_PREFIX_KEY, OrgFiles, OrgFilesError, WriteFault, ceiling_defaults, org_env_source,
-        runtime_dir,
+        BACKUP_PREFIX_KEY, CEILINGS, Ceiling, FILES_PREFIX_KEY, OrgFiles, OrgFilesError, VERIFY_NAME_KEY, WriteFault, ceiling_defaults,
+        org_env_source, runtime_dir,
     },
     privileged::open_root,
     root::Root,
@@ -65,6 +65,7 @@ fn row(slug: &str, plan: &str) -> OrgRow {
         created_at: 1,
         purged: false,
         binary: None,
+        primary_host: None,
     }
 }
 
@@ -141,6 +142,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let set = set_file(&root, "acme");
     assert_eq!(set, OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new()), "set.json holds the set");
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("http://acme.example.test:8443"));
+    assert_eq!(set.get(VERIFY_NAME_KEY).map(String::as_str), Some("acme.example.test"), "the slug host, with no scheme");
     assert_eq!(set[BACKUP_PREFIX_KEY], format!("base/x/{ORG_ID}"));
     assert!(set[BACKUP_PREFIX_KEY].ends_with(&format!("/{ORG_ID}")));
     assert_eq!(set.get(FILES_PREFIX_KEY), None, "no files key in the plan or the env: no files prefix");
@@ -156,7 +158,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let ceilings: BTreeSet<String> = CEILINGS.iter().map(|(key, _)| (*key).to_string()).collect();
     let mut want: BTreeSet<String> = plan.set.keys().cloned().collect();
     want.extend(ceilings.iter().cloned());
-    want.extend(["http.publicUrl".to_string(), BACKUP_PREFIX_KEY.to_string()]);
+    want.extend(["http.publicUrl".to_string(), VERIFY_NAME_KEY.to_string(), BACKUP_PREFIX_KEY.to_string()]);
     assert_eq!(set.keys().cloned().collect::<BTreeSet<_>>(), want);
 
     // The list of ceilings (prep R-4, made from keys.txt and the README): keys of the org that a plan can set.

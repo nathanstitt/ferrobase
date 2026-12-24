@@ -141,6 +141,52 @@ enum OrgCommand {
         /// The slug.
         slug: String,
     },
+    /// The custom host names of an org (for example `shop.example`): a name routes only after its DNS proof.
+    Hostname {
+        #[command(subcommand)]
+        op: HostnameCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostnameCommand {
+    /// Adds a pending name; the answer gives the DNS records of its proof.
+    Add {
+        /// The slug.
+        slug: String,
+        /// The host name.
+        name: String,
+    },
+    /// Checks the DNS proof of a name now; a proof also moves a name that another org holds.
+    Verify {
+        /// The slug.
+        slug: String,
+        /// The host name.
+        name: String,
+    },
+    /// Removes a name of the org.
+    Remove {
+        /// The slug.
+        slug: String,
+        /// The host name.
+        name: String,
+    },
+    /// Makes a verified name the primary name of the org (its public URL from the next open).
+    Primary {
+        /// The slug.
+        slug: String,
+        /// The host name.
+        #[arg(required_unless_present = "clear")]
+        name: Option<String>,
+        /// Clears the primary name: the public URL is `<slug>.<base>` again.
+        #[arg(long, conflicts_with = "name")]
+        clear: bool,
+    },
+    /// Each name of the org, with its state and the records of its proof.
+    List {
+        /// The slug.
+        slug: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,6 +212,13 @@ fn org_op(command: OrgCommand) -> AdminOp {
             AdminOp::OrgPackage { slug, command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone }
         }
         OrgCommand::Events { slug } => AdminOp::OrgEvents { slug },
+        OrgCommand::Hostname { op } => match op {
+            HostnameCommand::Add { slug, name } => AdminOp::OrgHostnameAdd { slug, name },
+            HostnameCommand::Verify { slug, name } => AdminOp::OrgHostnameVerify { slug, name },
+            HostnameCommand::Remove { slug, name } => AdminOp::OrgHostnameRemove { slug, name },
+            HostnameCommand::Primary { slug, name, clear: _ } => AdminOp::OrgHostnamePrimary { slug, name },
+            HostnameCommand::List { slug } => AdminOp::OrgHostnameList { slug },
+        },
     }
 }
 

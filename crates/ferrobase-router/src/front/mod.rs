@@ -11,8 +11,8 @@
 //! 3. Each request head is read a second time below hyper ([`scan`]): `Content-Length` with `Transfer-Encoding` is 400.
 //!    `CONNECT` is 405: the front never tunnels.
 //! 4. The org comes only from `Host` ([`host`]): a bad, double or missing host is 400; a host outside the base domain is
-//!    421; `www` redirects to the apex with 308; the apex follows `router.apexRedirect` (307) or gets a fixed page; a
-//!    reserved name gets the one 404.
+//!    the org of its `verified` custom host name (plan 9-3, Task 5), else 421; `www` redirects to the apex with 308;
+//!    the apex follows `router.apexRedirect` (307) or gets a fixed page; a reserved name gets the one 404.
 //! 5. [`Lifecycle::get_within`] gives the open org: an org that is not routable gets the one 404, with no open; a
 //!    browser request (an `Accept` with `text/html`) that waits 3 s gets the starting page, any other request 503 after
 //!    30 s; the open goes on (ruling 12).
@@ -40,6 +40,7 @@ use tokio::{
 };
 
 use crate::{
+    hostnames::HostTable,
     lifecycle::{GetError, Lifecycle, RETRY_AFTER},
     settings::{RouterSettings, Scheme},
 };
@@ -107,6 +108,8 @@ struct FrontInner {
     stop: watch::Sender<bool>,
     /// The requests in flight to the shards: from the lookup to the end of the answer (or of a joined socket).
     in_flight: Arc<watch::Sender<usize>>,
+    /// The verified custom host names (plan 9-3, Task 5).
+    hosts: HostTable,
 }
 
 /// One request in flight ([`FrontInner::in_flight`]): its drop counts it down.
@@ -157,11 +160,18 @@ impl Front {
     /// caps, the pool) and the timer `timer` of the idle close of the pool.
     #[must_use]
     pub fn new(lifecycle: Lifecycle, settings: Arc<RouterSettings>, timer: Arc<dyn Timer>) -> Front {
+        Front::with_hosts(lifecycle, settings, timer, HostTable::default())
+    }
+
+    /// [`Front::new`] with the table `hosts` of the verified custom host names (plan 9-3, Task 5): a host outside the
+    /// base domain routes to the org of its verified row, and gets the 421 when it has none.
+    #[must_use]
+    pub fn with_hosts(lifecycle: Lifecycle, settings: Arc<RouterSettings>, timer: Arc<dyn Timer>, hosts: HostTable) -> Front {
         let pool = Pool::new(settings.shards.pool_per_shard, Arc::clone(&timer));
         let caps = Caps::new(settings.http_max_connections, settings.http_max_per_address);
         let stop = watch::channel(false).0;
         let in_flight = Arc::new(watch::channel(0).0);
-        Front { inner: Arc::new(FrontInner { lifecycle, settings, timer, pool, caps, stop, in_flight }) }
+        Front { inner: Arc::new(FrontInner { lifecycle, settings, timer, pool, caps, stop, in_flight, hosts }) }
     }
 
     /// The pool of the connections to the shards.
@@ -335,7 +345,11 @@ impl Conn {
         let Ok(host) = request_host(request.headers(), request.uri()) else { return pages::bad_request() };
         let settings = &self.front.inner.settings;
         match route(&host, &settings.base_domain) {
-            HostRoute::Foreign => pages::unknown_host(),
+            // Only a verified row routes a custom name (checklist 7); a pending name stays a foreign host.
+            HostRoute::Foreign => match self.front.inner.hosts.slug_of(&host) {
+                Some(slug) => self.proxy(&slug, &host, request).await,
+                None => pages::unknown_host(),
+            },
             HostRoute::Reserved => pages::not_found(),
             HostRoute::Www => {
                 let port = settings.public_port.map_or_default(|port| format!(":{port}"));

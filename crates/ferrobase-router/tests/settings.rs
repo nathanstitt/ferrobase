@@ -64,7 +64,8 @@ fn the_settings_parse_and_check() {
         .filter(|(key, place, level)| (level == "Shard" && key != "fetch.allowCidr") || place == "Secret")
         .map(|(key, _, _)| key.clone())
         .collect();
-    expected.extend(["http.allowOrigin", "http.csp", "http.sourceMaps"].map(String::from));
+    // `supervisor.verifyName` (plan 9-3 Q9): only the router sets it.
+    expected.extend(["http.allowOrigin", "http.csp", "http.sourceMaps", "supervisor.verifyName"].map(String::from));
     let refuse_list: BTreeSet<String> = KEYS.iter().filter(|key| refused(key.name)).map(|key| key.name.to_string()).collect();
     assert_eq!(refuse_list, expected);
     assert!(expected.contains("http.publicUrl") && expected.contains("log.sentry.dsn") && expected.contains("backup.s3.secretAccessKey"));

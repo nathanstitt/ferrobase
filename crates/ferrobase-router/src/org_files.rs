@@ -1,9 +1,10 @@
 //! The org files (plan 9-2, rulings 7, 10, 11 and 53): `<root>/orgs/<slug>/runtime/set.json` and
 //! `<root>/orgs/<slug>/runtime/operator.env`, which the build and the open of an org read.
 //!
-//! `set` holds the plan's `set`, `http.publicUrl` of the slug, the S3 prefixes of the org, and each process ceiling that
-//! is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the sizes of the shard, so
-//! that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
+//! `set` holds the plan's `set`, `http.publicUrl` (the verified primary custom host name of the org, else the slug host;
+//! plan 9-3, ruling 13), `supervisor.verifyName` (the slug host, plan 9-3 Q9), the S3 prefixes of the org, and each
+//! process ceiling that is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the
+//! sizes of the shard, so that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
 //! `resetPath` on the origin of the org (when the app has one; ruling R-9-3), then `<root>/operator.env` (all orgs),
 //! then `<root>/control/orgs/<slug>.env` (it wins; ruling 53), with the `FERROBASE_*` names only; the master key
 //! `FERROBASE_SECRET_KEY` is refused in both. The core takes the last line of a name, so each source wins over the
@@ -22,6 +23,9 @@ use crate::{
     settings::{PlanSettings, RouterSettings, Scheme, ShardsSettings},
     store::OrgRow,
 };
+
+/// The core key of the name that the DNS proof of a custom host name points to (plan 9-3, Q9). Only the router sets it.
+pub const VERIFY_NAME_KEY: &str = "supervisor.verifyName";
 
 /// The key of the URL template of a password reset link of the core.
 pub const RESET_URL_KEY: &str = "auth.urls.reset";
@@ -260,15 +264,24 @@ pub enum OrgFilesError {
 pub struct OrgFiles;
 
 impl OrgFiles {
-    /// The public URL of the org `slug`: `<router.publicScheme>://<slug>.<base>[:<router.publicPort>]`.
+    /// The public URL of the org `row`: `<router.publicScheme>://<host>[:<router.publicPort>]`, where the host is its
+    /// verified primary custom host name (plan 9-3, ruling 13), else `<slug>.<base>`.
     #[must_use]
-    pub fn public_url(slug: &str, settings: &RouterSettings) -> String {
+    pub fn public_url(row: &OrgRow, settings: &RouterSettings) -> String {
         let scheme = match settings.public_scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",
         };
         let port = settings.public_port.map_or_default(|port| format!(":{port}"));
-        format!("{scheme}://{slug}.{}{port}", settings.base_domain)
+        let host = row.primary_host.clone().unwrap_or_else(|| OrgFiles::verify_name(row, settings));
+        format!("{scheme}://{host}{port}")
+    }
+
+    /// The slug host `<slug>.<base>` of the org `row`: the name that the DNS proof of each custom host name of the org
+    /// points to, given to the org as the core key `supervisor.verifyName` (plan 9-3, Q9).
+    #[must_use]
+    pub fn verify_name(row: &OrgRow, settings: &RouterSettings) -> String {
+        format!("{}.{}", row.slug, settings.base_domain)
     }
 
     /// The `set` of the org `row` of the plan `plan`, with the values `env` of its env sources (by env name).
@@ -293,7 +306,8 @@ impl OrgFiles {
             let prefix = if base.is_empty() { row.id.clone() } else { format!("{base}/{}", row.id) };
             set.insert(group.prefix_key.to_string(), prefix);
         }
-        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(&row.slug, settings));
+        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(row, settings));
+        set.insert(VERIFY_NAME_KEY.to_string(), OrgFiles::verify_name(row, settings));
         set
     }
 
@@ -321,7 +335,7 @@ impl OrgFiles {
         // `<root>/operator.env` or `control/orgs/<slug>.env` after it wins, and the plan's `set` (a flag) wins over both.
         let mut env = String::new();
         if let Some(path) = settings.app_reset_paths.get(&row.app) {
-            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(&row.slug, settings)));
+            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(row, settings)));
         }
         env.extend(values.iter().map(|(name, value)| format!("{name}={value}\n")));
         Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings, &values), env })

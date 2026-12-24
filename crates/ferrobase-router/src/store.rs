@@ -223,6 +223,18 @@ pub struct OrgRow {
     /// The SHA-256 in lower hex of the `ferrobase` binary of the org (a file `bin/ferrobase-<hex>`), or `None` for the
     /// default binary `router.ferrobaseBin` (9-3 ruling 30).
     pub binary: Option<String>,
+    /// The primary custom host name of the org while that row is `verified` (9-3 ruling 13): the host of its public URL.
+    /// A demoted primary row keeps its flag, but it is not given here until it is `verified` again.
+    pub primary_host: Option<String>,
+}
+
+/// The static start of each `SELECT` of org rows: the columns of [`org_from_row`]. The last one is
+/// [`OrgRow::primary_host`], the name of the verified primary row of the org.
+macro_rules! org_columns {
+    () => {
+        "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged, binary, \
+         (SELECT name FROM hostnames WHERE hostnames.org = orgs.id AND primary_name = 1 AND state = 'verified') FROM orgs"
+    };
 }
 
 /// The fields of a new org.
@@ -337,6 +349,30 @@ pub enum NameAdd {
         from: String,
     },
 }
+
+/// What [`Store::record_hostname_check`] wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCheck {
+    /// The org no longer holds the row: nothing was written (checklist 4).
+    Gone,
+    /// The row is `verified`; `newly` when it was `pending` before.
+    Verified {
+        /// True for a move from `pending`.
+        newly: bool,
+    },
+    /// The row stays `pending`.
+    Pending,
+    /// The row stays `verified` with `fails` definitive "no" answers in a row.
+    Failing {
+        /// The count after this check.
+        fails: u32,
+    },
+    /// The row went back to `pending` (9-3 ruling 11).
+    Demoted,
+}
+
+/// The insert of one event: the org `?1`, the kind `?2`, the time `?3` and the detail `?4`.
+const INSERT_EVENT: &str = "INSERT INTO events (org, kind, at, detail) VALUES (?1, ?2, ?3, ?4)";
 
 /// The result of a check of the DNS proof of a name, that [`Store::set_hostname_state`] and
 /// [`Store::set_mail_domain_state`] write.
@@ -744,6 +780,7 @@ impl Store {
             created_at: at,
             purged: false,
             binary: None,
+            primary_host: None,
         };
         let written = row.clone();
         self.write(move |conn| {
@@ -779,9 +816,7 @@ impl Store {
     pub async fn org_by_slug(&self, slug: &str) -> Result<Option<OrgRow>, StoreError> {
         let slug = slug.to_owned();
         self.read(move |conn| {
-            let mut statement = conn.prepare_cached(
-                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged, binary FROM orgs WHERE slug = ?1",
-            )?;
+            let mut statement = conn.prepare_cached(concat!(org_columns!(), " WHERE slug = ?1"))?;
             let row = statement.query_row(params![slug], |row| Ok(org_from_row(row))).optional()?;
             row.transpose()
         })
@@ -795,9 +830,7 @@ impl Store {
     /// A failure of the store.
     pub async fn orgs(&self) -> Result<Vec<OrgRow>, StoreError> {
         self.read(|conn| {
-            let mut statement = conn.prepare_cached(
-                "SELECT id, slug, status, plan, app, hidden, build_key, inputs_hash, created_at, purged, binary FROM orgs ORDER BY slug",
-            )?;
+            let mut statement = conn.prepare_cached(concat!(org_columns!(), " ORDER BY slug"))?;
             let rows = statement.query_map([], |row| Ok(org_from_row(row)))?;
             let mut orgs = Vec::new();
             for row in rows {
@@ -1227,6 +1260,128 @@ impl Store {
         .await
     }
 
+    /// Writes one check of the DNS proof of the host name `name` of the org `org` (an org id) at `at`, in one
+    /// transaction that reads the row again (9-3 rulings 10 and 11; checklist 4): a row that the org no longer holds (a
+    /// remove or a move ran during the lookup) is not written. `proved` makes the row `verified` with no fails; a "no"
+    /// keeps a `pending` row `pending`, and counts one more fail of a `verified` row, which goes back to `pending` at
+    /// `demote_after` fails. A move to `verified` writes the event `hostname_verified`, a move back `hostname_lost`, in
+    /// the same transaction. Call it only for a definitive answer.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store (then nothing is written).
+    pub async fn record_hostname_check(
+        &self,
+        name: &str,
+        org: &str,
+        proved: bool,
+        at: i64,
+        demote_after: u32,
+    ) -> Result<HostCheck, StoreError> {
+        let (name, org) = (name.to_owned(), org.to_owned());
+        self.write(move |conn| {
+            // A dropped transaction rolls back: an error after the update undoes it.
+            let tx = conn.transaction()?;
+            let row: Option<(String, u32)> = tx
+                .prepare_cached("SELECT state, fails FROM hostnames WHERE name = ?1 AND org = ?2")?
+                .query_row(params![name, org], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((state, fails)) = row else { return Ok(HostCheck::Gone) };
+            let state = NameState::parse(&state).ok_or(StoreError::BadRow(state))?;
+            let (outcome, new_state, new_fails) = match (proved, state) {
+                (true, NameState::Pending) => (HostCheck::Verified { newly: true }, NameState::Verified, 0),
+                (true, NameState::Verified) => (HostCheck::Verified { newly: false }, NameState::Verified, 0),
+                (false, NameState::Pending) => (HostCheck::Pending, NameState::Pending, 0),
+                (false, NameState::Verified) if fails.saturating_add(1) >= demote_after => (HostCheck::Demoted, NameState::Pending, 0),
+                (false, NameState::Verified) => {
+                    let fails = fails.saturating_add(1);
+                    (HostCheck::Failing { fails }, NameState::Verified, fails)
+                }
+            };
+            tx.prepare_cached(HOSTNAMES.set_state)?.execute(params![name, org, new_state.as_str(), at, new_fails])?;
+            let event = match outcome {
+                HostCheck::Verified { newly: true } => Some("hostname_verified"),
+                HostCheck::Demoted => Some("hostname_lost"),
+                _ => None,
+            };
+            if let Some(kind) = event {
+                let detail = serde_json::json!({ "name": name }).to_string();
+                tx.prepare_cached(INSERT_EVENT)?.execute(params![org, kind, at, detail])?;
+            }
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// Moves the host name `name` from the org `from` to the org `to` (org ids) as a `verified` row of `to` (9-3 ruling
+    /// 12), in one transaction: only when `from` still holds the row and `to` holds fewer than `limit` host names. The
+    /// row of `from` is deleted (with its primary flag), and each org gets an event: `hostname_moved` for `from`,
+    /// `hostname_verified` for `to`. The caller checked the DNS proof of `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownName`] when `from` no longer holds the row (then nothing changes), [`StoreError::TooMany`],
+    /// [`StoreError::UnknownOrg`], or a failure of the store.
+    pub async fn move_hostname(&self, name: &str, from: &str, to: &str, at: i64, limit: usize) -> Result<(), StoreError> {
+        let (name, from, to) = (name.to_owned(), from.to_owned(), to.to_owned());
+        self.write(move |conn| {
+            // A dropped transaction rolls back: a refusal after the delete keeps the row of `from`.
+            let tx = conn.transaction()?;
+            let holder: Option<String> =
+                tx.prepare_cached("SELECT org FROM hostnames WHERE name = ?1")?.query_row(params![name], |row| row.get(0)).optional()?;
+            if holder.as_deref() != Some(from.as_str()) {
+                return Err(StoreError::UnknownName);
+            }
+            tx.prepare_cached(HOSTNAMES.delete_name)?.execute(params![name])?;
+            let held: i64 = tx.prepare_cached(HOSTNAMES.count)?.query_row(params![to], |row| row.get(0))?;
+            if usize::try_from(held).unwrap_or(usize::MAX) >= limit {
+                return Err(StoreError::TooMany { limit });
+            }
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT INTO hostnames (name, org, state, primary_name, added_at, checked_at, verified_at, fails)
+                     VALUES (?1, ?2, 'verified', 0, ?3, ?3, ?3, 0)",
+                )?
+                .execute(params![name, to, at]);
+            match inserted {
+                Ok(_) => {}
+                Err(error) if is_foreign_key_violation(&error) => return Err(StoreError::UnknownOrg),
+                Err(error) => return Err(StoreError::Sqlite(error)),
+            }
+            let to_from = serde_json::json!({ "name": name, "to": to }).to_string();
+            tx.prepare_cached(INSERT_EVENT)?.execute(params![from, "hostname_moved", at, to_from])?;
+            let from_to = serde_json::json!({ "name": name, "from": from }).to_string();
+            tx.prepare_cached(INSERT_EVENT)?.execute(params![to, "hostname_verified", at, from_to])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes each host name of the org `org` (an org id) and gives their names (the purge of the org frees its names).
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store (then nothing is removed).
+    pub async fn remove_hostnames_of(&self, org: &str) -> Result<Vec<String>, StoreError> {
+        let org = org.to_owned();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let mut names = Vec::new();
+            {
+                let mut statement = tx.prepare_cached("SELECT name FROM hostnames WHERE org = ?1 ORDER BY name")?;
+                for name in statement.query_map(params![org], |row| row.get::<_, String>(0))? {
+                    names.push(name?);
+                }
+            }
+            tx.prepare_cached("DELETE FROM hostnames WHERE org = ?1")?.execute(params![org])?;
+            tx.commit()?;
+            Ok(names)
+        })
+        .await
+    }
+
     /// Each mail domain of the org `org` (an org id), in the order of the names.
     ///
     /// # Errors
@@ -1595,6 +1750,7 @@ fn org_from_row(row: &Row<'_>) -> Result<OrgRow, StoreError> {
         created_at: row.get(8)?,
         purged: row.get(9)?,
         binary: row.get(10)?,
+        primary_host: row.get(11)?,
     })
 }
 

@@ -18,7 +18,9 @@ use crate::{
     admin::{self, ADMIN_SOCKET, Admin, AdminHooks},
     builds::{BuildError, Builds},
     child::KILL_AFTER,
+    dns::{DnsLookup, DnsStartError, HickoryDns},
     front::{Drained, Front},
+    hostnames::Hostnames,
     idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
@@ -62,6 +64,9 @@ pub enum ServeError {
     /// The TLS of the front (9-3 ruling 3): the files, the ACME client or the TLS store.
     #[error(transparent)]
     Tls(#[from] RouterTlsError),
+    /// The DNS resolver of the proofs of custom host names (9-3 ruling 10).
+    #[error(transparent)]
+    Dns(#[from] DnsStartError),
     /// The log database `<root>/control/db/logs.sqlite` (ruling 23).
     #[error("the log database: {0}")]
     Log(#[from] LogError),
@@ -206,7 +211,6 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let _recovery = lifecycle.start_recovery();
     let idle = Idle::new(lifecycle.clone(), placement.clone(), shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
     let sweep = idle.start().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
-    let front = Front::new(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer));
     // The public sockets are bound before the TLS service starts, so a validation of its first order finds a port that
     // listens (9-3 ruling 4); the accept starts after the start steps below.
     let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
@@ -216,6 +220,11 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         None => None,
     };
     let tls = RouterTls::start(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
+    // The custom host names (9-3 rulings 9 to 14): the table of the front, and their checks again on the timer.
+    let dns: Arc<dyn DnsLookup> = Arc::new(HickoryDns::new(settings.dns.resolver)?);
+    let hostnames = Hostnames::start(store.clone(), Arc::clone(&settings), dns, Arc::clone(&timer), lifecycle.clone(), tls.clone()).await?;
+    let checks = hostnames.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
+    let front = Front::with_hosts(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer), hostnames.table());
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
@@ -223,9 +232,13 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         Some(tls) => Arc::new(TlsHooks::new(Arc::new(ops.clone()), Arc::clone(tls))),
         None => Arc::new(ops.clone()),
     };
-    let admin = Admin::start(store, &settings, hooks, Arc::clone(&timer)).await?;
+    let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer)).await?.with_hostnames(hostnames.clone());
     for slug in admin.resume_purges() {
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
+        // A purge that a stop cut frees the custom host names of its org too.
+        if let Some(org) = store.org_by_slug(slug).await? {
+            hostnames.org_changed(&org).await;
+        }
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
@@ -279,6 +292,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     // No park and no stop of an empty shard runs during the stop.
     drop(sweep);
     drop(restores);
+    drop(checks);
     stop(&front, &shards, &placement, &*timer).await;
     if let Some(tls) = &tls {
         // No write of the TLS store comes after this: the log writer and the lock of the root end after it.

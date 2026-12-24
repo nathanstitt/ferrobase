@@ -116,18 +116,19 @@ impl std::fmt::Debug for RouterTls {
     }
 }
 
-/// True when the org `org` has a TLS name (9-3 ruling 4): `active` or `suspended`, not hidden and not purged.
-fn has_name(org: &OrgRow) -> bool {
+/// True when the org `org` has a TLS name (9-3 ruling 4): `active` or `suspended`, not hidden and not purged. The
+/// verified custom host names of the org follow the same rule (ruling 11).
+pub(crate) fn has_name(org: &OrgRow) -> bool {
     !org.purged && !org.hidden && matches!(org.status, OrgStatus::Active | OrgStatus::Suspended)
 }
 
 impl RouterTls {
     /// Starts the TLS service of `settings` over `store`, on `clock`; the ACME client trusts `roots`. `None` when
     /// `router.tls.mode` is `none`. ACME mode then asks for the names of ruling 4 (each shown org that is active or
-    /// suspended, and `router.mail.mxHostname`) and releases each other stored `<slug>.<base>` name of the router: an
-    /// org that is hidden, purged or gone (a hide or a purge that a stop cut). The name of a deleted org stays until its
-    /// purge. Bind the TCP socket of the front before: a validation of the
-    /// first order then finds a port that listens.
+    /// suspended, `router.mail.mxHostname`, and each verified custom host name of such an org) and releases each other
+    /// stored name of the router: an org that is hidden, purged or gone (a hide or a purge that a stop cut), a custom
+    /// name that is not verified, an old MX host. The name of a deleted org stays until its purge. Bind the TCP socket of
+    /// the front before: a validation of the first order then finds a port that listens.
     ///
     /// # Errors
     /// Files: the checks of the files (`NotNamed` for a pair that does not cover `<base>` and `x.<base>`). Both modes: the
@@ -176,12 +177,16 @@ impl RouterTls {
             .map(|org| self.org_name(&org.slug))
             .collect();
         wanted.extend(settings.mail.mx_hostname.iter().cloned());
+        // Each verified custom host name of an org with a TLS name keeps its certificate over a restart (Task 5).
+        wanted.extend(crate::hostnames::Hostnames::wanted_tls_names(store).await?);
         for name in &wanted {
             self.request_logged(name).await;
         }
         let rows = Arc::clone(&self.store);
         let stored = ferrobase_spawn::spawn_blocking(move || rows.names()).await.map_err(|_| TlsError::Store)??;
-        let stale = stored.iter().filter(|row| row.package == OWNER && self.slug_of(&row.name).is_some());
+        // Each other name of the router goes: an org without a name, a custom host name that is not verified or whose org
+        // has no name, an old MX host. The name of a deleted org stays until its purge.
+        let stale = stored.iter().filter(|row| row.package == OWNER);
         for row in stale.filter(|row| !wanted.contains(&row.name) && !waiting.contains(&row.name)) {
             if let Err(error) = self.release(&row.name).await {
                 tracing::error!(name = row.name.as_str(), code = error.code(), "the TLS name of an org without a name cannot be released");
@@ -197,16 +202,16 @@ impl RouterTls {
         }
     }
 
+    /// True in ACME mode: only then does the service take names after its start.
+    #[must_use]
+    pub fn is_acme(&self) -> bool {
+        self.acme
+    }
+
     /// The TLS name of the org `slug`: `<slug>.<base>`.
     #[must_use]
     pub fn org_name(&self, slug: &str) -> String {
         format!("{slug}.{}", self.base)
-    }
-
-    /// The slug of a name `<slug>.<base>` of one label; `None` for another name.
-    fn slug_of<'a>(&self, name: &'a str) -> Option<&'a str> {
-        let label = name.strip_suffix(self.base.as_str())?.strip_suffix('.')?;
-        (!label.is_empty() && !label.contains('.')).then_some(label)
     }
 
     /// Asks the service for `name` with the owner [`OWNER`]: ACME mode stores it and starts its order; a name that is

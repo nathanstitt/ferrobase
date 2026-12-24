@@ -8,6 +8,7 @@ mod common;
 mod end_to_end;
 mod front;
 mod helper;
+mod hostnames;
 mod idle;
 mod open;
 mod org_files;
