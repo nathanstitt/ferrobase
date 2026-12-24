@@ -1,0 +1,9 @@
+import type { HybridObject } from 'react-native-nitro-modules'
+
+// The Nitro spec of {{Name}}. nitrogen makes the C++, Kotlin and Swift specs from it (nitrogen/generated).
+// Add a value to apiVersion when the API changes: in the spec, the Kotlin and Swift code, src/index.ts, and the API
+// version constant of the client (as DOWNLOAD_API_VERSION in client/src/files.native.ts).
+export interface {{Name}} extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
+    readonly apiVersion: number
+    example(): Promise<void>
+}

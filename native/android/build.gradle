@@ -1,0 +1,74 @@
+// The app provides the Android Gradle plugin and the Kotlin plugin (React Native template).
+apply plugin: 'com.android.library'
+apply plugin: 'org.jetbrains.kotlin.android'
+// Written by nitrogen: it adds nitrogen/generated/android/kotlin to the Java sources.
+apply from: '../nitrogen/generated/android/FerrobaseNative+autolinking.gradle'
+
+def safeExtGet(prop, fallback) {
+    rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+}
+
+// Build only the ABIs of the app, as the prefab libraries (React Native, Nitro) have no others.
+def reactNativeArchitectures() {
+    def value = findProperty('reactNativeArchitectures')
+    if (!value) {
+        return ['armeabi-v7a', 'x86', 'x86_64', 'arm64-v8a']
+    }
+    return value.toString().split(',').collect { it.trim() }.findAll { it }
+}
+
+android {
+    namespace 'com.margelo.nitro.ferrobase'
+    compileSdkVersion safeExtGet('compileSdkVersion', 36)
+    // The app packages libc++_shared from its own NDK. Use the same NDK, or the library can link symbols that it lacks.
+    ndkVersion rootProject.ext.ndkVersion
+
+    defaultConfig {
+        minSdkVersion safeExtGet('minSdkVersion', 24)
+        targetSdkVersion safeExtGet('targetSdkVersion', 36)
+
+        ndk {
+            abiFilters(*reactNativeArchitectures())
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags '-frtti -fexceptions -Wall -Wextra -fstack-protector-all'
+                // 16 KB pages: the React Native Gradle plugin gives this flag to app modules only, not to libraries.
+                arguments '-DANDROID_STL=c++_shared', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                abiFilters(*reactNativeArchitectures())
+            }
+        }
+    }
+
+    buildFeatures {
+        prefab true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'CMakeLists.txt'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+dependencies {
+    // The React Native Gradle plugin of the app sets the version. react-android gives OkHttp (4.9.2 in React Native
+    // 0.88) as an `api` dependency, as One uses it: no second OkHttp declaration, so the app has one OkHttp version.
+    implementation 'com.facebook.react:react-android'
+    // The project name that autolinking gives to the Nitro copy that One bundles.
+    implementation project(':react-native-nitro-modules')
+}

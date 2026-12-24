@@ -137,6 +137,11 @@ restore_node_modules() {
 trap restore_node_modules EXIT
 trap 'exit 130' INT TERM
 
+step "Nitro version rule (native/scripts/check-nitro.mjs)"
+# One Nitro version and one copy in the fixture, before any native build. The Node of the caller's PATH runs it, as it
+# runs pnpm above; the native build below has no Node.
+node "$REPO/native/scripts/check-nitro.mjs" --app "$FIXTURE"
+
 step "ota patch --check, fingerprint and bundle (no Node in the build: PATH has only the system directories)"
 # The installed One must have the launcher patch (patchedDependencies of pnpm-workspace.yaml): else the binary has
 # One's own launcher, which does not read the URL file of the app.

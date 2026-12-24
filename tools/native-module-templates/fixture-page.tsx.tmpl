@@ -1,0 +1,27 @@
+import { get{{Name}} } from '{{nativePackage}}'
+import { useState } from 'react'
+import { Pressable, Text, View } from 'react-native'
+
+// The lab page of {{Name}} (maestro/{{kebab}}.yaml). It shows the result of each call as text that Maestro reads.
+// It calls the hybrid object of {{nativePackage}} directly. When the module has a typed API in @ferrobase/client,
+// the page calls that API.
+export default function {{Name}}Page() {
+    const [result, setResult] = useState('')
+    const run = async () => {
+        try {
+            await get{{Name}}().example()
+            setResult('ok')
+        } catch (error) {
+            setResult(error instanceof Error ? error.message : String(error))
+        }
+    }
+    return (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+            <Text>ok:{{kebab}}</Text>
+            <Pressable testID="{{kebab}}-example" role="button" onPress={run}>
+                <Text>example</Text>
+            </Pressable>
+            <Text testID="{{kebab}}-result">{result}</Text>
+        </View>
+    )
+}

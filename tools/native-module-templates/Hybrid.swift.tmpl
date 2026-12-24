@@ -1,0 +1,10 @@
+import NitroModules
+
+// The iOS code of {{Name}}. Each method rejects until it has its code.
+class Hybrid{{Name}}: Hybrid{{Name}}Spec {
+    var apiVersion: Double { {{apiVersion}} }
+
+    func example() throws -> Promise<Void> {
+        return Promise.rejected(withError: RuntimeError.error(withMessage: "Unsupported: {{Name}}.example is not implemented"))
+    }
+}

@@ -1,0 +1,40 @@
+{
+    "$schema": "https://nitro.margelo.com/nitro.schema.json",
+    "cxxNamespace": [
+        "ferrobase"
+    ],
+    "ios": {
+        "iosModuleName": "FerrobaseNative"
+    },
+    "android": {
+        "androidNamespace": [
+            "ferrobase"
+        ],
+        "androidCxxLibName": "FerrobaseNative"
+    },
+    "autolinking": {
+        "FerrobaseDownload": {
+            "ios": {
+                "language": "swift",
+                "implementationClassName": "HybridFerrobaseDownload"
+            },
+            "android": {
+                "language": "kotlin",
+                "implementationClassName": "HybridFerrobaseDownload"
+            }
+        },
+        "FerrobaseSave": {
+            "ios": {
+                "language": "swift",
+                "implementationClassName": "HybridFerrobaseSave"
+            },
+            "android": {
+                "language": "kotlin",
+                "implementationClassName": "HybridFerrobaseSave"
+            }
+        }
+    },
+    "ignorePaths": [
+        "**/node_modules"
+    ]
+}

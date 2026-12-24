@@ -1,124 +1,160 @@
 import { c as _c } from "react/compiler-runtime";
-import packages from 'ferrobase:packages';
-import type { ClientPackageEntry, PackageSettingsScreen } from 'ferrobase:packages';
-import { Link } from 'one';
-import { StyleSheet, Text, View } from 'react-native';
+import { useParams } from 'one';
+import { useState } from 'react';
+import { type LayoutChangeEvent, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
-// The packages that have settings screens, each under its nav label (or its name when it has no nav entry).
-const withSettings = packages.filter(entry => entry.settings.length > 0);
-function ScreenLink(t0) {
+// A form that a page of another site shows in a frame (`/forms-embed.js`). The server lets only the origins that the
+// frame function of the package `notes` gives frame this page. The page runs signed out (no cookie crosses sites), and
+// it has no link into the rest of the app and no sign-in: the frame policy holds only for the document that the server
+// sent, not for a page that the frame opens after it.
+
+/**
+ * The origin of the page that framed this one: a message goes to that origin only, never to `'*'`. The browser's
+ * `location.ancestorOrigins` comes first (Chromium and WebKit), then the referrer. Null when the page is not in a frame,
+ * or when neither is there: then the page sends no message. Firefox has no `ancestorOrigins`, so a host that sends no
+ * referrer gets no messages in Firefox.
+ */
+function parentOrigin(): string | null {
+  const parent = globalThis.parent;
+  if (parent === undefined || parent === globalThis.window) return null;
+  const ancestor = globalThis.location?.ancestorOrigins?.[0];
+  if (ancestor !== undefined && ancestor !== 'null') return ancestor;
+  const referrer = globalThis.document?.referrer ?? '';
+  if (referrer === '') return null;
+  try {
+    return new URL(referrer).origin;
+  } catch {
+    return null;
+  }
+}
+function tellParent(message: Record<string, unknown>) {
+  const origin = parentOrigin();
+  if (origin !== null) globalThis.parent.postMessage(message, origin);
+}
+function useEmbedForm(token) {
   const $ = _c(6);
+  const [name, setName] = useState("");
+  const [sent, setSent] = useState(false);
+  const onLayout = _temp;
+  let t0;
+  if ($[0] !== token) {
+    t0 = () => {
+      setSent(true);
+      tellParent({
+        type: "ferrobase-form-submitted",
+        token
+      });
+    };
+    $[0] = token;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const submit = t0;
+  let t1;
+  if ($[2] !== name || $[3] !== sent || $[4] !== submit) {
+    t1 = {
+      name,
+      setName,
+      sent,
+      submit,
+      onLayout
+    };
+    $[2] = name;
+    $[3] = sent;
+    $[4] = submit;
+    $[5] = t1;
+  } else {
+    t1 = $[5];
+  }
+  return t1;
+}
+function _temp(event) {
+  tellParent({
+    type: "ferrobase-form-height",
+    height: Math.ceil(event.nativeEvent.layout.height)
+  });
+}
+export default function EmbedFormPage() {
+  const $ = _c(14);
+  const params = useParams();
   const {
     name,
-    screen
-  } = t0;
-  const t1 = `/settings/${name}/${screen.id}`;
-  const t2 = `settings-link-${name}-${screen.id}`;
-  let t3;
-  if ($[0] !== screen.label) {
-    t3 = <Text>{screen.label}</Text>;
-    $[0] = screen.label;
-    $[1] = t3;
-  } else {
-    t3 = $[1];
-  }
-  let t4;
-  if ($[2] !== t1 || $[3] !== t2 || $[4] !== t3) {
-    t4 = <Link href={t1} testID={t2} style={styles.link}>{t3}</Link>;
-    $[2] = t1;
-    $[3] = t2;
-    $[4] = t3;
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
-  return t4;
-}
-function PackageSettings(t0) {
-  const $ = _c(11);
-  const {
-    entry
-  } = t0;
-  let t1;
-  if ($[0] !== entry.name || $[1] !== entry.settings) {
-    let t2;
-    if ($[3] !== entry.name) {
-      t2 = screen => <ScreenLink key={screen.id} name={entry.name} screen={screen} />;
-      $[3] = entry.name;
-      $[4] = t2;
-    } else {
-      t2 = $[4];
-    }
-    t1 = entry.settings.map(t2);
-    $[0] = entry.name;
-    $[1] = entry.settings;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const links = t1;
-  const t2 = `settings-package-${entry.name}`;
-  const t3 = entry.nav?.label ?? entry.name;
-  let t4;
-  if ($[5] !== t3) {
-    t4 = <Text style={styles.subheading}>{t3}</Text>;
-    $[5] = t3;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  let t5;
-  if ($[7] !== links || $[8] !== t2 || $[9] !== t4) {
-    t5 = <View style={styles.group} testID={t2}>{t4}{links}</View>;
-    $[7] = links;
-    $[8] = t2;
-    $[9] = t4;
-    $[10] = t5;
-  } else {
-    t5 = $[10];
-  }
-  return t5;
-}
-export default function SettingsIndex() {
-  const $ = _c(2);
+    setName,
+    sent,
+    submit,
+    onLayout
+  } = useEmbedForm(params.token ?? "");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = withSettings.map(_temp);
+    t0 = <Text style={styles.title}>Tell us your name</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const groups = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View style={styles.screen}><Text style={styles.heading}>Settings</Text>{groups}</View>;
-    $[1] = t1;
+  if ($[1] !== name || $[2] !== setName) {
+    t1 = <TextInput testID="embed-name" style={styles.input} value={name} onChangeText={setName} placeholder="Name" />;
+    $[1] = name;
+    $[2] = setName;
+    $[3] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[3];
   }
-  return t1;
-}
-function _temp(entry) {
-  return <PackageSettings key={entry.name} entry={entry} />;
+  let t2;
+  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Send</Text>;
+    $[4] = t2;
+  } else {
+    t2 = $[4];
+  }
+  let t3;
+  if ($[5] !== submit) {
+    t3 = <Pressable testID="embed-submit" role="button" style={styles.button} onPress={submit}>{t2}</Pressable>;
+    $[5] = submit;
+    $[6] = t3;
+  } else {
+    t3 = $[6];
+  }
+  const t4 = sent ? "Sent" : "";
+  let t5;
+  if ($[7] !== t4) {
+    t5 = <Text testID="embed-sent">{t4}</Text>;
+    $[7] = t4;
+    $[8] = t5;
+  } else {
+    t5 = $[8];
+  }
+  let t6;
+  if ($[9] !== onLayout || $[10] !== t1 || $[11] !== t3 || $[12] !== t5) {
+    t6 = <View style={styles.form} testID="embed-form" onLayout={onLayout}>{t0}{t1}{t3}{t5}</View>;
+    $[9] = onLayout;
+    $[10] = t1;
+    $[11] = t3;
+    $[12] = t5;
+    $[13] = t6;
+  } else {
+    t6 = $[13];
+  }
+  return t6;
 }
 const styles = StyleSheet.create({
-  screen: {
+  form: {
     padding: 16,
-    gap: 8,
-    maxWidth: 640
+    gap: 12
   },
-  heading: {
-    fontSize: 24,
-    fontWeight: '600'
+  title: {
+    fontSize: 18
   },
-  subheading: {
-    fontSize: 18,
-    fontWeight: '600'
+  input: {
+    borderWidth: 1,
+    borderColor: '#888',
+    padding: 8
   },
-  group: {
-    gap: 4
-  },
-  link: {
-    paddingVertical: 4
+  button: {
+    padding: 8,
+    borderWidth: 1,
+    borderColor: '#888',
+    alignSelf: 'flex-start'
   }
 });

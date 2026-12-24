@@ -33,7 +33,11 @@
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"
         },
-        "./vite": "./src/vite.ts"
+        "./vite": "./src/vite.ts",
+        "./files": {
+            "react-native": "./src/files.native.ts",
+            "default": "./src/files.ts"
+        }
     },
     "imports": {
         "#dev-server": {

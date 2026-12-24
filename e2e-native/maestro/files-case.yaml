@@ -1,0 +1,14 @@
+# One case of app/files.tsx (lib/files-cases.ts): tap its button, wait for its verdict, and require `pass`. The
+# timeout is a hang guard only (the 300 MiB body on a slow host); no step depends on a time.
+appId: ${APP_ID}
+---
+- tapOn:
+    id: "files-run-${CASE}"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-${CASE}"
+        text: "${CASE}:(pass|fail)"
+    timeout: 600000
+- assertVisible:
+    id: "files-result-${CASE}"
+    text: "${CASE}:pass"

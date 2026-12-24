@@ -85,6 +85,7 @@ e2e-native/fixture/app/_layout.tsx
 e2e-native/fixture/app/assets.tsx
 e2e-native/fixture/app/depfix.tsx
 e2e-native/fixture/app/dev.tsx
+e2e-native/fixture/app/files.tsx
 e2e-native/fixture/app/gesture.tsx
 e2e-native/fixture/app/index.tsx
 e2e-native/fixture/app/live.tsx
@@ -109,6 +110,7 @@ e2e-native/fixture/lib/cycle-a.ts
 e2e-native/fixture/lib/cycle-b.ts
 e2e-native/fixture/lib/dev-helper.ts
 e2e-native/fixture/lib/dev-notes.ts
+e2e-native/fixture/lib/files-cases.ts
 e2e-native/fixture/lib/lazy.ts
 e2e-native/fixture/lib/ota-test-hooks.ts
 e2e-native/fixture/lib/ota.ts

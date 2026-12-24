@@ -1,0 +1,21 @@
+# {{Name}} (the lab page app/{{kebab}}.tsx): a deep link opens the page, with the update server of the run (${QUERY},
+# as maestro/open.yaml). The stub of each method rejects with Unsupported. Change the steps when the module has code.
+appId: ${APP_ID}
+---
+- clearState
+- stopApp
+- openLink: "ferrobasefixture:///{{kebab}}${QUERY}"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly.
+- extendedWaitUntil:
+    visible: "Open|ok:{{kebab}}"
+    timeout: 15000
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- tapOn:
+    id: "{{kebab}}-example"
+# The native error text can have a prefix (the class of the exception), so the match is a regex.
+- assertVisible: ".*Unsupported: {{Name}}\\.example is not implemented.*"
+- runFlow: mark.yaml

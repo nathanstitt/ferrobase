@@ -1,170 +1,419 @@
 import { c as _c } from "react/compiler-runtime";
-// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
-// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
-// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
-// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
-// tap shows `tap:<n>`.
-// The pan box (G43): its pan gesture has no `runOnJS(true)`, so gesture-handler runs its callbacks on the UI runtime,
-// and its own event code there (the event `callback` and `runWorklet` of useAnimatedGesture.ts) must be worklets.
-// That is so only when the build runs the worklets transform on node_modules; without it the pan throws on the
-// device ("Called 'callback'"). The tap box uses
-// `runOnJS(true)`, so its callbacks run on the JS thread and it does not find this fault. Each pan shows `pan:<n>`.
-import { Component, type ReactNode, useState } from 'react';
-import { Text, View } from 'react-native';
-import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
-import { runOnJS } from 'react-native-reanimated';
-class Probe extends Component<{
-  name: string;
-  children: ReactNode;
-}, {
-  error?: string;
-}> {
-  state: {
-    error?: string;
-  } = {};
-  static getDerivedStateFromError(error: Error) {
-    return {
-      error: String(error?.message ?? error)
+// The page of @ferrobase/client/files on a device (plan native-modules, Task 8; flows files, files-reload,
+// files-save-android and files-save-ios of e2e-native/run.sh). The start link gives origin A of the test server
+// (lib/files-server.py) as `files=<url>`. Each button runs one case of lib/files-cases.ts; its result shows as
+// `<case>:<verdict>` (testID files-result-<case>) and goes to the log as `[fixture] files <case> <verdict> <detail>`.
+// The cancel and reload steps start a download of the slow body, and the flow takes the next step after the first
+// progress event (`cancel:running`, `reload:running`). Each save gets the next number: `save-<n>:<verdict>`.
+import { useEffect, useRef, useState } from 'react';
+import { Pressable, Text, View } from 'react-native';
+import { buildNonce, log } from '../lib/app-log';
+import { afterCancel, cases, type Info, loadInfo, type Outcome, reload, reloadCheck, save, savePrepare, savePrepareDocuments, slowDownload, slowStop } from '../lib/files-cases';
+const CASES = Object.keys(cases);
+const STEPS = ['cancel', 'reload', 'reload-check', 'slow-stop', 'save-prepare', 'save-prepare-documents', 'save'];
+const RESULTS = [...CASES, ...STEPS];
+function Button(t0) {
+  const $ = _c(9);
+  const {
+    id,
+    label,
+    onPress,
+    disabled
+  } = t0;
+  let t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      padding: 6,
+      backgroundColor: "#e5e7eb"
     };
+    $[0] = t1;
+  } else {
+    t1 = $[0];
   }
-  componentDidCatch(error: Error) {
-    console.error(`[fixture-gesture] err:${this.props.name}: ${error?.message}`);
+  let t2;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      fontSize: 11,
+      color: "#111827"
+    };
+    $[1] = t2;
+  } else {
+    t2 = $[1];
   }
-  render() {
-    if (this.state.error) return <Text testID={`probe-${this.props.name}`}>{`err:${this.props.name}`}</Text>;
-    return <View style={{
-      alignItems: 'center',
-      gap: 12
-    }}>
-                {this.props.children}
-                <Text testID={`probe-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
-            </View>;
+  let t3;
+  if ($[2] !== label) {
+    t3 = <Text style={t2}>{label}</Text>;
+    $[2] = label;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
   }
+  let t4;
+  if ($[4] !== disabled || $[5] !== id || $[6] !== onPress || $[7] !== t3) {
+    t4 = <Pressable testID={id} role="button" disabled={disabled} onPress={onPress} style={t1}>{t3}</Pressable>;
+    $[4] = disabled;
+    $[5] = id;
+    $[6] = onPress;
+    $[7] = t3;
+    $[8] = t4;
+  } else {
+    t4 = $[8];
+  }
+  return t4;
 }
-function TapBox() {
-  const $ = _c(5);
-  const [taps, setTaps] = useState(0);
+function Result(t0) {
+  const $ = _c(4);
+  const {
+    name,
+    text
+  } = t0;
+  const t1 = `files-result-${name}`;
+  let t2;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[0] = t2;
+  } else {
+    t2 = $[0];
+  }
+  const t3 = text ?? `${name}:none`;
+  let t4;
+  if ($[1] !== t1 || $[2] !== t3) {
+    t4 = <Text testID={t1} style={t2}>{t3}</Text>;
+    $[1] = t1;
+    $[2] = t3;
+    $[3] = t4;
+  } else {
+    t4 = $[3];
+  }
+  return t4;
+}
+export default function FilesScreen() {
+  const $ = _c(70);
+  const [info, setInfo] = useState(null);
+  const [status, setStatus] = useState("files:loading");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = Gesture.Tap().runOnJS(true).onEnd(() => {
-      setTaps(_temp);
-    });
+    t0 = {};
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const tap = t0;
+  const [results, setResults] = useState(t0);
+  const abort = useRef(null);
+  const saves = useRef(0);
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      width: 160,
-      height: 160,
-      backgroundColor: "teal",
-      justifyContent: "center"
-    };
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = {
-      color: "white",
-      textAlign: "center"
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = () => {
+      loadInfo().then(loaded => {
+        setInfo(loaded);
+        setStatus("files:ready");
+      }, error => {
+        log(`files info fail ${String(error)}`);
+        setStatus(`files:error ${String(error)}`);
+      });
     };
+    t2 = [];
+    $[1] = t1;
     $[2] = t2;
   } else {
+    t1 = $[1];
     t2 = $[2];
   }
-  const t3 = `tap:${taps}`;
-  let t4;
-  if ($[3] !== t3) {
-    t4 = <GestureDetector gesture={tap}><View testID="gesture-box" style={t1}><Text testID="gesture-taps" style={t2}>{t3}</Text></View></GestureDetector>;
+  useEffect(t1, t2);
+  let t3;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = (name, t4) => {
+      const shown = t4 === undefined ? name : t4;
+      return outcome => {
+        log(`files ${shown} ${outcome.verdict} ${outcome.detail}`);
+        setResults(before => ({
+          ...before,
+          [name]: `${shown}:${outcome.verdict}`
+        }));
+      };
+    };
     $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  const show = t3;
+  let t4;
+  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = (name_0, running, t5) => {
+      const shown_0 = t5 === undefined ? name_0 : t5;
+      running.then(show(name_0, shown_0), error_0 => show(name_0, shown_0)({
+        verdict: "fail",
+        detail: String(error_0)
+      }));
+    };
     $[4] = t4;
   } else {
     t4 = $[4];
   }
-  return t4;
-}
-function _temp(n) {
-  return n + 1;
-}
-function PanBox() {
-  const $ = _c(9);
-  const [pans, setPans] = useState(0);
-  let t0;
-  if ($[0] !== pans) {
-    t0 = Gesture.Pan().onEnd(() => {
-      runOnJS(setPans)(pans + 1);
-    });
-    $[0] = pans;
-    $[1] = t0;
-  } else {
-    t0 = $[1];
-  }
-  const pan = t0;
-  let t1;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      width: 160,
-      height: 160,
-      backgroundColor: "purple",
-      justifyContent: "center"
-    };
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  let t2;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = {
-      color: "white",
-      textAlign: "center"
-    };
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  const t3 = `pan:${pans}`;
-  let t4;
-  if ($[4] !== t3) {
-    t4 = <View testID="pan-box" style={t1}><Text testID="gesture-pans" style={t2}>{t3}</Text></View>;
-    $[4] = t3;
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
+  const settle = t4;
   let t5;
-  if ($[6] !== pan || $[7] !== t4) {
-    t5 = <GestureDetector gesture={pan}>{t4}</GestureDetector>;
-    $[6] = pan;
-    $[7] = t4;
-    $[8] = t5;
-  } else {
-    t5 = $[8];
-  }
-  return t5;
-}
-export default function GestureScreen() {
-  const $ = _c(2);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center"
+  if ($[5] !== info) {
+    t5 = name_1 => () => {
+      if (info) {
+        settle(name_1, cases[name_1](info));
+      }
     };
-    $[0] = t0;
+    $[5] = info;
+    $[6] = t5;
   } else {
-    t0 = $[0];
+    t5 = $[6];
   }
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <GestureHandlerRootView nativeID="MARKER_GESTURE" style={t0}><Probe name="gesture"><TapBox /><PanBox /></Probe></GestureHandlerRootView>;
-    $[1] = t1;
+  const runCase = t5;
+  let t6;
+  if ($[7] !== info) {
+    t6 = () => {
+      if (!info) {
+        return;
+      }
+      const controller = new AbortController();
+      abort.current = controller;
+      settle("cancel", slowDownload(info, "slow.bin", controller.signal, show("cancel")).then(_temp));
+    };
+    $[7] = info;
+    $[8] = t6;
   } else {
-    t1 = $[1];
+    t6 = $[8];
   }
-  return t1;
+  const startCancel = t6;
+  let t7;
+  if ($[9] !== info) {
+    t7 = () => {
+      if (info) {
+        settle("reload", slowDownload(info, "reload.bin", undefined, show("reload")));
+      }
+    };
+    $[9] = info;
+    $[10] = t7;
+  } else {
+    t7 = $[10];
+  }
+  const startReload = t7;
+  let t8;
+  if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+    t8 = () => {
+      log("files reload now");
+      settle("reload", reload());
+    };
+    $[11] = t8;
+  } else {
+    t8 = $[11];
+  }
+  const doReload = t8;
+  let t9;
+  if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+    t9 = () => {
+      saves.current = saves.current + 1;
+      settle("save", save(`fixture-save-${buildNonce}.bin`), `save-${saves.current}`);
+    };
+    $[12] = t9;
+  } else {
+    t9 = $[12];
+  }
+  const nextSave = t9;
+  const off = info === null;
+  let t10;
+  if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
+    t10 = {
+      flex: 1,
+      paddingTop: 96,
+      paddingHorizontal: 8,
+      gap: 8
+    };
+    $[13] = t10;
+  } else {
+    t10 = $[13];
+  }
+  let t11;
+  if ($[14] !== status) {
+    t11 = <Text testID="files-status">{status}</Text>;
+    $[14] = status;
+    $[15] = t11;
+  } else {
+    t11 = $[15];
+  }
+  let t12;
+  if ($[16] === Symbol.for("react.memo_cache_sentinel")) {
+    t12 = {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      gap: 6
+    };
+    $[16] = t12;
+  } else {
+    t12 = $[16];
+  }
+  let t13;
+  if ($[17] !== off || $[18] !== runCase) {
+    t13 = CASES.map(name_2 => <Button key={name_2} id={`files-run-${name_2}`} label={name_2} onPress={runCase(name_2)} disabled={off} />);
+    $[17] = off;
+    $[18] = runCase;
+    $[19] = t13;
+  } else {
+    t13 = $[19];
+  }
+  let t14;
+  if ($[20] !== off || $[21] !== startCancel) {
+    t14 = <Button id="files-cancel-start" label="start slow download" onPress={startCancel} disabled={off} />;
+    $[20] = off;
+    $[21] = startCancel;
+    $[22] = t14;
+  } else {
+    t14 = $[22];
+  }
+  let t15;
+  if ($[23] === Symbol.for("react.memo_cache_sentinel")) {
+    t15 = () => abort.current?.abort();
+    $[23] = t15;
+  } else {
+    t15 = $[23];
+  }
+  let t16;
+  if ($[24] !== off) {
+    t16 = <Button id="files-cancel" label="abort download" onPress={t15} disabled={off} />;
+    $[24] = off;
+    $[25] = t16;
+  } else {
+    t16 = $[25];
+  }
+  let t17;
+  if ($[26] !== off || $[27] !== startReload) {
+    t17 = <Button id="files-reload-start" label="reload start" onPress={startReload} disabled={off} />;
+    $[26] = off;
+    $[27] = startReload;
+    $[28] = t17;
+  } else {
+    t17 = $[28];
+  }
+  let t18;
+  if ($[29] !== off) {
+    t18 = <Button id="files-reload" label="reload" onPress={doReload} disabled={off} />;
+    $[29] = off;
+    $[30] = t18;
+  } else {
+    t18 = $[30];
+  }
+  let t19;
+  if ($[31] !== info) {
+    t19 = () => info && settle("reload-check", reloadCheck(info));
+    $[31] = info;
+    $[32] = t19;
+  } else {
+    t19 = $[32];
+  }
+  let t20;
+  if ($[33] !== off || $[34] !== t19) {
+    t20 = <Button id="files-reload-check" label="reload check" onPress={t19} disabled={off} />;
+    $[33] = off;
+    $[34] = t19;
+    $[35] = t20;
+  } else {
+    t20 = $[35];
+  }
+  let t21;
+  if ($[36] !== info) {
+    t21 = () => info && settle("slow-stop", slowStop(info));
+    $[36] = info;
+    $[37] = t21;
+  } else {
+    t21 = $[37];
+  }
+  let t22;
+  if ($[38] !== off || $[39] !== t21) {
+    t22 = <Button id="files-slow-stop" label="slow stop" onPress={t21} disabled={off} />;
+    $[38] = off;
+    $[39] = t21;
+    $[40] = t22;
+  } else {
+    t22 = $[40];
+  }
+  let t23;
+  if ($[41] !== info) {
+    t23 = () => info && settle("save-prepare", savePrepare(info));
+    $[41] = info;
+    $[42] = t23;
+  } else {
+    t23 = $[42];
+  }
+  let t24;
+  if ($[43] !== off || $[44] !== t23) {
+    t24 = <Button id="files-save-prepare" label="prepare file" onPress={t23} disabled={off} />;
+    $[43] = off;
+    $[44] = t23;
+    $[45] = t24;
+  } else {
+    t24 = $[45];
+  }
+  let t25;
+  if ($[46] !== info) {
+    t25 = () => info && settle("save-prepare-documents", savePrepareDocuments(info));
+    $[46] = info;
+    $[47] = t25;
+  } else {
+    t25 = $[47];
+  }
+  let t26;
+  if ($[48] !== off || $[49] !== t25) {
+    t26 = <Button id="files-save-prepare-documents" label="prepare documents file" onPress={t25} disabled={off} />;
+    $[48] = off;
+    $[49] = t25;
+    $[50] = t26;
+  } else {
+    t26 = $[50];
+  }
+  let t27;
+  if ($[51] !== off) {
+    t27 = <Button id="files-save" label="open dialog" onPress={nextSave} disabled={off} />;
+    $[51] = off;
+    $[52] = t27;
+  } else {
+    t27 = $[52];
+  }
+  let t28;
+  if ($[53] !== t13 || $[54] !== t14 || $[55] !== t16 || $[56] !== t17 || $[57] !== t18 || $[58] !== t20 || $[59] !== t22 || $[60] !== t24 || $[61] !== t26 || $[62] !== t27) {
+    t28 = <View style={t12}>{t13}{t14}{t16}{t17}{t18}{t20}{t22}{t24}{t26}{t27}</View>;
+    $[53] = t13;
+    $[54] = t14;
+    $[55] = t16;
+    $[56] = t17;
+    $[57] = t18;
+    $[58] = t20;
+    $[59] = t22;
+    $[60] = t24;
+    $[61] = t26;
+    $[62] = t27;
+    $[63] = t28;
+  } else {
+    t28 = $[63];
+  }
+  let t29;
+  if ($[64] !== results) {
+    t29 = RESULTS.map(name_3 => <Result key={name_3} name={name_3} text={results[name_3]} />);
+    $[64] = results;
+    $[65] = t29;
+  } else {
+    t29 = $[65];
+  }
+  let t30;
+  if ($[66] !== t11 || $[67] !== t28 || $[68] !== t29) {
+    t30 = <View nativeID="MARKER_FILES" style={t10}>{t11}{t28}{t29}</View>;
+    $[66] = t11;
+    $[67] = t28;
+    $[68] = t29;
+    $[69] = t30;
+  } else {
+    t30 = $[69];
+  }
+  return t30;
+}
+function _temp(end) {
+  return afterCancel(end, "slow.bin");
 }

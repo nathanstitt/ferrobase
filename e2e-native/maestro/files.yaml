@@ -1,0 +1,80 @@
+# downloadToFile of @ferrobase/client/files on the device (app/files.tsx, lib/files-cases.ts), against the test server
+# of the run (lib/files-server.py; origin A in ${FILES}). The same flow on both platforms. Each case checks itself
+# against the server's /info and shows `<case>:pass` or `<case>:fail`; the log has the detail.
+#  big         300 MiB with caller headers: size, sha256 (native, in blocks), progress rule, no part file (G94)
+#  same        a same-origin redirect keeps the caller headers; no cookie is sent (S2)
+#  cross       a redirect to origin B drops all caller headers (S1)
+#  round       A → B → A: the headers stay dropped
+#  missing     404 gives HttpStatus 404, no file
+#  limit       Content-Length above maxBytes gives TooLarge before the first byte
+#  gzip        the file holds the decoded body; the total is not known
+#  gzip-limit  maxBytes holds while the decoded body is written
+#  chain       10 redirects pass, 11 give TooManyRedirects
+#  exists      a second download with no overwrite gives Exists and keeps the file
+#  cancel      at the first progress event the part file is there; the cancel gives Aborted, and then no part file
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: files-open.yaml
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: big
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: same
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: cross
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: round
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: missing
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: limit
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: gzip
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: gzip-limit
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: chain
+- runFlow:
+    file: files-case.yaml
+    env:
+        CASE: exists
+# The cancel comes after the first progress event (the page shows `cancel:running`), not after a time.
+- tapOn:
+    id: "files-cancel-start"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-cancel"
+        text: "cancel:(running|fail)"
+    timeout: 60000
+- assertVisible:
+    id: "files-result-cancel"
+    text: "cancel:running"
+- tapOn:
+    id: "files-cancel"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-cancel"
+        text: "cancel:(pass|fail)"
+    timeout: 60000
+- assertVisible:
+    id: "files-result-cancel"
+    text: "cancel:pass"
+- runFlow: mark.yaml

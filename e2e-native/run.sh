@@ -8,14 +8,18 @@
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages
-# safe-area live (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
-# package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig alias; memo =
-# the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
+# safe-area live files files-save (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of
+# the safe area package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig
+# alias; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
 # op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
 # writes with no server, then a start of the app with the runner's server; packages = the nav entry, the help topic
-# and the route of the fixture's package notes). The flow ota must be the only flow of its
-# run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below from 2 on are those of
-# the other flows.
+# and the route of the fixture's package notes; files = two steps of downloadToFile against lib/files-server.py: the
+# cases of maestro/files.yaml, then a JS reload during a download; files-save = saveFile through the system dialog,
+# and the runner checks the SHA-256 of the saved file on the device and deletes it). The flow ota must be the only
+# flow of its run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below from 2 on are
+# those of the other flows.
+# The flows files and files-save start the test server lib/files-server.py (two origins on ports from the system) at
+# their first step and stop it at the end of the run; the app gets origin A in its start link (maestro/files-open.yaml).
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
 # update server and the server of the flow queue are `ferrobase serve` of example/), and the release binary of
@@ -127,15 +131,19 @@ expected_checks() {
         q6-ocean) echo 8 ;;
         q6-sunset | q6-landscape) echo 7 ;;
         memo | memo-off | worklet) echo 8 ;;
+        files | files-save-ios | files-save-android) echo 6 ;;
+        files-reload) echo 7 ;;
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area live)
-EXPECTED_STEPS_ALL=31
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area live
+    files files-save)
+EXPECTED_STEPS_ALL=34
 # 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
-# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 249 of the
-# 31 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=264
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 271 of the
+# 34 steps, 1 that the server of the flow queue was ready, 1 that the server of the files flows was ready, 1 for the
+# bytes of the saved file, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=288
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -352,6 +360,48 @@ queue_server_stop() {
         rm -f "$RUN/queue-server.data"
     fi
 }
+# The test server of the flows files and files-save (lib/files-server.py): two origins on ports from the system, on the
+# host's loopback; its URLs use the host as the device reaches it ($HOST_LOOPBACK). It starts at the first step that
+# needs it (with one check) and runs to the end of the run. FILES_STATE: '' (not started), ok or failed.
+FILES_SERVER_PID=
+FILES_STATE=
+# files_server_start: starts the server and reads its ready line (an event: the line, or the end of the process).
+# Sets FILES_LINK (origin A, percent-encoded for the start link), FILES_BIG_SHA, FILES_A and FILES_B.
+files_server_start() {
+    local facts
+    : > "$RUN/files-server.out"
+    python3 -I "$HERE/lib/files-server.py" --host "$HOST_LOOPBACK" > "$RUN/files-server.out" 2> "$RUN/files-server.log" &
+    FILES_SERVER_PID=$!
+    "${ASSERT[@]}" wait "$RUN/files-server.out" 0 '"event": "ready"' "$FILES_SERVER_PID" > /dev/null \
+        2> "$RUN/files-server-wait.err" || return 1
+    facts=$(python3 -I - "$RUN/files-server.out" <<'PY'
+import json, sys, urllib.parse
+ready = json.loads(open(sys.argv[1]).readline())
+print(urllib.parse.quote(ready['a'], safe=''), ready['big']['sha256'], ready['a'], ready['b'])
+PY
+) || return 1
+    read -r FILES_LINK FILES_BIG_SHA FILES_A FILES_B <<< "$facts"
+}
+files_server_stop() {
+    [ -n "$FILES_SERVER_PID" ] || return 0
+    kill "$FILES_SERVER_PID" 2> /dev/null || true
+    wait "$FILES_SERVER_PID" 2> /dev/null || true
+    FILES_SERVER_PID=
+}
+# files_ready: 0 when the server runs; it starts it at the first call.
+files_ready() {
+    if [ -z "$FILES_STATE" ]; then
+        if files_server_start; then
+            FILES_STATE=ok
+            record ok "files: the test server is ready: A $FILES_A, B $FILES_B"
+        else
+            FILES_STATE=failed
+            record FAIL "files: the test server gave no ready line: $(tail -3 "$RUN/files-server.log" | tr '\n' ' ')(see $RUN/files-server.log); its steps do not run"
+            files_server_stop
+        fi
+    fi
+    [ "$FILES_STATE" = ok ]
+}
 trap 'queue_server_stop; queue_relay_stop' EXIT
 queue_relay_start || fail_setup "the relay of the flow queue gave no port: $(cat "$RUN/queue-relay.err")"
 echo "the relay of the flow queue listens on port $QUEUE_PORT"
@@ -523,6 +573,7 @@ fi
 
 echo "== device"
 cleanup() {
+    files_server_stop
     queue_server_stop
     queue_relay_stop
     log_reader_stop
@@ -564,7 +615,8 @@ LAUNCHES=0
 STEPS_RUN=0
 STOPPED=
 
-# step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
+# step <name> <flow> <launches: 0|1|2> [NAME=value ...] -- <check ...>
+# Launches is the number of JS starts of the step: 2 for a step whose flow reloads the JS once (files-reload).
 # Each flow gets QUERY, the query of the start link (maestro/open.yaml); QUERY=<text> sets it for the step only.
 # SCHEME=<light|dark> also sets the device's appearance at the start of the step (after the previous end marker):
 # the lines that the change makes belong to the step. Each step checks its own mark line: a positive control that
@@ -591,10 +643,10 @@ step() {
         record FAIL "$name: the flow file $file is missing"
         return 0
     fi
-    if [ "$launches" = 1 ]; then
+    if [ "$launches" != 0 ]; then
         MARK=0
-        LAUNCHES=$((LAUNCHES + 1))
-        set -- "$@" "count:1:^\\[fixture\\] start " "line:$START_LINE"
+        LAUNCHES=$((LAUNCHES + launches))
+        set -- "$@" "count:$launches:^\\[fixture\\] start " "line:$START_LINE"
     fi
     MARK=$((MARK + 1))
     [ -z "$scheme" ] || appearance "$scheme"
@@ -732,6 +784,35 @@ queue_steps() {
     queue_server_stop
 }
 
+# downloadToFile against the test server (maestro/files.yaml: 11 cases, each logs `pass` or `fail`), then a JS reload
+# during a download (maestro/files-reload.yaml: two JS starts; the check passes as kept or gone, app/files.tsx).
+files_steps() {
+    files_ready || return 0
+    step files files 1 "FILES=$FILES_LINK" -- \
+        'count:11:^\[fixture\] files [a-z0-9-]+ pass( |$)' 'noline:^\[fixture\] files [a-z0-9-]+ fail'
+    step files-reload files-reload 2 "FILES=$FILES_LINK" -- \
+        'line:^\[fixture\] files reload-check pass (kept|gone) ' 'line:^\[fixture\] files slow-stop pass' \
+        'noline:^\[fixture\] files [a-z0-9-]+ fail'
+}
+
+# saveFile through the system dialog (maestro/files-save-<platform>.yaml), then the bytes of the saved file on the
+# device: its SHA-256 must be the one of the server's big body. The runner deletes the file (it is not the app's, so
+# the next install keeps it).
+files_save_step() {
+    files_ready || return 0
+    local name="files-save-$PLATFORM" saved="fixture-save-$NONCE.bin" sha
+    step "$name" "$name" 1 "FILES=$FILES_LINK" -- \
+        'line:^\[fixture\] files save-[0-9]+ saved uri=' 'noline:^\[fixture\] files [a-z0-9-]+ fail'
+    [ -z "$STOPPED" ] || return 0
+    sha=$(saved_file_sha256 "$saved") || sha=
+    if [ "$sha" = "$FILES_BIG_SHA" ]; then
+        record ok "$name: the saved file $saved has the SHA-256 of the big body"
+    else
+        record FAIL "$name: the saved file $saved has the SHA-256 '${sha:-none: not found}' (want $FILES_BIG_SHA)"
+    fi
+    saved_file_remove "$saved" > /dev/null 2>&1 || record FAIL "$name: cannot delete the saved file $saved"
+}
+
 run_flow() {
     case "$1" in
         smoke) step smoke smoke 1 -- 'line:^\[fixture\] env FIXTURE_NOT_SET=undefined$' ;;
@@ -752,6 +833,8 @@ run_flow() {
         packages) step packages packages 1 "HOST=$HOST_LOOPBACK:$QUEUE_PORT" -- ;;
         safe-area) step safe-area safe-area 1 -- 'line:^\[fixture\] safe-area same=true$' 'noline:RNCSafeArea' ;;
         live) step live live 1 -- 'noline:^\[fixture-live\] err' ;;
+        files) files_steps ;;
+        files-save) files_save_step ;;
         *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]}; ota alone)" ;;
     esac
 }

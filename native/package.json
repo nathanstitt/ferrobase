@@ -1,0 +1,33 @@
+{
+    "name": "@ferrobase/native",
+    "version": "0.0.0",
+    "private": true,
+    "license": "MIT",
+    "description": "The native modules of Ferrobase (Nitro hybrid objects for Android and iOS).",
+    "type": "module",
+    "engines": {
+        "node": ">=26"
+    },
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "files": [
+        "src",
+        "android/build.gradle",
+        "android/CMakeLists.txt",
+        "android/src",
+        "ios",
+        "nitrogen/generated",
+        "nitro.json",
+        "FerrobaseNative.podspec"
+    ],
+    "scripts": {
+        "check-nitro": "node scripts/check-nitro.mjs",
+        "new-module": "node scripts/new-module.mjs",
+        "test": "node --test scripts/"
+    },
+    "peerDependencies": {
+        "react-native": "0.88.0",
+        "react-native-nitro-modules": "0.37.1"
+    }
+}

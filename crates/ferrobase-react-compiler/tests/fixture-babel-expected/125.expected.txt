@@ -1,160 +1,213 @@
 import { c as _c } from "react/compiler-runtime";
-import { useParams } from 'one';
-import { useState } from 'react';
-import { type LayoutChangeEvent, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useRouter } from 'one';
+import { useEffect, useState } from 'react';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { auth } from '../lib/auth';
 
-// A form that a page of another site shows in a frame (`/forms-embed.js`). The server lets only the origins that the
-// frame function of the package `notes` gives frame this page. The page runs signed out (no cookie crosses sites), and
-// it has no link into the rest of the app and no sign-in: the frame policy holds only for the document that the server
-// sent, not for a page that the frame opens after it.
+/** The message of a failure, for the page. */
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
-/**
- * The origin of the page that framed this one: a message goes to that origin only, never to `'*'`. The browser's
- * `location.ancestorOrigins` comes first (Chromium and WebKit), then the referrer. Null when the page is not in a frame,
- * or when neither is there: then the page sends no message. Firefox has no `ancestorOrigins`, so a host that sends no
- * referrer gets no messages in Firefox.
- */
-function parentOrigin(): string | null {
-  const parent = globalThis.parent;
-  if (parent === undefined || parent === globalThis.window) return null;
-  const ancestor = globalThis.location?.ancestorOrigins?.[0];
-  if (ancestor !== undefined && ancestor !== 'null') return ancestor;
-  const referrer = globalThis.document?.referrer ?? '';
-  if (referrer === '') return null;
-  try {
-    return new URL(referrer).origin;
-  } catch {
-    return null;
-  }
+// The token of the invite link: the server's mail and the CLI give `…/invite#token=…`. The fragment never reaches a
+// server log or a `Referer` header (1c spec 15.2).
+function inviteToken(): string | null {
+  return auth.tokenFromLocation(globalThis.location?.hash ?? '');
 }
-function tellParent(message: Record<string, unknown>) {
-  const origin = parentOrigin();
-  if (origin !== null) globalThis.parent.postMessage(message, origin);
+
+/** Takes the fragment out of the address bar, and keeps the router's history state. */
+function removeFragment() {
+  const location = globalThis.location;
+  if (location === undefined || location.hash === '') return;
+  globalThis.history?.replaceState(globalThis.history.state, '', location.pathname + location.search);
 }
-function useEmbedForm(token) {
-  const $ = _c(6);
-  const [name, setName] = useState("");
-  const [sent, setSent] = useState(false);
-  const onLayout = _temp;
+
+// The token is read one time, when the page loads, and kept in memory only: the page then takes it out of the address
+// bar, so that it is not in the history, a bookmark or a copied address (review 23, item 4). The router writes its first
+// address (with the fragment) in an effect of its own, which runs after the effects of the page in the same commit; so
+// the page removes the fragment in a task after that commit.
+function useInviteToken() {
+  const $ = _c(1);
+  const [token] = useState(inviteToken);
   let t0;
-  if ($[0] !== token) {
-    t0 = () => {
-      setSent(true);
-      tellParent({
-        type: "ferrobase-form-submitted",
-        token
-      });
-    };
-    $[0] = token;
-    $[1] = t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = [];
+    $[0] = t0;
   } else {
-    t0 = $[1];
+    t0 = $[0];
+  }
+  useEffect(_temp, t0);
+  return token;
+}
+
+// The form's state and its submit: R20 through `auth.acceptInvite`. The user is then signed in, and the notes page
+// shows. A pending step (a second factor) is not in this example: the page says so.
+function _temp() {
+  const task = setTimeout(removeFragment, 0);
+  return () => clearTimeout(task);
+}
+function useAcceptInvite() {
+  const $ = _c(10);
+  const router = useRouter();
+  const token = useInviteToken();
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [problem, setProblem] = useState("");
+  let t0;
+  if ($[0] !== name || $[1] !== password || $[2] !== router || $[3] !== token) {
+    t0 = () => {
+      if (token === null) {
+        setProblem("The link has no invite token");
+        return;
+      }
+      auth.acceptInvite(token, name, password).then(answer => {
+        if ("session" in answer) {
+          router.replace("/");
+        } else {
+          setProblem("This account needs a second factor, which this example does not have");
+        }
+      }, cause => setProblem(messageOf(cause)));
+    };
+    $[0] = name;
+    $[1] = password;
+    $[2] = router;
+    $[3] = token;
+    $[4] = t0;
+  } else {
+    t0 = $[4];
   }
   const submit = t0;
   let t1;
-  if ($[2] !== name || $[3] !== sent || $[4] !== submit) {
+  if ($[5] !== name || $[6] !== password || $[7] !== problem || $[8] !== submit) {
     t1 = {
       name,
       setName,
-      sent,
-      submit,
-      onLayout
+      password,
+      setPassword,
+      problem,
+      submit
     };
-    $[2] = name;
-    $[3] = sent;
-    $[4] = submit;
-    $[5] = t1;
+    $[5] = name;
+    $[6] = password;
+    $[7] = problem;
+    $[8] = submit;
+    $[9] = t1;
   } else {
-    t1 = $[5];
+    t1 = $[9];
   }
   return t1;
 }
-function _temp(event) {
-  tellParent({
-    type: "ferrobase-form-height",
-    height: Math.ceil(event.nativeEvent.layout.height)
-  });
+interface ProblemProps {
+  message: string;
 }
-export default function EmbedFormPage() {
-  const $ = _c(14);
-  const params = useParams();
+function Problem(t0) {
+  const $ = _c(2);
   const {
-    name,
-    setName,
-    sent,
-    submit,
-    onLayout
-  } = useEmbedForm(params.token ?? "");
+    message
+  } = t0;
+  if (message === "") {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="invite-error">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+
+/** The page of an invite link: the invited person sets a name and a password, and is signed in. */
+export default function Invite() {
+  const $ = _c(18);
+  const form = useAcceptInvite();
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <Text style={styles.title}>Tell us your name</Text>;
+    t0 = <Text style={styles.heading}>Accept the invite</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
   let t1;
-  if ($[1] !== name || $[2] !== setName) {
-    t1 = <TextInput testID="embed-name" style={styles.input} value={name} onChangeText={setName} placeholder="Name" />;
-    $[1] = name;
-    $[2] = setName;
+  if ($[1] !== form.name || $[2] !== form.setName) {
+    t1 = <TextInput style={styles.input} value={form.name} onChangeText={form.setName} placeholder="Name" testID="invite-name" />;
+    $[1] = form.name;
+    $[2] = form.setName;
     $[3] = t1;
   } else {
     t1 = $[3];
   }
   let t2;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text>Send</Text>;
-    $[4] = t2;
+  if ($[4] !== form.password || $[5] !== form.setPassword || $[6] !== form.submit) {
+    t2 = <TextInput style={styles.input} value={form.password} onChangeText={form.setPassword} placeholder="Password" secureTextEntry={true} onSubmitEditing={form.submit} testID="invite-password" />;
+    $[4] = form.password;
+    $[5] = form.setPassword;
+    $[6] = form.submit;
+    $[7] = t2;
   } else {
-    t2 = $[4];
+    t2 = $[7];
   }
   let t3;
-  if ($[5] !== submit) {
-    t3 = <Pressable testID="embed-submit" role="button" style={styles.button} onPress={submit}>{t2}</Pressable>;
-    $[5] = submit;
-    $[6] = t3;
+  if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = <Text>Accept</Text>;
+    $[8] = t3;
   } else {
-    t3 = $[6];
+    t3 = $[8];
   }
-  const t4 = sent ? "Sent" : "";
-  let t5;
-  if ($[7] !== t4) {
-    t5 = <Text testID="embed-sent">{t4}</Text>;
-    $[7] = t4;
-    $[8] = t5;
+  let t4;
+  if ($[9] !== form.submit) {
+    t4 = <Pressable style={styles.button} onPress={form.submit} testID="invite-submit">{t3}</Pressable>;
+    $[9] = form.submit;
+    $[10] = t4;
   } else {
-    t5 = $[8];
+    t4 = $[10];
+  }
+  let t5;
+  if ($[11] !== form.problem) {
+    t5 = <Problem message={form.problem} />;
+    $[11] = form.problem;
+    $[12] = t5;
+  } else {
+    t5 = $[12];
   }
   let t6;
-  if ($[9] !== onLayout || $[10] !== t1 || $[11] !== t3 || $[12] !== t5) {
-    t6 = <View style={styles.form} testID="embed-form" onLayout={onLayout}>{t0}{t1}{t3}{t5}</View>;
-    $[9] = onLayout;
-    $[10] = t1;
-    $[11] = t3;
-    $[12] = t5;
-    $[13] = t6;
+  if ($[13] !== t1 || $[14] !== t2 || $[15] !== t4 || $[16] !== t5) {
+    t6 = <View style={styles.screen} testID="invite">{t0}{t1}{t2}{t4}{t5}</View>;
+    $[13] = t1;
+    $[14] = t2;
+    $[15] = t4;
+    $[16] = t5;
+    $[17] = t6;
   } else {
-    t6 = $[13];
+    t6 = $[17];
   }
   return t6;
 }
 const styles = StyleSheet.create({
-  form: {
+  screen: {
     padding: 16,
-    gap: 12
+    gap: 8,
+    maxWidth: 400
   },
-  title: {
-    fontSize: 18
+  heading: {
+    fontSize: 24,
+    fontWeight: '600'
   },
   input: {
     borderWidth: 1,
-    borderColor: '#888',
+    borderColor: '#999',
     padding: 8
   },
   button: {
-    padding: 8,
     borderWidth: 1,
-    borderColor: '#888',
+    borderColor: '#999',
+    paddingVertical: 6,
+    paddingHorizontal: 10,
     alignSelf: 'flex-start'
+  },
+  error: {
+    color: '#b00020'
   }
 });

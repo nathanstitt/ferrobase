@@ -12,11 +12,12 @@
         "allowImportingTsExtensions": true,
         "verbatimModuleSyntax": true
     },
-    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts", "vitest.text.config.ts", "vitest.vite.config.ts"],
+    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts", "vitest.text.config.ts", "vitest.vite.config.ts", "vitest.files.config.ts"],
     // The fixture of the server types is an app with its own tsconfig, and it has files that must not compile. The
-    // native file of the updates module needs One's and React Native's types (example/tsconfig.updates.json).
+    // native file of the updates module needs One's and React Native's types (example/tsconfig.updates.json). The
+    // native file of the files module needs the types of @ferrobase/native (e2e-native/fixture/tsconfig.files.json).
     // The server code of the harness fixture and of the rpc fixture imports `ferrobase:server`, which only an app with
     // generated types has. The fixture of the vite plugin imports `@t/cal/api?optional`, which only the test's copy of
     // the app resolves.
-    "exclude": ["tests/fixtures/server", "tests/fixtures/harness", "tests/fixtures/rpc", "tests/fixtures/vite-optional", "src/updates.native.ts"]
+    "exclude": ["tests/fixtures/server", "tests/fixtures/harness", "tests/fixtures/rpc", "tests/fixtures/vite-optional", "src/updates.native.ts", "src/files.native.ts"]
 }
