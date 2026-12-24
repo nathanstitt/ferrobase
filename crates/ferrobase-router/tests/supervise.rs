@@ -1398,11 +1398,17 @@ async fn u14_control_reaches_post_org_control() {
 /// The other calls of the client against a `FakeShard`: read-only, snapshot, events and close.
 #[tokio::test]
 async fn the_other_calls_of_the_client() {
-    let (_dir, fake, client) = fake_shard();
+    let (dir, fake, client) = fake_shard();
     client.open(&open_body("a")).await.unwrap();
     assert_eq!(client.read_only("a", true).await.unwrap(), Some(42));
     assert_eq!(client.read_only("a", false).await.unwrap(), None);
-    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap().files, ["data.sqlite"]);
+    // The fake checks the directory of a snapshot as the shard does: an empty 0700 directory; another is refused.
+    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap_err().code(), Some("invalid_request"));
+    let snap = dir.path().join("snap");
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(client.snapshot("a", &snap).await.unwrap().files, ["data.sqlite"]);
+    assert_eq!(std::fs::read(snap.join("data.sqlite")).unwrap(), ferrobase_router::test_support::FAKE_SNAPSHOT);
     // `GET /org/events` is a long poll: the fake answers when the queue of the org has an event.
     let claim = ferrobase_shard_protocol::OrgEvent::Claim { kind: "hostname".into(), value: "shop.example".into() };
     fake.push_events("a", vec![claim.clone()]);

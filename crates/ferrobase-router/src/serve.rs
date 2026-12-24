@@ -278,6 +278,8 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     // Each open org polls its events from here on (9-3 ruling 14); the open owns the poll.
     let org_events = OrgEvents::new(Arc::clone(&timer), hostnames.clone(), mail_domains.clone());
     lifecycle.set_org_events(&org_events);
+    // The snapshot of a reverted move stays 7 days (9-3 ruling 24); the resume below sweeps once too.
+    let snapshots = lifecycle.start_snapshot_sweep().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
@@ -355,6 +357,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     tracing::info!("the router stops");
     // No park and no stop of an empty shard runs during the stop.
     drop(sweep);
+    drop(snapshots);
     drop(restores);
     drop(checks);
     drop(domain_checks);

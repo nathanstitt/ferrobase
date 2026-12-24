@@ -66,7 +66,12 @@ use crate::{
 #[path = "moves.rs"]
 mod moves;
 
-pub use moves::{DrainOutcome, END_WAIT, MoveError, MoveOutcome, Target};
+#[cfg(feature = "test-support")]
+pub use moves::restore_snapshot_traced;
+pub use moves::{
+    DrainOutcome, END_WAIT, MOVE_CLOSED, MOVE_KIND, MoveError, MoveOutcome, RESTORABLE, RestoreStep, SNAPSHOT_KEEP, SNAPSHOT_SWEEP_EVERY,
+    Target, restore_snapshot, snapshot_dir,
+};
 
 /// The drain of a close (ruling 15): the time that the shard gives the requests of the org to end.
 pub const DRAIN: Duration = Duration::from_secs(10);

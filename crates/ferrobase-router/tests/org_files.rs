@@ -341,7 +341,10 @@ fn o4_the_org_source_is_read_from_control_only() {
         .into_iter()
         .map(|entry| entry.path)
         .collect();
-    let want: BTreeSet<String> =
-        ["data", "operator.env", "runtime", "runtime/operator.env", "runtime/set.json", "tmp"].into_iter().map(String::from).collect();
+    // `tmp/move` is the empty directory of the snapshot of a move (9-3 ruling 24 (b)): the give takes it to the slot.
+    let want: BTreeSet<String> = ["data", "operator.env", "runtime", "runtime/operator.env", "runtime/set.json", "tmp", "tmp/move"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     assert_eq!(entries, want, "the walk of Give(Org) holds no control file");
 }

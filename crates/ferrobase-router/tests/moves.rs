@@ -1,6 +1,8 @@
-//! The moves of an org between shards, part 1 (plan 9-3, Task 9a: rulings 24-27; V1-V4, V9-V11).
+//! The moves of an org between shards (plan 9-3, Task 9: rulings 24-28; V1-V11 and V-E1).
 //!
-//! The tests run `Placement` and `Lifecycle` in the test's process over `Privileged::Direct`, on a `TestClock`. Each
+//! V-E1 runs the real router parts and the real shards of `tests/end_to_end.rs`. V8 stops a router as `tests/org_ops.rs`
+//! does: the end of the runtime that ran it (its children end with it), then a new start on the same root. The other
+//! tests run `Placement` and `Lifecycle` in the test's process over `Privileged::Direct`, on a `TestClock`. Each
 //! shard is a fake `ferrobase` (a shell script that writes the ready line and lives); after its ready line the hook of
 //! `Shards::on_ready` binds a `FakeShard` on its sockets. Each fake writes its steps into one journal that all the
 //! fakes share, so a test reads the order of the steps across the shards. Each open that a fake gets checks that no
@@ -13,21 +15,26 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
     admin::{Admin, AdminOp},
     builds::{Builds, build_stamp},
-    lifecycle::{DRAIN, DrainOutcome, END_WAIT, GetError, LifeEvent, Lifecycle, MoveError, MoveOutcome, OrgRequest, RouteState, Target},
+    lifecycle::{
+        DRAIN, DrainOutcome, END_WAIT, GetError, LifeEvent, Lifecycle, MoveError, MoveOutcome, OrgRequest, RestoreStep, RouteState,
+        SNAPSHOT_KEEP, Target, restore_snapshot, restore_snapshot_traced, snapshot_dir,
+    },
     org_files::OrgFiles,
+    packages::OrgOps,
     place::Placement,
     privileged::{Direct, Privileged, sha256_file},
     root::Root,
     settings::{PrivMode, RouterSettings},
     store::{NewOrg, OrgStatus, Store},
     supervise::{ShardHandle, Shards, client::CALL_LIMIT},
-    test_support::{FakeShard, OpenCheck},
+    test_support::{FAKE_SNAPSHOT, FakeShard, OpenCheck},
 };
 use ferrobase_shard_protocol::{CLOSE_PATH, OPEN_PATH, OpenBody, SNAPSHOT_PATH};
 use ferrobase_sync::{
@@ -37,7 +44,10 @@ use ferrobase_sync::{
 use ferrobase_testlog::Capturing;
 use tokio::sync::{Semaphore, broadcast, watch};
 
-use crate::common::{fake_bin, private_dir, unlock_tree};
+use crate::{
+    common::{fake_bin, mode_of, private_dir, unlock_tree},
+    org_ops::{Mode, runtime, wait_stopped_children},
+};
 
 /// The hash of the binary in the shard key of the tests.
 const BINARY: [u8; 32] = [7; 32];
@@ -100,7 +110,16 @@ struct Template {
     open_gate: Option<Arc<Semaphore>>,
     /// The refusals of each open of the next new fakes, one fake for each, in order.
     refuse_next_open: VecDeque<(u16, String)>,
+    /// The refusals of the open of one org of the next new fakes, one fake for each, in order. Unlike
+    /// `refuse_next_open`, the open comes to the fake first: its open check runs (the open hook of the world).
+    refuse_org_next: VecDeque<(String, (u16, String))>,
 }
+
+/// A hook of each open that a fake gets: the body and the generation of the shard.
+type OpenHook = Arc<dyn Fn(&OpenBody, u64) + Send + Sync>;
+
+/// One open that [`World::half_first_open`] saw: the generation of its shard, and the bytes of `db/data.sqlite` then.
+type OpenSeen = (u64, Option<Vec<u8>>);
 
 /// A started shard and the fake that serves its sockets.
 struct Attached {
@@ -110,14 +129,17 @@ struct Attached {
 
 /// The placement and the lifecycle of a test, with their root, clock and fakes.
 struct World {
-    _parent: tempfile::TempDir,
+    parent: Arc<tempfile::TempDir>,
     root: PathBuf,
     clock: TestClock,
     timer: Arc<dyn Timer>,
     settings: Arc<RouterSettings>,
     store: Store,
     lifecycle: Lifecycle,
+    ops: OrgOps,
     template: Arc<Mutex<Template>>,
+    /// The hook of each open of each fake, when a test set one.
+    open_hook: Arc<Mutex<Option<OpenHook>>>,
     attached: Arc<Mutex<Vec<Arc<Attached>>>>,
     count: watch::Receiver<usize>,
     /// The steps of all the fakes, in order: `<label> <step> <org>`; the label of the `i`th shard is `s<i>`.
@@ -138,10 +160,20 @@ fn private_file(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// The check of each open of the fake of the shard `me`: no other fake of a shard that runs holds the org.
-fn open_check(attached: &Arc<Mutex<Vec<Arc<Attached>>>>, violations: &Arc<Mutex<Vec<String>>>, me: u64) -> OpenCheck {
-    let (attached, violations) = (Arc::clone(attached), Arc::clone(violations));
+/// The check of each open of the fake of the shard `me`: no other fake of a shard that runs holds the org. Then the
+/// open hook of the world runs, when a test set one.
+fn open_check(
+    attached: &Arc<Mutex<Vec<Arc<Attached>>>>,
+    violations: &Arc<Mutex<Vec<String>>>,
+    hook: &Arc<Mutex<Option<OpenHook>>>,
+    me: u64,
+) -> OpenCheck {
+    let (attached, violations, hook) = (Arc::clone(attached), Arc::clone(violations), Arc::clone(hook));
     OpenCheck(Arc::new(move |open: &OpenBody| {
+        let hook = hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(open, me);
+        }
         let others: Vec<Arc<Attached>> =
             attached.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|one| one.handle.generation != me).cloned().collect();
         for other in others {
@@ -158,14 +190,22 @@ fn open_check(attached: &Arc<Mutex<Vec<Arc<Attached>>>>, violations: &Arc<Mutex<
 impl World {
     /// A world with the keys `shards` of `[shards]` and the lines `moves` of `[router.moves]`.
     async fn start(shards: &str, moves: &str) -> World {
-        let parent = private_dir();
+        World::start_in(Arc::new(private_dir()), true, shards, moves).await
+    }
+
+    /// The router in `parent`; with `fresh` it makes the root, the apps and the fake binary first, else it is the next
+    /// start of the router of that directory (on a new clock). As `serve`, the start reaps the shards of an earlier
+    /// router, gives each org directory back and resumes each operation with no end.
+    async fn start_in(parent: Arc<tempfile::TempDir>, fresh: bool, shards: &str, moves: &str) -> World {
         let root = parent.path().join("root");
         let app = parent.path().join("app");
-        std::fs::create_dir(&app).unwrap();
         let other_app = parent.path().join("other-app");
-        std::fs::create_dir(&other_app).unwrap();
-        let body = FAKE.replace("FAKE_ID", FAKE_ID);
-        let bin = fake_bin(parent.path(), "ferrobase", &body);
+        let bin = parent.path().join("ferrobase");
+        if fresh {
+            std::fs::create_dir(&app).unwrap();
+            std::fs::create_dir(&other_app).unwrap();
+            fake_bin(parent.path(), "ferrobase", &FAKE.replace("FAKE_ID", FAKE_ID));
+        }
         let clock = TestClock::at(1_000_000);
         let timer: Arc<dyn Timer> = Arc::new(clock.clone());
         let text = format!(
@@ -180,12 +220,15 @@ impl World {
             other_app.display(),
         );
         let settings = Arc::new(RouterSettings::parse(root.clone(), &text).unwrap());
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        private_file(&root.join("router.toml"), &text);
-        private_file(&root.join("operator.env"), &format!("FERROBASE_TEST_VALUE={SECRET}\n"));
+        if fresh {
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            private_file(&root.join("router.toml"), &text);
+            private_file(&root.join("operator.env"), &format!("FERROBASE_TEST_VALUE={SECRET}\n"));
+        }
         Root::check(&root, PrivMode::Direct).unwrap();
         let privileged = Arc::new(Privileged::Direct(Direct::with(&root, &bin, None, Arc::clone(&timer)).unwrap()));
+        privileged.reap().await.unwrap();
         let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer)).unwrap();
         let store = Store::open_file(&parent.path().join("router.sqlite")).unwrap();
         let builds =
@@ -195,22 +238,24 @@ impl World {
             Arc::clone(&settings),
             store.clone(),
             placement,
-            builds,
+            builds.clone(),
             Arc::clone(&privileged),
             shards.clone(),
             Arc::clone(&timer),
         );
+        lifecycle.give_back_all().await.unwrap();
         let template = Arc::new(Mutex::new(Template::default()));
+        let open_hook: Arc<Mutex<Option<OpenHook>>> = Arc::new(Mutex::new(None));
         let attached: Arc<Mutex<Vec<Arc<Attached>>>> = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::new(Mutex::new(Vec::new()));
         let violations = Arc::new(Mutex::new(Vec::new()));
         let (counter, count) = watch::channel(0usize);
         {
             let (template, attached, timer) = (Arc::clone(&template), Arc::clone(&attached), Arc::clone(&timer));
-            let (journal, violations) = (Arc::clone(&journal), Arc::clone(&violations));
+            let (journal, violations, hook) = (Arc::clone(&journal), Arc::clone(&violations), Arc::clone(&open_hook));
             shards.on_ready(Arc::new(move |handle: &ShardHandle| {
                 let fake = FakeShard::bind(&handle.config, &handle.http, &handle.listen, Arc::clone(&timer)).unwrap();
-                let check = open_check(&attached, &violations, handle.generation);
+                let check = open_check(&attached, &violations, &hook, handle.generation);
                 let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
                 {
                     let mut template = template.lock().unwrap_or_else(PoisonError::into_inner);
@@ -222,12 +267,50 @@ impl World {
                     if let Some((status, code)) = template.refuse_next_open.pop_front() {
                         state.refuse.insert(OPEN_PATH.to_string(), (status, code));
                     }
+                    if let Some((org, refusal)) = template.refuse_org_next.pop_front() {
+                        state.refuse_open.insert(org, refusal);
+                    }
                 }
                 attached.push(Arc::new(Attached { handle: handle.clone(), fake }));
                 counter.send_replace(attached.len());
             }));
         }
-        World { _parent: parent, root, clock, timer, settings, store, lifecycle, template, attached, count, journal, violations }
+        let ops = OrgOps::new(lifecycle.clone(), store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
+        guarded(ops.resume(&[])).await;
+        World { parent, root, clock, timer, settings, store, lifecycle, ops, template, open_hook, attached, count, journal, violations }
+    }
+
+    /// Sets the open hook of the fakes: `hook` runs at each open that a fake gets, before the open is recorded.
+    fn on_open(&self, hook: impl Fn(&OpenBody, u64) + Send + Sync + 'static) {
+        *self.open_hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    /// Sets an open hook that makes the first open from now on a failed open of the target: it writes half a main
+    /// database and its `-wal`, `-shm` and `-journal` files ([`half_open`]). The hook records, for each open, the
+    /// generation of its shard and the bytes of `db/data.sqlite` when the open came (before the half write).
+    fn half_first_open(&self) -> Arc<Mutex<Vec<OpenSeen>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        self.on_open(move |open, generation| {
+            let db = open.data.join("db");
+            let mut seen = recorded.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.push((generation, std::fs::read(db.join("data.sqlite")).ok()));
+            if seen.len() == 1 {
+                half_open(&db);
+            }
+        });
+        seen
+    }
+
+    /// The directory `orgs/<slug>/data/db/`.
+    fn db(&self, slug: &str) -> PathBuf {
+        self.root.join("orgs").join(slug).join("data").join("db")
+    }
+
+    /// The id of the last `move` operation of `slug`.
+    async fn move_id(&self, slug: &str) -> i64 {
+        let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
+        self.store.operations(&row.id).await.unwrap().into_iter().rev().find(|op| op.kind == "move").expect("a move row").id
     }
 
     /// Makes the org `slug` of `plan`, `active`, with a valid build: the key `key_for(n)` and the hash of its org files.
@@ -606,8 +689,8 @@ async fn v4_the_wait_for_requests_has_a_bound() {
 // ---------------------------------------------------------------------------------------------------------------------
 // A failed open in the target.
 
-/// Ruling 24 (part 1; the restore of the snapshot is part 2): when the open in T fails after the close, the org opens
-/// again in a shard of its key (not T), and the outcome is `Reverted`; the row ends `reverted`.
+/// Ruling 24: when the open in T fails after the close, the org opens again in a shard of its key (not T), and the
+/// outcome is `Reverted`; the row ends `reverted` (the restore of the snapshot: `v5_reverted`).
 #[tokio::test]
 async fn v_a_failed_target_open_opens_the_org_again() {
     let world = World::start("cap = 3\n", "").await;
@@ -622,11 +705,298 @@ async fn v_a_failed_target_open_opens_the_org_again() {
     assert_eq!(world.violations(), Vec::<String>::new());
 }
 
-/// A failed open in T and a failed second open: the move gives `Unavailable`, the org is closed and the row ends
-/// `failed` (9a; 9b restores the snapshot here). Each open came only after S answered the close (checklist 2). The
-/// twin is `v_a_failed_target_open_opens_the_org_again`.
+// ---------------------------------------------------------------------------------------------------------------------
+// V5 the revert restores the snapshot.
+
+/// The bytes that a failed open in the target leaves in the main database (carry 6).
+const HALF: &[u8] = b"half a database of the failed open";
+
+/// The files that [`half_open`] writes into `db/`.
+const HALF_FILES: [&str; 4] = ["data.sqlite", "data.sqlite-journal", "data.sqlite-shm", "data.sqlite-wal"];
+
+/// What a failed open of the target can leave (carry 6): half a main database, and a `-wal`, `-shm` and `-journal` file
+/// of it in `db`.
+fn half_open(db: &Path) {
+    std::fs::create_dir_all(db).unwrap();
+    for name in HALF_FILES {
+        let bytes: &[u8] = if name == "data.sqlite" { HALF } else { name.as_bytes() };
+        std::fs::write(db.join(name), bytes).unwrap();
+    }
+}
+
+/// The names of the entries of `dir`, as a set; an empty set when it does not exist.
+fn names_in(dir: &Path) -> BTreeSet<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return BTreeSet::new() };
+    entries.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// A set of names.
+fn set_of(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// V5 (ruling 24; carries 3 and 6): the open in T fails after it wrote half a database and a WAL. The router removes the
+/// `-wal`, `-shm` and `-journal` files, writes the snapshot's main database back, and only then opens the org again in a
+/// shard of its key (not T); the outcome is `Reverted`, and the snapshot stays in `control/deploy/a/move-<id>/` (0700).
 #[tokio::test]
-async fn v_both_opens_fail() {
+async fn v5_reverted() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    let seen = world.half_first_open();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
+    let s1 = world.shard(1).await;
+    let db = world.db("a");
+    assert_eq!(std::fs::read(db.join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the main database is the snapshot's");
+    assert_eq!(names_in(&db), set_of(&["data.sqlite"]), "no -wal, -shm or -journal file of the failed open stays");
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(seen.len(), 2, "the open in T and the second open: {seen:?}");
+    assert_eq!(seen[0].0, s1.handle.generation, "the first open is the one in T");
+    assert_eq!(seen[1].1.as_deref(), Some(FAKE_SNAPSHOT), "the second open came after the restore");
+    assert_ne!(seen[1].0, s1.handle.generation, "the second open is not in T");
+    assert_eq!(world.open_in("a"), Some(seen[1].0));
+    let kept = snapshot_dir(&world.root, "a", world.move_id("a").await);
+    assert_eq!(mode_of(&kept), 0o700, "the snapshot directory is 0700");
+    assert_eq!(names_in(&kept), set_of(&["data.sqlite"]));
+    assert_eq!(std::fs::read(kept.join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the snapshot is kept after a revert");
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// V5 (ruling 24; carries 1 and 2): a `done` move deletes its snapshot; each open makes `orgs/<slug>/tmp/move/` again,
+/// empty and 0700 (the fake refuses a snapshot into any other directory, as the shard does).
+#[tokio::test]
+async fn v5_a_done_move_deletes_its_snapshot() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Done));
+    let snapshot = snapshot_dir(&world.root, "a", world.move_id("a").await);
+    assert!(std::fs::symlink_metadata(&snapshot).is_err(), "the snapshot of a done move is deleted: {}", snapshot.display());
+    let fresh = world.root.join("orgs").join("a").join("tmp").join("move");
+    assert_eq!(mode_of(&fresh), 0o700);
+    assert_eq!(names_in(&fresh), BTreeSet::new(), "the open in T made the directory of the next snapshot again, empty");
+}
+
+/// V5 (carry 1, ruling 24 (b)): a `tmp/move/` that is not empty (a cut move left it) is made again empty at the open, so
+/// the snapshot of the next move passes the check of the shard. The twin is `v1_order`.
+#[tokio::test]
+async fn v5_a_move_directory_that_is_not_empty_is_made_again() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    let stale = world.root.join("orgs").join("a").join("tmp").join("move");
+    std::fs::create_dir_all(stale.join("deeper")).unwrap();
+    std::fs::write(stale.join("data.sqlite"), "an old snapshot").unwrap();
+    // The right mode and user: only its entries make the directory wrong.
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o700)).unwrap();
+    world.open("a").await;
+    assert_eq!(names_in(&stale), BTreeSet::new());
+    assert_eq!(mode_of(&stale), 0o700);
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Done));
+}
+
+/// V5 (ruling 24): the snapshot of a `reverted` move stays for `SNAPSHOT_KEEP` (7 days) after the end of the move, and
+/// the sweep deletes it then, not before.
+#[tokio::test]
+async fn v5_the_snapshot_of_a_revert_stays_seven_days() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
+    let kept = snapshot_dir(&world.root, "a", world.move_id("a").await);
+    assert_eq!(world.lifecycle.sweep_snapshots().await, 0);
+    world.clock.advance(SNAPSHOT_KEEP - Duration::from_millis(1));
+    assert_eq!(world.lifecycle.sweep_snapshots().await, 0, "the snapshot stays until its time is over");
+    assert!(kept.is_dir());
+    world.clock.advance(Duration::from_millis(1));
+    assert_eq!(world.lifecycle.sweep_snapshots().await, 1, "the sweep deletes the snapshot after 7 days");
+    assert!(std::fs::symlink_metadata(&kept).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// V6 the restore writes only the listed files.
+
+/// V6 (checklist 15): a snapshot that holds a file `x` that its answer does not name is not restored: nothing is
+/// written into `db/` (no `x`, the files of the failed open stay as they are), and the org stays unavailable with the
+/// row `restoring`. The twin is `v5_reverted`.
+#[tokio::test]
+async fn v6_restore_writes_only_listed_files() {
+    let capture = Capturing::start();
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    {
+        let mut state = s0.fake.state();
+        let files = [("data.sqlite", FAKE_SNAPSHOT.to_vec()), ("x", b"a file of no database".to_vec())];
+        state.snapshot_files = Some(files.into_iter().map(|(name, bytes)| (name.to_string(), bytes)).collect());
+        state.snapshot_answer = Some(vec!["data.sqlite".to_string()]);
+    }
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    world.half_first_open();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
+    let db = world.db("a");
+    assert_eq!(names_in(&db), set_of(&HALF_FILES), "the restore wrote nothing and removed nothing");
+    assert_eq!(std::fs::read(db.join("data.sqlite")).unwrap(), HALF);
+    assert_eq!(world.operations("a").await, [op("move", "restoring", false)]);
+    assert!(matches!(world.get("a").await, Err(GetError::Unavailable { .. })), "the org is unavailable");
+    move_error_line(&capture, "unavailable until its restore ends", 1);
+}
+
+/// V6 (checklist 15): a snapshot whose `logs.sqlite` is a symbolic link to a file outside is not restored and the link
+/// is not followed: `db/` gets no `logs.sqlite`, and the file outside is as it was. The twin is `v5_reverted`.
+#[tokio::test]
+async fn v6_a_link_in_the_snapshot_is_not_followed() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let outside = world.parent.path().join("outside");
+    std::fs::write(&outside, "a file outside the snapshot").unwrap();
+    let s0 = world.shard(0).await;
+    {
+        let mut state = s0.fake.state();
+        state.snapshot_links.insert("logs.sqlite".to_string(), outside.clone());
+        state.snapshot_answer = Some(vec!["data.sqlite".to_string(), "logs.sqlite".to_string()]);
+    }
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    world.half_first_open();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
+    let db = world.db("a");
+    assert_eq!(names_in(&db), set_of(&HALF_FILES), "no logs.sqlite, and nothing removed");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "a file outside the snapshot");
+    assert_eq!(world.operations("a").await, [op("move", "restoring", false)]);
+}
+
+/// The files of [`restore_scene`]: an org directory with the files of a failed open in `data/db/`, and a snapshot
+/// directory (0700) with a main database and a log database.
+struct RestoreScene {
+    dir: tempfile::TempDir,
+    org: PathBuf,
+    snap: PathBuf,
+}
+
+impl RestoreScene {
+    fn db(&self) -> PathBuf {
+        self.org.join("data").join("db")
+    }
+
+    /// Each file below the directory of the scene with its bytes, and each link with its target.
+    fn tree(&self) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![self.dir.path().to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if meta.file_type().is_symlink() {
+                    out.insert(path.clone(), std::fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes());
+                } else if meta.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    stack.push(path);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A new [`RestoreScene`].
+fn restore_scene() -> RestoreScene {
+    let dir = private_dir();
+    let org = dir.path().join("org");
+    half_open(&org.join("data").join("db"));
+    let snap = dir.path().join("snap");
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(snap.join("data.sqlite"), FAKE_SNAPSHOT).unwrap();
+    std::fs::write(snap.join("logs.sqlite"), "the log database").unwrap();
+    RestoreScene { dir, org, snap }
+}
+
+/// The names `names` as the file list of a snapshot answer.
+fn listed(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// V6 (ruling 24, checklist 27): the restore removes the `-wal`, `-shm` and `-journal` files of each restored database
+/// first, then writes each file into a temp file, syncs it, renames it, and syncs `db/`. The temp files do not stay.
+#[test]
+fn v6_the_order_of_a_restore() {
+    let scene = restore_scene();
+    let mut steps = Vec::new();
+    restore_snapshot_traced(&scene.org, &scene.snap, &listed(&["data.sqlite", "logs.sqlite"]), &mut steps).unwrap();
+    let removed = |name: &str| RestoreStep::Removed(name.to_string());
+    let want = [
+        removed("data.sqlite-wal"),
+        removed("data.sqlite-shm"),
+        removed("data.sqlite-journal"),
+        RestoreStep::SyncedDir,
+        RestoreStep::SyncedFile("data.sqlite".to_string()),
+        RestoreStep::Renamed("data.sqlite".to_string()),
+        RestoreStep::SyncedFile("logs.sqlite".to_string()),
+        RestoreStep::Renamed("logs.sqlite".to_string()),
+        RestoreStep::SyncedDir,
+    ];
+    assert_eq!(steps, want);
+    assert_eq!(names_in(&scene.db()), set_of(&["data.sqlite", "logs.sqlite"]), "no -wal, -shm, -journal or temp file stays");
+    assert_eq!(std::fs::read(scene.db().join("data.sqlite")).unwrap(), FAKE_SNAPSHOT);
+    assert_eq!(std::fs::read_to_string(scene.db().join("logs.sqlite")).unwrap(), "the log database");
+}
+
+/// V6 (checklist 15, 27): each snapshot that a check refuses fails the restore closed: no file below the scene changes
+/// (also not the target of a link). The twin is `v6_the_order_of_a_restore`.
+#[test]
+fn v6_the_restore_refuses_each_bad_snapshot() {
+    type Change = fn(&RestoreScene);
+    let both = ["data.sqlite", "logs.sqlite"];
+    let cases: [(&str, &[&str], Change); 10] = [
+        ("an extra file", &["data.sqlite"], |_| {}),
+        ("a listed file that is a link", &both, |scene| {
+            std::fs::remove_file(scene.snap.join("logs.sqlite")).unwrap();
+            std::os::unix::fs::symlink(scene.dir.path().join("outside"), scene.snap.join("logs.sqlite")).unwrap();
+            std::fs::write(scene.dir.path().join("outside"), "outside").unwrap();
+        }),
+        ("a name outside the list", &["data.sqlite", "logs.sqlite", "secret.key"], |scene| {
+            std::fs::write(scene.snap.join("secret.key"), "a key").unwrap();
+        }),
+        ("a name with a path", &["data.sqlite", "../escape"], |scene| std::fs::remove_file(scene.snap.join("logs.sqlite")).unwrap()),
+        ("no main database", &["logs.sqlite"], |scene| std::fs::remove_file(scene.snap.join("data.sqlite")).unwrap()),
+        ("a listed file that is absent", &both, |scene| std::fs::remove_file(scene.snap.join("logs.sqlite")).unwrap()),
+        ("a name twice", &["data.sqlite", "data.sqlite", "logs.sqlite"], |_| {}),
+        ("a snapshot directory of mode 0755", &both, |scene| {
+            std::fs::set_permissions(&scene.snap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }),
+        ("a link in place of db/", &both, |scene| {
+            let elsewhere = scene.dir.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::rename(scene.db(), scene.dir.path().join("old-db")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, scene.db()).unwrap();
+        }),
+        ("a link in place of the snapshot directory", &both, |scene| {
+            std::fs::rename(&scene.snap, scene.dir.path().join("real-snap")).unwrap();
+            std::os::unix::fs::symlink(scene.dir.path().join("real-snap"), &scene.snap).unwrap();
+        }),
+    ];
+    for (what, files, change) in cases {
+        let scene = restore_scene();
+        change(&scene);
+        let before = scene.tree();
+        let restored = restore_snapshot(&scene.org, &scene.snap, &listed(files));
+        assert!(restored.is_err(), "{what}: the restore is refused");
+        assert!(scene.tree() == before, "{what}: no file changed");
+    }
+}
+
+/// A failed open in T and a failed second open: the move gives `Unavailable`; the org is unavailable (a request gets
+/// `Unavailable`, not an open), the row stays `restoring`, and the move writes one `error` line (V7, checklist 34). The
+/// snapshot was written back before the second open. Each open came only after S answered the close (checklist 2).
+/// The twin is `v_a_failed_target_open_opens_the_org_again`.
+#[tokio::test]
+async fn v7_restore_fails() {
     let capture = Capturing::start();
     let world = World::start("cap = 3\n", "").await;
     world.ready("a", "shared", 1).await;
@@ -637,8 +1007,9 @@ async fn v_both_opens_fail() {
         world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
     }
     assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
-    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the org is closed");
-    assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
+    assert!(matches!(world.get("a").await, Err(GetError::Unavailable { .. })), "the org is unavailable");
+    assert_eq!(world.operations("a").await, [op("move", "restoring", false)]);
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the restore ran before the second open");
     let journal = world.journal_of("a");
     let closed = at(&journal, "s0 closed a");
     // The first line is the open before the move.
@@ -647,7 +1018,175 @@ async fn v_both_opens_fail() {
     assert!(later.iter().all(|i| *i > closed), "each open came after the close answered: {journal:?}");
     assert!(world.lifecycle.shard_list().into_iter().all(|shard| !shard.orgs.contains("a")), "no shard holds the org");
     assert_eq!(world.violations(), Vec::<String>::new());
-    move_error_line(&capture, "did not open in its target or again", 2);
+    move_error_line(&capture, "unavailable until its restore ends", 2);
+}
+
+/// V7 (ruling 24): the retry of the failed restores (as the start of the router does) restores the snapshot again and
+/// opens the org when the shards open it again; the row ends `reverted`. The twin is `v7_restore_fails`.
+#[tokio::test]
+async fn v7_the_retry_opens_the_org_again() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    s0.fake.state().refuse_open.insert("a".to_string(), (500, "open_failed".to_string()));
+    for _ in 0..2 {
+        world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    }
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
+    // S and T answered `open_failed`, so each is excluded for the org until it ends: the retry opens it in a new shard.
+    world.template().refuse_next_open.clear();
+    std::fs::write(world.db("a").join("data.sqlite"), HALF).unwrap();
+    let admin = Admin::start(world.store.clone(), &world.settings, Arc::new(world.ops.clone()), Arc::clone(&world.timer)).await.unwrap();
+    assert_eq!(guarded(admin.retry_restores()).await, ["a"]);
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the retry restored the snapshot again");
+    let s2 = world.shard(2).await;
+    assert_eq!(world.open_in("a"), Some(s2.handle.generation));
+    assert_ne!(s2.handle.generation, s0.handle.generation);
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// V8 a move that a stop of the router cut.
+
+/// V8 (checklist 23): a router that stops after the close in S (here: at the open in T, before the directory goes to
+/// T) leaves the row `closed` and the snapshot below `control/deploy/`. The next start writes the snapshot back (over
+/// what the data directory holds then, and with no `-wal` of it) and opens the org; the row ends `reverted`.
+#[test]
+fn v8_a_cut_after_the_close_restores_and_reopens() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    let id = first.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), true, "cap = 3\n", "").await;
+        world.ready("a", "shared", 1).await;
+        world.open("a").await;
+        let mut events = world.lifecycle.events();
+        world.lifecycle.give_gate(Arc::new(Semaphore::new(0)));
+        let mut task = world.spawn_move("a", Target::Placement);
+        let before_give = |event: &LifeEvent| matches!(event, LifeEvent::BeforeGive { slug, .. } if slug == "a");
+        assert!(until(&mut task, life_event(&mut events, before_give)).await.is_some(), "the move came to the open in T");
+        assert_eq!(world.operations("a").await, [op("move", "closed", false)], "the row says that S closed the org");
+        world.move_id("a").await
+    });
+    // The stop: the end of the runtime ends the move at its gate, and kills the shards.
+    first.shutdown_background();
+    wait_stopped_children(parent.path());
+    let db = parent.path().join("root/orgs/a/data/db");
+    half_open(&db);
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), false, "cap = 3\n", "").await;
+        assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+        assert_eq!(std::fs::read(db.join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the start wrote the snapshot back");
+        assert_eq!(names_in(&db), set_of(&["data.sqlite"]));
+        assert!(world.open_in("a").is_some(), "the start opened the org again");
+        assert!(snapshot_dir(&world.root, "a", id).is_dir(), "the snapshot of a revert stays");
+    });
+}
+
+/// V8 (checklist 23): a router that stops after read-only went on and before the close: the shard ended with the stop,
+/// so the data never changed after read-only. The next start restores nothing (the data directory stays as it is),
+/// sends no read-only to any shard, and ends the row; the next request opens the org.
+#[test]
+fn v8_a_cut_after_read_only_restores_nothing() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    first.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), true, "cap = 3\n", "").await;
+        world.ready("a", "shared", 1).await;
+        world.open("a").await;
+        let s0 = world.shard(0).await;
+        s0.fake.state().read_only_gate = Some(Arc::new(Semaphore::new(0)));
+        let mut task = world.spawn_move("a", Target::Placement);
+        assert!(until(&mut task, s0.fake.read_only_came(1)).await.is_some(), "read-only came");
+        assert_eq!(world.operations("a").await, [op("move", "started", false)]);
+    });
+    first.shutdown_background();
+    wait_stopped_children(parent.path());
+    let db = parent.path().join("root/orgs/a/data/db");
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(db.join("data.sqlite"), "the live data").unwrap();
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), false, "cap = 3\n", "").await;
+        assert_eq!(world.operations("a").await, [op("move", "kept_old", true)]);
+        assert_eq!(std::fs::read_to_string(db.join("data.sqlite")).unwrap(), "the live data", "nothing was restored");
+        assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+        assert_eq!(world.started(), 0, "no shard started for the resume, so no read-only went to one");
+        world.open("a").await;
+        assert_eq!(world.open_in("a"), Some(world.shard(0).await.handle.generation), "the next request opens the org");
+    });
+}
+
+/// V8 (checklist 23): a `move` row with no end in the state `started` while its org is open in a shard that runs (the
+/// end of a move that the store did not write): the resume turns read-only off in that shard and ends the row; the org
+/// stays open there. The twin, with no shard that runs, is `v8_a_cut_after_read_only_restores_nothing`.
+#[tokio::test]
+async fn v8_a_started_row_with_its_shard_running_turns_read_only_off() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    let source = world.open("a").await;
+    let s0 = world.shard(0).await;
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    world.store.start_operation(&row.id, "move", world.clock.now_ms()).await.unwrap();
+    guarded(world.ops.resume(&[])).await;
+    assert_eq!(s0.fake.state().read_only, [("a".to_string(), false)], "read-only went off in the shard that runs");
+    assert_eq!(world.operations("a").await, [op("move", "kept_old", true)]);
+    assert_eq!(world.open_in("a"), Some(source));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// V-E1 real shards.
+
+/// V-E1 (ruling 24): a move of a real org between two real shards. A row written in S is readable in T after the move;
+/// a write while read-only is on gets the core's read-only answer through the router, and after read-only goes off a
+/// write passes (the twin).
+#[tokio::test]
+async fn v_e1_real_move() {
+    let scene = crate::end_to_end::scene(Mode::Direct).await;
+    let world = &scene.world;
+    let row = crate::end_to_end::write_note(world, "a1", "before-move").await;
+    let source = crate::end_to_end::handle_of(world, "a1");
+    let client = source.client(Arc::clone(&world.timer));
+    guarded(client.read_only("a1", true)).await.unwrap();
+    let (status, body) = world.http("a1", "POST", "/api/demo/note", Some(&crate::end_to_end::note("in-read-only"))).await;
+    assert_eq!(status, 503, "the core's read-only answer: {body}");
+    assert!(body.contains("read_only"), "the core's read-only code: {body}");
+    guarded(client.read_only("a1", false)).await.unwrap();
+    let passed = crate::end_to_end::write_note(world, "a1", "writable").await;
+    assert_eq!(guarded(world.lifecycle.move_org("a1", Target::Placement)).await, Ok(MoveOutcome::Done));
+    let target = crate::end_to_end::handle_of(world, "a1");
+    assert_ne!(target.generation, source.generation, "the org is in another shard");
+    let (_, rows) = crate::end_to_end::watch(&scene, "a1").await;
+    assert_eq!(rows, BTreeSet::from([row, passed]), "T reads the rows that S wrote, and not the refused one");
+    crate::end_to_end::write_note(world, "a1", "after-move").await;
+}
+
+/// Carry 8: on real shards, `org plan --now` of an open org moves it (the row `move` ends `done`) and `shard drain`
+/// moves each org of the shard and then stops it; each org keeps its rows.
+#[tokio::test]
+async fn v_e1_plan_now_and_drain_on_real_shards() {
+    let scene = crate::end_to_end::scene(Mode::Direct).await;
+    let world = &scene.world;
+    let mut rows = std::collections::BTreeMap::new();
+    for slug in crate::end_to_end::SHARED {
+        rows.insert(slug, crate::end_to_end::write_note(world, slug, &format!("r-{slug}")).await);
+    }
+    let shared = crate::end_to_end::handle_of(world, "a1");
+    world.run(AdminOp::OrgPlan { slug: "a2".into(), plan: "backed".into(), now: true }).await.unwrap();
+    let a2 = world.store.org_by_slug("a2").await.unwrap().unwrap();
+    let moves: Vec<String> =
+        world.store.operations(&a2.id).await.unwrap().into_iter().filter(|op| op.kind == "move").map(|op| op.state).collect();
+    assert_eq!(moves, ["done"], "the plan change of an open org is a move");
+    let drained = world.run(AdminOp::ShardDrain { name: shared.name.clone() }).await.unwrap();
+    assert_eq!(drained["stopped"], true, "the drained shard stops: {drained}");
+    guarded(shared.ended()).await;
+    for slug in crate::end_to_end::SHARED {
+        assert_ne!(crate::end_to_end::handle_of(world, slug).generation, shared.generation, "{slug} left the drained shard");
+        let (_, seen) = crate::end_to_end::watch(&scene, slug).await;
+        assert_eq!(seen, BTreeSet::from([rows[slug].clone()]), "{slug} keeps its rows");
+    }
 }
 
 /// A close that S refuses with a code (checklist 2): S holds the org, so no target opens; the route is closed and the

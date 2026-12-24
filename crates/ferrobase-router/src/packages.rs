@@ -255,6 +255,8 @@ impl OrgOps {
             };
             self.resume_one(row, &operation).await;
         }
+        // The snapshots of the moves whose time is over (9-3 ruling 24), after the cut moves ended.
+        self.inner.lifecycle.sweep_snapshots().await;
         for slug in purges {
             let row = match self.inner.store.org_by_slug(slug).await {
                 Ok(Some(row)) => row,
@@ -281,6 +283,11 @@ impl OrgOps {
     /// line, the operation stays open (the org does not open), and the next start tries again.
     async fn resume_one(&self, row: &OrgRow, operation: &OperationRow) {
         let inner = &self.inner;
+        // A move has its own end (9-3 checklist 23): a restore of its snapshot, or none.
+        if operation.kind == crate::lifecycle::MOVE_KIND {
+            inner.lifecycle.resolve_move(&row.slug, operation).await;
+            return;
+        }
         let (root, id) = (&inner.settings.root, operation.id);
         let end = |state: &'static str, note: &'static str| async move {
             let detail = json!({ "error": note }).to_string();

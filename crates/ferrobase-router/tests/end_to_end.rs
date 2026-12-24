@@ -42,7 +42,7 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use crate::org_ops::{Mode, OWNER, World, dechunk, start_of, token_of};
 
 /// The orgs of the shared plan `basic`: one shard.
-const SHARED: [&str; 3] = ["a1", "a2", "a3"];
+pub(crate) const SHARED: [&str; 3] = ["a1", "a2", "a3"];
 
 /// The org of the plan `solo` (`shared = false`): a shard of its own.
 const SOLO: &str = "s1";
@@ -67,8 +67,8 @@ type Socket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
 
 /// The router of a test with its four orgs, and the access token and the refresh token of the first superuser of each
 /// org.
-struct Scene {
-    world: World,
+pub(crate) struct Scene {
+    pub(crate) world: World,
     tokens: BTreeMap<&'static str, String>,
     refresh: BTreeMap<&'static str, String>,
 }
@@ -86,7 +86,7 @@ async fn create_orgs(world: &World) -> BTreeMap<&'static str, String> {
 }
 
 /// The scene: a router in `mode` with its four orgs, each first superuser signed in at its own host.
-async fn scene(mode: Mode) -> Scene {
+pub(crate) async fn scene(mode: Mode) -> Scene {
     let world = World::start(mode).await;
     let (mut tokens, mut refresh) = (BTreeMap::new(), BTreeMap::new());
     for (slug, link) in create_orgs(&world).await {
@@ -112,12 +112,12 @@ async fn sign_in(world: &World, slug: &str, link: &str) -> (String, String) {
 }
 
 /// The body of the note `name`.
-fn note(name: &str) -> Value {
+pub(crate) fn note(name: &str) -> Value {
     json!({ "id": test_id(name), "title": name })
 }
 
 /// Writes the note `name` in `slug` at its own host, and gives its id.
-async fn write_note(world: &World, slug: &str, name: &str) -> String {
+pub(crate) async fn write_note(world: &World, slug: &str, name: &str) -> String {
     let (status, text) = world.http(slug, "POST", "/api/demo/note", Some(&note(name))).await;
     assert_eq!(status, 200, "the note {name} of {slug}: {text}");
     test_id(name)
@@ -183,7 +183,7 @@ async fn sync_socket(scene: &Scene, slug: &str) -> Socket {
 /// A sync socket of one org with the subscription `s1` to the notes, and the last commit seq that it got: the seq of its
 /// snapshot, then the seq of each `commit` frame that the test read. A session drops each commit at or below the last
 /// one that it sent, so a leaked commit can be seen only when its seq is above this value.
-struct Watch {
+pub(crate) struct Watch {
     slug: &'static str,
     socket: Socket,
     seq: u64,
@@ -217,7 +217,7 @@ impl Watch {
 
 /// A sync socket of `slug` with the subscription `s1` to the notes, and the ids of its snapshot but the seed note (at
 /// most one row with the title [`SEED_TITLE`]).
-async fn watch(scene: &Scene, slug: &'static str) -> (Watch, BTreeSet<String>) {
+pub(crate) async fn watch(scene: &Scene, slug: &'static str) -> (Watch, BTreeSet<String>) {
     let mut socket = sync_socket(scene, slug).await;
     socket.send(Message::text(json!({ "t": "sub", "id": "s1", "collection": "demo/notes", "where": null }).to_string())).await.unwrap();
     loop {
@@ -235,7 +235,7 @@ async fn watch(scene: &Scene, slug: &'static str) -> (Watch, BTreeSet<String>) {
 }
 
 /// The shard that serves `slug` now.
-fn handle_of(world: &World, slug: &str) -> ShardHandle {
+pub(crate) fn handle_of(world: &World, slug: &str) -> ShardHandle {
     match world.lifecycle.route_state(slug) {
         RouteState::Open(handle) => *handle,
         other => panic!("{slug} is not open: {other:?}"),

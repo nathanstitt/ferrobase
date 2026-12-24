@@ -94,6 +94,13 @@ pub struct FakeState {
     pub snapshots: Vec<(String, PathBuf)>,
     /// A refusal of the snapshot of one org, by org name: the status and the code (after it was recorded).
     pub refuse_snapshot: BTreeMap<String, (u16, String)>,
+    /// The files that each snapshot writes into its directory, by name, after the checks of the directory (plan 9-3,
+    /// Task 9b). `None`: one file `data.sqlite` with the bytes [`FAKE_SNAPSHOT`].
+    pub snapshot_files: Option<BTreeMap<String, Vec<u8>>>,
+    /// The symbolic links that each snapshot makes in its directory: the name and the target.
+    pub snapshot_links: BTreeMap<String, PathBuf>,
+    /// The file names of the answer of each snapshot. `None`: the names of the files of `snapshot_files`.
+    pub snapshot_answer: Option<Vec<String>>,
     /// The name of this fake in the shared journal.
     pub label: String,
     /// A journal that more fakes share: each fake writes `<label> <step> <org>` for each read-only (`read_only_on`,
@@ -695,6 +702,41 @@ async fn pass(gate: Option<Arc<Semaphore>>) {
     }
 }
 
+/// The bytes of the file `data.sqlite` that a snapshot of a [`FakeShard`] writes by default.
+pub const FAKE_SNAPSHOT: &[u8] = b"the main database of the fake snapshot";
+
+/// The snapshot of a [`FakeShard`] into `dir`, after the checks of the real shard (`check_snapshot_dir`): an absolute
+/// directory that is not a link, of this user, of mode 0700, and empty. It writes the files and the links of `state`,
+/// and gives the names of its answer.
+///
+/// # Errors
+///
+/// A check that fails, or an error of a write.
+fn write_snapshot(state: &FakeState, dir: &Path) -> std::io::Result<Vec<String>> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let refuse = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_string());
+    if !dir.is_absolute() {
+        return Err(refuse("not absolute"));
+    }
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW).open(dir)?;
+    let meta = opened.metadata()?;
+    if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
+        return Err(refuse("another user or mode"));
+    }
+    if std::fs::read_dir(dir)?.next().is_some() {
+        return Err(refuse("not empty"));
+    }
+    let default = BTreeMap::from([("data.sqlite".to_string(), FAKE_SNAPSHOT.to_vec())]);
+    let files = state.snapshot_files.as_ref().unwrap_or(&default);
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes)?;
+    }
+    for (name, target) in &state.snapshot_links {
+        std::os::unix::fs::symlink(target, dir.join(name))?;
+    }
+    Ok(state.snapshot_answer.clone().unwrap_or_else(|| files.keys().cloned().collect()))
+}
+
 /// `POST /shard/open`: it is recorded, waits at the open gate, and then opens the org or gives the refusal of its org.
 async fn open(body: &[u8], shared: &Shared, now: u64) -> Result<Response<Full<Bytes>>, Infallible> {
     let bytes = lock(shared).answer_bytes;
@@ -825,7 +867,11 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
             if let Some((status, code)) = refusal {
                 return refused(status, &code, bytes);
             }
-            Ok(json(StatusCode::OK, &SnapshotAnswer { seq: 42, files: vec!["data.sqlite".to_string()] }, bytes))
+            let dir = state.snapshots.last().map_or_default(|(_, dir)| dir.clone());
+            match write_snapshot(&state, &dir) {
+                Ok(files) => Ok(json(StatusCode::OK, &SnapshotAnswer { seq: 42, files }, bytes)),
+                Err(_) => refused(400, "invalid_request", bytes),
+            }
         }
         (Method::POST, CONTROL_PATH) => {
             let Ok(control) = serde_json::from_slice::<ControlBody>(&body) else { return refused(400, "invalid_request", bytes) };

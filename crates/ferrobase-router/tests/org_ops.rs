@@ -776,7 +776,7 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
 ///
 /// The wait is a poll of the process table that ends on an event (each process is gone), with `HANG_GUARD` as its only
 /// bound: it is not a guess of how long an end takes, and a slow host only makes it poll more times.
-fn wait_stopped_children(parent: &Path) {
+pub(crate) fn wait_stopped_children(parent: &Path) {
     let mut stack = vec![parent.join("root/run")];
     let mut pids = Vec::new();
     while let Some(dir) = stack.pop() {

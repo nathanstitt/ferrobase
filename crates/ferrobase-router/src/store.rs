@@ -1081,6 +1081,49 @@ impl Store {
         .await
     }
 
+    /// Sets the state of the running operation `id` to `state` and its note to `detail`; it stays with no end (the steps
+    /// of a move, plan 9-3 ruling 24). `detail` never holds a secret.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownOperation`] when no running operation has the id, or a failure of the store.
+    pub async fn set_operation_step(&self, id: i64, state: &str, detail: &str) -> Result<(), StoreError> {
+        let (state, detail) = (state.to_owned(), detail.to_owned());
+        self.write(move |conn| {
+            let changed = conn
+                .prepare_cached("UPDATE operations SET state = ?2, detail = ?3 WHERE id = ?1 AND ended_at IS NULL")?
+                .execute(params![id, state, detail])?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownOperation) }
+        })
+        .await
+    }
+
+    /// The operation `id`, or `None` when no operation has the id.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn operation(&self, id: i64) -> Result<Option<OperationRow>, StoreError> {
+        self.read(move |conn| {
+            let row = conn
+                .prepare_cached("SELECT id, org, kind, state, started_at, ended_at, detail FROM operations WHERE id = ?1")?
+                .query_row(params![id], |row| {
+                    Ok(OperationRow {
+                        id: row.get(0)?,
+                        org: row.get(1)?,
+                        kind: row.get(2)?,
+                        state: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                        detail: row.get(6)?,
+                    })
+                })
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
     /// True when the org `org` (an org id) has an operation with no end: the org does not open until it ends (I1).
     ///
     /// # Errors
