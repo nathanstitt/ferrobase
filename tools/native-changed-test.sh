@@ -43,7 +43,7 @@ expect true build-binaries 'e2e-native/build-binaries.sh\n'
 expect true lib-android-network 'e2e-native/lib/android-network-config.py\n'
 expect true lib-ios-network 'e2e-native/lib/ios-network-config.sh\n'
 expect true lib-ios-prebuilt 'e2e-native/lib/ios-prebuilt.sh\n'
-expect true workflow '.github/workflows/ci.yml\n'
+expect true workflow '.github/workflows/native.yml\n'
 expect true this-script 'tools/native-changed.sh\n'
 expect true this-test 'tools/native-changed-test.sh\n'
 expect true one-of-many 'client/src/sync.ts\nnative/nitro.json\ndocs/a.md\n'
@@ -61,6 +61,7 @@ expect false lib-test 'e2e-native/lib/ios-network-config-test.sh\n'
 expect false other-runner 'e2e-native/run.sh\n'
 expect false fixture-ios-prefix 'e2e-native/fixture/iosx/a\n'
 expect false other-workflow '.github/workflows/site.yml\n'
+expect false ci-workflow '.github/workflows/ci.yml\n'
 expect false template-prefix 'tools/native-module-templates-old/a\n'
 
 # The git cases. A repository with one base commit; each case is a branch from it.
@@ -91,6 +92,9 @@ expect_git false git-other-change main docs
 # A move out of native/: the path that went away counts.
 (cd "$repo" && g checkout -q -b move main && g mv native/a.txt docs/b.txt && g commit -q -m move)
 expect_git true git-move-out main move
+# A path that is not ASCII: git must not quote it ("native/\303\251.txt" in quotes matches no rule).
+(cd "$repo" && g checkout -q -b utf8 main && echo a > "native/é.txt" && g add -A && g commit -q -m utf8)
+expect_git true git-non-ascii main utf8
 # A native change on the base after the branch point is no change of the branch (the diff starts at the merge base).
 (cd "$repo" && g checkout -q -b later main && echo c > native/a.txt && g commit -q -am later)
 expect_git false git-base-moved later docs

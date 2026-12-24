@@ -1,0 +1,131 @@
+name: native
+# The native modules (native/, plan docs/plans/2026-12-23-native-modules.md, H3). A pull request runs on Linux x86 only.
+# The daily schedule (the time of ci.yml) and a run that is started by hand (workflow_dispatch, on any branch) also run on
+# macOS.
+#
+# The cheap checks run on each run: the test of the path rule, the Nitro version rule against the fixture, the check of
+# the committed nitrogen output and the generator tests. The native builds run on a pull request only when
+# tools/native-changed.sh prints true (its diff from the merge base touches the native code), and always on the schedule
+# and by hand. Linux x86 builds Android: the Kotlin tests of the pure rules (a JVM build) and Gradle assembleDebug
+# (arm64-v8a) of the fixture after `one prebuild`. The arm runner has no Android SDK. macOS: the Swift tests of the pure
+# rules and xcodebuild Debug of the fixture for the simulator. Devices stay local. No cache: a cache of Gradle would be
+# saved by every run, not only by main (the cache rule of ci.yml).
+on:
+    pull_request:
+    schedule:
+        - cron: '17 5 * * *'
+    workflow_dispatch:
+# A new commit on a pull request cancels the run of the commit before it.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+    native:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","macos-15"]' || '["ubuntu-24.04"]') }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 90
+        steps:
+            # The full history: the path rule diffs from the merge base of the pull request.
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+            - run: tools/native-changed-test.sh
+            # A failure of git fails the step: the builds are never skipped by an error. The workflow has no push
+            # trigger, so no rewound branch can give a base that is gone.
+            - name: Does the change touch the native code
+              id: changed
+              env:
+                  EVENT: ${{ github.event_name }}
+                  BASE: ${{ github.event.pull_request.base.sha }}
+              run: |
+                  if [ "$EVENT" = pull_request ]; then
+                      native=$(tools/native-changed.sh "$BASE" HEAD)
+                  else
+                      native=true
+                  fi
+                  echo "native: $native"
+                  echo "native=$native" >> "$GITHUB_OUTPUT"
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: shellcheck@0.11.0
+            - run: shellcheck -x tools/native-changed.sh tools/native-changed-test.sh
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            # Node 26 or later (`engines` in native/package.json).
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 26
+            # nitrogen and the Nitro types are in native/codegen only; native/node_modules must never exist (check-nitro
+            # fails on it).
+            - run: pnpm install --frozen-lockfile
+              working-directory: native/codegen
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
+            - run: node native/scripts/check-nitro.mjs --app e2e-native/fixture
+            - run: node native/scripts/new-module.mjs --check
+            - run: node --test scripts/
+              working-directory: native
+            # The Swift tests of the pure rules (swiftc, no Xcode project).
+            - if: runner.os == 'macOS'
+              run: native/ios/rules-test/run.sh
+            # The Android build needs about 18 GB. The Android SDK and the tool cache (setup-java) stay.
+            - name: Free disk for the Android build
+              if: runner.os == 'Linux' && steps.changed.outputs.native == 'true'
+              run: |
+                  df -h /
+                  for dir in /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell \
+                      /usr/local/julia*; do
+                      sudo rm -rf "$dir" &
+                  done
+                  wait
+                  df -h /
+            - uses: actions/setup-java@v4
+              if: runner.os == 'Linux' && steps.changed.outputs.native == 'true'
+              with:
+                  distribution: temurin
+                  java-version: '17'
+            # FIXTURE_RUNTIME_VERSION is not set: a build check needs no runtime version (vite.config.ts writes 'unset').
+            - name: one prebuild --platform android
+              if: runner.os == 'Linux' && steps.changed.outputs.native == 'true'
+              working-directory: e2e-native/fixture
+              run: pnpm exec one prebuild --platform android
+            # The Gradle wrapper of the generated project runs the JVM build of the rules too: one pinned Gradle, and
+            # no other download of it.
+            - name: The Kotlin tests of the pure rules
+              if: runner.os == 'Linux' && steps.changed.outputs.native == 'true'
+              run: e2e-native/fixture/android/gradlew --no-daemon -p native/android/rules-test test
+            # As e2e-native/build-binaries.sh android debug (that script runs on macOS only).
+            - name: gradle assembleDebug (arm64-v8a)
+              if: runner.os == 'Linux' && steps.changed.outputs.native == 'true'
+              working-directory: e2e-native/fixture/android
+              run: |
+                  ./gradlew --no-daemon generateCodegenArtifactsFromSchema
+                  ./gradlew --no-daemon -PreactNativeArchitectures=arm64-v8a assembleDebug
+                  ls -l app/build/outputs/apk/debug/app-debug.apk
+            # One's prebuild also runs pod install.
+            - name: one prebuild --platform ios
+              if: runner.os == 'macOS' && steps.changed.outputs.native == 'true'
+              working-directory: e2e-native/fixture
+              run: pnpm exec one prebuild --platform ios
+            # As e2e-native/build-binaries.sh ios debug. SKIP_BUNDLING: no Metro bundle; a debug binary loads its bundle
+            # from the dev server.
+            - name: xcodebuild Debug (simulator)
+              if: runner.os == 'macOS' && steps.changed.outputs.native == 'true'
+              working-directory: e2e-native/fixture/ios
+              run: |
+                  set -o pipefail
+                  SKIP_BUNDLING=1 xcodebuild -workspace Fixture.xcworkspace -scheme Fixture -configuration Debug \
+                      -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd build \
+                      > "$RUNNER_TEMP/ios-xcodebuild.log" 2>&1 \
+                      || { grep -E "error:|BUILD FAILED" "$RUNNER_TEMP/ios-xcodebuild.log" | sort -u | head -40; exit 1; }
+                  ls -d build/dd/Build/Products/Debug-iphonesimulator/Fixture.app
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: native-logs-${{ matrix.os }}
+                  path: ${{ runner.temp }}/ios-xcodebuild.log
+                  if-no-files-found: ignore
