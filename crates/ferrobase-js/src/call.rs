@@ -159,6 +159,10 @@ pub struct CallStart {
     /// `routeMemoryMb` (ruling 16 of user-sql-read). It is also the limit of the bytes that Rust holds for the call. The
     /// pool gave the call its places for it. `None` keeps the one of the thread; a write runtime does not read it.
     pub memory_bytes: Option<usize>,
+    /// True for a call that a shared thread starts before the `after` runs and jobs that wait on it (G105): the pool
+    /// sets it from the class of the place (a route, a stream route, a registry entry or a listener call), never from
+    /// JS. A write runtime does not read it.
+    pub ahead: bool,
 }
 
 impl std::fmt::Debug for CallStart {
@@ -174,6 +178,7 @@ impl std::fmt::Debug for CallStart {
             .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
             .field("memory_bytes", &self.memory_bytes)
+            .field("ahead", &self.ahead)
             .finish_non_exhaustive()
     }
 }
@@ -343,6 +348,7 @@ pub(crate) struct Begun {
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,
     pub(crate) memory_bytes: Option<usize>,
+    pub(crate) ahead: bool,
 }
 
 impl std::fmt::Debug for Begun {

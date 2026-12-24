@@ -60,6 +60,12 @@ impl Class {
     fn is_route(self) -> bool {
         matches!(self, Class::Route | Class::StreamRoute)
     }
+
+    /// True for a class whose calls a thread starts before the `after` runs and jobs that wait on it (G105, ruling
+    /// R12): a client waits for each of these calls, and the route cap (half of the places) bounds them.
+    fn is_ahead(self) -> bool {
+        matches!(self, Class::Route | Class::StreamRoute | Class::Registry | Class::Listener)
+    }
 }
 
 /// The function of a top-level call.
@@ -1669,6 +1675,7 @@ impl Place {
             turn_limit: if matches!(call.target, TopTarget::Seed { .. }) { self.shared.seed_turn_limit } else { None },
             // The memory for which the place was given.
             memory_bytes: self.memory,
+            ahead: self.class.is_ahead(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),

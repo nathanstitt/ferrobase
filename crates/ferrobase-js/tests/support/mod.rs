@@ -245,6 +245,7 @@ impl Driver {
             permits: None,
             turn_limit: None,
             memory_bytes: None,
+            ahead: false,
         }
     }
 

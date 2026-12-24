@@ -396,6 +396,8 @@ impl Lease {
             permits: None,
             turn_limit: None,
             memory_bytes: None,
+            // A write runtime starts its calls in arrival order.
+            ahead: false,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {

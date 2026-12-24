@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
-use crate::engine::{Engine, Fired};
+use crate::engine::{Engine, Fired, Next};
 use crate::error::{Thrown, cut, escape_control};
 use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
@@ -952,6 +952,7 @@ impl RuntimeThread {
             permits,
             turn_limit,
             memory_bytes,
+            ahead,
         } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
@@ -964,7 +965,7 @@ impl RuntimeThread {
             state.answer_limits.insert(id, memory);
         }
         drop(state);
-        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes };
+        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes, ahead };
         let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
@@ -1283,27 +1284,66 @@ fn serve(
             return;
         }
     };
-    loop {
-        // The owner always sends `Stop` before it drops the mailbox.
-        let message = inbox.recv().unwrap_or(Message::Stop);
-        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
-        control.pending.send_modify(|count| *count = count.saturating_sub(1));
+    // The thread serves the messages in its mailbox before each start of a waiting call (G105), so that the answers of
+    // the started calls do not wait behind the loads of the calls that begin after them. Two rules:
+    // 1. `pending` goes down only when the thread has nothing to do, just before the blocking `recv`: it reads 0 only
+    //    while the thread is parked (a serial pool reads 0 as a stall, `RuntimeThread::parked`). `taken` counts the
+    //    messages taken since then.
+    // 2. A drain takes at most the messages that were in the mailbox when it began (`budget`), then one start runs:
+    //    a steady stream of answers cannot keep each waiting call from its start.
+    let mut taken = 0usize;
+    let mut budget = 0usize;
+    let panicked = loop {
+        let (message, refill) = if budget > 0 {
+            budget -= 1;
+            match inbox.try_recv() {
+                Ok(message) => (message, false),
+                Err(TryRecvError::Disconnected) => (Message::Stop, false),
+                Err(TryRecvError::Empty) => {
+                    budget = 0;
+                    continue;
+                }
+            }
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.start_next()))) {
+                Ok(Next::Started) => {
+                    budget = control.pending.borrow().saturating_sub(taken);
+                    continue;
+                }
+                Ok(Next::Stop) => break false,
+                Ok(Next::Idle) => {
+                    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+                    taken = 0;
+                    // The owner always sends `Stop` before it drops the mailbox.
+                    (inbox.recv().unwrap_or(Message::Stop), true)
+                }
+                Err(_) => break true,
+            }
+        };
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.take(message))));
+        taken = taken.saturating_add(1);
         match served {
             Ok(true) => {}
-            Ok(false) => break,
-            Err(_) => {
-                // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread
-                // ends with its runtimes, which it forgets (a drop after a panic can abort).
-                engine.after_panic();
-                drop(inbox);
-                control.disconnect_all();
-                std::mem::forget(engine);
-                // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to
-                // settle. The take of the slot then finds the thread gone, and the slot becomes dead.
-                control.settle(Settle::LoadFailed);
-                return;
-            }
+            Ok(false) => break false,
+            Err(_) => break true,
         }
+        // After a wait for the mailbox: the messages that came with this one are the next drain.
+        if refill {
+            budget = control.pending.borrow().saturating_sub(taken);
+        }
+    };
+    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+    if panicked {
+        // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread ends with its
+        // runtimes, which it forgets (a drop after a panic can abort).
+        engine.after_panic();
+        drop(inbox);
+        control.disconnect_all();
+        std::mem::forget(engine);
+        // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to settle.
+        // The take of the slot then finds the thread gone, and the slot becomes dead.
+        control.settle(Settle::LoadFailed);
+        return;
     }
     tokio.block_on(engine.stop());
     drop(inbox);

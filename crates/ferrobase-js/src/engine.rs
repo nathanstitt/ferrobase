@@ -886,6 +886,17 @@ enum Flow {
     Stop,
 }
 
+/// What `Engine::start_next` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// One waiting call left the queue: it started, or it ended at its start (its deadline was past).
+    Started,
+    /// No waiting call can start now: none waits, or the one that goes next has no room.
+    Idle,
+    /// The thread must end.
+    Stop,
+}
+
 /// The calls of one runtime thread and their runtimes.
 pub(crate) struct Engine {
     start: Start,
@@ -943,8 +954,8 @@ impl Engine {
         Ok((engine, raw))
     }
 
-    /// Serves one message of the mailbox, and starts the calls that can start; false when the thread must end.
-    pub(crate) async fn handle(&mut self, message: Message) -> bool {
+    /// Serves one message of the mailbox and starts no waiting call (`start_next` does); false when the thread must end.
+    pub(crate) async fn take(&mut self, message: Message) -> bool {
         let flow = match message {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
@@ -986,14 +997,11 @@ impl Engine {
                 Flow::Go
             }
         };
-        if flow == Flow::Stop || self.control.stopping() {
-            return false;
-        }
-        self.schedule().await == Flow::Go && !self.control.stopping()
+        flow == Flow::Go && !self.control.stopping()
     }
 
-    /// Takes a call. A nested call of a write runtime starts at once; each other call waits in arrival order until
-    /// `schedule` starts it.
+    /// Takes a call. A nested call of a write runtime starts at once; each other call waits until `start_next` starts
+    /// it.
     async fn begin(&mut self, begun: Begun) -> Flow {
         let nested = self.start.kind == RuntimeKind::Write && begun.parent.is_some_and(|parent| self.calls.contains_key(&parent));
         if nested {
@@ -1035,11 +1043,11 @@ impl Engine {
         calls.saturating_add(idle).saturating_add(self.control.kept_places.load(Ordering::SeqCst))
     }
 
-    /// True when the first waiting call can start on this shared thread of `calls` places: an idle runtime of its memory
-    /// is there, or its places are free. An idle runtime of another memory never goes to it (a raised runtime must not
-    /// serve a normal call, nor the reverse); while such runtimes hold the places that it needs, they are dropped.
-    async fn shared_room(&mut self, calls: usize) -> bool {
-        let Some(memory) = self.waiting.front().map(|begun| self.memory_of(begun)) else {
+    /// True when the waiting call at `index` can start on this shared thread of `calls` places: an idle runtime of its
+    /// memory is there, or its places are free. An idle runtime of another memory never goes to it (a raised runtime must
+    /// not serve a normal call, nor the reverse); while such runtimes hold the places that it needs, they are dropped.
+    async fn shared_room(&mut self, index: usize, calls: usize) -> bool {
+        let Some(memory) = self.waiting.get(index).map(|begun| self.memory_of(begun)) else {
             return false;
         };
         if self.idle.iter().any(|unit| unit.memory == memory) {
@@ -1053,32 +1061,47 @@ impl Engine {
         true
     }
 
-    /// Starts the calls that wait, in arrival order, while the thread has room: a write runtime with no call, or a
-    /// free place (or an idle runtime) of a shared thread.
-    async fn schedule(&mut self) -> Flow {
-        loop {
-            if self.control.stopping() {
-                return Flow::Stop;
-            }
-            let room = match self.start.kind {
-                RuntimeKind::Write => self.calls.is_empty(),
-                RuntimeKind::Shared { calls, .. } => self.shared_room(calls).await,
-            };
-            if !room {
-                return Flow::Go;
-            }
-            let Some(begun) = self.waiting.pop_front() else {
-                return Flow::Go;
-            };
-            let trace = begun.trace.clone();
-            let flow = match self.start.kind {
-                RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
-                RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
-            };
-            if flow == Flow::Stop {
-                return Flow::Stop;
-            }
+    /// The index of the waiting call that goes next. A write thread keeps arrival order. A shared thread takes the first
+    /// ahead call (a route, a stream route, a registry entry or a listener call), else the first call (G105, ruling R12).
+    fn next_waiting(&self) -> Option<usize> {
+        if self.waiting.is_empty() {
+            return None;
         }
+        match self.start.kind {
+            RuntimeKind::Write => Some(0),
+            RuntimeKind::Shared { .. } => Some(self.waiting.iter().position(|begun| begun.ahead).unwrap_or(0)),
+        }
+    }
+
+    /// Starts at most one waiting call: the one that `next_waiting` gives, when the thread has room for it (a write
+    /// runtime with no call, or free places or an idle runtime of a shared thread). The call that goes next keeps its
+    /// turn while it has no room: no other call starts in front of it.
+    pub(crate) async fn start_next(&mut self) -> Next {
+        if self.control.stopping() {
+            return Next::Stop;
+        }
+        let Some(index) = self.next_waiting() else {
+            return Next::Idle;
+        };
+        let room = match self.start.kind {
+            RuntimeKind::Write => self.calls.is_empty(),
+            RuntimeKind::Shared { calls, .. } => self.shared_room(index, calls).await,
+        };
+        if !room {
+            return Next::Idle;
+        }
+        let Some(begun) = self.waiting.remove(index) else {
+            return Next::Idle;
+        };
+        let trace = begun.trace.clone();
+        let flow = match self.start.kind {
+            RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
+            RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
+        };
+        if flow == Flow::Stop || self.control.stopping() {
+            return Next::Stop;
+        }
+        Next::Started
     }
 
     async fn start_write(&mut self, begun: Begun) -> Flow {
