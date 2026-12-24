@@ -8,7 +8,12 @@ declare module 'ferrobase:server' {
         envelope: { from: string; to: string[]; clientAddress: string; helo: string; tls: boolean }
         /** At most 64 KiB of headers, by lower-case name. */
         headers: Record<string, string[]>
+        /** The results of the auth checks after the ARC override of DMARC. */
         auth: Record<string, unknown>
+        /**
+         * The verdict of the steps before this one, before the thresholds junkScore and rejectScore apply: a high score
+         * alone still shows 'accept'.
+         */
         verdict: MailprotoVerdict | 'virus'
         score: number
         reasons: string[]
@@ -22,7 +27,9 @@ declare module 'ferrobase:server' {
     type MailprotoFilterResult =
         | undefined
         | {
+              /** Changes the verdict only when it is stronger: a filter never lowers a verdict, and a virus stays a virus. */
               verdict?: MailprotoVerdict
+              /** Replaces the score only when it is higher. */
               score?: number
               /**
                * 1 to 64 characters of `[a-z0-9_]`. The codes of the steps of the chain (`virus`, `dmarc_reject`,

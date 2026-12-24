@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ferrobase_data::test_id;
+use ferrobase_pkg_mailproto::EXTRACT;
 use ferrobase_pkg_mailproto::auth_results::{
     Aligned, ArcResult, AuthResult, AuthResults, DkimResult, DmarcPolicy, DmarcResult, IprevResult, SpfResult,
 };
@@ -38,7 +39,7 @@ const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 2
 const ID: &str = "01JTESTTRANSACTION000000010";
 
 /// The filters of the app: the first entry answers by the subject; the second entry refuses a message with the subject
-/// `virus`. `sizes` gives the byte counts of `headers` (name and value bytes; the test values are ASCII) and of `text`.
+/// `virus`, and throws too for the subject `throw`. `sizes` gives the byte counts of `headers` (name and value bytes; the test values are ASCII) and of `text`.
 const FILTERS: &str = "import { registries } from 'ferrobase:server'
 const subject = (input) => (input.headers.subject || [''])[0]
 registries.provide('mailproto.filters', (input) => {
@@ -51,6 +52,8 @@ registries.provide('mailproto.filters', (input) => {
         case 'bad-reason': return { reason: 'rspamd_reject' }
         case 'junk-me': return { verdict: 'junk', score: 9, reason: 'app_rule' }
         case 'nothing': return undefined
+        case 'clear-me': return { verdict: 'accept', score: 0 }
+        case 'raise-score': return { score: 20 }
         case 'sizes': {
             let headers = 0
             for (const [name, values] of Object.entries(input.headers)) {
@@ -61,7 +64,10 @@ registries.provide('mailproto.filters', (input) => {
         default: return { verdict: 'accept', score: 0, reason: 'app_saw_' + input.verdict }
     }
 })
-registries.provide('mailproto.filters', (input) => subject(input) === 'virus' ? { verdict: 'reject', smtpCode: '5.7.1', reason: 'app_drop' } : undefined)
+registries.provide('mailproto.filters', (input) => {
+    if (subject(input) === 'throw') throw new Error('the second filter fails')
+    return subject(input) === 'virus' ? { verdict: 'reject', smtpCode: '5.7.1', reason: 'app_drop' } : undefined
+})
 ";
 
 /// The settings of the defaults and `more` (each value a text, as the declaration has them).
@@ -206,21 +212,24 @@ async fn a_js_filter_rejects() {
 
 /// G3 (ruling 20, M-c; security C43; pre-flight F5): a filter that throws follows `filterFailure`. With the default
 /// `accept` the message goes on with the reason `registry_error`, and the log has one `error` line
-/// `mail_filter_failed` that names the package and the code. With `tempfail` it is `451 4.7.1` with the reason
-/// `registry_tempfail`. An answer that the result check refuses (security C18) is a failure too. With no pool (an app
+/// `mail_filter_failed` for each failed entry that names the package and the code; two failed entries give the reason
+/// one time. With `tempfail` it is `451 4.7.1` with the reason `registry_tempfail`. An answer that the result check refuses (security C18) is a failure too. With no pool (an app
 /// with no server code) the step changes nothing, also with `tempfail`.
 #[tokio::test]
 async fn a_throw_follows_filter_failure() {
     let (_h, inst) = with_filters(&[]).await;
     let (log, accepted) = ferrobase_testlog::capture_async(chain(&inst, &message("throw"), InboundPath::Smtp)).await;
     assert_eq!(reply(&accepted), (Verdict::Accept, Verdict::Accept, None, None, None), "{accepted:?}");
+    // Both entries throw: each one has its line, and the row has the reason one time (review M-4).
     assert_eq!(reasons(&accepted), ["registry_error"]);
     let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_filter_failed")).collect();
-    assert_eq!(lines.len(), 1, "{:?}", log.events);
-    assert_eq!(lines[0].level, tracing::Level::ERROR);
-    assert_eq!(lines[0].field("package"), Some("crm"));
-    assert_eq!(lines[0].field("code"), Some("registry_entry_failed"));
-    assert_eq!(lines[0].field("id"), Some(ID));
+    assert_eq!(lines.len(), 2, "{:?}", log.events);
+    for line in lines {
+        assert_eq!(line.level, tracing::Level::ERROR);
+        assert_eq!(line.field("package"), Some("crm"));
+        assert_eq!(line.field("code"), Some("registry_entry_failed"));
+        assert_eq!(line.field("id"), Some(ID));
+    }
 
     let (_h, inst) = with_filters(&[("filterFailure", "tempfail")]).await;
     let tempfail = chain(&inst, &message("throw"), InboundPath::Smtp).await;
@@ -242,6 +251,51 @@ async fn a_throw_follows_filter_failure() {
     let unchanged = chain(&no_pool, &message("throw"), InboundPath::Smtp).await;
     assert_eq!(reply(&unchanged), (Verdict::Accept, Verdict::Accept, None, None, None), "{unchanged:?}");
     assert!(unchanged.reasons.is_empty(), "{unchanged:?}");
+}
+
+/// Review I-4 (ruling 20, pre-flight F5; security C43): a `RegistryError` follows `filterFailure`. The catalogue of the
+/// pool has only `mailproto.extract`, so the call of `mailproto.filters` is `unknown_registry`: with `tempfail` the
+/// message is `451 4.7.1` with the reason `registry_tempfail`, with `accept` it goes on with `registry_error`. Each
+/// case has one `error` line `mail_filter_failed` with the code `unknown_registry`.
+#[tokio::test]
+async fn a_registry_error_follows_filter_failure() {
+    let code = "import { registries } from 'ferrobase:server'\nvoid registries\n";
+    for (failure, verdict, reply_code, reason) in
+        [("tempfail", Verdict::Tempfail, Some(451), "registry_tempfail"), ("accept", Verdict::Accept, None, "registry_error")]
+    {
+        let h = MailHarness::with_registry_catalogue(&[], code, &[EXTRACT]).await;
+        let inst = instance_of(&h, &[("filterFailure", failure)]);
+        let (log, result) = ferrobase_testlog::capture_async(chain(&inst, &message("ok"), InboundPath::Smtp)).await;
+        assert_eq!((result.verdict, result.smtp_reply), (verdict, reply_code), "{failure}: {result:?}");
+        assert_eq!(reasons(&result), [reason], "{failure}");
+        let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_filter_failed")).collect();
+        assert_eq!(lines.len(), 1, "{failure}: {:?}", log.events);
+        assert_eq!(lines[0].level, tracing::Level::ERROR);
+        assert_eq!(lines[0].field("code"), Some("unknown_registry"));
+        assert_eq!(lines[0].field("id"), Some(ID));
+    }
+}
+
+/// Review I-3 (ruling T10-d): a filter's score never lowers the score. A message with no `Date` has the score 1, which
+/// is above `junkScore = 0.5`: `{ verdict: 'accept', score: 0 }` keeps the score 1 and the verdict `junk`. The twin: a
+/// higher score replaces the score, and the thresholds read it (20 is above `rejectScore = 15`).
+#[tokio::test]
+async fn a_filter_score_never_lowers_the_score() {
+    let (_h, inst) = with_filters(&[("junkScore", "0.5")]).await;
+    let raw = b"Message-ID: <reg-nodate@b.test>\r\nFrom: Bob Sender <bob@b.test>\r\nTo: Ann <ann@a.test>\r\nSubject: clear-me\r\n\
+                MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Ann.\r\n";
+    let kept = chain(&inst, raw, InboundPath::Smtp).await;
+    assert_eq!(reply(&kept), (Verdict::Junk, Verdict::Accept, None, None, None), "{kept:?}");
+    assert!((kept.score - 1.0).abs() < f64::EPSILON, "{kept:?}");
+    assert_eq!(reasons(&kept), ["no_date"]);
+
+    let raised = chain(&inst, &message("raise-score"), InboundPath::Smtp).await;
+    assert_eq!(
+        reply(&raised),
+        (Verdict::Reject, Verdict::Accept, Some(550), Some("5.7.1"), Some("Message refused by the spam filter")),
+        "{raised:?}"
+    );
+    assert!((raised.score - 20.0).abs() < f64::EPSILON, "{raised:?}");
 }
 
 /// G4 (ruling 20): `{ verdict: 'junk', score: 9, reason: 'app_rule' }` gives the verdict `junk`, the score 9 and the

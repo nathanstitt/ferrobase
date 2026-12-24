@@ -203,6 +203,9 @@ mod tests {
             (json!({ "reason": "rspamd_reject" }), "$.reason"),
             (json!({ "reason": "registry_tempfail" }), "$.reason"),
             (json!({ "reason": "dnsbl_zen_test" }), "$.reason"),
+            // Ruling T10-e: the codes of the built-in heuristics are reserved too.
+            (json!({ "reason": "no_date" }), "$.reason"),
+            (json!({ "reason": "executable_attachment" }), "$.reason"),
         ];
         for (value, path) in bad {
             assert_eq!(check_filter_result(&value).map_err(|fault| fault.path), Err(path.to_string()), "{value}");
@@ -219,6 +222,7 @@ mod tests {
             // Only the exact code `virus` and the prefixes at the start are reserved.
             json!({ "reason": "app_virus" }),
             json!({ "reason": "my_clamav_rule" }),
+            json!({ "reason": "app_no_date" }),
         ] {
             assert!(check_filter_result(&good).is_ok(), "{good}");
         }

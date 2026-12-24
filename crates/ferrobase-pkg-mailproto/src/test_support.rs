@@ -21,7 +21,7 @@ use ferrobase_data::{
 use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
-use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
+use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings, RegistryDecl};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
@@ -166,7 +166,16 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None, HarnessSecrets::of(&[])).await
+        MailHarness::with_registry_catalogue(settings, code, &[crate::EXTRACT, crate::FILTERS]).await
+    }
+
+    /// As [`MailHarness::with_registry`], with the registries `catalogue` in the catalogue of the pool (for example only
+    /// `mailproto.extract`, so that a call of `mailproto.filters` is a `RegistryError`).
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_registry_catalogue(settings: &[(&str, &str)], code: &str, catalogue: &[RegistryDecl]) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false, catalogue)), None, HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -176,7 +185,8 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &[crate::EXTRACT, crate::FILTERS])), None, HarnessSecrets::of(&[]))
+            .await
     }
 
     /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
@@ -194,12 +204,12 @@ impl MailHarness {
     }
 
     /// The harness of each constructor.
-    /// `registry`: the code of the JS pool, and whether the registry calls have one place and no wait. `secrets`: the
-    /// secret store of the context.
+    /// `registry`: the code of the JS pool, whether the registry calls have one place and no wait, and the registries of
+    /// the catalogue. `secrets`: the secret store of the context.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
-        registry: Option<(&str, bool)>,
+        registry: Option<(&str, bool, &[RegistryDecl])>,
         convert: Option<PackageConvert>,
         secrets: HarnessSecrets,
     ) -> MailHarness {
@@ -232,7 +242,7 @@ impl MailHarness {
             access: access.clone(),
         };
         let service = auth.auth().clone();
-        let js_pool = registry.map(|(code, one_place)| registry_pool(&database, code, one_place));
+        let js_pool = registry.map(|(code, one_place, catalogue)| registry_pool(&database, code, one_place, catalogue));
         let pool = js_pool.clone();
         let pool_source: PoolSource = Arc::new(move || pool.clone());
         let cx = PackageContext::new(
@@ -511,14 +521,13 @@ impl SeedServices for NoSeedServices {
 /// The name of the JS package of [`MailHarness::with_registry`].
 const REGISTRY_APP: &str = "crm";
 
-/// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has `mailproto.extract` and
-/// `mailproto.filters`: one shared thread.
-/// With `one_place`, the registry calls have one place and no wait for it.
-fn registry_pool(database: &Arc<Database>, code: &str, one_place: bool) -> Arc<Pool> {
+/// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has the registries `catalogue`: one shared
+/// thread. With `one_place`, the registry calls have one place and no wait for it.
+fn registry_pool(database: &Arc<Database>, code: &str, one_place: bool, catalogue: &[RegistryDecl]) -> Arc<Pool> {
     let app = PackageName::parse(REGISTRY_APP).expect("the package name");
     let bundle = Bundle::single(app, code, None, "mailproto-test");
     let mut settings = PoolSettings {
-        registries: Catalogue::new(&[crate::EXTRACT, crate::FILTERS]).expect("the catalogue"),
+        registries: Catalogue::new(catalogue).expect("the catalogue"),
         write_runtimes: 2,
         server_sessions: 1,
         shared_threads: 1,
