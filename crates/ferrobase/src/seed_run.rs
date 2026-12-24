@@ -156,13 +156,43 @@ pub(crate) struct SeedRun<'a> {
     pub start_ms: i64,
     /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
     pub utc_offset_minutes: i16,
-    pub limit: Duration,
+    pub limit: SeedLimit,
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
     pub server_code: ServerCodeSettings,
     /// The engine counts of the start that runs the seeds: the seed pool gets them (ruling 6 of plan 9-0). A command
     /// with no server gives a new value.
     pub counts: Arc<ferrobase_js::EngineCounts>,
+}
+
+/// The call limit of the seeds of a run (`seed.limitMs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeedLimit {
+    pub limit: Duration,
+    /// A test seam (`ferrobase-test seed-run --test-seed-limit-package`): `limit` holds for the seed of this package
+    /// alone, and each other seed and the turns of the seed pool have the default limit. So a test with a short limit
+    /// for one seed does not depend on the time that the other seeds take on the machine.
+    pub only: Option<String>,
+}
+
+impl SeedLimit {
+    /// The limit `limit` for each seed.
+    pub(crate) fn all(limit: Duration) -> SeedLimit {
+        SeedLimit { limit, only: None }
+    }
+
+    /// The limit of the seed of the package `package`.
+    fn of(&self, package: &str) -> Duration {
+        match &self.only {
+            Some(only) if only != package => Duration::from_millis(crate::seed_settings::DEFAULT_LIMIT_MS),
+            _ => self.limit,
+        }
+    }
+
+    /// The limit of a turn of the seed pool: `limit`, or the default when it holds for one package alone.
+    fn turns(&self) -> Duration {
+        if self.only.is_some() { Duration::from_millis(crate::seed_settings::DEFAULT_LIMIT_MS) } else { self.limit }
+    }
 }
 
 /// What a run did.
@@ -218,7 +248,7 @@ struct Terms {
     env: SeedEnv,
     start_ms: i64,
     utc_offset_minutes: i16,
-    limit: Duration,
+    limit: SeedLimit,
 }
 
 /// Runs `work`, which blocks (a start of the backend: migrations, a stop that waits, a pool that joins its threads), so that
@@ -258,7 +288,7 @@ async fn fresh(
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
-    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit);
+    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.turns());
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
@@ -308,7 +338,7 @@ async fn in_place(
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
+    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit.turns());
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
@@ -372,7 +402,7 @@ struct Drive<'a> {
     /// The anchor of `ctx.clock`: the UTC day of the start of the seed clock and `seed.utcOffsetMinutes`. It is the same for
     /// each package of the run.
     anchor: SeedClockInfo,
-    limit: Duration,
+    limit: SeedLimit,
 }
 
 /// Runs `work` on a blocking thread.
@@ -448,7 +478,7 @@ impl Drive<'_> {
                 }
                 self.seed_rust(&package.name, rust, info).await?;
             } else if with_seed.seeds.contains_key(&package.name) {
-                self.pool.run_seed(&package.name, info, self.limit).await.map_err(|error| {
+                self.pool.run_seed(&package.name, info, self.limit.of(package.name.as_str())).await.map_err(|error| {
                     anyhow!(
                         "seed_failed: the seed of the package {} (packages/{}/seed.ts) failed: {}",
                         package.name.as_str(),
@@ -511,7 +541,8 @@ impl Drive<'_> {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };
         // The future of the seed drops at the end of this statement, with its clone of the context.
-        let outcome = tokio::time::timeout(self.limit, seed).await;
+        let limit = self.limit.of(name.as_str());
+        let outcome = tokio::time::timeout(limit, seed).await;
         end.end();
         if outcome.is_err() {
             tracing::warn!(package = %name, "seed_rust_stopping: the Rust seed met seed.limitMs; the run waits until its blocking work stops");
@@ -521,7 +552,7 @@ impl Drive<'_> {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
             Err(_) => {
-                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", self.limit.as_millis())
+                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", limit.as_millis())
             }
         }
     }
@@ -1183,6 +1214,8 @@ pub struct SeedForTests {
     pub system_now_ms: Option<i64>,
     /// `--seed-limit-ms`.
     pub limit_ms: Option<u64>,
+    /// `--test-seed-limit-package`: the limit holds for the seed of this package alone (`SeedLimit::only`).
+    pub limit_package: Option<String>,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
 }
@@ -1195,7 +1228,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, runtime_memory_mb } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_package, runtime_memory_mb } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -1218,7 +1251,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
-    let limit = crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?;
+    let limit = SeedLimit { only: limit_package, ..SeedLimit::all(crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?) };
     let system_now = system_now_ms.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });

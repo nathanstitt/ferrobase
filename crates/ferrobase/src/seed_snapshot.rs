@@ -30,7 +30,7 @@ use crate::{
     Settings,
     app::App,
     backend::{AuthInputs, BackendInputs, migration_files},
-    seed_run::{FreshRun, RunKind, SeedRun, run_seeds},
+    seed_run::{FreshRun, RunKind, SeedLimit, SeedRun, run_seeds},
     server_code_settings::ServerCodeSettings,
 };
 
@@ -684,7 +684,7 @@ async fn make_snapshot(
         env: on.env.clone(),
         start_ms: on.start_ms,
         utc_offset_minutes: on.utc_offset_minutes,
-        limit: on.limit,
+        limit: SeedLimit::all(on.limit),
         server_code: server_code.clone(),
         counts: counts.clone(),
     })

@@ -1639,7 +1639,7 @@ impl DevSession {
                 env,
                 start_ms: on.start_ms,
                 utc_offset_minutes: on.utc_offset_minutes,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::all(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };
