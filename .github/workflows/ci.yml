@@ -9,9 +9,13 @@ on:
     schedule:
         - cron: '17 5 * * *'
     workflow_dispatch:
-# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end.
+# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end. Only a
+# pull request shares a group: each other run (a push, the schedule, a run by hand) has a group of its own. GitHub keeps
+# only one pending run in a group and cancels the older pending run when a new one queues, also with cancel-in-progress
+# false: a shared group of main cancelled the waiting schedule run when a push of main queued (51330404771,
+# 51060043110), and a waiting push run when the next push or the schedule queued (51054011348, 51058723109).
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Caches: only a run on main (a push or the schedule) saves a cache; every other run only restores, so that the caches
 # stay below the 10 GB of the repository (a larger total evicts caches, and then each job starts cold). The Rust caches
@@ -31,7 +35,7 @@ env:
 # and commit) changes: the cache key holds the hash of the script. The other jobs take them from its artifact
 # (.github/actions/hermesc).
 #
-# The Rust tests are built once for each platform (rust-build, `cargo nextest archive`); the five parts of the job rust
+# The Rust tests are built once for each platform (rust-build, `cargo nextest archive`); the seven parts of the job rust
 # run the archive with cargo-nextest, the tests of all binaries of the part at the same time. rust-lint has the format
 # and lint checks, clippy and the doc tests (nextest does not run doc tests). The client and browser tests take the
 # release binary of their platform from the `release` job (an artifact).
@@ -260,10 +264,12 @@ jobs:
             fail-fast: false
             matrix:
                 os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
-                # The tests of ferrobase-sync, the tests of ferrobase-build, the tests of the ferrobase crate in two parts
-                # (nextest partitions, by test), the tests of ferrobase-router (ruling 29: they start real shards and
-                # routers), and the tests of every other crate of the workspace.
-                part: [sync, build, server-1, server-2, router, rest]
+                # The tests of ferrobase-sync, the tests of ferrobase-build in two parts and the tests of the ferrobase
+                # crate in two parts (nextest partitions, by test), the tests of ferrobase-router (ruling 29: they start
+                # real shards and routers), and the tests of every other crate of the workspace. The tests of
+                # ferrobase-build are about 7,700 s of CPU (run 51500294199), most of it native builds of the One fixture:
+                # in one job on the 3 cores of a macOS runner that is more than 43 minutes.
+                part: [sync, build-1, build-2, server-1, server-2, router, rest]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         steps:
@@ -291,8 +297,8 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   node-version: 26
-            # The build tests (part `build`) and the build tests of the ferrobase crate read the client with its
-            # @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e fixture (One
+            # The build tests (parts `build-1` and `build-2`) and the build tests of the ferrobase crate read the client
+            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e fixture (One
             # with the launcher patch) is read by the native tests of ferrobase-build (crates/ferrobase-build/tests/native.rs)
             # and by the native dev tests and the tests of `ota patch`, `ota embed` and `fingerprint` of the ferrobase
             # crate; CI builds no native binary and runs no device (e2e-native/run-dev.sh is a local command).
@@ -347,7 +353,8 @@ jobs:
               run: |
                   case "$PART" in
                       sync) set -- -E 'package(=ferrobase-sync)' ;;
-                      build) set -- -E 'package(=ferrobase-build)' ;;
+                      build-1) set -- -E 'package(=ferrobase-build)' --partition count:1/2 ;;
+                      build-2) set -- -E 'package(=ferrobase-build)' --partition count:2/2 ;;
                       server-1) set -- -E 'package(=ferrobase)' --partition count:1/2 ;;
                       server-2) set -- -E 'package(=ferrobase)' --partition count:2/2 ;;
                       router) set -- -E 'package(=ferrobase-router)' ;;
