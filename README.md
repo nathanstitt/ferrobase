@@ -5429,6 +5429,9 @@ The events of the runs:
 | `after_hook_gone` | `warn` | The build has no hook with the fingerprint of the run. The run ends and does not run |
 | `after_hook_recovered` | `info` | At the start: the runs that a stop cut wait again, or are `failed` at the attempts limit (also an `after_hook_failed` for each) |
 | `after_hook_backlog` | `warn` | More runs wait than `--after-hook-backlog`. At most one time in 60 s, with the count |
+| `after_hook_depth` | `error` | A commit at the hook depth limit (`--hook-depth`) stored no run. The commit stays |
+| `after_hook_skipped` | `error` | The row of a change cannot be read (it does not convert, or the schema does not know its collection). Its runs are not stored. The commit stays |
+| `after_hook_invalid` | `error` | The runner cannot read a stored run (an unknown kind, authority or source, or a payload that is not JSON). The run is `failed` at once |
 
 In the tests of an app, `server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it. It gives `{ afterFailed, afterAttemptsFailed }`: the runs that are `failed` and the failed attempts since the start of the test server. When the after runner has stopped, `/_test/settled` answers 503 (`server_stopping`). See "Tests" in `client/README.md`.
 
