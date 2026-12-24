@@ -62,6 +62,14 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "files.store = \"local\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
+    for line in [
+        "mail.maxRecipients = 50  # the default",
+        "mail.maxAttachments = 10  # the default",
+        "mail.maxAttachmentBytes = 5242880  # the default",
+        "mail.maxMessageBytes = 15728640  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    }
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
 }

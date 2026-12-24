@@ -650,6 +650,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         })),
         "mail.from" => plain(json!(mail.from)),
         "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.maxRecipients" => plain(json!(mail.max_recipients)),
+        "mail.maxAttachments" => plain(json!(mail.max_attachments)),
+        "mail.maxAttachmentBytes" => plain(json!(mail.max_attachment_bytes)),
+        "mail.maxMessageBytes" => plain(json!(mail.max_message_bytes)),
         "mail.smtp.host" => plain(json!(mail.host)),
         "mail.smtp.port" => derived(json!(mail.port)),
         "mail.smtp.security" => plain(json!(match mail.security {
