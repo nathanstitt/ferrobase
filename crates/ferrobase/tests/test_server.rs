@@ -91,13 +91,6 @@ fn harness() -> &'static Harness {
     })
 }
 
-/// The control token of a ready line: the prefix `fbc_` and 43 characters of base64url (32 random bytes).
-fn control_token_of(ready: &Value) -> &str {
-    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
-    assert!(token.strip_prefix("fbc_").is_some_and(|rest| rest.len() == 43), "{token}");
-    token
-}
-
 fn json_of(response: ureq::Response) -> Value {
     serde_json::from_str(&response.into_string().unwrap()).unwrap()
 }
@@ -158,14 +151,9 @@ impl TestServer {
         json_of(response.unwrap_or_else(|error| panic!("{path}: {error}")))
     }
 
-    /// The control token of the ready line.
-    fn control_token(&self) -> &str {
-        control_token_of(&self.ready)
-    }
-
     /// A `POST` of the control route `path` with the headers that the control guard wants: JSON and the control token.
     fn control_post(&self, path: &str) -> ureq::Request {
-        ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").set(CONTROL_HEADER, self.control_token())
+        common::control_post(&self.url, &self.ready, path)
     }
 
     fn get(&self, path: &str) -> Value {

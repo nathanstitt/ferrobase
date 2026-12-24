@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use common::{EXAMPLE, PUBLIC_URL, Server, copy_dir, exit_output, ferrobase, token_for};
+use common::{EXAMPLE, PUBLIC_URL, Server, control_post, copy_dir, exit_output, ferrobase, token_for};
 use ferrobase::listener_service::ListenerProbe;
 use ferrobase::listener_settings::ListenerSettings;
 use ferrobase_auth::http::address::limit_key;
@@ -100,12 +100,6 @@ impl Logged {
         drop(self.server);
         self.log.join().unwrap()
     }
-}
-
-/// A `POST` of the control route `path` of the test server at `url`, with JSON and the control token of its ready line.
-fn control_post(url: &str, ready: &Value, path: &str) -> ureq::Request {
-    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
-    ureq::post(&format!("{url}{path}")).set("Content-Type", "application/json").set(ferrobase::test_server::CONTROL_HEADER, token)
 }
 
 fn port_in(ready: &Value, name: &str) -> u16 {
