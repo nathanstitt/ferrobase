@@ -668,6 +668,39 @@ hooks.after('notes/notes', 'create', () => { throw new Error('later') })
     assert_eq!((rows[0].2.as_str(), rows[0].3), ("waiting", 1));
 }
 
+/// Item m7 of the branch review: when the writer refuses the end of an `after` run (a storage error), the row stays
+/// `running` until the next start, and `settled` resolves (the claim count drops). The runner counts the run as a failed
+/// run, so `settled` reports it, and it logs the `error` event `after_hook_end_lost`. A trigger of the test refuses the
+/// delete of the row (the end `Done`). Red before the fix: `after_failures()` is (0, 0) with the row still `running`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_end_of_a_run_counts_as_a_failed_run() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: record.title }) })
+",
+    );
+    server
+        .db
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER test_refuse_after_end BEFORE DELETE ON _jobs WHEN OLD.kind = 'after' \
+                 BEGIN SELECT RAISE(ABORT, 'the test refuses the end of the run'); END",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    assert_eq!(server.names(), ["one"], "the hook ran");
+    let rows = server.after_rows();
+    assert_eq!(rows.iter().map(|row| row.2.as_str()).collect::<Vec<_>>(), ["running"], "the end was not stored");
+    assert_eq!(server.after.after_failures(), (1, 1), "settled reports the lost end");
+    let lost = server.events("after_hook_end_lost");
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!((lost[0].level, field(&lost[0], "run_id")), (tracing::Level::ERROR, rows[0].0.clone()));
+}
+
 /// The helpers of the fingerprint tests: each call of `hooks.after` is on its own line, so its fingerprint is the same
 /// in each bundle that keeps these lines; the last line picks the hooks and their order.
 const FIRST_SECOND: &str = "import { hooks, db } from 'ferrobase:server'

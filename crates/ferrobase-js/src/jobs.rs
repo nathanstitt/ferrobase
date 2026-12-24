@@ -341,7 +341,8 @@ impl Jobs {
     }
 
     /// The rows of an after runner that ended `failed`, and the failed attempts of its rows (the last one of a `failed`
-    /// row too), since the start of the runner (ruling 18 of g88). Both are 0 for a job runner.
+    /// row too), since the start of the runner (ruling 18 of g88). Both are 0 for a job runner. A run whose end the
+    /// writer did not store counts as a failed run too (`after_hook_end_lost`, item m7 of the branch review).
     #[must_use]
     pub fn after_failures(&self) -> (u64, u64) {
         (self.inner.after_failed.load(Ordering::SeqCst), self.inner.after_attempts_failed.load(Ordering::SeqCst))
@@ -944,6 +945,25 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
             job_id = %job.id, by = %twin, package = %job.package, name = %job.name,
             "job_replaced: a waiting job of the package {} with the same name and key runs in the place of this job", job.package
         ),
+        Err(error) if inner.settings.kind == RunnerKind::After => {
+            // Item m7 of the branch review: the row stays `running` until the next start, and the end of the claim lets
+            // `settled` resolve. So the run counts as a failed run, and `settled` reports it. A `Failed` end is counted
+            // already; a `Retry` end counted its failed attempt, and the run counts as failed now.
+            match &end {
+                JobEnd::Failed { .. } => {}
+                JobEnd::Retry { .. } => {
+                    inner.after_failed.fetch_add(1, Ordering::SeqCst);
+                }
+                JobEnd::Done | JobEnd::Again { .. } => {
+                    inner.after_attempts_failed.fetch_add(1, Ordering::SeqCst);
+                    inner.after_failed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            tracing::error!(
+                run_id = %job.id, package = %job.package, name = %job.name, error = %error,
+                "after_hook_end_lost: the end of an after run was not stored; the row stays running until the next start, and the run counts as failed"
+            );
+        }
         Err(error) => tracing::error!(
             job_id = %job.id, name = %job.name, error = %error,
             "the end of a job run was not stored; the row stays running until the next start"

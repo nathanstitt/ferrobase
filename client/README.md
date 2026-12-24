@@ -372,7 +372,7 @@ const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
 
-`server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start of the server. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
+`server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start of the server. A run whose end the server could not store (a storage error) counts as failed too. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
 
 `server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
 
