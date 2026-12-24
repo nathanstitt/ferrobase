@@ -329,7 +329,7 @@ impl PackageDb {
             if let Some(held) = session.as_mut() {
                 code.guard(held.as_mut(), user, &origin, &ops, &read.olds)?;
             }
-            guards.check_batch(user, &origin, &ops, &read.olds)?;
+            read.check_guards(user, &origin, &ops)?;
             decided.read = read.read;
             self.database.guards_passed();
         }

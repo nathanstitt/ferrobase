@@ -1988,7 +1988,7 @@ fn with_session(
             Some(lease) => pool.guard_until(lease, user, &origin, &ops, old, ends),
             None => Ok(()),
         };
-        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, &origin, &ops, old)) {
+        if let Err(refusal) = checked.and_then(|()| read.check_guards(user, &origin, &ops)) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),

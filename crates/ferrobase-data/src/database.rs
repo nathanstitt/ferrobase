@@ -3737,7 +3737,9 @@ pub(crate) struct WriteCommand {
 /// - The writer takes the claim when it begins the write (`begin`), and again at the commit step (`commit`), the last
 ///   step before SQLite's `COMMIT`.
 /// - The end of a call at its limit gives the claim up (`give_up`). When the writer has not begun the write, the write
-///   does not run. When it has, the end waits for the write's answer; the hook limits bound the wait.
+///   does not run. When it has, the end waits for the write's answer; the hook limits bound the wait. When the writer
+///   gives that write back with no op run (`unbegin`, after a `write_conflict`), the claim is gone, so the caller's
+///   retry does not run either.
 /// - The end of a call that cannot wait (its future is dropped) abandons the claim (`abandon`). When the writer has not
 ///   begun the write, the write does not run. When it has, the writer rolls the write back at its commit step.
 ///
@@ -3752,6 +3754,8 @@ const CLAIM_BEGUN: u8 = 1;
 const CLAIM_GONE: u8 = 2;
 const CLAIM_COMMITTING: u8 = 3;
 const CLAIM_ABANDONED: u8 = 4;
+/// Begun, and the caller gave it up after that (`give_up` waits for the write's answer).
+const CLAIM_BEGUN_GIVEN_UP: u8 = 5;
 
 impl WriteClaim {
     /// A claim that neither side took.
@@ -3760,21 +3764,30 @@ impl WriteClaim {
         Arc::new(WriteClaim(AtomicU8::new(CLAIM_WAITING)))
     }
 
-    /// The end of a call that can wait: true when the write will not run (the writer had not begun it, or it was
-    /// abandoned); false when the writer began it, so that the end must wait for its answer.
-    pub fn give_up(&self) -> bool {
-        match self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => true,
-            Err(state) => state == CLAIM_GONE || state == CLAIM_ABANDONED,
+    /// Moves the claim by the first entry of `moves` whose start is the current state, and gives the state that it
+    /// moved from (or the current state when no entry starts there). A lost race reads the state again.
+    fn step(&self, moves: &[(u8, u8)]) -> u8 {
+        loop {
+            let now = self.0.load(Ordering::SeqCst);
+            let Some(&(_, to)) = moves.iter().find(|(from, _)| *from == now) else { return now };
+            if self.0.compare_exchange(now, to, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return now;
+            }
         }
+    }
+
+    /// The end of a call that can wait: true when the write will not run (the writer had not begun it, or it was
+    /// abandoned); false when the writer began it, so that the end must wait for its answer. A begun claim records the
+    /// end, so that a write that the writer gives back (`unbegin`, after a `write_conflict`) does not run again.
+    pub fn give_up(&self) -> bool {
+        let from = self.step(&[(CLAIM_WAITING, CLAIM_GONE), (CLAIM_BEGUN, CLAIM_BEGUN_GIVEN_UP)]);
+        matches!(from, CLAIM_WAITING | CLAIM_GONE | CLAIM_ABANDONED)
     }
 
     /// The end of a call that cannot wait: a write that the writer has not begun does not run, and a begun write that
     /// has not reached its commit step rolls back there.
     pub fn abandon(&self) {
-        if self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            let _ = self.0.compare_exchange(CLAIM_BEGUN, CLAIM_ABANDONED, Ordering::SeqCst, Ordering::SeqCst);
-        }
+        self.step(&[(CLAIM_WAITING, CLAIM_GONE), (CLAIM_BEGUN, CLAIM_ABANDONED), (CLAIM_BEGUN_GIVEN_UP, CLAIM_ABANDONED)]);
     }
 
     /// True when the caller gave the claim up before the writer began: the write must not run.
@@ -3789,17 +3802,17 @@ impl WriteClaim {
     }
 
     /// The writer, after a write that it began ran no op (`write_conflict`): the claim goes back to "not begun", so that
-    /// the caller can send the write again with the same claim. A claim that the caller abandoned meanwhile becomes gone,
-    /// so the next attempt does not run.
+    /// the caller can send the write again with the same claim. A claim that the caller gave up or abandoned meanwhile
+    /// becomes gone, so the next attempt does not run.
     pub(crate) fn unbegin(&self) {
-        if self.0.compare_exchange(CLAIM_BEGUN, CLAIM_WAITING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            let _ = self.0.compare_exchange(CLAIM_ABANDONED, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst);
-        }
+        self.step(&[(CLAIM_BEGUN, CLAIM_WAITING), (CLAIM_BEGUN_GIVEN_UP, CLAIM_GONE), (CLAIM_ABANDONED, CLAIM_GONE)]);
     }
 
-    /// The writer, at the commit step: true when it may commit (the caller did not abandon the write).
+    /// The writer, at the commit step: true when it may commit (the caller did not abandon the write). A claim that the
+    /// caller gave up after the writer began it still commits: the end waits for it.
     pub(crate) fn commit(&self) -> bool {
-        self.0.compare_exchange(CLAIM_BEGUN, CLAIM_COMMITTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        let from = self.step(&[(CLAIM_BEGUN, CLAIM_COMMITTING), (CLAIM_BEGUN_GIVEN_UP, CLAIM_COMMITTING)]);
+        matches!(from, CLAIM_BEGUN | CLAIM_BEGUN_GIVEN_UP)
     }
 }
 
@@ -5182,6 +5195,9 @@ fn writer_loop(
                     let _ = reply.send(Err(WriteError::ServerError("the caller ended before the writer reached its write".into())));
                     continue;
                 }
+                // A test can hold a batch here, after the writer took its claim and before its check and its ops.
+                #[cfg(any(test, feature = "test-support"))]
+                read_only.hold_if_armed("write_begun");
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
@@ -7247,7 +7263,8 @@ impl Database {
     /// Holds the next write command on the writer thread, before it runs: the first receiver ends when the writer holds
     /// it, and the writer goes on when the test sends on (or drops) the sender. The commands after it wait in the queue.
     /// `kind` names the command: `write` (a batch), `transaction`, `sql`, `system`, `enqueue`, `jobs`, and so on
-    /// (`WriterCommand::kind`).
+    /// (`WriterCommand::kind`). `write_begun` holds a batch later: after the writer took its claim (`WriteClaim`), before
+    /// its check of the guarded rows and its ops.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {

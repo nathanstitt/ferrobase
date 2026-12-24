@@ -38,13 +38,51 @@ pub struct GuardedVersion {
     pub version: Option<i64>,
 }
 
-/// What the guards of a user's batch read before the transaction ([`Database::guard_read`]).
-#[derive(Debug, Clone, Default, PartialEq)]
+/// What the guards of a user's batch read before the transaction ([`Database::guard_read`]), and the Rust guards that
+/// cover each op. Coverage is decided one time, there: [`GuardRead::check_guards`] runs exactly the guards whose rows
+/// `read` holds, so a guard cannot run on an op whose row the writer does not check.
+#[derive(Clone)]
 pub struct GuardRead {
     /// The `old` record of each op, in op order.
     pub olds: Vec<Option<Row>>,
     /// The `_version` of each distinct row on which an op that a guard covers acts, from the same snapshot as `olds`.
     pub read: Vec<GuardedVersion>,
+    /// The Rust guards that cover each op, in op order and in package-name order for one op. A guard whose `covers`
+    /// panicked is there as `Err`: the check fails the write closed at that place.
+    rust: Vec<Vec<Cover>>,
+}
+
+/// A guard that covers an op, or the panic of its `covers`.
+type Cover = Result<Arc<dyn WriteGuard>, Panicked>;
+
+impl std::fmt::Debug for GuardRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rust: Vec<usize> = self.rust.iter().map(Vec::len).collect();
+        f.debug_struct("GuardRead").field("olds", &self.olds).field("read", &self.read).field("rust_guards_by_op", &rust).finish()
+    }
+}
+
+impl GuardRead {
+    /// Runs the Rust guards of each op of `ops`, in op order: the guards that [`Database::guard_read`] found for the same
+    /// `ops`, with `old` from [`GuardRead::olds`]. It does not ask a guard's `covers` again.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal, or `server_error` for a guard that panicked (in `covers` or in `check`).
+    pub fn check_guards(&self, user: &User, origin: &Origin, ops: &[Op]) -> Result<(), WriteError> {
+        for (place, op) in ops.iter().enumerate() {
+            let Some(covering) = self.rust.get(place).filter(|covering| !covering.is_empty()) else { continue };
+            let values = match op {
+                Op::Insert { row, .. } => Some(row),
+                Op::Update { set, .. } => Some(set),
+                Op::Delete { .. } => None,
+            };
+            let old = self.olds.get(place).and_then(Option::as_ref);
+            let guarded = GuardedOp { user, origin, collection: collection_of(op), operation: Operation::of(op), values, old };
+            run_covering(covering, &guarded)?;
+        }
+        Ok(())
+    }
 }
 
 /// The decision before the writer of a user's write: the generation of the server code whose guards ran
@@ -143,8 +181,10 @@ impl WriteGuards {
         self.table.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()
     }
 
-    /// True when a guard covers an op of `ops`: the writer of the batch then reads the stored rows for the guards. A
-    /// guard whose `covers` panics covers the op, and [`WriteGuards::check_batch`] then fails the write.
+    /// True when a guard covers an op of `ops`: the caller then reads the stored rows for the guards
+    /// ([`Database::guard_read`], which decides the coverage of each op). A guard whose `covers` panics covers the op,
+    /// and [`GuardRead::check_guards`] then fails the write. This answer only decides whether to read: a guard that it
+    /// misses runs nowhere, and its op has no check to miss.
     #[must_use]
     pub fn covers(&self, ops: &[Op]) -> bool {
         let guards = self.snapshot();
@@ -155,34 +195,10 @@ impl WriteGuards {
             })
     }
 
-    /// True when a guard covers `operation` on `collection`. A guard whose `covers` panics covers it.
-    #[must_use]
-    pub fn covers_op(&self, collection: &CollectionName, operation: Operation) -> bool {
-        self.snapshot().iter().any(|guard| covers_or_panics(guard.as_ref(), collection, operation) != Ok(false))
-    }
-
-    /// Runs the guards of each op of a user's batch, in op order and in package-name order for one op. `old` holds the
-    /// `old` record of each op as [`Database::guard_read`] gives it.
-    ///
-    /// # Errors
-    ///
-    /// The first refusal.
-    pub fn check_batch(&self, user: &User, origin: &Origin, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError> {
-        let guards = self.snapshot();
-        if guards.is_empty() {
-            return Ok(());
-        }
-        for (place, op) in ops.iter().enumerate() {
-            let values = match op {
-                Op::Insert { row, .. } => Some(row),
-                Op::Update { set, .. } => Some(set),
-                Op::Delete { .. } => None,
-            };
-            let old = old.get(place).and_then(Option::as_ref);
-            let guarded = GuardedOp { user, origin, collection: collection_of(op), operation: Operation::of(op), values, old };
-            check_with(&guards, &guarded)?;
-        }
-        Ok(())
+    /// The guards that cover `operation` on `collection`, in package-name order (a guard whose `covers` panics is there
+    /// as `Err`).
+    fn covering(&self, collection: &CollectionName, operation: Operation) -> Vec<Cover> {
+        covering(&self.snapshot(), collection, operation)
     }
 
     /// Runs the guards of one op of a user inside the transaction (`tx.as(user)`, a hook's `db.as(user)`), after its JS
@@ -199,13 +215,28 @@ impl WriteGuards {
 /// Runs each guard of `guards` that covers `guarded`. A panic of a guard, in `covers` or in `check`, fails the write
 /// (fail closed). The panic is caught here, so it never reaches the writer thread, which takes the next write.
 fn check_with(guards: &[Arc<dyn WriteGuard>], guarded: &GuardedOp<'_>) -> Result<(), WriteError> {
+    run_covering(&covering(guards, guarded.collection, guarded.operation), guarded)
+}
+
+/// The guards of `guards` that cover `operation` on `collection`, in their order; a guard whose `covers` panics is
+/// there as `Err`.
+fn covering(guards: &[Arc<dyn WriteGuard>], collection: &CollectionName, operation: Operation) -> Vec<Cover> {
+    guards
+        .iter()
+        .filter_map(|guard| match covers_or_panics(guard.as_ref(), collection, operation) {
+            Ok(false) => None,
+            Ok(true) => Some(Ok(guard.clone())),
+            Err(Panicked) => Some(Err(Panicked)),
+        })
+        .collect()
+}
+
+/// Runs the guards `covering` on `guarded`, in order. A guard whose `covers` panicked, and a panic of a `check`, fail
+/// the write at that place (fail closed); the panic is caught here, so it never reaches the writer thread.
+fn run_covering(covering: &[Cover], guarded: &GuardedOp<'_>) -> Result<(), WriteError> {
     let (collection, operation) = (guarded.collection, guarded.operation);
-    for guard in guards {
-        match covers_or_panics(guard.as_ref(), collection, operation) {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(Panicked) => return Err(panicked(collection, operation)),
-        }
+    for cover in covering {
+        let Ok(guard) = cover else { return Err(panicked(collection, operation)) };
         match std::panic::catch_unwind(AssertUnwindSafe(|| guard.check(guarded))) {
             Ok(result) => result?,
             Err(_) => return Err(panicked(collection, operation)),
@@ -215,7 +246,7 @@ fn check_with(guards: &[Arc<dyn WriteGuard>], guarded: &GuardedOp<'_>) -> Result
 }
 
 /// A guard that panicked.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Panicked;
 
 /// The answer of `guard.covers`, with its panic caught.
@@ -262,10 +293,12 @@ impl Database {
     /// their sent values make; a state that a default or a hook makes is not seen.
     ///
     /// `read` holds the `_version` of each distinct row on which an op acts that a guard covers: a JS guard of `session`
-    /// or a write guard ([`WriteGuards::covers_op`]). It is the version in the same snapshot as `olds` (`None`: no row, or
-    /// a row that `user` cannot read). The writer refuses the write with `write_conflict` when a row of it, as `user` reads
-    /// it, changed before the writer reached the write, so a guard never passes on a row that another write changed after
-    /// the read.
+    /// (the table of the pinned session, which the guards of the same session run by) or a write guard. The write guards
+    /// of each op are decided here one time and kept in the answer, and [`GuardRead::check_guards`] runs exactly those,
+    /// so a guard never runs on an op whose row is not in `read`. Each version is from the same snapshot as `olds`
+    /// (`None`: no row, or a row that `user` cannot read). The writer refuses the write with `write_conflict` when a row
+    /// of it, as `user` reads it, changed before the writer reached the write, so a guard never passes on a row that
+    /// another write changed after the read.
     ///
     /// # Errors
     ///
@@ -280,16 +313,18 @@ impl Database {
             .collect();
         let stored = self.stored_rows_versioned(user, &ids)?;
         let mut read: Vec<GuardedVersion> = Vec::new();
+        let mut rust = Vec::with_capacity(ops.len());
         for (op, ((collection, id), (_, version))) in ops.iter().zip(ids.iter().zip(&stored)) {
             let operation = Operation::of(op);
             let by_js = session.is_some_and(|session| session.table().guard.contains_key(&(collection.clone(), operation)));
-            let covered = by_js || self.write_guards.covers_op(collection, operation);
-            if covered && !read.iter().any(|entry| entry.collection == *collection && entry.id == *id) {
+            let covering = self.write_guards.covering(collection, operation);
+            if (by_js || !covering.is_empty()) && !read.iter().any(|entry| entry.collection == *collection && entry.id == *id) {
                 read.push(GuardedVersion { collection: collection.clone(), id: id.clone(), version: *version });
             }
+            rust.push(covering);
         }
         let stored = ops.iter().zip(stored).map(|(op, (row, _))| if matches!(op, Op::Insert { .. }) { None } else { row });
-        Ok(GuardRead { olds: batch_olds(ops, stored), read })
+        Ok(GuardRead { olds: batch_olds(ops, stored), read, rust })
     }
 
     /// Marks the end of the guards of a user's write on a top-level path, before its send to the writer. A build with the

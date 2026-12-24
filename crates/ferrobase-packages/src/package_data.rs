@@ -671,7 +671,7 @@ impl PackageData {
             if let Some(held) = session.as_mut() {
                 code.guard(held.as_mut(), user, &origin, &ops, &read.olds).map_err(write_error)?;
             }
-            guards.check_batch(user, &origin, &ops, &read.olds).map_err(write_error)?;
+            read.check_guards(user, &origin, &ops).map_err(write_error)?;
             // The writer checks that the rows that the guards read did not change (plan dav-4, Task 3d).
             decided.read = read.read;
             self.database().guards_passed();

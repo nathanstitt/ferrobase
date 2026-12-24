@@ -111,7 +111,7 @@ fn attempt(
             Some(held) => code.guard(held.as_mut(), user, origin, &ops, &read.olds),
             None => Ok(()),
         };
-        if let Err(refusal) = checked.and_then(|()| guards.check_batch(user, origin, &ops, &read.olds)) {
+        if let Err(refusal) = checked.and_then(|()| read.check_guards(user, origin, &ops)) {
             drop(session);
             return refused(database, (user, key), &ops, refusal);
         }
