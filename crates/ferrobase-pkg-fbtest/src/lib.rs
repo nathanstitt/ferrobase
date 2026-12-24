@@ -187,6 +187,15 @@ pub const STOP_PROBE_DECL: PackageDecl = PackageDecl {
     ..PUT_PROBE_DECL
 };
 
+/// The declaration of `fbhangprobe`: a package with no peer and a seed that never returns and writes nothing, so that it can
+/// be the only seed of an app, to test the timer of `seed.limitMs`.
+pub const HANG_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbhangprobe",
+    description: "The seed of this package never ends, to test the timer of seed.limitMs",
+    peer_versions: &[],
+    ..PUT_PROBE_DECL
+};
+
 /// The declaration of `fbfailprobe`: a package that is always active and never starts, to test the end of a start that a
 /// package stops (`package_start_failed`) after the TLS service started (mail-1a, E7).
 pub const FAIL_PROBE_DECL: PackageDecl = PackageDecl {
@@ -342,6 +351,10 @@ pub struct Fbtest {
     probes: Arc<Probes>,
     /// The receiver that the package gives as its typed handle `dyn ItipReceiver` (plan mail-1b, Task 7).
     itip: Arc<itip::Recorder>,
+    /// The seam that ends the `GET /api/fbtest/hang` requests that wait: each connection to the listener `greet` of this
+    /// value. A test of `test-server` whose reset holds the slot cannot end a hang through HTTP (each request waits behind
+    /// the reset), and `greet` is a listener of the package, outside the slot.
+    hang_end: Arc<tokio::sync::Notify>,
 }
 
 impl Fbtest {
@@ -366,6 +379,7 @@ impl RustPackage for Fbtest {
     }
 
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
+        let hang_end = self.hang_end.clone();
         Router::new()
             .route("/api/fbtest/state", get(state))
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
@@ -377,6 +391,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
             .route("/api/fbtest/data/find", get(data::find))
+            .route("/api/fbtest/hang", get(move || hang(hang_end)))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .route("/api/fbtest/param/{name}", get(param))
@@ -410,6 +425,7 @@ impl RustPackage for Fbtest {
     }
 
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        let hang_end = self.hang_end.clone();
         Box::pin(async move {
             let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
             let listen_fault = |error: ferrobase_listen::ListenError| PackageError { code: "fbtest_listener", message: error.to_string() };
@@ -418,7 +434,7 @@ impl RustPackage for Fbtest {
                     let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
                     socket.set_nonblocking(true).map_err(fault)?;
                     let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
-                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone()).instrument(cx.span()))))
+                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone(), hang_end).instrument(cx.span()))))
                 }
                 None => None,
             };
@@ -599,6 +615,11 @@ pub fn stop_probe() -> impl RustPackage {
     Probe { decl: &STOP_PROBE_DECL, seed: |cx| Box::pin(seed_stop_probe(cx)) }
 }
 
+/// The seed-only test package of the timer of `seed.limitMs`.
+pub fn hang_probe() -> impl RustPackage {
+    Probe { decl: &HANG_PROBE_DECL, seed: |cx| Box::pin(seed_hang_probe(cx)) }
+}
+
 /// The test package of the client parts of a Rust package: no router, no service, no seed.
 pub struct ClientProbe;
 
@@ -685,7 +706,8 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
 }
 
 /// The seed of `fbstopprobe`: puts the rows `stop-<n>` on a blocking thread that it does not wait for, until a put fails; then
-/// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. The seed itself never returns.
+/// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. After its first put it tells a run on
+/// the test seam of the limit that it meets its limit, and goes on. The seed itself never returns.
 async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
     drop(ferrobase_spawn::spawn_blocking(move || {
         let mut puts: u64 = 0;
@@ -696,8 +718,17 @@ async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
                 return;
             }
             puts += 1;
+            #[cfg(feature = "test-support")]
+            if puts == 1 {
+                cx.at_limit_for_tests();
+            }
         }
     }));
+    std::future::pending().await
+}
+
+/// The seed of `fbhangprobe`: it never returns and writes nothing.
+async fn seed_hang_probe(_cx: SeedContext) -> Result<(), PackageError> {
     std::future::pending().await
 }
 
@@ -728,8 +759,9 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Writes the greeting to each connection and closes it.
-async fn greet(listener: tokio::net::TcpListener, greeting: String) {
+/// Writes the greeting to each connection and closes it. Each connection first ends the `hang` requests that wait
+/// (`hang_end`), so a client that read the greeting knows that they were told to end.
+async fn greet(listener: tokio::net::TcpListener, greeting: String, hang_end: Arc<tokio::sync::Notify>) {
     let line = format!("{greeting}\r\n");
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -739,6 +771,7 @@ async fn greet(listener: tokio::net::TcpListener, greeting: String) {
                 return;
             }
         };
+        hang_end.notify_waiters();
         if let Err(error) = stream.write_all(line.as_bytes()).await {
             tracing::debug!(%error, "a greeting was not written");
             continue;
@@ -790,6 +823,34 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Response {
 fn storage_failure(message: &str) -> Response {
     tracing::warn!(error = message, "a database call of fbtest failed");
     failure(StatusCode::INTERNAL_SERVER_ERROR, "fbtest_storage", "the database call failed")
+}
+
+/// `GET /api/fbtest/hang`: a request that does not end on its own, also after the close of its instance and after its
+/// client went away, to test a stop and a reset while a request cannot end. It logs `fbtest_hang_begun` first, so a test
+/// knows when it runs. A connection to `greet` of the same package value ends it (`end`): it logs `fbtest_hang_ended`
+/// and answers `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
+async fn hang(end: Arc<tokio::sync::Notify>) -> Response {
+    let ended = end.notified();
+    tokio::pin!(ended);
+    // Registered before the line, so that a connection to `greet` after the test saw the line is not lost.
+    ended.as_mut().enable();
+    tracing::info!(event = "fbtest_hang_begun", "a hang request began");
+    let mut dropped = HangDropped(true);
+    ended.await;
+    dropped.0 = false;
+    tracing::info!(event = "fbtest_hang_ended", "a hang request ended by its seam");
+    Json(json!({ "ended": true })).into_response()
+}
+
+/// Logs `fbtest_hang_dropped` at its drop while it holds `true`: the future of a hang was dropped before its seam ended it.
+struct HangDropped(bool);
+
+impl Drop for HangDropped {
+    fn drop(&mut self) {
+        if self.0 {
+            tracing::info!(event = "fbtest_hang_dropped", "a hang request was dropped before its seam ended it");
+        }
+    }
 }
 
 async fn state(State(cx): State<Arc<PackageContext>>) -> Response {

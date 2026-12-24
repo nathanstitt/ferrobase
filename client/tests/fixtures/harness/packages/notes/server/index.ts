@@ -1,7 +1,7 @@
 // The server code of the tests of the harness (`ferrobase test-server`, `@ferrobase/client/testing`): the tests copy it over
 // `server/index.ts` of the example app copy. Each route is public, and each result is a KV row that a public route reads, so
 // that a test needs no access to the output of the server.
-import { hooks, jobs, kv, routes } from 'ferrobase:server'
+import { hooks, jobs, kv, mail, push, routes } from 'ferrobase:server'
 
 jobs.define<{ name: string }>('mark', async ({ payload }) => {
     await kv.set(`mark:${payload.name}`, 'done')
@@ -55,6 +55,22 @@ hooks.after('kinds/words', 'create', async ({ record }) => {
 routes.get('/whoami', async (_request, ctx) => Response.json({ id: ctx.user.id, role: ctx.user.role }))
 
 routes.get('/ping', async () => Response.json({ pong: true }), { public: true })
+
+// A mail of server code to `to`. The send writes the capture before it answers, so `/_test/mail` has the mail when the
+// route has answered.
+routes.post(
+    '/mail/:to',
+    async (_request, ctx) => Response.json(await mail.send({ to: ctx.params.to, subject: 'Hello', text: `Hello ${ctx.params.to}` })),
+    { public: true }
+)
+
+// A push to each device of the caller.
+routes.post('/push', async (_request, ctx) => Response.json(await push.send({ users: [ctx.user.id], title: 'Hi' })))
+
+// A `before` hook: a write of `/_test/record` runs it, so the note of a new card says that it ran.
+hooks.before('kinds/cards', 'create', ({ record }) => {
+    record.note = `before:${record.title}`
+})
 
 // The client address of the request, as the server computes it (`fetchFrom` of the harness sets it through the trusted
 // loopback proxy).

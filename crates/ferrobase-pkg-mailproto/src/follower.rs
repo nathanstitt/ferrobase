@@ -733,6 +733,7 @@ pub(crate) async fn run_follower(inst: Arc<MailInstance>, mut stop: watch::Recei
             Ok(batch) => {
                 // Only the slim batch is kept: a full row (a message body can be 2 MiB) never waits in the ring.
                 if let Some(batch) = slim(&batch) {
+                    inst.send_hook(&batch);
                     inst.send_event(FollowEvent::Batch(Arc::new(batch)));
                 }
             }

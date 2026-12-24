@@ -417,12 +417,17 @@ pub struct SeedContext {
     ended: Arc<AtomicBool>,
     /// One sender for each clone: the run's [`SeedEnd::wait_stopped`] ends when the last clone drops. It never sends.
     _live: mpsc::Sender<()>,
+    /// The test seam of the limit: [`SeedContext::at_limit_for_tests`] fires it.
+    #[cfg(feature = "test-support")]
+    at_limit: Arc<tokio::sync::Notify>,
 }
 
 /// The run's side of a [`SeedContext`]: it ends the seed and waits for the clones of the context.
 pub struct SeedEnd {
     ended: Arc<AtomicBool>,
     live: mpsc::Receiver<()>,
+    #[cfg(feature = "test-support")]
+    at_limit: Arc<tokio::sync::Notify>,
 }
 
 impl SeedEnd {
@@ -435,6 +440,14 @@ impl SeedEnd {
     pub fn wait_stopped(self) {
         // `recv` fails only when each sender (each clone) is gone; no clone sends.
         while self.live.recv().is_ok() {}
+    }
+
+    /// A future that ends when a clone of the context calls [`SeedContext::at_limit_for_tests`], also when that call came
+    /// first (feature `test-support`). It holds no borrow of the end, whose receiver is not `Sync`.
+    #[cfg(feature = "test-support")]
+    pub fn at_limit_for_tests(&self) -> impl Future<Output = ()> + Send + 'static {
+        let at_limit = self.at_limit.clone();
+        async move { at_limit.notified().await }
     }
 }
 
@@ -451,8 +464,37 @@ impl SeedContext {
     ) -> (SeedContext, SeedEnd) {
         let ended = Arc::new(AtomicBool::new(false));
         let (live, receiver) = mpsc::channel();
-        let cx = SeedContext { package, db, database, run, seed, services, files: None, ended: ended.clone(), _live: live };
-        (cx, SeedEnd { ended, live: receiver })
+        #[cfg(feature = "test-support")]
+        let at_limit = Arc::new(tokio::sync::Notify::new());
+        let cx = SeedContext {
+            package,
+            db,
+            database,
+            run,
+            seed,
+            services,
+            files: None,
+            ended: ended.clone(),
+            _live: live,
+            #[cfg(feature = "test-support")]
+            at_limit: at_limit.clone(),
+        };
+        let end = SeedEnd {
+            ended,
+            live: receiver,
+            #[cfg(feature = "test-support")]
+            at_limit,
+        };
+        (cx, end)
+    }
+
+    /// Tells the run that this seed meets its limit now, when the run waits on this seam in place of the timer of
+    /// `seed.limitMs` (`ferrobase-test seed-run --test-seed-limit-on-signal`; feature `test-support`). A run on the timer
+    /// does not read it.
+    #[cfg(feature = "test-support")]
+    pub fn at_limit_for_tests(&self) {
+        // A permit: a call before the run waits is not lost.
+        self.at_limit.notify_one();
     }
 
     /// The context with the files service of the run (plan mail-2, ruling 32).
