@@ -1,0 +1,273 @@
+//! `DATA`, `BDAT`, the spool, the loop check and the header limit (plan mail-3, Task 6; spec 12.1; rulings 7, 8, 13, 28;
+//! owner answers Q1, Q4; security C20, C22, C29, C36, C37, C45, C49).
+//!
+//! Each test uses the fixture of tests/smtp_session.rs: a `MailHarness` (host name `mx.example.test`) with the domain
+//! `a.test` and a catch-all to a shared mailbox, and one plain listener with `InboundHandler`. The end of the data in
+//! this part stores nothing and answers `250 2.0.0 Ok <id>`; the instance keeps the spool bytes of each message
+//! (`smtp_messages`) and the path of each spool file (`spool_paths`).
+//!
+//! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s, also in `SmtpClient`), on a
+//! failure path only. Each "refused" case has a twin that passes.
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use ferrobase_pkg_mailproto::smtp::session::MAX_PARALLEL_DATA;
+use ferrobase_pkg_mailproto::store::parse::{MAX_HEADER_BLOCK_BYTES, ParseLimits, parse_message};
+use ferrobase_pkg_mailproto::store::trace::count_received;
+use ferrobase_pkg_mailproto::test_support::SmtpClient;
+use tokio::sync::watch;
+
+use crate::smtp_session::{Fx, ask, codes, fixture};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The limit of a wait that must end: it fires only on a failure of the test.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// A `Received` field of 60 bytes with its CRLF.
+const RECEIVED: &str = "Received: from h.test by mx.b.test; 1 Jan 2026 00:00 +0000\r\n";
+
+/// A client in a transaction from `x@b.test` to `u@a.test`.
+async fn in_transaction(fx: &Fx) -> SmtpClient {
+    let mut client = fx.greeted().await;
+    open_transaction(&mut client).await;
+    client
+}
+
+/// `MAIL FROM` and `RCPT TO` on `client`.
+async fn open_transaction(client: &mut SmtpClient) {
+    assert_eq!(codes(&ask(client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
+    assert_eq!(codes(&ask(client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+}
+
+/// `DATA`, then `message` and the end mark; the reply to the end of the data.
+async fn send_data(client: &mut SmtpClient, message: &[u8]) -> (u16, String) {
+    assert_eq!(ask(client, "DATA\r\n").await.0, 354, "DATA");
+    client.send(&[message, b".\r\n"].concat()).await;
+    client.reply().await
+}
+
+/// Asserts that `reply` is `250 2.0.0 Ok <id>` with a ULID of 26 characters.
+fn assert_accepted(reply: &(u16, String)) {
+    let id = reply.1.strip_prefix("2.0.0 Ok ").unwrap_or_else(|| panic!("not an accepted message: {reply:?}"));
+    assert_eq!(reply.0, 250, "{reply:?}");
+    assert_eq!(id.len(), 26, "the transaction id: {id:?}");
+    assert!(id.bytes().all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase()), "a ULID: {id:?}");
+}
+
+/// The spool bytes of each message of the instance so far.
+fn messages(fx: &Fx) -> Vec<Vec<u8>> {
+    fx.inst.smtp_messages().borrow().clone()
+}
+
+/// The path of the last spool file of the instance.
+fn last_spool(fx: &Fx) -> std::path::PathBuf {
+    fx.inst.spool_paths().borrow().last().cloned().expect("a spool file was made")
+}
+
+/// Header fields of `X-F` that fill exactly `bytes` bytes.
+fn filler(bytes: usize) -> String {
+    let mut out = String::new();
+    let mut left = bytes;
+    while left > 0 {
+        let mut line = left.min(1000);
+        if (1..8).contains(&(left - line)) {
+            line = left - 8;
+        }
+        out.push_str(&format!("X-F: {}\r\n", "f".repeat(line - 7)));
+        left -= line;
+    }
+    assert_eq!(out.len(), bytes);
+    out
+}
+
+/// T1 (RFC 5321 4.5.2): a line `..x` is `.x` in the spool, a line `...` is `..`; the end mark ends the data, and the
+/// reply names the transaction id. The ids of two transactions differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_is_unstuffed_and_ends_at_the_dot() {
+    let fx = fixture(&[]).await;
+    let mut client = in_transaction(&fx).await;
+    let first = send_data(&mut client, b"Subject: x\r\n\r\n..x\r\n...\r\nend\r\n").await;
+    assert_accepted(&first);
+    assert_eq!(messages(&fx), [b"Subject: x\r\n\r\n.x\r\n..\r\nend\r\n".to_vec()]);
+    open_transaction(&mut client).await;
+    let second = send_data(&mut client, b"Subject: y\r\n\r\nbody\r\n").await;
+    assert_accepted(&second);
+    assert_ne!(first.1, second.1, "each transaction has its own id");
+}
+
+/// T2 (ruling 8, RFC 3030): two chunks make one spool of 8 bytes and get one `250` each; `DATA` after a `BDAT` is
+/// `503 5.5.1`, and `BDAT 0 LAST` after a chunk ends the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bdat_chunks() {
+    let fx = fixture(&[]).await;
+    let mut client = in_transaction(&fx).await;
+    client.send(b"BDAT 5\r\nX: 1\r").await;
+    assert_eq!(codes(&client.reply().await), (250, "2.0.0"), "the first chunk");
+    client.send(b"BDAT 3 LAST\r\n\n\r\n").await;
+    assert_accepted(&client.reply().await);
+    assert_eq!(messages(&fx), [b"X: 1\r\n\r\n".to_vec()], "one spool of 8 bytes");
+    assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (503, "5.5.1"), "LAST ended the transaction");
+
+    open_transaction(&mut client).await;
+    client.send(b"BDAT 2\r\nab").await;
+    assert_eq!(codes(&client.reply().await), (250, "2.0.0"));
+    assert_eq!(codes(&ask(&mut client, "DATA\r\n").await), (503, "5.5.1"), "DATA after a BDAT");
+    assert_accepted(&ask(&mut client, "BDAT 0 LAST\r\n").await);
+    assert_eq!(messages(&fx)[1], b"ab", "the chunks after the refused DATA");
+}
+
+/// T4 (C20, M4 of the Task 2 review): with `maxMessageBytes = 100`, 101 bytes give `552 5.3.4` after the end mark, the
+/// spool file is gone, and `RSET` then a new transaction passes; 100 bytes pass. `BDAT` counts the same: chunks of 60 and
+/// 41 bytes give `552 5.3.4` and end the transaction (60 and 40 pass), and one chunk of 101 bytes is not read: `552 5.3.4`
+/// and the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_large_is_552_and_dropped() {
+    let fx = fixture(&[("maxMessageBytes", "100")]).await;
+    let message = |len: usize| format!("Subject: x\r\n\r\n{}\r\n", "a".repeat(len - 16)).into_bytes();
+    assert_eq!(message(101).len(), 101);
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(send_data(&mut client, &message(101)).await, (552, "5.3.4 Message size exceeds the limit".to_string()));
+    assert!(!last_spool(&fx).exists(), "the spool file is gone");
+    assert!(messages(&fx).is_empty(), "no spool was read");
+    assert_eq!(codes(&ask(&mut client, "RSET\r\n").await), (250, "2.0.0"));
+    open_transaction(&mut client).await;
+    assert_accepted(&send_data(&mut client, &message(100)).await);
+    assert_eq!(messages(&fx), [message(100)], "twin: the limit itself passes");
+
+    open_transaction(&mut client).await;
+    client.send(&[&b"BDAT 60\r\n"[..], &[b'a'; 60]].concat()).await;
+    assert_eq!(codes(&client.reply().await), (250, "2.0.0"));
+    client.send(&[&b"BDAT 41 LAST\r\n"[..], &[b'a'; 41]].concat()).await;
+    assert_eq!(codes(&client.reply().await), (552, "5.3.4"), "the chunks are over the limit");
+    assert_eq!(codes(&ask(&mut client, "BDAT 0 LAST\r\n").await), (503, "5.5.1"), "the 552 ended the transaction");
+    open_transaction(&mut client).await;
+    client.send(&[&b"BDAT 60\r\n"[..], &[b'a'; 60]].concat()).await;
+    assert_eq!(codes(&client.reply().await), (250, "2.0.0"));
+    client.send(&[&b"BDAT 40 LAST\r\n"[..], &[b'a'; 40]].concat()).await;
+    assert_accepted(&client.reply().await);
+
+    open_transaction(&mut client).await;
+    assert_eq!(codes(&ask(&mut client, "BDAT 101 LAST\r\n").await), (552, "5.3.4"), "a chunk above the limit alone");
+    assert_eq!(client.rest().await, b"", "the session closes: it does not read the chunk");
+}
+
+/// T5 (C22, ruling 13): with `maxReceivedHeaders = 3`, 4 `Received` fields are `554 5.4.6`; 3 pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_is_554() {
+    let fx = fixture(&[("maxReceivedHeaders", "3")]).await;
+    let message = |count: usize| format!("{}Subject: x\r\n\r\nbody\r\n", RECEIVED.repeat(count)).into_bytes();
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(send_data(&mut client, &message(4)).await, (554, "5.4.6 Too many Received header fields (mail loop)".to_string()));
+    open_transaction(&mut client).await;
+    assert_accepted(&send_data(&mut client, &message(3)).await);
+}
+
+/// T5b (C22, ruling 13, pre-flight F4): 4 `Received` fields after 260 KiB of other fields. The parse does not read them
+/// (its `received_count` is 0), and the raw count is 4: `554 5.4.6`. Twin with 3: not `554` (the header block is over the
+/// limit, so the answer of Q4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_header_block_does_not_hide_a_loop() {
+    let fx = fixture(&[("maxReceivedHeaders", "3")]).await;
+    let message = |count: usize| format!("{}{}Subject: x\r\n\r\nbody\r\n", filler(260 * 1024), RECEIVED.repeat(count)).into_bytes();
+    let limits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+    assert_eq!(parse_message(&message(4), &limits).received_count, 0, "the parse does not see the Received fields");
+    assert_eq!(count_received(&message(4)), 4, "the raw count sees them");
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(codes(&send_data(&mut client, &message(4)).await), (554, "5.4.6"));
+    open_transaction(&mut client).await;
+    let twin = send_data(&mut client, &message(3)).await;
+    assert_ne!(twin.0, 554, "{twin:?}");
+    assert_eq!(twin, (552, "5.3.4 Header section too large".to_string()));
+}
+
+/// Q4 (C49): a header block whose last field ends after `MAX_HEADER_BLOCK_BYTES` is `552 5.3.4 Header section too
+/// large`; a block of exactly the limit passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_block_over_the_limit_is_552() {
+    let fx = fixture(&[]).await;
+    let last = "Subject: x\r\n";
+    let message = |len: usize| format!("{}{last}\r\nbody\r\n", filler(len - last.len())).into_bytes();
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(send_data(&mut client, &message(MAX_HEADER_BLOCK_BYTES + 1)).await, (552, "5.3.4 Header section too large".to_string()));
+    open_transaction(&mut client).await;
+    assert_accepted(&send_data(&mut client, &message(MAX_HEADER_BLOCK_BYTES)).await);
+}
+
+/// T5c (C45, ruling 28, pre-flight F10): a message of only our own `Authentication-Results` is empty after the strip:
+/// `554 5.6.0`. Twin with one more field: not `554`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_message_after_the_strip() {
+    let fx = fixture(&[]).await;
+    let ours = "Authentication-Results: mx.example.test; dmarc=pass\r\n";
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(send_data(&mut client, ours.as_bytes()).await, (554, "5.6.0 Message is empty".to_string()));
+    open_transaction(&mut client).await;
+    let twin = send_data(&mut client, format!("{ours}X: 1\r\n").as_bytes()).await;
+    assert_ne!(twin.0, 554, "{twin:?}");
+    assert_accepted(&twin);
+}
+
+/// T6 (C36, C37): while a DATA is open, the spool file is in the temp area of the files root and has mode 0600; after
+/// the reply it is gone. Twin of the early close: the client closes in the middle of the data; the spool file is gone
+/// when the session ends, and the listener's `open` count is 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_spool_is_private() {
+    let fx = fixture(&[]).await;
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
+    client.send(b"Subject: x\r\n\r\npart").await;
+    let path = last_spool(&fx);
+    assert_eq!(path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()), Some("tmp"), "{path:?}");
+    let mode = std::fs::metadata(&path).expect("the spool file exists while the data is open").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the mode of the spool file");
+    client.send(b"\r\n.\r\n").await;
+    assert_accepted(&client.reply().await);
+    assert!(!path.exists(), "the spool file is gone after the reply");
+
+    let mut early = in_transaction(&fx).await;
+    assert_eq!(ask(&mut early, "DATA\r\n").await.0, 354);
+    early.send(b"Subject: x\r\n\r\npart").await;
+    let path = last_spool(&fx);
+    assert!(path.exists(), "the spool of the second session");
+    drop(early);
+    let mut ends = fx.inst.smtp_ends();
+    tokio::time::timeout(HANG_GUARD, ends.wait_for(|ends| ends.contains(&"client_closed")))
+        .await
+        .expect("the session ends in the hang guard")
+        .expect("the instance is alive");
+    assert!(!path.exists(), "the spool file is gone after an early close");
+    assert_eq!(codes(&ask(&mut client, "QUIT\r\n").await), (221, "2.0.0"));
+    let Fx { listener, .. } = fx;
+    let counts = tokio::time::timeout(HANG_GUARD, listener.stop(HOUR)).await.expect("the stop ends before the hang guard");
+    assert_eq!(counts.open, 0, "no socket of a session stays open");
+    assert_eq!(counts.closed_stop, 0, "each session ended before the stop");
+}
+
+/// T7 (C29, ruling 7): `MAX_PARALLEL_DATA` places. A gate holds the end-of-data work of the sessions that have a place;
+/// five sessions end their data, so one waits for a place. When the gate opens, each of the five gets `250`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn places_bound_the_parallel_ends() {
+    assert_eq!(MAX_PARALLEL_DATA, 4);
+    let fx = fixture(&[]).await;
+    let (open, gate) = watch::channel(false);
+    fx.inst.set_data_gate(gate);
+    let mut clients = Vec::new();
+    for _ in 0..=MAX_PARALLEL_DATA {
+        let mut client = in_transaction(&fx).await;
+        assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
+        client.send(b"Subject: x\r\n\r\nbody\r\n.\r\n").await;
+        clients.push(client);
+    }
+    let mut waiting = fx.inst.data_places_waiting();
+    tokio::time::timeout(HANG_GUARD, waiting.wait_for(|waiting| *waiting == 1))
+        .await
+        .expect("one end of data waits in the hang guard")
+        .expect("the instance is alive");
+    open.send_replace(true);
+    for client in &mut clients {
+        assert_accepted(&client.reply().await);
+    }
+    assert_eq!(*fx.inst.data_places_waiting().borrow(), 0, "no end of data waits");
+    assert_eq!(messages(&fx).len(), MAX_PARALLEL_DATA + 1);
+}

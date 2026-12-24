@@ -191,12 +191,12 @@ fn lines(reply: &(u16, String)) -> Vec<&str> {
     reply.1.lines().collect()
 }
 
-/// One transaction to `u@a.test` whose data ends (the data of this part of the plan gets `554 5.3.0`).
+/// One transaction to `u@a.test` whose data ends (`250 2.0.0 Ok <id>`; Task 11 stores the message).
 async fn transaction(client: &mut SmtpClient) {
     assert_eq!(codes(&ask(client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
     assert_eq!(codes(&ask(client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
     assert_eq!(ask(client, "DATA\r\n").await.0, 354);
-    assert_eq!(codes(&ask(client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (554, "5.3.0"));
+    assert_eq!(codes(&ask(client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (250, "2.0.0"));
 }
 
 /// S1 (RFC 3207 4.2): `EHLO` lists `STARTTLS`; after the handshake the session has no name and no transaction, so `MAIL`

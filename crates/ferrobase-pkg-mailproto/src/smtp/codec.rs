@@ -67,8 +67,22 @@ pub const BAD_ARGUMENT: Reply = Reply::fixed(501, [5, 5, 4], "Syntax error in pa
 pub const UNKNOWN_PARAMETER: Reply = Reply::fixed(555, [5, 5, 4], "Parameter not recognized or not implemented");
 /// A `SIZE` above `maxMessageBytes` (spec 12.1).
 pub const TOO_BIG: Reply = Reply::fixed(552, [5, 3, 4], "Message size exceeds the limit");
-/// The end of the data until Task 6 of mail-3 stores the message.
-pub const DATA_NOT_YET: Reply = Reply::fixed(554, [5, 3, 0], "not yet");
+/// A header block above `MAX_HEADER_BLOCK_BYTES` at the end of the data (owner answer Q4).
+pub const HEADER_TOO_BIG: Reply = Reply::fixed(552, [5, 3, 4], "Header section too large");
+/// More `Received` fields than `maxReceivedHeaders` (ruling 13).
+pub const MAIL_LOOP: Reply = Reply::fixed(554, [5, 4, 6], "Too many Received header fields (mail loop)");
+/// A message with no byte after the strip of our own `Authentication-Results` (ruling 28).
+pub const EMPTY_MESSAGE: Reply = Reply::fixed(554, [5, 6, 0], "Message is empty");
+/// A failure of this server (the spool, a read, a task): the client tries again later.
+pub const LOCAL_ERROR: Reply = Reply::fixed(451, [4, 3, 0], "Temporary local problem, try again later");
+/// The reply to a `BDAT` chunk that is not the last.
+pub const CHUNK_OK: Reply = Reply::fixed(250, [2, 0, 0], "Chunk received");
+
+/// The reply to an accepted message: `250 2.0.0 Ok <id>`, with the transaction id (ruling 12).
+#[must_use]
+pub fn accepted(id: &str) -> Reply {
+    Reply { code: 250, status: [2, 0, 0], text: Cow::Owned(format!("Ok {id}")) }
+}
 /// The reply to each command after the stop of the listener (ruling 26).
 pub const SHUTTING_DOWN: Reply = Reply::fixed(421, [4, 3, 2], "Service shutting down");
 /// The text that the listen layer writes when the client is idle too long (spec 12.1).

@@ -83,6 +83,17 @@ async fn listed_reject() {
     assert_eq!(codes(&rcpt(&mut client, "ann@a.test").await), (250, "2.1.5"), "twin: a client that no zone lists");
 }
 
+/// L2b (ruling 10 (2), Task 5 review): a sub-address of `postmaster@` (`postmaster+x@`) from a listed client passes the
+/// DNSBL step, as `route::resolve` reads it. Twin: a sub-address of another user is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sub_address_of_postmaster_is_exempt() {
+    let dns = fake(&json!({ "a": { CLIENT_NAME: ["127.0.0.2"] } }));
+    let fx = fixture(&[("dnsbl.zones", "bl.test")], &dns).await;
+    let mut client = fx.in_transaction("").await;
+    assert_eq!(codes(&rcpt(&mut client, "postmaster+x@a.test").await), (250, "2.1.5"), "postmaster+x@ is exempt");
+    assert_eq!(rcpt(&mut client, "ann+x@a.test").await, listed(), "twin: another sub-address is refused");
+}
+
 /// L3 (ruling 14): with `dnsbl.action = score`, RCPT passes and the transaction holds the zones that list the client,
 /// for the filter. Twin: with `reject`, the same client is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

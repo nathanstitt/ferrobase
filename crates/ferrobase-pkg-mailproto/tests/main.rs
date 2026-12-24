@@ -17,6 +17,7 @@ mod route;
 mod rules;
 mod schema;
 mod seed;
+mod smtp_data;
 mod smtp_rcpt;
 mod smtp_session;
 mod smtp_tls;

@@ -91,6 +91,51 @@ pub struct MailInstance {
     /// The envelope of each SMTP transaction of this instance whose data ended, in order (feature `test-support`).
     #[cfg(feature = "test-support")]
     smtp_envelopes: watch::Sender<Vec<crate::smtp::Envelope>>,
+    /// The places of the ends of data whose bytes are in memory (ruling 7, `MAX_PARALLEL_DATA`).
+    pub(crate) data_places: Arc<tokio::sync::Semaphore>,
+    /// The number of ends of data that wait for a place (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    data_waiting: watch::Sender<usize>,
+    /// A test seam (feature `test-support`): an end of data that holds a place waits until this watch is true.
+    #[cfg(feature = "test-support")]
+    data_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// The path of each spool file that a session of this instance made, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    spool_paths: watch::Sender<Vec<std::path::PathBuf>>,
+    /// The spool bytes of each message whose spool a session of this instance read, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    smtp_messages: watch::Sender<Vec<Vec<u8>>>,
+}
+
+/// The count of one end of data that waits for a place (feature `test-support`): its drop ends the count, also when the
+/// wait is cancelled.
+struct DataWait<'a> {
+    #[cfg(feature = "test-support")]
+    inst: &'a MailInstance,
+    #[cfg(not(feature = "test-support"))]
+    _inst: std::marker::PhantomData<&'a MailInstance>,
+}
+
+impl<'a> DataWait<'a> {
+    fn new(inst: &'a MailInstance) -> DataWait<'a> {
+        #[cfg(feature = "test-support")]
+        {
+            inst.data_waiting.send_modify(|waiting| *waiting = waiting.saturating_add(1));
+            DataWait { inst }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = inst;
+            DataWait { _inst: std::marker::PhantomData }
+        }
+    }
+}
+
+impl Drop for DataWait<'_> {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        self.inst.data_waiting.send_modify(|waiting| *waiting = waiting.saturating_sub(1));
+    }
 }
 
 /// The test seam of the batches of the follow: it gets the task and the batch.
@@ -184,7 +229,82 @@ impl MailInstance {
             smtp_ends: watch::Sender::new(Vec::new()),
             #[cfg(feature = "test-support")]
             smtp_envelopes: watch::Sender::new(Vec::new()),
+            data_places: Arc::new(tokio::sync::Semaphore::new(crate::smtp::session::MAX_PARALLEL_DATA)),
+            #[cfg(feature = "test-support")]
+            data_waiting: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            data_gate: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            spool_paths: watch::Sender::new(Vec::new()),
+            #[cfg(feature = "test-support")]
+            smtp_messages: watch::Sender::new(Vec::new()),
         })
+    }
+
+    /// One of the places of the ends of data (ruling 7): at once when one is free, else after a wait. `None` only when
+    /// the semaphore is closed, which no code does.
+    pub(crate) async fn data_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(place) = Arc::clone(&self.data_places).try_acquire_owned() {
+            return Some(place);
+        }
+        let _wait = DataWait::new(self);
+        Arc::clone(&self.data_places).acquire_owned().await.ok()
+    }
+
+    /// The number of ends of data that wait for a place (feature `test-support`): a test waits on it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn data_places_waiting(&self) -> watch::Receiver<usize> {
+        self.data_waiting.subscribe()
+    }
+
+    /// Sets the test seam of the ends of data (feature `test-support`): an end of data that holds a place waits until
+    /// `gate` is true.
+    #[cfg(feature = "test-support")]
+    pub fn set_data_gate(&self, gate: watch::Receiver<bool>) {
+        *self.data_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    /// Waits at the test seam of the ends of data (feature `test-support`; else nothing). A closed watch opens it.
+    pub(crate) async fn data_gate(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The clone is taken under the lock, and the wait is after it: no lock is held across the wait.
+            let gate = self.data_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(mut gate) = gate {
+                let _ = gate.wait_for(|open| *open).await;
+            }
+        }
+    }
+
+    /// Tells the probe the path of a new spool file (feature `test-support`; else nothing).
+    pub(crate) fn note_spool(&self, path: &std::path::Path) {
+        #[cfg(feature = "test-support")]
+        self.spool_paths.send_modify(|paths| paths.push(path.to_path_buf()));
+        #[cfg(not(feature = "test-support"))]
+        let _ = path;
+    }
+
+    /// The path of each spool file that a session of this instance made, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn spool_paths(&self) -> watch::Receiver<Vec<std::path::PathBuf>> {
+        self.spool_paths.subscribe()
+    }
+
+    /// Tells the probe the spool bytes of a message (feature `test-support`; else nothing).
+    pub(crate) fn note_smtp_message(&self, bytes: &[u8]) {
+        #[cfg(feature = "test-support")]
+        self.smtp_messages.send_modify(|messages| messages.push(bytes.to_vec()));
+        #[cfg(not(feature = "test-support"))]
+        let _ = bytes;
+    }
+
+    /// The spool bytes of each message whose spool a session of this instance read, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn smtp_messages(&self) -> watch::Receiver<Vec<Vec<u8>>> {
+        self.smtp_messages.subscribe()
     }
 
     /// Tells the probe the envelope of an SMTP transaction whose data ended (feature `test-support`; else nothing).

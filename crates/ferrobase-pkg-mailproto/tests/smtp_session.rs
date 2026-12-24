@@ -38,10 +38,10 @@ impl ConnThrottle for AdmitAll {
 }
 
 /// The harness, the instance, the listener and its address.
-struct Fx {
+pub(crate) struct Fx {
     _h: MailHarness,
-    inst: Arc<MailInstance>,
-    listener: Listener,
+    pub(crate) inst: Arc<MailInstance>,
+    pub(crate) listener: Listener,
     addr: SocketAddr,
     /// The sender of the channel source of the listener.
     pipes: mpsc::Sender<Accepted>,
@@ -61,8 +61,8 @@ fn catch_all(h: &MailHarness) {
     h.system().insert("mailproto/addresses", address).expect("the catch-all row");
 }
 
-/// A fixture with `settings` as the settings of the package.
-async fn fixture(settings: &[(&str, &str)]) -> Fx {
+/// A fixture with `settings` as the settings of the package (also of tests/smtp_data.rs).
+pub(crate) async fn fixture(settings: &[(&str, &str)]) -> Fx {
     let h = MailHarness::start(settings).await;
     let row: Row = [
         ("id", Value::Text(test_id("a"))),
@@ -111,14 +111,14 @@ impl Fx {
     }
 
     /// A client that read the greeting.
-    async fn client(&self) -> SmtpClient {
+    pub(crate) async fn client(&self) -> SmtpClient {
         let mut client = SmtpClient::connect(self.addr).await;
         assert_eq!(client.reply().await, (220, "mx.example.test ESMTP".to_string()), "the greeting");
         client
     }
 
     /// A client after `EHLO c.test`.
-    async fn greeted(&self) -> SmtpClient {
+    pub(crate) async fn greeted(&self) -> SmtpClient {
         let mut client = self.client().await;
         client.send(b"EHLO c.test\r\n").await;
         assert_eq!(client.reply().await.0, 250, "EHLO");
@@ -127,13 +127,13 @@ impl Fx {
 }
 
 /// Sends `line` and gives the reply.
-async fn ask(client: &mut SmtpClient, line: &str) -> (u16, String) {
+pub(crate) async fn ask(client: &mut SmtpClient, line: &str) -> (u16, String) {
     client.send(line.as_bytes()).await;
     client.reply().await
 }
 
 /// The code and the enhanced status code of a reply (its text up to the first space).
-fn codes(reply: &(u16, String)) -> (u16, &str) {
+pub(crate) fn codes(reply: &(u16, String)) -> (u16, &str) {
     (reply.0, reply.1.split(' ').next().unwrap_or_default())
 }
 
@@ -182,7 +182,7 @@ async fn the_order_is_checked() {
     assert_eq!(codes(&ask(&mut client, "MAIL FROM:<y@b.test>\r\n").await), (503, "5.5.1"), "a second MAIL");
     assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"), "twin: RCPT after MAIL");
     assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354, "twin: DATA after RCPT");
-    assert_eq!(codes(&ask(&mut client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (554, "5.3.0"), "the end of the data");
+    assert_eq!(codes(&ask(&mut client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (250, "2.0.0"), "the end of the data");
     assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (503, "5.5.1"), "the data ended the transaction");
     assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
     assert_eq!(codes(&ask(&mut client, "RSET\r\n").await), (250, "2.0.0"));
@@ -302,7 +302,7 @@ async fn a_stop_in_data_ends_the_data_then_says_421() {
     let stop = ferrobase_spawn::spawn(listener.stop(HOUR));
     assert_eq!(codes(&waiting.reply().await), (421, "4.3.2"), "the session between commands");
     sender.send(b"body\r\n.\r\nNOOP\r\n").await;
-    assert_eq!(codes(&sender.reply().await), (554, "5.3.0"), "the data is answered");
+    assert_eq!(codes(&sender.reply().await), (250, "2.0.0"), "the data is answered");
     assert_eq!(codes(&sender.reply().await), (421, "4.3.2"), "the next command gets 421");
     assert_eq!(sender.rest().await, b"", "the connection closes after the reply");
     let counts = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ends before the hang guard").expect("the stop task");
@@ -375,12 +375,16 @@ async fn a_bare_lf_ends_a_command_but_not_the_data() {
     assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
     assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
     assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
-    assert_eq!(codes(&ask(&mut client, "x\r\n.\nmore\r\n.\r\n").await), (554, "5.3.0"), "one reply, at the CRLF end mark");
+    assert_eq!(codes(&ask(&mut client, "x\r\n.\nmore\r\n.\r\n").await), (250, "2.0.0"), "one reply, at the CRLF end mark");
     assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "no reply of a line after .\\n");
     assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
     assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
     assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
-    assert_eq!(codes(&ask(&mut client, "x\n.\r\nmore\r\n.\r\n").await), (554, "5.3.0"), "a .CRLF after a bare LF is data");
+    assert_eq!(codes(&ask(&mut client, "x\n.\r\nmore\r\n.\r\n").await), (250, "2.0.0"), "a .CRLF after a bare LF is data");
+    let messages = fx.inst.smtp_messages().borrow().clone();
+    // The `.\n` after a CRLF is a line that starts with a dot, so its dot goes (RFC 5321 4.5.2); after a bare LF the line
+    // is data as it is.
+    assert_eq!(messages, [b"x\r\n\nmore\r\n".to_vec(), b"x\n.\r\nmore\r\n".to_vec()], "each end mark is CRLF-strict");
     assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "no reply of a line after \\n.\\r\\n");
 }
 

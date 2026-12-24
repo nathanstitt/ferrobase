@@ -15,8 +15,16 @@
 //! smuggling; ruling 5).
 //!
 //! `RCPT` checks each recipient in the order of ruling 10 ([`RcptRefusal`]): the recipient limit, the DNSBL listing,
-//! the routing, and the quota of the mailboxes that the recipient reaches. In this part of the plan, `DATA` and `BDAT`
-//! read and drop their bytes and answer `554 5.3.0` (Task 6 replaces both).
+//! the routing, and the quota of the mailboxes that the recipient reaches.
+//!
+//! `DATA` and `BDAT` write the message to a [`Spool`] (rulings 7, 8): a file of mode 0600 in the temp area of the files
+//! root (owner answer Q1), removed on drop. `DATA` removes the dot of a line that starts with a dot (RFC 5321 4.5.2).
+//! Each byte counts against `maxMessageBytes`: over it, the spool goes, the session reads and drops the rest of the data
+//! to the end mark, and answers `552 5.3.4`. A `BDAT` chunk above the limit alone is not read: the session answers
+//! `552 5.3.4` and closes, since it cannot skip the bytes of a chunk with no read. At the end of the data, the session
+//! takes one of the [`MAX_PARALLEL_DATA`] places of the instance, reads the spool, and checks the message in this order:
+//! empty after the strip of our own `Authentication-Results` (`554 5.6.0`), the loop count (`554 5.4.6`), the header
+//! block (`552 5.3.4`, owner answer Q4). Task 11 then stores the message; until then it answers `250 2.0.0 Ok <id>`.
 //!
 //! The DNSBL lookups of the client address start at the first accepted `MAIL FROM` of the connection, and the first
 //! `RCPT` waits for them (ruling 11, [`crate::dnsbl`]). Their answer holds for each later transaction of the connection,
@@ -24,14 +32,17 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use ferrobase_data::files::TempBlob;
 use ferrobase_listen::{Conn, ListenError};
+use ferrobase_packages::package_data::PackageFiles;
 use smtp_proto::{MAIL_BODY_8BITMIME, MAIL_SMTPUTF8, MailFrom, Request};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufWriter};
 use tokio::sync::watch;
 
 use super::codec::{self, Reply};
@@ -45,6 +56,138 @@ use crate::model::Verdict;
 use crate::quota::{QuotaRoom, room};
 use crate::route::{Recipient, RouteError, is_role_address, resolve, targets};
 use crate::settings::DnsblAction;
+use crate::store::blob::RawError;
+use crate::store::parse::MAX_HEADER_BLOCK_BYTES;
+use crate::store::trace::{Prepared, prepare};
+
+/// The most messages of one instance whose bytes are in memory at the end of their data, for the auth checks, the parse,
+/// the filters and the store (ruling 7). Another end of data waits for a place.
+pub const MAX_PARALLEL_DATA: usize = 4;
+
+/// The bytes of one transaction on disk (mode 0600, in the temp area of the files root; owner answer Q1), removed on
+/// drop. The session writes to it, then [`Spool::finish`] flushes it, and [`Spool::read_all`] reads it.
+pub struct Spool {
+    /// The guard of the file: its drop removes the file.
+    temp: TempBlob,
+    /// The open file; `None` after [`Spool::finish`].
+    file: Option<BufWriter<tokio::fs::File>>,
+    /// The bytes written.
+    len: u64,
+}
+
+impl std::fmt::Debug for Spool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spool").field("path", &self.temp.path()).field("len", &self.len).finish_non_exhaustive()
+    }
+}
+
+impl Spool {
+    /// A new empty spool in the temp area of `files`.
+    ///
+    /// # Errors
+    /// The file cannot be made.
+    pub async fn create(files: &PackageFiles) -> std::io::Result<Spool> {
+        let (temp, file) = files.temp().await?;
+        Ok(Spool { temp, file: Some(BufWriter::new(file)), len: 0 })
+    }
+
+    /// The path of the file while it exists.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.temp.path()
+    }
+
+    /// The bytes written.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// True when no byte is written.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Adds `bytes` to the end of the file.
+    ///
+    /// # Errors
+    /// The write failed, or the spool is finished.
+    pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("the spool is finished"))?;
+        file.write_all(bytes).await?;
+        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        Ok(())
+    }
+
+    /// Flushes and closes the file. A second call does nothing.
+    ///
+    /// # Errors
+    /// The flush failed.
+    pub async fn finish(&mut self) -> std::io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of the file, after [`Spool::finish`].
+    ///
+    /// # Errors
+    /// The read failed, the spool is not finished, or the file does not hold the bytes that were written.
+    pub async fn read_all(&self) -> std::io::Result<Vec<u8>> {
+        if self.file.is_some() {
+            return Err(std::io::Error::other("the spool is not finished"));
+        }
+        let path = self.path().ok_or_else(|| std::io::Error::other("the spool has no file"))?;
+        let bytes = tokio::fs::read(path).await?;
+        if u64::try_from(bytes.len()).ok() != Some(self.len) {
+            return Err(std::io::Error::other("the spool file changed"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// The body of one transaction while its bytes come: the spool and the count of each byte (ruling 7, M4 of the Task 2
+/// review: each byte counts, also the bytes that the session drops).
+struct Body {
+    /// The spool; `None` when it could not be made, after a failed write, and over the limit.
+    spool: Option<Spool>,
+    /// The bytes of the message (after the removal of the stuffed dots).
+    total: u64,
+    /// True after a failure of the spool: the end answers `451 4.3.0`.
+    failed: bool,
+}
+
+impl Body {
+    /// The body of `spool`; `None` is a spool that could not be made.
+    fn new(spool: Option<Spool>) -> Body {
+        let failed = spool.is_none();
+        Body { spool, total: 0, failed }
+    }
+
+    /// True when the bytes are more than `max`.
+    fn too_large(&self, max: u64) -> bool {
+        self.total > max
+    }
+
+    /// Counts `bytes` and writes them to the spool while the count is in `max`. Over `max` the spool goes at once (its
+    /// file is removed), and later bytes are only counted.
+    async fn take(&mut self, bytes: &[u8], max: u64, id: &str) {
+        self.total = self.total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.too_large(max) {
+            self.spool = None;
+            return;
+        }
+        if let Some(spool) = self.spool.as_mut()
+            && let Err(error) = spool.write(bytes).await
+        {
+            tracing::warn!(event = "mail_smtp_spool_failed", id, code = %error.kind(), "a write of the spool failed");
+            self.spool = None;
+            self.failed = true;
+        }
+    }
+}
 
 /// The reply to `STARTTLS` before the handshake (RFC 3207).
 const TLS_GO: &[u8] = b"220 2.0.0 Ready to start TLS\r\n";
@@ -143,6 +286,8 @@ pub struct SmtpSession {
     out: Vec<u8>,
     /// The DNSBL lookups of the client address.
     dnsbl: DnsblState,
+    /// The `BDAT` chunks of the open transaction, from its first chunk to its `LAST` chunk (ruling 8).
+    chunks: Option<Body>,
 }
 
 /// The DNSBL lookups of a session (ruling 11).
@@ -191,7 +336,24 @@ impl SmtpSession {
     pub fn new(inst: Arc<MailInstance>, conn: Conn, mode: SessionMode) -> SmtpSession {
         let limits = SessionLimits::of(&inst.settings);
         let id = ClockIds::new(inst.cx.clock()).new_id().unwrap_or_else(|_| "unknown".to_string());
-        SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl: DnsblState::NotStarted }
+        SmtpSession {
+            inst,
+            conn,
+            mode,
+            limits,
+            helo: None,
+            transaction: None,
+            id,
+            out: Vec::new(),
+            dnsbl: DnsblState::NotStarted,
+            chunks: None,
+        }
+    }
+
+    /// Ends the open transaction and its chunks (the spool goes).
+    fn reset(&mut self) {
+        self.transaction = None;
+        self.chunks = None;
     }
 
     /// Runs to QUIT, the idle limit, a protocol close or the stop.
@@ -228,6 +390,8 @@ impl SmtpSession {
                 break reason;
             }
         };
+        // The spool of an open `BDAT` goes before the end line, so a test that reads the end line sees no file.
+        self.reset();
         log_end(&self.inst, &self.id, reason);
     }
 
@@ -353,7 +517,7 @@ impl SmtpSession {
             Request::Data => self.data().await,
             Request::Bdat { chunk_size, is_last } => self.bdat(chunk_size, is_last).await,
             Request::Rset => {
-                self.transaction = None;
+                self.reset();
                 self.answer(&codec::OK)
             }
             Request::Noop { .. } => self.answer(&codec::OK),
@@ -393,7 +557,7 @@ impl SmtpSession {
             return self.answer(&codec::BAD_ARGUMENT);
         }
         self.helo = Some(host);
-        self.transaction = None;
+        self.reset();
         let hostname = &self.inst.settings.hostname;
         if extended {
             let starttls = self.offers_starttls();
@@ -420,6 +584,10 @@ impl SmtpSession {
         if size > self.limits.max_message_bytes {
             return self.answer(&codec::TOO_BIG);
         }
+        let Ok(id) = ClockIds::new(self.inst.cx.clock()).new_id() else {
+            tracing::warn!(event = "mail_smtp_id_failed", id = self.id.as_str(), "no transaction id can be made");
+            return self.answer(&codec::LOCAL_ERROR);
+        };
         let envelope = Envelope {
             mail_from: from.address,
             rcpts: Vec::new(),
@@ -431,7 +599,7 @@ impl SmtpSession {
         };
         let eight_bit = from.flags & MAIL_BODY_8BITMIME != 0;
         let smtp_utf8 = from.flags & MAIL_SMTPUTF8 != 0;
-        self.transaction = Some(Transaction { envelope, eight_bit, smtp_utf8 });
+        self.transaction = Some(Transaction { id, envelope, eight_bit, smtp_utf8 });
         self.start_dnsbl();
         self.answer(&codec::SENDER_OK)
     }
@@ -625,30 +793,57 @@ impl SmtpSession {
         self.transaction.as_ref().is_some_and(|transaction| !transaction.envelope.rcpts.is_empty())
     }
 
-    /// `DATA`: inside a transaction with a recipient. The data is read to its end and dropped (Task 6 stores it).
+    /// A new spool for the open transaction; `None` when the files service is missing or the file cannot be made (one
+    /// `warn` line with the code). The probe of the instance gets the path.
+    async fn new_spool(&self) -> Option<Spool> {
+        let Some(files) = self.inst.cx.files() else {
+            tracing::warn!(event = "mail_smtp_spool_failed", id = self.id.as_str(), code = "no_files", "no spool can be made");
+            return None;
+        };
+        match Spool::create(&files).await {
+            Ok(spool) => {
+                if let Some(path) = spool.path() {
+                    self.inst.note_spool(path);
+                }
+                Some(spool)
+            }
+            Err(error) => {
+                tracing::warn!(event = "mail_smtp_spool_failed", id = self.id.as_str(), code = %error.kind(), "no spool can be made");
+                None
+            }
+        }
+    }
+
+    /// `DATA`: inside a transaction with a recipient and no `BDAT` chunk (ruling 8). The session makes the spool before
+    /// the `354` reply (a spool that cannot be made is `451 4.3.0`, and the transaction stays), reads the data to its end
+    /// mark, then answers the message ([`SmtpSession::end_message`]).
     async fn data(&mut self) -> Then {
         if matches!(self.mode, SessionMode::Submission { .. }) {
             return self.answer(&codec::NOT_SERVED);
         }
-        if !self.has_recipients() {
+        if self.chunks.is_some() || !self.has_recipients() {
             return self.answer(&codec::BAD_SEQUENCE);
         }
+        let Some(spool) = self.new_spool().await else { return self.answer(&codec::LOCAL_ERROR) };
         self.out.extend_from_slice(codec::START_DATA);
         if let Err(reason) = self.flush().await {
             return Then::Close(reason);
         }
-        if let Err(reason) = self.drop_data().await {
+        let mut body = Body::new(Some(spool));
+        if let Err(reason) = self.read_data(&mut body).await {
             return Then::Close(reason);
         }
-        if let Some(transaction) = self.transaction.take() {
-            self.inst.note_smtp_envelope(&transaction.envelope);
-        }
-        self.answer(&codec::DATA_NOT_YET)
+        let Some(transaction) = self.transaction.take() else { return self.answer(&codec::BAD_SEQUENCE) };
+        let reply = self.end_message(&transaction, body).await;
+        self.answer(&reply)
     }
 
-    /// Reads the data of `DATA` to its end mark, a line `.` after a CRLF, and drops it. The reads stop at the end of
-    /// the mark, so a command that the client pipelined after the data stays in the buffer of the connection.
-    async fn drop_data(&mut self) -> Result<(), &'static str> {
+    /// Reads the data of `DATA` into `body` to its end mark, a line `.` after a CRLF, and removes the first dot of each
+    /// other line that starts with a dot after a CRLF (RFC 5321 4.5.2). The reads stop at the end of the mark, so a
+    /// command that the client pipelined after the data stays in the buffer of the connection. Each byte counts, also
+    /// over the limit, where the bytes are dropped.
+    async fn read_data(&mut self, body: &mut Body) -> Result<(), &'static str> {
+        let max = self.limits.max_message_bytes;
         // The data starts after the CRLF of the `DATA` line.
         let mut after_crlf = true;
         let mut last = b'\n';
@@ -658,13 +853,23 @@ impl SmtpSession {
                     if after_crlf && line == b".\r\n" {
                         return Ok(());
                     }
+                    let bytes = match line.split_first() {
+                        Some((b'.', rest)) if after_crlf => rest,
+                        _ => &line[..],
+                    };
+                    body.take(bytes, max, &self.id).await;
                     after_crlf = line.ends_with(b"\r\n") || (line == b"\n" && last == b'\r');
                     last = b'\n';
                 }
                 Err(ListenError::LineTooLong) => {
-                    // The first `MAX_LINE` bytes of the buffer hold no `\n`: they are read and dropped as they are.
+                    // The first `MAX_LINE` bytes of the buffer hold no `\n`: they are read as they are.
                     let mut part = vec![0_u8; MAX_LINE];
                     self.conn.read_exact(&mut part).await.map_err(|_| "socket_error")?;
+                    let bytes = match part.split_first() {
+                        Some((b'.', rest)) if after_crlf => rest,
+                        _ => &part[..],
+                    };
+                    body.take(bytes, max, &self.id).await;
                     after_crlf = false;
                     last = part.last().copied().unwrap_or(0);
                 }
@@ -675,32 +880,111 @@ impl SmtpSession {
         }
     }
 
-    /// `BDAT`: its bytes are always read and dropped, also when the command is refused, so that they never reach the
-    /// parser as commands (RFC 3030 2). Inside a transaction with a recipient, the answer is `554 5.3.0` (Task 6 stores
-    /// the data).
-    async fn bdat(&mut self, size: usize, _last: bool) -> Then {
-        let reply = if matches!(self.mode, SessionMode::Submission { .. }) {
-            codec::NOT_SERVED
-        } else if self.has_recipients() {
-            self.transaction = None;
-            codec::DATA_NOT_YET
-        } else {
-            codec::BAD_SEQUENCE
-        };
+    /// `BDAT` (RFC 3030, ruling 8). A chunk above `maxMessageBytes` alone is not read: `552 5.3.4` and the close. The
+    /// bytes of each other chunk are always read, also when the command is refused, so that they never reach the parser
+    /// as commands (RFC 3030 2). Outside a transaction with a recipient the answer is `503 5.5.1`. In a transaction each
+    /// chunk goes to the spool and counts against `maxMessageBytes`: over it, or after a failure of the spool, the
+    /// transaction ends with `552 5.3.4` or `451 4.3.0` (the client then sends `RSET`, RFC 3030 2). The `LAST` chunk
+    /// (also `BDAT 0 LAST`) ends the message ([`SmtpSession::end_message`]).
+    async fn bdat(&mut self, size: usize, last: bool) -> Then {
         if let Err(reason) = self.flush().await {
             return Then::Close(reason);
         }
+        let max = self.limits.max_message_bytes;
+        if u64::try_from(size).map_or(true, |size| size > max) {
+            tracing::debug!(event = "mail_smtp_data_refused", id = self.id.as_str(), code = 552, "a BDAT chunk is above the limit");
+            self.reset();
+            return self.close_with(&codec::TOO_BIG, "chunk_too_large").await.into();
+        }
+        let submission = matches!(self.mode, SessionMode::Submission { .. });
+        if submission || !self.has_recipients() {
+            let reply = if submission { codec::NOT_SERVED } else { codec::BAD_SEQUENCE };
+            let mut dropped = Body::new(None);
+            if let Err(reason) = self.read_chunk(&mut dropped, size).await {
+                return Then::Close(reason);
+            }
+            return self.answer(&reply);
+        }
+        let mut body = match self.chunks.take() {
+            Some(body) => body,
+            None => Body::new(self.new_spool().await),
+        };
+        if let Err(reason) = self.read_chunk(&mut body, size).await {
+            return Then::Close(reason);
+        }
+        if !last && !body.too_large(max) && !body.failed {
+            self.chunks = Some(body);
+            return self.answer(&codec::CHUNK_OK);
+        }
+        let Some(transaction) = self.transaction.take() else { return self.answer(&codec::BAD_SEQUENCE) };
+        let reply = self.end_message(&transaction, body).await;
+        self.answer(&reply)
+    }
+
+    /// Reads the `size` bytes of a chunk into `body`, at most [`CHUNK_READ`] bytes at a time.
+    async fn read_chunk(&mut self, body: &mut Body, size: usize) -> Result<(), &'static str> {
+        let max = self.limits.max_message_bytes;
         let mut left = size;
         let mut part = vec![0_u8; CHUNK_READ.min(size)];
         while left > 0 {
             let take = left.min(part.len());
             match self.conn.read(&mut part[..take]).await {
-                Ok(0) => return Then::Close("client_closed"),
-                Ok(read) => left -= read,
-                Err(_) => return Then::Close("socket_error"),
+                Ok(0) => return Err("client_closed"),
+                Ok(read) => {
+                    body.take(&part[..read], max, &self.id).await;
+                    left -= read;
+                }
+                Err(_) => return Err("socket_error"),
             }
         }
-        self.answer(&reply)
+        Ok(())
+    }
+
+    /// The reply to the message of `transaction` whose bytes are in `body`, in the order of the module text. The place
+    /// of [`MAX_PARALLEL_DATA`] is held until the bytes in memory are dropped. Each refusal writes one `debug` line with
+    /// the transaction id and the reply code only (ruling 27).
+    async fn end_message(&mut self, transaction: &Transaction, body: Body) -> Reply {
+        self.inst.note_smtp_envelope(&transaction.envelope);
+        let id = transaction.id.as_str();
+        let refuse = |reply: Reply, why: &'static str| {
+            tracing::debug!(event = "mail_smtp_data_refused", id, code = reply.code, why, "a message was refused");
+            reply
+        };
+        if body.too_large(self.limits.max_message_bytes) {
+            tracing::debug!(event = "mail_smtp_too_large", id, bytes = body.total, "the data is above the limit");
+            return refuse(codec::TOO_BIG, "too_large");
+        }
+        let failed = body.failed;
+        let Some(mut spool) = body.spool.filter(|_| !failed) else { return refuse(codec::LOCAL_ERROR, "spool") };
+        if spool.finish().await.is_err() {
+            return refuse(codec::LOCAL_ERROR, "spool");
+        }
+        let Some(_place) = self.inst.data_place().await else { return refuse(codec::LOCAL_ERROR, "place") };
+        self.inst.data_gate().await;
+        let raw = match spool.read_all().await {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::warn!(event = "mail_smtp_spool_failed", id, code = %error.kind(), "a read of the spool failed");
+                return refuse(codec::LOCAL_ERROR, "spool");
+            }
+        };
+        // The file goes as soon as its bytes are in memory.
+        drop(spool);
+        self.inst.note_smtp_message(&raw);
+        let prepared = prepare(&self.inst, &raw).await;
+        drop(raw);
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(RawError::Malformed) => return refuse(codec::EMPTY_MESSAGE, "empty"),
+            Err(_) => return refuse(codec::LOCAL_ERROR, "parse"),
+        };
+        if prepared.received > self.limits.max_received {
+            return refuse(codec::MAIL_LOOP, "loop");
+        }
+        if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
+            return refuse(codec::HEADER_TOO_BIG, "header_too_large");
+        }
+        accept(transaction, &prepared)
     }
 
     /// `STARTTLS` (RFC 3207): the replies that wait are written, the listen layer drops each byte that the client sent
@@ -721,7 +1005,9 @@ impl SmtpSession {
         match tokio::time::timeout(limits.idle, conn.start_tls(TLS_GO)).await {
             // A new reply buffer: no reply of the plain part reaches the TLS part, also when a later change does not
             // flush first (RFC 3207 4.2). The DNSBL lookups are of the client address, which TLS does not change.
-            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl }),
+            Ok(Ok(conn)) => {
+                Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl, chunks: None })
+            }
             Ok(Err(error)) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
                 log_end(&inst, &id, "tls_failed");
@@ -738,6 +1024,19 @@ impl SmtpSession {
             }
         }
     }
+}
+
+/// The last step of the end of the data: a message that passed the checks of the session. Task 11 replaces it with
+/// `inbound::receive` (the auth checks, the filters and the store); until then it stores nothing and answers
+/// `250 2.0.0 Ok <id>`, so that the transaction can be tested.
+fn accept(transaction: &Transaction, prepared: &Prepared) -> Reply {
+    tracing::debug!(
+        event = "mail_smtp_data_accepted",
+        id = transaction.id.as_str(),
+        bytes = prepared.stripped.len(),
+        "a message passed the checks of the session"
+    );
+    codec::accepted(&transaction.id)
 }
 
 /// Writes the end line of the session `id` of `inst`.

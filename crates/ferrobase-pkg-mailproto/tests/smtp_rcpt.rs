@@ -11,7 +11,7 @@
 //!   mailbox).
 //!
 //! The harness serves one `127.0.0.1:0` socket with `TlsMode::Plain`, `ListenLimits::mail()` and `InboundHandler`. The
-//! `DATA` of this part reads and drops the data (`554 5.3.0`, Task 6 stores it), and the instance keeps the envelope of
+//! `DATA` of this part spools and checks the data and answers `250 2.0.0 Ok <id>` (Task 11 stores it), and the instance keeps the envelope of
 //! each transaction whose data ended; a test reads the accepted recipients from it.
 //!
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s, in `SmtpClient`), on a
@@ -210,10 +210,10 @@ pub(crate) async fn rcpt(client: &mut SmtpClient, address: &str) -> (u16, String
     ask(client, &format!("RCPT TO:<{address}>\r\n")).await
 }
 
-/// Ends the transaction of `client` with `DATA` and a short message (`554 5.3.0` in this part of the plan).
+/// Ends the transaction of `client` with `DATA` and a short message (`250 2.0.0 Ok <id>`: Task 11 stores it).
 pub(crate) async fn end_data(client: &mut SmtpClient) {
     assert_eq!(ask(client, "DATA\r\n").await.0, 354, "DATA");
-    assert_eq!(codes(&ask(client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (554, "5.3.0"), "the end of the data");
+    assert_eq!(codes(&ask(client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (250, "2.0.0"), "the end of the data");
 }
 
 /// The copy of `mailbox` with no `delivered_to` in the inbox: the copy of an admin (ruling 30 of mail-2).
@@ -354,7 +354,7 @@ async fn pipelined_mixed_recipients() {
     }
     let replies: Vec<(u16, &str)> = replies.iter().map(codes).collect();
     assert_eq!(replies, [(250, "2.1.0"), (250, "2.1.5"), (550, "5.1.1"), (452, "4.2.2"), (354, "End")]);
-    assert_eq!(codes(&ask(&mut client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (554, "5.3.0"), "the end of the data");
+    assert_eq!(codes(&ask(&mut client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (250, "2.0.0"), "the end of the data");
     let envelopes = fx.envelopes();
     let stored: Vec<&str> = envelopes[0].rcpts.iter().map(|(address, _)| address.as_str()).collect();
     assert_eq!(stored, ["ann@a.test"]);

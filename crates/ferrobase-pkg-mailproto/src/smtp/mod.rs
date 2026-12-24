@@ -101,6 +101,8 @@ impl Envelope {
 /// One transaction: from an accepted `MAIL FROM` to the end of its data, a `RSET` or a new `EHLO`.
 #[derive(Debug, Clone)]
 pub struct Transaction {
+    /// The transaction id: a ULID, made at `MAIL FROM`. The `250` reply of the data names it (ruling 12).
+    pub id: String,
     /// The envelope.
     pub envelope: Envelope,
     /// True when `MAIL FROM` had `BODY=8BITMIME`.

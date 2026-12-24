@@ -243,6 +243,21 @@ const MAX_USERNAME_BYTES: usize = 255;
 const MAX_RELAY_POOL: u64 = 64;
 /// The longest relay time-out (as `mail.smtp.timeoutSeconds`).
 const MAX_RELAY_TIMEOUT_SECONDS: u64 = 300;
+/// The most zones of `dnsbl.zones`, after the removal of repeated zones. Each session looks up each zone at once (ruling
+/// 11), so this limits the DNS queries and the tasks of one connection.
+pub const MAX_DNSBL_ZONES: usize = 16;
+
+/// The zones of `dnsbl.zones` with each repeated zone removed (ASCII case and one trailing dot do not count; the first
+/// form stays), at most [`MAX_DNSBL_ZONES`].
+fn dnsbl_zones(zones: Vec<String>) -> Result<Vec<String>, SettingError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<String> =
+        zones.into_iter().filter(|zone| seen.insert(zone.strip_suffix('.').unwrap_or(zone).to_ascii_lowercase())).collect();
+    if unique.len() > MAX_DNSBL_ZONES {
+        return Err(SettingError { key: "dnsbl.zones".to_string(), why: format!("has more than {MAX_DNSBL_ZONES} zones") });
+    }
+    Ok(unique)
+}
 
 impl MailSettings {
     /// The settings of `cx`.
@@ -302,7 +317,7 @@ impl MailSettings {
             listen_max_connections: r.int("listen.maxConnections", 1)?,
             listen_max_per_address: r.int("listen.maxPerAddress", 1)?,
             dns_servers: r.optional_list("dns.servers", server_address)?,
-            dnsbl_zones: r.list("dnsbl.zones", dns_name)?,
+            dnsbl_zones: dnsbl_zones(r.list("dnsbl.zones", dns_name)?)?,
             dnsbl_action: r.choice("dnsbl.action", &[("reject", DnsblAction::Reject), ("score", DnsblAction::Score)])?,
             dnsbl_score: r.number("dnsbl.score")?,
             dmarc_reject: r.choice("dmarcReject", &[("reject", DmarcAction::Reject), ("junk", DmarcAction::Junk)])?,

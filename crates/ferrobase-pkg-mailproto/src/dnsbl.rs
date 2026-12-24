@@ -1,7 +1,8 @@
 //! The DNSBL lookups of the client address of an SMTP session (spec 12.3; plan mail-3 ruling 11).
 //!
-//! The session starts the lookups when it reads the first `MAIL` command, all zones at once ([`Dnsbl::start`]), and
-//! waits for them before its first `RCPT` reply ([`DnsblLookup::finish`]). The lookup of a zone is `Dns::a` of the query
+//! The session starts the lookups at the first accepted `MAIL FROM` of the connection, all zones at once
+//! ([`Dnsbl::start`]), and waits for them before its first `RCPT` reply ([`DnsblLookup::finish`]). The lookup of a zone
+//! is `Dns::a` of the query
 //! name ([`Dnsbl::query_name`]). An answer with an address in `127.0.0.0/8` is "listed", except `127.255.255.0/24`: that
 //! answer means that the zone refused the query, and it gives one `warn` line `mail_dnsbl_refused` with the zone
 //! (controller ruling of 2026-12-23). Another answer, an NXDOMAIN, a failure and a time-out are "not listed": the check

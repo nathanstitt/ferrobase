@@ -743,3 +743,38 @@ fn the_codes_of_the_refusals() {
         assert_eq!(error.code(), code, "{error:?}");
     }
 }
+
+/// A fixed MAC key of the signed file URLs of the files service of [`temp_files_are_private_and_go_on_drop`].
+struct FixedUrlKey;
+
+impl ferrobase_data::files::FileUrlKey for FixedUrlKey {
+    fn file_url_mac(&self, _parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok([7; 32])
+    }
+}
+
+/// `PackageFiles::temp` (plan mail-3, owner answer Q1): the file is in `<files root>/tmp`, has mode 0600 and takes
+/// writes; the drop of its guard removes it. Twin: while the guard lives, the file stays.
+#[tokio::test]
+async fn temp_files_are_private_and_go_on_drop() {
+    use tokio::io::AsyncWriteExt as _;
+    let fx = open();
+    let root = fx._dir.path().join("files");
+    let limits = ferrobase_data::files::FileLimits { max_upload_bytes: 1024, url_life: DAY, unattached: DAY };
+    let files = ferrobase_data::files::Files::open(&root, fx.db.clone(), Arc::new(FixedUrlKey), limits, "http://localhost".into())
+        .expect("the files service");
+    let files = ferrobase_packages::package_data::PackageFiles::new(Arc::new(files));
+    let made = files.temp().await;
+    assert!(made.is_ok(), "a temp file: {made:?}");
+    let Ok((guard, mut file)) = made else { return };
+    let path = guard.path().map(std::path::Path::to_path_buf).expect("the path of the temp file");
+    assert_eq!(path.parent(), Some(root.join("tmp").as_path()), "the file is in the temp area");
+    let mode = std::fs::metadata(&path).expect("the file exists").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the mode of the file");
+    file.write_all(b"spool").await.expect("a write");
+    file.flush().await.expect("a flush");
+    drop(file);
+    assert_eq!(std::fs::read(&path).expect("the twin: the file stays while the guard lives"), b"spool");
+    drop(guard);
+    assert!(!path.exists(), "the drop of the guard removes the file");
+}

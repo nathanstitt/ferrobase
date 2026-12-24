@@ -13,7 +13,7 @@ use ferrobase_packages::rust::{ListenerTls, compile_rust};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, RustPackage, RustPackages};
 use ferrobase_pkg_mailproto::model::{Direction, MemberRole, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::registries::{check_before_send_result, check_delivered_result, check_extract_result, check_filter_result};
-use ferrobase_pkg_mailproto::settings::{DnsblAction, MtaStsMode, Outbound, RelaySecurity};
+use ferrobase_pkg_mailproto::settings::{DnsblAction, MAX_DNSBL_ZONES, MtaStsMode, Outbound, RelaySecurity};
 use ferrobase_pkg_mailproto::{DECL, Mail, MailSettings, SettingError};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -384,6 +384,30 @@ fn bad_values_name_the_key() {
     assert_eq!(got.outbound_ips, None, "an empty outboundIps is the addresses of hostname");
     let got = MailSettings::from_map(&map_with(&[("dns.servers", json!("192.0.2.53, [2001:db8::1]:53"))])).expect("two servers");
     assert_eq!(got.dns_servers, Some(vec!["192.0.2.53".to_string(), "[2001:db8::1]:53".to_string()]));
+}
+
+/// D3b (Task 5 review, folded into Task 6): `dnsbl.zones` has at most `MAX_DNSBL_ZONES` zones: 17 zones are refused, 16
+/// pass.
+#[test]
+fn dnsbl_zones_have_a_limit() {
+    let zones = |count: usize| (0..count).map(|n| format!("z{n}.test")).collect::<Vec<_>>().join(",");
+    assert_eq!(MAX_DNSBL_ZONES, 16);
+    let error = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones(17)))])).expect_err("17 zones");
+    assert_eq!(error, SettingError { key: "dnsbl.zones".to_string(), why: "has more than 16 zones".to_string() });
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones(16)))])).expect("twin: 16 zones");
+    assert_eq!(got.dnsbl_zones.len(), 16);
+}
+
+/// D3c (Task 5 review, folded into Task 6): a repeated zone of `dnsbl.zones` is removed (case does not count; the first
+/// form stays), so it is looked up once. The limit counts the zones after the removal: 16 zones and one repeat pass.
+#[test]
+fn repeated_dnsbl_zones_are_removed() {
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test, b.test, A.test, a.test"))])).expect("parses");
+    assert_eq!(got.dnsbl_zones, ["a.test", "b.test"]);
+    let mut zones: Vec<String> = (0..16).map(|n| format!("z{n}.test")).collect();
+    zones.push("Z0.test".to_string());
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones.join(",")))])).expect("16 zones and a repeat");
+    assert_eq!(got.dnsbl_zones.len(), 16);
 }
 
 /// R1: the result checks of the four registries (spec 23). Each refused shape has a twin that passes.
