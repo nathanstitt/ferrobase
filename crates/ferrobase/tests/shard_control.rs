@@ -413,7 +413,7 @@ fn the_route_refuses_other_ops_bad_bodies_and_orgs_that_are_not_open() {
 
 /// A control body whose `args` hold the `RawValue` token object is the shard's `400 invalid_request` and makes no user:
 /// the read must not put the JSON of its string in its place. A key that only looks like the token gets past the read
-/// of the body, and the check of the arguments of `user.create` refuses it.
+/// of the body (status 200), and the check of the arguments of `user.create` refuses it in the answer.
 #[test]
 fn a_control_body_with_the_raw_value_token_key_is_invalid_request() {
     let shard = supervised_shard();
@@ -427,7 +427,8 @@ fn a_control_body_with_the_raw_value_token_key_is_invalid_request() {
     assert_eq!((status, code_of(&answer)), (400, "invalid_request"), "the token key: {answer}");
     let made = acme.control_sock("user.create", &json!({"email": "t@example.test", "role": "member", "password": "a long password 1"}));
     assert_eq!(made["result"]["created"], true, "the token key made no user: {made}");
-    let (_, answer) = shard.post(protocol::CONTROL_PATH, &body("$serde_json::private::RawValue "));
+    let (status, answer) = shard.post(protocol::CONTROL_PATH, &body("$serde_json::private::RawValue "));
+    assert_eq!(status, 200, "a similar key is an accepted body, whose answer holds the error of the op: {answer}");
     assert!(answer.to_string().contains("the arguments of user.create"), "a similar key passes the read of the body: {answer}");
 }
 
