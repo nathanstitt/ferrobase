@@ -204,6 +204,20 @@ fn the_default_cap_is_the_measured_one() {
     assert_eq!(settings.org, OrgSizes::default(), "the measurement used the default sizes of an org");
 }
 
+/// The bound of `shard.maxOrgs` is `ferrobase_shard_protocol::MAX_ORGS`, the value that the router reads as the largest
+/// cap of a shard (g105 fix wave, item 4): the shard takes it, and refuses one more (the twin).
+#[test]
+fn the_bound_of_max_orgs_is_the_one_of_the_protocol() {
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let max_orgs = |value: u64| {
+        let layers = Layers { set_flags: [("shard.maxOrgs".to_string(), value.to_string())].into(), ..Layers::default() };
+        ShardSettings::resolve(&layers, &registry).map(|settings| settings.max_orgs)
+    };
+    let most = ferrobase_shard_protocol::MAX_ORGS;
+    assert_eq!(max_orgs(most).ok(), usize::try_from(most).ok(), "the shard takes the bound of the protocol");
+    assert!(max_orgs(most + 1).is_err(), "the shard refuses one more than the bound of the protocol");
+}
+
 /// S2: a key of the shard in a file of the org refuses the open with `shard_level_key`, with the key and the file: the
 /// `.env` of the data directory, its `ferrobase.toml` and the `package.json` of the app. The message holds no value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

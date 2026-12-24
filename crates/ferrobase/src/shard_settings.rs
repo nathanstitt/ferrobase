@@ -56,8 +56,8 @@ pub const DEFAULT_MAX_KEPT_RUNTIMES: usize = 32;
 /// The default of `shard.memoryMb`: the memory of the server code of all orgs, in MiB, that the check at an open counts.
 pub const DEFAULT_MEMORY_MB: u64 = 8192;
 
-/// The most orgs that `shard.maxOrgs` takes.
-const MAX_ORGS: u64 = 100_000;
+/// The most orgs that `shard.maxOrgs` takes: the bound of the protocol, which the router reads too.
+const MAX_ORGS: u64 = ferrobase_shard_protocol::MAX_ORGS;
 
 /// The sizes of the server code and of the database readers of each org of a shard (ruling 11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
