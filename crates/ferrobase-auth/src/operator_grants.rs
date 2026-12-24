@@ -520,8 +520,8 @@ struct CallScope<'a> {
     function: &'a str,
 }
 
-/// The checks of the grant `id` with the text hash `hash` for `user` at `now` (plan G16 PR 2, ruling 10), in the order
-/// of the ruling. `scope` is the change, or `None` for a read of the scope only. A use calls it in its write, so no
+/// The checks of the grant `id` for `user` at `now` (plan G16 PR 2, ruling 10). `hash` is the hash of the text. The
+/// checks run in the order of the ruling. `scope` is the change, or `None` for a read of the scope only. A use calls it in its write, so no
 /// other write comes between the checks and the use.
 fn check_grant(
     conn: &rusqlite::Connection,
@@ -625,6 +625,8 @@ impl Auth {
     ///
     /// - An impersonation session: `not_allowed`.
     /// - A session of a user: [`Auth::require_step_up`]. A grant header is not read: the session proof rules.
+    /// - An API token with no scope `admin`: `insufficient_scope`. An API token of a user who is not a superuser:
+    ///   `forbidden`.
     /// - An API token and [`StepUpNeed::SessionOnly`]: `reauth_required` (`session_only`).
     /// - An API token with `grant`: the grant is checked and used in one write, also when `api.tokenStepUp` is `off`.
     /// - An API token with no `grant`: [`StepUpProof::NotRequired`] when `api.tokenStepUp` is `off`, else
@@ -638,7 +640,8 @@ impl Auth {
     ///
     /// - `not_allowed`: an impersonation session, or an actor of another user.
     /// - `reauth_required`: no fresh session proof (no reason), or a grant that does not pass (with a reason).
-    /// - `forbidden`: the user of the grant is not a superuser now.
+    /// - `insufficient_scope`: an API token with no scope `admin`.
+    /// - `forbidden`: the user of the token or of the grant is not a superuser now.
     /// - `session_ended`, `storage`, `read_only`.
     pub fn operator_step_up(
         &self,
@@ -656,6 +659,13 @@ impl Auth {
                 return Ok(StepUpProof::Session);
             }
             SessionKind::ApiToken => {}
+        }
+        // The route checks these first (ruling 3). They repeat here so a route that skips them cannot pass with `off`.
+        if !caller.scopes.is_some_and(|scopes| scopes.admin) {
+            return Err(OperatorRefusal::plain(AuthError::new("insufficient_scope", 403, "the token has no scope admin")));
+        }
+        if !matches!(actor, Actor::User { superuser: true, .. }) {
+            return Err(OperatorRefusal::not_superuser());
         }
         if call.need == StepUpNeed::SessionOnly {
             return Err(OperatorRefusal::reauth(GrantReason::SessionOnly));
@@ -709,6 +719,7 @@ impl Auth {
                 if verdict == Ok(true) {
                     let changed =
                         tx.execute("UPDATE _operator_grants SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL", params![now, id])?;
+                    // The serial writer makes this unreachable now. It stays as a second guard if writes ever overlap.
                     if changed == 0 {
                         verdict = Err(GrantFault::Reason(GrantReason::Used));
                     }
@@ -733,8 +744,8 @@ impl Auth {
         verdict.map(|id| StepUpProof::Grant { id }).map_err(GrantFault::refusal)
     }
 
-    /// The scope of the grant `grant` of `caller`, after the checks of a use but with no use and no event (plan G16
-    /// PR 2, ruling 21). `GET operator/me` shows it, so a script can test its grant. A group or a function is not
+    /// The scope of the grant `grant` of `caller` (plan G16 PR 2, ruling 21). It runs the checks of a use. It makes no
+    /// use and writes no event. `GET operator/me` shows it, so a script can test its grant. A group or a function is not
     /// checked: no change is named.
     ///
     /// # Errors

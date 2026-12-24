@@ -300,6 +300,61 @@ async fn a_grant_of_a_disabled_or_demoted_user_is_refused() {
     }
 }
 
+/// Fail closed: a grant whose users row is gone does not pass. The delete triggers remove the grant with the user, so
+/// the test write keeps a copy of the grant row and puts it back.
+#[tokio::test]
+async fn a_grant_with_no_users_row_is_refused() {
+    let auth = TestAuth::start(patch()).await;
+    auth.make_superuser().await;
+    let admin = superuser(&auth).await;
+    let (_, token) = token_of(&auth, &admin.user).await;
+    let (text, id) = grant(&auth, &admin, json!({"group": "backups"}));
+    assert_eq!(backups_now(&auth, &token, Some(&text)), passed(&id), "the positive control");
+    let (grant_id, user) = (id.clone(), admin.user.id.clone());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("CREATE TEMP TABLE kept_grant AS SELECT * FROM _operator_grants WHERE id = ?1", [&grant_id])?;
+            tx.execute("DELETE FROM users WHERE id = ?1", [&user])?;
+            tx.execute("INSERT INTO _operator_grants SELECT * FROM kept_grant", [])?;
+            tx.execute("DROP TABLE kept_grant", [])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the test write");
+    auth.user_changes_settled().await;
+    let users: i64 = {
+        let user = admin.user.id.clone();
+        auth.database()
+            .auth_read(move |conn| conn.query_row("SELECT count(*) FROM users WHERE id = ?1", [user], |row| row.get(0)))
+            .expect("the count")
+    };
+    assert_eq!(users, 0, "the users row is gone");
+    assert_eq!(backups_now(&auth, &token, Some(&text)), reauth("grant_ended"));
+}
+
+/// Fail closed with `api.tokenStepUp = off`: a token needs the scope `admin`, and its user must be a superuser now.
+/// The route checks both first (ruling 3). This check refuses also when a route skips them.
+#[tokio::test]
+async fn with_token_step_up_off_a_token_still_needs_admin_and_a_superuser() {
+    let auth = TestAuth::start(patch().set("api.tokenStepUp", "off")).await;
+    auth.make_superuser().await;
+    let admin = superuser(&auth).await;
+    let (_, token) = token_of(&auth, &admin.user).await;
+    assert_eq!(backups_now(&auth, &token, None), Ok("notRequired".into()), "the positive control");
+    let read_text = auth.api_token(&admin.user, &["read"]).await;
+    let read_caller = auth.auth().bearer(Some(&read_text)).await.expect("the caller of the token");
+    let read_actor = auth.auth().api_token_actor(&read_caller).expect("the read").expect("a live token");
+    let read_only = Who { caller: read_caller, actor: read_actor };
+    assert_eq!(backups_now(&auth, &read_only, None), Err(("insufficient_scope", None)));
+    let users = ferrobase_data::CollectionName::parse("users").expect("users");
+    let set = [("superuser".to_string(), ferrobase_data::Value::Bool(false))].into_iter().collect();
+    let op = ferrobase_data::Op::Update { collection: users, id: admin.user.id.clone().into(), set };
+    auth.database().system_write(vec![op], |_| Ok(())).expect("the demotion");
+    auth.user_changes_settled().await;
+    let actor = auth.auth().api_token_actor(&token.caller).expect("the read").expect("a live token");
+    let demoted = Who { caller: token.caller.clone(), actor };
+    assert_eq!(backups_now(&auth, &demoted, None), Err(("forbidden", None)));
+}
+
 #[tokio::test]
 async fn an_impersonation_session_is_not_allowed() {
     let auth = TestAuth::start(patch()).await;
