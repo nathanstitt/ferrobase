@@ -721,6 +721,26 @@ fn the_mail_route_gives_the_captured_mails() {
     assert_eq!(subjects, expected, "the last 100, the oldest first");
 }
 
+/// A capture file with a line that is not JSON fails closed: `/_test/mail` answers 500 `server_error` with a fixed message,
+/// and the body holds no text of the file.
+#[test]
+fn the_mail_route_answers_500_for_a_bad_capture_file() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/notes/mail")["recipients"], 3);
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    let mut file = std::fs::OpenOptions::new().append(true).open(data.join("captured-mail.jsonl")).unwrap();
+    std::io::Write::write_all(&mut file, b"g14-marker-not-json\n").unwrap();
+    let (status, body) =
+        answer_of(ureq::post(&format!("{}/_test/mail", server.url)).set("Content-Type", "application/json").send_string("{}"));
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body, json!({"error": {"code": "server_error", "message": "the captured mails cannot be read"}}));
+    let text = body.to_string();
+    for value in ["g14-marker", "ann@example.test", "Hello"] {
+        assert!(!text.contains(value), "{text}");
+    }
+}
+
 /// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private
 /// directory of that process (as the harness). The build does not depend on the copy of the app that a test serves, so
 /// each test copies the fixture itself: the cache of snapshots is in the copy.

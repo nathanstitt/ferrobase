@@ -852,8 +852,10 @@ fn capture_tail() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(!error.to_string().contains("example.test"), "the error holds no value: {error}");
 
-    // 10 000 more lines before the last ones give the same answer.
+    // 10 000 more lines before the last ones give the same answer. The first line of that file is not JSON: the read never
+    // reaches it, so it reads the file only from its end.
     let deep = ferrobase_testlog::private_tempdir();
+    std::fs::write(deep.path().join("captured-mail.jsonl"), b"not json\n").expect("write");
     let many = CaptureMailer::new(deep.path()).expect("a mailer");
     for n in 0..10_000 {
         many.send(mail(n)).expect("sent");
@@ -863,6 +865,23 @@ fn capture_tail() {
     }
     assert_eq!(tos(&many.tail(3, 64 * MIB, 16 * MIB).expect("read")), users(2..5), "it reads from the end");
     assert_eq!(many.tail(100, 64 * MIB, 16 * MIB).expect("read").len(), 100);
+    assert_eq!(many.tail(20_000, 64 * MIB, 16 * MIB).expect_err("the whole file").kind(), std::io::ErrorKind::InvalidData, "the twin");
+
+    // A last line with no newline is a line.
+    let open_end = ferrobase_testlog::private_tempdir();
+    let ended = CaptureMailer::new(open_end.path()).expect("a mailer");
+    for n in 0..3 {
+        ended.send(mail(n)).expect("sent");
+    }
+    let last = serde_json::to_vec(&json!({"to": "user3@example.test"})).expect("JSON");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(open_end.path().join("captured-mail.jsonl"))
+        .expect("open")
+        .write_all(&last)
+        .expect("write");
+    assert_eq!(tos(&ended.tail(2, 64 * MIB, 16 * MIB).expect("read")), users(2..4), "the last line has no newline");
+    assert_eq!(tos(&ended.tail(100, 64 * MIB, 16 * MIB).expect("read")), users(0..4));
 
     // A line that is not JSON is an error.
     std::fs::OpenOptions::new().append(true).open(&path).expect("open").write_all(b"not json\n").expect("write");

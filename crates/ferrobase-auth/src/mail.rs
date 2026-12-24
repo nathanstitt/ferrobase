@@ -429,10 +429,14 @@ impl CaptureMailer {
         })
     }
 
-    /// The last `limit` lines of the capture file as JSON values, the oldest first. It holds the file lock of `send` while it
-    /// reads, so it never reads half of a line that a writer is adding. It opens the file read-only with `O_NOFOLLOW` and
-    /// reads it in blocks from its end backward, until it has `limit` complete lines or has read the last `max_bytes` bytes:
-    /// it never reads the whole file. A line cut at `max_bytes` is left out. It blocks: call it on a blocking thread.
+    /// The last `limit` lines of the capture file as JSON values, the oldest first. It opens the file read-only with
+    /// `O_NOFOLLOW` and scans it in blocks from its end backward, until it has `limit` complete lines or has scanned the last
+    /// `max_bytes` bytes; then it reads that window into one buffer. It never reads the whole file. A line cut at `max_bytes`
+    /// is left out. It holds the file lock of `send` for the scan and the read (not for the parse), so it never reads half
+    /// of a line that a writer of this process is adding. That lock does not exclude another process (an `ferrobase auth`
+    /// command on the same data directory): a half line from one fails closed as a line that is not JSON. It opens the path
+    /// again for each call, so a file that replaced the capture file is read as it is found. It blocks: call it on a
+    /// blocking thread.
     ///
     /// # Errors
     ///
@@ -443,46 +447,49 @@ impl CaptureMailer {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let _writer = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file = OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&self.path)?;
-        let len = file.metadata()?.len();
-        let floor = len.saturating_sub(max_bytes);
-        let mut start = len;
-        // The blocks from the end backward, the line ends in `start..len` (the end of the file counts as one when the last
-        // line has no newline), and the bytes before the first of those ends.
-        let mut blocks: Vec<Vec<u8>> = Vec::new();
-        let mut ends = 0_usize;
-        let mut open = 0_u64;
-        // `limit` lines are complete once `limit + 1` ends are read (the first end closes a line that may be cut).
-        while start > floor && ends <= limit {
-            let size = (start - floor).min(TAIL_BLOCK);
-            start -= size;
-            let mut block = vec![0_u8; usize::try_from(size).map_err(|_| invalid("a block of the capture file is too large"))?];
-            file.read_exact_at(&mut block, start)?;
-            if blocks.is_empty() && block.last() != Some(&b'\n') {
-                ends += 1;
-            }
-            for &byte in block.iter().rev() {
-                if byte == b'\n' {
+        let (read, first_complete) = {
+            let _writer = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let file = OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&self.path)?;
+            let len = file.metadata()?.len();
+            let floor = len.saturating_sub(max_bytes);
+            let mut start = len;
+            // The line ends in `start..len` (the end of the file counts as one when the last line has no newline), and the
+            // bytes before the first of those ends.
+            let mut ends = 0_usize;
+            let mut open = 0_u64;
+            let mut block = Vec::<u8>::new();
+            // `limit` lines are complete once `limit + 1` ends are scanned (the first end closes a line that may be cut).
+            while start > floor && ends <= limit {
+                let size = (start - floor).min(TAIL_BLOCK);
+                let at_end = start == len;
+                start -= size;
+                block.resize(usize::try_from(size).map_err(|_| invalid("a block of the capture file is too large"))?, 0);
+                file.read_exact_at(&mut block, start)?;
+                if at_end && block.last() != Some(&b'\n') {
                     ends += 1;
-                    open = 0;
-                } else {
-                    open += 1;
+                }
+                for &byte in block.iter().rev() {
+                    if byte == b'\n' {
+                        ends += 1;
+                        open = 0;
+                    } else {
+                        open += 1;
+                    }
+                }
+                if ends <= limit && open > max_line {
+                    return Err(invalid("a line of the capture file is over the longest line that it reads"));
                 }
             }
-            if ends <= limit && open > max_line {
-                return Err(invalid("a line of the capture file is over the longest line that it reads"));
-            }
-            blocks.push(block);
-        }
-        // The first line is complete when it starts the file or follows a newline.
-        let first_complete = start == 0 || {
-            let mut before = [0_u8; 1];
-            file.read_exact_at(&mut before, start - 1)?;
-            before[0] == b'\n'
+            // The first line is complete when it starts the file or follows a newline.
+            let first_complete = start == 0 || {
+                let mut before = [0_u8; 1];
+                file.read_exact_at(&mut before, start - 1)?;
+                before[0] == b'\n'
+            };
+            let mut read = vec![0_u8; usize::try_from(len - start).map_err(|_| invalid("the window of the capture file is too large"))?];
+            file.read_exact_at(&mut read, start)?;
+            (read, first_complete)
         };
-        drop(file);
-        let read: Vec<u8> = blocks.into_iter().rev().flatten().collect();
         if read.is_empty() {
             return Ok(Vec::new());
         }

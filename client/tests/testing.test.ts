@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
 
@@ -333,6 +333,27 @@ it('mail.captured gives the mails of the server, with bcc only in the envelope',
     expect(mail.attachments?.[0]).toMatchObject({ filename: 'a.txt', contentType: 'text/plain', bytes: 2 })
     expect(mail).not.toHaveProperty('from_name')
     expect(mail.attachments?.[0]).not.toHaveProperty('content_type')
+})
+
+it('mail.captured rejects a mail with a field of a wrong type', async () => {
+    const server = await start()
+    const good = { to: 'ann@example.test', kind: 'app', subject: 'Hello', text: 'Hi', link: null }
+    const answers = [
+        { ...good, attachments: [{ filename: 'a.txt', content_type: 'text/plain', bytes: '2', sha256: 'ab' }] },
+        { ...good, recipients: { to: [{ email: 1 }] } },
+        { ...good, subject: 3 },
+        { ...good, link: 4 },
+    ]
+    try {
+        for (const mail of answers) {
+            vi.stubGlobal('fetch', async () => Response.json({ transport: 'capture', mails: [mail] }))
+            await expect(server.mail.captured()).rejects.toThrow(/\/_test\/mail answered/)
+        }
+        vi.stubGlobal('fetch', async () => Response.json({ transport: 'capture', mails: [good] }))
+        expect(await server.mail.captured()).toEqual([good])
+    } finally {
+        vi.unstubAllGlobals()
+    }
 })
 
 it('serve has no /_test/user', async () => {

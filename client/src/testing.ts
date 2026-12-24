@@ -378,10 +378,23 @@ const ATTACHMENT_KEYS = new Map<string, string>([
     ['bytes', 'bytes'],
     ['sha256', 'sha256'],
 ])
+const ADDRESS_KEYS = new Map<string, string>([
+    ['email', 'email'],
+    ['name', 'name'],
+])
+const RECIPIENT_KEYS = new Map<string, string>([
+    ['to', 'to'],
+    ['cc', 'cc'],
+    ['bcc', 'bcc'],
+])
+
+function malformed(what: string, value: unknown): Error {
+    return new Error(`/_test/mail answered ${what}: ${JSON.stringify(value)}`)
+}
 
 /** `value` with each key renamed by `keys`; a key that `keys` does not have is dropped. */
 function renamed(value: unknown, keys: ReadonlyMap<string, string>, what: string): Record<string, unknown> {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`/_test/mail answered ${what} that is no object: ${JSON.stringify(value)}`)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw malformed(`${what} that is no object`, value)
     const out: Record<string, unknown> = {}
     for (const [key, field] of Object.entries(value)) {
         const name = keys.get(key)
@@ -390,10 +403,49 @@ function renamed(value: unknown, keys: ReadonlyMap<string, string>, what: string
     return out
 }
 
-/** A line of the capture file as a `CapturedMail`. */
+/** Throws unless each of `required` is a text in `record` and each of `optional` is a text or absent. */
+function checkTexts(record: Record<string, unknown>, required: readonly string[], optional: readonly string[], what: string, line: unknown): void {
+    for (const key of required) if (typeof record[key] !== 'string') throw malformed(`${what} whose ${key} is no text`, line)
+    for (const key of optional) if (record[key] !== undefined && typeof record[key] !== 'string') throw malformed(`${what} whose ${key} is no text`, line)
+}
+
+/** A list of `{email, name?}`; `undefined` stays `undefined` unless `required`. */
+function capturedAddresses(value: unknown, required: boolean, line: unknown): Record<string, unknown>[] | undefined {
+    if (value === undefined && !required) return undefined
+    if (!Array.isArray(value)) throw malformed('a mail whose recipient list is no array', line)
+    return value.map((entry) => {
+        const address = renamed(entry, ADDRESS_KEYS, 'a recipient')
+        checkTexts(address, ['email'], ['name'], 'a recipient', line)
+        return address
+    })
+}
+
+/** A line of the capture file as a `CapturedMail`; a field of a wrong type throws. */
 function capturedMail(line: unknown): CapturedMail {
     const mail = renamed(line, MAIL_KEYS, 'a mail')
-    if (Array.isArray(mail.attachments)) mail.attachments = mail.attachments.map((attachment) => renamed(attachment, ATTACHMENT_KEYS, 'an attachment'))
+    checkTexts(mail, ['to', 'kind', 'subject', 'text'], ['html', 'replyTo', 'replyToName', 'fromName'], 'a mail', line)
+    if (mail.link !== null && typeof mail.link !== 'string') throw malformed('a mail whose link is no text or null', line)
+    if (mail.recipients !== undefined) {
+        const recipients = renamed(mail.recipients, RECIPIENT_KEYS, 'a recipient set')
+        const to = capturedAddresses(recipients.to, true, line)
+        const cc = capturedAddresses(recipients.cc, false, line)
+        const bcc = capturedAddresses(recipients.bcc, false, line)
+        mail.recipients = { to, ...(cc === undefined ? {} : { cc }), ...(bcc === undefined ? {} : { bcc }) }
+    }
+    const { headers } = mail
+    if (headers !== undefined) {
+        if (typeof headers !== 'object' || headers === null || Array.isArray(headers)) throw malformed('a header set that is no object', line)
+        if (!Object.values(headers).every((value) => typeof value === 'string')) throw malformed('a header whose value is no text', line)
+    }
+    if (mail.attachments !== undefined) {
+        if (!Array.isArray(mail.attachments)) throw malformed('a mail whose attachments are no array', line)
+        mail.attachments = mail.attachments.map((entry) => {
+            const attachment = renamed(entry, ATTACHMENT_KEYS, 'an attachment')
+            checkTexts(attachment, ['filename', 'contentType', 'sha256'], [], 'an attachment', line)
+            if (typeof attachment.bytes !== 'number') throw malformed('an attachment whose bytes is no number', line)
+            return attachment
+        })
+    }
     return mail as unknown as CapturedMail
 }
 
