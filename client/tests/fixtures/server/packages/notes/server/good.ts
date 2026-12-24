@@ -48,9 +48,14 @@ import {
     type NextFrame,
     type DeleteAnswer,
     type OffboardContext,
+    type MailAddress,
+    type MailErrorCode,
+    type MailLimits,
+    type MailSent,
     auth,
     listeners,
     log,
+    mail,
     registries,
     routes,
     rpc,
@@ -448,3 +453,36 @@ routes.post('/leave', async () => {
     const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
     return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
 })
+
+// `mail.send` with each address form, each `autoSubmitted` value, one app header and attachments of each bytes form;
+// `mail.limits` and the codes of a refusal.
+export async function mailForms(): Promise<void> {
+    const limits: MailLimits = await mail.limits()
+    const most: number = limits.maxRecipients + limits.maxAttachments + limits.maxAttachmentBytes + limits.maxMessageBytes + limits.sendsPerMinute
+    const ann: MailAddress = { address: 'a@b.example', name: 'A' }
+    const sent: MailSent = await mail.send({
+        to: [ann, 'c@b.example'],
+        cc: 'd@b.example',
+        bcc: [{ address: 'e@b.example' }],
+        replyTo: { address: 'support@b.example', name: 'Support' },
+        fromName: 'Notes',
+        subject: 'Hello',
+        text: 'Plain text',
+        html: '<p>Hello</p>',
+        autoSubmitted: 'no',
+        header: { name: 'X-Notes-Id', value: 'n1' },
+        attachments: [
+            { name: 'a.txt', type: 'text/plain', bytes: new Uint8Array([104, 105]) },
+            { name: 'b.bin', type: 'application/octet-stream', bytes: new ArrayBuffer(4) },
+            { name: 'c.bin', type: 'application/octet-stream', bytes: new DataView(new ArrayBuffer(8), 2, 4) },
+        ],
+    })
+    const refused: readonly string[] = sent.refused
+    const count: number = sent.recipients
+    const transport: 'smtp' | 'capture' = sent.transport
+    for (const autoSubmitted of ['auto-generated', 'auto-replied', 'auto-forwarded', 'no'] as const) {
+        await mail.send({ to: 'a@b.example', template: 'welcome', data: { name: 'A' }, autoSubmitted })
+    }
+    const deferred: MailErrorCode = 'mail_deferred'
+    log.info('notes.mail', 'sent', { most, refused: refused.length, count, transport, deferred })
+}
