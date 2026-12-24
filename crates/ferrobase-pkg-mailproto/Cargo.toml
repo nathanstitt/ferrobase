@@ -64,6 +64,8 @@ ferrobase-spawn = { path = "../ferrobase-spawn" }
 rusqlite.workspace = true
 # The base64 bytes of a part in the input of `mailproto.extract` (ruling 25). In Cargo.lock already.
 data-encoding.workspace = true
+# The hash of the header block in the dedupe key of the inbound path (Task 11 fix round 1, M2). In Cargo.lock already.
+sha2.workspace = true
 # The resolver of `HickoryDns` (spec 12.6).
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).

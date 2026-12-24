@@ -136,7 +136,8 @@ fn status_of(code: &str) -> Option<[u8; 3]> {
 /// Trace block, auth, filters, one blob, one copy for each mailbox (spec 7.2 steps 4-5, 12.5, 15.2). `raw` is the
 /// received bytes (the spool bytes, or the webhook body of mail-5): ruling 28 strips and parses them in memory. The
 /// checks of the end of the data of the session apply first: above `maxMessageBytes` is `552 5.3.4`, no bytes left
-/// after the strip `554 5.6.0`, too many `Received` fields `554 5.4.6`, a header section that is too large `552 5.3.4`.
+/// after the strip `554 5.6.0`, too many `Received` fields `554 5.4.6`, and on port 25 a header section that is too large
+/// `552 5.3.4` (the webhook path stores that message as `junk`).
 pub async fn receive(inst: &Arc<MailInstance>, envelope: Envelope, raw: Bytes, path: InboundPath) -> InboundOutcome {
     let Ok(id) = ClockIds::new(inst.cx.clock()).new_id() else {
         tracing::warn!(event = "mail_inbound_failed", code = "id", "no transaction id was made");
@@ -156,20 +157,24 @@ pub async fn receive(inst: &Arc<MailInstance>, envelope: Envelope, raw: Bytes, p
     if prepared.received > SessionLimits::of(&inst.settings).max_received {
         return InboundOutcome::refused(&codec::MAIL_LOOP);
     }
-    if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
+    // Owner answer Q4 (fix round 1, I2): port 25 refuses a header block that is too large; the provider of the webhook
+    // path accepted the message already, so that path stores it as `junk` with the reason `header_too_large`.
+    let large_header = prepared.header_bytes > MAX_HEADER_BLOCK_BYTES;
+    if large_header && path == InboundPath::Smtp {
         return InboundOutcome::refused(&codec::HEADER_TOO_BIG);
     }
-    deliver(inst, &id, envelope, prepared, path).await
+    deliver(inst, &id, envelope, prepared, (path, large_header)).await
 }
 
 /// The delivery of a message that passed the checks of the end of the data ([`receive`] after its checks; the session of
-/// port 25 after its own). `id` is the transaction id: the `Received` field names it.
+/// port 25 after its own). `id` is the transaction id: the `Received` field names it. `large_header` is true for a
+/// header block above `MAX_HEADER_BLOCK_BYTES` on the webhook path: the verdict goes up to `junk`.
 pub(crate) async fn deliver(
     inst: &Arc<MailInstance>,
     id: &str,
     mut envelope: Envelope,
     prepared: Prepared,
-    path: InboundPath,
+    (path, large_header): (InboundPath, bool),
 ) -> InboundOutcome {
     // Ruling 17, carry 4: the webhook path has no DNSBL listing (the client is the provider).
     if path == InboundPath::Webhook {
@@ -193,7 +198,11 @@ pub(crate) async fn deliver(
         dnsbl: &envelope.dnsbl,
         our_domains: &domains,
     };
-    let filter = inst.filter_override(run_chain(inst, &input, path).await);
+    let mut chain = run_chain(inst, &input, path).await;
+    if large_header {
+        chain.header_too_large();
+    }
+    let filter = inst.filter_override(chain);
     match filter.verdict {
         Verdict::Reject => return refusal_of(&filter, (550, "5.7.1", "Message rejected"), true),
         Verdict::Tempfail => return refusal_of(&filter, (451, "4.7.1", "Try again later"), false),
@@ -286,11 +295,13 @@ async fn store(inst: &Arc<MailInstance>, message: Message<'_>, (data, files): (P
         return InboundOutcome::StorageFailed;
     };
     if targets.is_empty() {
-        // No mailbox is left: the reply of the first recipient that was left out (one reply for the whole message).
-        return match refused.first() {
-            Some((_, refusal)) => InboundOutcome::refused(&refusal.as_reply()),
-            None => InboundOutcome::Stored { copies: Vec::new(), refused, stored: Vec::new() },
-        };
+        // No mailbox is left: the reply of the first recipient that was left out (one reply for the whole message). With
+        // no refusal, the admins of a role address have no personal mailbox now: `550 5.1.1`, as at RCPT (ruling 10).
+        if refused.is_empty() {
+            tracing::info!(event = "mail_copy_skipped_no_admin", id, "no admin of a role address has a mailbox at the end of the data");
+        }
+        let refusal = refused.first().map_or(RcptRefusal::Unknown, |(_, refusal)| refusal.clone());
+        return InboundOutcome::refused(&refusal.as_reply());
     }
 
     let mut bytes = trace;

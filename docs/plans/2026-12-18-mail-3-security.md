@@ -12,7 +12,7 @@ Each item names the task that builds it and the test that proves it. A reviewer 
 | C2 | A command pipelined after `STARTTLS` is dropped before the handshake. It never reaches the session after TLS. `dropped_before_tls` is 22. | 3 | S2 |
 | C3 | A second `STARTTLS` is `503 5.5.1`. | 3 | S3 |
 | C4 | Two copies of one message in one DATA do not race on the blob: the first copy takes the blob, each later copy uses `files.duplicate`. | 11 | D1 |
-| C5 | A retry after a failure of the second copy does not double a copy, a state row or the quota count (the dedupe of `store_copy`). | 11 | D4 |
+| C5 | A retry after a failure of the second copy does not double a copy, a state row or the quota count: all copies are in one transaction, so the failure rolls back every copy and the retry stores each copy one time (no dedupe is needed). | 11 | D4 |
 | C6 | The after-commit runner and the push drain start in `start_tasks` and end in `MailInstance::stop`. No task outlives the instance. | 12 | N7, N8, N10 |
 | C7 | A stop while a session waits gives `421` and closes. The stop does not wait for an idle session longer than the grace. | 2 | P8 |
 | C8 | A lock is never held across an `.await`. A poisoned lock is handled by the workspace rule (`PoisonError::into_inner` only where the data stays valid, with a comment). | 2-12 | review |

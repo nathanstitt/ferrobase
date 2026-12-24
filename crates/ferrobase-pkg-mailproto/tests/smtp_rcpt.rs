@@ -78,7 +78,7 @@ pub(crate) async fn fixture_dns(settings: &[(&str, &str)], dns: Arc<dyn Dns>) ->
 }
 
 /// The fixture of [`fixture_with`]; with `dns`, the instance uses that resolver in place of the one of the settings.
-async fn fixture_on(settings: &[(&str, &str)], managers: &[&str], ann_box: bool, dns: Option<Arc<dyn Dns>>) -> Fx {
+pub(crate) async fn fixture_on(settings: &[(&str, &str)], managers: &[&str], ann_box: bool, dns: Option<Arc<dyn Dns>>) -> Fx {
     let h = MailHarness::start_with_managers(settings, managers).await;
     let system = h.system();
     let insert = |collection: &str, fields: &[(&str, Value)]| {

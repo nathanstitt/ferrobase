@@ -37,6 +37,10 @@ pub const VIRUS_TEXT: &str = "Virus found";
 /// The reason code of a virus (ruling 18).
 pub const VIRUS_REASON: &str = "virus";
 
+/// The reason code of a header block above `MAX_HEADER_BLOCK_BYTES` on the webhook path (Task 11 fix round 1, I2;
+/// owner answer Q4): the message is stored as `junk`, not refused.
+pub const HEADER_TOO_LARGE_REASON: &str = "header_too_large";
+
 /// The SMTP reply code of a `tempfail` (ruling 17): `451 4.7.1`.
 pub const TEMPFAIL_REPLY: u16 = 451;
 
@@ -66,6 +70,7 @@ pub const STEP_REASON_PREFIXES: [&str; 4] = ["clamav_", "rspamd_", REGISTRY_REAS
 #[must_use]
 pub fn is_reserved_reason(code: &str) -> bool {
     code == VIRUS_REASON
+        || code == HEADER_TOO_LARGE_REASON
         || builtin::ACTION_REASONS.contains(&code)
         || is_score_reason(code)
         || STEP_REASON_PREFIXES.iter().any(|prefix| code.starts_with(prefix))
@@ -226,6 +231,13 @@ impl FilterResult {
             self.smtp_code = None;
             self.smtp_text = None;
         }
+    }
+
+    /// A header block above `MAX_HEADER_BLOCK_BYTES` on the webhook path (Task 11 fix round 1, I2): the action goes up
+    /// to `junk` (a stronger action, such as `virus`, stays) and the reason [`HEADER_TOO_LARGE_REASON`] is added.
+    pub(crate) fn header_too_large(&mut self) {
+        self.junk_action();
+        self.push_step_reason(HEADER_TOO_LARGE_REASON);
     }
 
     /// The action `virus` with the reason [`VIRUS_REASON`]. No later step changes it (spec 14.1 item 4).

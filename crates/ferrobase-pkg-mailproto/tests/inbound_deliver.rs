@@ -139,7 +139,13 @@ fn message(id: &str, from: &str) -> String {
 
 /// `body` with a `DKIM-Signature` of `domain` (selector `sel`, the `rsa2048` key) over `headers` on top.
 fn signed_by(domain: &str, headers: &[&str], body: &str) -> String {
-    let signer = DkimSigner::from_key(rsa("rsa2048")).domain(domain).selector("sel").headers(headers.iter().copied());
+    signed_with(domain, headers, body, false)
+}
+
+/// [`signed_by`]; with `body_length`, the signature has an `l=` tag.
+fn signed_with(domain: &str, headers: &[&str], body: &str, body_length: bool) -> String {
+    let signer =
+        DkimSigner::from_key(rsa("rsa2048")).domain(domain).selector("sel").headers(headers.iter().copied()).body_length(body_length);
     format!("{}{body}", signer.sign(body.as_bytes()).expect("a signature").to_header())
 }
 
@@ -419,7 +425,7 @@ async fn the_dedupe_needs_the_same_verified_signature() {
     for round in 0..2 {
         assert_eq!(stored_ids(&deliver(&fx, vec![ann()], unaligned.as_bytes()).await).len(), 1, "not aligned, round {round}");
     }
-    // The same `b=` with another `Message-ID` (the signature does not cover it).
+    // The same `b=` with another `Message-ID` (the signature does not cover it, so there is no key: D4c).
     let body = message("unused@s.test", "ann@s.test").replace("Message-ID: <unused@s.test>\r\n", "");
     let unsigned_id = signed_by("s.test", &["From", "To", "Subject", "Date"], &body);
     for id in ["d4b-x@s.test", "d4b-y@s.test"] {
@@ -692,4 +698,192 @@ async fn the_blob_of_a_failed_delivery_is_trimmed() {
     fx.h.clock().advance(Duration::from_millis(DAY_MS + 1));
     assert_eq!(fx.h.trim_files().await, left.len(), "the trim removes each one after the limit");
     assert!(fx.unattached().is_empty());
+}
+
+/// `postmaster@a.test` with no row: the `Admins` recipient.
+fn postmaster() -> (String, Recipient) {
+    ("postmaster@a.test".to_string(), Recipient::Admins)
+}
+
+/// The fixture of [`fixture`] with the manager roles `managers` and, with `ann_box` false, no mailbox for ann.
+async fn fixture_roles(managers: &[&str], ann_box: bool) -> Fx {
+    let dns = Arc::new(FakeDns::from_json(&table()).expect("the table"));
+    crate::smtp_rcpt::fixture_on(&[], managers, ann_box, Some(dns as Arc<dyn Dns>)).await
+}
+
+/// The events of `log` named `event`.
+fn events_named<'a>(log: &'a ferrobase_testlog::Captured, event: &str) -> Vec<&'a ferrobase_testlog::Event> {
+    log.events.iter().filter(|line| line.field("event") == Some(event)).collect()
+}
+
+/// The `verdict`, the `reasons` and the DMARC result of the index row `id`.
+fn verdict_reasons_dmarc(fx: &Fx, id: &str) -> (String, String, serde_json::Value) {
+    let message_row = fx.h.system().get(MESSAGES, id).expect("the read").expect("the row");
+    let auth = match message_row.get("auth") {
+        Some(Value::Json(value)) => value.clone(),
+        Some(Value::Text(value)) => serde_json::from_str(value).expect("the JSON of auth"),
+        other => panic!("auth: {other:?}"),
+    };
+    (text_of(&message_row, "verdict").to_string(), text_of(&message_row, "reasons").to_string(), auth["dmarc"]["result"].clone())
+}
+
+/// The one stored message id of `outcome`.
+fn one_id(outcome: &InboundOutcome) -> String {
+    let ids = stored_ids(outcome);
+    let [id] = ids.iter().collect::<Vec<_>>()[..] else { panic!("one copy: {outcome:?}") };
+    id.clone()
+}
+
+/// D4c (fix round 1, M2): the dedupe key needs a signature with no `l=` whose `h=` covers `Message-ID` and `From`, and
+/// it covers the header block. Each case is stored twice: a signature with `l=`, an `h=` with no `Message-ID`, an `h=`
+/// with no `From`. A copy with an added unsigned field is stored first, and the clean copy after it is stored too. The
+/// twin: the exact same bytes again are a `Duplicate`.
+#[tokio::test]
+async fn the_dedupe_key_covers_the_header_block() {
+    let fx = fixture(&[]).await;
+    let with_l = signed_with("s.test", &SIGNED, &message("d4c-l@s.test", "ann@s.test"), true);
+    assert!(with_l.contains(" l="), "the signature has l=: {with_l}");
+    let no_id = signed_by("s.test", &["From", "To", "Subject", "Date"], &message("d4c-h@s.test", "ann@s.test"));
+    let no_from = signed_by("s.test", &["To", "Subject", "Message-ID", "Date"], &message("d4c-f@s.test", "ann@s.test"));
+    // The strict parse of `mail-auth` refuses an `l=` signature and an `h=` with no `From` (`permerror`), so those two
+    // guards of the key are second guards; the signature with no `Message-ID` verifies, so only its guard keeps the key
+    // out.
+    let cases = [(&with_l, "l=", "permerror"), (&no_id, "h= with no Message-ID", "pass"), (&no_from, "h= with no From", "permerror")];
+    for (raw, case, dkim) in cases {
+        for round in 0..2 {
+            let outcome = deliver(&fx, vec![ann()], raw.as_bytes()).await;
+            let message_row = fx.h.system().get(MESSAGES, &one_id(&outcome)).expect("the read").expect("the row");
+            let auth = match message_row.get("auth") {
+                Some(Value::Json(value)) => value.clone(),
+                other => panic!("auth: {other:?}"),
+            };
+            assert_eq!(auth["dkim"][0]["result"], json!(dkim), "{case}, round {round}: {auth}");
+        }
+    }
+    let clean = signed_by("s.test", &SIGNED, &message("d4c@s.test", "ann@s.test"));
+    let added = format!("Reply-To: <x@evil.test>\r\n{clean}");
+    assert_eq!(stored_ids(&deliver(&fx, vec![ann()], added.as_bytes()).await).len(), 1, "the copy with an added field");
+    assert_eq!(stored_ids(&deliver(&fx, vec![ann()], clean.as_bytes()).await).len(), 1, "the clean copy is stored too");
+    let again = deliver(&fx, vec![ann()], clean.as_bytes()).await;
+    assert!(matches!(copies(&again).as_slice(), [(_, CopyOutcome::Duplicate { .. })]), "the twin: {again:?}");
+}
+
+/// D6b (fix round 1, I2; owner answer Q4): on the webhook path a header block above 256 KiB is stored as `junk` with the
+/// reason `header_too_large`, and DMARC is `permerror` (the From after the limit is not in the index). The port-25 twin
+/// through `receive` is `552 5.3.4`; the webhook twin with a small header block has no such reason.
+#[tokio::test]
+async fn the_webhook_path_keeps_a_large_header_block_as_junk() {
+    let fx = fixture(&[]).await;
+    let line = format!("X-Pad: {}\r\n", "p".repeat(90));
+    let padding = line.repeat(256 * 1024 / line.len() + 2);
+    let large = format!("{padding}{}", message("d6b@b.test", "x@b.test"));
+    let smtp = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(large.clone()), InboundPath::Smtp).await;
+    assert!(matches!(&smtp, InboundOutcome::Rejected { reply: 552, code, .. } if code == "5.3.4"), "port 25: {smtp:?}");
+    assert!(fx.messages(&ann_box()).is_empty(), "port 25 stores nothing");
+
+    let webhook = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(large), InboundPath::Webhook).await;
+    let (verdict, reasons, dmarc) = verdict_reasons_dmarc(&fx, &one_id(&webhook));
+    assert_eq!(verdict, "junk");
+    assert!(reasons.split(' ').any(|reason| reason == "header_too_large"), "{reasons}");
+    assert_eq!(dmarc, json!("permerror"));
+    // A filter of the registry cannot give the code: it is reserved (twin: a code that is not).
+    assert!(ferrobase_pkg_mailproto::filters::is_reserved_reason("header_too_large"));
+    assert!(!ferrobase_pkg_mailproto::filters::is_reserved_reason("header_large"));
+
+    let small = receive(&fx.inst, envelope(vec![bob()]), Bytes::from(message("d6b-small@b.test", "x@b.test")), InboundPath::Webhook).await;
+    let (verdict, reasons, _) = verdict_reasons_dmarc(&fx, &one_id(&small));
+    assert_eq!(verdict, "accept");
+    assert!(!reasons.contains("header_too_large"), "{reasons}");
+}
+
+/// D6c (fix round 1, I2): the other checks of `receive` hold on the webhook path, each with a passing twin: above
+/// `maxMessageBytes` is `552 5.3.4` (the twin at the limit is stored), no bytes is `554 5.6.0`, and more `Received`
+/// fields than `maxReceivedHeaders` is `554 5.4.6` (the twin at the limit is stored).
+#[tokio::test]
+async fn the_webhook_path_keeps_the_other_checks() {
+    let max = 2_000_usize;
+    let fx = fixture(&[("maxMessageBytes", &max.to_string()), ("maxReceivedHeaders", "3")]).await;
+    let webhook = |raw: String| receive(&fx.inst, envelope(vec![ann()]), Bytes::from(raw), InboundPath::Webhook);
+    let refused = |outcome: &InboundOutcome| match outcome {
+        InboundOutcome::Rejected { reply, code, .. } => (*reply, code.clone()),
+        other => panic!("refused: {other:?}"),
+    };
+    let head = message("d6c@b.test", "x@b.test");
+    let at_limit = format!("{head}{}\r\n", "y".repeat(max - head.len() - 2));
+    assert_eq!(refused(&webhook(format!("{at_limit}z")).await), (552, "5.3.4".to_string()), "above the limit");
+    assert_eq!(stored_ids(&webhook(at_limit).await).len(), 1, "the twin at the limit");
+
+    assert_eq!(refused(&webhook(String::new()).await), (554, "5.6.0".to_string()), "no bytes");
+    assert_eq!(stored_ids(&webhook(message("d6c-bytes@b.test", "x@b.test")).await).len(), 1, "the twin with bytes");
+
+    let received = |n: usize| "Received: from a.test by b.test; Wed, 23 Dec 2026 10:00:00 +0000\r\n".repeat(n);
+    let looped = format!("{}{}", received(4), message("d6c-loop@b.test", "x@b.test"));
+    assert_eq!(refused(&webhook(looped).await), (554, "5.4.6".to_string()), "a loop");
+    let three = format!("{}{}", received(3), message("d6c-three@b.test", "x@b.test"));
+    assert_eq!(stored_ids(&webhook(three).await).len(), 1, "the twin at the limit of Received fields");
+}
+
+/// D15 (fix round 1, I1; pre-flight F18): with no admin at the end of the data, `postmaster@` alone is `550 5.1.1` with
+/// no row, no files row and one `info` line `mail_copy_skipped_no_admin`; with ann too, ann's copy is stored and
+/// `refused` names postmaster. The twin: with an admin (ann), postmaster gives ann's copy.
+#[tokio::test]
+async fn a_role_address_with_no_admin_at_data_end() {
+    let fx = fixture_roles(&["owner"], true).await;
+    let (log, alone) =
+        ferrobase_testlog::capture_async(deliver(&fx, vec![postmaster()], message("d15@b.test", "x@b.test").as_bytes())).await;
+    assert!(matches!(&alone, InboundOutcome::Rejected { reply: 550, code, .. } if code == "5.1.1"), "{alone:?}");
+    assert!(fx.all_messages().is_empty(), "no row");
+    assert!(fx.unattached().is_empty(), "no files row");
+    let lines = events_named(&log, "mail_copy_skipped_no_admin");
+    let [line] = lines.as_slice() else { panic!("one mail_copy_skipped_no_admin line: {lines:?}") };
+    assert_eq!(line.level, tracing::Level::INFO);
+
+    let with_ann = deliver(&fx, vec![postmaster(), ann()], message("d15-ann@b.test", "x@b.test").as_bytes()).await;
+    let InboundOutcome::Stored { copies, refused, .. } = &with_ann else { panic!("stored: {with_ann:?}") };
+    let mailboxes: Vec<&str> = copies.iter().map(|(mailbox, _)| mailbox.as_str()).collect();
+    assert_eq!(mailboxes, [ann_box().as_str()]);
+    assert_eq!(refused, &[("postmaster@a.test".to_string(), ferrobase_pkg_mailproto::smtp::session::RcptRefusal::Unknown)]);
+
+    let twin = fixture(&[]).await;
+    let outcome = deliver(&twin, vec![postmaster()], message("d15-twin@b.test", "x@b.test").as_bytes()).await;
+    let mailboxes: Vec<String> = copies_of(&outcome);
+    assert_eq!(mailboxes, [ann_box()], "the admin's copy");
+}
+
+/// The mailbox ids of the copies of `outcome`.
+fn copies_of(outcome: &InboundOutcome) -> Vec<String> {
+    copies(outcome).into_iter().map(|(mailbox, _)| mailbox).collect()
+}
+
+/// D15b (fix round 1, M3): when no target is left and nothing was refused (the admin ann has no personal mailbox), the
+/// answer is `550 5.1.1` with one `info` line `mail_copy_skipped_no_admin`, never a `250` that stores nothing.
+#[tokio::test]
+async fn no_target_and_no_refusal_is_no_such_user() {
+    let fx = fixture_roles(ferrobase_pkg_mailproto::test_support::MANAGER_ROLES, false).await;
+    let (log, outcome) =
+        ferrobase_testlog::capture_async(deliver(&fx, vec![postmaster()], message("d15b@b.test", "x@b.test").as_bytes())).await;
+    assert!(matches!(&outcome, InboundOutcome::Rejected { reply: 550, code, .. } if code == "5.1.1"), "{outcome:?}");
+    assert_eq!(events_named(&log, "mail_copy_skipped_no_admin").len(), 1);
+    assert!(fx.unattached().is_empty(), "no files row");
+}
+
+/// D16 (fix round 1, M4; security C45): the SMTP reply of each outcome. `StorageFailed` is `451 4.3.0`.
+#[test]
+fn each_outcome_has_its_reply() {
+    let id = "01HF7YAT00230JZ7PD43KAQ0JP";
+    let reply = |outcome: InboundOutcome| {
+        let reply = outcome.reply(id);
+        (reply.code, reply.status, reply.text.to_string())
+    };
+    let stored = InboundOutcome::Stored { copies: Vec::new(), refused: Vec::new(), stored: Vec::new() };
+    let ok = (250, [2, 0, 0], format!("Ok {id}"));
+    assert_eq!(reply(stored), ok);
+    assert_eq!(reply(InboundOutcome::Discarded), ok);
+    let text = || "Message refused".to_string();
+    assert_eq!(reply(InboundOutcome::Rejected { reply: 554, code: "5.7.1".into(), text: text() }), (554, [5, 7, 1], text()));
+    assert_eq!(reply(InboundOutcome::Tempfail { reply: 452, code: "4.2.2".into(), text: text() }), (452, [4, 2, 2], text()));
+    assert_eq!(reply(InboundOutcome::Rejected { reply: 550, code: "5.x".into(), text: text() }), (550, [5, 7, 1], text()), "a bad code");
+    assert_eq!(reply(InboundOutcome::Tempfail { reply: 451, code: "4.2.2.9".into(), text: text() }), (451, [4, 7, 1], text()));
+    let (code, status, _) = reply(InboundOutcome::StorageFailed);
+    assert_eq!((code, status), (451, [4, 3, 0]));
 }
