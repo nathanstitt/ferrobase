@@ -129,6 +129,7 @@ export default defineManifest({
 | `client.nav` | no | `label`, `icon`, `order`: one entry in the app's navigation |
 | `client.settings` | no | Settings screens: `id`, `label`, `component` (a module path in the package) |
 | `client.help` | no | The directory of help topics (`<id>.md` with front matter) |
+| `client.only` | no | At most 16 folders of the package that hold client code only (one trailing `/` is allowed). Server code that imports a file in one, by any path, fails the server build with `client_code_imported` (section 14.4.10). A folder must not be, hold or be inside `server/` or the migrations folder, and must not hold the server entry, the seed or the schema file (`manifest_client`). No default |
 | `nativeModules` | no | The npm names of the native modules that the client code needs (section 14.3) |
 
 - An unknown field is an error (`manifest_field`). A typo must not turn a feature off with no message.
@@ -632,6 +633,18 @@ const useEvents = calendar ? calendar.useEvents : () => []
 - Rolldown reports `IMPORT_IS_UNDEFINED` (a warning) for `ns.gone`, `ns?.gone`, `ns.gone()` and `ns?.gone?.()`; with shims it reports `SHIMMED_EXPORT`, which the build drops.
 - A presence test on a namespace keeps all exports of the module; a constant test keeps only the used ones.
 - Rolldown puts modules with the same set of reaching entries in one chunk, and does not merge a common chunk of two package entries into one of them. A pure module of A that only B reaches is inlined into `B.js`.
+
+**14.4.10 The border between server code and client code (plan 2026-12-23 wrong-side-imports, G77).** The border holds in both directions. Each refusal names the importer and the whole import chain from the start.
+
+- **Client to server: `server_code_imported`** (web and native builds). Server code is each file under the `server/` of a package, and each file of the package that its server entry, its seed or a data step imports by a relative path, at any depth. `import type` and `export type … from` are no import for this walk. The walk does not go into a `client.only` folder. An inline type import (`import { type X } from`, `export { type X } from`) is followed: the server build keeps it as a bare import, so the file runs on the server. When a file is server code only through such an import, the error has a hint: write `import type` (or `export type`). A relative value import of a `shared/` file from server code makes that file server code (Q14; a later key for shared folders can change this). An import of `shared/` by the npm name of the package is not followed.
+- **Server to client: `client_code_imported`** (server build: entry, seed, data steps and stored step modules). Client code is:
+  - the modules `react-native`, `one`, `ferrobase:packages` and `react-dom`, each with its submodules (ruling 1). `react-dom/server`, `react-dom/static` and their `server.*` and `static.*` forms stay allowed (Q13), and so do `react` and its submodules. A file of the npm package `react-dom` is not judged (ruling 3a): its `server` files `require("react-dom")`.
+  - each file in a `client.only` folder of a package (section 5.2), of the own package or of a peer, by each path: relative, a tsconfig alias, the own npm name, through `shared/`, `export * from`, and a peer entry by npm name (also when its `exports` give it, and with `?optional`). The rule judges the canonical file, so a link cannot hide a client file (ruling 4).
+  - each file in a folder of the app's `ferrobase.clientOnly` (Q11).
+- The build judges each import at resolve time, before the target loads (G4). So `client_code_imported` comes before a parse error of the target ("Flow is not supported"), before `server_node_builtin`, and before `unresolved_import` for a module that is not installed.
+- Each importer of the server graph is judged, an npm module too (ruling 3). A `require()` in a `try` block counts: an npm module that does `try { require('react-dom') } catch {}` is refused.
+- A type-only import (`import type`, `export type`, and the forms whose names are all `type`) is no import for this rule (ruling 8): the build blanks it. A value import whose names are used only as types is a value import (ruling 9).
+- Other view libraries (`react-native-web`, `expo-*`, `lucide-react-native`) are not in the list: they fail as before or build (ruling 19).
 
 ### 14.5 Client slots (plan 2026-12-22 client-slots, G32)
 
