@@ -59,6 +59,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 # `tls.rs` (plan 9-3, Task 4): the server config of the web front and the resolver of the files mode.
 rustls.workspace = true
+# `mail` (plan 9-3, Task 7): the TLS handshake of each mail connection (in the lock already, `ferrobase-tls`).
+tokio-rustls.workspace = true
 # `tls_store.rs`: the key of a certificate row and the credentials of an account are erased on drop.
 zeroize.workspace = true
 # `settings.rs`: `router.tls.directory` parses as an `https` URL with a host.
@@ -83,7 +85,6 @@ ferrobase-testlog = { path = "../ferrobase-testlog" }
 # `tests/tls.rs` (plan 9-3, Task 4): the test ACME server and the watches of the TLS service and listener; a TLS client
 # with its own certificates (fixed keys, no random input).
 ferrobase-tls = { path = "../ferrobase-tls", features = ["test-support"] }
-tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
 time.workspace = true

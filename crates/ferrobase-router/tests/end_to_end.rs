@@ -470,7 +470,7 @@ async fn e4_orgs_with_other_packages_share_a_shard_and_serve_other_routes() {
 /// The stop of the router in the test's process (`serve::stop`), which must end in its time with no shard and no org
 /// left.
 async fn stop_world(world: &World) {
-    let stop = ferrobase_router::serve::stop(&world.front, &world.shards, &world.placement, &*world.timer);
+    let stop = ferrobase_router::serve::stop(&world.front, None, &world.shards, &world.placement, &*world.timer);
     let stopped = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended");
     assert!(stopped.shards_left.is_empty() && stopped.orgs_left.is_empty(), "{stopped:?}");
 }

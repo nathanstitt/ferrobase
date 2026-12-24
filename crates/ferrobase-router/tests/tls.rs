@@ -52,7 +52,7 @@ use crate::{
 const BASE: &str = "example.test";
 
 /// The time of the clock of the TLS service at the start of a test.
-const NOW_MS: i64 = 1_700_000_000_000;
+pub(crate) const NOW_MS: i64 = 1_700_000_000_000;
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -63,13 +63,13 @@ const CHECK: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// Fixed keys of the tests of `ferrobase-tls`, made once with `openssl genpkey`; they guard nothing.
-const LEAF_KEY_PEM: &str = include_str!("../../ferrobase-tls/tests/fixtures/test-only-leaf.pem");
+pub(crate) const LEAF_KEY_PEM: &str = include_str!("../../ferrobase-tls/tests/fixtures/test-only-leaf.pem");
 /// A second fixed key: the key of another certificate.
 const OTHER_KEY_PEM: &str = include_str!("../../ferrobase-tls/tests/fixtures/test-only-other.pem");
 
 /// A self-signed chain (PEM) of `key_pem` for `names`, valid from one day before [`NOW_MS`] to 89 days after it. The
 /// serial tells two leaves of the same key apart.
-fn self_signed(names: &[&str], serial: u64, key_pem: &str) -> String {
+pub(crate) fn self_signed(names: &[&str], serial: u64, key_pem: &str) -> String {
     let key = rcgen::KeyPair::from_pem(key_pem).expect("a fixed key");
     let mut params = rcgen::CertificateParams::new(names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()).expect("params");
     let at = |days: i64| time::OffsetDateTime::from_unix_timestamp(NOW_MS / 1000 + days * DAY_SECONDS).expect("a time");
@@ -85,21 +85,21 @@ fn leaf_of(chain: &str) -> Vec<u8> {
 }
 
 /// The pair of the files mode in a private directory: the chain is 0644, the key 0600 (the rules of ruling 3).
-struct Files {
+pub(crate) struct Files {
     _dir: tempfile::TempDir,
     cert: PathBuf,
     key: PathBuf,
 }
 
 impl Files {
-    fn new() -> Files {
+    pub(crate) fn new() -> Files {
         let dir = private_dir();
         let (cert, key) = (dir.path().join("chain.pem"), dir.path().join("key.pem"));
         Files { _dir: dir, cert, key }
     }
 
     /// Writes the chain `chain` and the key `key`.
-    fn write(&self, chain: &str, key: &str) {
+    pub(crate) fn write(&self, chain: &str, key: &str) {
         std::fs::write(&self.cert, chain).unwrap();
         std::fs::set_permissions(&self.cert, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(&self.key, key).unwrap();
@@ -107,31 +107,31 @@ impl Files {
     }
 
     /// The table `[router.tls]` of the files mode.
-    fn lines(&self) -> String {
+    pub(crate) fn lines(&self) -> String {
         format!("[router.tls]\nmode = \"files\"\ncertFile = \"{}\"\nkeyFile = \"{}\"\n", self.cert.display(), self.key.display())
     }
 }
 
 /// A chain of the fixed leaf key that covers the apex and the wildcard of the base domain.
-fn good_chain(serial: u64) -> String {
+pub(crate) fn good_chain(serial: u64) -> String {
     self_signed(&[BASE, "*.example.test"], serial, LEAF_KEY_PEM)
 }
 
 /// The test ACME server on the clock of the TLS service, and the roots that trust its directory.
-struct Acme {
-    server: AcmeServer,
-    roots: Roots,
+pub(crate) struct Acme {
+    pub(crate) server: AcmeServer,
+    pub(crate) roots: Roots,
 }
 
 impl Acme {
-    async fn start(clock: &TestClock) -> Acme {
+    pub(crate) async fn start(clock: &TestClock) -> Acme {
         let server = AcmeServer::start(Arc::new(clock.clone())).await;
         let roots = Roots::Only(vec![server.directory_root()]);
         Acme { server, roots }
     }
 
     /// The table `[router.tls]` of the ACME mode of this server, with the more lines `extra`.
-    fn lines(&self, extra: &str) -> String {
+    pub(crate) fn lines(&self, extra: &str) -> String {
         format!("[router.tls]\nmode = \"acme\"\ndirectory = \"{}\"\n{extra}", self.server.directory_url())
     }
 
@@ -215,7 +215,7 @@ async fn start_front(
 
 /// Accepts each certificate: the test reads the leaf and checks it itself.
 #[derive(Debug)]
-struct AcceptAll;
+pub(crate) struct AcceptAll;
 
 impl ServerCertVerifier for AcceptAll {
     fn verify_server_cert(

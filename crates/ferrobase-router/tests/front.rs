@@ -76,7 +76,7 @@ pub(crate) struct World {
     pub(crate) settings: Arc<RouterSettings>,
     pub(crate) store: Store,
     pub(crate) lifecycle: Lifecycle,
-    open_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    pub(crate) open_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
     attached: Arc<Mutex<Vec<Arc<Attached>>>>,
     count: watch::Receiver<usize>,
 }

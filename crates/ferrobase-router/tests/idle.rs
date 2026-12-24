@@ -525,7 +525,7 @@ async fn k5_the_stop_closes_every_shard_and_the_next_start_reaps_nothing() {
     let shards = [world.shard(0).await, world.shard(1).await];
     assert_eq!(pid_files(&world.root).len(), 2, "each shard has its pid file");
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
-    let stopped = tokio::time::timeout(HANG_GUARD, serve::stop(&front, &world.shards, &world.placement, &*world.timer))
+    let stopped = tokio::time::timeout(HANG_GUARD, serve::stop(&front, None, &world.shards, &world.placement, &*world.timer))
         .await
         .expect("the stop ended");
     assert_eq!((stopped.shards_left, stopped.orgs_left), (BTreeSet::new(), BTreeSet::new()), "nothing is left");
@@ -732,7 +732,7 @@ async fn i1_the_stop_ends_when_the_helper_answers_no_give() {
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
     let stop = {
         let (shards, placement, timer) = (world.shards.clone(), world.placement.clone(), Arc::clone(&world.timer));
-        ferrobase_spawn::spawn(async move { serve::stop(&front, &shards, &placement, &*timer).await })
+        ferrobase_spawn::spawn(async move { serve::stop(&front, None, &shards, &placement, &*timer).await })
     };
     // The SIGTERM ended the shard; the give back of its socket directory waits in the helper.
     world.request_where(|request| matches!(request, Request::Give { target: GiveTarget::RunDir(..), .. })).await;

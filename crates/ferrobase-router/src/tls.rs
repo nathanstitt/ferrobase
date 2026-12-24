@@ -106,6 +106,8 @@ pub struct RouterTls {
     pub tls: Arc<Tls>,
     guard: Mutex<Option<TlsGuard>>,
     config: Arc<ServerConfig>,
+    /// The resolver of the web front: the one of the service (ACME), or [`FrontResolver`] over it (files).
+    resolver: Arc<dyn ResolvesServerCert>,
     store: Arc<RouterCertStore>,
     base: String,
     acme: bool,
@@ -197,8 +199,8 @@ impl RouterTls {
         let (tls, guard) = Tls::start(config).await?;
         let resolver: Arc<dyn ResolvesServerCert> =
             if acme { Arc::new(tls.resolver()) } else { Arc::new(FrontResolver::new(tls.resolver(), &base)) };
-        let config = web_server_config(resolver)?;
-        let started = RouterTls { tls, guard: Mutex::new(Some(guard)), config, store: cert_store, base, acme };
+        let config = server_config_of(Arc::clone(&resolver), vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()])?;
+        let started = RouterTls { tls, guard: Mutex::new(Some(guard)), config, resolver, store: cert_store, base, acme };
         if acme {
             started.start_names(settings, store).await?;
         }
@@ -308,6 +310,20 @@ impl RouterTls {
         Arc::clone(&self.config)
     }
 
+    /// The server config of the mail ports (plan 9-3, ruling 18): no ALPN and no validation certificate. ACME mode:
+    /// `ferrobase_tls::mail::mail_server_config` over the resolver of the service, with `default_name` for a hello with
+    /// no server name; an unknown name has no certificate. Files mode: [`FrontResolver`] (a hello with no server name
+    /// gets the certificate of `<base>`).
+    ///
+    /// # Errors
+    /// The provider refuses the protocol versions.
+    pub fn mail_server_config(&self, default_name: &str) -> Result<Arc<ServerConfig>, TlsError> {
+        if self.acme {
+            return ferrobase_tls::mail::mail_server_config(self.tls.resolver(), default_name);
+        }
+        server_config_of(Arc::clone(&self.resolver), Vec::new())
+    }
+
     /// The HTTP-01 answers.
     #[must_use]
     pub fn challenges(&self) -> Challenges {
@@ -337,14 +353,15 @@ impl RouterTls {
     }
 }
 
-/// The server config of the web front with `resolver`.
-fn web_server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<Arc<ServerConfig>, TlsError> {
+/// A server config with `resolver` and the ALPN list `alpn`: TLS 1.2 and 1.3 of the provider of the core, no client
+/// certificate.
+fn server_config_of(resolver: Arc<dyn ResolvesServerCert>, alpn: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>, TlsError> {
     let mut config = ServerConfig::builder_with_provider(ferrobase_tls::provider())
         .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
         .map_err(|_| TlsError::Config)?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    config.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+    config.alpn_protocols = alpn;
     Ok(Arc::new(config))
 }
 

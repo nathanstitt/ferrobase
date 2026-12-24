@@ -661,3 +661,17 @@ fn z10_tls_and_mail() {
         assert!(error.contains("router.dns.resolver"), "{bad}: {error}");
     }
 }
+
+/// Z11 (plan 9-3, Task 7): `router.mail.mxHostname` is the greeting name and the MX of each mail domain, so it has at
+/// least two labels and no label ends with `-`. The twins load.
+#[test]
+fn z11_mx_hostname_form() {
+    for bad in ["mx", "localhost", "mx-.example.test", "mx.example-.test", "mx.example.test-"] {
+        let error = error_text(&format!("{ACME}[router.mail]\nmxHostname = \"{bad}\"\n"));
+        assert!(error.contains("router.mail.mxHostname"), "{bad}: {error}");
+    }
+    for good in ["mx.example.test", "m-x.example.test", "mx.example", "1.mail.example"] {
+        let loaded = parse(&format!("{ACME}[router.mail]\nmxHostname = \"{good}\"\n")).unwrap();
+        assert_eq!(loaded.mail.mx_hostname.as_deref(), Some(good));
+    }
+}

@@ -24,13 +24,14 @@ use crate::{
     idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
+    mail::{MAIL_DRAIN, MailFront},
     mail_domains::MailDomains,
     org_events::OrgEvents,
     packages::OrgOps,
     place::{Placement, binary_key},
     privileged::{PrivError, Privileged},
     root::{Root, RootError},
-    settings::{HostSystem, RouterSettings, SettingsError},
+    settings::{HostSystem, PortKind, RouterSettings, SettingsError},
     store::{Store, StoreError},
     supervise::{STOP_GRACE, Shards, SuperviseError},
     tls::{RouterTls, RouterTlsError, TlsHooks, serve_http01},
@@ -102,9 +103,21 @@ pub const LOG_KEEP_DAYS: u32 = 14;
 /// drops the task guards of the children, and they kill them (ruling 57); in `Helper` mode the helper stops the
 /// children of a session when its control connection closes (ruling 40); and the next start gives each org directory
 /// back ([`Lifecycle::give_back_all`]) and reaps each leftover shard.
-pub async fn stop(front: &Front, shards: &Shards, placement: &Placement, timer: &dyn Timer) -> Stopped {
+///
+/// The mail front `mail` (plan 9-3, Task 7) stops its accept with the front, and drains its connections for
+/// [`MAIL_DRAIN`] at the same time as the front drains; the shards stop after both drains.
+pub async fn stop(front: &Front, mail: Option<&MailFront>, shards: &Shards, placement: &Placement, timer: &dyn Timer) -> Stopped {
     front.stop();
-    let drained = front.drain(STOP_DRAIN).await;
+    if let Some(mail) = mail {
+        mail.stop();
+    }
+    let mail_drain = async {
+        match mail {
+            Some(mail) => Some(mail.drain(MAIL_DRAIN).await),
+            None => None,
+        }
+    };
+    let (drained, mail_drained) = tokio::join!(front.drain(STOP_DRAIN), mail_drain);
     tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
     let shards_end = timer.now_ms().saturating_add(ms(STOP_GRACE + KILL_AFTER));
     let shards_ended = tokio::select! {
@@ -117,7 +130,7 @@ pub async fn stop(front: &Front, shards: &Shards, placement: &Placement, timer: 
         () = placement.wait_empty() => true,
         () = timer.sleep_until(orgs_end) => false,
     };
-    let stopped = Stopped { drained, shards_left: shards.live_names(), orgs_left: placement.held() };
+    let stopped = Stopped { drained, mail_drained, shards_left: shards.live_names(), orgs_left: placement.held() };
     if !(shards_ended && orgs_released) {
         tracing::error!(
             shards = ?stopped.shards_left,
@@ -138,6 +151,8 @@ fn ms(length: Duration) -> i64 {
 pub struct Stopped {
     /// The requests in flight at the stop.
     pub drained: Drained,
+    /// The mail connections at the stop, when the router has a mail front.
+    pub mail_drained: Option<Drained>,
     /// The shards that did not end in their time.
     pub shards_left: BTreeSet<String>,
     /// The orgs whose release did not end in its time.
@@ -221,6 +236,15 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
     };
+    // The mail ports of kind `implicit` and `submission` (9-3 ruling 17); a mail port needs TLS (the settings check it).
+    let mut mail_listeners = Vec::new();
+    for port in &settings.mail.ports {
+        if port.kind == PortKind::Mx {
+            tracing::warn!(bind = %port.bind, "a mail port of kind mx is not served by this version of the router");
+            continue;
+        }
+        mail_listeners.push((port.clone(), tokio::net::TcpListener::bind(port.bind).await?));
+    }
     let tls = RouterTls::start(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
     // The custom host names (9-3 rulings 9 to 14): the table of the front, and their checks again on the timer.
     let dns: Arc<dyn DnsLookup> = Arc::new(HickoryDns::new(settings.dns.resolver)?);
@@ -232,6 +256,15 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         MailDomains::start(store.clone(), Arc::clone(&settings), Arc::clone(&timer), lifecycle.clone(), tls.clone(), hostnames.clone())
             .await?;
     let domain_checks = mail_domains.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
+    // The mail front (9-3 rulings 17 to 21): the org of a connection comes from its TLS server name, through the tables
+    // of the verified host names and mail domains.
+    let mail = match &tls {
+        Some(tls) if !mail_listeners.is_empty() => Some(
+            MailFront::new(Arc::clone(&settings), lifecycle.clone(), Arc::clone(&timer), tls, hostnames.table(), mail_domains.table())
+                .map_err(RouterTlsError::from)?,
+        ),
+        _ => None,
+    };
     // Each open org polls its events from here on (9-3 ruling 14); the open owns the poll.
     let org_events = OrgEvents::new(Arc::clone(&timer), hostnames.clone(), mail_domains.clone());
     lifecycle.set_org_events(&org_events);
@@ -284,6 +317,17 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
             _ => front.serve(http).await,
         }
     };
+    // Each mail port accepts until the stop of the mail front.
+    let mail_tasks: Vec<_> = match &mail {
+        Some(mail) => mail_listeners
+            .into_iter()
+            .map(|(port, listener)| {
+                let mail = mail.clone();
+                ferrobase_spawn::spawn(async move { mail.serve(port, listener).await })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     // `router.tls.httpBind`: only HTTP-01 answers and redirects to `https` (9-3 ruling 3).
     let http01 = async {
         match (http01, &tls) {
@@ -304,7 +348,8 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     drop(restores);
     drop(checks);
     drop(domain_checks);
-    stop(&front, &shards, &placement, &*timer).await;
+    stop(&front, mail.as_ref(), &shards, &placement, &*timer).await;
+    drop(mail_tasks);
     if let Some(tls) = &tls {
         // No write of the TLS store comes after this: the log writer and the lock of the root end after it.
         tls.end().await;

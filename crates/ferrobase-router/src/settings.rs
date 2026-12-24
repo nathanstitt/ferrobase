@@ -1195,6 +1195,13 @@ fn check_email(email: &str) -> Result<(), SettingsError> {
 fn mail_settings(file: FileMail, tls: &TlsSettings) -> Result<MailSettings, SettingsError> {
     if let Some(name) = &file.mx_hostname {
         check_domain("router.mail.mxHostname", name)?;
+        // The greeting name and the MX of each mail domain: a host name of the DNS (plan 9-3, Task 7).
+        if !name.contains('.') || name.split('.').any(|label| label.ends_with('-')) {
+            return Err(SettingsError::BadValue {
+                key: "router.mail.mxHostname".to_string(),
+                reason: "it must have at least two labels, and no label ends with -".to_string(),
+            });
+        }
     }
     if !file.ports.is_empty() && tls.mode == TlsMode::None {
         return Err(SettingsError::BadValue {

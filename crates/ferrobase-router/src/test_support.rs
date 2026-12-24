@@ -78,7 +78,27 @@ pub struct FakeState {
     pub http_gate: Option<Arc<Semaphore>>,
     /// When set, `/download` sends its first chunk, and then waits for one permit of this gate.
     pub download_gate: Option<Arc<Semaphore>>,
+    /// The listener socket: each connection, in the order of its accept (plan 9-3, Task 7).
+    pub listen_conns: Vec<ListenConn>,
 }
+
+/// One connection of the listener socket of a [`FakeShard`] (plan 9-3, Task 7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListenConn {
+    /// The first line, with its CRLF (the preamble of the router).
+    pub preamble: String,
+    /// The bytes after the first line, in order.
+    pub bytes: Vec<u8>,
+    /// True when the connection ended (the router closed its side, or the fake closed it after `bye`).
+    pub ended: bool,
+}
+
+/// The line that the fake listener writes after it read the preamble. It is longer than each refusal line of the mail
+/// front, so a test that reads the length of a refusal reads this line when the router splices in place of a refusal.
+pub const LISTEN_GREETING: &[u8] = b"* OK the fake listener of a shard; this line is longer than each refusal line\r\n";
+
+/// The most bytes of the first line on the listener socket.
+const LISTEN_LINE: usize = ferrobase_shard_protocol::MAX_PREAMBLE_BYTES;
 
 /// A scripted answer of the HTTP socket of a [`FakeShard`].
 #[derive(Debug, Clone)]
@@ -162,6 +182,8 @@ struct Shared {
     came: watch::Sender<Came>,
     /// A new value after each push of events: a long poll that waits reads the state again.
     pushed: watch::Sender<u64>,
+    /// A new value after each change of `listen_conns`.
+    listened: watch::Sender<u64>,
 }
 
 /// An in-process server on the three socket paths of a shard. The config socket serves the routes of the shard from
@@ -169,14 +191,15 @@ struct Shared {
 /// JSON), with the answer headers `Ferrobase-Org: shard`, `Connection: x-hop`, `X-Hop: 1`, `Keep-Alive: timeout=5`
 /// and `X-App: kept`; it also serves `/upload` (it counts the body), `/download?bytes=<n>` (a body of `n` bytes in
 /// chunks), `/cut` (a `Content-Length` of 100 and 10 bytes, then the end of the connection) and an upgrade (it echoes
-/// the bytes of the socket, and ends the socket after bytes that hold `bye`). The listener socket is bound and takes no
-/// connection. The drop stops it.
+/// the bytes of the socket, and ends the socket after bytes that hold `bye`). The listener socket reads the first line
+/// of each connection and records it ([`ListenConn`]), writes [`LISTEN_GREETING`], and then echoes each byte and
+/// records it; it ends the connection after bytes that hold `bye`. The drop stops it.
 pub struct FakeShard {
     config: PathBuf,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
     http_task: tokio::task::JoinHandle<()>,
-    _listen: UnixListener,
+    listen_task: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for FakeShard {
@@ -189,6 +212,7 @@ impl Drop for FakeShard {
     fn drop(&mut self) {
         self.task.abort();
         self.http_task.abort();
+        self.listen_task.abort();
     }
 }
 
@@ -210,7 +234,12 @@ impl FakeShard {
     pub fn bind(config: &Path, http: &Path, listen: &Path, timer: Arc<dyn Timer>) -> std::io::Result<FakeShard> {
         let listener = UnixListener::bind(config)?;
         let state = FakeState { control_answer: serde_json::json!({"ok": true}), ..FakeState::default() };
-        let shared = Arc::new(Shared { state: Mutex::new(state), came: watch::channel(Came::default()).0, pushed: watch::channel(0).0 });
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            came: watch::channel(Came::default()).0,
+            pushed: watch::channel(0).0,
+            listened: watch::channel(0).0,
+        });
         let served = Arc::clone(&shared);
         let task = ferrobase_spawn::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -236,7 +265,8 @@ impl FakeShard {
             }
         });
         let http_task = serve_http(UnixListener::bind(http)?, Arc::clone(&shared));
-        Ok(FakeShard { config: config.to_path_buf(), shared, task, http_task, _listen: UnixListener::bind(listen)? })
+        let listen_task = serve_listen(UnixListener::bind(listen)?, Arc::clone(&shared));
+        Ok(FakeShard { config: config.to_path_buf(), shared, task, http_task, listen_task })
     }
 
     /// Ends when the count that `pick` reads reaches at least `n`.
@@ -320,6 +350,83 @@ impl FakeShard {
     pub async fn event_polls_came(&self, n: usize) {
         self.came(n, |came| came.event_polls).await;
     }
+
+    /// Each connection of the listener socket so far, in the order of its accept.
+    #[must_use]
+    pub fn listen_connections(&self) -> Vec<ListenConn> {
+        self.state().listen_conns.clone()
+    }
+
+    /// Ends when `ready` is true for the connections of the listener socket.
+    async fn listen_until(&self, ready: impl Fn(&[ListenConn]) -> bool) {
+        let mut listened = self.shared.listened.subscribe();
+        loop {
+            listened.borrow_and_update();
+            if ready(&self.state().listen_conns) {
+                return;
+            }
+            // The sender lives as long as `self`.
+            if listened.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Ends when the first lines of at least `n` connections of the listener socket came.
+    pub async fn listen_came(&self, n: usize) {
+        self.listen_until(|conns| conns.len() >= n).await;
+    }
+
+    /// Ends when at least `n` connections of the listener socket ended.
+    pub async fn listen_ended_came(&self, n: usize) {
+        self.listen_until(|conns| conns.iter().filter(|conn| conn.ended).count() >= n).await;
+    }
+}
+
+/// Accepts on the listener socket until the task is aborted; each connection is served on its own task.
+fn serve_listen(listener: UnixListener, shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    ferrobase_spawn::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            ferrobase_spawn::spawn(listen_connection(stream, Arc::clone(&shared)));
+        }
+    })
+}
+
+/// One connection of the listener socket: the first line, the greeting, then the echo until the end or `bye`.
+async fn listen_connection(mut stream: tokio::net::UnixStream, shared: Arc<Shared>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut line = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !line.ends_with(b"\r\n") {
+        if line.len() >= LISTEN_LINE || !matches!(stream.read(&mut byte).await, Ok(1)) {
+            return;
+        }
+        line.push(byte[0]);
+    }
+    let index = {
+        let mut state = lock(&shared);
+        state.listen_conns.push(ListenConn { preamble: String::from_utf8_lossy(&line).into_owned(), ..ListenConn::default() });
+        state.listen_conns.len() - 1
+    };
+    shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+    let mut buffer = vec![0_u8; 16 * 1024];
+    if stream.write_all(LISTEN_GREETING).await.is_ok() {
+        loop {
+            let count = match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            let chunk = &buffer[..count];
+            lock(&shared).listen_conns[index].bytes.extend_from_slice(chunk);
+            shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+            if stream.write_all(chunk).await.is_err() || chunk.windows(3).any(|window| window == b"bye") {
+                break;
+            }
+        }
+    }
+    drop(stream);
+    lock(&shared).listen_conns[index].ended = true;
+    shared.listened.send_modify(|count| *count = count.wrapping_add(1));
 }
 
 /// `GET /org/events` of the org `org`: the long poll. It waits until the queue of the org has an event or a `dropped`
