@@ -5,6 +5,7 @@
     "type": "module",
     "dependencies": {
         "@ferrobase/client": "link:../../client",
+        "@ferrobase/native": "link:../../native",
         "@op-engineering/op-sqlite": "18.2.5",
         "@react-navigation/native": "8.0.0-alpha.51",
         "@tailwindcss/vite": "^4.3.5",

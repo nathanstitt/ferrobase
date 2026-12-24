@@ -1,7 +1,8 @@
 {
     // The native file of `@ferrobase/client/files` (client/src/files.native.ts) against the types of @ferrobase/native
     // and of the Nitro modules that One bundles. The client has no @ferrobase/native, so its own tsc leaves the file out.
-    // The fixture has no dependency on @ferrobase/native yet, so a path gives its source (native/src/index.ts).
+    // tsc looks for @ferrobase/native from the client's directory, not from the fixture's node_modules, so a path gives
+    // its source (native/src/index.ts), the target of the fixture's link.
     "extends": "./tsconfig.json",
     "compilerOptions": {
         "rootDir": "../..",
