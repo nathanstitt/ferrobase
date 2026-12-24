@@ -46,11 +46,20 @@ pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
 /// The largest `--route-stream-limit-ms`: 1 day.
 pub const MAX_ROUTE_STREAM_LIMIT_MS: u64 = 86_400_000;
 /// The default of `serverCode.sharedIdleRuntimes`, for each app (owner ruling 2 of g105): a call with no idle runtime loads
-/// the whole bundle (about 30 ms for a bundle of 600 KB), a call with one does not.
+/// the whole bundle (about 55 ms for a bundle of 582 KB with zod on brokkr), a call with one does not (about 1 ms).
 pub const DEFAULT_IDLE_RUNTIMES: usize = 2;
 /// The `after` runs at one time for each shared thread, the default of `serverCode.afterHookConcurrency` (controller
-/// ruling 1 of g105, interim: the measurement of Task 7 sets the final value). Each run that starts loads a runtime when
-/// no idle one is there, and a load holds its thread, so few runs at one time leave the thread to routes.
+/// ruling 1 of g105). Each run that starts loads a runtime when no idle one is there, and a load holds its thread, so few
+/// runs at one time leave the thread to routes.
+///
+/// The measurement of g105 (example `after_burst`, brokkr, 24 cores, 1-min load 17-30): 1,000 creates with two `after`
+/// hooks each (2,000 runs), a bundle of 582 KB with zod, 3 shared threads, a call limit of 3 s. With 2 idle runtimes,
+/// each of 1, 2, 4, 8 runs per thread and 192 (the old default) ended all 2,000 runs (0 failed, lost, dropped,
+/// abandoned) with only 200s, route probe p50 1-2 ms and max under 121 ms, settled in 0.5-1.1 s, 2 s of CPU. Settle of
+/// 2 per thread: 511 and 512 ms (load 22-23; 794 and 1,054 ms at load 30), 1 per thread 579 and 594, 4 per thread 550
+/// and 523, 8 per thread 500 and 517: 2, 4 and 8 are within 10 % of each other, so the smallest of them stays. With no idle runtime every value of 1 to 8
+/// per thread also ended all runs but took 41-53 s and 124-159 s of CPU (probe p50 54-106 ms), and 192 failed 474 and
+/// 470 runs.
 pub const AFTER_RUNS_PER_THREAD: usize = 2;
 /// The largest `--fetch-calls`.
 pub const MAX_FETCH_CALLS: usize = 1000;
