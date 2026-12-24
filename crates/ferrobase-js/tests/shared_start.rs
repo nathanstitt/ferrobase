@@ -1,17 +1,22 @@
 //! The start of a call on a shared thread (G105): a call that waited in the mailbox of its thread past its deadline
-//! starts no load and no turn, and its thread is not abandoned for it.
+//! starts no load and no turn, and its thread is not abandoned for it. G107: a call that holds the writer goes before
+//! new starts on its thread.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
 //! counts of the pool, on a request that the pool's test server recorded, on a gate, or on the result of a call. The
 //! pools run on a held timer, and the limits of the calls are held: only the test moves the clock, and no limit of the
 //! pool side ends a call. The watchdog reads the same clock (`watchdog.rs`), so it cannot find a turn past its end while
 //! the clock stands still. `HANG_GUARD` is a failure path only.
+use crate::data_support;
 use crate::support;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_js::{CallError, Class, PoolSettings, RuntimeSettings, TimeoutOf};
-use support::{job_result, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for_shared};
+use ferrobase_data::{Database, Durability, HookLimits, Options};
+use ferrobase_js::{CallError, Class, Pool, PoolSettings, RuntimeSettings, TimeoutOf};
+use support::{TestTimer, job_result, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for_shared};
 
 /// One hour: the limit of a call that must not end by time.
 const HOUR: Duration = Duration::from_secs(3600);
@@ -146,4 +151,243 @@ jobs.define('mark-l', () => { __test.mark('l'); return 1 })
     assert_eq!(order, ["wait:raised", "mark:l"], "the raised route starts before L");
     let peaks = pool.memory_peaks_of_shared_for_tests();
     assert!(peaks.iter().all(|peak| *peak <= 4 * support::CALL_MEMORY), "a peak passes the thread memory: {peaks:?}");
+}
+
+/// The bundle of the drain test: job `stream` waits for three answers (`w0`, `w1`, `w2`); the turns of the first two
+/// hold the thread at the gates `b0` and `b1`, the turn of the third at the gate `c2`. Job `block-b` holds the thread
+/// at the gate `bb`.
+const STREAM: &str = "jobs.define('stream', async () => {
+    const zero = __test.wait('w0').then(() => __test.block('b0'))
+    const first = __test.wait('w1').then(() => __test.block('b1'))
+    const second = __test.wait('w2').then(() => __test.block('c2'))
+    await Promise.all([zero, first, second])
+    return 1
+})
+jobs.define('block-b', () => { __test.block('bb'); return 1 })
+";
+
+/// G105 (c), loop rule 2. Job S runs; job B waits for its start. The answer `w0` of S holds the thread in its turn;
+/// B's begin and the answer `w1` come into the mailbox, so the drain after `w0` takes both. The turn of `w1` holds the
+/// thread again, and the answer `w2` comes. The drain began before `w2`: B starts before the turn of `w2`, so a steady
+/// stream of answers of the running calls does not keep a waiting call from its start.
+#[test]
+fn a_stream_of_answers_does_not_keep_a_waiting_call_from_its_start() {
+    let runtime = tokio_runtime();
+    let (pool, _timer) = support::pool_timed(STREAM, shared_settings(1, 8));
+    let gates: Vec<_> = ["b0", "b1", "c2", "bb"].iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
+    let s = spawn_job(&runtime, &pool, "stream", HOUR);
+    pool.wait_for_requests_for_tests("wait:w2", 1);
+    pool.wait_for_shared_parked_for_tests(0);
+    pool.open_for_tests("w0");
+    seen(&pool, "block:b0");
+    let b = spawn_job(&runtime, &pool, "block-b", HOUR);
+    wait_for_shared(&pool, |counts| counts.begun_calls == 2);
+    pool.open_for_tests("w1");
+    // In the mailbox since the last park: the answer `w0`, B's begin and the answer `w1`.
+    pool.wait_for_shared_pending_for_tests(0, |pending| pending >= 3);
+    gates[0].send(()).unwrap();
+    seen(&pool, "block:b1");
+    pool.open_for_tests("w2");
+    pool.wait_for_shared_pending_for_tests(0, |pending| pending >= 4);
+    gates[1].send(()).unwrap();
+    // The block that comes next holds the thread: no other block can come before the test opens it.
+    pool.wait_for_requests_containing_for_tests("block:", 3);
+    let blocks = blocks_of(&pool);
+    gates[2].send(()).unwrap();
+    gates[3].send(()).unwrap();
+    assert_eq!(job_result(&s, "S"), Ok("1".to_string()));
+    assert_eq!(job_result(&b, "B"), Ok("1".to_string()));
+    assert_eq!(blocks, ["block:b0", "block:b1", "block:bb"], "B starts after one drain, before the answer that came after it began");
+}
+
+/// The import of the bundles of the transaction tests.
+const TX_PRELUDE: &str = "import { jobs, db, kv } from 'ferrobase:server'\n";
+
+/// A pool on a held timer with a database on the same timer, for the transaction tests (G107).
+struct TxServer {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    timer: Arc<TestTimer>,
+}
+
+impl TxServer {
+    /// A pool of `code` (after `TX_PRELUDE`) with `settings`, over a database whose transaction limit is
+    /// `db_transaction`. The other limits of the database are one hour: only the limit of a transaction can end one.
+    fn start(code: &str, settings: PoolSettings, db_transaction: Duration) -> TxServer {
+        let timer = TestTimer::held();
+        let schema = support::pool_schema();
+        let bundle = support::bundle(&format!("{TX_PRELUDE}{code}"));
+        let pool = Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone())
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        let dir = ferrobase_testlog::private_tempdir();
+        let hook_limits = HookLimits { record: HOUR, commit: HOUR, transaction: HOUR, wall: HOUR, db_transaction, ..HookLimits::default() };
+        let options = Options {
+            durability: Durability::Off,
+            hook_timer: timer.clone(),
+            hook_limits,
+            on_commit: Box::new(pool.after_listener()),
+            ..Options::default()
+        };
+        let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
+        let ddl = data_support::ddl(&schema);
+        db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+        let db = Arc::new(db);
+        pool.attach(db.clone());
+        TxServer { _dir: dir, db, pool, timer }
+    }
+
+    /// The value of the KV key `key` of the package `notes`, as its JSON text; `None` when it has none.
+    fn kv_value(&self, key: &str) -> Option<String> {
+        let key = key.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare("SELECT value FROM _kv WHERE package = 'notes' AND key = ?1")?;
+                let values: Vec<String> = statement.query_map([key], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                Ok(values.into_iter().next())
+            })
+            .unwrap()
+    }
+}
+
+/// The pool settings of the hold tests: one shared thread of 8 places, no idle runtime (each start is a load), and the
+/// transaction limit of the pool (the bound of a hold) 1 s.
+fn hold_settings() -> PoolSettings {
+    PoolSettings { guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() }, ..shared_settings(1, 8) }
+}
+
+/// The code of the hold tests: job `tx` holds a transaction open at the gate `w`, job `a` marks its start.
+const HOLDER: &str = "jobs.define('tx', async () => { await db.transaction(async () => { await kv.get('n'); await __test.wait('w'); __test.mark('t'); await kv.set('n', 1) }); return 1 })
+jobs.define('a', () => { __test.mark('a'); return 1 })
+";
+
+/// The marks of the shared calls of `pool`, in order.
+fn marks_of(pool: &Pool) -> Vec<String> {
+    pool.requests_for_tests().into_iter().filter(|text| text.starts_with("mark:")).collect()
+}
+
+/// The result of a job of `spawn_job`.
+type JobResult = std::sync::mpsc::Receiver<Option<Result<String, CallError>>>;
+
+/// Job T holds an open transaction at the gate `w`; job A comes to the thread and the thread parks. Gives T, A and the
+/// loads of the thread before A came. The database's transaction limit is one hour: the writer keeps T's transaction.
+fn hold_then_wait(runtime: &tokio::runtime::Runtime, server: &TxServer) -> (JobResult, JobResult, Option<u64>) {
+    let pool = &server.pool;
+    let t = spawn_job(runtime, pool, "tx", HOUR);
+    // T is in its transaction: its hold was set before its "begun" was answered.
+    pool.wait_for_requests_for_tests("wait:w", 1);
+    let before = pool.shared_loads_for_tests(0);
+    let a = spawn_job(runtime, pool, "a", HOUR);
+    wait_for_shared(pool, |counts| counts.begun_calls == 2);
+    // The thread took A's begin and has nothing to do.
+    pool.wait_for_shared_parked_for_tests(0);
+    (t, a, before)
+}
+
+/// Review Focus 6 (G107). Job T holds an open transaction; job A waits on the same thread. No load starts until T's
+/// transaction ends, and then A starts.
+#[test]
+fn a_call_that_holds_the_writer_is_served_before_a_new_call_starts() {
+    let runtime = tokio_runtime();
+    let server = TxServer::start(HOLDER, hold_settings(), HOUR);
+    let pool = &server.pool;
+    let (t, a, before) = hold_then_wait(&runtime, &server);
+    assert_eq!(pool.shared_loads_for_tests(0), before, "no call starts while a call of the thread holds the writer");
+    pool.open_for_tests("w");
+    assert_eq!(job_result(&t, "T"), Ok("1".to_string()));
+    assert_eq!(job_result(&a, "A"), Ok("1".to_string()));
+    assert_eq!(marks_of(pool), ["mark:t", "mark:a"], "A starts after T's transaction ended");
+}
+
+/// Review Focus 7 (G107). Job T holds an open transaction and sends no request. At the transaction limit of the pool
+/// (1 s) the hold ends and A starts; the hold does not end T's transaction (the database's limit is one hour), and T
+/// commits after A.
+#[test]
+fn a_writer_hold_ends_at_the_transaction_limit() {
+    let runtime = tokio_runtime();
+    let server = TxServer::start(HOLDER, hold_settings(), HOUR);
+    let pool = &server.pool;
+    let (t, a, before) = hold_then_wait(&runtime, &server);
+    assert_eq!(pool.shared_loads_for_tests(0), before, "no call starts while a call of the thread holds the writer");
+    server.timer.advance(Duration::from_secs(1));
+    pool.wake_limits_for_tests();
+    pool.wait_for_requests_for_tests("mark:a", 1);
+    assert_eq!(job_result(&a, "A"), Ok("1".to_string()), "A ends while T still holds its transaction open");
+    pool.open_for_tests("w");
+    assert_eq!(job_result(&t, "T"), Ok("1".to_string()));
+    assert_eq!(marks_of(pool), ["mark:a", "mark:t"]);
+}
+
+/// The transactions of the forced-queue test.
+const TX_CALLS: usize = 20;
+
+/// The move of the clock during each load in the forced-queue test: more than half of the transaction limit (1 s), so
+/// that two loads in one transaction pass the limit and one does not.
+const LOAD_STEP: Duration = Duration::from_millis(600);
+
+/// The code of the forced-queue test: each load takes the first gate `g<i>` that is still there and waits at it (the
+/// first load of the thread runs before the test makes the gates); job `tx` does a `kv.get` and a `kv.set` in one
+/// `db.transaction`, and gives "ok" or the code and the reason of its error.
+const TX_BURST: &str = "for (let index = 1; index <= 20; index++) {
+    try { __test.block(`g${index}`); break } catch {}
+}
+jobs.define('tx', async () => {
+    try {
+        await db.transaction(async () => { const n = (await kv.get('n')) ?? 0; await kv.set('n', n + 1) })
+        return 'ok'
+    } catch (error) {
+        return [error?.code ?? 'error', error?.reason].filter(Boolean).join(':')
+    }
+})
+";
+
+/// G107, the deterministic form of the bar (ruling 5): 20 jobs on one shared thread, each with a `kv.get` and a
+/// `kv.set` in one `db.transaction`, at the database's limit of 1 s. Each start is a load, and the clock moves 600 ms
+/// during each load, so a transaction whose answers wait behind two loads passes its limit. The writer holds each
+/// transaction before its begin until the test lets it go, during a load and after the move of the clock: so the
+/// limit of each transaction starts at a known time, and the thread sees the hold of its call (the answer "begun" went
+/// to the thread) before its next start. Expected: all 20 commit, no refusal, the counter is 20, no thread abandoned.
+#[test]
+fn twenty_transactions_behind_gated_loads_get_no_refusal() {
+    let runtime = tokio_runtime();
+    let settings = PoolSettings {
+        guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() },
+        ..shared_settings(1, 32)
+    };
+    let server = TxServer::start(TX_BURST, settings, Duration::from_secs(1));
+    let pool = &server.pool;
+    let gates: Vec<_> = (1..=TX_CALLS).map(|index| pool.shared_gate_for_tests(0, &format!("g{index}"))).collect();
+    let (mut held, mut release) = server.db.hold_next_write_for_tests("transaction");
+    let calls: Vec<_> = (0..TX_CALLS).map(|_| spawn_job(&runtime, pool, "tx", HOUR)).collect();
+    let mut begun = 0;
+    for (index, gate) in gates.iter().enumerate() {
+        seen(pool, &format!("block:g{}", index + 1));
+        if index == 0 {
+            let all = u64::try_from(TX_CALLS).unwrap();
+            wait_for_shared(pool, move |counts| counts.begun_calls == all);
+        }
+        server.timer.advance(LOAD_STEP);
+        if held.try_recv().is_ok() {
+            release.send(()).unwrap();
+            begun += 1;
+            wait_for_shared(pool, move |counts| counts.begun_transactions == begun);
+            (held, release) = server.db.hold_next_write_for_tests("transaction");
+        }
+        gate.send(()).unwrap();
+    }
+    // The transactions after the last load begin with no hold; the clock no longer moves.
+    drop((held, release));
+    let mut results = BTreeMap::new();
+    for call in &calls {
+        let result = match job_result(call, "tx") {
+            Ok(text) => text,
+            Err(error) => format!("{error:?}"),
+        };
+        *results.entry(result).or_insert(0usize) += 1;
+    }
+    assert_eq!(
+        (results, server.kv_value("n"), pool.counts().abandoned),
+        (BTreeMap::from([("\"ok\"".to_string(), TX_CALLS)]), Some("20".to_string()), 0),
+        "each transaction commits: no transaction_closed or other refusal, the counter is 20, no thread is abandoned"
+    );
 }

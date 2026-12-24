@@ -462,6 +462,9 @@ pub(crate) struct Shared {
     pub(crate) schema_names: Arc<SchemaNames>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
+    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the transaction
+    /// limit of the pool (`PoolSettings::guard_limits`, `db_transaction`; G107, ruling R18).
+    pub(crate) writer_hold: Duration,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
     pub(crate) stalled: tokio::sync::watch::Sender<bool>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
@@ -867,6 +870,7 @@ impl Pool {
             counts: settings.counts.clone(),
             schema_names: names,
             seed_turn_limit: settings.seed_turn_limit,
+            writer_hold: settings.guard_limits.db_transaction,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
             queue_limit: settings.queue_limit,
@@ -1470,6 +1474,42 @@ impl Pool {
     pub fn shared_loads_for_tests(&self, slot: usize) -> Option<u64> {
         let thread = self.shared.threads.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
         thread.and_then(|thread| thread.runtime().as_ref().map(RuntimeThread::loads_for_tests))
+    }
+
+    /// Blocks until the thread of the shared slot `slot` is parked: it took each message of its mailbox and has nothing
+    /// to do (its count of the messages that it did not finish is 0, `RuntimeThread::parked`).
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the thread did not park in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_parked_for_tests(&self, slot: usize) {
+        self.wait_for_shared_pending_for_tests(slot, |pending| pending == 0);
+    }
+
+    /// Blocks until `done` is true for the count of the messages that the thread of the shared slot `slot` did not
+    /// finish since it last parked (`RuntimeThread::parked`): a message counts from its send into the mailbox. While the
+    /// thread is held (at a gate of `__test.block`), the count only grows.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the count did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_pending_for_tests(&self, slot: usize, done: impl Fn(usize) -> bool) {
+        let thread = self.shared.threads.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        // The receiver is taken under the lock of the slot, and the wait runs after its release.
+        let parked = thread.and_then(|thread| thread.runtime().as_ref().map(RuntimeThread::parked));
+        let Some(mut parked) = parked else { panic!("the shared slot {slot} has no thread") };
+        let reached = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime
+                .block_on(async { matches!(tokio::time::timeout(WAIT_GUARD, parked.wait_for(|pending| done(*pending))).await, Ok(Ok(_))) }),
+            Err(error) => panic!("wait_for_shared_pending_for_tests: no runtime: {error}"),
+        };
+        assert!(
+            reached,
+            "wait_for_shared_pending_for_tests: the count of the shared slot {slot} is {}, not the one wanted, in {WAIT_GUARD:?}",
+            *parked.borrow()
+        );
     }
 
     /// The write slots that no session holds and whose runtime is not settled: a call still runs on it, or its new

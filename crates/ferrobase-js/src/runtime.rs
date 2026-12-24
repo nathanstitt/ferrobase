@@ -6,7 +6,7 @@
 //! reach it only through its mailbox, and never wait for it without a bound. Also here: the runtime of `evaluate_pure`
 //! (`limited_runtime`).
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -231,6 +231,9 @@ pub(crate) enum Message {
     Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, charge: Duration },
     /// Ends a call.
     Cut { call: u64 },
+    /// Asks the thread to try the start of a waiting call again: a hold of the writer by one of its calls ended while the
+    /// thread can be parked (G107).
+    Wake,
     /// Evaluates a script and replies with its value as text, or the text of its error.
     #[cfg(feature = "test-support")]
     Eval { script: String, limit: Duration, reply: std::sync::mpsc::Sender<Result<String, String>> },
@@ -425,6 +428,10 @@ struct ControlState {
     /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
     /// drops what is left (`drop_permits`).
     taken: HashMap<(u64, u64), Taken>,
+    /// The calls of this shared thread that hold an open transaction (the writer), as the pool task set them: while one
+    /// of them is a started call of the thread, the thread starts no new call (G107). A set, because a writer scope can
+    /// outlive its transaction for a short time (fact 10g).
+    writer_holds: BTreeSet<u64>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -437,8 +444,9 @@ impl ControlState {
     /// Drops the permits of the call `call`: its semaphore and the permits of the requests that the caller did not take.
     fn drop_permits(&mut self, call: u64) {
         self.call_permits.remove(&call);
-        // Each end of a call comes here: its own limit of bytes goes with it.
+        // Each end of a call comes here: its own limit of bytes goes with it, and so does its hold of the writer.
         self.answer_limits.remove(&call);
+        self.writer_holds.remove(&call);
         self.taken.retain(|(of, _), _| *of != call);
     }
 }
@@ -593,11 +601,27 @@ impl Control {
         }
     }
 
-    /// Drops the channel and the permits of the call `call` with no end.
+    /// Drops the channel, the permits and the hold of the writer of the call `call` with no end.
     pub(crate) fn forget(&self, call: u64) {
         let mut state = self.state();
         state.senders.remove(&call);
         state.drop_permits(call);
+    }
+
+    /// Notes that the call `call` holds the writer (G107).
+    fn hold_writer(&self, call: u64) {
+        self.state().writer_holds.insert(call);
+    }
+
+    /// Ends the hold of the writer of the call `call`; true when the call held it.
+    fn release_writer(&self, call: u64) -> bool {
+        self.state().writer_holds.remove(&call)
+    }
+
+    /// The smallest call that holds the writer and for which `started` is true (a started call of the thread). The hold
+    /// of any other call is ignored.
+    pub(crate) fn writer_hold(&self, started: impl Fn(u64) -> bool) -> Option<u64> {
+        self.state().writer_holds.iter().copied().find(|call| started(*call))
     }
 
     /// Drops the channel of each call.
@@ -606,6 +630,7 @@ impl Control {
         let senders = std::mem::take(&mut state.senders);
         state.call_permits.clear();
         state.answer_limits.clear();
+        state.writer_holds.clear();
         let taken = std::mem::take(&mut state.taken);
         drop(state);
         drop(senders);
@@ -1064,6 +1089,21 @@ impl RuntimeThread {
         self.message(Message::Cut { call })
     }
 
+    /// Notes that the call `call` of this shared thread holds the writer: the thread starts no new call until the hold
+    /// ends (G107). The pool task sets it before it sends the answer "begun" of the transaction.
+    pub(crate) fn hold_writer(&self, call: u64) {
+        self.control.hold_writer(call);
+    }
+
+    /// Ends the hold of the writer of the call `call`. With `wake`, a thread that can be parked tries a start again
+    /// (`Message::Wake`); without it, a message that follows (the answer of the commit or of the rollback) does that.
+    pub(crate) fn release_writer(&self, call: u64, wake: bool) {
+        // A thread that ended gets no wake, and needs none.
+        if self.control.release_writer(call) && wake {
+            let _ = self.message(Message::Wake);
+        }
+    }
+
     /// The call and the end of the turn that runs now; `None` when the thread runs no JS. For the watchdog.
     #[must_use]
     pub fn running(&self) -> Option<(u64, Instant)> {
@@ -1298,7 +1338,8 @@ fn serve(
             budget -= 1;
             match inbox.try_recv() {
                 Ok(message) => (message, false),
-                Err(TryRecvError::Disconnected) => (Message::Stop, false),
+                // A closed mailbox is a `Stop` that never came: `taken` does not count it.
+                Err(TryRecvError::Disconnected) => break false,
                 Err(TryRecvError::Empty) => {
                     budget = 0;
                     continue;
@@ -1314,8 +1355,12 @@ fn serve(
                 Ok(Next::Idle) => {
                     control.pending.send_modify(|count| *count = count.saturating_sub(taken));
                     taken = 0;
-                    // The owner always sends `Stop` before it drops the mailbox.
-                    (inbox.recv().unwrap_or(Message::Stop), true)
+                    // The owner always sends `Stop` before it drops the mailbox; a closed mailbox ends the thread as
+                    // that `Stop` would, and `taken` does not count it.
+                    match inbox.recv() {
+                        Ok(message) => (message, true),
+                        Err(_) => break false,
+                    }
                 }
                 Err(_) => break true,
             }

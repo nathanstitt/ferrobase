@@ -62,9 +62,17 @@ impl Class {
     }
 
     /// True for a class whose calls a thread starts before the `after` runs and jobs that wait on it (G105, ruling
-    /// R12): a client waits for each of these calls, and the route cap (half of the places) bounds them.
+    /// R12): a client waits for each of these calls, and the route cap (half of the places) bounds them. Each class has
+    /// its own arm: a new class does not compile until it is placed.
     fn is_ahead(self) -> bool {
-        matches!(self, Class::Route | Class::StreamRoute | Class::Registry | Class::Listener)
+        match self {
+            Class::Route => true,
+            Class::StreamRoute => true,
+            Class::Registry => true,
+            Class::Listener => true,
+            Class::After => false,
+            Class::Job => false,
+        }
     }
 }
 
@@ -516,6 +524,8 @@ struct TestRequests {
     held_ends: usize,
     /// The attempts whose begin went to their thread so far (`SharedTestCounts::begun_calls`).
     begun: u64,
+    /// The answers "begun" of a transaction that went to their thread so far (`SharedTestCounts::begun_transactions`).
+    begun_transactions: u64,
     /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
     outgoing: Option<crate::side::OutgoingBody>,
     /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
@@ -549,6 +559,9 @@ pub struct SharedTestCounts {
     /// The attempts whose begin went to their thread so far. A place comes before the begin of its call, from the task
     /// of the caller: after this count, an end of the thread reaches the attempt as the end of its events.
     pub begun_calls: u64,
+    /// The answers "begun" of a transaction (`db.transaction`) that went to their thread so far. The hold of the writer
+    /// of the call (G107) is set before its answer: after this count, the thread sees the hold.
+    pub begun_transactions: u64,
 }
 
 /// What a new shared thread needs.
@@ -994,6 +1007,65 @@ impl Drop for CutOnDrop {
             let _ = runtime.cut(self.call);
         }
     }
+}
+
+/// The hold of the writer by one attempt of a call (G107): while it is held, the thread of the call starts no new call.
+enum Hold {
+    /// The call holds no open transaction.
+    Free,
+    /// The call holds an open transaction; the future ends at the bound of the hold (`hold_end`).
+    Held(Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// The bound of the hold passed while the transaction stays open: no new hold for this transaction.
+    Spent,
+}
+
+impl Hold {
+    /// Ends at the bound of a held hold; never for another state.
+    async fn bound(&mut self) {
+        match self {
+            Hold::Held(end) => end.as_mut().await,
+            Hold::Free | Hold::Spent => std::future::pending().await,
+        }
+    }
+}
+
+/// Ends the hold of the writer of the call `call` at the end of its attempt, on every path (fail-closed). The end of the
+/// call on its thread also ends it (`Control::forget`, `Control::end`); this covers a hold that the attempt set after
+/// that end.
+struct ReleaseOnDrop {
+    thread: Arc<SharedThread>,
+    call: u64,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.thread.runtime().as_ref() {
+            runtime.release_writer(self.call, false);
+        }
+    }
+}
+
+/// Ends at the bound of a hold of the writer that ends at `end` on the clock of the pool's timer. In a test that holds
+/// the limits (or on a held timer), it ends at a wake of the test (`wake_limits`) when the timer is past `end`. Unlike
+/// `call_limit`, it does not count in `started_limits`.
+async fn hold_end(shared: Arc<Shared>, end: Instant) {
+    #[cfg(feature = "test-support")]
+    {
+        let threads = &shared.threads;
+        let held = threads.state().tests.hold_limits || ferrobase_data::timer_is_held(shared.timer.as_ref());
+        if held {
+            loop {
+                let notified = threads.limits.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                if shared.timer.now() >= end {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+    tokio::time::sleep(end.saturating_duration_since(shared.timer.now())).await;
 }
 
 /// How one attempt of a call on a thread ended.
@@ -1692,6 +1764,9 @@ impl Place {
         // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
         // an open transaction, which the writer then rolls back.
         let mut scope = CallScope::Outside;
+        // The hold of the writer of this call (G107): set from the pool's own writer scope only, never from the JS.
+        let mut hold = Hold::Free;
+        let _release = ReleaseOnDrop { thread: self.thread.clone(), call: id };
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
         let job = call.job.clone().map(JobRun::new);
@@ -1745,6 +1820,14 @@ impl Place {
                         }
                         continue;
                     }
+                    // The bound of the hold passed: the thread may start calls again. The transaction goes on.
+                    () = hold.bound() => {
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            runtime.release_writer(id, true);
+                        }
+                        hold = Hold::Spent;
+                        continue;
+                    }
                     () = limit.ended() => {
                         side.clear();
                         guard.armed = false;
@@ -1784,41 +1867,73 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive((&mut scope, &mut reads), call, deadline, &text, (claim.clone(), job.clone()), package);
-                    let mut primitive = std::pin::pin!(primitive);
-                    let mut closed = false;
-                    let answer = loop {
-                        tokio::select! {
-                            answer = primitive.as_mut() => break answer,
-                            // A side request (and a note of a test, which is no request) is served now: a database request
-                            // that waits holds none of them. The other events wait their turn, in order.
-                            event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
-                                    let asker = asker.unwrap_or_else(|| call_package.clone());
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
+                    // The block ends the borrow of the scope by the primitive: the scope after it is read below.
+                    let answer = {
+                        let primitive =
+                            self.primitive((&mut scope, &mut reads), call, deadline, &text, (claim.clone(), job.clone()), package);
+                        let mut primitive = std::pin::pin!(primitive);
+                        let mut closed = false;
+                        loop {
+                            tokio::select! {
+                                answer = primitive.as_mut() => break answer,
+                                // A side request (and a note of a test, which is no request) is served now: a database
+                                // request that waits holds none of them. The other events wait their turn, in order.
+                                event = events.recv(), if !closed => match event {
+                                    Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                        let asker = asker.unwrap_or_else(|| call_package.clone());
+                                        self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
+                                    }
+                                    Some(event) => later.push_back(event),
+                                    None => closed = true,
+                                },
+                                Some(answer) = side.next() => self.answer_side(id, answer),
+                                () = hold.bound() => {
+                                    if let Some(runtime) = self.thread.runtime().as_ref() {
+                                        runtime.release_writer(id, true);
+                                    }
+                                    hold = Hold::Spent;
                                 }
-                                Some(event) => later.push_back(event),
-                                None => closed = true,
-                            },
-                            Some(answer) = side.next() => self.answer_side(id, answer),
-                            () = limit.ended() => {
-                                if !claim.give_up() {
-                                    #[cfg(feature = "test-support")]
-                                    shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
-                                    tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
-                                    let _ = primitive.as_mut().await;
+                                () = limit.ended() => {
+                                    if !claim.give_up() {
+                                        #[cfg(feature = "test-support")]
+                                        shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
+                                        tracing::debug!(
+                                            call = id,
+                                            "the end of a call waits for the answer of a write that the writer began"
+                                        );
+                                        let _ = primitive.as_mut().await;
+                                    }
+                                    side.clear();
+                                    guard.armed = false;
+                                    if let Some(runtime) = self.thread.runtime().as_ref() {
+                                        let _ = runtime.cut(id);
+                                    }
+                                    return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                                 }
-                                side.clear();
-                                guard.armed = false;
-                                if let Some(runtime) = self.thread.runtime().as_ref() {
-                                    let _ = runtime.cut(id);
-                                }
-                                return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                             }
                         }
                     };
                     if let Some(runtime) = self.thread.runtime().as_ref() {
+                        // The hold changes before the answer goes: the thread sees a new hold when it takes the answer
+                        // "begun" (ruling R15).
+                        match (&hold, matches!(scope, CallScope::InTransaction { .. })) {
+                            (Hold::Free, true) => {
+                                runtime.hold_writer(id);
+                                let end = end_after(shared.timer.now(), shared.writer_hold);
+                                hold = Hold::Held(Box::pin(hold_end(shared.clone(), end)));
+                            }
+                            // The commit or the rollback: its answer follows and makes the thread try a start.
+                            (Hold::Held(_) | Hold::Spent, false) => {
+                                runtime.release_writer(id, false);
+                                hold = Hold::Free;
+                            }
+                            _ => {}
+                        }
                         let _ = runtime.answer(id, request, answer);
+                    }
+                    #[cfg(feature = "test-support")]
+                    if !in_transaction && matches!(scope, CallScope::InTransaction { .. }) {
+                        shared.threads.count_begun_transaction(&shared.changes);
                     }
                 }
                 Some(CallEvent::Request { request, text, bytes, package }) => {
@@ -2195,12 +2310,19 @@ impl Threads {
             started_limits: state.tests.started_limits,
             woken_limits: state.tests.woken_limits,
             begun_calls: state.tests.begun,
+            begun_transactions: state.tests.begun_transactions,
         }
     }
 
     /// Counts an attempt whose begin went to its thread.
     fn count_begun(&self, changes: &crate::queue::Changes) {
         self.state().tests.begun += 1;
+        changes.bump();
+    }
+
+    /// Counts an answer "begun" of a transaction that went to its thread.
+    fn count_begun_transaction(&self, changes: &crate::queue::Changes) {
+        self.state().tests.begun_transactions += 1;
         changes.bump();
     }
 

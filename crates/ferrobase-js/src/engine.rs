@@ -897,6 +897,41 @@ pub(crate) enum Next {
     Stop,
 }
 
+/// The rule of the starts of a shared thread while one of its calls holds the writer (G107, ruling R16): a hold holds
+/// the starts back, and after a hold ends one waiting call starts before a new hold holds them back again, so that a
+/// chain of transactions cannot hold the starts back for ever.
+#[derive(Debug, Default)]
+struct HoldGate {
+    /// The hold that held the starts back last.
+    honored: Option<u64>,
+    /// True when a call started since `honored` began to hold the starts back.
+    started: bool,
+}
+
+impl HoldGate {
+    /// True when the first waiting call may start, with `hold` the call that holds the writer now (`None`: no call).
+    fn pick(&mut self, hold: Option<u64>) -> bool {
+        match hold {
+            None => {
+                self.started = true;
+                true
+            }
+            Some(hold) if self.honored == Some(hold) => false,
+            // A new hold holds at once when a call started since the last one (or there was none).
+            Some(hold) if self.honored.is_none() || self.started => {
+                self.honored = Some(hold);
+                self.started = false;
+                false
+            }
+            // An earlier hold ended and no call started since: one call starts first.
+            Some(_) => {
+                self.started = true;
+                true
+            }
+        }
+    }
+}
+
 /// The calls of one runtime thread and their runtimes.
 pub(crate) struct Engine {
     start: Start,
@@ -913,6 +948,8 @@ pub(crate) struct Engine {
     calls: HashMap<u64, Call>,
     /// The calls that wait for their start, in arrival order.
     waiting: VecDeque<Begun>,
+    /// The rule of the starts of a shared thread while one of its calls holds the writer.
+    hold_gate: HoldGate,
 }
 
 impl Engine {
@@ -946,6 +983,7 @@ impl Engine {
             idle: Vec::new(),
             calls: HashMap::new(),
             waiting: VecDeque::new(),
+            hold_gate: HoldGate::default(),
         };
         match start.kind {
             RuntimeKind::Write => engine.write = Some(unit),
@@ -964,6 +1002,8 @@ impl Engine {
                 self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
             }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
+            // A hold of the writer ended: the `start_next` after this message tries the start again.
+            Message::Wake => Flow::Go,
             Message::Prepare { reply } => {
                 let ready = self.prepare_write().await;
                 reply(ready);
@@ -1083,6 +1123,16 @@ impl Engine {
         let Some(index) = self.next_waiting() else {
             return Next::Idle;
         };
+        // While a started call of a shared thread holds the writer, no call starts (G107); the check comes before
+        // `shared_room`, so no idle runtime is dropped for a start that does not come. A write thread runs one top-level
+        // call at a time and has no start to hold back (ruling R21).
+        if let RuntimeKind::Shared { .. } = self.start.kind {
+            let calls = &self.calls;
+            let hold = self.control.writer_hold(|call| calls.contains_key(&call));
+            if !self.hold_gate.pick(hold) {
+                return Next::Idle;
+            }
+        }
         let room = match self.start.kind {
             RuntimeKind::Write => self.calls.is_empty(),
             RuntimeKind::Shared { calls, .. } => self.shared_room(index, calls).await,
@@ -1810,6 +1860,25 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod hold_gate_tests {
+    use super::HoldGate;
+
+    /// Review Focus 8 (G107, ruling R16): a hold holds the starts back; two holds one after the other let one call start
+    /// between them; a hold after a start holds at once.
+    #[test]
+    fn one_call_starts_between_two_holds() {
+        let mut gate = HoldGate::default();
+        assert!(gate.pick(None), "no hold: a call starts");
+        assert!(!gate.pick(Some(1)), "the first hold holds the starts back");
+        assert!(!gate.pick(Some(1)));
+        assert!(gate.pick(Some(2)), "a new hold right after the first: one call starts first");
+        assert!(!gate.pick(Some(2)), "then the new hold holds the starts back");
+        assert!(gate.pick(None));
+        assert!(!gate.pick(Some(3)), "a call started since the last hold: the new hold holds at once");
     }
 }
 
