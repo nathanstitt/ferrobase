@@ -2728,6 +2728,7 @@ dependencies = [
  "axum",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-migrate",
  "ferrobase-spawn",
  "ferrobase-sync",

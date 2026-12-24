@@ -2709,7 +2709,7 @@ impl Connection {
                 Some(HelloProtocol::Version(_)) | None => {}
             }
         }
-        let message = match serde_json::from_str::<ClientMessage>(text) {
+        let message = match ferrobase_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
@@ -4359,7 +4359,7 @@ impl Connection {
     /// (it is never refused, and the client counts the socket dead without an answer); every other frame
     /// waits in `queued_frames`, in order.
     fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
-        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+        if self.session.is_some() && matches!(ferrobase_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
             return vec![ServerMessage::Pong];
         }
         self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));
