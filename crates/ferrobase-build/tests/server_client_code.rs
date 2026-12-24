@@ -127,24 +127,30 @@ async fn each_client_module_is_refused_with_its_chain() {
         "ferrobase:packages",
         "ferrobase:packages/file/x",
     ];
-    for specifier in specifiers {
-        let view = view_importing(specifier);
+    let mut rows: Vec<(&str, String)> = specifiers.into_iter().map(|specifier| (specifier, view_importing(specifier))).collect();
+    // The other forms of an import (review M3 of Task 2): a literal `import()`, a value re-export, `export *`.
+    rows.push(("react-native", "export const view = () => import('react-native')\n".to_string()));
+    rows.push(("react-native", "export { View } from 'react-native'\nexport const view = 1\n".to_string()));
+    rows.push(("one", "export * from 'one'\nexport const view = 1\n".to_string()));
+    // Each row is built before the one assertion, so a red names each row that fails.
+    let mut wrong = Vec::new();
+    for (specifier, view) in rows {
         let mut files: Vec<(&str, &str)> = vec![(INDEX, INDEX_OF_VIEW), (VIEW, &view)];
         files.extend(REACT_NATIVE);
         files.extend(react_dom());
         let dir = app(&files);
         let result = build(dir.path()).await;
-        let found = client_code(&result);
-        assert!(found.is_some(), "{specifier}: expected ClientCodeImported, got {}", describe(&result));
-        let Some((importer, import, why, chain)) = found else { continue };
-        assert_eq!((importer, import), (VIEW, specifier), "{specifier}");
-        assert_eq!(chain, [INDEX, VIEW, specifier], "{specifier}");
-        assert!(why.ends_with("is a client module"), "{specifier}: {why}");
-        let Err(error) = &result else { continue };
-        assert_eq!(error.code(), "client_code_imported");
-        let message = error.to_string();
-        assert!(message.contains(&format!("import chain: {INDEX} > {VIEW} > {specifier}")), "{message}");
+        let found =
+            client_code(&result).map(|(importer, import, why, chain)| (importer, import, why.ends_with("is a client module"), chain));
+        let expected = [INDEX, VIEW, specifier].map(String::from);
+        let message = result.as_ref().err().map_or_default(ToString::to_string);
+        if found != Some((VIEW, specifier, true, &expected[..]))
+            || !message.contains(&format!("import chain: {INDEX} > {VIEW} > {specifier}"))
+        {
+            wrong.push(format!("{view:?}: {}", describe(&result)));
+        }
     }
+    assert!(wrong.is_empty(), "expected ClientCodeImported with the chain, got:\n{}", wrong.join("\n"));
 }
 
 #[tokio::test]
@@ -183,23 +189,29 @@ async fn an_alias_to_a_client_module_is_refused() {
 
 #[tokio::test]
 async fn an_npm_module_that_imports_react_dom_is_refused() {
-    for specifier in ["react-dom/client", "react-dom"] {
-        let mailer = format!("import * as d from '{specifier}'\nexport const send = () => d\n");
+    let esm = r#"{"name":"mailer","version":"1.0.0","type":"module","main":"index.js"}"#;
+    let cjs = r#"{"name":"mailer","version":"1.0.0","main":"index.js"}"#;
+    let rows = [
+        ("react-dom/client", esm, "import * as d from 'react-dom/client'\nexport const send = () => d\n"),
+        ("react-dom", esm, "import * as d from 'react-dom'\nexport const send = () => d\n"),
+        // A `require()` of a CommonJS module (review M3 of Task 2).
+        ("react-dom/client", cjs, "'use strict';\nvar d = require('react-dom/client');\nexports.send = function () { return d; };\n"),
+    ];
+    let mut wrong = Vec::new();
+    for (specifier, package, mailer) in rows {
         let index = "import { hooks } from 'ferrobase:server'\nimport { send } from 'mailer'\nhooks.use(send)\n";
-        let mut files: Vec<(&str, &str)> = vec![
-            (INDEX, index),
-            ("node_modules/mailer/package.json", r#"{"name":"mailer","version":"1.0.0","type":"module","main":"index.js"}"#),
-            ("node_modules/mailer/index.js", &mailer),
-        ];
+        let mut files: Vec<(&str, &str)> =
+            vec![(INDEX, index), ("node_modules/mailer/package.json", package), ("node_modules/mailer/index.js", mailer)];
         files.extend(react_dom());
         let dir = app(&files);
         let result = build(dir.path()).await;
-        let found = client_code(&result);
-        assert!(found.is_some(), "{specifier}: expected ClientCodeImported, got {}", describe(&result));
-        let Some((importer, import, _, chain)) = found else { continue };
-        assert_eq!((importer, import), ("node_modules/mailer/index.js", specifier));
-        assert_eq!(chain, [INDEX, "node_modules/mailer/index.js", specifier], "{specifier}");
+        let found = client_code(&result).map(|(importer, import, _, chain)| (importer, import, chain));
+        let expected = [INDEX, "node_modules/mailer/index.js", specifier].map(String::from);
+        if found != Some(("node_modules/mailer/index.js", specifier, &expected[..])) {
+            wrong.push(format!("{mailer:?}: {}", describe(&result)));
+        }
     }
+    assert!(wrong.is_empty(), "expected ClientCodeImported with the chain, got:\n{}", wrong.join("\n"));
 }
 
 #[tokio::test]
@@ -314,6 +326,31 @@ async fn two_paths_give_one_chain() {
             found.map(|(_, _, _, chain)| chain.to_vec()),
             Some(vec![INDEX.to_string(), "packages/notes/server/a.ts".to_string(), VIEW.to_string(), "react-dom".to_string()]),
             "round {round}"
+        );
+    }
+}
+
+/// Two importers refused for two modules (review M4 of Task 2): each build names the first importer by name.
+#[tokio::test]
+async fn two_refused_importers_give_one_error() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { b } from './b'\nimport { a } from './a'\nhooks.use([a, b])\n";
+    let dir = app(&[
+        (INDEX, index),
+        ("packages/notes/server/b.ts", "import * as d from 'react-dom'\nexport const b = d\n"),
+        ("packages/notes/server/a.ts", "import * as o from 'one'\nexport const a = o\n"),
+    ]);
+    for round in 0..5 {
+        let result = build(dir.path()).await;
+        let found = client_code(&result);
+        assert_eq!(
+            found.map(|(importer, import, _, chain)| (importer, import, chain.to_vec())),
+            Some((
+                "packages/notes/server/a.ts",
+                "one",
+                vec![INDEX.to_string(), "packages/notes/server/a.ts".to_string(), "one".to_string()]
+            )),
+            "round {round}: {}",
+            describe(&result)
         );
     }
 }

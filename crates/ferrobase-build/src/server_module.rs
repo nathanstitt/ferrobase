@@ -558,20 +558,21 @@ struct Seen {
     entry_edges: BTreeMap<(String, String), String>,
     /// The ids of the files of a package that import `ferrobase:server` (the instance of their package).
     instance_importers: BTreeSet<String>,
-    /// The imports of client code that the resolve hook refused (ruling 6): at most `CLIENT_IMPORTS_KEPT`, the ones
-    /// with the first keys.
-    client_imports: Vec<ClientImport>,
-    /// The count of the refused imports of client code that `client_imports` does not keep.
+    /// The import of client code that the resolve hook refused with the first key (ruling 6): the error of the build is
+    /// the same whatever the order of the parallel resolves.
+    client_import: Option<ClientImport>,
+    /// The count of the other refused imports of client code, which `client_import` does not keep.
     client_imports_more: usize,
 }
 
 impl Seen {
-    /// Keeps `row` if it is one of the `CLIENT_IMPORTS_KEPT` rows with the first keys; counts the row that it drops.
+    /// Keeps `row` when its key comes before the key of the kept row; counts the row that it drops.
     fn client_import(&mut self, row: ClientImport) {
-        self.client_imports.push(row);
-        if self.client_imports.len() > CLIENT_IMPORTS_KEPT {
-            self.client_imports.sort_by(|a, b| a.key.cmp(&b.key));
-            self.client_imports.pop();
+        if self.client_import.as_ref().is_some_and(|kept| kept.key <= row.key) {
+            self.client_imports_more += 1;
+            return;
+        }
+        if self.client_import.replace(row).is_some() {
             self.client_imports_more += 1;
         }
     }
@@ -632,10 +633,6 @@ const CLIENT_MODULES: [&str; 3] = ["one", "react-native", "react-dom"];
 /// their own forms (`server.browser`, `static.edge`, …, which react-dom 19 publishes beside them).
 const REACT_DOM_SERVER_PARTS: [&str; 2] = ["server", "static"];
 
-/// The most refused imports of client code that a build keeps: the ones with the first keys, so that the error is the
-/// same however many there are.
-const CLIENT_IMPORTS_KEPT: usize = 32;
-
 /// The fixed client module that the import `specifier` names (`react-native` for `react-native/Libraries/…`), or `None`.
 /// The text decides, so a module that is not installed is refused too (fail closed). `None` for an allowed form of
 /// `react-dom` (Q13).
@@ -660,24 +657,18 @@ fn is_react_dom_server_form(bare: &str) -> bool {
 }
 
 /// The npm package of `path`: the name after its last `node_modules` part (`@scope/name` aware). `None` for a path with
-/// no `node_modules` part.
-fn npm_package_of_file(path: &Path) -> Option<&str> {
-    let text = path.to_str()?;
-    let is_separator = |c: char| c == '/' || c == std::path::MAIN_SEPARATOR;
-    let mut start = None;
-    let mut offset = 0;
-    for part in text.split(is_separator) {
-        offset += part.len() + 1;
-        if part == "node_modules" {
-            start = Some(offset);
-        }
+/// no `node_modules` part, or whose name parts are not UTF-8 (no client module has such a name). The parts are read
+/// one by one, so a part that is not UTF-8 elsewhere in the path (the app directory) does not hide the package (fail
+/// closed).
+fn npm_package_of_file(path: &Path) -> Option<String> {
+    let parts: Vec<&std::ffi::OsStr> = path.components().map(std::path::Component::as_os_str).collect();
+    let at = parts.iter().rposition(|part| *part == "node_modules")?;
+    let first = parts.get(at + 1)?.to_str()?;
+    if !first.starts_with('@') {
+        return Some(first.to_string());
     }
-    let rest = text.get(start?..)?;
-    let mut parts = rest.split(is_separator);
-    let first = parts.next().filter(|first| !first.is_empty())?;
-    let length =
-        if first.starts_with('@') { first.len() + 1 + parts.next().filter(|second| !second.is_empty())?.len() } else { first.len() };
-    rest.get(..length)
+    let second = parts.get(at + 2)?.to_str()?;
+    Some(format!("{first}/{second}"))
 }
 
 /// Whether the module text `code` may name a fixed client module in an import: a cheap test before the parse of the
@@ -702,11 +693,11 @@ fn shown(text: &str) -> String {
 /// An import of client code that the resolve hook refused (ruling 6).
 #[derive(Debug)]
 struct ClientImport {
-    /// The importer as an error names it, then the import as written (escaped): the key of the order.
+    /// The importer as an error names it, then the import as written (both escaped): the key of the order.
     key: (String, String),
     /// The module id of the importer, for the chain.
     importer_id: String,
-    /// The target: a file as an error names it, else the import as written (escaped).
+    /// The target: a file as an error names it, else the import as written (escaped in both cases).
     target: String,
     why: String,
 }
@@ -740,10 +731,11 @@ impl ServerModulePlugin {
     /// gives the error of the hook, so that Rolldown never loads the target. `build_in_span` makes the error of the
     /// build from the record, with the chain.
     fn refuse_client(&self, importer: &str, specifier: &str, target: Option<String>, why: String) -> anyhow::Error {
-        let name = self.owners.name(Path::new(split_query(importer).0));
+        // Each name of a file in the message is escaped as the import is (review M6 of Task 2).
+        let name = shown(&self.owners.name(Path::new(split_query(importer).0)));
         let import = shown(specifier);
         let message = format!("{name} imports {import}: client code cannot be imported by server code ({why})");
-        let target = target.unwrap_or_else(|| import.clone());
+        let target = target.map_or_else(|| import.clone(), |target| shown(&target));
         self.seen().client_import(ClientImport { key: (name, import), importer_id: importer.to_string(), target, why });
         anyhow::anyhow!(message)
     }
@@ -752,7 +744,7 @@ impl ServerModulePlugin {
     /// of `react-dom` are no imports of server code (ruling 3a). A file that cannot be made canonical is not.
     fn is_react_dom_file(importer: &str) -> bool {
         let file = Path::new(split_query(importer).0).canonicalize().ok();
-        file.as_deref().and_then(npm_package_of_file) == Some("react-dom")
+        file.as_deref().and_then(npm_package_of_file).as_deref() == Some("react-dom")
     }
 
     /// The package of `importer`, a module id: the package that a virtual entry is for, or the package whose directory holds
@@ -1083,7 +1075,7 @@ impl Plugin for ServerModulePlugin {
         // Ruling 2: the real file, so an alias or an `imports` entry cannot hide a client module. A target that cannot be
         // made canonical is refused by the read rule below.
         if let Some(npm) = target.as_deref().and_then(npm_package_of_file)
-            && let Some(module) = CLIENT_MODULES.into_iter().find(|module| *module == npm)
+            && let Some(module) = CLIENT_MODULES.into_iter().find(|module| *module == npm.as_str())
             && !(module == "react-dom" && (is_react_dom_server_form(split_query(specifier).0) || Self::is_react_dom_file(importer)))
         {
             let shown_target = target.as_deref().map(|target| self.owners.name(target));
@@ -2059,8 +2051,7 @@ async fn build_in_span(
     let mut seen = std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
 
     // First (G4): the hook refused the import before its target loaded, and each other error may follow from it.
-    seen.client_imports.sort_by(|a, b| a.key.cmp(&b.key));
-    if let Some(row) = std::mem::take(&mut seen.client_imports).into_iter().next() {
+    if let Some(row) = seen.client_import.take() {
         if seen.client_imports_more > 0 {
             tracing::debug!(more = seen.client_imports_more, "the server build refused more imports of client code than it keeps");
         }
@@ -2476,7 +2467,16 @@ mod tests {
             ("/app/node_modules/@scope", None),
         ];
         for (path, npm) in rows {
-            assert_eq!(npm_package_of_file(Path::new(path)), npm, "{path}");
+            assert_eq!(npm_package_of_file(Path::new(path)).as_deref(), npm, "{path}");
+        }
+        // A part that is not UTF-8 above `node_modules` does not hide the package (fail closed).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"/app/\xff/node_modules/react-native/index.js"));
+            assert_eq!(npm_package_of_file(path).as_deref(), Some("react-native"));
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"/app/node_modules/\xff/index.js"));
+            assert_eq!(npm_package_of_file(path), None);
         }
         assert!(names_client_module("import type { V } from 'react-native'"));
         assert!(names_client_module("export { type V } from \"one/router\""));
