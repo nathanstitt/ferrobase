@@ -45,7 +45,7 @@ mod splice;
 mod submission;
 
 pub use refuse::refuse_line;
-pub use route::Route;
+pub use route::{Route, Routed};
 
 /// The longest TLS handshake of a mail connection (ruling 21).
 pub const MAIL_HANDSHAKE: Duration = Duration::from_secs(30);
@@ -249,8 +249,7 @@ impl Inner {
         };
         let accept = self.acceptor.accept(io);
         let Some(Ok(tls)) = bounded(&*self.timer, MAIL_HANDSHAKE, &mut cut, accept).await else { return };
-        let server_name = tls.get_ref().1.server_name().map(str::to_owned);
-        let Some(slug) = self.route.org_of(server_name.as_deref()) else {
+        let Some(Routed { slug, server_name }) = self.route.org_of(tls.get_ref().1.server_name()) else {
             return self.refuse(tls, &port.listener, &mut cut).await;
         };
         drop(early);
@@ -260,7 +259,7 @@ impl Inner {
             return self.refuse(tls, &port.listener, &mut cut).await;
         };
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-        let line = ferrobase_shard_protocol::preamble(&slug, &port.listener, peer, server_name.as_deref());
+        let line = ferrobase_shard_protocol::preamble(&slug, &port.listener, peer, Some(&server_name));
         let path = org.shard().listen.clone();
         let reach = async move {
             let mut shard = UnixStream::connect(&path).await?;

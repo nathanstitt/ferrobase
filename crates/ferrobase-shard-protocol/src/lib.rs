@@ -121,6 +121,27 @@ pub fn is_org_name(text: &str) -> bool {
     first && rest && bytes.len() <= MAX_ORG_NAME
 }
 
+/// The most bytes of a DNS name.
+pub const MAX_DNS_NAME: usize = 253;
+
+/// The most bytes of one label of a DNS name.
+pub const MAX_DNS_LABEL: usize = 63;
+
+/// True for a DNS name, the rule of the server name of a [`preamble`]: at most [`MAX_DNS_NAME`] bytes, labels of 1 to
+/// [`MAX_DNS_LABEL`] letters, digits and hyphens, with no hyphen first or last. A trailing dot is no DNS name here: the
+/// front gives the name with no trailing dot.
+#[must_use]
+pub fn is_dns_name(name: &str) -> bool {
+    name.len() <= MAX_DNS_NAME
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            (1..=MAX_DNS_LABEL).contains(&bytes.len())
+                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+                && bytes.first() != Some(&b'-')
+                && bytes.last() != Some(&b'-')
+        })
+}
+
 /// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
 /// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
 ///

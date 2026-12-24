@@ -409,8 +409,12 @@ async fn listen_connection(mut stream: tokio::net::UnixStream, shared: Arc<Share
         state.listen_conns.len() - 1
     };
     shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+    // The server name with the rule of the real shard: a name that it refuses closes with no byte here too.
+    let text = String::from_utf8_lossy(&line);
+    let name = text.trim_end_matches("\r\n").rsplit(' ').next().unwrap_or("");
+    let named_well = name == "-" || ferrobase_shard_protocol::is_dns_name(name);
     let mut buffer = vec![0_u8; 16 * 1024];
-    if stream.write_all(LISTEN_GREETING).await.is_ok() {
+    if named_well && stream.write_all(LISTEN_GREETING).await.is_ok() {
         loop {
             let count = match stream.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,

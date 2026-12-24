@@ -61,7 +61,7 @@ const TEN_MIB: usize = 10 * 1024 * 1024;
 
 /// A started shard and the fake that serves its sockets.
 pub(crate) struct Attached {
-    _handle: ShardHandle,
+    pub(crate) handle: ShardHandle,
     pub(crate) fake: FakeShard,
 }
 
@@ -138,7 +138,7 @@ impl World {
                 let fake = FakeShard::bind(&handle.config, &handle.http, &handle.listen, Arc::clone(&timer)).unwrap();
                 fake.state().open_gate = open_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
-                attached.push(Arc::new(Attached { _handle: handle.clone(), fake }));
+                attached.push(Arc::new(Attached { handle: handle.clone(), fake }));
                 counter.send_replace(attached.len());
             }));
         }

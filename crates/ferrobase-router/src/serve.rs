@@ -118,7 +118,14 @@ pub async fn stop(front: &Front, mail: Option<&MailFront>, shards: &Shards, plac
         }
     };
     let (drained, mail_drained) = tokio::join!(front.drain(STOP_DRAIN), mail_drain);
-    tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
+    let (mail_waited, mail_cut) = mail_drained.map_or((0, 0), |mail| (mail.waited, mail.cut));
+    tracing::info!(
+        waited = drained.waited,
+        cut = drained.cut,
+        mail_waited,
+        mail_cut,
+        "the requests in flight ended; the shards stop"
+    );
     let shards_end = timer.now_ms().saturating_add(ms(STOP_GRACE + KILL_AFTER));
     let shards_ended = tokio::select! {
         () = shards.stop_all(STOP_GRACE) => true,

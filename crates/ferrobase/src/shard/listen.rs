@@ -46,17 +46,11 @@ use tracing::Instrument as _;
 
 use super::{
     OrgApp, OrgName, Shard, Supervisor,
-    protocol::{MAX_PREAMBLE_BYTES, PREAMBLE_LIMIT_MS, PREAMBLE_WORD},
+    protocol::{MAX_PREAMBLE_BYTES, PREAMBLE_LIMIT_MS, PREAMBLE_WORD, is_dns_name},
 };
 
 /// The longest wait for the first line of a connection (ruling 19), on the timer of the shard.
 pub const PREAMBLE_LIMIT: Duration = Duration::from_millis(PREAMBLE_LIMIT_MS);
-
-/// The most bytes of a DNS name.
-const MAX_NAME: usize = 253;
-
-/// The most bytes of one label of a DNS name.
-const MAX_LABEL: usize = 63;
 
 /// Accepts on the listener socket `listener` of a shard that runs as the uid `own` with `supervisor` until the task
 /// ends, and serves each connection on a detached task of its own.
@@ -199,18 +193,6 @@ fn is_listener(full: &str) -> bool {
     full.split_once('.').is_some_and(|(package, name)| {
         ferrobase_data::PackageName::parse(package).is_ok() && ferrobase_packages::manifest::is_listener_name(name)
     })
-}
-
-/// True for a DNS name: at most 253 bytes, labels of 1 to 63 letters, digits and hyphens, with no hyphen first or last.
-fn is_dns_name(name: &str) -> bool {
-    name.len() <= MAX_NAME
-        && name.split('.').all(|label| {
-            let bytes = label.as_bytes();
-            (1..=MAX_LABEL).contains(&bytes.len())
-                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-                && bytes.first() != Some(&b'-')
-                && bytes.last() != Some(&b'-')
-        })
 }
 
 /// The stream of a listener connection of an org: it counts in `listenerConns` of the org until it drops, and each

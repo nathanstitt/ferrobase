@@ -27,22 +27,33 @@ impl Route {
         Route { base: settings.base_domain.clone(), mx: settings.mail.mx_hostname.clone(), hosts, domains }
     }
 
-    /// The slug of the org of the server name `server_name`: `<slug>.<base>` (one label that passes the org name rule
-    /// and is not reserved), a verified custom host name, or `mail.<domain>` of a verified mail domain. `None` for no
-    /// server name, the apex, `www`, `router.mail.mxHostname`, a reserved name and each other name. The lifecycle then
-    /// refuses an org that is not routable (suspended, hidden, archived, purging).
+    /// The org of the server name `server_name`: `<slug>.<base>` (one label that passes the org name rule and is not
+    /// reserved), a verified custom host name, or `mail.<domain>` of a verified mail domain. `None` for no server name,
+    /// the apex, `www`, `router.mail.mxHostname`, a reserved name and each other name. The lifecycle then refuses an org
+    /// that is not routable (suspended, hidden, archived, purging).
     #[must_use]
-    pub fn org_of(&self, server_name: Option<&str>) -> Option<String> {
+    pub fn org_of(&self, server_name: Option<&str>) -> Option<Routed> {
         let name = normal_host(server_name?)?;
         if self.mx.as_deref() == Some(name.as_str()) {
             return None;
         }
-        match route(&name, &self.base) {
+        let slug = match route(&name, &self.base) {
             HostRoute::Org(slug) => Some(slug),
             HostRoute::Foreign => {
                 self.hosts.slug_of(&name).or_else(|| self.domains.org_of(name.strip_prefix(MAIL_HOST_LABEL)?))
             }
             HostRoute::Apex | HostRoute::Www | HostRoute::Reserved => None,
-        }
+        }?;
+        Some(Routed { slug, server_name: name })
     }
+}
+
+/// The org of a mail connection and the server name for its preamble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routed {
+    /// The slug of the org.
+    pub slug: String,
+    /// The server name in the form that routed: lower case, with no trailing dot. The preamble carries this name, so
+    /// the shard reads the name that the router routed on (`ferrobase_shard_protocol::is_dns_name`).
+    pub server_name: String,
 }

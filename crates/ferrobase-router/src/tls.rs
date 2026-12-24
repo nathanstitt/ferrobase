@@ -312,8 +312,10 @@ impl RouterTls {
 
     /// The server config of the mail ports (plan 9-3, ruling 18): no ALPN and no validation certificate. ACME mode:
     /// `ferrobase_tls::mail::mail_server_config` over the resolver of the service, with `default_name` for a hello with
-    /// no server name; an unknown name has no certificate. Files mode: [`FrontResolver`] (a hello with no server name
-    /// gets the certificate of `<base>`).
+    /// no server name; an unknown name has no certificate. Files mode: [`FrontResolver`]. There a hello with no server
+    /// name gets the certificate of `<base>`, not one of `default_name` (ruling 18 names `mxHostname`): the files mode
+    /// has one chain, chosen by the operator. The difference does not open a path: the front refuses each connection
+    /// with no server name after the handshake.
     ///
     /// # Errors
     /// The provider refuses the protocol versions.

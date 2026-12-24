@@ -23,7 +23,7 @@ use std::{
 use ferrobase_router::{
     dns::FakeDns,
     hostnames::{HostTable, Hostnames},
-    mail::{MailFront, refuse_line},
+    mail::{MailFront, Route, refuse_line},
     mail_domains::{DomainTable, MailDomains},
     settings::{MailPort, RouterSettings},
     store::{NameCheck, NameState, OrgChange, OrgStatus},
@@ -31,7 +31,7 @@ use ferrobase_router::{
     tls::RouterTls,
     tls_store::RouterCertStore,
 };
-use ferrobase_shard_protocol::preamble;
+use ferrobase_shard_protocol::{is_dns_name, preamble};
 use ferrobase_sync::test_support::TestClock;
 use ferrobase_tls::{
     acme_http::Roots,
@@ -94,6 +94,7 @@ fn mail_lines(extra: &str) -> String {
 /// The mail front of a test over `World`, on loopback ports, with its own clock.
 struct Mail {
     world: World,
+    settings: Arc<RouterSettings>,
     clock: TestClock,
     front: MailFront,
     ports: Vec<(MailPort, SocketAddr)>,
@@ -144,7 +145,7 @@ impl Mail {
             tasks.push(ferrobase_spawn::spawn(async move { serving.serve(served, tcp).await }));
             ports.push((entry, address));
         }
-        Mail { world, clock, front, ports, tasks, _tls: tls, _files: files, _acme: acme }
+        Mail { world, settings, clock, front, ports, tasks, _tls: tls, _files: files, _acme: acme }
     }
 
     /// The port entry of the listener `listener`.
@@ -269,6 +270,15 @@ async fn m1_implicit_routes_by_sni() {
         assert_eq!(conns[index].preamble, preamble("a", listener, client, Some(A)), "{listener}");
         assert_eq!(conns[index].bytes, b"a1 NOOP\r\n", "{listener}");
     }
+    // A client may send the server name with a trailing dot (rustls trims it, so the route shows the case). The
+    // preamble carries the name that routed, which the real shard takes; the raw name it refuses.
+    let route = Route::new(&mail.settings, HostTable::default(), DomainTable::default());
+    for raw in ["a.example.test.", "A.Example.Test."] {
+        let routed = route.org_of(Some(raw)).unwrap_or_else(|| panic!("{raw} routes"));
+        assert_eq!((routed.slug.as_str(), routed.server_name.as_str()), ("a", A), "{raw}");
+        assert!(is_dns_name(&routed.server_name), "{raw}: the shard takes the name of the preamble");
+    }
+    assert!(!is_dns_name("a.example.test."), "the shard refuses a trailing dot");
 }
 
 /// The front in ACME mode over stored certificates (no order): org `a` with the verified custom name `shop.example`,
@@ -379,7 +389,7 @@ async fn m1b_custom_name_and_mail_host() {
 }
 
 /// M2 (rulings 18 and 20, checklist 12 and 35): no server name, the apex, `www`, `mxHostname`, a reserved slug, an
-/// archived slug, an unknown slug, a suspended org and a hidden org: the handshake ends (the wildcard of the files) and
+/// `archived-` slug, an unknown slug, a suspended org, a hidden org, an archived org and a purging org: the handshake ends (the wildcard of the files) and
 /// each gets the same bytes, the IMAP line on `imaps` and the SMTP line on `submissions` and `submission`. A foreign
 /// name with no certificate fails the handshake. The twin `a.<base>` reaches the shard; no other connection does.
 #[tokio::test]
@@ -395,6 +405,10 @@ async fn m2_no_org_names_refuse() {
     mail.world.store.set_status("s", OrgStatus::Suspended).await.unwrap();
     mail.world.ready("h", 3).await;
     mail.world.store.change_org("h", OrgChange::Hidden(true), "hidden", NOW_MS, None).await.unwrap();
+    mail.world.ready("arc", 4).await;
+    mail.world.store.set_status("arc", OrgStatus::Archived).await.unwrap();
+    mail.world.ready("pur", 5).await;
+    mail.world.store.set_status("pur", OrgStatus::Purging).await.unwrap();
     let names = [
         None,
         Some(BASE),
@@ -405,6 +419,8 @@ async fn m2_no_org_names_refuse() {
         Some("zz.example.test"),
         Some("s.example.test"),
         Some("h.example.test"),
+        Some("arc.example.test"),
+        Some("pur.example.test"),
     ];
     // From here, the lines of the refused connections only (the setup above names the orgs).
     let capture = ferrobase_testlog::Capturing::start();
@@ -427,8 +443,8 @@ async fn m2_no_org_names_refuse() {
         .into_iter()
         .filter(|event| {
             let text = format!("{} {:?}", event.message, event.fields);
-            event.fields.values().any(|value| value == "s" || value == "h")
-                || ["s.example.test", "h.example.test"].iter().any(|name| text.contains(name))
+            event.fields.values().any(|value| ["s", "h", "arc", "pur"].contains(&value.as_str()))
+                || ["s.example.test", "h.example.test", "arc.example.test", "pur.example.test"].iter().any(|name| text.contains(name))
         })
         .map(|event| event.message)
         .collect();
@@ -730,4 +746,28 @@ async fn m7c_stop_drains_then_closes() {
     assert_eq!((drained.waited, drained.cut), (1, 0), "the connection ended in the drain");
     let drained = guarded(mail.front.drain(DRAIN)).await;
     assert_eq!((drained.waited, drained.cut), (0, 0), "no connection: the drain ends at once");
+}
+
+/// M8 (ruling 20, checklist 35): the listener socket of the shard cannot be reached: the client gets the one refusal
+/// line, and the front writes one warn line that names no org. The twin, before the socket goes, reaches the shard.
+#[tokio::test]
+async fn m8_an_unreachable_listener_socket_refuses() {
+    let mail = Mail::files("").await;
+    mail.world.ready("a", 1).await;
+    let (mut twin, _) = mail.implicit("mail.imaps", Some(A)).await.expect("a handshake");
+    assert_eq!(read_n(&mut twin, LISTEN_GREETING.len()).await, LISTEN_GREETING, "the twin reaches the shard");
+    let shard = mail.world.shard(0).await;
+    std::fs::remove_file(&shard.handle.listen).unwrap();
+    let capture = ferrobase_testlog::Capturing::start();
+    let (mut stream, _) = mail.implicit("mail.imaps", Some(A)).await.expect("a handshake");
+    assert_eq!(read_n(&mut stream, IMAP_REFUSAL.len()).await, IMAP_REFUSAL);
+    assert_eq!(rest(&mut stream).await, b"", "only the one line");
+    let warned: Vec<_> = capture.all().into_iter().filter(|event| event.level == tracing::Level::WARN).collect();
+    let messages: BTreeSet<&str> = warned.iter().map(|event| event.message.as_str()).collect();
+    assert_eq!(messages, BTreeSet::from(["the mail front cannot reach the listener socket of a shard"]));
+    for event in &warned {
+        let text = format!("{} {:?} {:?}", event.message, event.fields, event.spans);
+        assert!(!text.contains(A) && !event.fields.values().any(|value| value == "a"), "the line names no org: {text}");
+    }
+    assert_eq!(shard.fake.listen_connections().len(), 1, "only the twin reached the shard");
 }
