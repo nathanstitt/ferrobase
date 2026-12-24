@@ -201,7 +201,7 @@ fn a_stream_of_answers_does_not_keep_a_waiting_call_from_its_start() {
 }
 
 /// The import of the bundles of the transaction tests.
-const TX_PRELUDE: &str = "import { jobs, db, kv } from 'ferrobase:server'\n";
+const TX_PRELUDE: &str = "import { hooks, jobs, db, kv } from 'ferrobase:server'\n";
 
 /// A pool on a held timer with a database on the same timer, for the transaction tests (G107).
 struct TxServer {
@@ -318,6 +318,79 @@ fn a_writer_hold_ends_at_the_transaction_limit() {
     assert_eq!(marks_of(pool), ["mark:a", "mark:t"]);
 }
 
+/// The code of the test of two holds of one call. Job `c` waits for two answers (`wc`, `wc2`); the turn of each holds
+/// the thread at a gate (`c1`, `c2`). Job `tx2` runs two transactions back to back: the first creates a note and stays
+/// open at the gate `w1`, and its commit waits in the `beforeCommit` hook at the gate `hk`; the second stays open at the
+/// gate `w2`. Job `a` marks its start.
+fn two_holds_code() -> String {
+    let (id, owner) = (ferrobase_data::test_id("h1"), ferrobase_data::test_id("alice"));
+    format!(
+        "hooks.beforeCommit('notes/notes', async () => {{ await __test.wait('hk') }})
+jobs.define('c', async () => {{
+    const first = __test.wait('wc').then(() => __test.block('c1'))
+    const second = __test.wait('wc2').then(() => __test.block('c2'))
+    await Promise.all([first, second])
+    return 1
+}})
+jobs.define('tx2', async () => {{
+    await db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ id: '{id}', owner: '{owner}', private: false, title: 'h' }}); await __test.wait('w1') }})
+    await db.transaction(async () => {{ await kv.get('n'); await __test.wait('w2') }})
+    return 1
+}})
+jobs.define('a', () => {{ __test.mark('a'); return 1 }})
+"
+    )
+}
+
+/// Fix round 1 (G107, ruling R16). Job C runs; job T holds its first transaction open; job A waits, held back by T's
+/// hold. T's commit waits in its `beforeCommit` hook, so the thread parks with T's first hold still set. Then C's turns
+/// hold the thread from before the end of that hold to after T began its second transaction: the thread runs no start
+/// while T has no hold. So T's second hold is the first thing that the thread sees. It is a new hold of the same call:
+/// one start comes first, and A starts during T's second transaction. A hold known only by its call would read the
+/// second hold as the first one, and A would wait for the end of T's whole chain.
+#[test]
+fn a_call_starts_between_two_transactions_of_one_call() {
+    let runtime = tokio_runtime();
+    let server = TxServer::start(&two_holds_code(), hold_settings(), HOUR);
+    let pool = &server.pool;
+    let gates: Vec<_> = ["c1", "c2"].iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
+    pool.gate_hooks_for_tests("hk");
+    let c = spawn_job(&runtime, pool, "c", HOUR);
+    pool.wait_for_requests_for_tests("wait:wc2", 1);
+    let t = spawn_job(&runtime, pool, "tx2", HOUR);
+    pool.wait_for_requests_for_tests("wait:w1", 1);
+    let a = spawn_job(&runtime, pool, "a", HOUR);
+    wait_for_shared(pool, |counts| counts.begun_calls == 3);
+    pool.open_for_tests("w1");
+    // T's commit waits in its hook: its first hold is still set, and the thread parks with A held back.
+    pool.wait_for_requests_for_tests("wait:hk", 1);
+    pool.wait_for_shared_parked_for_tests(0);
+    let before = pool.shared_loads_for_tests(0);
+    pool.open_for_tests("wc");
+    seen(pool, "block:c1");
+    // The commit ends T's first hold; its answer comes, then the answer `wc2`.
+    pool.open_for_tests("hk");
+    pool.wait_for_shared_pending_for_tests(0, |pending| pending >= 2);
+    pool.open_for_tests("wc2");
+    pool.wait_for_shared_pending_for_tests(0, |pending| pending >= 3);
+    gates[0].send(()).unwrap();
+    // The drain took the answer of the commit (T began its second transaction) and holds the thread in C's turn.
+    seen(pool, "block:c2");
+    wait_for_shared(pool, |counts| counts.begun_transactions == 2);
+    gates[1].send(()).unwrap();
+    assert_eq!(job_result(&c, "C"), Ok("1".to_string()));
+    pool.wait_for_requests_for_tests("wait:w2", 1);
+    pool.wait_for_shared_parked_for_tests(0);
+    assert_eq!(
+        pool.shared_loads_for_tests(0),
+        before.map(|loads| loads + 1),
+        "A starts (its load) between T's two transactions, while T holds the second one"
+    );
+    pool.open_for_tests("w2");
+    assert_eq!(job_result(&a, "A"), Ok("1".to_string()));
+    assert_eq!(job_result(&t, "T"), Ok("1".to_string()));
+}
+
 /// The transactions of the forced-queue test.
 const TX_CALLS: usize = 20;
 
@@ -367,6 +440,11 @@ fn twenty_transactions_behind_gated_loads_get_no_refusal() {
             wait_for_shared(pool, move |counts| counts.begun_calls == all);
         }
         server.timer.advance(LOAD_STEP);
+        // A transaction that the writer holds a moment after this check goes at the next gate (or at the drop below).
+        // The green result does not depend on when this check sees it: each limit starts after a move of the clock,
+        // and the hold is set before the next start, so a transaction sees at most one load. The red at main (the red of
+        // record) does depend on it: the first transactions see two loads or more only when they begin at a gate before
+        // the next loads start.
         if held.try_recv().is_ok() {
             release.send(()).unwrap();
             begun += 1;

@@ -902,20 +902,20 @@ pub(crate) enum Next {
 /// chain of transactions cannot hold the starts back for ever.
 #[derive(Debug, Default)]
 struct HoldGate {
-    /// The hold that held the starts back last.
+    /// The serial of the hold that held the starts back last (`Control::writer_hold`): two holds of one call are two
+    /// holds.
     honored: Option<u64>,
     /// True when a call started since `honored` began to hold the starts back.
     started: bool,
 }
 
 impl HoldGate {
-    /// True when the first waiting call may start, with `hold` the call that holds the writer now (`None`: no call).
+    /// True when the first waiting call may start, with `hold` the serial of the hold of the writer now (`None`: no
+    /// hold). It only decides: a start counts when it happens (`note_start`), so a call that finds no room does not use
+    /// up the one start between two holds.
     fn pick(&mut self, hold: Option<u64>) -> bool {
         match hold {
-            None => {
-                self.started = true;
-                true
-            }
+            None => true,
             Some(hold) if self.honored == Some(hold) => false,
             // A new hold holds at once when a call started since the last one (or there was none).
             Some(hold) if self.honored.is_none() || self.started => {
@@ -924,11 +924,13 @@ impl HoldGate {
                 false
             }
             // An earlier hold ended and no call started since: one call starts first.
-            Some(_) => {
-                self.started = true;
-                true
-            }
+            Some(_) => true,
         }
+    }
+
+    /// Notes that a waiting call started.
+    fn note_start(&mut self) {
+        self.started = true;
     }
 }
 
@@ -1143,6 +1145,8 @@ impl Engine {
         let Some(begun) = self.waiting.remove(index) else {
             return Next::Idle;
         };
+        // The call leaves the queue now (it starts, or ends at its start): this is the start between two holds.
+        self.hold_gate.note_start();
         let trace = begun.trace.clone();
         let flow = match self.start.kind {
             RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
@@ -1868,17 +1872,34 @@ mod hold_gate_tests {
     use super::HoldGate;
 
     /// Review Focus 8 (G107, ruling R16): a hold holds the starts back; two holds one after the other let one call start
-    /// between them; a hold after a start holds at once.
+    /// between them; a hold after a start holds at once. The holds are serials (`Control::writer_hold`).
     #[test]
     fn one_call_starts_between_two_holds() {
         let mut gate = HoldGate::default();
         assert!(gate.pick(None), "no hold: a call starts");
+        gate.note_start();
         assert!(!gate.pick(Some(1)), "the first hold holds the starts back");
         assert!(!gate.pick(Some(1)));
         assert!(gate.pick(Some(2)), "a new hold right after the first: one call starts first");
+        gate.note_start();
         assert!(!gate.pick(Some(2)), "then the new hold holds the starts back");
         assert!(gate.pick(None));
+        gate.note_start();
         assert!(!gate.pick(Some(3)), "a call started since the last hold: the new hold holds at once");
+    }
+
+    /// Fix round 1: the gate only decides; a start counts when it happens (`note_start`). A pick that found no room for
+    /// the call does not use up the one start between two holds.
+    #[test]
+    fn a_start_with_no_room_does_not_use_up_the_start_between_two_holds() {
+        let mut gate = HoldGate::default();
+        assert!(!gate.pick(Some(1)), "the first hold holds the starts back");
+        assert!(gate.pick(Some(2)), "a new hold: one call may start");
+        assert!(gate.pick(Some(2)), "it found no room and did not start: it still may");
+        gate.note_start();
+        assert!(!gate.pick(Some(2)), "it started: the hold holds the starts back");
+        assert!(gate.pick(None), "no hold: a call may start");
+        assert!(gate.pick(Some(3)), "no call started since the last hold (no room): one call may start first");
     }
 }
 

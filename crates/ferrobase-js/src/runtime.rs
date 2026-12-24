@@ -6,7 +6,7 @@
 //! reach it only through its mailbox, and never wait for it without a bound. Also here: the runtime of `evaluate_pure`
 //! (`limited_runtime`).
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -428,10 +428,13 @@ struct ControlState {
     /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
     /// drops what is left (`drop_permits`).
     taken: HashMap<(u64, u64), Taken>,
-    /// The calls of this shared thread that hold an open transaction (the writer), as the pool task set them: while one
-    /// of them is a started call of the thread, the thread starts no new call (G107). A set, because a writer scope can
-    /// outlive its transaction for a short time (fact 10g).
-    writer_holds: BTreeSet<u64>,
+    /// The calls of this shared thread that hold an open transaction (the writer), as the pool task set them, each with
+    /// the serial of its hold: while one of them is a started call of the thread, the thread starts no new call (G107).
+    /// More than one, because a writer scope can outlive its transaction for a short time (fact 10g). The serial tells
+    /// two holds of one call apart (transactions back to back), so that one start comes between them (ruling R16).
+    writer_holds: BTreeMap<u64, u64>,
+    /// The serial of the last hold of the writer.
+    hold_serial: u64,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -608,20 +611,23 @@ impl Control {
         state.drop_permits(call);
     }
 
-    /// Notes that the call `call` holds the writer (G107).
+    /// Notes that the call `call` holds the writer (G107), with a new serial.
     fn hold_writer(&self, call: u64) {
-        self.state().writer_holds.insert(call);
+        let mut state = self.state();
+        state.hold_serial = state.hold_serial.wrapping_add(1);
+        let serial = state.hold_serial;
+        state.writer_holds.insert(call, serial);
     }
 
     /// Ends the hold of the writer of the call `call`; true when the call held it.
     fn release_writer(&self, call: u64) -> bool {
-        self.state().writer_holds.remove(&call)
+        self.state().writer_holds.remove(&call).is_some()
     }
 
-    /// The smallest call that holds the writer and for which `started` is true (a started call of the thread). The hold
-    /// of any other call is ignored.
+    /// The serial of the hold of the smallest call that holds the writer and for which `started` is true (a started call
+    /// of the thread). The hold of any other call is ignored.
     pub(crate) fn writer_hold(&self, started: impl Fn(u64) -> bool) -> Option<u64> {
-        self.state().writer_holds.iter().copied().find(|call| started(*call))
+        self.state().writer_holds.iter().find(|(call, _)| started(**call)).map(|(_, serial)| *serial)
     }
 
     /// Drops the channel of each call.
@@ -2303,6 +2309,25 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
         })));
     }
     Ok((runtime, deadline, interrupted))
+}
+
+#[cfg(test)]
+mod writer_hold_tests {
+    use super::{Control, EngineCounts};
+
+    /// G107, ruling R16: two holds of one call back to back (two transactions) are two holds, so that the thread lets one
+    /// call start between them; the hold of a call that is not started is ignored.
+    #[test]
+    fn two_holds_of_one_call_have_two_serials() {
+        let control = Control::new(0, EngineCounts::new());
+        control.hold_writer(7);
+        let first = control.writer_hold(|call| call == 7);
+        assert!(control.release_writer(7));
+        control.hold_writer(7);
+        let second = control.writer_hold(|call| call == 7);
+        assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
+        assert_eq!(control.writer_hold(|call| call != 7), None, "the hold of a call that is not started is ignored");
+    }
 }
 
 #[cfg(test)]
