@@ -1707,7 +1707,7 @@ An operation runs these steps. Each step writes one `operation_step` log line, a
 
 The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `interrupted`. A failure before the commit changes nothing: the old set serves. A failure after the commit (for example, the publish) is `done_with_errors`: the new set serves, and the error tells what to do. When the swap itself fails (`swap_failed`), the change is in the database and the old set still serves: restart `serve`. The actor is `cli:<uid>` for an operation through a server (the user id of the caller), `cli` for an operation with no server, `start` for a start and `sighup` for a `SIGHUP`.
 
-- **The memory check.** Before step 4, the server compares the need of the new pool with the free memory. The need is the write runtimes and the shared call places of the new settings, as one idle pool. The free memory is `MemAvailable` of `/proc/meminfo`, or less when a cgroup v2 limit applies. On a system that has no such file (macOS) the check writes `memory_check_skipped`. The old pool lives until it drains, so two pools exist at one time.
+- **The memory check.** Before step 4, the server compares the need of the new pool with the free memory. The need is the write runtimes and the shared call places of the new settings, as one idle pool: the memory of each write runtime, and on each shared thread one call place for each runtime that the thread keeps (`--shared-idle-runtimes`, at least 1, at most the places of a thread). The free memory is `MemAvailable` of `/proc/meminfo`, or less when a cgroup v2 limit applies. On a system that has no such file (macOS) the check writes `memory_check_skipped`. The old pool lives until it drains, so two pools exist at one time.
 - **One operation at a time.** An operation takes the one-run lock that a seed run and a `SIGHUP` reload also take. A second call gets `operation_running`. A `SIGHUP` waits for a running operation.
 - **The hold.** Client writes wait while the writer holds the backup copy and the migrations. A large database makes clients wait for the copy: read the row counts of the plan first. A write that a client sent before the swap and that the writer takes after it gets `server_busy`, and the client sends it again.
 - **A stop** during an operation cancels steps 1 to 4, waits for step 5, and cuts the drain. The row ends `failed` (`stopped`) before step 5. A stop that cuts the drain ends `done`.
@@ -3153,7 +3153,7 @@ In a client file and in a server file (seed and data steps too) of package B:
 - A plain import of an optional peer is `package_import_optional`, also when the peer is not installed. The build never takes a package of `node_modules` with that npm name (for example, a dev dependency).
 - A client import of an entry whose code imports `ferrobase:server` is `server_code_imported`, as for each client file.
 - **Server: pure modules only.** A server file can import an entry of a peer only when the imports of that entry, at any depth, never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The message names the files from the entry to the module that imports `ferrobase:server`. The build checks each import of a server file, not the map. So a wildcard can cover client-only files, and only a server import of one of them fails. Thus code of A never runs with the instance of A for a call of B. A server export of A runs with the rights of its caller: it gets only what the caller gives, for example the caller's `ctx`.
-- **One instance of a pure module.** The server code of all packages is one build. A pure module that two packages import is one module of that build, so A and B read the same module-level values. Each package gets its own instance of `ferrobase:server` only; a pure module has no such instance. The packages load in dependency order, so A loads before B. Thus, when B adds an entry to a list of A at its load, A must read the list in a call, not at its own load. Each runtime (the write runtimes, the shared threads, the server sessions) loads each package again. So a module-level value is one value in each runtime, not one value for the server. Use it for entries that each load adds, not for state that a call changes.
+- **One instance of a pure module.** The server code of all packages is one build. A pure module that two packages import is one module of that build, so A and B read the same module-level values. Each package gets its own instance of `ferrobase:server` only; a pure module has no such instance. The packages load in dependency order, so A loads before B. Thus, when B adds an entry to a list of A at its load, A must read the list in a call, not at its own load. Each runtime (the write runtimes, the shared threads, the server sessions) loads each package again. So a module-level value is one value in each runtime, not one value for the server. Use it for entries that each load adds, not for state that a call changes. One runtime holds all packages, and a shared thread gives a kept runtime to the next call of any package and any user, so a value that a call of B writes can be there in a later call of A (see "A kept runtime" in "Server code").
 - The shell (the files of the app outside `packages/`) keeps its plain imports as before: no map judges them. The one exception is a package that `ferrobase.optionalPackages` names: the shell imports it only with `?optional`. A plain import of it is `package_import_optional`, also when the package is installed.
 
 ### The optional import
@@ -5733,7 +5733,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
 | Most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
-| Idle runtimes kept on a shared thread | 2 | `--shared-idle-runtimes` |
+| Idle runtimes kept on a shared thread (see "A kept runtime") | 2 for each shared thread | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | 2 for each shared thread, at most half of the places of the shared threads, at least 1 | `--after-hook-concurrency` |
 | Load of the bundle in one runtime: the CPU time of the runtime thread from the start of the entry module of the first package. A load also ends at a wall backstop of two times the limit, from the same point | 5 s | `--runtime-load-limit-ms` |
@@ -5742,8 +5742,8 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
 | Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
-| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
-| One `db.transaction`. The limit also stops a statement that runs | 1 s | `--transaction-limit-ms` |
+| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call). Where the limit starts is below the table | 10 s | `--call-limit-ms` |
+| One `db.transaction`. The limit counts from the begin on the writer, and it also stops a statement that runs. While a call of a shared thread holds a transaction, its thread starts no new call (at most for this limit), so the answers of the transaction do not wait for the loads of other calls | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot | 10 min | `--read-hold-max-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
@@ -5765,6 +5765,14 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
 `--always-reuse-runtimes` is a flag of `ferrobase dev` and `ferrobase test-server` only: `serve` has no such flag, and no key sets it. With it, each shared thread keeps each runtime of a call that ended clean and gives it to the next call, so a fault that depends on module state shows at once. The seed pool of `dev --seed` keeps its runtimes too.
+
+**When the limit of a call starts, and which call starts first.** These rules apply to each call on a shared thread:
+
+- The limit of an `after` run and of one run of a job (`--call-limit-ms`) counts from its start on its thread. A wait in the queue of the thread does not use its time. The run also ends with `timeout` when it waits for its start longer than the limit, from the time that it got its place.
+- The limit of a route call, a `stream` route call, a function call (`rpc.define`), a registry call and a listener call counts from the time that it got its place, and the wait in the queue of the thread is in that limit. A client waits for these answers only for the limit and 5 s more, so the server must not work longer.
+- A call whose limit is past when its turn to start comes never starts. It runs no JS, it loads no runtime, and it ends with `timeout`.
+- On a shared thread, a waiting route call, `stream` route call, function call, registry call or listener call starts before each waiting `after` run and job. The route cap (`--route-calls`) bounds these calls, so they cannot take all the places.
+- While a call holds a transaction (`db.transaction`, on the writer), its thread starts no new call. This lasts until the commit, the rollback or the end of the call, at most `--transaction-limit-ms`. After a hold ends, one waiting call starts before the next hold, so a chain of transactions cannot stop the starts for ever. The hold does not pause the transaction limit: the limit still counts from the begin.
 
 A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
 
@@ -5908,7 +5916,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 | `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
 | `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
 
-A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. With no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. The default of `--shared-idle-runtimes` is 2 for each app, with or without the `listen` grant.
+A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. With no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. The default of `--shared-idle-runtimes` is 2 for each shared thread, with or without the `listen` grant. A listener call follows the rules of "A kept runtime": `state` is the only state of a connection, and module state is a cache only.
 
 **A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends, at most `listeners.callLimitMs` later. A restart of `ferrobase dev` is a swap, and it waits at most 15 s for the calls that run. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
 
@@ -6057,14 +6065,14 @@ export async function longTitles(user: User): Promise<number> {
 
 ### Where code runs
 
-There are two kinds of runtime. A guard and a `before` or `beforeCommit` hook of a client write run on a write runtime: it serves one write at a time, and it keeps its module state. An `after` hook and a job run on a shared thread: each call gets its own runtime, and many calls take turns on the thread. Code must give the same result on both kinds, with its module state empty.
+There are two kinds of runtime. A guard and a `before` or `beforeCommit` hook of a client write run on a write runtime: it serves one write at a time, and it keeps its module state. An `after` hook, a job, a route, a function, a registry function and a listener call run on a shared thread: each call has a runtime of its own while it runs, and many calls take turns on the thread. That runtime is a new runtime, or a kept runtime of an earlier call (see "A kept runtime"). Code must give the same result on both kinds, with its module state empty or with the module state of an earlier call.
 
 What an app author can see differently on the two kinds:
 
 | Subject | In a guard or a hook (write runtime) | In an `after` hook, a job (a call runtime on a shared thread) |
 |---|---|---|
 | Module state | Lasts between the calls of the runtime (a cache) | A cache that can be empty at any call: an idle runtime that a call gets keeps the state of an earlier call (`--shared-idle-runtimes`, 2 by default) |
-| Cost of a call | No load | An idle runtime when one is free, else a new runtime and one load of the bundle |
+| Cost of a call | No load | An idle runtime when the thread keeps one of the memory of the call, else a new runtime and one load of the bundle |
 | A loop of other code | Never holds this call | Holds this call up to the turn limit |
 | The memory limit | 128 MiB for the runtime; the limit of other code never ends this call | 16 MiB for this call; the limit of other code never ends this call |
 | JS with no `await` | Up to the hook limits (100 ms) | Up to the turn limit (1 s), inside the call limit (10 s) |
@@ -6072,6 +6080,21 @@ What an app author can see differently on the two kinds:
 | The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
 | `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
 | `fetch`, timers (3b) | Throw `unavailable_here` | Work outside a transaction. A timer that still waits at the end of the call is cancelled with no log event; a `fetch` still in flight ends the call as `Floating` (`floating_promise`) |
+
+### A kept runtime
+
+**This is a change of the contract of server code.** Before this version, each call on a shared thread started with a new runtime by default (`--shared-idle-runtimes` was 0), so module state was always empty at the start of a call. Now each shared thread keeps 2 idle runtimes by default, and many calls get a runtime that an earlier call used. Code that reads module state as if it were empty at each call can now give a different result. Test it with `--always-reuse-runtimes` (see "Limits and their flags").
+
+The contract of a kept runtime:
+
+- Module state and globals are a cache only. A call can find them empty, or with the values of an earlier call. Code must give the same result in the two cases.
+- Module state must never hold a secret or the data of a user. A kept runtime serves the next call of any package and any user, so that call can read the value.
+- One runtime holds all packages: each runtime loads the whole bundle. A shared thread gives a kept runtime to a call of any package and of any user.
+- A call gets only a kept runtime of its own memory size. A call of a route with a raised `routeMemoryMb` never gets a kept runtime of a normal call, and a normal call never gets a kept runtime of a raised route.
+- A runtime is not kept after a call that threw, timed out, ran out of memory, could never end (`never_ends`) or left a floating promise. It is not kept when a job of its job queue failed or is still pending, or when it uses more than half of its memory limit at the end of the call. It is also not kept when the thread already keeps `--shared-idle-runtimes` runtimes.
+- A shared thread drops a kept runtime when a call needs its place, when the thread ends, and at a reload. At a reload, the old thread drops its kept runtimes when its last call ends, not at once.
+- A kept runtime holds its place. The memory need counts it: the memory check of a package operation, the need of an org in a shard (`serverCode.sharedIdleRuntimes`), and the count of an org in the router.
+- A write runtime is always kept between its calls. The server makes it again after a call that timed out, ran out of memory, could never end (`never_ends`) or left a floating promise. It does not make it again after a call that threw.
 
 ### The writer and the disk
 
