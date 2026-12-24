@@ -249,8 +249,8 @@ pub enum RecordRequest {
     },
 }
 
-/// What `/_test/settled` answers (ruling 18 of g88): the counts of the after runner since the start of the server. A
-/// test that expects no failed hook asserts that both are 0.
+/// What `/_test/settled` answers (ruling 18 of g88): the counts of the after runner since the start of the server or
+/// the last reset (each instance has its own after runner). A test that expects no failed hook asserts that both are 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settled {
     /// The `after` runs that ended `failed` (`after_hook_failed`).

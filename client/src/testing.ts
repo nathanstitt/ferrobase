@@ -83,7 +83,7 @@ export interface TestServer {
     readonly hooks: {
         /**
          * Resolves when no `after` run is running or due. A run that waits for a later retry does not hold it. The counts are
-         * of the server's start: `afterFailed`, the runs that failed at their last attempt, and `afterAttemptsFailed`, all the
+         * since the start or the last reset: `afterFailed`, the runs that failed at their last attempt, and `afterAttemptsFailed`, all the
          * failed attempts (the last attempts included).
          */
         settled(): Promise<HooksSettled>
@@ -502,7 +502,7 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
     }
 }
 
-/** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the server's start. */
+/** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the start or the last reset. */
 export interface HooksSettled {
     afterFailed: number
     afterAttemptsFailed: number
