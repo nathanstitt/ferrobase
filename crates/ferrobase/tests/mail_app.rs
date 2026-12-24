@@ -188,7 +188,7 @@ async fn the_rate() {
     scene.clock.advance(Duration::from_millis(60_000));
     assert!(send(&scene, given("ann@b.example", "Hi")).await.is_ok(), "a new window starts");
 
-    // The twin: a bad address uses one of the two sends of the window.
+    // The twin: a bad address uses its slots of the window.
     let scene = self::scene(&settings);
     assert_eq!(refusal_code(send(&scene, given("not an address", "Hi")).await), "invalid_email");
     assert!(send(&scene, given("ann@b.example", "Hi")).await.is_ok());
@@ -429,7 +429,7 @@ async fn a_bad_address_is_invalid_email() {
             let as_reply = AppMailRequest { reply_to: Some(recipient(bad)), ..given("ann@b.example", "Hi") };
             for (field, request) in [("to", given(bad, "Hi")), ("cc", as_cc), ("bcc", as_bcc), ("replyTo", as_reply)] {
                 let message = refused_with(send(&scene, request).await, "invalid_email");
-                assert!(message.contains(field) && !message.contains('@'), "{field} {bad:?}: {message}");
+                assert_eq!(message, format!("an address of {field} is not one bare address"), "{bad:?}");
             }
         }
         assert!(send(&scene, given("ann@b.example", "Hi")).await.is_ok(), "the twin goes");

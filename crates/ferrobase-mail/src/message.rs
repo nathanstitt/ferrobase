@@ -18,8 +18,15 @@ const MAX_SUBJECT_BYTES: usize = 512;
 const MAX_PART_BYTES: usize = 1024 * 1024;
 
 // `new_from_ascii_str` panics on a bad name: in a `const` the check runs at compile time, so no send can panic.
-const AUTO_SUBMITTED: HeaderName = HeaderName::new_from_ascii_str("Auto-Submitted");
-const ORIGIN: HeaderName = HeaderName::new_from_ascii_str("X-Ferrobase-Origin");
+/// The name of the header that marks a mail of server code as sent by a program (RFC 3834).
+pub const AUTO_SUBMITTED_HEADER: &str = "Auto-Submitted";
+/// The value of `Auto-Submitted` on each mail of server code.
+pub const AUTO_SUBMITTED_VALUE: &str = "auto-generated";
+/// The name of the header that names the sender of a mail of server code: `app` or `package/<name>`.
+pub const ORIGIN_HEADER: &str = "X-Ferrobase-Origin";
+
+const AUTO_SUBMITTED: HeaderName = HeaderName::new_from_ascii_str(AUTO_SUBMITTED_HEADER);
+const ORIGIN: HeaderName = HeaderName::new_from_ascii_str(ORIGIN_HEADER);
 
 /// Why a message was not built. The text holds no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -401,8 +408,9 @@ pub fn build(sender: &Sender, mail: &OutgoingMail, id: [u8; 16]) -> Result<lettr
         builder = builder.reply_to(mailbox);
     }
     if let Some(value) = origin {
-        builder =
-            builder.raw_header(HeaderValue::new(AUTO_SUBMITTED, "auto-generated".to_owned())).raw_header(HeaderValue::new(ORIGIN, value));
+        builder = builder
+            .raw_header(HeaderValue::new(AUTO_SUBMITTED, AUTO_SUBMITTED_VALUE.to_owned()))
+            .raw_header(HeaderValue::new(ORIGIN, value));
     }
     with_body(builder, mail)
 }

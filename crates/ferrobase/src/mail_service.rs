@@ -20,7 +20,8 @@ use ferrobase_js::mail::{
 };
 use ferrobase_mail::Message;
 use ferrobase_mail::message::{
-    Attachment, MailOrigin, MessageError, OutgoingMail, Recipient, Sender, build, parse_address, random_id, subject_is_valid,
+    AUTO_SUBMITTED_HEADER, AUTO_SUBMITTED_VALUE, Attachment, MailOrigin, MessageError, ORIGIN_HEADER, OutgoingMail, Recipient, Sender,
+    build, parse_address, random_id, subject_is_valid,
 };
 use ferrobase_mail::smtp::{Credentials, Lane, SendError, SmtpSender};
 use ferrobase_mail::templates::{Rendered, TemplateError, Templates};
@@ -328,12 +329,14 @@ fn captured(mail: OutgoingMail, origin: String) -> Mail {
         cc: mail.cc.iter().map(address).collect(),
         bcc: mail.bcc.iter().map(address).collect(),
     };
+    // `Mail::auth` sets the base fields and leaves the fields of server code empty; the lines below fill them.
     let mut line = Mail::auth(first, MailKind::App, mail.subject, mail.text, mail.html, None);
     line.reply_to = mail.reply_to.as_ref().map(|recipient| recipient.address.to_string());
     line.reply_to_name = mail.reply_to.and_then(|recipient| recipient.name);
     line.recipients = Some(recipients);
     line.from_name = mail.from_name;
-    line.headers = BTreeMap::from([("Auto-Submitted".to_owned(), "auto-generated".to_owned()), ("X-Ferrobase-Origin".to_owned(), origin)]);
+    line.headers =
+        BTreeMap::from([(AUTO_SUBMITTED_HEADER.to_owned(), AUTO_SUBMITTED_VALUE.to_owned()), (ORIGIN_HEADER.to_owned(), origin)]);
     line.attachments = attachments;
     line
 }
