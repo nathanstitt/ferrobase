@@ -135,6 +135,27 @@ fn a_wrong_permission_value_stops_the_start_and_names_no_value() {
     }
 }
 
+/// A role two times in the JSON text is refused, as a group two times is: else the last list would win in silence.
+/// The object of `package.json` cannot hold a key two times, so only the text sources are here.
+#[test]
+fn a_role_two_times_in_the_text_stops_the_start_and_names_no_value() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let text = r#"{"owner": ["packages"], "member": ["backups"], "owner": ["mfa"]}"#;
+    let sources = permission_sources(dir.path(), text);
+    let texts: Vec<_> = sources.into_iter().filter(|(_, source)| *source != "package.json").collect();
+    assert_eq!(texts.len(), 4);
+    for (layers, source) in texts {
+        let (code, status, message) = refused(&layers);
+        assert_eq!((code.as_str(), status), ("invalid_config", 400), "{source}: {message}");
+        assert!(message.contains("operator.permissions") && message.contains(source), "{source}: {message}");
+        assert!(message.contains("names a role two times"), "{source}: {message}");
+        assert!(!message.contains("owner") && !message.contains("mfa"), "{source} names the value: {message}");
+    }
+    // The twin: each role one time loads.
+    let once = r#"{"owner": ["packages"], "member": ["backups"]}"#;
+    load(&layers(&[("operator.permissions", once)], &[], &[], Value::Null));
+}
+
 #[test]
 fn the_groups_hold_by_family_and_section() {
     let all = parse_set(&["settings:*"]);

@@ -3,7 +3,8 @@
 //! A setting comes from the first layer that has it (`ferrobase-config`, spec 5.2): a flag of `serve` (`--public-url`,
 //! `--trusted-proxy`, or `--set <key>=<value>`), the process env, the `.env` file, the configuration file, the key
 //! `"ferrobase"` of the app's `package.json`, then the default. A wrong value, an unknown key and an unknown
-//! `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the start, with a message that names the key and the source. A
+//! `FERROBASE_AUTH_*`, `FERROBASE_HTTP_*`, `FERROBASE_OPERATOR_*` or `FERROBASE_API_*` name stop the start, with a
+//! message that names the key and the source. A
 //! secret is never read from `package.json`, the configuration file or `--set`, and a deployment value
 //! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
@@ -342,8 +343,8 @@ impl AuthSettings {
     /// # Errors
     ///
     /// `invalid_config`, with a message that names the key and the source: a value of a wrong type or out of its range,
-    /// an unknown key, an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name, a secret in `package.json` or `--set`,
-    /// and a deployment value in `package.json`. `invalid_request` for a missing public URL.
+    /// an unknown key, an unknown `FERROBASE_AUTH_*`, `FERROBASE_HTTP_*`, `FERROBASE_OPERATOR_*` or `FERROBASE_API_*`
+    /// name, a secret in `package.json` or `--set`, and a deployment value in `package.json`. `invalid_request` for a missing public URL.
     pub fn load(layers: &Layers, registry: &Registry) -> AuthResult<AuthSettings> {
         check_secret_names(layers)?;
         check_package_shape(&layers.package_json)?;
@@ -965,23 +966,53 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
     Ok(out)
 }
 
+/// The members of a JSON object in text order, a key two times included: a `Value` keeps only the last of two, so a
+/// role two times would pass in silence.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Members, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Members;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, Value>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// The groups of each role of `operator.permissions`: one JSON text, or an object of `package.json`. A refusal names the
 /// key and the source, and no role or group of the value (ruling 5).
 fn parse_permissions(key: &str, raw: &Raw, source: &Source, context: &Context<'_>) -> AuthResult<OperatorPermissions> {
     let shape = "must be an object of roles to lists of groups";
-    let value = match raw {
+    let roles: Vec<(String, Value)> = match raw {
         Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
         Raw::Texts(texts) => {
             let text = texts.first().map_or("{}", String::as_str);
-            serde_json::from_str::<Value>(text).map_err(|_| problem(key, source, shape))?
+            serde_json::from_str::<Members>(text).map_err(|_| problem(key, source, shape))?.0
         }
-        Raw::Json(value) => value.clone(),
+        // A `package.json` object has each key one time: its parse kept the last of two.
+        Raw::Json(Value::Object(fields)) => fields.iter().map(|(role, groups)| (role.clone(), groups.clone())).collect(),
+        Raw::Json(_) => return Err(problem(key, source, shape)),
     };
-    let Some(roles) = value.as_object() else { return Err(problem(key, source, shape)) };
     let mut out = BTreeMap::new();
-    for (role, groups) in roles {
+    for (role, groups) in &roles {
         if !context.roles.contains(role) {
             return Err(problem(key, source, "names a role that is not in auth.roles"));
+        }
+        if out.contains_key(role) {
+            return Err(problem(key, source, "names a role two times"));
         }
         let Some(names) = groups.as_array() else { return Err(problem(key, source, shape)) };
         let mut set = GroupSet::default();
