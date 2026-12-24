@@ -13,6 +13,9 @@ use ferrobase_data::{
 };
 use rusqlite::Connection;
 
+/// The wait for a step that a failure only can stop (no time bound on a pass).
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 const ALLOW: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
 /// The private tables of the auth crate, as the fixture of `auth_scope.rs` has them, and the guarded `users` columns.
@@ -421,4 +424,54 @@ fn a_caller_write_of_an_ended_call_does_not_run() {
     let error = db.write_for_user(&user, (origin, None), ops, (&NoServerCode, gone)).expect_err("the call ended");
     assert_eq!(error.code(), "server_error", "{error:?}");
     assert_eq!(fx.count("demo_items"), 0);
+}
+
+/// A write guard that covers the updates of `demo/items` and counts its checks.
+struct CountingUpdates(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &ferrobase_data::CollectionName, operation: ferrobase_data::Operation) -> bool {
+        collection.to_string() == "demo/items" && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3d, fix round 1 (Important 1): the write of a function's caller carries one claim over all its
+/// attempts. The guarded row changes after the guards of attempt 1 read it, so the writer refuses attempt 1 with
+/// `write_conflict` and puts the claim back; attempt 2 runs the guard again and commits with the same claim. The twin
+/// of the end rule: a claim that is gone still does not run (`a_caller_write_of_an_ended_call_does_not_run`).
+#[test]
+fn a_caller_write_runs_again_after_a_conflict_with_the_same_claim() {
+    use ferrobase_data::{Authority, CollectionName, NoServerCode, Op, Origin, User, UserId, Value, test_id};
+    let fx = open();
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fx.db.write_guards().add(&name("demo"), Arc::new(CountingUpdates(checks.clone())));
+    let items = CollectionName::parse("demo/items").expect("collection");
+    let id = test_id("a");
+    let title = |text: &str| [("title".to_string(), Value::Text(text.into()))].into_iter().collect::<ferrobase_data::Row>();
+    let mut row = title("first");
+    row.insert("id".into(), Value::Text(id.clone()));
+    fx.db.write_as(&Authority::Full, vec![Op::Insert { collection: items.clone(), row }]).expect("insert");
+
+    let hold = fx.db.hold_after_guards_for_tests(1);
+    let db = fx.demo();
+    let user = User::server(UserId::from("u1"), "user".into());
+    let origin = Origin::new("r1".into(), Some(user.clone()));
+    let ops = vec![Op::Update { collection: items.clone(), id: id.clone().into(), set: title("mine") }];
+    let writer = ferrobase_spawn::spawn_thread(move || db.write_for_user(&user, (origin, None), ops, (&NoServerCode, WriteClaim::new())));
+    hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+    fx.db
+        .write_as(&Authority::Full, vec![Op::Update { collection: items.clone(), id: id.clone().into(), set: title("between") }])
+        .expect("between");
+    hold.release.send(()).expect("release");
+    let written = writer.join().expect("the writer thread");
+
+    assert!(written.is_ok(), "attempt 2 commits with the same claim: {written:?}");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "the guard ran again on the new row");
+    let stored = fx.db.get_record(&Authority::Full, &items, &ferrobase_data::RowId::from(id)).expect("read").expect("row");
+    assert_eq!(stored.get("title"), Some(&Value::Text("mine".into())));
 }

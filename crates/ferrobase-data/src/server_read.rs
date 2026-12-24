@@ -383,10 +383,10 @@ impl Database {
         self.with_reader(|conn| expand_on(conn, &schema, authority, collection, rows, plan, ExpandLimits::default()))
     }
 
-    /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for
-    /// an id with no row, and for a row that the read rule refuses to `user`: a guard of a row that the user cannot
-    /// read gets what it gets for a row that does not exist, as the write in a transaction does (no existence
-    /// oracle, spec section 9.1).
+    /// The stored rows of `ids` as `user` reads them, from one read transaction. `None` for an id with no row, and for
+    /// a row that the read rule refuses to `user`: code that gets these rows learns of a hidden row what it learns of a
+    /// row that does not exist (no existence oracle, spec section 9.1). The guards do not call it: they get `old` by
+    /// the batch rule from `Database::guard_read`, which reads the stored rows with their versions.
     ///
     /// Each row holds every field, with no field read rule applied (a guard is server code). Never give these rows
     /// to code that acts as a user, and never send them to a client: a row for a user comes from `get_record` or

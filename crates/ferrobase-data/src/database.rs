@@ -3400,8 +3400,9 @@ pub struct WriteAlso<T> {
 }
 
 impl<T: Send + 'static> WriteAlso<T> {
-    /// The step `also`, which runs on the transaction of the write after its ops and its `beforeCommit` hooks.
-    pub fn new(also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static) -> WriteAlso<T> {
+    /// The step `also`, which runs on the transaction of the write after its ops and its `beforeCommit` hooks. Not
+    /// `new`: the authority scan keys a function by its module and name, and its own key keeps the entry narrow.
+    pub fn step(also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static) -> WriteAlso<T> {
         let (value_tx, value) = mpsc::channel();
         let job: AlsoJob = Box::new(move |tx| {
             let value = also(tx)?;
@@ -3785,6 +3786,15 @@ impl WriteClaim {
     /// The writer: true when it may run the write (the caller had not given it up).
     pub(crate) fn begin(&self) -> bool {
         self.0.compare_exchange(CLAIM_WAITING, CLAIM_BEGUN, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// The writer, after a write that it began ran no op (`write_conflict`): the claim goes back to "not begun", so that
+    /// the caller can send the write again with the same claim. A claim that the caller abandoned meanwhile becomes gone,
+    /// so the next attempt does not run.
+    pub(crate) fn unbegin(&self) {
+        if self.0.compare_exchange(CLAIM_BEGUN, CLAIM_WAITING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            let _ = self.0.compare_exchange(CLAIM_ABANDONED, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 
     /// The writer, at the commit step: true when it may commit (the caller did not abandon the write).
@@ -5244,6 +5254,11 @@ fn writer_loop(
                         capture.clear();
                         if let (Some(Keyed { user, key, hash }), true) = (&key, error.is_decided()) {
                             store_refusal(&mut conn, user, key, hash, now, &error);
+                        }
+                        // A conflict ran no op, and the caller sends the write again with the same claim: the next
+                        // attempt must be able to begin it (plan dav-4, Task 3d).
+                        if let (WriteError::WriteConflict { .. }, Some(claim)) = (&error, claim.as_deref()) {
+                            claim.unbegin();
                         }
                         Err(error)
                     }

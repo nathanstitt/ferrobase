@@ -246,6 +246,36 @@ fn a_hidden_row_conflicts_only_when_it_becomes_readable() {
     assert_eq!(readable, Err(ferrobase_data::WriteError::WriteConflict { collection: notes(), id: id("b1") }));
 }
 
+/// A write guard that covers the updates of `notes` and passes each.
+struct CoversUpdates;
+
+impl ferrobase_data::WriteGuard for CoversUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == notes() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+/// S1, the reader half (fix round 1, Minor 1): `guard_read` gives a row that the user cannot read as no row, with the
+/// version `None`, so that the writer half never sees the version of a hidden row. The twin: alice's own row gives its
+/// row and its version.
+#[test]
+fn guard_read_gives_a_hidden_row_no_version() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = seeded(dir.path());
+    db.write_as(&Authority::Full, vec![insert("b1", &bob(), "bob's")]).unwrap();
+    db.write_guards().add(&PackageName::parse("covers").unwrap(), std::sync::Arc::new(CoversUpdates));
+    let read = db.guard_read(&alice(), &[update("b1", "mine"), update("n1", "mine")], None).unwrap();
+    assert_eq!(read.olds[0], None, "the hidden row is no row");
+    assert!(read.olds[1].is_some(), "alice's own row");
+    let hidden = ferrobase_data::GuardedVersion { collection: notes(), id: id("b1"), version: None };
+    let own = ferrobase_data::GuardedVersion { collection: notes(), id: id("n1"), version: Some(1) };
+    assert_eq!(read.read, vec![hidden, own]);
+}
+
 /// A write key that holds an answer gives it before the check of the guarded rows: a twin that committed gets its
 /// stored number, also when its guarded row changed since (by its own commit). A `write_conflict` is not stored with the
 /// key: the same write with the same key commits when it is sent again with the versions of now.

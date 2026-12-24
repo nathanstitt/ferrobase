@@ -1382,6 +1382,49 @@ fn a_rust_guard_runs_for_db_as_user_and_tx_as_user() {
     assert_eq!(count(), 3);
 }
 
+/// A test guard that covers the updates of `notes/notes` and counts its checks.
+struct CountingUpdates(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == notes() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3d, fix round 1 (Important 1): a `db.as(user)` write of server code carries one claim over all its
+/// attempts. The guarded note changes after the guards of attempt 1 read it, so the writer refuses attempt 1 with
+/// `write_conflict` and puts the claim back; attempt 2 runs the guard again and commits with the same claim.
+#[test]
+fn a_db_as_user_write_runs_again_after_a_conflict_with_the_same_claim() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    try { await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran' } catch (e) { return e.code }
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let payload = format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu"));
+    let ran = std::thread::scope(|scope| {
+        let job = ferrobase_log::spawn_scoped(scope, || server.run("up", &payload));
+        hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+        let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+        server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+        hold.release.send(()).unwrap();
+        job.join().unwrap()
+    });
+    assert_eq!(ran, Ok("\"ran\"".to_string()), "attempt 2 commits with the same claim");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "the guard ran again on the new note");
+    assert_eq!(server.title("nu"), Some(text("mine")));
+}
+
 /// Fix round 1, item 7: the guard of a Rust package runs for an update and a delete of `tx.as(user)` (the update and
 /// delete branches of the write inside the transaction). The update with the title `rust-no` and the delete of the note
 /// `rust-keep` are refused and change nothing; the twins (another title, the delete of another note) pass.

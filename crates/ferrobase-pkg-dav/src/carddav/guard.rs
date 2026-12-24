@@ -41,7 +41,8 @@ impl CardGuard {
 
 impl RustGuard for CardGuard {
     /// A create or an update of the card collection of an entry. A delete has no member to check. With no pool (for
-    /// example when the server stops), the entries of the last build decide, so the write is still covered and its check fails closed.
+    /// example when the server stops), the entries of the last build decide, so the write is still covered and its
+    /// check fails closed.
     fn covers(&self, collection: &str, operation: Operation) -> bool {
         operation != Operation::Delete
             && self.books.current_or_last(&self.cx).is_some_and(|books| books.iter().any(|book| book.objects.collection == collection))

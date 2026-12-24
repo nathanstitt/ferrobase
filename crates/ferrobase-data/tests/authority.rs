@@ -547,9 +547,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("write_guard::Database::guards_passed", Bound::NoRows),
     ("write_guard::Database::hold_after_guards_for_tests", Bound::NoRows),
     (
-        "database::new",
+        "database::step",
         Bound::Unruled(
-            "`WriteAlso::new`: it wraps the `also` step of a record write and runs nothing; the write that runs it takes an authority",
+            "`WriteAlso::step`: it wraps the `also` step of a record write and runs nothing; the write that runs it takes an authority",
         ),
     ),
     (

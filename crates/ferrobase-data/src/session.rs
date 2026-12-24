@@ -220,13 +220,15 @@ impl HookAuthority {
 /// The input of one hook call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookInput {
-    /// A guard: the user, the values that the write sends (none for a delete), and the stored record.
+    /// A guard: the user, the values that the write sends (none for a delete), and `old` (the batch rule below).
     Guard {
         /// The user of the write.
         user: User,
         /// For a create: the record as sent; for an update: the fields to set; for a delete: `None`.
         values: Option<Row>,
-        /// For an update and a delete: the stored record, when there is one.
+        /// For an update and a delete: the row as the earlier ops of the same batch on that id left it (their sent
+        /// values); for the first op on an id, the stored row as the user reads it. `None` for no row, for a row that
+        /// the user cannot read, and after an earlier delete (`Database::guard_read`).
         old: Option<Row>,
     },
     /// A `before` hook: the record (as the hook before it left it) and the stored record of an update.

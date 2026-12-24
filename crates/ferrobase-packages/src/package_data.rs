@@ -497,7 +497,7 @@ impl PackageData {
         });
         // One step for all attempts: the writer takes it out only after the check of the guarded rows, so an attempt
         // that gets `write_conflict` leaves it for the next one, and it runs at most one time.
-        let job = ferrobase_data::WriteAlso::new(job);
+        let job = ferrobase_data::WriteAlso::step(job);
         let answer = with_guard_retries(is_conflict, |_| {
             let ready = self.ready(ops.clone()).map_err(Attempt::Data)?;
             self.database()
@@ -664,8 +664,9 @@ impl PackageData {
         if let Authority::User(user) = &self.authority
             && (session.is_some() || guards.covers(&ops))
         {
-            // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
-            // oracle), and `None` for an insert.
+            // The guards get `old` by the batch rule (`Database::guard_read`): the row as the earlier ops of the batch on
+            // that id left it, else the stored row as the user knows it; `None` for no row and for a hidden row (no
+            // existence oracle), and `None` for an insert.
             let read = self.database().guard_read(user, &ops, session.as_deref()).map_err(query_error)?;
             if let Some(held) = session.as_mut() {
                 code.guard(held.as_mut(), user, &origin, &ops, &read.olds).map_err(write_error)?;

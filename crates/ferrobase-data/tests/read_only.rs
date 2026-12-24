@@ -88,7 +88,7 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
                     origin(),
                     (Vec::new(), Vec::new()),
                     (None, ferrobase_data::Decided::default()),
-                    &ferrobase_data::WriteAlso::new(also_write),
+                    &ferrobase_data::WriteAlso::step(also_write),
                 ),
                 write_code,
             ),

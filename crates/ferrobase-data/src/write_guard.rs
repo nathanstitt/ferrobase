@@ -33,7 +33,8 @@ pub struct GuardedVersion {
     pub collection: CollectionName,
     /// The id of the row.
     pub id: RowId,
-    /// The `_version` of the row in the snapshot of the guards; `None` when the row did not exist.
+    /// The `_version` of the row in the snapshot of the guards; `None` when the row did not exist or the user could not
+    /// read it.
     pub version: Option<i64>,
 }
 
@@ -360,6 +361,11 @@ struct Armed {
 /// of the writer, so the check sees the last commit and no op of this write. A row that stays hidden from the user never
 /// conflicts, so the answer says nothing of a hidden row; a row that becomes readable, or that changes while readable,
 /// conflicts.
+///
+/// The reader of the guards (`get_on`, the read rule as SQL) and this check (`visible_to`, the read rule as `Expr::eval`
+/// or as candidate SQL for a rule with `_exists`) must agree on "hidden", or a hidden row conflicts on each attempt
+/// and the user gets `write_conflict` in place of `not_found`. `tests/expr_differential.rs` holds `Expr::eval` equal to
+/// SQLite on every tree and row, and `tests/exists.rs` holds the SQL of `_exists` equal to a model.
 ///
 /// # Errors
 ///
