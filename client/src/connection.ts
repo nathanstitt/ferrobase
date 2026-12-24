@@ -870,7 +870,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         socket?.send(JSON.stringify(message))
     }
 
-    // Puts a `sub` or `write` frame in the send queue and sends what the bucket allows.
+    // Puts a frame (`sub`, `agg`, `keys`, `write`, `call`, `token`, `chsub`, `chpub`) in the send queue and sends what
+    // the bucket allows.
     // INVARIANT (write order): the client never has a write on the wire, or sends one, while an earlier write
     // (by creation order) is refused for rate and not yet sent again; and it never sends a refused write again
     // while a later write is on the wire. So the server applies writes in creation order. A refused write
