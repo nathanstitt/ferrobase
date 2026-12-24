@@ -1,48 +1,15 @@
 import { c as _c } from "react/compiler-runtime";
-// The insets of the import of react-native-safe-area-context and of One's `useSafeAreaInsets` are the same object
-// only when both read the one context of One's copy. The npm copy has its own context with no provider here.
-import { Link, useSafeAreaInsets as useOneInsets } from 'one';
-import { useEffect } from 'react';
-import { Text, View } from 'react-native';
-import { useSafeAreaInsets as useNpmInsets } from 'react-native-safe-area-context';
-import { log } from '../../lib/app-log';
-const centered = {
-  flex: 1,
-  alignItems: 'center',
-  justifyContent: 'center',
-  gap: 12
-} as const;
-export default function SafeAreaStack() {
-  const $ = _c(5);
-  const same = useNpmInsets() === useOneInsets();
+// G42: One's <Stack> reads the safe area insets of react-native-safe-area-context. The fixture does not list that
+// package, so the build resolves it to One's own copy, as One does (e2e-native/maestro/safe-area.yaml).
+import { Stack } from 'one';
+export default function SafeAreaLayout() {
+  const $ = _c(1);
   let t0;
-  let t1;
-  if ($[0] !== same) {
-    t0 = () => {
-      log(`safe-area same=${same}`);
-    };
-    t1 = [same];
-    $[0] = same;
-    $[1] = t0;
-    $[2] = t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <Stack />;
+    $[0] = t0;
   } else {
-    t0 = $[1];
-    t1 = $[2];
+    t0 = $[0];
   }
-  useEffect(t0, t1);
-  let t2;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text testID="safe-area-stack">stack:ok</Text>;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  let t3;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <View nativeID="MARKER_SAFE_AREA_STACK" style={centered}>{t2}<Link testID="go-safe-area-tabs" href="/safe-area-tabs"><Text>Tabs</Text></Link></View>;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return t0;
 }

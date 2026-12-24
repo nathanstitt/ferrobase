@@ -1224,6 +1224,35 @@
             "memoSlots": 2
         }
     ],
+    "e2e-native/fixture/app/files.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                29,
+                1
+            ],
+            "name": "Button",
+            "memoSlots": 9
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                37,
+                1
+            ],
+            "name": "Result",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                45,
+                16
+            ],
+            "name": "FilesScreen",
+            "memoSlots": 70
+        }
+    ],
     "e2e-native/fixture/app/gesture.tsx": [
         {
             "kind": "compiled",
@@ -1611,6 +1640,7 @@
             "memoSlots": 5
         }
     ],
+    "e2e-native/fixture/lib/files-cases.ts": [],
     "e2e-native/fixture/lib/lazy.ts": [],
     "e2e-native/fixture/lib/ota-test-hooks.ts": [],
     "e2e-native/fixture/lib/ota.ts": [
