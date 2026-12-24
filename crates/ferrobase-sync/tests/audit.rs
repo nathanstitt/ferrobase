@@ -53,6 +53,7 @@ fn registration(collection: &str, parent: Option<&str>) -> AuditRegistration {
         package: PackageName::parse("notes").unwrap(),
         collection: collection.to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: parent.map(str::to_string),
         readers: ferrobase_data::AuditReaders::Rule,
     }

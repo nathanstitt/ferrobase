@@ -36,6 +36,7 @@ mod audit_drop;
 mod audit_guard;
 mod audit_log;
 mod audit_read;
+mod audit_redact;
 mod audit_registration;
 mod audit_uninstall;
 mod auth_scope;

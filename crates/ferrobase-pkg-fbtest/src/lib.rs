@@ -126,7 +126,7 @@ pub const DECL: PackageDecl = PackageDecl {
     client: None,
     wrapped_tables: &[SEALED],
     // The audit log tests change the title of an item (`crates/ferrobase/tests/audit.rs`).
-    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None, readers: AuditReaders::Rule }],
+    audit: &[AuditDecl { collection: "items", fields: &["title"], redact: &[], parent: None, readers: AuditReaders::Rule }],
 };
 
 /// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`

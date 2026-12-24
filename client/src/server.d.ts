@@ -791,15 +791,24 @@ declare module 'ferrobase:server' {
      * record while that user can read the record; a superuser reads all rows.
      *
      * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
-     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
-     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
-     * of the collection. A bundle has at most 64 entries, for all its packages together.
+     * package, when two entries name the same collection, when a field of `fields` or `redact` is not a field of the
+     * collection, is a system column or occurs two times, when a field is in `fields` and in `redact`, when a field of
+     * `fields` has a field read rule, when `fields` and `redact` together have 0 or more than 64 fields, or when
+     * `parent` is not a required relation field of the collection. A bundle has at most 64 entries, for all its packages
+     * together.
      */
     export interface AuditDecl {
         /** The short name of a collection of this package. */
         readonly collection: string
-        /** The fields to record: at least 1, at most 64. */
+        /** The fields to record. `fields` can be empty when `redact` is not. */
         readonly fields: readonly string[]
+        /**
+         * The fields whose change is recorded with no value. The old and the new value of each one is the marker
+         * `{ _redacted: true }`, so a row does not show the value, its length, or whether it is null. A create and a
+         * delete write the marker for each redacted field; an update writes it only for a field that changed. A redacted
+         * field can have a field read rule. Not given: no field.
+         */
+        readonly redact?: readonly string[]
         /**
          * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
          * can read the row that this field names. Name a parent only when each user who reads the parent row can also read

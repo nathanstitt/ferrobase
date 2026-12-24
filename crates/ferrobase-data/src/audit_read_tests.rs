@@ -160,7 +160,10 @@ fn an_actor_and_a_long_list_of_collections_have_one_statement() {
     let mut schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &demo).unwrap();
     let entries = names.iter().enumerate().map(|(n, name)| {
         let readers = if n == 0 { AuditReaders::Rule } else { AuditReaders::Managers };
-        (CollectionName::parse(&format!("demo/{name}")).unwrap(), AuditEntry { fields: vec!["title".into()], parent: None, readers })
+        (
+            CollectionName::parse(&format!("demo/{name}")).unwrap(),
+            AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers },
+        )
     });
     schema.set_audit(AuditSet::new(entries.collect::<Vec<_>>()).with_managers(vec!["admin".into()]));
     let address = |n: usize| CollectionName::parse(&format!("demo/c{n}")).unwrap();

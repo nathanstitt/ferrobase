@@ -45,6 +45,7 @@ fn schema() -> Schema {
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
     let entry = AuditEntry {
         fields: vec!["title".into(), "body".into(), "project".into()],
+        redact: Vec::new(),
         parent: Some("project".into()),
         readers: ferrobase_data::AuditReaders::Rule,
     };

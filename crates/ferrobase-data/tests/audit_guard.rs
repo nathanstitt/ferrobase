@@ -45,7 +45,7 @@ fn schema() -> Schema {
     schema.merge(Schema::from_compiled(&demo(), DEMO).unwrap()).unwrap();
     schema.set_audit(AuditSet::new([(
         items(),
-        AuditEntry { fields: vec!["title".into()], parent: None, readers: ferrobase_data::AuditReaders::Rule },
+        AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers: ferrobase_data::AuditReaders::Rule },
     )]));
     schema.validate().unwrap();
     schema

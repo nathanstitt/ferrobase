@@ -73,6 +73,7 @@ fn reg(collection: &str, fields: &[&str], parent: Option<&str>) -> AuditRegistra
         package: package("demo"),
         collection: collection.to_string(),
         fields: fields.iter().map(|field| (*field).to_string()).collect(),
+        redact: Vec::new(),
         parent: parent.map(str::to_string),
         readers: ferrobase_data::AuditReaders::Rule,
     }
@@ -135,6 +136,34 @@ fn a_field_that_cannot_be_recorded_is_refused() {
     assert_eq!(set.get(&collection("demo/notes")).unwrap().fields, ["title", "owner"]);
 }
 
+/// X3 (audit-read Task 4): a redacted field that is also recorded, a system column, a field that the collection does
+/// not have, a field given two times, and a count of recorded and redacted fields together out of 1 to 64 are refused.
+/// A redacted field may have a field read rule, and `fields` may be empty when `redact` is not.
+#[test]
+fn a_redacted_field_is_checked() {
+    let one = |fields: &[&str], redact: &[&str]| {
+        let redact = redact.iter().map(|field| (*field).to_string()).collect();
+        refused(&[AuditRegistration { redact, ..reg("notes", fields, None) }])
+    };
+    assert_eq!(one(&["title"], &["title"]), "the field \"title\" of demo/notes is both recorded and redacted");
+    assert_eq!(one(&["title"], &["id"]), "the field \"id\" of demo/notes is a system column");
+    assert_eq!(one(&["title"], &["_seq"]), "the field \"_seq\" of demo/notes is a system column");
+    assert_eq!(one(&["title"], &["nope"]), "the collection demo/notes has no field \"nope\"");
+    assert_eq!(one(&["title"], &["secret", "secret"]), "the field \"secret\" of demo/notes is given two times");
+    assert_eq!(one(&[], &[]), "the registration of demo/notes names 0 fields; it names 1 to 64");
+    let many: Vec<String> = (0..64).map(|index| format!("f{index}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(one(&["title"], &many), "the registration of demo/notes names 65 fields; it names 1 to 64");
+    // The twins: a redacted field with a read rule, also with no recorded field, is accepted, in its order.
+    for fields in [&["title"][..], &[]] {
+        let registration = AuditRegistration { redact: vec!["secret".into(), "owner".into()], ..reg("notes", fields, None) };
+        let set = AuditSet::checked(&schema(), &[registration]).unwrap();
+        let entry = set.get(&collection("demo/notes")).unwrap();
+        assert_eq!(entry.fields, fields);
+        assert_eq!(entry.redact, ["secret", "owner"]);
+    }
+}
+
 /// R4 (spec 3.3, fifth item): a parent that is not a field, not a relation, not required, or that points to a collection
 /// of another package is refused.
 #[test]
@@ -176,7 +205,12 @@ fn a_parent_that_the_cheap_check_does_not_prove_wider_is_accepted() {
     .unwrap();
     assert_eq!(
         set.get(&collection("demo/notes")),
-        Some(&AuditEntry { fields: vec!["title".into()], parent: Some("group_id".into()), readers: ferrobase_data::AuditReaders::Rule })
+        Some(&AuditEntry {
+            fields: vec!["title".into()],
+            redact: Vec::new(),
+            parent: Some("group_id".into()),
+            readers: ferrobase_data::AuditReaders::Rule
+        })
     );
     assert_eq!(set.get(&collection("demo/open_notes")).and_then(|entry| entry.parent.clone()), Some("owner".into()));
     assert!(AuditSet::checked(&schema(), &[reg("notes", &["title"], Some("team"))]).is_ok());

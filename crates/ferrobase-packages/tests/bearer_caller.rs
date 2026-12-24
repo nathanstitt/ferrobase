@@ -202,6 +202,7 @@ async fn the_audit_log_of_a_handle() {
         package: PackageName::parse("demo").expect("a name"),
         collection: "notes".to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: None,
         readers: AuditReaders::Managers,
     };

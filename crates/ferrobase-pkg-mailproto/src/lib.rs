@@ -194,6 +194,7 @@ pub const DECL: PackageDecl = PackageDecl {
     audit: &[AuditDecl {
         collection: "states",
         fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
+        redact: &[],
         parent: Some("mailbox"),
         readers: AuditReaders::Rule,
     }],

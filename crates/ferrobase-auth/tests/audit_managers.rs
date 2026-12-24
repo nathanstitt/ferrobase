@@ -30,6 +30,7 @@ fn registration(collection: &str, readers: AuditReaders) -> AuditRegistration {
         package: PackageName::parse("demo").expect("a package"),
         collection: collection.to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: None,
         readers,
     }

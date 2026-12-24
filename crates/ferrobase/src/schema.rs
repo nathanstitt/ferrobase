@@ -213,6 +213,7 @@ mod tests {
             package: PackageName::parse("demo").unwrap(),
             collection: "notes".into(),
             fields: vec!["title".into()],
+            redact: Vec::new(),
             parent: parent.map(str::to_string),
             readers: ferrobase_data::AuditReaders::Rule,
         }

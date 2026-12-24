@@ -57,8 +57,12 @@ fn schema() -> Schema {
     });
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core.to_string()).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
-    let entry =
-        |parent: Option<&str>| AuditEntry { fields: vec!["title".into()], parent: parent.map(str::to_string), readers: AuditReaders::Rule };
+    let entry = |parent: Option<&str>| AuditEntry {
+        fields: vec!["title".into()],
+        redact: Vec::new(),
+        parent: parent.map(str::to_string),
+        readers: AuditReaders::Rule,
+    };
     schema.set_audit(AuditSet::new([(name("demo/memo"), entry(None)), (name("demo/child"), entry(Some("memo_id")))]));
     schema.validate().unwrap();
     schema

@@ -75,6 +75,7 @@ fn schema(mode: Mode) -> Result<Schema, Failure> {
         let fields = ["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"];
         let entry = AuditEntry {
             fields: fields.iter().map(|field| (*field).to_string()).collect(),
+            redact: Vec::new(),
             parent: None,
             readers: ferrobase_data::AuditReaders::Rule,
         };

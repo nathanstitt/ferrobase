@@ -16,7 +16,7 @@ use crate::{
     names::{CollectionName, PackageName},
     rule::RowRule,
     scalar::{Row, Value},
-    schema::{Field, FieldType, Schema},
+    schema::{Collection, Field, FieldType, Schema},
     seed::SeedSource,
     session::{Operation, Origin, RecordChange},
 };
@@ -40,6 +40,9 @@ pub struct AuditRegistration {
     pub collection: String,
     /// The fields to record, in order.
     pub fields: Vec<String>,
+    /// The fields whose change is recorded with no value: the old and the new value of each one is the marker
+    /// `{"_redacted": true}`.
+    pub redact: Vec<String>,
     /// A required relation field of the collection, or `None`.
     pub parent: Option<String>,
     /// Who reads the rows besides the readers of the record and a superuser.
@@ -432,6 +435,8 @@ const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collectio
 pub struct AuditEntry {
     /// The fields to record, in the order of the registration.
     pub fields: Vec<String>,
+    /// The fields whose change is recorded with the marker `{"_redacted": true}` in the place of each value.
+    pub redact: Vec<String>,
     /// The relation field whose value each row keeps in `parent`; `None`: no parent.
     pub parent: Option<String>,
     /// Who reads the rows besides the readers of the record and a superuser.
@@ -507,8 +512,10 @@ impl AuditSet {
     ///
     /// `audit_registration` when the collection is not a collection of the package (no built-in collection), it is in
     /// the set already, a field is not a field of the collection, is a system column, has a field read rule or is given
-    /// two times, the count of the fields is not 1 to 64, or `parent` is not a required relation field into a collection
-    /// of the package or a built-in one. A `parent` is refused too when each signed-in user reads its target (the read
+    /// two times, a redacted field is not a field of the collection, is a system column, is also in `fields` or is given
+    /// two times, the count of the recorded and the redacted fields together is not 1 to 64, or `parent` is not a
+    /// required relation field into a collection of the package or a built-in one. A redacted field may have a field
+    /// read rule: its rows hold no value of it. A `parent` is refused too when each signed-in user reads its target (the read
     /// rule `{}`) and the collection has a narrower read rule: after a delete, each user would read the history of a
     /// record that the user could not read.
     pub fn add(&mut self, schema: &Schema, registration: &AuditRegistration, provided: bool) -> Result<(), AuditRegistrationError> {
@@ -581,30 +588,37 @@ impl Schema {
 /// target that `schema` does not have is a built-in collection only when the schema is the schema of one package alone
 /// (`compile_rust`); its read rule is then checked at the start, with the merged schema.
 fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Result<(CollectionName, AuditEntry), AuditRegistrationError> {
-    let AuditRegistration { package, collection: short, fields, parent, readers } = registration;
+    let AuditRegistration { package, collection: short, fields, redact, parent, readers } = registration;
     let refuse = |reason: String| AuditRegistrationError { reason };
     // A built-in package registers nothing: `CollectionName::new` would give a built-in collection.
     let owned = CollectionName::new(package, short).ok().filter(|_| !package.is_builtin());
     let Some((collection, audited)) = owned.and_then(|name| schema.collections.get(&name).map(|found| (name, found))) else {
         return Err(refuse(format!("the collection {short:?} is not a collection of the package {package}")));
     };
-    if fields.is_empty() || fields.len() > MAX_AUDIT_FIELDS {
-        return Err(refuse(format!("the registration of {collection} names {} fields; it names 1 to {MAX_AUDIT_FIELDS}", fields.len())));
+    let count = fields.len() + redact.len();
+    if count == 0 || count > MAX_AUDIT_FIELDS {
+        return Err(refuse(format!("the registration of {collection} names {count} fields; it names 1 to {MAX_AUDIT_FIELDS}")));
     }
     let mut seen = BTreeSet::new();
     for field in fields {
-        if SYSTEM_COLUMNS.contains(&field.as_str()) {
-            return Err(refuse(format!("the field {field:?} of {collection} is a system column")));
-        }
-        let Some(found) = audited.fields.get(field) else {
-            return Err(refuse(format!("the collection {collection} has no field {field:?}")));
-        };
+        let found = recordable(audited, &collection, field)?;
         if found.read.is_some() {
             return Err(refuse(format!(
                 "the field {field:?} of {collection} has a read rule: an audit row has one read rule for all its values"
             )));
         }
         if !seen.insert(field) {
+            return Err(refuse(format!("the field {field:?} of {collection} is given two times")));
+        }
+    }
+    let mut hidden = BTreeSet::new();
+    for field in redact {
+        // A read rule is allowed: a row holds only the marker of a redacted field, never its value.
+        recordable(audited, &collection, field)?;
+        if seen.contains(field) {
+            return Err(refuse(format!("the field {field:?} of {collection} is both recorded and redacted")));
+        }
+        if !hidden.insert(field) {
             return Err(refuse(format!("the field {field:?} of {collection} is given two times")));
         }
     }
@@ -627,7 +641,19 @@ fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Resu
             )));
         }
     }
-    Ok((collection, AuditEntry { fields: fields.clone(), parent: parent.clone(), readers: *readers }))
+    Ok((collection, AuditEntry { fields: fields.clone(), redact: redact.clone(), parent: parent.clone(), readers: *readers }))
+}
+
+/// The field `field` of `audited` (the collection `collection`), when a registration can name it: a field of the
+/// collection that is not a system column.
+fn recordable<'a>(audited: &'a Collection, collection: &CollectionName, field: &str) -> Result<&'a Field, AuditRegistrationError> {
+    if SYSTEM_COLUMNS.contains(&field) {
+        return Err(AuditRegistrationError { reason: format!("the field {field:?} of {collection} is a system column") });
+    }
+    audited
+        .fields
+        .get(field)
+        .ok_or_else(|| AuditRegistrationError { reason: format!("the collection {collection} has no field {field:?}") })
 }
 
 /// True when a read rule lets each signed-in user read each row: `{}`, or an `_and` of such rules.
@@ -712,6 +738,14 @@ fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange)
             changes.insert(field.clone(), serde_json::Value::Array(vec![recorded(&before)?, recorded(&after)?]));
         }
     }
+    for field in &entry.redact {
+        // Ruling R4: a create and a delete write the marker for each redacted field, so a row does not show whether its
+        // value is null. An update writes it only for a change.
+        let changed = operation != Operation::Update || value_of(old.as_ref(), field) != value_of(record.as_ref(), field);
+        if changed {
+            changes.insert(field.clone(), redacted());
+        }
+    }
     if changes.is_empty() {
         return Ok(None);
     }
@@ -722,6 +756,12 @@ fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange)
     });
     let record = id.as_str().to_string();
     Ok(Some(AuditRow { op: operation, collection: collection.to_string(), record, parent, changes: changes.into() }))
+}
+
+/// The `changes` entry of a redacted field: the marker `{"_redacted": true}` as its old and its new value. It holds no
+/// value, no nullness and no length of the field.
+fn redacted() -> serde_json::Value {
+    serde_json::json!([{ "_redacted": true }, { "_redacted": true }])
 }
 
 /// The value of `field` in `row`: null when there is no row or no such field.

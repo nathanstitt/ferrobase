@@ -78,7 +78,10 @@ fn schema(shape: Shape) -> Result<Schema, Failure> {
     let mut entries = Vec::new();
     for n in 0..all {
         let readers = if n >= shape.managed_from { AuditReaders::Managers } else { AuditReaders::Rule };
-        entries.push((CollectionName::parse(&address(n))?, AuditEntry { fields: vec!["title".into()], parent: None, readers }));
+        entries.push((
+            CollectionName::parse(&address(n))?,
+            AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers },
+        ));
     }
     schema.set_audit(AuditSet::new(entries).with_managers(vec!["admin".into()]));
     schema.validate()?;

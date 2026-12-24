@@ -125,8 +125,11 @@ pub struct PackageDecl {
 pub struct AuditDecl {
     /// The short name of a collection of this package.
     pub collection: &'static str,
-    /// The fields to record. At least 1, at most 64.
+    /// The fields to record. With `redact`, at least 1, at most 64.
     pub fields: &'static [&'static str],
+    /// The fields whose change is recorded with no value: the old and the new value of each one is the marker
+    /// `{"_redacted": true}`. A redacted field may have a field read rule. `&[]`: none.
+    pub redact: &'static [&'static str],
     /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
     /// user who can read the row that this field names. `None`: only a superuser reads them.
     pub parent: Option<&'static str>,
@@ -607,6 +610,7 @@ pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<Aud
             package: package.clone(),
             collection: audit.collection.to_string(),
             fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
+            redact: audit.redact.iter().map(|field| (*field).to_string()).collect(),
             parent: audit.parent.map(str::to_string),
             readers: audit.readers,
         })

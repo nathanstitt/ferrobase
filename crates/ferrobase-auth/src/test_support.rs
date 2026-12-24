@@ -1159,7 +1159,12 @@ fn open_database_with(
     let app = Schema::from_compiled(&package, app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     let audit = patch.audit.iter().map(|(collection, fields)| {
-        let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None, readers: ferrobase_data::AuditReaders::Rule };
+        let entry = ferrobase_data::AuditEntry {
+            fields: fields.clone(),
+            redact: Vec::new(),
+            parent: None,
+            readers: ferrobase_data::AuditReaders::Rule,
+        };
         (CollectionName::parse(collection).expect("an audit collection address"), entry)
     });
     let mut audit = ferrobase_data::AuditSet::new(audit);

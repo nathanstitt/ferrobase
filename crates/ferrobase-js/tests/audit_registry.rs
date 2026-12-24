@@ -48,7 +48,7 @@ fn schema() -> Schema {
     schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), NOTES).unwrap()).unwrap();
     schema.set_audit(AuditSet::new([(
         collection("notes/locked"),
-        AuditEntry { fields: vec!["name".into()], parent: None, readers: AuditReaders::Rule },
+        AuditEntry { fields: vec!["name".into()], redact: Vec::new(), parent: None, readers: AuditReaders::Rule },
     )]));
     schema.validate().unwrap();
     schema
@@ -77,7 +77,7 @@ fn refusal(code: &str) -> (&'static str, String, String) {
 #[test]
 fn a_value_of_another_shape_refuses_the_bundle() {
     let cases = [
-        ("'results'", "$", "is not an object with collection, fields, parent and readers"),
+        ("'results'", "$", "is not an object with collection, fields, redact, parent and readers"),
         ("{ fields: ['name'] }", "$.collection", "is missing"),
         ("{ collection: 7, fields: ['name'] }", "$.collection", "is not a text"),
         ("{ collection: 'results' }", "$.fields", "is missing"),
@@ -87,8 +87,11 @@ fn a_value_of_another_shape_refuses_the_bundle() {
         (
             "{ collection: 'results', fields: ['name'], extra: 1 }",
             "$.extra",
-            "is not a member: an entry has collection, fields, parent and readers",
+            "is not a member: an entry has collection, fields, redact, parent and readers",
         ),
+        ("{ collection: 'results', fields: ['name'], redact: 'secret' }", "$.redact", "is not a list"),
+        ("{ collection: 'results', fields: ['name'], redact: null }", "$.redact", "is not a list"),
+        ("{ collection: 'results', fields: ['name'], redact: ['name', 3] }", "$.redact[1]", "is not a text"),
         ("{ collection: 'results', fields: ['name'], readers: 'bad' }", "$.readers", "is not 'rule' or 'managers'"),
         ("{ collection: 'results', fields: ['name'], readers: 'Managers' }", "$.readers", "is not 'rule' or 'managers'"),
         ("{ collection: 'results', fields: ['name'], readers: 1 }", "$.readers", "is not 'rule' or 'managers'"),
@@ -121,6 +124,14 @@ fn an_entry_that_the_schema_checks_refuse_refuses_the_bundle() {
         (
             provide("{ collection: 'private', fields: ['secret'] }"),
             "the field \"secret\" of notes/private has a read rule: an audit row has one read rule for all its values",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['name'] }"),
+            "the field \"name\" of notes/private is both recorded and redacted",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['_doc'] }"),
+            "the field \"_doc\" of notes/private is a system column",
         ),
         (
             provide("{ collection: 'results', fields: ['name'], parent: 'name' }"),
@@ -195,6 +206,17 @@ fn the_readers_of_an_entry_reach_the_installed_set() {
     assert_eq!(readers("notes/results"), Some(AuditReaders::Managers));
     assert_eq!(readers("notes/extras"), Some(AuditReaders::Rule));
     assert_eq!(readers("notes/private"), Some(AuditReaders::Rule), "no readers: rule");
+}
+
+/// JR3c (audit-read Task 4): `redact` is empty when the entry does not give it, and its fields reach the installed
+/// entry; a redacted field may have a field read rule, and `fields` may then be empty.
+#[test]
+fn the_redacted_fields_of_an_entry_reach_the_installed_set() {
+    let code = "registries.provide('ferrobase.audit', { collection: 'private', fields: [], redact: ['secret', 'name'] })\n";
+    let server = server(&format!("{code}{RESULTS}"));
+    let redact = |address: &str| server.db.schema().audit().get(&collection(address)).map(|entry| entry.redact.clone());
+    assert_eq!(redact("notes/private"), Some(vec!["secret".to_string(), "name".to_string()]));
+    assert_eq!(redact("notes/results"), Some(Vec::new()), "no redact: none");
 }
 
 /// JR4 (plan risk R3): a refused bundle does not swap and its entries are not installed; after a swap that drops the

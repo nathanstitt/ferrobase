@@ -51,7 +51,7 @@ fn name(address: &str) -> CollectionName {
 }
 
 fn entry(parent: Option<&str>) -> AuditEntry {
-    AuditEntry { fields: vec!["title".into()], parent: parent.map(str::to_string), readers: AuditReaders::Rule }
+    AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: parent.map(str::to_string), readers: AuditReaders::Rule }
 }
 
 /// The set of the tests: `shared` and `chain` (parent `group_id`) and `memo` (no parent). `loose` is not registered.
@@ -182,6 +182,7 @@ fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only() {
         package: PackageName::parse("demo").unwrap(),
         collection: "loose".into(),
         fields: vec!["title".into()],
+        redact: Vec::new(),
         parent: None,
         readers: AuditReaders::Rule,
     };

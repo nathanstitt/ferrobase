@@ -52,7 +52,7 @@ fn name(address: &str) -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core()).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
-    let entry = |readers| AuditEntry { fields: vec!["title".into()], parent: None, readers };
+    let entry = |readers| AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers };
     let set = AuditSet::new([
         (name("demo/a"), entry(AuditReaders::Rule)),
         (name("demo/b"), entry(AuditReaders::Rule)),
