@@ -20,14 +20,14 @@
 //! work lock and the awareness lock, and before the inner lock; it is never held with the lock of the table. A `closed`
 //! does not wait: the connection that it closes left the room, and gets none of the held frames.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use bytes::Bytes;
 use ferrobase_data::yjs::{DocTarget, DocumentId};
-use ferrobase_yjs::{Awareness, DocError, YDoc};
+use ferrobase_yjs::{Awareness, DocError, MAX_BOUND_IDS, Relayed, YDoc};
 use tokio::sync::watch;
 
 use super::{OpenRefusal, RoomConn, batch::Work};
@@ -150,6 +150,19 @@ pub struct Room {
     awareness: Mutex<Awareness>,
     /// The frames that wait for the end of the access recheck of the room (ruling 50).
     hold: Mutex<Hold>,
+    /// The (client id, sender principal) pairs whose dropped awareness entry was logged (ruling 52): a leaf lock, taken
+    /// only under the awareness lock.
+    awareness_warned: Mutex<HashSet<(u64, String)>>,
+}
+
+/// The kind of a principal of `RoomConn::principal`, for the log: `user`, `share` or `connection`. Only the kind: the
+/// rest of a principal names a user or a share row.
+fn principal_kind(principal: &str) -> &'static str {
+    match principal.split_once(':').map(|(kind, _)| kind) {
+        Some("user") => "user",
+        Some("share") => "share",
+        _ => "connection",
+    }
 }
 
 impl Room {
@@ -172,6 +185,7 @@ impl Room {
             loaded: watch::Sender::new(false),
             awareness: Mutex::new(Awareness::new()),
             hold: Mutex::new(Hold::default()),
+            awareness_warned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -305,10 +319,12 @@ impl Room {
     /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing changes.
     pub(crate) fn relay_awareness(&self, from: u64, update: &[u8]) -> Result<(), DocError> {
         let mut awareness = self.awareness();
-        if !self.lock().conns.contains_key(&from) {
-            return Ok(());
+        let Some(principal) = self.lock().conns.get(&from).map(|member| member.conn.principal()) else { return Ok(()) };
+        // Ruling 52: an id that another principal used in this room is dropped with no error.
+        let Relayed { update: sent, foreign } = awareness.apply_as(from, &principal, update)?;
+        if !foreign.is_empty() {
+            self.warn_foreign(&principal, &foreign);
         }
-        let sent = awareness.apply_from(from, update)?;
         if sent.is_empty() {
             return Ok(());
         }
@@ -317,6 +333,25 @@ impl Room {
             self.deliver(&conn, joined, frame.clone());
         }
         Ok(())
+    }
+
+    /// Logs at warn level, once for each (client id, sender principal) of the room, an awareness entry that `sender` sent
+    /// for a client id that another principal holds (ruling 52). The line names the room and the kinds of the two
+    /// principals (`user` or `share`), never a user id, a share row or a token. The caller holds the awareness lock; the
+    /// set of the lines is a leaf lock after it, bounded by [`MAX_BOUND_IDS`] (past it, nothing more is logged).
+    fn warn_foreign(&self, sender: &str, foreign: &[(u64, String)]) {
+        let mut warned = self.awareness_warned.lock().unwrap_or_else(PoisonError::into_inner);
+        for (id, bound) in foreign {
+            if warned.len() >= MAX_BOUND_IDS || !warned.insert((*id, sender.to_string())) {
+                continue;
+            }
+            tracing::warn!(
+                room = %self.document.as_str(),
+                bound = principal_kind(bound),
+                sender = principal_kind(sender),
+                "an awareness client id of another principal: the entry is dropped"
+            );
+        }
     }
 
     /// The synthetic leave of the connection `conn_id`, which left the room (spec 12.5): each other connection gets one

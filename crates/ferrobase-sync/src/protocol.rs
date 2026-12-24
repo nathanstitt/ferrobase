@@ -685,7 +685,7 @@ pub struct ReadyUser {
 /// The `auth` of `ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadyAuth {
-    /// `user`, `api_token` or `impersonation`.
+    /// `user`, `api_token` or `impersonation`; `share` for a share connection (2d spec section 14.5).
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
@@ -713,8 +713,9 @@ pub enum ServerMessage {
         resumed: bool,
         /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
         time: i64,
-        /// The user of the connection and the role that `hello` read (1c spec section 9.2).
-        user: ReadyUser,
+        /// The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection,
+        /// which has no user (2d spec section 14.5).
+        user: Option<ReadyUser>,
         /// The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2).
         auth: ReadyAuth,
         /// The limits of this server that a client can use.

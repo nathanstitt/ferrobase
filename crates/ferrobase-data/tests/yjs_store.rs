@@ -572,12 +572,35 @@ fn a_share_batch_needs_its_share_row() {
     };
     fx.db.write_as(&Authority::Full, vec![share]).unwrap();
     let by_share = |name: &str| AppendBatch {
-        source: BatchSource::Share { collection: shares(), id: RowId::from(test_id(name)) },
+        source: BatchSource::Share { collection: shares(), id: RowId::from(test_id(name)), document: target("d1"), edit: true },
         ..server(&document, b"s")
     };
     assert_eq!(fx.append(vec![by_share("s1")]), vec![ok(&document, 1)]);
     assert_eq!(fx.append(vec![by_share("s2")]), vec![refused(&document, AppendRefusal::NotAllowed)]);
     assert_eq!(fx.rows(&document)[1], 1);
+}
+
+/// Task 13 (Task 6 review M6): a share batch binds its share to the document of the batch and to the edit role. A share
+/// whose credential names another document, or gives the read role, is refused with `not_allowed`, also when its row
+/// exists. The twin: the same share row with this document and the edit role commits.
+#[test]
+fn a_share_batch_binds_its_document_and_role() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    fx.doc("d2", "alice", "b2");
+    let share = Op::Insert {
+        collection: shares(),
+        row: [("id".to_string(), text(&test_id("s1"))), ("doc".to_string(), text(&test_id("d1")))].into_iter().collect(),
+    };
+    fx.db.write_as(&Authority::Full, vec![share]).unwrap();
+    let by_share = |named: &str, edit: bool| AppendBatch {
+        source: BatchSource::Share { collection: shares(), id: RowId::from(test_id("s1")), document: target(named), edit },
+        ..server(&document, b"s")
+    };
+    assert_eq!(fx.append(vec![by_share("d2", true)]), vec![refused(&document, AppendRefusal::NotAllowed)], "another document");
+    assert_eq!(fx.append(vec![by_share("d1", false)]), vec![refused(&document, AppendRefusal::NotAllowed)], "the read role");
+    assert_eq!(fx.rows(&document)[1], 0);
+    assert_eq!(fx.append(vec![by_share("d1", true)]), vec![ok(&document, 1)], "the twin: this document, the edit role");
 }
 
 #[test]

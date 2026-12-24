@@ -40,6 +40,16 @@ pub(crate) fn rights(database: &Database, user: &ferrobase_data::User, target: &
     Ok((true, update))
 }
 
+/// The read right and the edit right of the connection `conn` on the document of `target`: the row rules for a user;
+/// the claims and the share row for a share connection (spec 14.5); none for a connection with neither.
+pub(crate) fn conn_rights(database: &Database, conn: &RoomConn, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
+    match (&conn.user, &conn.share) {
+        (Some(user), _) => rights(database, user, target),
+        (None, Some(claims)) => super::share::share_rights(database, claims, target),
+        (None, None) => Ok((false, false)),
+    }
+}
+
 /// The row of `target` as a rule check reads it: its id.
 fn record_of(target: &DocTarget) -> Row {
     [("id".to_string(), Value::Text(target.record.as_str().to_string()))].into_iter().collect()
@@ -108,16 +118,18 @@ impl Rooms {
         let database = self.database()?;
         let target = {
             let (database, document) = (database.clone(), document.clone());
-            blocking(move || database.yjs_target(&document))
-                .await
-                .map_err(|_| OpenRefusal::Storage)?
-                .map_err(|failure| store_refusal(&failure))?
+            blocking(move || database.yjs_target(&document)).await.map_err(|_| OpenRefusal::Storage)?.map_err(|failure| {
+                match store_refusal(&failure) {
+                    // A share connection opens one document (spec 14.5): any other id is `not_allowed`, also one that no
+                    // document has, so that it learns nothing of other ids.
+                    OpenRefusal::UnknownDocument if conn.share.is_some() => OpenRefusal::NotAllowed,
+                    refusal => refusal,
+                }
+            })?
         };
-        // Share connections are Task 13: a connection with no user opens nothing until then.
-        let user = conn.user.clone().ok_or(OpenRefusal::NotAllowed)?;
         let (readable, writable) = {
-            let database = database.clone();
-            blocking(move || rights(&database, &user, &target)).await.unwrap_or(Err(OpenRefusal::Storage))?
+            let (database, joiner) = (database.clone(), conn.clone());
+            blocking(move || conn_rights(&database, &joiner, &target)).await.unwrap_or(Err(OpenRefusal::Storage))?
         };
         if !readable {
             return Err(OpenRefusal::NotAllowed);

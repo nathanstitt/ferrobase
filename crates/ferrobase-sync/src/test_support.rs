@@ -48,6 +48,38 @@ pub struct TestAuthenticator {
     state: Mutex<AuthState>,
 }
 
+/// The share verifier of the tests (plan 2d-3 Task 13): fixed tokens, each with the claims that a test gave it. A token
+/// that it was not given is `invalid_token`; a token at or after its `expires_at` on the test's clock is
+/// `token_expired`.
+pub struct TestShareVerifier {
+    tokens: Mutex<BTreeMap<String, crate::rooms::share::ShareClaims>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl TestShareVerifier {
+    /// A verifier with no token, whose expiry reads `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> Arc<TestShareVerifier> {
+        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock })
+    }
+
+    /// Makes `token` verify to `claims`.
+    pub fn issue(&self, token: &str, claims: crate::rooms::share::ShareClaims) {
+        self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(token.to_string(), claims);
+    }
+}
+
+impl crate::rooms::share::ShareVerifier for TestShareVerifier {
+    fn verify(&self, token: &str) -> Result<crate::rooms::share::ShareClaims, AuthRefusal> {
+        let claims = self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(token).cloned();
+        let claims = claims.ok_or(AuthRefusal::InvalidToken)?;
+        if self.clock.now_ms() >= claims.expires_at {
+            return Err(AuthRefusal::TokenExpired);
+        }
+        Ok(claims)
+    }
+}
+
 /// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
 const READ_ONLY_API_TOKEN: &str = "api_token_read";
 
@@ -2133,6 +2165,15 @@ impl Client {
         let ready = client.next().await;
         assert_eq!(ready["t"], "ready", "{ready}");
         (client, ready)
+    }
+
+    /// Opens the socket, sends `hello` with the share token `share` (spec 2d section 14.5), and returns the client and
+    /// the first answer, whatever it is (a `ready` or a refusal).
+    pub async fn hello_with_share(port: u16, share: &str) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "share": share})).await;
+        let answer = client.next().await;
+        (client, answer)
     }
 
     /// Opens the socket, sends `hello` with `token`, and returns the client and the first answer, whatever it is (a

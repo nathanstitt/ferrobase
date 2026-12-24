@@ -112,7 +112,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         session: "9f2c41d07a6be3184c55e0a2d7f1b936".into(),
         resumed: true,
         time: 1_765_065_600_000,
-        user: ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() },
+        user: Some(ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() }),
         auth: ReadyAuth { kind: "user", mfa: false, scopes: None },
         limits: WireLimits {
             max_frame_bytes: 1_048_576,

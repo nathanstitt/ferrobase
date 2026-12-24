@@ -23,9 +23,10 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{
     OpenRefusal, Rooms,
-    batch::{Batch, Entry, From, ServerPart, error_frame, frame_for, sync_count},
+    batch::{Batch, Entry, From, Sender, ServerPart, error_frame, frame_for, sync_count},
     compact::{checkpoint, compaction_due, len_of, load_document, weight_of},
     room::Room,
+    share::ShareClaims,
 };
 use crate::{
     server::blocking,
@@ -303,9 +304,16 @@ impl Rooms {
                 self.rebuild(room, &mut work);
                 let refused_users = self.refused_users(room, &batch, refusal);
                 let mut refused_conns = Vec::new();
+                let mut share_refused = false;
                 for entry in batch.entries {
                     match entry.from {
-                        From::Client { conn, joined, counter, user } => {
+                        From::Client { conn, joined, counter, who: Sender::Share(_) } => {
+                            // Spec 14.5: the store refuses a share batch when the share row is gone. The share gets
+                            // `not_allowed`, and the recheck of the room closes the document for it (Review Focus 5).
+                            share_refused = true;
+                            self.send_to(room, conn, joined, error_frame(&document, counter, "not_allowed"));
+                        }
+                        From::Client { conn, joined, counter, who: Sender::User(user) } => {
                             // Ruling 45: only a user whose rule refuses gets the lasting `not_allowed`; each other sender of
                             // the batch gets `storage` and sends its update again.
                             let code = if refused_users.as_ref().is_none_or(|refused| refused.contains(&user.id)) {
@@ -325,6 +333,9 @@ impl Rooms {
                 // opens it again.
                 for (conn, joined) in refused_conns {
                     self.refuse_for_good(room, &work, conn, joined);
+                }
+                if share_refused {
+                    self.queue_room_recheck(room);
                 }
             }
             Outcome::Failed(failure) => {
@@ -357,7 +368,7 @@ impl Rooms {
     fn refused_users(&self, room: &Arc<Room>, batch: &Batch, refusal: AppendRefusal) -> Option<HashSet<ferrobase_data::UserId>> {
         let mut users: Vec<&ferrobase_data::User> = Vec::new();
         for entry in &batch.entries {
-            if let From::Client { user, .. } = &entry.from
+            if let From::Client { who: Sender::User(user), .. } = &entry.from
                 && !users.iter().any(|seen| seen.id == user.id)
             {
                 users.push(user);
@@ -673,17 +684,41 @@ fn append_of(document: &DocumentId, batch: &Batch, data: Vec<u8>) -> AppendBatch
             expect_seq: server.expect_seq,
             version: server.version.clone(),
         },
-        None => {
-            let mut users = Vec::new();
-            for entry in &batch.entries {
-                if let From::Client { user, .. } = &entry.from
-                    && !users.iter().any(|seen: &ferrobase_data::User| seen.id == user.id)
-                {
+        None => AppendBatch { document: document.clone(), data, source: client_source(batch), expect_seq: None, version: None },
+    }
+}
+
+/// The store source of a batch of clients: each distinct user, or the share of a batch of one share (spec 14.5). A batch
+/// that mixes a share with any other sender cannot come (`Rooms::join_batch`); should one come, it has no user, and the
+/// store refuses it (fail closed).
+fn client_source(batch: &Batch) -> BatchSource {
+    let mut users: Vec<ferrobase_data::User> = Vec::new();
+    let mut share: Option<&ShareClaims> = None;
+    let mut mixed = false;
+    for entry in &batch.entries {
+        match &entry.from {
+            From::Client { who: Sender::User(user), .. } => {
+                mixed |= share.is_some();
+                if !users.iter().any(|seen| seen.id == user.id) {
                     users.push(user.clone());
                 }
             }
-            AppendBatch { document: document.clone(), data, source: BatchSource::Users(users), expect_seq: None, version: None }
+            From::Client { who: Sender::Share(claims), .. } => {
+                mixed |= !users.is_empty() || share.is_some_and(|seen| seen != claims.as_ref());
+                share = Some(claims);
+            }
+            From::Server(_) | From::Restore(..) => mixed = true,
         }
+    }
+    match share {
+        _ if mixed => BatchSource::Users(Vec::new()),
+        Some(claims) => BatchSource::Share {
+            collection: claims.share.0.clone(),
+            id: claims.share.1.clone(),
+            document: claims.document.clone(),
+            edit: claims.edit,
+        },
+        None => BatchSource::Users(users),
     }
 }
 

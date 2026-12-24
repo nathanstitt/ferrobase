@@ -157,6 +157,15 @@ describe('parseServerMessage', () => {
         }
     })
 
+    it('reads the ready of a share connection, with no user, and refuses a null user of any other kind (2d spec section 14.5)', () => {
+        const share = { ...fullReady, resumed: false, user: null, auth: { kind: 'share', mfa: false, scopes: null } }
+        expect(parseServerMessage(JSON.stringify(share))).toEqual(share)
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, user: null })), 'a user session with no user').toBeNull()
+        expect(parseServerMessage(JSON.stringify({ ...share, user })), 'a share with a user').toBeNull()
+        const { user: _removed, ...noUser } = share
+        expect(parseServerMessage(JSON.stringify(noUser)), 'a share with no user field').toBeNull()
+    })
+
     it('reads a token frame (1c spec section 9.2), and refuses one that lacks a field', () => {
         const frame = { t: 'token', id: 't1', token: 'eyJ.a.b', expiresAt: 1_765_400_000_000 }
         expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)

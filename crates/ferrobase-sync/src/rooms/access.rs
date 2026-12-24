@@ -195,7 +195,15 @@ impl Rooms {
             affected.extend(schema.dependents_of(collection));
             affected.extend(schema.update_dependents_of(collection));
         }
-        rooms.into_iter().filter(|room| room.opened().is_ok_and(|opened| affected.contains(&opened.target.collection))).collect()
+        // A room with a share connection whose share collection changed: the share row can be gone (spec 14.5; Review
+        // Focus 5). A share connection of the read role never appends, so the store's check of its row never runs for it.
+        let shares_changed = |room: &Arc<Room>| {
+            room.members().iter().any(|(conn, _)| conn.share.as_ref().is_some_and(|claims| collections.contains(&claims.share.0)))
+        };
+        rooms
+            .into_iter()
+            .filter(|room| room.opened().is_ok_and(|opened| affected.contains(&opened.target.collection)) || shares_changed(room))
+            .collect()
     }
 
     /// The recheck of each connection of `room`, on a blocking thread. A check that fails closes the connection with its
@@ -248,11 +256,11 @@ impl Rooms {
         self.apply_roles(room, &roles);
     }
 
-    /// The read right and the edit right of `conn` on the row of `target`, counted as rule checks. A connection with no
-    /// user (a share connection, Task 13) may not read.
+    /// The read right and the edit right of `conn` on the row of `target`, counted as rule checks. A share connection
+    /// (spec 14.5) has both rights of its credential's role on its own document while its share row exists, and none
+    /// after the delete of the row (Review Focus 5); a connection with no user and no share may not read.
     pub(crate) fn checked_rights(&self, database: &Database, conn: &RoomConn, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
-        let Some(user) = conn.user.as_ref() else { return Ok((false, false)) };
-        let rights = super::open::rights(database, user, target);
+        let rights = super::open::conn_rights(database, conn, target);
         self.count_checks(if matches!(rights, Ok((true, _))) { 2 } else { 1 });
         rights
     }

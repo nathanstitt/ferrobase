@@ -222,7 +222,8 @@ export interface ReadyUser {
 
 /** The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. */
 export interface ReadyAuth {
-    kind: 'user' | 'api_token' | 'impersonation'
+    /** `share` for a share connection (2d spec section 14.5), whose `ready.user` is null. */
+    kind: 'user' | 'api_token' | 'impersonation' | 'share'
     mfa: boolean
     scopes: string[] | null
 }
@@ -295,8 +296,9 @@ export type ServerMessage =
           resumed: boolean
           /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
           time: number
-          /** The user of the connection and the role that `hello` read (1c spec section 9.2). */
-          user: ReadyUser
+          /** The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection
+           * (2d spec section 14.5), and only with `auth.kind` `share`. */
+          user: ReadyUser | null
           /** The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2). */
           auth: ReadyAuth
           limits: WireLimits
@@ -678,8 +680,11 @@ export function parseServerMessage(text: string): ServerMessage | null {
     switch (json.t) {
         case 'ready': {
             const limits = parseLimits(json.limits)
-            const user = parseReadyUser(json.user)
             const auth = parseReadyAuth(json.auth)
+            // A share connection has no user, and only it (2d spec section 14.5).
+            const share = auth?.kind === 'share'
+            const user = share && json.user === null ? null : parseReadyUser(json.user)
+            const userOk = share ? json.user === null : user !== null
             return typeof json.protocol === 'number' &&
                 typeof json.seq === 'number' &&
                 typeof json.schemaVersion === 'string' &&
@@ -687,7 +692,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.resumed === 'boolean' &&
                 typeof json.time === 'number' &&
                 Number.isFinite(json.time) &&
-                user &&
+                userOk &&
                 auth &&
                 limits
                 ? {
@@ -773,7 +778,7 @@ function parseReadyUser(value: unknown): ReadyUser | null {
     return { id: value.id, role: value.role }
 }
 
-const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation'])
+const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'share'])
 
 function isSessionKind(value: unknown): value is ReadyAuth['kind'] {
     return SESSION_KINDS.has(value)

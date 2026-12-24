@@ -170,10 +170,34 @@ pub(crate) struct SignRequest<'a> {
 }
 
 /// What a verified token holds.
-pub(crate) struct Verified {
-    pub(crate) subject: String,
-    pub(crate) data: Value,
-    pub(crate) expires_at: i64,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verified {
+    /// The subject that the token was made for.
+    pub subject: String,
+    /// The data of the token.
+    pub data: Value,
+    /// The end of the token, in milliseconds since the Unix epoch.
+    pub expires_at: i64,
+}
+
+/// The subject that the payload of `text` names, read with no check of the MAC: only to choose the key of a later
+/// [`verify`] (the package of a share token of plan 2d-3 ruling 17, whose subject is its package). Never trust it: the
+/// MAC of `verify` covers the package, so a false subject fails there. `None` for a text of a wrong shape.
+#[must_use]
+pub fn claimed_subject(text: &str) -> Option<String> {
+    if text.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    let mut parts = text.split('.');
+    let (Some(TOKEN_HEAD), Some(payload), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let bytes = BASE64URL_NOPAD.decode(payload.as_bytes()).ok()?;
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&bytes) else { return None };
+    match fields.remove("s") {
+        Some(Value::String(subject)) if subject_ok(&subject) => Some(subject),
+        _ => None,
+    }
 }
 
 /// The token of `request`, made at `now_ms`.
@@ -213,7 +237,7 @@ pub(crate) fn sign(key: &dyn TokenKey, package: &str, request: &SignRequest<'_>,
 /// # Errors
 ///
 /// `invalid_token` (one fixed message) for each failure but the expiry; `token_expired` after the end of the token.
-pub(crate) fn verify(key: &dyn TokenKey, package: &str, text: &str, purpose: &str, now_ms: i64) -> Result<Verified, DbError> {
+pub fn verify(key: &dyn TokenKey, package: &str, text: &str, purpose: &str, now_ms: i64) -> Result<Verified, DbError> {
     if text.len() > MAX_TOKEN_BYTES {
         return Err(invalid_token());
     }

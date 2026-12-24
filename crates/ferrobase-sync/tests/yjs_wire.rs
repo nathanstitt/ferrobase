@@ -355,8 +355,8 @@ fn the_sender_keeps_at_most_the_window() {
 }
 
 /// X9: a `hello` has exactly one of `token` and `share`. Both or neither is `invalid_message`, and the socket stays open
-/// (the twin: a `hello` with the token on the same socket). A `share` hello gets `not_allowed` and the close 4002 in 2d-3
-/// Task 8 (Task 13 opens the document).
+/// (the twin: a `hello` with the token on the same socket). A `share` hello to a hub with no share verifier gets
+/// `invalid_token` and the close 4002 (Task 13; `yjs_share` has the hub with a verifier).
 #[tokio::test]
 async fn hello_needs_exactly_one_of_token_and_share() {
     let server = start(SCHEMA).await;
@@ -376,7 +376,7 @@ async fn hello_needs_exactly_one_of_token_and_share() {
     let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "hello", "protocol": 8, "share": "s1"})).await;
     let answer = client.next().await;
-    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("not_allowed")), "{answer}");
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_token")), "{answer}");
     assert_eq!(client.close_code().await, Some(4002));
 }
 

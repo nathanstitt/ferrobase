@@ -2599,6 +2599,15 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function handleMessage(message: ServerMessage) {
         switch (message.t) {
             case 'ready':
+                // A ready with no user answers only a share `hello` (2d spec section 14.5), which this connection never
+                // sends: it has no user to bind its queue and its rows to, so the connection stops.
+                if (message.user === null) {
+                    stopEnded(
+                        new FerrobaseError('invalid_message', 'The server answered the hello of a user as a share connection; the connection stopped'),
+                        'The server gave the connection no user'
+                    )
+                    break
+                }
                 readyUser = message.user
                 readyAuth = message.auth
                 boundUser ??= message.user.id

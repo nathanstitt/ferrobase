@@ -742,6 +742,12 @@ const ENTRIES: &[(&str, Bound)] = &[
         "yjs::store::Database::yjs_target",
         Bound::Unruled("reads the target of one `_yjs_documents` row only, for the sync service that checks the right with it"),
     ),
+    (
+        "yjs::store::Database::yjs_share_exists",
+        Bound::Unruled(
+            "reads whether one share row exists, for the sync service that checks a share connection with it; no row data goes out",
+        ),
+    ),
     ("yjs::store::Database::yjs_seq", Bound::Unruled("reads the sequence of one `_yjs_documents` row only: no row of a collection")),
     (
         "yjs::store::Database::yjs_load",

@@ -119,7 +119,12 @@ fn refusal_of(
             }
             Ok(None)
         }
-        BatchSource::Share { collection, id } => {
+        BatchSource::Share { collection, id, document, edit } => {
+            // The credential binds the share to one document and one role (Task 6 review M6): a share of another
+            // document, or of the read role, writes nothing, also when its row exists.
+            if !edit || target_of(target.clone())? != *document {
+                return Ok(Some(AppendRefusal::NotAllowed));
+            }
             let Some(spec) = schema.collections.get(collection) else { return Ok(Some(AppendRefusal::NotAllowed)) };
             let found = read_row(conn, collection, spec, id).map_err(storage)?;
             Ok(found.is_none().then_some(AppendRefusal::NotAllowed))
@@ -359,6 +364,19 @@ impl Database {
     /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
     pub fn yjs_target(&self, document: &DocumentId) -> Result<DocTarget, StoreError> {
         self.with_reader(|conn| Ok(known(conn, document).and_then(|row| target_of(row.target)))).map_err(read_failure)?
+    }
+
+    /// True when the share row `id` of `collection` exists, read with full authority (spec 14.5): a share connection holds
+    /// while its row exists. A collection that the schema does not have holds no share row.
+    ///
+    /// # Errors
+    ///
+    /// `storage`; `server_busy` when a stop round stopped the read.
+    pub fn yjs_share_exists(&self, collection: &CollectionName, id: &RowId) -> Result<bool, StoreError> {
+        let schema = self.schema();
+        let Some(spec) = schema.collections.get(collection) else { return Ok(false) };
+        let found = self.with_reader(|conn| Ok(read_row(conn, collection, spec, id))).map_err(read_failure)?;
+        Ok(found.map_err(storage)?.is_some())
     }
 
     /// The document sequence of `document` (the number of its last batch): one read of its `_yjs_documents` row. A room

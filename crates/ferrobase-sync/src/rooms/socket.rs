@@ -287,7 +287,7 @@ impl Connection {
     /// A binary frame of the client. The answers in text frames are returned; the binary answers are in
     /// `self.yjs.pending`.
     pub(crate) async fn on_binary(&mut self, bytes: Bytes) -> Vec<ServerMessage> {
-        if self.session.is_none() {
+        if !self.ready() {
             return vec![error("invalid_message", "send hello before a binary frame", None)];
         }
         let now = self.hub.rooms().now();
@@ -463,16 +463,19 @@ impl Connection {
     /// A `state_request`: the checks of the connection (its scopes, its actor), then the open of the room as pending work
     /// of the connection ([`Connection::finish_open`] sends its answer). The frames of the document wait until then.
     async fn state_request(&mut self, frame: YjsFrame) -> Vec<ServerMessage> {
-        let Some(session) = self.session.as_ref() else { return Vec::new() };
         let document = ulid_text(frame.document);
-        let scopes = session.scopes;
-        let conn = RoomConn {
-            id: self.id,
-            user: Some(session.user.clone()),
-            may_write: scopes.is_none_or(|scopes| scopes.write),
-            out: self.yjs.out_tx.clone(),
-            closer: self.hub.closer(self.id),
+        // A share connection (spec 14.5) has no user: the room checks its claims in place of the row rules, and its
+        // role is the role of its credential.
+        let (user, share, scopes) = match (self.session.as_ref(), self.share.as_ref()) {
+            (Some(session), _) => (Some(session.user.clone()), None, session.scopes),
+            (None, Some(share)) => (None, Some(share.claims.clone()), None),
+            (None, None) => return Vec::new(),
         };
+        let may_write = match &share {
+            Some(claims) => claims.edit,
+            None => scopes.is_none_or(|scopes| scopes.write),
+        };
+        let conn = RoomConn { id: self.id, user, share, may_write, out: self.yjs.out_tx.clone(), closer: self.hub.closer(self.id) };
         // A document is data: an API token with no `read` scope opens none.
         if scopes.is_some_and(|scopes| !scopes.read) {
             self.answer_open(OpenDone { document: frame.document, id: document, result: Err(OpenRefusal::NotAllowed) });

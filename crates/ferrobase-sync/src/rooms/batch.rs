@@ -31,6 +31,7 @@ use super::{
     OpenRefusal, Rooms,
     compact::{Load, len_of, load_document, weight_of},
     room::{Opened, Room},
+    share::ShareClaims,
     writer::ServerAppendError,
 };
 use crate::yjs_wire::{FrameKind, YjsFrame, encode_frame, ulid_bytes};
@@ -40,13 +41,41 @@ pub(crate) type Reply = Option<oneshot::Sender<Result<u64, ServerAppendError>>>;
 
 /// Who sent one update of a batch.
 pub(crate) enum From {
-    /// A connection: its id, the number of its join, the client counter of the update, and its user. The answers go only
-    /// to the member of that join: a connection that opened the document again gets none for an update of its old join.
-    Client { conn: u64, joined: u64, counter: u64, user: User },
+    /// A connection: its id, the number of its join, the client counter of the update, and who sent it. The answers go
+    /// only to the member of that join: a connection that opened the document again gets none for an update of its old
+    /// join.
+    Client { conn: u64, joined: u64, counter: u64, who: Sender },
     /// Server code (`yjs.apply`).
     Server(Reply),
     /// A restore of the room, with its edit.
     Restore(ServerEdit, Reply),
+}
+
+/// Who sent a client update: a user (the store checks the update rule) or a share connection (the store checks the share
+/// row, the document and the role of its credential; spec 14.5). A batch of clients holds updates of one kind of sender
+/// only: users, or one share row (`Rooms::join_batch`).
+#[derive(Debug, Clone)]
+pub(crate) enum Sender {
+    /// A user.
+    User(User),
+    /// A share connection, with the claims of its credential.
+    Share(Arc<ShareClaims>),
+}
+
+impl Sender {
+    /// The key of the store source of the sender: equal for two senders whose updates may share one batch (users; one
+    /// share row with one document and role).
+    fn source_key(&self) -> Option<(&ferrobase_data::CollectionName, &ferrobase_data::RowId, &ferrobase_data::yjs::DocTarget, bool)> {
+        match self {
+            Sender::User(_) => None,
+            Sender::Share(claims) => Some((&claims.share.0, &claims.share.1, &claims.document, claims.edit)),
+        }
+    }
+}
+
+/// The store source key of an update of a batch (`Sender::source_key`); `None` for users and for server code.
+fn source_key(from: &From) -> Option<(&ferrobase_data::CollectionName, &ferrobase_data::RowId, &ferrobase_data::yjs::DocTarget, bool)> {
+    if let From::Client { who, .. } = from { who.source_key() } else { None }
 }
 
 /// One update of a batch, applied to the room's document already.
@@ -233,7 +262,7 @@ impl Rooms {
     /// reassembled from chunks (`chunked`). It runs on a blocking thread: the scan and the apply are CPU work, and the
     /// work lock orders it with the other changes of the room.
     pub(crate) fn client_update(&self, room: &Arc<Room>, conn_id: u64, counter: u64, update: Vec<u8>, chunked: bool) -> UpdateAnswer {
-        let (opened, user, first, joined) = {
+        let (opened, who, first, joined) = {
             let mut inner = room.lock();
             let opened = inner.opened.clone();
             let Some(member) = inner.conns.get_mut(&conn_id) else { return UpdateAnswer::Refused("storage") };
@@ -245,9 +274,15 @@ impl Rooms {
                 return UpdateAnswer::Refused("read_only");
             }
             let first = std::mem::replace(&mut member.first_diff, false);
-            let Some(user) = member.conn.user.clone() else { return UpdateAnswer::Refused("not_allowed") };
+            // A share connection writes only with the edit role of its credential (spec 14.5); a connection with no user
+            // and no share writes nothing.
+            let who = match (&member.conn.user, &member.conn.share) {
+                (Some(user), _) => Sender::User(user.clone()),
+                (None, Some(claims)) if claims.edit => Sender::Share(claims.clone()),
+                (None, _) => return UpdateAnswer::Refused("not_allowed"),
+            };
             let Some(opened) = opened else { return UpdateAnswer::Refused("storage") };
-            (opened, user, first, member.joined)
+            (opened, who, first, member.joined)
         };
         if update.len() > self.limits().max_update_bytes && !(chunked && first) {
             return UpdateAnswer::Refused("update_too_large");
@@ -282,7 +317,7 @@ impl Rooms {
             self.rebuild(room, &mut work);
             return UpdateAnswer::Refused(code);
         }
-        self.join_batch(room, &mut work, Entry { update, from: From::Client { conn: conn_id, joined, counter, user } });
+        self.join_batch(room, &mut work, Entry { update, from: From::Client { conn: conn_id, joined, counter, who } });
         UpdateAnswer::Accepted
     }
 
@@ -323,6 +358,17 @@ impl Rooms {
     /// close comes `yjs.batchWindowMs` after its first update on the clock, or at `yjs.batchMaxBytes`.
     fn join_batch(&self, room: &Arc<Room>, work: &mut Work, entry: Entry) {
         let bytes = entry.update.len();
+        // One store source for each batch (spec 14.5): an update of another kind of sender (a share among users, users
+        // after a share, another share row) closes the open batch first, and starts its own.
+        let other_source = work
+            .open
+            .as_ref()
+            .and_then(|batch| batch.entries.first())
+            .is_some_and(|first| source_key(&first.from) != source_key(&entry.from));
+        if other_source && let Some(batch) = work.open.take() {
+            work.closed.push_back(batch);
+            self.queue_room(room);
+        }
         if work.open.is_none() {
             let id = work.new_id();
             work.open = Some(Batch { id, entries: Vec::new(), bytes: 0, server: None });

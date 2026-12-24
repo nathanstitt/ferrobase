@@ -198,12 +198,17 @@ pub struct Loaded {
 pub enum BatchSource {
     /// The users of the batch: the update rule of the row must pass for each.
     Users(Vec<User>),
-    /// A share link: its row must exist.
+    /// A share link (spec 14.5): its row must exist, the share must name the document of the batch, and give the edit
+    /// role.
     Share {
         /// The collection of the share rows.
         collection: CollectionName,
         /// The id of the share row.
         id: RowId,
+        /// The document that the share credential names.
+        document: DocTarget,
+        /// True when the share credential gives the edit role.
+        edit: bool,
     },
     /// Server code. With `notify_from: Some(s)`, a document whose `notified_seq` is `s` moves its mark to the new
     /// sequence (the append of the after-append trigger, ruling 19).

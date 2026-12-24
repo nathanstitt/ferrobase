@@ -1185,6 +1185,7 @@ fn open_auth(
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())), inputs.timer.clone());
+    hub.attach_share_verifier(Arc::new(crate::routes_http::ShareTokens::of(&auth, database.clock())));
     Ok(auth)
 }
 

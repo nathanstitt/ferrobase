@@ -17,6 +17,7 @@ mod batch;
 mod compact;
 pub(crate) mod open;
 mod room;
+pub mod share;
 pub(crate) mod socket;
 mod writer;
 
@@ -117,8 +118,11 @@ impl std::fmt::Debug for Closer {
 pub struct RoomConn {
     /// The id of the connection in the hub.
     pub id: u64,
-    /// The user of the connection. `None` (a share connection, Task 13) is refused until Task 13.
+    /// The user of the connection; `None` for a share connection.
     pub user: Option<User>,
+    /// The claims of a share connection (spec 14.5); `None` for a connection of a user. A connection with neither may
+    /// read nothing.
+    pub share: Option<Arc<share::ShareClaims>>,
     /// False when the scopes of the connection's API token have no `write`: the role is read-only whatever the rule
     /// says.
     pub may_write: bool,
@@ -129,6 +133,17 @@ pub struct RoomConn {
 }
 
 impl RoomConn {
+    /// The principal of the connection for its awareness client ids (ruling 52): `user:<id>` for a user, the share row of
+    /// a share connection (`share:<collection>/<id>`), else the connection itself. A principal stays in the memory of the
+    /// room only; the log names its kind, never the rest.
+    pub(crate) fn principal(&self) -> String {
+        match (&self.user, &self.share) {
+            (Some(user), _) => format!("user:{}", user.id.as_str()),
+            (None, Some(claims)) => claims.principal(),
+            (None, None) => format!("connection:{}", self.id),
+        }
+    }
+
     /// Sends `frame` to the connection. A full queue loses no frame in silence (ruling 44): the connection is closed with
     /// `fell_behind`, and its client syncs again after it connects.
     pub(crate) fn send(&self, frame: Vec<u8>) {

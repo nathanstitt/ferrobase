@@ -1,0 +1,589 @@
+//! Share connections (plan 2d-3 Task 13; spec 2d section 14.5; rulings 16, 17 and 52): a `hello` with `share` makes a
+//! connection with no user. It opens only the document of its credential, with the role of its credential, and no JSON
+//! frame other than `ping` and `token` does anything. The credential holds while its share row exists and until its
+//! expiry; share connections count against the connection limit under `share:<share row id>`.
+//!
+//! The tokens are fixed texts of a test verifier. The batch window and the expiry run on a `TestClock`; the Yjs client
+//! ids are fixed. A test that proves that a frame did not come reads a later frame that must come first.
+use std::{sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use ferrobase_data::{
+    CollectionName, RowId,
+    yjs::{DocTarget, DocumentId},
+};
+use ferrobase_sync::{
+    limits::{HubConfig, Limits, YjsLimits},
+    rooms::{AppendOptions, share::ShareClaims},
+    test_support::{Client, Frame, TestClock, TestServer, TestShareVerifier, start_with_config_and_clock, test_id},
+    yjs_wire::{FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_state_reply, ulid_bytes},
+};
+use serde_json::{Value, json};
+
+/// `docs`: each user reads and edits each row; the root `meta` is protected. `shares`: the share rows.
+const SCHEMA: &str = r#"{
+    "formatVersion": 7,
+    "collections": {
+        "shares": {
+            "fields": { "doc": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "docs": {
+            "fields": { "body": { "type": "yjs", "required": true, "protectedKeys": ["meta"] } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The batch window of the tests.
+const WINDOW: Duration = Duration::from_millis(20);
+
+/// The time of the test clock at the start.
+const START: i64 = 1_800_000_000_000;
+
+/// The fixed Yjs client ids of the tests.
+const S_ID: u64 = 7;
+const W_ID: u64 = 98;
+
+/// A server on a test clock with the rows `d1` and `d2` of `docs` and the share rows `s1` and `s2`, and its share
+/// verifier.
+async fn server_with(tune: impl FnOnce(&mut Limits)) -> (TestServer, TestClock, Arc<TestShareVerifier>) {
+    let clock = TestClock::at(START);
+    let mut limits = Limits { yjs: YjsLimits { batch_window: WINDOW, ..YjsLimits::default() }, ..Limits::default() };
+    tune(&mut limits);
+    let config = HubConfig { limits, ..HubConfig::default() };
+    let server = start_with_config_and_clock(SCHEMA, config, clock.clone()).await;
+    let verifier = TestShareVerifier::new(Arc::new(clock.clone()));
+    server.hub.attach_share_verifier(verifier.clone());
+    let mut ops = Vec::new();
+    for name in ["d1", "d2"] {
+        ops.push(json!({"op": "insert", "collection": "notes/docs", "row": {"id": test_id(name), "body": document_of(name)}}));
+    }
+    for (share, doc) in [("s1", "d1"), ("s2", "d1")] {
+        ops.push(json!({"op": "insert", "collection": "notes/shares", "row": {"id": test_id(share), "doc": test_id(doc)}}));
+    }
+    write(&server, Value::Array(ops)).await;
+    (server, clock, verifier)
+}
+
+/// `server_with` the default limits.
+async fn server() -> (TestServer, TestClock, Arc<TestShareVerifier>) {
+    server_with(|_| {}).await
+}
+
+/// Writes `ops` with full authority and waits until the rooms have checked the access of their connections after it.
+async fn write(server: &TestServer, ops: Value) -> u64 {
+    let seq = server.write_full(ops).unwrap();
+    server.hub.rooms().until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+    seq
+}
+
+/// The document id of the row `name`.
+fn document_of(name: &str) -> String {
+    test_id(&format!("b{name}"))
+}
+
+/// The 128 bits of a document id.
+fn bits(document: &str) -> [u8; 16] {
+    ulid_bytes(&DocumentId::from(document)).expect("a test id is a ULID")
+}
+
+/// The target of the document of the row `name`.
+fn target(name: &str) -> DocTarget {
+    DocTarget { collection: CollectionName::parse("notes/docs").unwrap(), record: RowId::from(test_id(name)), field: "body".into() }
+}
+
+/// The claims of a credential for the document of the row `doc`, with the share row `share`, that ends at `expires_at`.
+fn claims(doc: &str, edit: bool, share: &str, expires_at: i64) -> ShareClaims {
+    ShareClaims {
+        document: target(doc),
+        edit,
+        share: (CollectionName::parse("notes/shares").unwrap(), RowId::from(test_id(share))),
+        package: "notes".into(),
+        expires_at,
+    }
+}
+
+/// A token of `verifier` for the document `d1` and the share row `s1`, of the edit role when `edit`, valid for an hour.
+fn token(verifier: &TestShareVerifier, edit: bool) -> String {
+    let token = if edit { "share-edit" } else { "share-read" };
+    verifier.issue(token, claims("d1", edit, "s1", START + 3_600_000));
+    token.to_string()
+}
+
+/// A share client with the token `token`, after its `ready`.
+async fn share_client(server: &TestServer, token: &str) -> Client {
+    let (client, ready) = Client::hello_with_share(server.port, token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    client
+}
+
+/// A lib0 unsigned varint.
+fn varuint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = u8::try_from(value & 0x7f).unwrap();
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// A Yjs v1 update of one string item (ASCII `text`) of `client` at `clock`, at the start of the root `root` (one ASCII
+/// letter).
+fn item_in(root: u8, client: u64, clock: u64, text: &str) -> Vec<u8> {
+    let mut update = Vec::new();
+    varuint(1, &mut update);
+    varuint(1, &mut update);
+    varuint(client, &mut update);
+    varuint(clock, &mut update);
+    update.push(4);
+    varuint(1, &mut update);
+    varuint(1, &mut update);
+    update.push(root);
+    varuint(u64::try_from(text.len()).unwrap(), &mut update);
+    update.extend_from_slice(text.as_bytes());
+    varuint(0, &mut update);
+    update
+}
+
+/// `item_in` the root `t`.
+fn item(client: u64, clock: u64, text: &str) -> Vec<u8> {
+    item_in(b't', client, clock, text)
+}
+
+/// A y-protocols awareness update of one entry (client id, clock, state JSON).
+fn awareness(id: u64, clock: u64, state: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    varuint(1, &mut out);
+    varuint(id, &mut out);
+    varuint(clock, &mut out);
+    varuint(u64::try_from(state.len()).unwrap(), &mut out);
+    out.extend_from_slice(state.as_bytes());
+    out
+}
+
+/// The client ids of the entries of an awareness update.
+fn awareness_ids(update: &[u8]) -> Vec<u64> {
+    fn read(bytes: &[u8], at: &mut usize) -> u64 {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+    let mut at = 0;
+    let count = read(update, &mut at);
+    let mut ids = Vec::new();
+    for _ in 0..count {
+        ids.push(read(update, &mut at));
+        let _clock = read(update, &mut at);
+        let length = usize::try_from(read(update, &mut at)).unwrap();
+        at += length;
+    }
+    ids
+}
+
+/// A frame of the client.
+fn frame(kind: FrameKind, document: &str, seq: u64, payload: Vec<u8>) -> YjsFrame {
+    YjsFrame { kind, document: bits(document), seq, payload: Bytes::from(payload) }
+}
+
+/// The next binary frame; the `commit` frames of the row writes come between and are skipped.
+async fn next_yjs(client: &mut Client) -> YjsFrame {
+    loop {
+        match client.next_frame().await {
+            Frame::Binary(frame) => return frame,
+            Frame::Json(message) if message["t"] == "commit" => {}
+            Frame::Json(message) => panic!("expected a binary frame, got {message}"),
+        }
+    }
+}
+
+/// Sends a `state_request` of `document` with the empty state vector, and gives the next binary frame.
+async fn request(client: &mut Client, document: &str) -> YjsFrame {
+    client.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    next_yjs(client).await
+}
+
+/// Opens `document` and gives the read-only flag of its `state_reply`.
+async fn open(client: &mut Client, document: &str) -> bool {
+    let reply = request(client, document).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    read_state_reply(&reply.payload).unwrap().read_only
+}
+
+/// The code of a frame with a JSON `{code, message}` payload of `kind` for `document`, with the seq `seq`.
+fn code_of(frame: &YjsFrame, kind: FrameKind, document: &str, seq: u64) -> String {
+    assert_eq!((frame.kind, frame.document, frame.seq), (kind, bits(document), seq), "{frame:?}");
+    let body: Value = serde_json::from_slice(&frame.payload).unwrap();
+    body["code"].as_str().unwrap().to_string()
+}
+
+/// A probe of `document`: a `chunk_ack` that names no transfer. Gives the binary frames that came before its `error`
+/// `transfer_order`. The frames of a document wait behind an update of it that runs.
+async fn settle(client: &mut Client, document: &str) -> Vec<YjsFrame> {
+    client.send_yjs(&frame(FrameKind::ChunkAck, document, 0, chunk_ack_payload(0, 0).to_vec())).await;
+    let mut frames = Vec::new();
+    loop {
+        let next = next_yjs(client).await;
+        let body: Option<Value> = serde_json::from_slice(&next.payload).ok();
+        let code = body.as_ref().and_then(|body| body["code"].as_str());
+        if (next.kind, next.seq, next.document, code) == (FrameKind::Error, 0, bits(document), Some("transfer_order")) {
+            return frames;
+        }
+        frames.push(next);
+    }
+}
+
+/// Sends `update` with the counter `counter` to `document`, and gives the frames that came for it before the probe.
+async fn send(client: &mut Client, document: &str, counter: u64, update: Vec<u8>) -> Vec<YjsFrame> {
+    client.send_yjs(&frame(FrameKind::Update, document, counter, update)).await;
+    settle(client, document).await
+}
+
+/// Reads the `ack` of the counter `counter`, and gives its document sequence.
+async fn ack(client: &mut Client, counter: u64) -> u64 {
+    let ack = next_yjs(client).await;
+    assert_eq!((ack.kind, ack.seq), (FrameKind::Ack, counter), "{ack:?}");
+    read_ack(&ack.payload).unwrap()
+}
+
+/// Server code with the Yjs client id `W_ID` writes the document of `d1`: each connection with it open gets one
+/// `update`, after each frame that the room sent to it before.
+async fn mark(server: &TestServer, clock: u64) {
+    let options = AppendOptions {
+        expect_seq: None,
+        version_label: None,
+        notify_from: None,
+        check_server_id: true,
+        source: ferrobase_data::yjs::BatchSource::Server { notify_from: None },
+    };
+    server.hub.rooms().server_append(&target("d1"), item(W_ID, clock, "w"), options).await.unwrap();
+}
+
+/// The binary frames that came to `client` before the next update of `d1` from server code.
+async fn before_mark(client: &mut Client) -> Vec<YjsFrame> {
+    let mut frames = Vec::new();
+    loop {
+        let next = next_yjs(client).await;
+        let from_mark = ferrobase_yjs::scan_update(&next.payload, &ferrobase_yjs::PRODUCTION_READ_LIMITS)
+            .is_ok_and(|scan| scan.groups.iter().any(|(client, _, _)| *client == W_ID));
+        if next.kind == FrameKind::Update && from_mark {
+            return frames;
+        }
+        frames.push(next);
+    }
+}
+
+/// H1: a `share` hello gets `ready` with `user` null and `auth.kind` `share`. The twin: a user's `ready` names its user.
+#[tokio::test]
+async fn a_share_hello_gets_ready_with_no_user() {
+    let (server, _clock, verifier) = server().await;
+    let token = token(&verifier, false);
+    let (_share, ready) = Client::hello_with_share(server.port, &token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(ready["user"], Value::Null, "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "share", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["resumed"], false, "{ready}");
+    assert!(ready["limits"]["maxDocuments"].is_u64(), "{ready}");
+    let (_alice, ready) = Client::connect_with_token(server.port, &format!("test:{}", test_id("alice"))).await;
+    assert_eq!(ready["user"]["id"], test_id("alice").as_str(), "{ready}");
+    assert_eq!(ready["auth"]["kind"], "user", "{ready}");
+}
+
+/// A share token that does not verify is `invalid_token`, and one past its end `token_expired`; each closes with 4002.
+/// The twin is H1.
+#[tokio::test]
+async fn a_refused_share_token_closes_4002() {
+    let (server, _clock, verifier) = server().await;
+    verifier.issue("old", claims("d1", true, "s1", START));
+    for (token, code) in [("nothing", "invalid_token"), ("old", "token_expired")] {
+        let (mut client, answer) = Client::hello_with_share(server.port, token).await;
+        assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some(code)), "{token}: {answer}");
+        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4002), "{token}");
+    }
+}
+
+/// H2 (ruling 16; Review Focus 5): each JSON frame of a share connection other than `ping` and `token` is refused with
+/// `not_allowed` before its own handling, with its id (a `write` gets a `writeResult`, a `call` a `callResult`). `ping`
+/// gets `pong`; `token` is refused by its own handling, which only a signed-in session passes. The socket stays open.
+#[tokio::test]
+async fn each_json_frame_of_a_share_connection_is_not_allowed() {
+    let (server, _clock, verifier) = server().await;
+    let mut share = share_client(&server, &token(&verifier, true)).await;
+    let frames = [
+        ("sub", json!({"t": "sub", "id": "q1", "collection": "notes/docs", "where": null})),
+        ("agg", json!({"t": "agg", "id": "q2", "collection": "notes/docs", "where": null, "measures": [{"fn": "count", "as": "n"}]})),
+        ("keys", json!({"t": "keys", "sub": "q1", "n": 1, "add": [test_id("d1")]})),
+        ("unsub", json!({"t": "unsub", "id": "q1"})),
+        ("write", json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": []})),
+        ("call", json!({"t": "call", "id": "c1", "name": "notes.f", "args": {}})),
+        ("chsub", json!({"t": "chsub", "id": "h1", "channel": "notes.room"})),
+        ("chunsub", json!({"t": "chunsub", "id": "h1"})),
+        ("chpub", json!({"t": "chpub", "id": "h1", "data": 1})),
+        ("hello", json!({"t": "hello", "protocol": 8, "token": "test:x"})),
+    ];
+    for (kind, message) in frames {
+        share.send(message.clone()).await;
+        let answer = share.next().await;
+        let code = match answer["t"].as_str() {
+            Some("writeResult" | "callResult") => answer["error"]["code"].as_str(),
+            _ => answer["code"].as_str(),
+        };
+        assert_eq!(code, Some("not_allowed"), "{kind}: {answer}");
+        let id = message.get("id").or_else(|| message.get("sub"));
+        assert_eq!(answer.get("id"), id, "{kind}: the answer carries the id: {answer}");
+    }
+    share.send(json!({"t": "token", "id": "t1"})).await;
+    let answer = share.next().await;
+    assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some("not_allowed"), Some("t1")), "{answer}");
+    share.send(json!({"t": "ping"})).await;
+    assert_eq!(share.next().await["t"], "pong", "ping passes, and the socket stays open");
+}
+
+/// H3 (Review Focus 5): a share connection opens only the document of its credential. A `state_request` of another
+/// document, or of an id that no document has, is `closed` `not_allowed`; the twin: its own document opens.
+#[tokio::test]
+async fn a_share_opens_only_its_document() {
+    let (server, _clock, verifier) = server().await;
+    let mut share = share_client(&server, &token(&verifier, true)).await;
+    let other = request(&mut share, &document_of("d2")).await;
+    assert_eq!(code_of(&other, FrameKind::Close, &document_of("d2"), 0), "not_allowed");
+    let none = request(&mut share, &document_of("d9")).await;
+    assert_eq!(code_of(&none, FrameKind::Close, &document_of("d9"), 0), "not_allowed", "no hint that the id has no document");
+    assert!(!open(&mut share, &document_of("d1")).await, "its own document opens, with the edit role");
+}
+
+/// H4: a share of the read role opens its document read-only, and its update is dropped with `read_only`. The edit twin
+/// opens it to edit, and its update commits and goes to the other connections.
+#[tokio::test]
+async fn a_read_share_cannot_edit() {
+    let (server, clock, verifier) = server().await;
+    let document = document_of("d1");
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert!(!open(&mut alice, &document).await);
+    let mut reader = share_client(&server, &token(&verifier, false)).await;
+    assert!(open(&mut reader, &document).await, "the read role is read-only");
+    let frames = send(&mut reader, &document, 1, item(S_ID, 0, "r")).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Error, &document, 1), "read_only");
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document).await, "the edit role edits");
+    assert!(send(&mut editor, &document, 1, item(S_ID, 0, "e")).await.is_empty());
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut editor, 1).await, 1);
+    let update = next_yjs(&mut alice).await;
+    assert_eq!((update.kind, update.seq), (FrameKind::Update, 1), "{update:?}");
+    assert_eq!(server.database.yjs_seq(&DocumentId::from(document.as_str())).unwrap(), 1);
+}
+
+/// Spec 14.5 (each append batch of a share connection is `BatchSource::Share`): a user's update and a share's update in
+/// one batch window go to the store as two batches, each of one source, and both commit. The user's update comes first
+/// and the share's joins its window, so a mixed batch would have no source that lets both write.
+#[tokio::test]
+async fn a_share_update_and_a_user_update_in_one_window_both_commit() {
+    let (server, clock, verifier) = server().await;
+    let document = document_of("d1");
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert!(!open(&mut alice, &document).await);
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document).await);
+    assert!(send(&mut alice, &document, 1, item(11, 0, "u")).await.is_empty());
+    assert!(send(&mut editor, &document, 1, item(S_ID, 0, "s")).await.is_empty());
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut alice, 1).await, 1, "the user's batch commits");
+    clock.advance(WINDOW);
+    let share_ack = next_yjs(&mut editor).await;
+    let share_ack = if share_ack.kind == FrameKind::Update { next_yjs(&mut editor).await } else { share_ack };
+    assert_eq!((share_ack.kind, share_ack.seq), (FrameKind::Ack, 1), "the share's batch commits: {share_ack:?}");
+    assert_eq!(read_ack(&share_ack.payload).ok(), Some(2));
+    assert_eq!(server.database.yjs_seq(&DocumentId::from(document.as_str())).unwrap(), 2);
+}
+
+/// Spec 14.5: an edit share still obeys the protected keys (`protected_key`). The twin: an edit of another root passes.
+#[tokio::test]
+async fn an_edit_share_obeys_protected_keys() {
+    let (server, _clock, verifier) = server().await;
+    let document = document_of("d1");
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document).await);
+    let frames = send(&mut editor, &document, 1, item_in(b'm', S_ID, 0, "x")).await;
+    assert!(frames.is_empty(), "the root `m` is not protected: {frames:?}");
+    let mut meta = Vec::new();
+    varuint(1, &mut meta);
+    varuint(1, &mut meta);
+    varuint(S_ID, &mut meta);
+    varuint(1, &mut meta);
+    meta.push(4);
+    varuint(1, &mut meta);
+    varuint(4, &mut meta);
+    meta.extend_from_slice(b"meta");
+    varuint(1, &mut meta);
+    meta.push(b'x');
+    varuint(0, &mut meta);
+    let frames = send(&mut editor, &document, 2, meta).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Error, &document, 2), "protected_key");
+}
+
+/// H5 (Review Focus 5): the delete of the share row refuses the next append of the share in the store, and closes the
+/// document for the share with `closed` `not_allowed`. The recheck of the delete is held at a gate while the update
+/// goes to the store, so the store's own check of the share row refuses it: no row is written. (Under ruling 50 the
+/// room holds the `not_allowed` of the refused update for the recheck, which closes the share first: the client gets the
+/// `closed`.) The twin: before the delete, an update of the share commits.
+#[tokio::test]
+async fn deleting_the_share_row_refuses_the_next_append() {
+    let (server, clock, verifier) = server().await;
+    let document = document_of("d1");
+    let id = DocumentId::from(document.as_str());
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document).await);
+    assert!(send(&mut editor, &document, 1, item(S_ID, 0, "a")).await.is_empty());
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut editor, 1).await, 1, "the twin: the share row exists");
+    let rooms = server.hub.rooms().clone();
+    let gate = rooms.hold_next_recheck();
+    let seq = server.write_full(json!([{"op": "delete", "collection": "notes/shares", "id": test_id("s1")}])).unwrap();
+    gate.reached().await;
+    assert!(send(&mut editor, &document, 2, item(S_ID, 1, "b")).await.is_empty(), "the member still edits until its recheck");
+    clock.advance(WINDOW);
+    rooms.until("the batch ends", |rooms| rooms.room(&id).is_some_and(|room| room.uncommitted() == 0)).await;
+    assert_eq!(server.database.yjs_seq(&id).unwrap(), 1, "the store refused the append of the deleted share");
+    gate.release();
+    rooms.until("the recheck of the delete", |rooms| rooms.rechecked_through() >= seq).await;
+    let closed = next_yjs(&mut editor).await;
+    assert_eq!(code_of(&closed, FrameKind::Close, &document, 0), "not_allowed");
+}
+
+/// Review Focus 5 (a read share never appends): the delete of the share row closes the document for a share at the
+/// recheck of the commit, with `closed` `not_allowed`. The twin: the delete of another share row of the same collection
+/// leaves it open, and it gets the next update.
+#[tokio::test]
+async fn deleting_the_share_row_closes_a_read_share() {
+    let (server, _clock, verifier) = server().await;
+    let document = document_of("d1");
+    let mut reader = share_client(&server, &token(&verifier, false)).await;
+    assert!(open(&mut reader, &document).await);
+    write(&server, json!([{"op": "delete", "collection": "notes/shares", "id": test_id("s2")}])).await;
+    mark(&server, 0).await;
+    assert!(before_mark(&mut reader).await.is_empty(), "another share row: the share stays");
+    write(&server, json!([{"op": "delete", "collection": "notes/shares", "id": test_id("s1")}])).await;
+    let closed = next_yjs(&mut reader).await;
+    assert_eq!(code_of(&closed, FrameKind::Close, &document, 0), "not_allowed");
+    let room = server.hub.rooms().room(&DocumentId::from(document.as_str())).unwrap();
+    assert_eq!(room.connections(), 0, "the share left the room");
+}
+
+/// H6: a share connection closes with 4002 at the expiry of its credential, on the clock of the rooms. The twin: a
+/// millisecond before, it is open.
+#[tokio::test]
+async fn an_expired_share_closes_4002() {
+    let (server, clock, verifier) = server().await;
+    verifier.issue("short", claims("d1", true, "s1", START + 1_000));
+    let waits = clock.waits();
+    let mut share = share_client(&server, "short").await;
+    clock.sleeping(waits + 1).await;
+    clock.advance(Duration::from_millis(999));
+    share.send(json!({"t": "ping"})).await;
+    assert_eq!(share.next().await["t"], "pong", "open before the expiry");
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(share.read_close().await, Some((4002, "token_expired".to_string())));
+}
+
+/// H7: share connections count against the limit of connections of a user under `share:<share row id>`. The third
+/// connection of one share row is `too_many_connections`; another share row, and a user, are counted apart; after a close
+/// the share row has a place again.
+#[tokio::test]
+async fn share_connections_count_under_their_share_key() {
+    let (server, _clock, verifier) = server_with(|limits| limits.max_connections_per_user = 2).await;
+    let token = token(&verifier, false);
+    verifier.issue("other", claims("d1", false, "s2", START + 3_600_000));
+    let first = share_client(&server, &token).await;
+    let _second = share_client(&server, &token).await;
+    let (mut third, answer) = Client::hello_with_share(server.port, &token).await;
+    assert_eq!(answer["code"], "too_many_connections", "{answer}");
+    assert!(third.read_close().await.is_some());
+    let _other = share_client(&server, "other").await;
+    let _alice = Client::connect(server.port, &test_id("alice")).await;
+    let open = server.hub.open_sockets();
+    drop(first);
+    server.hub.until("the first share connection ends", |hub| hub.open_sockets() < open).await;
+    let _again = share_client(&server, &token).await;
+}
+
+/// H8: a `hello` with both `token` and `share` is `invalid_message`. The twin is H1.
+#[tokio::test]
+async fn hello_with_token_and_share_is_invalid_message() {
+    let (server, _clock, verifier) = server().await;
+    let token = token(&verifier, true);
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "protocol": 8, "token": format!("test:{}", test_id("alice")), "share": token})).await;
+    let answer = client.next().await;
+    assert_eq!(answer["code"], "invalid_message", "{answer}");
+}
+
+/// Ruling 52: an awareness client id is bound to the first principal that uses it in a room. After the user who used it
+/// left, a share connection cannot set its state (or null it): the frame is dropped with no error, and the server logs
+/// one warning for each (room, client id, principal), with the kinds of the two principals only. The pass twin: the
+/// user connects again and uses its id.
+#[tokio::test]
+async fn a_share_cannot_take_the_awareness_id_of_a_user_who_left() {
+    let (logs, ()) = ferrobase_testlog::capture_async(async {
+        let (server, _clock, verifier) = server().await;
+        let document = document_of("d1");
+        let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+        assert!(!open(&mut watcher, &document).await);
+        let mut alice = Client::connect(server.port, &test_id("alice")).await;
+        assert!(!open(&mut alice, &document).await);
+        alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{\"a\":1}"))).await;
+        let joined = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&joined.payload), [11], "{joined:?}");
+        alice.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+        let left = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&left.payload), [11], "the leave of alice: {left:?}");
+        let mut share = share_client(&server, &token(&verifier, false)).await;
+        assert!(open(&mut share, &document).await);
+        for (clock, state) in [(5, "{\"evil\":1}"), (6, "null"), (7, "{\"evil\":2}")] {
+            share.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, clock, state))).await;
+        }
+        // Another user (the watcher) cannot take the id either; the snapshot of alice below shows that it is dropped.
+        watcher.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 8, "{\"b\":1}"))).await;
+        // The probe: the share's own id goes to the room after the dropped frames.
+        share.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(30, 1, "{\"s\":1}"))).await;
+        let next = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&next.payload), [30], "the frames for id 11 were dropped: {next:?}");
+        assert!(settle(&mut share, &document).await.is_empty(), "the drop sends no error");
+        let mut again = Client::connect(server.port, &test_id("alice")).await;
+        assert!(!open(&mut again, &document).await);
+        let snapshot = next_yjs(&mut again).await;
+        assert_eq!(awareness_ids(&snapshot.payload), [30], "the snapshot has no state of id 11: {snapshot:?}");
+        again.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 3, "{\"a\":2}"))).await;
+        let back = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&back.payload), [11], "the twin: the same user uses its id again: {back:?}");
+    })
+    .await;
+    let warnings = logs.events_named("an awareness client id of another principal");
+    let kinds: Vec<(Option<&str>, Option<&str>)> = warnings.iter().map(|event| (event.field("bound"), event.field("sender"))).collect();
+    assert_eq!(kinds, [(Some("user"), Some("share")), (Some("user"), Some("user"))], "{warnings:?}");
+    for event in warnings {
+        assert_eq!(event.level, tracing::Level::WARN);
+        // The line itself (its message and fields) names no principal. The span of the sending connection is the context
+        // of each line of that connection (the user id of a user's connection, as for any of its lines).
+        let line = format!("{} {:?}", event.message, event.fields);
+        for secret in [test_id("alice"), test_id("bob"), test_id("s1"), "share-read".to_string()] {
+            assert!(!line.contains(&secret), "the log line names no principal: {line}");
+        }
+        assert!(!format!("{event:?}").contains("share-read"), "no part of the log names the credential: {event:?}");
+        assert!(event.field("room").is_some(), "{event:?}");
+    }
+}
