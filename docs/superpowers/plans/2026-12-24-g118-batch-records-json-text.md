@@ -441,3 +441,311 @@ Starts only after the rawvalue-guard PR merges into main. `raw_value` stays on i
 - [ ] **Step 2: Write the tests (red first):** one per stored-json read path that the scan serves (`Value::from_stored` for a `json` field; the capture conversion `capture::convert_row`; `read_row` of the write path): a stored object whose first key is `$serde_json::private::Number` or `$serde_json::private::RawValue` gives the storage error of the untrusted_json refusal (from_stored `Err(StoredValueError::Json(_))`-equivalent; `read_row` a `storage` WriteError; `to_changes` an unreadable row).
 - [ ] **Step 3:** move the `Checked` scan and the R15/R25 fallbacks to the untrusted_json API (the token keys are refused there, so the fallbacks go). Keep the no-value scan and B2.
 - [ ] **Step 4:** run the new tests, `reassign_memory`, scalar/field_write tests, fmt, workspace clippy. Commit.
+
+---
+
+# Part G120 (folded in by owner order, 2026-12-24)
+
+Owner accepted D6-D11 as recommended: D6 `jsonBytes(record, field)` from ferrobase:server; D7 stored-text bytes while unread, else JSON.stringify bytes, 0 for a missing key, TypeError for bad arguments; D8 `ctx.record = {...}` stays allowed and sends the whole record; D9 accessor property; D10 (a); D11 compare the text and send nothing when equal. The README states that an unread json field keeps its exact stored text as a fix, with examples 1.50 and an integer above 2^53. Order: Task 5, Tasks 7-8, Task 3, Task 6.
+
+
+Draft plan tasks for the G118 plan (`docs/superpowers/plans/2026-12-24-g118-batch-records-json-text.md`). Checked on
+commit ca6b7e872. Line numbers are of that commit. Owner order: after Task 5, before Task 3. Spec: TinyCld G120
+(`tinycld-v1-reports/tinycld/FERROBASE-GAPS.md:165`).
+
+## Spec text (binding, from G120)
+
+- A `json` field comes to a hook as its text and is parsed at its first read.
+- The answer of a `before` hook has only the fields that the hook set. A `json` value that no code read or changed goes
+  back as its text, with no copy and no parse. A change inside a value that was read still works
+  (`record.data.items.push(x)` is stored).
+- A hook can get the size in bytes of a `json` field with no parse.
+- The hook input is built from `StoredJson::text()`, never from `serde_json::to_value(row)`.
+- Tests (red first): with a 20 ms hook limit, an empty `before` hook passes a create and a rename of a record with
+  512 KB of `{}` objects; a hook that changes a value inside the field stores it; a record with 9,000 small actions
+  under a 20 ms limit.
+- TinyCld facts: the cost follows the number of JSON values, not the bytes (24-28k values stop a 33 ms limit;
+  1k/5k/9k small actions = 4.3/20/38 ms on an M4 Pro; CI runners are 1.6-2x slower). Today, 512 KB of `{}`: create
+  180 ms, update 240 ms; one text of 512 KB: 5 ms.
+
+## Facts (checked on the code)
+
+### a. The hook input and answer today
+
+- Rows reach JS in these inputs (`HookInput`, `crates/ferrobase-data/src/session.rs:222-254`):
+  - Guard: `values` (create: the row sent; update: the `set`), `old` (from `Database::stored_rows`,
+    `server_read.rs:395`, so `StoredJson`). Built at `lease.rs:647-655`.
+  - Before: `record` (create: the row sent, `Value::Json`; update: `new` = `old` merged with `set` by
+    `prepare_update`, so the unchanged json field is the same `StoredJson` as in `old`; delete: the stored row),
+    `old` (update only). Built at `lease.rs:656-662` (`serde_json::to_value(record)` at `:657`, `row_value` at
+    `:631-633`).
+  - BeforeCommit: `changes[i].record` / `.old` (`RecordChange`, `session.rs:185-194`). Built at `lease.rs:663-676`.
+  - After: `record`, `old` (`AfterRun`, `after.rs:32-47`). Built at `after.rs:557-569` (`to_value` at `:559`, `:561`).
+  - Seat (`lease.rs:724-753`) and offboard (`lease.rs:687-699`) inputs hold fixed scalar user fields only: no row, no
+    json. No change.
+- `input_text` (`lease.rs:638-682`) builds a `serde_json::Value` tree of the whole context, then `to_string`. Under
+  R14, `StoredJson`'s `Serialize` parses its text into a transient tree (`scalar.rs:217-222`), so `to_value` parses
+  every stored json field. This runs on the writer thread before `begin`: not in the hook CPU budget, but in the write.
+- JS (`server_module.js`): `runCall` (`:2853-2902`) does `JSONParse(input)` (`:2861`). For a create/update `before`
+  hook, after `entry.run(context)` it does `JSONStringify(recordValue('the record of a before hook', context.record))`
+  (`:2899`). `recordValue` (`:1795-1803`) calls `plainValue` → `safeCopy` (`:1757-1792`), a deep copy of every value.
+  The engine reads `{ result, record }` (`engine.rs:654-655`, `CallEnd::Done { result, record }`).
+- Rust answer: `result_of` (`lease.rs:568-599`) → `parse_row` (`:613-618`): `serde_json::from_str` into a `Map`, then
+  `RowValue::from_json` per field. `HookReply::Record(Row)` (`session.rs:278-285`) is the whole row.
+  `run_before_hooks` (`database.rs:2559-2597`) replaces the row with it (`:2590`). Then `normalize` and
+  `check_types(.., true)` (`database.rs:2415-2416` create, `:2452-2453` update), `update_row` (`:2462`).
+- The contract: a create/update `before` hook changes `record` in place and returns nothing (spec
+  `docs/specs/2026-12-06-js-runtime-3-design.md:930`, decision 7 at `:1402`; `client/src/server.d.ts:507-533`,
+  `readonly record: Rec<A>`). At run time `context` is not frozen, so `ctx.record = {...}` today replaces the record
+  (`runCall` reads `context.record` after the call). A key that the hook deletes is missing from today's answer.
+- The hook CPU budget is the CPU time of the runtime thread from the first turn (`engine.rs:1351`, `:1520-1556`). It
+  holds the JS string of `input`, `JSONParse`, the hook, `recordValue` and `JSONStringify`. It does not hold Rust's
+  `input_text` or `parse_row`.
+- Where CPU goes today for 512 KB of `{}` (about 174,700 values; 3 bytes each):
+
+  | Step | Where | Passes over 174,700 values | In hook budget |
+  |---|---|---|---|
+  | `to_value` (R14 parse of `StoredJson`) | Rust, `lease.rs:657`, `:632` | 1 create, 2 update | no |
+  | `to_string` of the context | Rust, `lease.rs:681` | 1 / 2 | no |
+  | `JSONParse(input)` | JS, `server_module.js:2861` | 1 / 2 | yes |
+  | `recordValue` / `safeCopy` | JS, `:2899` | 1 | yes (the largest: G120 "most of the cost is the copy back") |
+  | `JSONStringify` of the answer | JS, `:2899` | 1 | yes |
+  | `parse_row` | Rust, `lease.rs:615` | 1 | no |
+  | `check_types` walk of `Value::Json` | Rust, `database.rs:2453` | 1 | no |
+  | `update_row` compare `StoredJson` vs `Json` (R9: parse) | Rust, `database.rs:2462`, `:1561-1576` | 1 | no |
+
+### b. Design of the lazy parse (recommendation)
+
+- Rust sends each `Value::Json` and each `Value::StoredJson` of a row as text. A row on the wire keeps its key order;
+  a json field's value is a marker object `{"t": <index>}` into a top-level `texts` array of JSON strings (the
+  `StoredJson::text()`; for `Value::Json`, `serde_json::to_string` of it). Rust never sends another object or array as
+  a top-level row value (`Value::from_json` makes a scalar of every scalar, `scalar.rs:389-391`), so a marker cannot
+  be confused with data. Equal texts in one input are sent once (the `old` and `record` of an update share the text of
+  an unchanged field). This is an internal wire of the embedded module: not hard to reverse.
+- `JSONParse` of the input then reads one string per text: a scan of bytes, no value nodes.
+- JS: `hookRecord(wire, texts)` makes the record object. Each scalar field is a data property, as today. Each json
+  field is an accessor (enumerable, configurable) whose getter parses the text at the first read with `JSONParse` and
+  keeps the value in a closure; later reads give the same object. Its setter keeps the new value and marks the field
+  set. The state lives in a closure table, not in the descriptor, so `Object.freeze(record)`, `Reflect.get` with
+  another receiver and `delete` keep working.
+- Change detection, options:
+  - (i) A read field is always sent back (stringified). Cost: only when read; one parse + one stringify.
+  - (ii) Deep proxies. Cost on every access and every nested object; rejected.
+  - (iii) A read field is stringified and compared with its text; equal → not sent (Rust keeps its own value, the
+    same `StoredJson`), else sent. Same JS cost as (i) plus one string compare; it saves Rust `parse_row`,
+    `check_types`, the `update_row` parse, and keeps the stored text byte-equal.
+  - Recommendation: (i)+(iii). Each case where the texts differ (number text such as `1.50`, whitespace of a
+    raw-SQL text, an integer above 2^53) falls back to today's behavior (the JS value is stored).
+- The answer (in the `record` slot of `CallEnd::Done`, internal): `{"set": {name: value}, "removed": [name]}`.
+  - A json field with our accessor in place: not read → omitted; read → (iii); set → sent.
+  - A json field whose descriptor is no longer ours (`Object.defineProperty`, `delete` then a new value): sent as the
+    value it has now.
+  - A scalar field: sent when its value is not `===` the value of the input (all are primitives).
+  - A key the input did not have: sent. A key of the input that the record no longer has: in `removed`.
+  - `ctx.record` replaced with another plain object (today allowed at run time): the whole new record is sent in
+    `set`, and each input key it lacks in `removed` (today's answer exactly). See D8.
+  - Each sent value goes through `plainValue` (strict writer, `invalid_row` with its field), as today.
+- Rust merge: in `Lease::call_now` (`lease.rs:328-354`), which still owns `call.input` (`HookInput::Before { record,
+  .. }`): clone the input row (an `Arc` clone per `StoredJson`), apply `set` with `RowValue::from_json` (as
+  `parse_row`), remove `removed`, and give `HookReply::Record(full_row)`. `ferrobase-data` and `HookReply` do not
+  change; `normalize` and `check_types(.., true)` run on the merged row as today (a `StoredJson` fits with no walk, R1).
+- An `old` (update, guard), a guard's `values`, the `changes` of `beforeCommit`, and the rows of an `after` hook are
+  lazy too (same builder, nothing sent back). Guard input comes from `stored_rows` (`StoredJson`) and the client's
+  `set` (`Value::Json`): both go as text.
+
+### c. The size in bytes
+
+- No size API exists in `client/src/server.d.ts` (checked: `bytes`/`size` appear only for files, channels, kv,
+  listeners). TinyCld asks for it to replace its interim limit (one report definition at most 128 KiB and 16,000
+  parts).
+- `native.utf8Length` exists (`server_module.js:877-883`; a native count, no JS loop). For a field not read and not
+  set, the size is `native.utf8Length(text)`: the stored text's UTF-8 bytes (no parse; no new wire field). For a field
+  read or set (or a plain object that is not a hook record), the size is `native.utf8Length(JSONStringify(value))`.
+- Options for the public name (D6): (a) `jsonBytes(record, field)`, a function exported from `ferrobase:server`;
+  works on `record`, `old`, `values`, `changes[i].record`, an `after` record, and any plain object. (b)
+  `ctx.jsonBytes(field)` on `before` and guard contexts, for `record` only. (c) `sizeOf(record, field)`.
+  Recommendation: (a). (c) reads as memory size; (b) does not reach `old` or `changes`.
+
+### d. The 9,000 small actions test
+
+- "Actions" (TinyCld automation rules): a `json` array of small objects. Shape for the test: `actions` = 9,000
+  objects `{"op":"set","field":"status","value":"done"}` (4 values each, 36,000 values; about 380 KB). Today about
+  38 ms on an M4 Pro for an empty hook, so red at 20 ms.
+- What G120 improves: an unread field costs no parse; a read field costs one parse (and, with (iii), one stringify).
+  Only the unread case has a margin that holds on CI at 20 ms (estimate after: about 1-2 ms for the string scan; CI 2x).
+  A reading hook at 20 ms is not safe: parse + stringify of 36,000 values is about 2 of today's 3-4 passes (estimate
+  19-25 ms on an M4 Pro). So the reading cases are tested by what they store and by identity
+  (`record.actions === record.actions`), not by time (D10).
+- Limits in tests: `HookLimits` (`session.rs:410-447`): `record` (the `before` hooks of one op), `commit`
+  (`beforeCommit`), `guard`. The database reads `Options::hook_limits` (`database.rs:310`); the guard limit is
+  `PoolSettings::guard_limits.guard` (`tests/hook_cpu.rs:306`). A CPU test uses `SystemTimer` for the pool and for
+  `Options::hook_timer` (the rule of `tests/hook_cpu.rs:6-8`); the harness of `tests/after.rs:124-147` uses a held
+  timer, so the new file copies it with `SystemTimer`.
+
+### e. Guards, the seat check and `old`
+
+- Guards: `Pool::guard` (`tests/hook_cpu.rs:290-301` shows the call) runs the guard through `Lease::call`, so through
+  `input_text`: the same lazy builder serves `values` and `old`. A guard answers nothing.
+- Seat check (`database.rs:2423-2425`, `:2457-2459`): runs after the `before` hooks on the merged row. `SeatInput`
+  holds scalar user fields only (`lease.rs:745-755`). No change.
+- `old` of an update: lazy, with the same text as `record` for an unchanged field (sent once); a separate cache, so a
+  change to `record.data` does not show in `old.data`. A change to `old` is ignored, as today.
+- Out of scope, for the coordinator: spec 9.1 says a guard's `values` and `old` are frozen
+  (`docs/specs/2026-12-06-js-runtime-3-design.md:917`); `runCall` does not freeze them today.
+
+### f. Observable changes for app code
+
+- A json field of a hook record is an accessor property (`Object.getOwnPropertyDescriptor` shows `get`/`set`).
+  `JSON.stringify(record)`, spread, `Object.keys`, `structuredClone` work as before (they read, so they parse).
+- An unread json field keeps its stored text exactly through a `before` hook (whitespace of a raw-SQL text, `1.50`,
+  integers above 2^53). Today the round trip through JS rewrites them. This is a fix; Task 3 documents it.
+
+---
+
+### Task 7: hook rows come to JS as text, parsed at the first read (G120 input, size)
+
+**Files:**
+- Create: `crates/ferrobase-js/src/hook_input.rs` (the writer of a hook row: scalars as today, each `Value::Json` /
+  `Value::StoredJson` as a `{"t":i}` marker; the `texts` table with equal texts once; writes with
+  `serde_json::Serializer` straight to a `String`, no `serde_json::Value` of a row). Add `mod hook_input;` to
+  `crates/ferrobase-js/src/lib.rs`.
+- Modify: `crates/ferrobase-js/src/lease.rs` `input_text` (`:638-682`): guard `values`/`old`, before `record`/`old`,
+  beforeCommit `changes[i].record`/`.old` through `hook_input`; remove `row_value` (`:631-633`) when no caller is left.
+  `input_text` stays the one place that builds the text.
+- Modify: `crates/ferrobase-js/src/after.rs` `input_text` (`:557-569`): `record`, `old` through `hook_input`.
+- Modify: `crates/ferrobase-js/src/server_module.js`: `hookRecord(wire, texts)` beside `recordValue` (`:1795`);
+  `runCall` (`:2853-2902`) turns the rows of the contexts of `guard`, `before`, `beforeCommit` and `after` into hook
+  records after `JSONParse(input)` (`:2861`), only when the input has `texts` (a test input such as
+  `{"record":{}}`, `tests/hook_cpu.rs:116`, stays valid). New export `jsonBytes` in the export object (`:3014-3016`).
+  Task 7 keeps today's answer (`recordValue` of the whole record): it reads every json field, so it parses them.
+- Modify: `client/src/server.d.ts`: `export function jsonBytes(record: object, field: string): number` beside
+  `newId` (`:1607`), with its doc text (D6, D7).
+- Not touched: `runtime.rs`, `error.rs`, `web_natives.rs` (another agent edits them). `native.utf8Length` is only
+  called.
+- Create: `crates/ferrobase-js/tests/hook_json_text.rs`; add `mod hook_json_text;` to `crates/ferrobase-js/tests/main.rs`.
+
+**Interfaces:**
+- Consumes: `StoredJson::text()` (`scalar.rs:199`), `Value::Json`, `Row`.
+- Produces (internal): `hook_input::write_row(row, &mut Texts) -> serde_json::Result<...>` (shape for the
+  implementer); input wire: rows with `{"t":i}` markers and a top-level `texts: [string]`. JS: `hookRecord`.
+- Produces (public, D6/D7): `jsonBytes(record, field): number` from `ferrobase:server`.
+
+- [ ] **Step 1: Write the tests** in `tests/hook_json_text.rs`. Harness: a copy of `server_with` of `tests/after.rs:124-147`
+  with `SystemTimer` (pool and `Options::hook_timer`), a schema `notes/notes` with `title` (text), `data` (json),
+  `actions` (json), `count` (int); seeds by raw SQL on the writer (`Database::with_writer`), as
+  `tests/batch_records.rs:268` (`large_json`). Writes as a client user, as `after.rs` `Server::write`.
+  - `a_before_commit_hook_passes_a_rename_beside_512_kb_of_objects_at_20_ms`: `HookLimits { commit: 20 ms, .. }`, an
+    empty `hooks.beforeCommit('notes/notes', () => {})`; a rename of a row whose `data` is 512 KB of `{}`: `Ok`, the
+    title changed. Red today (G120: 16 ms at 256 KB, record and old both parsed).
+  - `a_guard_passes_an_update_beside_1_mib_of_objects_at_20_ms`: `PoolSettings::guard_limits.guard = 20 ms`, an empty
+    guard on update; `old.data` is 1 MiB of `{}`: `Ok`. Red today (one parse of about 350,000 values).
+  - `a_json_field_is_parsed_once_and_old_is_its_own_copy`: a `before` update hook sets
+    `record.title = String(record.data === record.data) + ':' + String(record.data !== old.data)`; stored title is
+    `true:true`.
+  - `json_bytes_gives_the_size_with_no_read`: stored `data` = `{ "a" : "é" }` (raw SQL, 15 bytes); a `before` update
+    hook sets `record.count = jsonBytes(record, 'data')`; stored `count == 15`. Then a hook that sets
+    `record.data = { b: 2 }` and `record.count = jsonBytes(record, 'data')`: `count == 7`. `jsonBytes(old, 'data')`
+    in the same hook gives 15. `jsonBytes({ x: [1] }, 'x') == 3` (a plain object).
+  - `json_bytes_checks_its_arguments`: per D7 (`jsonBytes(null, 'a')` and `jsonBytes(record, 1)` throw `TypeError`;
+    a missing key gives the value of D7).
+  - `an_after_hook_of_a_row_with_512_kb_of_objects_runs`: an `after` update hook that writes `kv` a mark; the shared
+    call memory of the test settings (`support::CALL_MEMORY`, 16 MiB, `tests/support/mod.rs:841`); the mark is set. Red expected today (the parse
+    of 174,700 `{}` in JS is above 16 MiB, estimate). If it is green before the change, report it to the controller and
+    keep it as a guard test.
+  - `the_module_exports_exactly_the_names_that_the_declarations_give` (`tests/load.rs:554`): it fails once `jsonBytes`
+    is in only one of the two places; it is the check of the export.
+- [ ] **Step 2: Run; expect FAIL** (the two time tests end `HookTimeout`; `jsonBytes` is not exported). Run:
+  `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-g118 -- env CARGO_BUILD_JOBS=16 cargo test -p ferrobase-js --test integration hook_json_text::`.
+  Record the first red.
+- [ ] **Step 3: Implement** the Files items. No `serde_json::to_value` of a row remains in `lease.rs` or `after.rs`
+  (a `grep -n "to_value" crates/ferrobase-js/src/lease.rs crates/ferrobase-js/src/after.rs` in the report; `user_value`
+  and offboard/seat contexts keep `json!`).
+- [ ] **Step 4: Run** the Step 1 tests, `cargo test -p ferrobase-js --test integration hook_cpu:: after:: offboard:: seat:: load::`,
+  `cargo test -p ferrobase-js --lib lease::`, `cargo fmt --all --check`, `cargo clippy -p ferrobase-js --all-targets -- -D warnings`.
+  Expected: PASS.
+- [ ] **Step 5: Commit** `feat(js): a json field comes to a hook as its text and is parsed at its first read`.
+
+### Task 8: the answer of a `before` hook has only the fields that it set (G120 answer)
+
+**Files:**
+- Modify: `crates/ferrobase-js/src/server_module.js` `runCall` (`:2896-2901`): for a create/update `before` hook, the
+  `record` text is the patch `{"set":{…},"removed":[…]}` of section b (each sent value through `plainValue`), not
+  `JSONStringify(recordValue(...))`. `ctx.record` replaced: per D8.
+- Modify: `crates/ferrobase-js/src/lease.rs`: `result_of` (`:568-599`) gives the patch for `HookKind::Before` +
+  create/update; `call_now` (`:328-354`) merges it into the row of `call.input` (`HookInput::Before { record, .. }`)
+  and gives `HookReply::Record(row)`; `parse_row` (`:613-618`) reads `set` (same per-value read,
+  `RowValue::from_json`). A patch that is not `{"set": object, "removed": [string]}` is
+  `HookError::Failed("the record of a create or update hook is not a JSON object")` (today's text).
+- No change in `ferrobase-data` (`HookReply` and `run_before_hooks` keep the full row).
+- Test: `crates/ferrobase-js/tests/hook_json_text.rs`.
+
+**Interfaces:**
+- Consumes: Task 7 (hook records, `texts`).
+- Produces (internal): the patch text of the `record` slot of `CallEnd::Done`.
+
+- [ ] **Step 1: Write the tests** in `tests/hook_json_text.rs`:
+  - `an_empty_before_hook_passes_a_create_and_a_rename_of_512_kb_of_objects_at_20_ms` (the G120 bar):
+    `HookLimits { record: 20 ms, .. }`, `hooks.before('notes/notes', 'create', () => {})` and the same for update.
+    A create whose `data` is 512 KB of `{}` (sent as `Value::Json`): `Ok`. A rename of a row seeded by raw SQL with
+    that `data`: `Ok`; the title changed; the stored `data` text is byte-equal to the seed.
+  - `an_empty_before_hook_keeps_the_stored_json_text` (no time; the proof of "no copy, no parse"): stored `data` =
+    `{ "a" : [ 1 , 2 ], "n": 12345678901234567890 }` (raw SQL); a rename with an empty hook; the stored text is
+    byte-equal. Red today (the round trip rewrites it compact, and the integer loses precision).
+  - `a_change_inside_a_json_value_is_stored`: stored `data` = `{"items":[1,2]}`; hook `record.data.items.push(3)` on
+    update; stored value is `{"items":[1,2,3]}`. The same on create.
+  - `a_read_json_field_that_did_not_change_is_stored_as_before`: hook reads `record.data.items.length` into
+    `record.count`; the stored `data` equals the seed by value and `count == 2`.
+  - `the_answer_keeps_set_delete_and_add_of_a_field`: hooks that (a) set `record.data = { b: 1 }`, (b)
+    `delete record.title` on create (the type check then decides, as today: assert the same outcome as a write with no
+    `title`), (c) add `record.count = 5`, (d) `Object.freeze(record)` after a read (no error), (e) replace a json field
+    with `Object.defineProperty(record, 'data', { value: [1], enumerable: true })`. Each stored result as named.
+  - `a_replaced_record_is_stored_whole` (per D8a): `ctx.record = { ...ctx.record, title: 'x' }` on update stores
+    `title == 'x'` and the same `data` by value. (Per D8b instead: the assignment throws a `TypeError`, the write fails
+    with `server_error`.)
+  - `two_before_hooks_see_the_record_as_the_first_left_it`: hook 1 changes `record.data.items.push(3)`, hook 2 reads
+    `record.data.items.length` into `record.count`: `count == 3`.
+  - `a_before_hook_passes_a_rename_and_a_create_of_9000_small_actions_at_20_ms`: `HookLimits { record: 20 ms, .. }`,
+    empty `before` hooks on create and update; `actions` = 9,000 × `{"op":"set","field":"status","value":"done"}`
+    (create sends it; the rename seeds it by raw SQL): both `Ok`; the stored `actions` has 9,000 entries.
+  - `a_reading_hook_of_9000_small_actions_counts_them`: hook `record.count = record.actions.length` at the default
+    record limit (100 ms): `count == 9000`. Not a time test (D10).
+- [ ] **Step 2: Run; expect FAIL** (the time tests end `HookTimeout { limit: Record }`; the text test differs). Run:
+  `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-g118 -- env CARGO_BUILD_JOBS=16 cargo test -p ferrobase-js --test integration hook_json_text::`.
+  Record the first red.
+- [ ] **Step 3: Implement** the Files items.
+- [ ] **Step 4: Run** the Step 1 tests, `cargo test -p ferrobase-js --test integration hook_cpu:: after:: batch_records:: primitives:: seat::`,
+  `cargo test -p ferrobase-js --lib lease::`, `cargo test -p ferrobase-data --test integration hook_session::`,
+  `cargo fmt --all --check`, `cargo clippy -p ferrobase-js --all-targets -- -D warnings`. Expected: PASS.
+- [ ] **Step 5: Commit** `feat(js): a before hook answers only the fields that it set`.
+
+Task 3 (docs) adds: a json field of a hook record is read lazily (an accessor); an unread json field keeps its stored
+text; `jsonBytes`; the cost rule (a read costs one parse and one write-back check) in README "CPU time of the
+`before` hooks of one record" (`README.md:5964`) and the hooks table (`README.md:5885-5893`); spec 9.2
+(`docs/specs/2026-12-06-js-runtime-3-design.md:930`).
+
+---
+
+## Decisions for the owner (hard to reverse: public names and behavior)
+
+| # | Decision | Options | Recommendation |
+|---|---|---|---|
+| D6 | Name of the size API | (a) `jsonBytes(record, field)` exported from `ferrobase:server`; (b) `ctx.jsonBytes(field)` on `before`/guard contexts; (c) `sizeOf(record, field)` | (a): one function for `record`, `old`, `values`, `changes`, `after` rows and plain objects; "bytes" says the unit. |
+| D7 | What `jsonBytes` gives | Unread field: UTF-8 bytes of the stored text (a raw-SQL text counts its whitespace). Read or set field, or a plain object: UTF-8 bytes of `JSON.stringify` of the value now. A missing key or `undefined`: (a) 0; (b) `TypeError`; (c) `undefined` | (a) 0, and `TypeError` for a record that is not an object or a field that is not a string. |
+| D8 | `ctx.record = {...}` in a `before` hook (allowed at run time today; the type says `readonly`) | (a) keep it: the whole new record is the answer, as today; (b) make `record` non-writable: the assignment throws `TypeError` | (a): no app breaks; only that rare case pays the full cost. (b) later is a break. |
+| D9 | A json field of a hook record is an accessor property | (a) accept and document; (b) a `Proxy` record that shows data descriptors | (a): a Proxy costs on every access and adds a trap surface. |
+| D10 | The 9,000-actions test | (a) empty hook at 20 ms (create and rename) + a reading hook checked by its stored count at the default limit; (b) also a reading hook at 20 ms | (a): a reading hook pays one parse and one write-back check (estimate 19-25 ms on an M4 Pro, more on CI), so (b) would flake. |
+| D11 | A read field that did not change | (a) stringify and compare with the text; equal → Rust keeps its value; (b) always send it back | (a): same JS cost, keeps the stored text, saves the Rust parse, type walk and compare. |
+
+## Proposed rulings (with cost if wrong)
+
+| # | Ruling | Cost if wrong |
+|---|---|---|
+| R32 | Every `Value::Json` and `Value::StoredJson` of a hook row goes to JS as text, lazily parsed: guard `values`/`old`, `before` `record`/`old`, `beforeCommit` `changes`, `after` `record`/`old`. Seat and offboard inputs do not change (no row). | None: same values at the first read. |
+| R33 | The row wire is internal: a `{"t":i}` marker per json field, in key order, and a top-level `texts` array; equal texts in one input are sent once (text compare, no new API on `StoredJson`). A test input with no `texts` is read as today. | A wire change later is internal to the binary. |
+| R34 | The `before` answer is a patch `{set, removed}`, merged in `Lease::call_now` with the input row; `HookReply::Record` keeps the full row and `ferrobase-data` does not change. | A shared-type change later if another session needs the patch. |
+| R35 | A scalar field is sent back when it is not `===` its input value; every non-json value of a hook row is a primitive. | A hook that sets a field to the same value sends nothing: the row is the same. |
+| R36 | A field the hook deleted is in `removed`; the merged row is the row that today's whole-record answer gives. | None. |
+| R37 | `jsonBytes` calls `native.utf8Length` (no size on the wire, no change in `runtime.rs`); a read or set field is stringified. | A read field's size costs one stringify. |
+| R38 | Hook CPU tests at 20 ms are only for cases where no json value is parsed (margin of 10x or more on CI); cases that read are tested by what they store and by identity. | A slow regression of the read path is not caught by time. |
+| R39 | An unread json field keeps its stored text exactly through a `before` hook (whitespace, number text, integers above 2^53); a read field whose JS text differs from its stored text is stored as JS wrote it (today's behavior). | A raw-SQL text with whitespace keeps it (as R2). |
+| R40 | The `after` hook rows are in scope (same builder). If the 512 KB `after` test is green before the change, it stays as a guard test and the controller is told. | One more test file area; none in production. |
