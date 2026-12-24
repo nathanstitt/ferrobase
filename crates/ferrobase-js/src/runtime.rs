@@ -1930,8 +1930,9 @@ impl State {
         self.entry.borrow().clone()
     }
 
-    /// Drops each JS value that this state holds: the open requests and the entry function (the rule of the drop,
-    /// step 1).
+    /// Drops each JS value that this state holds: the open requests, the entry function, the saved getters of
+    /// `DataView.prototype` and the saved `Object.getOwnPropertyDescriptor` (the rule of the drop, step 1). A value that
+    /// is left keeps the runtime from being freed.
     pub(crate) fn clear_values(&self) {
         let requests = std::mem::take(&mut *self.requests.borrow_mut());
         drop(requests);
@@ -1939,6 +1940,8 @@ impl State {
         drop(entry);
         let views = self.views.borrow_mut().take();
         drop(views);
+        let descriptor = self.descriptor.borrow_mut().take();
+        drop(descriptor);
     }
 }
 
