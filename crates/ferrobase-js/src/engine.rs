@@ -1361,13 +1361,15 @@ impl Engine {
             call.meter = Some(Meter { cpu: turn_cpu, wall: turn_wall });
         }
         let rest = self.calls.get(&top).and_then(|call| call.rest(turn_cpu, turn_wall));
-        if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
+        // A call past its end before its turn runs no JS. On a shared thread that is its deadline (an answer that waited
+        // in the mailbox): the interrupt handler would let a short turn run to its end, as QuickJS polls it only now and
+        // then. On a write runtime it is the CPU budget or the deadline (`past_end`).
+        let early = if counted { past_end(rest, deadline, turn_wall) } else { (deadline <= timer.now()).then_some(TimeoutOf::Call) };
+        if let Some(of) = early {
+            // The JS value of the action (the resolve function of an answer) goes before the end: a value that is left
+            // at the release of the runtime keeps the runtime aside for good, with its places.
+            drop(action);
             return self.finish(id, CallEnd::Timeout(of)).await;
-        }
-        // A shared call whose deadline passed before its turn (an answer that waited in the mailbox) runs no JS. The
-        // interrupt handler would let a short turn run to its end: QuickJS polls it only now and then.
-        if !counted && deadline <= timer.now() {
-            return self.finish(id, CallEnd::Timeout(TimeoutOf::Call)).await;
         }
         let Some(unit) = self.unit_of(id) else {
             return Flow::Go;

@@ -229,13 +229,49 @@ fn a_shared_call_whose_deadline_is_past_ends_timeout_with_no_start_and_no_load()
     );
 }
 
+/// The bundle of the late-answer tests: `a` marks its runtime, awaits one request and then a second one; `b` gives the
+/// mark of its runtime, or `fresh` in a new runtime.
+const LATE_ANSWER: &str =
+    "jobs.define('a', async () => { globalThis.used = 'old'; await __test.wait('a'); await __test.wait('late'); return 'a' })
+jobs.define('b', () => globalThis.used ?? 'fresh')
+";
+
 /// G105 (a): an answer that reaches a shared call after its deadline ends the call `timeout` with no turn: the JS after
-/// the `await` does not run, so its second request never comes.
+/// the `await` does not run, so its second request never comes. The runtime of the call is dropped, not kept aside (the
+/// resolve function of the answer goes before the end), so the one place of the thread is free again; the next call on
+/// it gets a new runtime, not the timed-out one, although the thread keeps one idle runtime.
 #[test]
 fn a_turn_whose_deadline_is_past_ends_with_no_js() {
-    let body = code("jobs.define('a', async () => { await __test.wait('a'); await __test.wait('late'); return 'a' })\n");
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls: 1, call_memory_bytes, turn_limit, idle_runtimes: 1 };
     let timer = TestTimer::held();
-    let thread = start(&body, shared(), timer.clone());
+    let thread = start(&code(LATE_ANSWER), kind, timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    driver.started(1);
+    let (request, text) = driver.request(1);
+    assert_eq!(text, "wait:a");
+    timer.advance(Duration::from_secs(2));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    // `Ended` goes out after the release of the runtime, so the kept count is final here.
+    assert_eq!(
+        (driver.next(1), thread.kept()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), 0),
+        "the call ends with no turn after its deadline, and its runtime is not kept aside; seen: {:?}",
+        driver.seen()
+    );
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"fresh\""), "the one place is free again, and the next call gets a new runtime");
+}
+
+/// G105 (a), the write path: an answer that reaches a call of a write runtime after its deadline ends the call
+/// `timeout` with no turn. The runtime is made again, and the old one is dropped, not kept aside: the resolve function
+/// of the answer goes before the end. The next call runs on the new runtime.
+#[test]
+fn a_late_answer_on_a_write_runtime_keeps_no_runtime_aside() {
+    let timer = TestTimer::held();
+    let thread = start(&code(LATE_ANSWER), RuntimeKind::Write, timer.clone());
     let mut driver = Driver::new(timer.clone());
     let deadline = driver.after(Duration::from_secs(1));
     driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
@@ -245,11 +281,13 @@ fn a_turn_whose_deadline_is_past_ends_with_no_js() {
     timer.advance(Duration::from_secs(2));
     thread.answer(1, request, "null".to_string()).unwrap();
     assert_eq!(
-        driver.next(1),
-        Some(CallEvent::Ended(timeout(TimeoutOf::Call))),
-        "the call ends with no turn after its deadline; seen: {:?}",
+        (driver.next(1), thread.kept()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), 0),
+        "the call ends with no turn after its deadline, and the old runtime is not kept aside; seen: {:?}",
         driver.seen()
     );
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"fresh\""), "the next call runs on the new runtime");
 }
 
 /// The memory limit of a call runtime ends only its call. A call that does not catch the error ends `OutOfMemory`,
