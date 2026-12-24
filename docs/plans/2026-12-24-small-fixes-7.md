@@ -813,6 +813,14 @@ Controller ruling (names): one server-code function in the style of `push.send` 
 
 - [ ] Red tests; schema + session ends + register check + removeDevices; green; README + server.d.ts; commit.
 
+### Task 35: G130 (privacy; data loss with no error) a job run again replays a transaction only when its ops are the same (owner add)
+
+**Files:** `crates/ferrobase-data/src/database.rs` (~2905 `transaction_hash` and the job write-key path; `job_write_hash`), `crates/ferrobase-data/src/tx.rs` (the commit of a `db.transaction` in a job run), the job-run diverged state (grep `diverged`, `job_replay_diverged`), README (the job text "Each write of a run has a write key"). Test: crates/ferrobase-data/tests (jobs tests) and crates/ferrobase-js/tests (a job loop through server code).
+
+Rule (owner): a `db.transaction` in a job run is keyed by its place (fixed hash) today; at the first commit, store the hash of the transaction's ops (`job_write_hash` of the ops that it wrote) with its key. On a run again, run the transaction function; if its ops hash equals the stored one, roll it back and give the stored answer; if it differs, it is a divergence: set diverged, log `job_replay_diverged` once, and commit the new work for real, as for a record write. Check it with G118's diverged-run changes (`records: false`, `written_not_sent`) so the two rules stay one rule: merge origin/main first if G118 has merged; else read the G118 branch (/Users/nas/code/ferrobase-g118) and keep the same state names and log. Overlap: g118 changes these write paths — run this task after G118 merges.
+
+- [ ] Red tests: `a_job_loop_cut_at_its_limit_and_run_again_deletes_every_row` (20,000 rows; the loop "read what remains, delete it in a transaction" is cut at its time limit by a test seam, not a sleep; after the run again, 0 rows remain), `a_rerun_that_writes_the_same_ops_does_not_write_twice` (the stored answer comes back; one commit), `a_rerun_with_some_same_and_some_new_transactions` (same ones replay, the first new one diverges, `job_replay_diverged` logged once, all new work committed). Implement; green; README rule; commit.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
