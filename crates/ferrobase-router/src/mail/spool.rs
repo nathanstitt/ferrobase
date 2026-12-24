@@ -255,6 +255,9 @@ impl SpoolFile {
 
 impl Drop for SpoolFile {
     fn drop(&mut self) {
+        // This blocking unlink runs on the runtime only when a session is dropped before `remove` (a cut or a panic):
+        // the normal path removes the file on a blocking thread. One unlink in a directory that the router owns is
+        // short, and a file left here would hold its room of the spool until the next start.
         drop(self.file.take());
         if let Some(name) = self.name.take()
             && let Err(error) = fsat::unlink_at(self.spool.inner.dir.as_fd(), fsat::os(&name))

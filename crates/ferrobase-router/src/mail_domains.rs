@@ -442,20 +442,31 @@ impl MailDomains {
     }
 
     /// After a change of the status or of the flag `hidden` of `org`: the purge removes its domains under the org lock;
-    /// each other change makes the table and the TLS names of its domains follow the org.
+    /// each other change makes the table and the TLS names of its domains follow the org. The table is read again once,
+    /// also when the rows of the org cannot be read or removed (it reads each row itself).
     ///
     /// # Errors
     /// The failure of the store when the rows of a purged org cannot be removed (the purge stops, and the org stays
     /// `purging`).
     pub async fn org_changed(&self, org: &OrgRow) -> Result<(), StoreError> {
         let domains = if org.purged || org.status == OrgStatus::Purging {
-            let _org = self.inner.lifecycle.hold(&org.slug).await;
-            self.inner.store.remove_mail_domains_of(&org.id).await?
+            let removed = {
+                let _org = self.inner.lifecycle.hold(&org.slug).await;
+                self.inner.store.remove_mail_domains_of(&org.id).await
+            };
+            match removed {
+                Ok(domains) => domains,
+                Err(error) => {
+                    self.reload_table_logged().await;
+                    return Err(error);
+                }
+            }
         } else {
             match self.inner.store.mail_domains_of(&org.id).await {
                 Ok(rows) => rows.into_iter().map(|row| row.name).collect(),
                 Err(error) => {
-                    tracing::error!(org = %org.slug, error = %error, "the mail domains of the org cannot be read; their route and TLS names did not change");
+                    tracing::error!(org = %org.slug, error = %error, "the mail domains of the org cannot be read; their TLS names did not change");
+                    self.reload_table_logged().await;
                     return Ok(());
                 }
             }
@@ -463,8 +474,10 @@ impl MailDomains {
         if domains.is_empty() {
             return Ok(());
         }
+        self.reload_table_logged().await;
         for domain in domains {
-            self.refresh(&domain).await;
+            let _one = self.inner.refresh.lock().await;
+            self.follow_tls_locked(&domain).await;
         }
         Ok(())
     }
@@ -603,9 +616,26 @@ impl MailDomains {
     /// from the store. A name that the router still wants for another reason is not released.
     async fn refresh(&self, domain: &str) {
         let _one = self.inner.refresh.lock().await;
+        self.reload_table_locked_logged().await;
+        self.follow_tls_locked(domain).await;
+    }
+
+    /// Reads the table of the MX route again; a failure is logged (the table does not change).
+    async fn reload_table_logged(&self) {
+        let _one = self.inner.refresh.lock().await;
+        self.reload_table_locked_logged().await;
+    }
+
+    /// [`MailDomains::reload_table_locked`], with the failure logged; the caller holds the lock of the refresh.
+    async fn reload_table_locked_logged(&self) {
         if let Err(error) = self.reload_table_locked().await {
             tracing::error!(error = %error, "the store cannot read the mail domains; the table of the MX route did not change");
         }
+    }
+
+    /// Makes the TLS name `mail.<domain>` follow the domain `domain` (ACME mode); the caller holds the lock of the
+    /// refresh.
+    async fn follow_tls_locked(&self, domain: &str) {
         let Some(tls) = self.inner.tls.as_ref().filter(|tls| tls.is_acme()) else { return };
         let names = match router_names(&self.inner.settings, &self.inner.store).await {
             Ok(names) => names,

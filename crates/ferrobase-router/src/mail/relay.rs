@@ -3,7 +3,8 @@
 //! The router opens the org (at most [`OPEN_WAIT`]), connects to the listener socket of its shard, writes the one
 //! preamble with the listener of the port, the client's address and the server name `-` (the session is plain: ruling
 //! 23), and runs one SMTP client session in at most [`RELAY_TIME`]: the greeting, `EHLO <mxHostname>`, `MAIL FROM`,
-//! the `RCPT` lines of the org, `DATA`, the bytes of the spool file (stuffed as the client sent them), `.`, and `QUIT`.
+//! the `RCPT` lines of the org, `DATA`, the bytes of the spool file (stuffed as the client sent them), and `.`. When the
+//! outcome is known, `QUIT` follows in at most [`QUIT_TIME`]: its answer, or no answer, does not change the outcome.
 //!
 //! The outcome of an org ([`Outcome`]): a `2xx` at the end of the data is [`Outcome::Accepted`]; a `4xx` at any step, a
 //! time limit, no shard, an org that does not open, or an answer that is not SMTP is [`Outcome::Later`]; a `5xx` is
@@ -26,6 +27,9 @@ pub const OPEN_WAIT: Duration = Duration::from_secs(60);
 
 /// The longest relay session to one org, from the connect to the end of `QUIT` (ruling 22).
 pub const RELAY_TIME: Duration = Duration::from_secs(90);
+
+/// The longest wait for the answer of `QUIT`, after the outcome is known (fix round 1, M1).
+pub const QUIT_TIME: Duration = Duration::from_secs(5);
 
 /// The longest line of an answer of a shard that the relay reads.
 const ANSWER_LINE: usize = 1024;
@@ -76,10 +80,16 @@ pub(super) async fn relay(lifecycle: &Lifecycle, timer: &dyn Timer, mut cut: wat
         let mut shard = UnixStream::connect(&path).await.map_err(|_| Step::Connect)?;
         let line = ferrobase_shard_protocol::preamble(job.slug, job.listener, job.peer, None);
         shard.write_all(line.as_bytes()).await.map_err(|_| Step::Connect)?;
-        session(&mut shard, &job).await
+        let mut reads = Reads { shard, buffer: Vec::new(), at: 0 };
+        let outcome = session(&mut reads, &job).await?;
+        Ok::<_, Step>((reads, outcome))
     };
     let outcome = match bounded(timer, RELAY_TIME, &mut cut, session).await {
-        Some(Ok(outcome)) => outcome,
+        Some(Ok((mut reads, outcome))) => {
+            // The outcome is known: `QUIT` has its own limit, and a shard that does not answer it changes nothing.
+            let _ = bounded(timer, QUIT_TIME, &mut cut, reads.command("QUIT")).await;
+            outcome
+        }
         Some(Err(step)) => {
             tracing::warn!(org = job.slug, step = step.code(), "the MX relay to an org failed; the message gets 451");
             Outcome::Later
@@ -123,12 +133,11 @@ struct Answer {
     last: String,
 }
 
-/// The SMTP session of `job` on `shard`, after the preamble.
-async fn session<S>(shard: &mut S, job: &Job<'_>) -> Result<Outcome, Step>
+/// The SMTP session of `job` on the shard of `reads`, after the preamble, up to its outcome (the caller sends `QUIT`).
+async fn session<S>(reads: &mut Reads<S>, job: &Job<'_>) -> Result<Outcome, Step>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut reads = Reads { shard, buffer: Vec::new(), at: 0 };
     let greeting = reads.answer().await?;
     if let Some(end) = not_ok(&greeting, 2) {
         return Ok(end);
@@ -137,7 +146,7 @@ where
     for command in &steps {
         let answer = reads.command(command).await?;
         if let Some(end) = not_ok(&answer, 2) {
-            return Ok(reads.quit(end).await);
+            return Ok(end);
         }
     }
     let mut accepted = 0_usize;
@@ -149,16 +158,15 @@ where
             Some(Outcome::Refused(line)) => {
                 first_refusal.get_or_insert(line);
             }
-            Some(other) => return Ok(reads.quit(other).await),
+            Some(other) => return Ok(other),
         }
     }
     if accepted == 0 {
-        let refused = Outcome::Refused(first_refusal.unwrap_or_else(|| "554 5.0.0 Refused".to_owned()));
-        return Ok(reads.quit(refused).await);
+        return Ok(Outcome::Refused(first_refusal.unwrap_or_else(|| "554 5.0.0 Refused".to_owned())));
     }
     let answer = reads.command("DATA").await?;
     if let Some(end) = not_ok(&answer, 3) {
-        return Ok(reads.quit(end).await);
+        return Ok(end);
     }
     let mut at = 0_u64;
     while at < job.message.len() {
@@ -172,8 +180,7 @@ where
     reads.shard.write_all(b".\r\n").await.map_err(|_| Step::Write)?;
     reads.shard.flush().await.map_err(|_| Step::Write)?;
     let end = reads.answer().await?;
-    let outcome = not_ok(&end, 2).unwrap_or(Outcome::Accepted);
-    Ok(reads.quit(outcome).await)
+    Ok(not_ok(&end, 2).unwrap_or(Outcome::Accepted))
 }
 
 /// `None` when `answer` has the class `class` (2 or 3); else the outcome of its code.
@@ -191,13 +198,13 @@ fn refusal_text(line: &str) -> String {
 }
 
 /// The reads and writes of a session on the shard side.
-struct Reads<'s, S> {
-    shard: &'s mut S,
+struct Reads<S> {
+    shard: S,
     buffer: Vec<u8>,
     at: usize,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Reads<'_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Reads<S> {
     /// The next byte of the shard.
     async fn byte(&mut self) -> Result<u8, Step> {
         if self.at >= self.buffer.len() {
@@ -250,12 +257,5 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Reads<'_, S> {
         self.shard.write_all(format!("{command}\r\n").as_bytes()).await.map_err(|_| Step::Write)?;
         self.shard.flush().await.map_err(|_| Step::Write)?;
         self.answer().await
-    }
-
-    /// Ends the session with `QUIT` (its answer does not change `outcome`), and gives `outcome`.
-    async fn quit(&mut self, outcome: Outcome) -> Outcome {
-        // The outcome is known: a shard that closes before its `221` changes nothing.
-        let _ = self.command("QUIT").await;
-        outcome
     }
 }

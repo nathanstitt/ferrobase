@@ -40,6 +40,7 @@ use crate::{
     tls::RouterTls,
 };
 
+mod line;
 mod mx;
 pub mod refuse;
 mod relay;

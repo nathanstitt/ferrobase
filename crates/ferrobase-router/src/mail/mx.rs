@@ -10,14 +10,17 @@
 //!   of a suspended org gets the temporary [`LATER`].
 //! - Limits: a command line of at most [`MAX_LINE`] bytes; [`COMMAND_TIME`] for each command and for each read of the
 //!   data; at most [`MAX_RECIPIENTS`] recipients and [`MAX_ORGS`] orgs in one transaction; at most [`MAX_TRANSACTIONS`]
-//!   transactions on one connection; a message of at most `router.mail.maxMessageMb` (also the `SIZE` of `MAIL`); the
-//!   sum cap of the spool.
+//!   transactions and [`MAX_COMMANDS`] command lines on one connection; a message of at most
+//!   `router.mail.maxMessageMb` (also the `SIZE` of `MAIL`); the sum cap of the spool; [`DRAIN_TIME`] in all to read
+//!   and drop the rest of a refused message.
+//! - Only `CRLF . CRLF` ends the data. A message with a bare CR or a bare LF is read to its end, goes to no org, and
+//!   gets [`BARE`] (the ruling of the controller: a shard could read such a line end another way, SMTP smuggling).
 //! - `DATA` writes the message to one spool file ([`Spool`]) in the form of the wire (the dots stay stuffed), then
 //!   relays it to each org of the transaction at the same time ([`relay`]). Each org took it: `250`. Any org gave a
 //!   `4xx`, a time-out or no shard: [`LATER`] for the whole message. Each org gave a `5xx`: the first `5xx` line in the
 //!   order of the orgs. A mix of `5xx` and `250`: `250`. The spool file goes before the answer.
-//! - Before TLS the commands are read one byte at a time: a byte that the client sent after `STARTTLS` goes to the
-//!   handshake (which fails on it), never into the session after it.
+//! - The commands are read with the one line reader of the mail front ([`LineReader`]): a byte that the client sent
+//!   after `STARTTLS` goes to the handshake (which fails on it), never into the session after it.
 //!
 //! No log line holds an address or a byte of a message.
 use std::{
@@ -37,6 +40,7 @@ use tokio::{
 
 use super::{
     Inner, LAST_WRITE, MAIL_HANDSHAKE, bounded,
+    line::{Line, LineReader},
     relay::{self, Job, Outcome},
     spool::SpoolFile,
 };
@@ -56,6 +60,14 @@ pub const MAX_ORGS: usize = 8;
 
 /// The most transactions (`MAIL` commands that passed) of one connection (ruling 22).
 pub const MAX_TRANSACTIONS: usize = 10;
+
+/// The most command lines of one connection (fix round 1, M2): ten transactions of [`MAX_RECIPIENTS`] recipients with
+/// their `MAIL` and `DATA`, and 100 more.
+pub const MAX_COMMANDS: usize = MAX_TRANSACTIONS * (MAX_RECIPIENTS + 2) + 100;
+
+/// The longest time to read and drop the rest of a refused message (over its size or the room of the spool, with a
+/// bare CR or LF, or after a failed write), in all (fix round 1, M2).
+pub const DRAIN_TIME: Duration = Duration::from_secs(120);
 
 /// The bytes of the message that wait in memory before one write to the spool file.
 const WRITE_BATCH: usize = 256 * 1024;
@@ -89,6 +101,12 @@ const TOO_BIG: &[u8] = b"552 5.3.4 Message size exceeds fixed limit\r\n";
 const TIMEOUT: &[u8] = b"421 4.4.2 Timeout, closing the connection\r\n";
 /// The last line after [`MAX_TRANSACTIONS`].
 const TOO_MANY_TRANSACTIONS: &[u8] = b"421 4.7.0 Too many transactions, closing the connection\r\n";
+/// The last line after [`MAX_COMMANDS`].
+const TOO_MANY_COMMANDS: &[u8] = b"421 4.7.0 Too many commands, closing the connection\r\n";
+/// The last line after [`DRAIN_TIME`].
+const DRAIN_ENDED: &[u8] = b"421 4.4.2 The refused message did not end in time, closing the connection\r\n";
+/// A message with a bare CR or a bare LF (the ruling of the controller on SMTP smuggling).
+const BARE: &[u8] = b"554 5.6.0 Bare CR or LF not allowed\r\n";
 /// The last line after a command over [`MAX_LINE`].
 const LINE_TOO_LONG: &[u8] = b"500 5.5.2 Line too long\r\n";
 /// A command that is not UTF-8.
@@ -117,58 +135,26 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-/// One command line.
-enum Line {
-    /// The text, with no CRLF.
-    Text(Vec<u8>),
-    /// More than [`MAX_LINE`] bytes with no LF.
-    TooLong,
-    /// The end of the connection, or a read error.
-    Ended,
-}
-
 /// The reads and writes of one connection.
 struct Conn {
     io: Box<dyn Stream>,
-    /// Bytes that a read of the data took after the end of the data (a command that the client pipelined).
-    buffer: Vec<u8>,
+    /// The reader of the command lines; it holds the bytes that a read of the data took after the end of the data (the
+    /// commands that the client pipelined).
+    reader: LineReader,
     tls: bool,
 }
 
 impl Conn {
-    /// The next byte: from [`Conn::buffer`], else one byte from the stream (never more: see the module doc).
-    async fn byte(&mut self) -> Option<u8> {
-        if !self.buffer.is_empty() {
-            return Some(self.buffer.remove(0));
-        }
-        let mut byte = [0_u8; 1];
-        matches!(self.io.read(&mut byte).await, Ok(1)).then_some(byte[0])
-    }
-
-    /// One command line.
+    /// One command line (see the module doc of [`LineReader`] for the STARTTLS boundary).
     async fn command(&mut self) -> Line {
-        let mut line = Vec::with_capacity(64);
-        loop {
-            let Some(byte) = self.byte().await else { return Line::Ended };
-            line.push(byte);
-            if byte == b'\n' {
-                break;
-            }
-            if line.len() >= MAX_LINE {
-                return Line::TooLong;
-            }
-        }
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        Line::Text(line)
+        self.reader.line(&mut self.io, MAX_LINE, 0).await
     }
 
-    /// The next bytes of the data: [`Conn::buffer`] first, else one read of at most [`DATA_READ`]; empty at the end.
+    /// The next bytes of the data: the held bytes of the reader first, else one read of at most [`DATA_READ`]; empty
+    /// at the end.
     async fn chunk(&mut self) -> Vec<u8> {
-        if !self.buffer.is_empty() {
-            return std::mem::take(&mut self.buffer);
+        if !self.reader.is_empty() {
+            return self.reader.take_held();
         }
         let mut bytes = vec![0_u8; DATA_READ];
         match self.io.read(&mut bytes).await {
@@ -234,9 +220,10 @@ pub(super) async fn session<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-    let mut conn = Conn { io: Box::new(io), buffer: Vec::new(), tls: false };
+    let mut conn = Conn { io: Box::new(io), reader: LineReader::default(), tls: false };
     let mut answer = format!("220 {} ESMTP\r\n", inner.greeting).into_bytes();
     let mut session = Session { inner, port, peer, helo: false, transaction: None, transactions: 0 };
+    let mut commands = 0_usize;
     loop {
         let timer = Arc::clone(&session.inner.timer);
         let turn = async { if conn.write(&answer).await { conn.command().await } else { Line::Ended } };
@@ -247,6 +234,10 @@ pub(super) async fn session<I>(
             None if *cut.borrow() => return,
             None => return last(&mut conn, &*timer, cut, TIMEOUT).await,
         };
+        commands += 1;
+        if commands > MAX_COMMANDS {
+            return last(&mut conn, &*timer, cut, TOO_MANY_COMMANDS).await;
+        }
         answer = match session.command(&line, conn.tls) {
             Next::Answer(bytes) => bytes,
             Next::Close(bytes) => return last(&mut conn, &*timer, cut, &bytes).await,
@@ -387,12 +378,12 @@ impl Session {
         RCPT_OK
     }
 
-    /// `STARTTLS`: `220`, then the handshake in [`MAIL_HANDSHAKE`]. A byte that the client sent after the command is
-    /// not in [`Conn::buffer`] (the commands are read one byte at a time); a byte left there from the data ends the
-    /// connection. After the handshake the client says `EHLO` again (RFC 3207).
+    /// `STARTTLS`: `220`, then the handshake in [`MAIL_HANDSHAKE`]. A byte that the client sent after the command stays
+    /// in the stream ([`LineReader`]); a byte held from the data ends the connection. After the handshake the client
+    /// says `EHLO` again (RFC 3207).
     async fn start_tls(&mut self, mut conn: Conn, cut: &mut watch::Receiver<bool>) -> Option<Conn> {
         let timer = Arc::clone(&self.inner.timer);
-        if !conn.buffer.is_empty() {
+        if !conn.reader.is_empty() {
             return None;
         }
         let Some(true) = bounded(&*timer, COMMAND_TIME, cut, conn.write(READY)).await else { return None };
@@ -400,7 +391,7 @@ impl Session {
         let Some(Ok(tls)) = bounded(&*timer, MAIL_HANDSHAKE, cut, accept).await else { return None };
         self.helo = false;
         self.transaction = None;
-        Some(Conn { io: Box::new(tls), buffer: Vec::new(), tls: true })
+        Some(Conn { io: Box::new(tls), reader: LineReader::default(), tls: true })
     }
 
     /// `DATA`: the spool file, `354`, the message, then the relays and the one answer.
@@ -432,6 +423,7 @@ impl Session {
             Received::Whole => self.relay_all(&transaction, &file, cut).await,
             Received::TooBig => TOO_BIG.to_vec(),
             Received::NoRoom => NO_ROOM.to_vec(),
+            Received::Bare => BARE.to_vec(),
             Received::Failed => LATER.to_vec(),
         };
         // The file goes before the answer (checklist 26).
@@ -440,22 +432,37 @@ impl Session {
     }
 
     /// Reads the data to its end into `file`. `Err` with the last line for a connection that ends (empty: no line).
+    /// After a refusal the rest is read and dropped for at most [`DRAIN_TIME`] in all.
     async fn receive(&self, conn: &mut Conn, file: &mut SpoolFile, cut: &mut watch::Receiver<bool>) -> Result<Received, Vec<u8>> {
         let timer = Arc::clone(&self.inner.timer);
         let mut end = DataEnd::default();
+        let mut bare = false;
         let mut size = 0_u64;
         let mut pending: Vec<u8> = Vec::new();
         let mut received = Received::Whole;
+        let mut drain: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
         loop {
-            let chunk = match bounded(&*timer, COMMAND_TIME, cut, conn.chunk()).await {
+            let read = bounded(&*timer, COMMAND_TIME, cut, conn.chunk());
+            let read = match drain.as_mut() {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    read = read => read,
+                    () = deadline.as_mut() => return Err(DRAIN_ENDED.to_vec()),
+                },
+                None => read.await,
+            };
+            let chunk = match read {
                 Some(chunk) if chunk.is_empty() => return Err(Vec::new()),
                 Some(chunk) => chunk,
                 None if *cut.borrow() => return Err(Vec::new()),
                 None => return Err(TIMEOUT.to_vec()),
             };
             let mut message = Vec::with_capacity(chunk.len());
-            let used = end.feed(&chunk, &mut message);
+            let used = end.feed(&chunk, &mut message, &mut bare);
             size = size.saturating_add(u64::try_from(message.len()).unwrap_or(u64::MAX));
+            if received == Received::Whole && bare {
+                received = Received::Bare;
+            }
             if received == Received::Whole && size > self.inner.max_message {
                 received = Received::TooBig;
             }
@@ -475,8 +482,11 @@ impl Session {
             }
             if let Some(used) = used {
                 // The bytes after the end of the data are the next commands of the client (PIPELINING).
-                conn.buffer = chunk.get(used..).unwrap_or_default().to_vec();
+                conn.reader.give_back(chunk.get(used..).unwrap_or_default());
                 return Ok(received);
+            }
+            if received != Received::Whole && drain.is_none() {
+                drain = Some(timer.sleep(DRAIN_TIME));
             }
         }
     }
@@ -540,6 +550,8 @@ enum Received {
     TooBig,
     /// Over the sum cap of the spool: the rest was read and dropped.
     NoRoom,
+    /// A bare CR or a bare LF: the rest was read and dropped, and no org gets the message.
+    Bare,
     /// A write of the spool file failed.
     Failed,
 }
@@ -562,8 +574,10 @@ enum DataEnd {
 
 impl DataEnd {
     /// Adds the bytes of `chunk` that belong to the message to `message`; `Some(n)` when the end of the data is at the
-    /// byte `n - 1` of `chunk` (the bytes from `n` are not data).
-    fn feed(&mut self, chunk: &[u8], message: &mut Vec<u8>) -> Option<usize> {
+    /// byte `n - 1` of `chunk` (the bytes from `n` are not data). Only `CRLF . CRLF` ends the data. `bare` becomes true at
+    /// an LF with no CR before it or a CR with no LF after it (a shard could read such a line end another way: SMTP
+    /// smuggling).
+    fn feed(&mut self, chunk: &[u8], message: &mut Vec<u8>, bare: &mut bool) -> Option<usize> {
         for (index, &byte) in chunk.iter().enumerate() {
             *self = match (*self, byte) {
                 (DataEnd::DotCr, b'\n') => {
@@ -573,21 +587,29 @@ impl DataEnd {
                 (DataEnd::LineStart, b'.') => DataEnd::Dot,
                 (DataEnd::Dot, b'\r') => DataEnd::DotCr,
                 (DataEnd::Dot, other) => {
+                    *bare |= other == b'\n';
                     message.extend_from_slice(&[b'.', other]);
                     DataEnd::Mid
                 }
                 (DataEnd::DotCr, other) => {
+                    *bare = true;
                     message.extend_from_slice(b".\r");
                     message.push(other);
                     DataEnd::after_cr(other)
                 }
                 (DataEnd::Cr, other) => {
+                    *bare |= other != b'\n';
                     message.push(other);
                     DataEnd::after_cr(other)
                 }
                 (DataEnd::LineStart | DataEnd::Mid, b'\r') => {
                     message.push(b'\r');
                     DataEnd::Cr
+                }
+                (DataEnd::LineStart | DataEnd::Mid, b'\n') => {
+                    *bare = true;
+                    message.push(b'\n');
+                    DataEnd::Mid
                 }
                 (DataEnd::LineStart | DataEnd::Mid, other) => {
                     message.push(other);

@@ -99,6 +99,8 @@ pub struct SmtpScript {
     pub hold: Option<Arc<Semaphore>>,
     /// The orgs whose server writes no byte (it reads until the end).
     pub mute: std::collections::BTreeSet<String>,
+    /// The orgs whose server gives no answer to `QUIT` (it reads until the end).
+    pub stall_quit: std::collections::BTreeSet<String>,
 }
 
 /// One connection of the listener socket of a [`FakeShard`] (plan 9-3, Task 7).
@@ -403,6 +405,11 @@ impl FakeShard {
             .await;
     }
 
+    /// Ends when at least `n` connections of the listener socket have the bytes of a `QUIT` line.
+    pub async fn listen_quit_came(&self, n: usize) {
+        self.listen_until(|conns| conns.iter().filter(|conn| conn.bytes.windows(6).any(|window| window == b"QUIT\r\n")).count() >= n).await;
+    }
+
     /// Ends when at least `n` connections of the listener socket ended.
     pub async fn listen_ended_came(&self, n: usize) {
         self.listen_until(|conns| conns.iter().filter(|conn| conn.ended).count() >= n).await;
@@ -545,6 +552,10 @@ async fn smtp_connection(stream: tokio::net::UnixStream, shared: &Shared, index:
                     permit.forget();
                 }
                 script.finals.get(org).cloned().unwrap_or_else(|| "250 2.0.0 queued".to_owned())
+            }
+            "QUIT" if script.stall_quit.contains(org) => {
+                while reads.byte().await.is_some() {}
+                return;
             }
             "QUIT" => {
                 let _ = reads.say("221 2.0.0 bye").await;

@@ -61,6 +61,9 @@ const COMMAND_TIME: Duration = Duration::from_secs(60);
 const RELAY_TIME: Duration = Duration::from_secs(90);
 const OPEN_WAIT: Duration = Duration::from_secs(60);
 const HANDSHAKE: Duration = Duration::from_secs(30);
+const QUIT_TIME: Duration = Duration::from_secs(5);
+const DRAIN_TIME: Duration = Duration::from_secs(120);
+const MAX_COMMANDS: usize = 10 * (100 + 2) + 100;
 const MS: Duration = Duration::from_millis(1);
 
 /// The answers of the router.
@@ -78,6 +81,7 @@ const LATER: &str = "451 4.3.0 Temporary failure, try again later\r\n";
 const TOO_MANY: &str = "452 4.5.3 Too many recipients\r\n";
 const NO_ROOM: &str = "452 4.3.1 Insufficient system storage\r\n";
 const TOO_BIG: &str = "552 5.3.4 Message size exceeds fixed limit\r\n";
+const BARE: &str = "554 5.6.0 Bare CR or LF not allowed\r\n";
 
 /// The state of a test org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +220,12 @@ impl Mx {
     fn assert_spool_empty(&self, at: &str) {
         assert_eq!(self.spool_names(), BTreeSet::new(), "{at}: no spool file stays");
         assert_eq!(self.spool.used(), 0, "{at}: the sum of the spool");
+    }
+
+    /// The time on the clock of the front that is `limit` after now, in ms.
+    fn after(&self, limit: Duration) -> i64 {
+        use ferrobase_data::Clock as _;
+        self.clock.now_ms() + i64::try_from(limit.as_millis()).unwrap()
     }
 
     /// The count of waits on the clock of the front.
@@ -811,4 +821,130 @@ async fn x10_starttls() {
     mx.clock.advance(MS);
     assert_eq!(mx.waits(), 0, "at 30 s");
     assert_eq!(slow.rest().await, b"", "the router closed the connection");
+}
+
+/// True when `bytes` hold an LF with no CR before it, or a CR with no LF after it.
+fn has_bare(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(index, &byte)| match byte {
+        b'\n' => index == 0 || bytes[index - 1] != b'\r',
+        b'\r' => bytes.get(index + 1) != Some(&b'\n'),
+        _ => false,
+    })
+}
+
+/// X11 (fix round 1, I1; the ruling of the controller): a message with a bare LF or a bare CR is read to its end (only
+/// CRLF . CRLF ends it), is not relayed, gets `554 5.6.0`, and leaves no spool file; the session goes on. The twin: a
+/// clean message is relayed, and the shard sees no bare LF or CR.
+#[tokio::test]
+async fn x11_bare_cr_or_lf() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    let mut client = mx.ready_client().await;
+    let bodies: [&[u8]; 5] = [b"a\n.\nMAIL FROM:<x@y.example>\r\n", b"a\r\n.\nb\r\n", b"a\rb\r\n", b"a\r\n.\rb\r\n", b"a\r\r\n"];
+    for body in bodies {
+        let shown = String::from_utf8_lossy(body).into_owned();
+        assert_eq!(client.deliver("s@sender.example", &["u@a.example"], body).await, BARE, "{shown:?}");
+        mx.assert_spool_empty("after a bare CR or LF");
+        assert_eq!(client.say("NOOP").await, OK, "{shown:?}: the session goes on");
+    }
+    assert_eq!(mx.world.started(), 0, "no message came to a shard");
+    assert_eq!(client.deliver("s@sender.example", &["u@a.example"], b"a\r\nb\r\n").await, OK, "the twin");
+    let conns = mx.conns().await;
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].bytes, relayed("s@sender.example", &["u@a.example"], b"a\r\nb\r\n"));
+    assert!(conns.iter().all(|conn| !has_bare(&conn.bytes)), "the shard sees no bare CR or LF");
+    mx.assert_spool_empty("after the twin");
+}
+
+/// X12 (fix round 1, I2): more than 64 KiB of commands that the client pipelined after the end of the data, in the same
+/// write, are each answered in order.
+#[tokio::test]
+async fn x12_pipelined_commands_after_the_data() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    let mut client = mx.ready_client().await;
+    assert_eq!(client.say("MAIL FROM:<s@sender.example>").await, MAIL_OK);
+    assert_eq!(client.say("RCPT TO:<u@a.example>").await, RCPT_OK);
+    assert_eq!(client.say("DATA").await, GO_ON);
+    let noop = format!("NOOP {}\r\n", "x".repeat(1000 - "NOOP \r\n".len()));
+    let count = 66;
+    let mut bytes = b"one line\r\n.\r\n".to_vec();
+    bytes.extend_from_slice(noop.repeat(count).as_bytes());
+    assert!(bytes.len() > 64 * 1024);
+    client.write(&bytes).await;
+    assert_eq!(client.answer().await, OK, "the message");
+    for index in 0..count {
+        assert_eq!(client.answer().await, OK, "the pipelined command {index}");
+    }
+    assert_eq!(client.say("QUIT").await, BYE);
+    assert_eq!(client.rest().await, b"");
+    assert_eq!(mx.conns().await[0].bytes, relayed("s@sender.example", &["u@a.example"], b"one line\r\n"));
+}
+
+/// X13 (fix round 1, M1): the outcome is kept once the shard answered the end of the data. A shard that gives no answer
+/// to `QUIT` changes nothing: `QUIT` has its own limit of 5 s, and the client gets one `250`. The twin: x1, where the
+/// shard answers `QUIT`.
+#[tokio::test]
+async fn x13_quit_does_not_change_the_outcome() {
+    let script = SmtpScript { stall_quit: ["a".to_owned()].into(), ..SmtpScript::default() };
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], script).await;
+    let mut client = mx.ready_client().await;
+    client.send("s@sender.example", &["u@a.example"], b"one\r\n").await;
+    let shard = mx.world.shard(0).await;
+    guarded(shard.fake.listen_quit_came(1)).await;
+    guarded(mx.clock.sleeping(1)).await;
+    assert_eq!(mx.waits(), 1, "QUIT waits on its own limit");
+    mx.clock.advance(QUIT_TIME - MS);
+    assert_eq!(mx.waits(), 1, "not before 5 s");
+    mx.clock.advance(MS);
+    assert_eq!(mx.waits(), 0, "at 5 s");
+    assert_eq!(client.answer().await, OK, "the shard took the message");
+    assert_eq!(client.say("NOOP").await, OK, "one answer only");
+    mx.assert_spool_empty("after the answer");
+}
+
+/// X14 (fix round 1, M2): one connection takes at most `MAX_COMMANDS` command lines (100 more than ten transactions of
+/// 100 recipients); the next one gets `421` and the close. The twin: the last allowed line gets its answer.
+#[tokio::test]
+async fn x14_commands_of_one_connection() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    let mut client = mx.ready_client().await;
+    client.write("NOOP\r\n".repeat(MAX_COMMANDS - 1).as_bytes()).await;
+    for index in 2..=MAX_COMMANDS {
+        assert_eq!(client.answer().await, OK, "command {index}");
+    }
+    let answer = client.say("NOOP").await;
+    assert!(answer.starts_with("421 "), "command {}: {answer:?}", MAX_COMMANDS + 1);
+    assert_eq!(client.rest().await, b"");
+}
+
+/// X15 (fix round 1, M2): the rest of a refused message is read and dropped for at most 120 s in all, also when each
+/// read comes within its command time; then `421` and the close, and no spool file stays. The refusal here is a bare LF
+/// in the first byte, so it comes at a known time (the limit is the same for each refusal of the data: size, room,
+/// bare CR or LF, a failed write). The twins: x4 and x11, where a refused message ends in time and gets its answer.
+#[tokio::test]
+async fn x15_drain_of_a_refused_message() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    let mut client = mx.ready_client().await;
+    assert_eq!(client.say("MAIL FROM:<s@sender.example>").await, MAIL_OK);
+    assert_eq!(client.say("RCPT TO:<u@a.example>").await, RCPT_OK);
+    assert_eq!(client.say("DATA").await, GO_ON);
+    // The one read after the clock moved is the read of the refused byte.
+    mx.clock.advance(Duration::from_secs(1));
+    client.write(b"\n").await;
+    guarded(mx.clock.sleeping_until(mx.after(COMMAND_TIME))).await;
+    assert_eq!(mx.waits(), 2, "the read of the data and the limit of the drain");
+    let step = COMMAND_TIME - Duration::from_secs(1);
+    for _ in 0..2 {
+        mx.clock.advance(step);
+        client.write(b"y").await;
+        guarded(mx.clock.sleeping_until(mx.after(COMMAND_TIME))).await;
+    }
+    mx.clock.advance(DRAIN_TIME - step * 2 - MS);
+    assert_eq!(mx.waits(), 2, "not before 120 s");
+    mx.clock.advance(MS);
+    // The wait of the drain ended at 120 s; the wait of the read goes when the session runs again (so 0 or 1 here).
+    assert!(mx.waits() <= 1, "at 120 s: {} waits", mx.waits());
+    let answer = client.answer().await;
+    assert!(answer.starts_with("421 "), "the drain stopped at 120 s: {answer:?}");
+    assert_eq!(client.rest().await, b"");
+    mx.assert_spool_empty("after the drain");
 }

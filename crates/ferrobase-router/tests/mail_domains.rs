@@ -13,7 +13,7 @@ use ferrobase_router::{
     admin::{Admin, AdminError, AdminHooks, AdminOp, HookFuture, OpFuture},
     dns::{FakeDns, Lookup},
     hostnames::{CHECK_TICK, DEMOTE_AFTER, Hostnames, LOOKUP_TIME, PENDING_EVERY, VERIFIED_EVERY},
-    mail_domains::MailDomains,
+    mail_domains::{MailDomains, MxRoute},
     org_events::OrgEvents,
     settings::RouterSettings,
     store::{NameState, OrgChange, OrgRow, OrgStatus, PENDING_REPLACE_MS},
@@ -642,4 +642,25 @@ async fn d10_checks_skip_orgs_with_no_name() {
     mail.run(AdminOp::OrgUnhide { slug: "h".into() }).await.unwrap();
     assert_eq!(mail.domains.check_due().await, 1, "the twin: a shown org is checked");
     assert_eq!(mail.dns.asked(), 2);
+}
+
+/// D11 (fix round 1, M4): a change of an org whose domain rows cannot be read still reads the table of the MX route
+/// again, so a suspend gives the temporary route. The twin: the read passes and gives the same route.
+#[tokio::test]
+async fn d11_org_changed_reads_the_table_after_a_failed_read() {
+    let mail = Mail::start("", "").await;
+    mail.world.ready("a", 1).await;
+    mail.world.ready("b", 2).await;
+    mail.verified("a", DOMAIN).await;
+    mail.verified("b", "b.example").await;
+    assert_eq!(mail.domains.table().mx_route(DOMAIN), Some(MxRoute::Active("a".into())));
+
+    for (slug, domain, fail) in [("a", DOMAIN, true), ("b", "b.example", false)] {
+        mail.world.store.change_org(slug, OrgChange::Status(OrgStatus::Suspended), "suspended", NOW_MS, None).await.unwrap();
+        let org = mail.org(slug).await;
+        mail.world.store.fail_name_reads_of_org(usize::from(fail));
+        assert!(mail.domains.org_changed(&org).await.is_ok(), "{slug}");
+        assert_eq!(mail.domains.table().mx_route(domain), Some(MxRoute::Suspended(slug.into())), "{slug}: the table follows");
+    }
+    mail.world.store.fail_name_reads_of_org(0);
 }

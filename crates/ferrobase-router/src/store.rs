@@ -658,6 +658,9 @@ pub struct Store {
     writer: mpsc::Sender<WriteJob>,
     /// The read-only connection.
     reader: Arc<Mutex<Connection>>,
+    /// The count of the next reads of the rows of an org's names that fail (a fault of the tests).
+    #[cfg(feature = "test-support")]
+    failing_name_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl fmt::Debug for Store {
@@ -700,7 +703,12 @@ impl Store {
                 job(&mut writer);
             }
         })?;
-        Ok(Store { writer: sender, reader: Arc::new(Mutex::new(reader)) })
+        Ok(Store {
+            writer: sender,
+            reader: Arc::new(Mutex::new(reader)),
+            #[cfg(feature = "test-support")]
+            failing_name_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
     }
 
     /// Runs `work` on the writer thread and gives its result.
@@ -1496,6 +1504,10 @@ impl Store {
 
     /// The rows of the name table `table`: of the org `org` (an org id), or of each org.
     async fn names_of(&self, table: &'static NameSql, org: Option<&str>) -> Result<Vec<NameRow>, StoreError> {
+        #[cfg(feature = "test-support")]
+        if org.is_some() && self.take_failing_name_read() {
+            return Err(StoreError::Closed);
+        }
         let org = org.map(str::to_owned);
         self.read(move |conn| {
             let mut rows = Vec::new();
@@ -1757,6 +1769,20 @@ impl Store {
     #[cfg(feature = "test-support")]
     pub async fn writer_synchronous(&self) -> Result<i64, StoreError> {
         self.write(|conn| Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?)).await
+    }
+
+    /// The next `count` reads of the names of one org (`mail_domains_of`, `hostnames_of`) fail with
+    /// [`StoreError::Closed`] (a fault of the tests); a read of the names of each org does not fail.
+    #[cfg(feature = "test-support")]
+    pub fn fail_name_reads_of_org(&self, count: usize) {
+        self.failing_name_reads.store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True when this read of the names of one org must fail (and counts it).
+    #[cfg(feature = "test-support")]
+    fn take_failing_name_read(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.failing_name_reads.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
     }
 
     /// From now on (`on`), or no longer, each delete of a row of `hostnames` fails (a fault of the tests): a temporary
