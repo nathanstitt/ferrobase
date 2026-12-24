@@ -223,6 +223,34 @@ async fn a_type_only_import_from_server_code_is_no_server_code() {
     assert!(result.is_ok(), "expected a build, got {:?}", result.err());
 }
 
+/// Review I1 of Task 3: the server build keeps `import { type P } from '../lib/p'` as `import '../lib/p'`, so `lib/p` runs
+/// on the server and stays server code: a route that imports it is refused, with the hint to write `import type`.
+#[tokio::test]
+async fn an_inline_type_import_from_server_code_is_server_code() {
+    let app = tiny_web_app("import { known } from '../packages/notes/lib/p'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "packages/notes/server/index.ts", "import { type P } from '../lib/p'\nexport const p: P | null = null\n");
+    write_file(app.path(), "packages/notes/lib/p.ts", "export type P = { a: number }\nexport const known = 1\n");
+    let out = ferrobase_testlog::private_tempdir();
+    let result =
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    let found = match &result {
+        Err(error @ ferrobase_build::BuildError::ServerCodeImported { importer, import, hint, .. }) => Some((
+            importer.as_str(),
+            import.as_str(),
+            hint.as_deref().is_some_and(|hint| hint.contains("write `import type`")),
+            error.to_string(),
+        )),
+        _ => None,
+    };
+    let message = found.as_ref().map(|(_, _, _, message)| message.contains("hint:") && message.contains("write `import type`"));
+    assert_eq!(
+        (found.as_ref().map(|(importer, import, hinted, _)| (*importer, *import, *hinted)), message),
+        (Some(("app/index.tsx", "../packages/notes/lib/p", true)), Some(true)),
+        "{:?}",
+        result.as_ref().err()
+    );
+}
+
 /// A web app that imports `react-native-safe-area-context`, with One's copy and the npm copy installed; `package` is
 /// the text of its `package.json`.
 fn safe_area_web_app(package: &str) -> tempfile::TempDir {

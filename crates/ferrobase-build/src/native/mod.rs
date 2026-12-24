@@ -285,8 +285,8 @@ impl Findings {
     fn take_error(&self) -> Option<BuildError> {
         let mut refused = take(&self.refused);
         refused.sort();
-        if let Some((importer, import, chain)) = refused.into_iter().next() {
-            return Some(BuildError::ServerCodeImported { importer, import, chain });
+        if let Some((importer, import, chain, hint)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import, chain, hint });
         }
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
@@ -456,8 +456,14 @@ impl NativePlugin {
     /// `importer_id` `None`, no chain), a virtual module, or a file whose name the map gives.
     fn refuse_as(&self, importer: String, importer_id: Option<&str>, specifier: &str, target: Option<&str>) -> anyhow::Error {
         let chain = importer_id.map_or_else(Vec::new, |id| self.chain_to(id, specifier, target));
-        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string(), chain: chain.clone() };
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string(), chain));
+        let hint = crate::web::refused_hint(&self.server_code, target);
+        let error = BuildError::ServerCodeImported {
+            importer: importer.clone(),
+            import: specifier.to_string(),
+            chain: chain.clone(),
+            hint: hint.clone(),
+        };
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string(), chain, hint));
         anyhow::anyhow!(error)
     }
 

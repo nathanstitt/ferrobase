@@ -155,8 +155,8 @@ pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
 /// the map and of the client packages, wherever it lives (`node_modules`, an operator store); and each file of the
 /// package that its server module graph
 /// reaches: the entry (the `server` of its manifest, any file of the package), the data steps, and what they import by a
-/// relative path (a type-only import is none, and the walk does not enter a client-only folder: plan wrong-side-imports,
-/// ruling 10). The path is the real file, wherever it is, so a file is server code by this path, not by where its
+/// relative path (`import type` and `export type … from` are none, and the walk does not enter a client-only folder:
+/// plan wrong-side-imports, ruling 10). The path is the real file, wherever it is, so a file is server code by this path, not by where its
 /// import points.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServerCode {
@@ -164,7 +164,13 @@ pub(crate) struct ServerCode {
     roots: Vec<PathBuf>,
     /// The canonical files of the server module graph of each package.
     graph: BTreeSet<PathBuf>,
+    /// The files of `graph` that it reaches only through an inline type import (`Graph::inline_only`).
+    inline_only: BTreeSet<PathBuf>,
 }
+
+/// The hint of a refused import of a file that server code reaches only through an inline type import.
+const INLINE_TYPE_HINT: &str = "server code reaches this file only by an inline type import (`import { type X } from …`), \
+which the server build keeps as a bare import, so the file runs on the server; in that server file, write `import type`";
 
 /// The extensions that a relative import of server code may leave out, as the server build resolves them.
 const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
@@ -229,6 +235,7 @@ impl ServerCode {
                 Err(error) => return Err(io("read", dir)(error)),
             }
         }
+        let mut plain = BTreeSet::new();
         for (name, package) in &packages {
             let server = package.join("server");
             if server.is_dir() {
@@ -237,9 +244,21 @@ impl ServerCode {
             // Ruling 10: the walk does not enter a client-only folder of the package (from the map only, ruling 16).
             let relative = imports.packages().iter().find(|mapped| &mapped.name == name).map_or(&[][..], |mapped| &mapped.client_only);
             let stops = client_folders(name, package, relative)?;
-            code.graph.extend(server_graph(package, declared.get(name).unwrap_or(&default), &stops)?);
+            let graph = server_graph(package, declared.get(name).unwrap_or(&default), &stops)?;
+            plain.extend(graph.files.iter().filter(|file| !graph.inline_only.contains(*file)).cloned());
+            code.graph.extend(graph.files);
+            code.inline_only.extend(graph.inline_only);
         }
+        // One directory under two names: a file that one listing reaches by a plain path is no inline-only file.
+        code.inline_only.retain(|file| !plain.contains(file));
         Ok(code)
+    }
+
+    /// The hint of a refused import of the server file `canonical`, when the server graph reaches it only through an
+    /// inline type import (review I1 of Task 3): the fix is `import type`.
+    pub(crate) fn inline_type_hint(&self, canonical: &Path) -> Option<&'static str> {
+        let in_root = self.roots.iter().any(|root| canonical.starts_with(root));
+        (!in_root && self.inline_only.contains(canonical)).then_some(INLINE_TYPE_HINT)
     }
 
     /// Whether `canonical` (a canonical path) is server code: a file under the `server/` directory of a package, or a file
@@ -291,12 +310,12 @@ fn server_entries(package: &Path, start: &ServerStart) -> Result<Vec<PathBuf>, B
 /// The canonical files of the server module graph of the package at `package` (canonical): each entry of
 /// [`server_entries`] and each file of the package that a file of the graph imports by a relative path. An import that a
 /// bare name or a tsconfig alias gives is not followed here: the server build refuses it when it leaves the package.
-/// A type-only import is not followed, and no file of the canonical client-only folders `stops` is entered (ruling
-/// 10): the server build refuses a value import of such a file.
+/// A form that the server build erases (`import type`, `export type … from`) is not followed, and no file of the
+/// canonical client-only folders `stops` is entered (ruling 10): the server build refuses a value import of such a file.
 ///
 /// # Errors
 /// `BuildError::Io` for a file of the graph that cannot be read.
-fn server_graph(package: &Path, start: &ServerStart, stops: &[PathBuf]) -> Result<BTreeSet<PathBuf>, BuildError> {
+fn server_graph(package: &Path, start: &ServerStart, stops: &[PathBuf]) -> Result<Graph, BuildError> {
     import_graph(package, server_entries(package, start)?, &Walk { stops, skip_type_only: true })
 }
 
@@ -314,45 +333,86 @@ pub(crate) fn schema_graph(package: &Path, schema: &str) -> Result<BTreeSet<Path
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(io("read", &path)(error)),
     };
-    import_graph(package, start, &Walk { stops: &[], skip_type_only: false })
+    Ok(import_graph(package, start, &Walk { stops: &[], skip_type_only: false })?.files)
 }
 
-/// How [`import_graph`] walks.
+/// How `import_graph` walks.
 struct Walk<'a> {
     /// The canonical folders that the walk does not enter.
     stops: &'a [PathBuf],
-    /// Whether a type-only import or re-export is no import.
+    /// Whether a form that the server build erases (`import type`, `export type … from`, `export type *`) is no import.
     skip_type_only: bool,
 }
 
+/// The files of an import graph, and the ones that it reaches only through an inline type import.
+#[derive(Debug, Default)]
+struct Graph {
+    files: BTreeSet<PathBuf>,
+    /// The files that each path from a start reaches through an import whose names are all inline `type`
+    /// (`import { type X } from`, `export { type X } from`). The server build keeps such an import as a bare import, so
+    /// the file is server code; its fix is `import type` (review I1 of Task 3).
+    inline_only: BTreeSet<PathBuf>,
+}
+
 /// The files of the package at `package` that the files `pending` reach by relative imports, `pending` included.
-fn import_graph(package: &Path, mut pending: Vec<PathBuf>, walk: &Walk<'_>) -> Result<BTreeSet<PathBuf>, BuildError> {
+fn import_graph(package: &Path, pending: Vec<PathBuf>, walk: &Walk<'_>) -> Result<Graph, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    let mut graph = BTreeSet::new();
-    while let Some(file) = pending.pop() {
-        if !graph.insert(file.clone()) {
-            continue;
+    // Each file with whether it is reached only through an inline type import so far. A file first reached that way and
+    // then by a plain path is walked again with the plain flag, from its imports that were read once.
+    let mut reached: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut imports: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
+    let mut pending: Vec<(PathBuf, bool)> = pending.into_iter().map(|file| (file, false)).collect();
+    while let Some((file, inline)) = pending.pop() {
+        match reached.get(&file) {
+            Some(false) => continue,
+            Some(true) if inline => continue,
+            _ => {}
         }
-        let text = std::fs::read_to_string(&file).map_err(io("read", &file))?;
-        let Some(dir) = file.parent() else { continue };
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(&file).unwrap_or_else(|_| SourceType::ts());
-        let parsed = Parser::new(&allocator, &text, source_type).parse();
-        let mut scan = ImportScan { skip_type_only: walk.skip_type_only, ..ImportScan::default() };
-        scan.visit_program(&parsed.program);
-        for specifier in scan.specifiers.into_iter().flatten().filter(|text| text.starts_with("./") || text.starts_with("../")) {
-            let target = resolver.resolve(dir, &specifier).ok().and_then(|resolution| resolution.full_path().canonicalize().ok());
-            pending.extend(
-                target.filter(|target| in_package_source(package, target) && !walk.stops.iter().any(|folder| target.starts_with(folder))),
-            );
+        reached.insert(file.clone(), inline);
+        if !imports.contains_key(&file) {
+            let found = file_imports(package, &file, walk, &resolver)?;
+            imports.insert(file.clone(), found);
+        }
+        for (target, by_inline) in imports.get(&file).into_iter().flatten() {
+            pending.push((target.clone(), inline || *by_inline));
         }
     }
-    Ok(graph)
+    let inline_only = reached.iter().filter(|(_, inline)| **inline).map(|(file, _)| file.clone()).collect();
+    Ok(Graph { files: reached.into_keys().collect(), inline_only })
+}
+
+/// The files of the package at `package` that the file `file` imports by a relative path, each with whether the import
+/// is an inline type import.
+fn file_imports(
+    package: &Path,
+    file: &Path,
+    walk: &Walk<'_>,
+    resolver: &oxc_resolver::Resolver,
+) -> Result<Vec<(PathBuf, bool)>, BuildError> {
+    let text = std::fs::read_to_string(file).map_err(io("read", file))?;
+    let Some(dir) = file.parent() else { return Ok(Vec::new()) };
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
+    let parsed = Parser::new(&allocator, &text, source_type).parse();
+    let mut scan = ImportScan { skip_type_only: walk.skip_type_only, ..ImportScan::default() };
+    scan.visit_program(&parsed.program);
+    let plain = scan.specifiers.into_iter().flatten().map(|specifier| (specifier, false));
+    let inline = scan.inline_type_specifiers.into_iter().map(|specifier| (specifier, true));
+    let mut found = Vec::new();
+    for (specifier, by_inline) in plain.chain(inline).filter(|(text, _)| text.starts_with("./") || text.starts_with("../")) {
+        let target = resolver.resolve(dir, &specifier).ok().and_then(|resolution| resolution.full_path().canonicalize().ok());
+        found.extend(
+            target
+                .filter(|target| in_package_source(package, target) && !walk.stops.iter().any(|folder| target.starts_with(folder)))
+                .map(|target| (target, by_inline)),
+        );
+    }
+    Ok(found)
 }
 
 /// The name of an entry module for Rolldown, and the prefix of its id: `virtual:ferrobase-server-entry/<package>`. Only an
@@ -2293,9 +2353,12 @@ struct ImportScan {
     requires: Vec<RequireCall>,
     /// The number of `try` blocks of the current function around the visited node.
     tries: u32,
-    /// The walk of the source files of the guard (ruling 10): a type-only import or re-export is no import. The scan
-    /// of the output leaves it off (the output has no type imports).
+    /// The walk of the source files of the guard (ruling 10): a form that the server build erases (`import type`,
+    /// `export type … from`, `export type *`) is no import, and an inline type import goes to `inline_type_specifiers`.
+    /// The scan of the output leaves it off (the output has no type imports).
     skip_type_only: bool,
+    /// With `skip_type_only`: the specifiers of the imports and re-exports whose names are all inline `type`.
+    inline_type_specifiers: Vec<String>,
 }
 
 impl ImportScan {
@@ -2342,8 +2405,19 @@ impl<'a> Visit<'a> for ImportScan {
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        if self.skip_type_only && crate::package_imports::optional::is_type_only(it) {
-            return;
+        // Only `import type` is no import: the server build keeps `import { type X } from 's'` as `import 's'`, so that
+        // file runs on the server (review I1 of Task 3). A client-only file of that form stays out of the graph by the
+        // stops; any other file is server code, with the hint to write `import type`.
+        if self.skip_type_only {
+            if it.import_kind.is_type() {
+                return;
+            }
+            if crate::package_imports::optional::is_type_only(it)
+                && let Some(specifier) = it.source.value.as_str()
+            {
+                self.inline_type_specifiers.push(specifier.to_string());
+                return;
+            }
         }
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }
@@ -2356,8 +2430,17 @@ impl<'a> Visit<'a> for ImportScan {
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
-        if self.skip_type_only && crate::package_imports::optional::is_type_only_export(it) {
-            return;
+        // Only `export type … from` is no import; an `export { type X } from` is followed, as an inline type import.
+        if self.skip_type_only {
+            if it.export_kind.is_type() {
+                return;
+            }
+            if crate::package_imports::optional::is_type_only_export(it)
+                && let Some(specifier) = it.source.value.as_str()
+            {
+                self.inline_type_specifiers.push(specifier.to_string());
+                return;
+            }
         }
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }

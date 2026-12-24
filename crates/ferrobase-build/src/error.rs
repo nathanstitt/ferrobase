@@ -487,7 +487,11 @@ pub enum BuildError {
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
     /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
-    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}", chain_text(chain))]
+    #[error(
+        "{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}{}",
+        chain_text(chain),
+        hint.as_deref().map_or_else(String::new, |hint| format!("; hint: {hint}"))
+    )]
     ServerCodeImported {
         /// The importing file, relative to the app.
         importer: String,
@@ -497,6 +501,9 @@ pub enum BuildError {
         /// file or `ferrobase:server`, each as an error names it. Empty when the importer is no module of the graph (the
         /// entry, or the `load` hook, which knows no importer).
         chain: Vec<String>,
+        /// How to fix it, when the build knows: a file that server code reaches only by an inline type import is fixed
+        /// by `import type` in that server file.
+        hint: Option<Box<str>>,
     },
     /// Server code imports client code (G77 of plan wrong-side-imports): a fixed client module (`react-native`, `one`,
     /// `react-dom` but its `server` and `static` forms, `ferrobase:packages`), or a file in a client-only folder. The
@@ -1415,7 +1422,7 @@ mod tests {
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
-            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()] },
+            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()], hint: None },
             BuildError::ClientCodeImported { importer: text(), import: text(), why: "x".into(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },

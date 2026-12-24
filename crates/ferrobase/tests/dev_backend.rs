@@ -232,7 +232,8 @@ async fn a_client_only_import_fails_the_backend_then_its_fix() {
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Failed, "{message:?}");
     let message = message.unwrap_or_default();
-    assert!(message.contains("client_code_imported") || message.contains("client code cannot be imported by server code"), "{message}");
+    // The event carries the message of the error, not its code.
+    assert!(message.contains("client code cannot be imported by server code"), "{message}");
     assert!(message.contains("import chain: packages/notes/server/index.ts > packages/notes/client/x.ts"), "{message}");
     h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, HOOK_NEW)));
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
