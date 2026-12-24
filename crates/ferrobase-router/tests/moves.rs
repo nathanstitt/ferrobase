@@ -34,6 +34,7 @@ use ferrobase_sync::{
     test_support::{HANG_GUARD, TestClock},
     time::Timer,
 };
+use ferrobase_testlog::Capturing;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::common::{fake_bin, private_dir, unlock_tree};
@@ -59,6 +60,33 @@ mkdir "$out"
 printf '{"buildId":"FAKE_ID","formatVersion":1,"inputs":{"app":"one"}}' > "$out/build.json"
 echo client > "$out/app.js"
 echo '{"ok":true}'"#;
+
+/// The value of the operator env file: no log line of a move may hold it.
+const SECRET: &str = "operator-secret-7f3a";
+
+/// The `error` lines of `capture`, with the text of the message and of each field.
+fn error_lines(capture: &Capturing) -> Vec<String> {
+    capture
+        .all()
+        .into_iter()
+        .filter(|event| event.level == tracing::Level::ERROR)
+        .map(|event| {
+            let fields: Vec<String> = event.fields.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            format!("{} {}", event.message, fields.join(" "))
+        })
+        .collect()
+}
+
+/// Checks the `error` lines of `capture`: the move wrote one line, which holds `part`; each other line is the line of
+/// one of `failed_opens` failed opens (the open path writes one each); no line names a secret.
+fn move_error_line(capture: &Capturing, part: &str, failed_opens: usize) {
+    let lines = error_lines(capture);
+    let (moves, others): (Vec<&String>, Vec<&String>) = lines.iter().partition(|line| line.contains(part));
+    assert_eq!(moves.len(), 1, "the move wrote one error line that says {part:?}: {lines:?}");
+    assert_eq!(others.len(), failed_opens, "the other error lines: {lines:?}");
+    assert!(others.iter().all(|line| line.contains("did not open the org")), "each other line is of a failed open: {lines:?}");
+    assert!(lines.iter().all(|line| !line.contains(SECRET) && !line.contains("FERROBASE_TEST_VALUE")), "no line names a secret: {lines:?}");
+}
 
 /// A build key of the tests: `<64 hex of n>-<16 hex of n>`.
 fn key_for(n: u8) -> String {
@@ -155,7 +183,7 @@ impl World {
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         private_file(&root.join("router.toml"), &text);
-        private_file(&root.join("operator.env"), "FERROBASE_TEST_VALUE=1\n");
+        private_file(&root.join("operator.env"), &format!("FERROBASE_TEST_VALUE={SECRET}\n"));
         Root::check(&root, PrivMode::Direct).unwrap();
         let privileged = Arc::new(Privileged::Direct(Direct::with(&root, &bin, None, Arc::clone(&timer)).unwrap()));
         let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer)).unwrap();
@@ -599,6 +627,7 @@ async fn v_a_failed_target_open_opens_the_org_again() {
 /// twin is `v_a_failed_target_open_opens_the_org_again`.
 #[tokio::test]
 async fn v_both_opens_fail() {
+    let capture = Capturing::start();
     let world = World::start("cap = 3\n", "").await;
     world.ready("a", "shared", 1).await;
     world.open("a").await;
@@ -618,12 +647,14 @@ async fn v_both_opens_fail() {
     assert!(later.iter().all(|i| *i > closed), "each open came after the close answered: {journal:?}");
     assert!(world.lifecycle.shard_list().into_iter().all(|shard| !shard.orgs.contains("a")), "no shard holds the org");
     assert_eq!(world.violations(), Vec::<String>::new());
+    move_error_line(&capture, "did not open in its target or again", 2);
 }
 
 /// A close that S refuses with a code (checklist 2): S holds the org, so no target opens; the route is closed and the
 /// row ends `failed`. The twin is `v3_the_target_opens_after_the_close_answered`.
 #[tokio::test]
 async fn v_a_refused_close_keeps_the_org_in_the_source() {
+    let capture = Capturing::start();
     let world = World::start("cap = 3\n", "").await;
     world.ready("a", "shared", 1).await;
     world.open("a").await;
@@ -636,12 +667,14 @@ async fn v_a_refused_close_keeps_the_org_in_the_source() {
     assert_eq!(held, BTreeSet::from(["a".to_string()]), "the source holds the org");
     assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
     assert_eq!(world.violations(), Vec::<String>::new());
+    move_error_line(&capture, "refused the close", 0);
 }
 
 /// A failed snapshot, and read-only that does not go off: the org is closed in S, so that its next open is writable;
 /// the move gives `ReadOnlyStuck` and the row ends `failed`. The twin is `v2_kept_old`.
 #[tokio::test]
 async fn v_read_only_that_does_not_go_off_closes_the_org() {
+    let capture = Capturing::start();
     let world = World::start("cap = 3\n", "").await;
     world.ready("a", "shared", 1).await;
     world.open("a").await;
@@ -655,8 +688,10 @@ async fn v_read_only_that_does_not_go_off_closes_the_org() {
     assert_eq!(s0.fake.state().read_only, [("a".to_string(), true), ("a".to_string(), false)]);
     assert_eq!(s0.fake.state().closes.iter().map(|close| close.org.clone()).collect::<Vec<_>>(), ["a"], "the org is closed in S");
     assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+    assert!(world.lifecycle.shard_list().into_iter().all(|shard| !shard.orgs.contains("a")), "no shard holds the org after its close");
     assert_eq!(world.started(), 1, "no target");
     assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
+    move_error_line(&capture, "read-only did not go off", 0);
 }
 
 /// An org with an operation with no end is not moved: no read-only and no row. The twin: after the end of that
@@ -762,7 +797,9 @@ async fn v9_a_drain_goes_on_when_its_client_goes_away() {
     assert!(until(&mut client, s1.fake.opens_came(1)).await.is_some(), "the first move opens in the target");
     client.abort();
     gate.add_permits(16);
-    guarded(s0.handle.ended()).await;
+    tokio::time::timeout(HANG_GUARD, s0.handle.ended())
+        .await
+        .expect("the drain did not end (the shard s0 did not stop) after the admin client went away");
     for slug in ["a", "b"] {
         assert_eq!(world.open_in(slug), Some(s1.handle.generation), "{slug}");
     }

@@ -125,6 +125,22 @@ struct Placed {
     draining: bool,
 }
 
+impl Placed {
+    /// True when this shard can take the org `slug` of the key `key` of a plan that shares or not (`shared`): it runs
+    /// (no end began, it does not drain), it has the key, it is of the same kind (for a plan that does not share, the
+    /// shard of this org), and it has room. The one rule of [`Placement::pick`] and [`Placement::fits`].
+    fn takes_org(&self, key: &ShardKey, slug: &str, shared: bool) -> bool {
+        self.shared == shared
+            && (shared || self.solo_for.as_deref() == Some(slug))
+            && self.handle.key == *key
+            && !self.ending
+            && !self.draining
+            && !self.handle.has_ended()
+            && !self.full
+            && self.orgs.len() < self.handle.cap
+    }
+}
+
 /// One shard of the table as `shard list` shows it (R-11-2).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,13 +326,7 @@ impl Placement {
     #[must_use]
     pub fn fits(&self, name: &str, row: &OrgRow, shared: bool) -> bool {
         let Ok(key) = self.key_of(row) else { return false };
-        self.named(name, |placed| {
-            placed.handle.key == key
-                && placed.shared == shared
-                && (shared || placed.solo_for.as_deref() == Some(row.slug.as_str()))
-                && !placed.full
-                && placed.orgs.len() < placed.handle.cap
-        })
+        self.named(name, |placed| placed.takes_org(&key, &row.slug, shared))
     }
 
     /// True when the running shard `name` (not ending, not draining) passes `check`.
@@ -470,16 +480,7 @@ impl Placement {
             .live
             .iter()
             .filter(|(generation, placed)| {
-                placed.shared == shared
-                    && (shared || placed.solo_for.as_deref() == Some(slug))
-                    && placed.handle.key == *key
-                    && !placed.ending
-                    && !placed.draining
-                    && choice.takes(**generation, placed)
-                    && !placed.handle.has_ended()
-                    && !placed.full
-                    && placed.orgs.len() < placed.handle.cap
-                    && !excluded.contains(*generation)
+                placed.takes_org(key, slug, shared) && choice.takes(**generation, placed) && !excluded.contains(*generation)
             })
             .min_by_key(|(generation, placed)| (placed.orgs.len(), **generation))
             .map(|(generation, _)| *generation)?;
