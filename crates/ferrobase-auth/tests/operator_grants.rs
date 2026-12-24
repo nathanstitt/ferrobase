@@ -198,6 +198,31 @@ async fn a_grant_never_outlives_the_proof() {
     assert_eq!(live(&auth, &owner.caller), BTreeSet::new(), "an expired grant is not live");
 }
 
+/// A grant made late in a session ends with the session. So the expiry of the grant alone stops it, with no read of
+/// the session.
+#[tokio::test]
+async fn a_grant_never_outlives_its_session() {
+    let auth = TestAuth::start(patch()).await;
+    let owner = person(&auth, "owner").await;
+    let session_end = auth.clock().now_ms() + MINUTE_MS;
+    let id = owner.signed.session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET expires_at = ?1 WHERE id = ?2", rusqlite::params![session_end, id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a session that ends in one minute");
+    let created = create(&auth, &owner, json!({"group": "backups", "minutes": 10})).expect("a grant");
+    assert_eq!(created.expires_at, session_end, "the grant ends with the session");
+    let stored: i64 = {
+        let id = created.id.clone();
+        auth.database()
+            .auth_read(move |conn| conn.query_row("SELECT expires_at FROM _operator_grants WHERE id = ?1", [id], |row| row.get(0)))
+            .expect("the row of the grant")
+    };
+    assert_eq!(stored, session_end, "the stored end");
+}
+
 #[tokio::test]
 async fn grant_creation_refusals() {
     let auth = TestAuth::start(patch()).await;

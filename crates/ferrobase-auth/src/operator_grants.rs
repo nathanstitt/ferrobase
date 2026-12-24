@@ -10,6 +10,10 @@
 //! (`end_session_grants_in`). So sign-out, a reset, a disable and the trim end them. A master key rotation and
 //! `reset-secrets` end each grant. The delete triggers delete the rows.
 //!
+//! A grant never expires after its proof or its session. The create reads the session's `expires_at` in its write.
+//! A session's `expires_at` does not change after its start. If a later change lets it grow, the grant keeps its
+//! shorter end.
+//!
 //! The live test also joins `_sessions`: the session must be live. This join is only a second guard against a missed
 //! write of `ended_at`. The rule does not depend on it.
 use data_encoding::BASE64URL_NOPAD;
@@ -170,8 +174,11 @@ pub(crate) fn end_session_grants_in(tx: &Transaction<'_>, session: &str, reason:
 
 /// What the write of a new grant found.
 enum Created {
-    Done,
+    /// The grant is stored; its end.
+    Done(i64),
     TooMany,
+    /// The session ended, or ends in this millisecond.
+    SessionOver,
 }
 
 impl Auth {
@@ -211,9 +218,9 @@ impl Auth {
             self.grant_refused(actor, &group_name, function.as_deref(), source, now);
             return Err(AuthError::new("forbidden", 403, "the user does not hold the operator group"));
         }
-        let expires_at = now.saturating_add(i64::from(minutes) * MINUTE_MS).min(proof_until);
+        let until = now.saturating_add(i64::from(minutes) * MINUTE_MS).min(proof_until);
         // A proof that ends in this millisecond gives a grant that is never live.
-        if expires_at <= now {
+        if until <= now {
             return Err(reauth());
         }
         let single_use = args.single_use.unwrap_or(false);
@@ -235,6 +242,18 @@ impl Auth {
                 if live >= MAX_LIVE_GRANTS {
                     return Ok(Created::TooMany);
                 }
+                // The grant ends no later than its session. Then its own expiry stops it, with no read of the session.
+                let session_end: Option<i64> = tx
+                    .query_row(
+                        "SELECT expires_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+                        params![session, user],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let expires_at = match session_end {
+                    Some(end) if end > now => until.min(end),
+                    _ => return Ok(Created::SessionOver),
+                };
                 tx.execute(
                     "INSERT INTO _operator_grants (id, user, hash, group_name, function, single_use, session, created_at, expires_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -250,11 +269,12 @@ impl Auth {
                     extra: json!({"grantId": row_id, "singleUse": single_use, "expiresAt": expires_at}),
                 };
                 record_operator_in(tx, "operator.grant.created", event)?;
-                Ok(Created::Done)
+                Ok(Created::Done(expires_at))
             })
             .map_err(storage)?;
         match created {
-            Created::Done => Ok(CreatedGrant { grant: grant.to_string(), id, expires_at }),
+            Created::Done(expires_at) => Ok(CreatedGrant { grant: grant.to_string(), id, expires_at }),
+            Created::SessionOver => Err(reauth()),
             Created::TooMany => {
                 Err(AuthError::new("too_many_grants", 422, format!("a user has at most {MAX_LIVE_GRANTS} live step-up grants")))
             }
