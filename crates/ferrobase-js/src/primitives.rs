@@ -1481,10 +1481,11 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
         request => request,
     };
-    // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
-    // a transaction. Each takes its order number when its request comes, also when the writer never runs it.
-    let keyed =
-        in_transaction.is_none() && view != View::Transaction && matches!(request, Request::Begin | Request::Data(TxRequest::Write { .. }));
+    // The writes of a job run that take a key (plan 2, Task 2B): a record write and an event outside a transaction, and
+    // the begin of a transaction. Each takes its order number when its request comes, also when the writer never runs it.
+    let keyed = in_transaction.is_none()
+        && view != View::Transaction
+        && matches!(request, Request::Begin | Request::Data(TxRequest::Write { .. } | TxRequest::AuditEvent(_)));
     if key.is_some() && !(keyed && outside.job.is_some()) {
         return Answer::Reply(TxReply::Failed(invalid(&name, "only a write or a transaction of a job run has a key")));
     }
@@ -1925,14 +1926,32 @@ async fn outside_request(
             answered
         }
         TxRequest::AuditEvent(event) => {
-            // A commit of its own, with the claim of the request, as a record write has. In a job run it has no key: a run
-            // again writes it again; an event in `db.transaction` of a job run is written once, with the key of the
-            // transaction.
+            // A commit of its own, with the claim of the request, as a record write has. In a job run it has the key of
+            // its order number, as a record write has (`serve_parsed`): a run again gets the stored number and writes
+            // nothing. A run again with another write at that place diverges (spec 11.4): the event goes out again as a
+            // new write with no key. An event in `db.transaction` has the key of the transaction.
             let origin = write_origin(outside, actor);
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
-            let written =
-                blocking(move || database.write_events(origin, vec![event], Some(held)).map_err(|cause| DbError::from(&cause))).await;
+            let run = outside.job.clone();
+            // The stored answer is read before the writer, as `before_session` does for a record write: the claim
+            // begins once, so a divergence must be known before the first send.
+            let written = blocking(move || {
+                let events = vec![event];
+                let key = match key {
+                    Some(key) => match database.stored_job_events(&key, &events).map_err(|cause| DbError::from(&cause))? {
+                        Some(Err(refusal)) if run.as_ref().is_some_and(|run| run.diverges(&key, &DbError::from(&refusal))) => None,
+                        _ => Some(key),
+                    },
+                    None => None,
+                };
+                match key {
+                    Some(key) => database.write_job_events(origin, events, &key, held),
+                    None => database.write_events(origin, events, Some(held)),
+                }
+                .map_err(|cause| DbError::from(&cause))
+            })
+            .await;
             drop(claim);
             // `serve_outside` records the number of the commit for a call of `rpc.define`.
             written.map(TxReply::Committed)

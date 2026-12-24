@@ -2860,6 +2860,16 @@ impl Keyed {
         Keyed::job(key, hash)
     }
 
+    /// The key of the events of a job run outside a transaction: an own key is checked by the key only; an order number
+    /// by the events (`job_events_hash`), so that a record write or another event at its place is another write.
+    pub(crate) fn job_events(key: &JobWriteKey, events: &[crate::audit::AuditEvent]) -> Keyed {
+        let hash = match key {
+            JobWriteKey::Own { .. } => own_key_hash(),
+            JobWriteKey::Order { .. } => crate::write_key::job_events_hash(events),
+        };
+        Keyed::job(key, hash)
+    }
+
     /// True for the key of a job write.
     fn is_job(&self) -> bool {
         self.user.id.as_str().is_empty()
@@ -9626,6 +9636,42 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?.map(|written| written.seq)
     }
 
+    /// [`Database::write_events`] for a job run, with the key `key` of the run (plan 2, Task 2B; spec 11.4), as a record
+    /// write of the run has: a key that is stored gives its stored number and writes nothing, so that a run again of the
+    /// job does not write its events twice. Else the events commit and the key is stored with the commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_events`], `KeyReused` when the order number is stored with another write (the job run takes
+    /// it as a divergence), and a stored refusal as [`WriteError::Stored`].
+    pub fn write_job_events(
+        &self,
+        origin: Origin,
+        events: Vec<crate::audit::AuditEvent>,
+        key: &JobWriteKey,
+        claim: Arc<WriteClaim>,
+    ) -> Result<u64, WriteError> {
+        let keyed = Keyed::job_events(key, &events);
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority: Authority::Full,
+            origin,
+            ops: Vec::new(),
+            key: Some(keyed),
+            session: None,
+            records: false,
+            claim: Some(claim),
+            mark: None,
+            decided: None,
+            expect: Vec::new(),
+            also: None,
+            events,
+            seat: crate::seat::SeatSlot::Absent,
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?.map(|written| written.seq)
+    }
+
     /// [`Database::write_unless_gone`] for the write of a user that a Rust function makes: the commit has the impersonation
     /// `mark` of the session, and `decided` is the generation of the writer under which the guards of the write were decided
     /// (`ServerCode::pinned`).
@@ -9756,6 +9802,25 @@ impl Database {
         let keyed = Keyed::job_write(key, authority, ops);
         Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| match replay(stored, &keyed.hash) {
             Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(Written { seq, records: Vec::new() }),
+            Err(error) => Err(error),
+        }))
+    }
+
+    /// The stored answer of the job key `key` for the events `events` ([`Database::write_job_events`]), read on a reader
+    /// connection, as [`Database::stored_job_answer`]: the primitive of a job reads it first, so that a divergence sends
+    /// the events again with no key and a new claim is not needed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::stored_answer`].
+    pub fn stored_job_events(
+        &self,
+        key: &JobWriteKey,
+        events: &[crate::audit::AuditEvent],
+    ) -> Result<Option<Result<u64, WriteError>>, QueryError> {
+        let keyed = Keyed::job_events(key, events);
+        Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| match replay(stored, &keyed.hash) {
+            Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(seq),
             Err(error) => Err(error),
         }))
     }

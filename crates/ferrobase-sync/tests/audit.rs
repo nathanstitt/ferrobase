@@ -444,3 +444,20 @@ async fn a_client_write_of_audit_is_refused() {
     }
     assert_eq!(rows(&subscribe(&mut carol, &mut held, "c", &of(SHARED)).await), [row("create", "s1")]);
 }
+
+/// Audit-read Task 5: a live `sub` on `audit` of a collection gets the event row of that collection from a commit that
+/// holds only events (`Database::write_events`), with no change of a record. The test server has no manager roles, so
+/// the reader is the superuser; the hub sends the row by the same path for each reader.
+#[tokio::test]
+async fn a_commit_of_events_only_reaches_a_live_sub() {
+    let server = serve().await;
+    let mut held = Held::default();
+    let mut dave = Client::connect(server.port, &test_id("dave")).await;
+    assert_eq!(rows(&subscribe(&mut dave, &mut held, "d", &of("notes/memo")).await), Vec::new());
+    let notes = PackageName::parse("notes").unwrap();
+    let record = test_id("o9");
+    let event = ferrobase_data::AuditEvent::new(&notes, "memo.seen", Some("memo"), Some(&record), json!({})).unwrap();
+    let seq = server.database.write_events(ferrobase_data::Origin::new("events".to_string(), None), vec![event], None).unwrap();
+    dave.apply_until_commit(&mut held, seq).await;
+    assert_eq!(held_rows(&held, "d"), [row("event", "o9")]);
+}

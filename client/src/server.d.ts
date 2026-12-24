@@ -354,7 +354,8 @@ declare module 'ferrobase:server' {
              * that commit, and a rollback leaves no row. The promise settles when the row is written (outside a
              * transaction) or when the event joined the transaction. A superuser reads each event; a manager reads an event
              * with no collection or of a `readers: 'managers'` collection; the readers of a record never read an event.
-             * In a job run, an event outside `db.transaction` has no write key: a run again writes it again. Codes:
+             * In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does:
+             * a run again does not write it again. Codes:
              * `audit_event` (a bad kind, detail, collection or record, or more than 64 events in one commit),
              * `unknown_actor`, `unavailable_here`. A value that is not a plain object throws a `TypeError`.
              */

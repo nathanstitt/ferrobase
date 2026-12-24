@@ -60,6 +60,18 @@ jobs.define('events', async ({ payload }) => {
     codes.push(typeof db.as({ id: payload.alice, role: 'member' }).audit)
     await db.create('notes/log', { name: codes.join(' ') })
 })
+jobs.define('again', async ({ payload }) => {
+    await db.audit.event({ kind: payload.first, detail: {} })
+    await db.create('notes/log', { id: payload.id, name: 'between' })
+    await db.audit.event({ kind: 'last', detail: {} })
+    if (payload.fail) throw new Error('the run fails after its writes')
+    return 'done'
+})
+jobs.define('swap', async ({ payload }) => {
+    await db.audit.event({ kind: payload.first, detail: {} })
+    if (payload.fail) throw new Error('the run fails after its event')
+    return 'done'
+})
 routes.get('/event', async (request, ctx) => {
     await ctx.admin.db.audit.event({ kind: 'by.caller', detail: {} })
     return Response.json({ db: typeof ctx.db.audit })
@@ -247,4 +259,43 @@ async fn the_event_of_a_route_records_its_caller() {
     let events = server.events();
     assert_eq!(kinds(&events), ["by.caller"]);
     assert_eq!((events[0].3.as_str(), events[0].4.clone()), ("user", Some(test_id("alice"))));
+}
+
+/// The job id of the runs of J3 and J4: a ULID, as the id of each row of `_jobs` is.
+const JOB: &str = "01JKAUDITEVENT000000000000";
+
+impl Server {
+    /// One run of the job `name` as a run of the job `JOB`, with `payload`.
+    async fn run(&self, name: &str, payload: serde_json::Value) -> Result<String, ferrobase_js::CallError> {
+        let payload = payload.to_string();
+        tokio::time::timeout(HANG_GUARD, self.pool.run_job_for_tests(JOB, name, &payload)).await.expect("the run ends")
+    }
+
+    fn seq(&self) -> u64 {
+        self.db.seq().unwrap()
+    }
+}
+
+/// J3: an event outside a transaction takes the next order number of the job run, as a record write does: a run again
+/// gets the stored answer of each event that committed, and writes no row and makes no commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_again_of_a_job_writes_its_events_once() {
+    let server = server();
+    let payload = |fail: bool| serde_json::json!({ "first": "first", "id": test_id("l1"), "fail": fail });
+    assert!(server.run("again", payload(true)).await.is_err(), "the first run throws after its writes");
+    let after = server.seq();
+    assert_eq!(server.run("again", payload(false)).await, Ok("\"done\"".to_string()));
+    assert_eq!(kinds(&server.events()), ["first", "last"], "the run again wrote no event");
+    assert_eq!(server.seq(), after, "the run again made no commit");
+}
+
+/// J4: a run again that writes another event at the place of an event diverges (spec 11.4): the event is a new write,
+/// and the run does not fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_again_with_another_event_diverges() {
+    let server = server();
+    let payload = |first: &str, fail: bool| serde_json::json!({ "first": first, "fail": fail });
+    assert!(server.run("swap", payload("first", true)).await.is_err(), "the first run throws after its event");
+    assert_eq!(server.run("swap", payload("other", false)).await, Ok("\"done\"".to_string()));
+    assert_eq!(kinds(&server.events()), ["first", "other"]);
 }

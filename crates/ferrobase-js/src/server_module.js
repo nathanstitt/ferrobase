@@ -2208,7 +2208,10 @@ function makeView(P, view, as, prefix, actor = null) {
     const event = async (fields) => {
         checkScope(name('audit.event'), view)
         if (!isPlainObject(fields)) throw typeError(name('audit.event'), 'the event must be a plain object: { kind, collection, record, detail }')
-        await request('audit.event', 'auditEvent', { event: plainValue(fields, 'event') })
+        const value = plainValue(fields, 'event')
+        // Outside a transaction of a job run the event takes the next order number, as Rust gives it a key.
+        writeScope(view, null)
+        await request('audit.event', 'auditEvent', { event: value })
     }
     if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
