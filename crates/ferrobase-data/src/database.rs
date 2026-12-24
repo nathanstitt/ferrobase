@@ -1351,6 +1351,17 @@ pub enum WriterEnd {
     Died,
 }
 
+/// The answer of `Database::install_audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditInstall {
+    /// The writer serves the new set: each later batch reads it.
+    Installed,
+    /// The writer has the set of a newer generation; that set stays.
+    Stale,
+    /// The writer had stopped in order (the stop of the server): no batch reads a set any more, so nothing is lost.
+    Stopped,
+}
+
 /// The end of the writer thread, for `Database::wait_for_writer_end`.
 #[derive(Default)]
 struct WriterLife {
@@ -9873,23 +9884,34 @@ impl Database {
     ///
     /// `stamp` is the number of the live generation whose server code gave `provided`. Installs can arrive out of order
     /// (an install of a follower that read an old pool, queued behind the hold of an operation that installed a newer
-    /// set), so the writer ignores a `stamp` older than the stamp of its set and answers `false`; else `true`.
+    /// set), so the writer ignores a `stamp` older than the stamp of its set and answers [`AuditInstall::Stale`].
+    ///
+    /// An install that reaches the writer after its orderly stop (the stop of the server, which can come at once after a
+    /// swap) answers [`AuditInstall::Stopped`]: no batch reads a set any more, so nothing is lost.
     ///
     /// # Errors
     ///
     /// `audit_registration` for an entry that the checks refuse: the set does not change. `server_busy` when the writer
-    /// has stopped.
-    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>, stamp: u64) -> Result<bool, DbError> {
-        let stopped = || DbError::from(&writer_gone());
+    /// died ([`WriterEnd::Died`]).
+    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>, stamp: u64) -> Result<AuditInstall, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Audit { provided, stamp, span: crate::TraceContext::capture(), reply };
-        self.writer.send(command).map_err(|_| stopped())?;
-        answer.recv().map_err(|_| stopped())?.map_err(|error| DbError {
-            code: error.code(),
-            message: error.to_string(),
-            field: None,
-            reason: None,
-        })
+        let answer = self.writer.send(command).ok().and_then(|()| answer.recv().ok());
+        let Some(answer) = answer else { return self.audit_install_without_writer() };
+        match answer {
+            Ok(true) => Ok(AuditInstall::Installed),
+            Ok(false) => Ok(AuditInstall::Stale),
+            Err(error) => Err(DbError { code: error.code(), message: error.to_string(), field: None, reason: None }),
+        }
+    }
+
+    /// The answer of an install whose command the writer did not answer: its receiver is gone, so its thread is ending,
+    /// and the wait for its end is short. An orderly stop loses nothing; a writer that died refuses with `server_busy`.
+    fn audit_install_without_writer(&self) -> Result<AuditInstall, DbError> {
+        match self.life.wait() {
+            WriterEnd::Closed => Ok(AuditInstall::Stopped),
+            WriterEnd::Died => Err(DbError::from(&writer_gone())),
+        }
     }
 
     /// The schema that the database serves now: the schema of the open, or of the last operation

@@ -7,7 +7,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ferrobase_data::{AuditRegistration, Database, DbError, PackageName};
+use ferrobase_data::{AuditInstall, AuditRegistration, Database, DbError, PackageName};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -86,13 +86,14 @@ pub fn provided(pool: &Pool) -> Result<Vec<AuditRegistration>, RegistryError> {
 
 /// Gives the entries of the current generation of `pool` to the writer of `database`: each batch after the answer
 /// records them. `stamp` is the number of the live generation that serves `pool`; the writer ignores an install older
-/// than its set and answers `false` (`Database::install_audit`). It blocks on the writer.
+/// than its set (`AuditInstall::Stale`), and an install after its orderly stop changes nothing (`AuditInstall::Stopped`,
+/// `Database::install_audit`). It blocks on the writer.
 ///
 /// # Errors
 ///
 /// `registry_form` as for [`provided`]; `audit_registration` when the writer refuses an entry (its schema changed since
-/// the load); `server_busy` when the writer has stopped.
-pub fn install(pool: &Pool, database: &Database, stamp: u64) -> Result<bool, DbError> {
+/// the load); `server_busy` when the writer died.
+pub fn install(pool: &Pool, database: &Database, stamp: u64) -> Result<AuditInstall, DbError> {
     let provided = provided(pool).map_err(|error| DbError { code: error.code(), message: error.to_string(), field: None, reason: None })?;
     database.install_audit(provided, stamp)
 }
@@ -118,7 +119,8 @@ pub type CurrentPool = Arc<dyn Fn() -> Option<(u64, Arc<Pool>)> + Send + Sync>;
 /// pool), it installs the entries of the pool of `pool()` on the writer of `database`, with the number of its
 /// generation as the stamp. Between a swap and its install, a batch records the old set (plan risk R3). An install that
 /// an operation made old before the writer ran it changes nothing (`audit_install_stale`, debug). The task ends when
-/// `swaps` ends, `pool()` gives `None`, or the database is gone.
+/// `swaps` ends, `pool()` gives `None`, the database is gone, or an install finds the writer stopped in order
+/// (`audit_install_after_stop`, info: the server stops, and nothing is lost).
 ///
 /// # Errors
 ///
@@ -138,18 +140,29 @@ pub fn follow(pool: CurrentPool, mut swaps: watch::Receiver<u64>, database: Weak
             let context = crate::TraceContext::capture();
             let installed = ferrobase_log::spawn_blocking(move || context.run(|| install(&pool, &database, stamp))).await;
             match installed {
-                Ok(Ok(false)) => {
+                Ok(Ok(AuditInstall::Stale)) => {
                     tracing::debug!(
                         event = "audit_install_stale",
                         stamp,
                         "audit_install_stale: a newer generation installed its audit entries first; its set stays"
                     );
                 }
-                Ok(Ok(true)) => {
+                Ok(Ok(AuditInstall::Installed)) => {
                     tracing::info!(
                         event = "audit_installed",
                         "audit_installed: the writer records the audit entries of the current server code"
                     );
+                }
+                // The server stops (a swap can come just before its stop): no later batch reads a set, and no later
+                // install can run, so the follower ends.
+                Ok(Ok(AuditInstall::Stopped)) => {
+                    tracing::info!(
+                        event = "audit_install_after_stop",
+                        stamp,
+                        "audit_install_after_stop: the writer stopped before the install; no batch records audit entries any more"
+                    );
+                    sender.send_modify(|count| *count += 1);
+                    return;
                 }
                 Ok(Err(error)) => {
                     tracing::error!(event = "audit_install_failed", code = error.code, error = %error.message, "audit_install_failed: the audit entries of the new server code were not installed; the old set stays");
