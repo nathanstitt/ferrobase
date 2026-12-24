@@ -1,6 +1,6 @@
 //! The seed run in the binary (plan 4d, Task 6): `ferrobase-test seed-run` makes a fresh database or seeds the database of a
 //! directory in place. The fixture `tests/fixtures/seed` has the packages `demo` and `extra`. No test sleeps or bounds a
-//! time; a process that does not end fails at the hang guard of `exit_output`.
+//! time; a process that does not end fails at the hang guard of `common::seed::run`.
 use crate::common;
 
 use std::path::Path;

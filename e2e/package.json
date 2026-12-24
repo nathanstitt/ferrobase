@@ -7,8 +7,9 @@
         "test": "playwright test"
     },
     "devDependencies": {
+        "@ferrobase/playwright": "link:../playwright",
         "@jridgewell/trace-mapping": "^0.3.31",
-        "@playwright/test": "^1.65.0",
+        "@playwright/test": "npm:flashwright-test@1.64.1-flashwright.19",
         "@types/node": "^22.20.7",
         "esbuild": "^0.28.2",
         "typescript": "^5.8.0"

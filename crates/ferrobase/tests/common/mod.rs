@@ -163,6 +163,22 @@ pub fn start_test_server(app: &Path, data: &Path) -> Server {
     start_command(&mut command)
 }
 
+/// The control token of the ready line `ready` of `ferrobase test-server`: the prefix `fbc_` and 43 characters of
+/// base64url (32 random bytes).
+pub fn control_token_of(ready: &serde_json::Value) -> &str {
+    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
+    assert!(token.strip_prefix("fbc_").is_some_and(|rest| rest.len() == 43), "{token}");
+    token
+}
+
+/// A `POST` of the control route `path` of the `ferrobase test-server` at `url`, with the headers that its control guard
+/// wants: JSON and the control token of its ready line `ready`.
+pub fn control_post(url: &str, ready: &serde_json::Value, path: &str) -> ureq::Request {
+    ureq::post(&format!("{url}{path}"))
+        .set("Content-Type", "application/json")
+        .set(ferrobase::test_server::CONTROL_HEADER, control_token_of(ready))
+}
+
 /// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
 /// lets in anyway.
 pub const PUBLIC_URL: &str = "http://localhost";

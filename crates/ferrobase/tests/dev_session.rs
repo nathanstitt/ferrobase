@@ -2083,14 +2083,38 @@ async fn a_linked_companion_is_picked_up() {
     h.stop().await;
 }
 
-/// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
-/// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
+/// Task 8, fix round 1, item 9, and item C of the Task 5 review of plan test-e2e: `dev` has none of the control routes of
+/// test-server (product build: `control_paths` and `RESET_PATH`; `/_test/session` mints a session for any email). For each
+/// of them, a `GET` and a `POST` with the headers of a control call get the status of a path that does not exist, never 401
+/// or 403, and no answer has the error code `forbidden` of the control guard. The baseline is an unknown path below
+/// `/_test/`, and it must get the status of an unknown path outside `/_test/` too, so a router that caught all of `/_test/`
+/// could not set the baseline. The routes of the feature `test-support` (`/_test/convert*`, `/_test/log/*`, `/_test/live`)
+/// are not control routes and are left out.
 #[tokio::test]
 async fn dev_has_no_test_session_route() {
     let h = start().await;
-    let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
-    let (status, headers) = h.raw(&head).await;
-    assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    let head = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+             x-ferrobase-control: fbc_probe\r\nContent-Length: 0",
+            h.port
+        )
+    };
+    let unknown = "/_test/no-such-route-7f3a";
+    let outside = "/no-such-route-7f3a";
+    for method in ["GET", "POST"] {
+        let (wanted, unknown_text) = h.raw_text(&head(method, unknown)).await;
+        assert!(!matches!(wanted, 401 | 403), "{method} {unknown}: {unknown_text}");
+        let (plain, outside_text) = h.raw_text(&head(method, outside)).await;
+        assert_eq!(wanted, plain, "{method}: {unknown} answers as {outside}: {unknown_text}\n{outside_text}");
+        let paths = ferrobase::test_server::control_paths().into_iter().chain([ferrobase::test_server::RESET_PATH]);
+        for path in paths {
+            let (status, text) = h.raw_text(&head(method, path)).await;
+            assert_eq!(status, wanted, "{method} {path}: {text}");
+            assert!(!matches!(status, 401 | 403), "{method} {path}: {text}");
+            assert!(!text.contains("forbidden"), "{method} {path}: {text}");
+        }
+    }
     h.stop().await;
 }
 
