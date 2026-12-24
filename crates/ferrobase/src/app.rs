@@ -1446,7 +1446,7 @@ mod tests {
             std::sync::Arc::new(ferrobase_pkg_fbtest::ClientProbe),
         ])
         .unwrap();
-        let loaded = App::load(&app, &[], rust).await.expect("app");
+        let loaded = App::load(&app, &ManagerRoles::NONE, rust).await.expect("app");
         let folders: BTreeSet<(String, Vec<String>)> = loaded
             .package_imports
             .packages()
@@ -1498,7 +1498,7 @@ mod tests {
         let (_dir, app) = app_with_client_only(Some(serde_json::json!(["components"])));
         // `packages/x` has no manifest, so the load would refuse it.
         std::fs::remove_dir_all(app.join("packages")).unwrap();
-        let loaded = App::load(&app, &[], RustPackages::default()).await.expect("app");
+        let loaded = App::load(&app, &ManagerRoles::NONE, RustPackages::default()).await.expect("app");
         assert_eq!(loaded.package_imports.shell_client_only(), ["components".to_string()]);
     }
 
