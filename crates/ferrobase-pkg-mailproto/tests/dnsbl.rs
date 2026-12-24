@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
-use ferrobase_pkg_mailproto::dnsbl::{Dnsbl, DnsblResult};
+use ferrobase_pkg_mailproto::dnsbl::{Dnsbl, DnsblResult, REFUSED_LOG_INTERVAL};
 use serde_json::{Value, json};
 
 use crate::smtp_rcpt::{Fx, ask, codes, end_data, fixture_dns, rcpt};
@@ -220,6 +220,33 @@ async fn a_refusal_of_the_zone_is_not_listed() {
         let text = format!("{} {:?}", event.message, event.fields);
         assert!(!text.contains("192.0.2.1") && !text.contains("127.255.255.254"), "an address: {text}");
     }
+}
+
+/// L7b (coordinator ruling, fix round 1 of Task 6): a zone that refuses each query writes at most one
+/// `mail_dnsbl_refused` line in `REFUSED_LOG_INTERVAL` (10 min) of the package clock for each instance. Two refusals in
+/// the interval give one line; one more refusal 1 ms before the end of the interval gives none. Twin: at the end of the
+/// interval, one more line. Another zone has its own interval.
+#[tokio::test]
+async fn a_refusing_zone_writes_one_line_in_the_interval() {
+    assert_eq!(REFUSED_LOG_INTERVAL, Duration::from_secs(600));
+    let dns = fake(&json!({ "a": {
+        "1.2.0.192.refuses.test": ["127.255.255.254"],
+        "1.2.0.192.other.test": ["127.255.255.255"],
+    } }));
+    let fx = fixture(&[("dnsbl.zones", "refuses.test")], &dns).await;
+    let client: IpAddr = "192.0.2.1".parse().expect("an address");
+    let refused = async |zone: &str| {
+        let lookup = Dnsbl::new(Arc::clone(&dns) as Arc<dyn Dns>, vec![zone.to_string()]).start(client, HOUR);
+        let (log, result) = ferrobase_testlog::capture_async(fx.inst.dnsbl_finish(lookup)).await;
+        assert_eq!(result, DnsblResult::default(), "a refusal is not a listing");
+        log.events.iter().filter(|event| event.field("event") == Some("mail_dnsbl_refused")).count()
+    };
+    let lines = [refused("refuses.test").await, refused("refuses.test").await, refused("other.test").await];
+    assert_eq!(lines, [1, 0, 1], "one line in the interval for each zone");
+    fx.h.clock().advance(REFUSED_LOG_INTERVAL - Duration::from_millis(1));
+    assert_eq!(refused("refuses.test").await, 0, "1 ms before the end of the interval");
+    fx.h.clock().advance(Duration::from_millis(1));
+    assert_eq!(refused("refuses.test").await, 1, "twin: at the end of the interval, one more line");
 }
 
 /// L8 (ruling 26): a stop of the listener while the first RCPT waits for a held DNSBL lookup ends the wait: the client

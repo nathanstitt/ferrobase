@@ -134,26 +134,31 @@ pub struct Prepared {
 }
 
 /// Strips our own `Authentication-Results` (the `authserv-id` is the host name of the instance), refuses an empty
-/// result, parses once in `spawn_blocking` with the limits of the instance, and counts the `Received` fields (rulings
-/// 13, 28).
+/// result, parses once with the limits of the instance, and counts the `Received` fields (rulings 13, 28). Each scan of
+/// the bytes (up to `maxMessageBytes`) runs in one `spawn_blocking` task, never on the async thread; the task owns
+/// `raw`, so the bytes go when it ends.
 ///
 /// # Errors
-/// `Malformed` when no byte is left after the strip (`554 5.6.0`); `Stopped` when the parse task did not end.
-pub async fn prepare(inst: &MailInstance, raw: &[u8]) -> Result<Prepared, RawError> {
-    prepare_with(raw, &inst.settings.hostname, crate::extract::job::parse_limits(inst)).await
+/// `Malformed` when no byte is left after the strip (`554 5.6.0`); `Stopped` when the task did not end.
+pub async fn prepare(inst: &MailInstance, raw: Vec<u8>) -> Result<Prepared, RawError> {
+    prepare_with(raw, inst.settings.hostname.clone(), crate::extract::job::parse_limits(inst)).await
 }
 
 /// [`prepare`] with the `authserv-id` `authserv_id` and the parse limits `limits`.
 ///
 /// # Errors
 /// As [`prepare`].
-pub async fn prepare_with(raw: &[u8], authserv_id: &str, limits: ParseLimits) -> Result<Prepared, RawError> {
+pub async fn prepare_with(raw: Vec<u8>, authserv_id: String, limits: ParseLimits) -> Result<Prepared, RawError> {
+    ferrobase_spawn::spawn_blocking(move || prepare_now(&raw, &authserv_id, &limits)).await.map_err(|_| RawError::Stopped)?
+}
+
+/// The work of [`prepare_with`], on the blocking thread of the caller.
+fn prepare_now(raw: &[u8], authserv_id: &str, limits: &ParseLimits) -> Result<Prepared, RawError> {
     let stripped = Bytes::from(strip_own_auth_results(raw, authserv_id).into_owned());
     if stripped.is_empty() {
         return Err(RawError::Malformed);
     }
-    let bytes = stripped.clone();
-    let parsed = ferrobase_spawn::spawn_blocking(move || parse_message(&bytes, &limits)).await.map_err(|_| RawError::Stopped)?;
+    let parsed = parse_message(&stripped, limits);
     let received = parsed.received_count.max(count_received(&stripped));
     let header_bytes = header_block_len(&stripped);
     Ok(Prepared { stripped, parsed: Arc::new(parsed), received, header_bytes })
@@ -427,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn the_trace_block_is_on_top_and_ours_is_stripped() {
         let raw = b"Authentication-Results: mx.example.test; dmarc=pass\r\nAuthentication-Results: other.test; spf=pass\r\nSubject: x\r\n\r\nbody\r\n";
-        let prepared = prepare_with(raw, HOST, LIMITS).await.expect("prepared");
+        let prepared = prepare_with(raw.to_vec(), HOST.to_string(), LIMITS).await.expect("prepared");
         let trace = trace_block(&input(None));
         let stored = [trace.clone(), prepared.stripped.to_vec()].concat();
         assert_eq!(names(&stored), ["Return-Path", "Received", "Authentication-Results", "Authentication-Results", "Subject"]);
@@ -512,9 +517,9 @@ mod tests {
     #[tokio::test]
     async fn an_empty_message_after_the_strip_is_malformed() {
         let ours = b"Authentication-Results: mx.example.test; dmarc=pass\r\n";
-        assert_eq!(prepare_with(ours, HOST, LIMITS).await.map(|_| ()), Err(RawError::Malformed));
+        assert_eq!(prepare_with(ours.to_vec(), HOST.to_string(), LIMITS).await.map(|_| ()), Err(RawError::Malformed));
         let twin = [&ours[..], b"X: 1\r\n"].concat();
-        let prepared = prepare_with(&twin, HOST, LIMITS).await.expect("the twin is prepared");
+        let prepared = prepare_with(twin, HOST.to_string(), LIMITS).await.expect("the twin is prepared");
         assert_eq!(&prepared.stripped[..], b"X: 1\r\n");
     }
 }

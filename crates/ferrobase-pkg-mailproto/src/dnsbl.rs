@@ -1,12 +1,12 @@
 //! The DNSBL lookups of the client address of an SMTP session (spec 12.3; plan mail-3 ruling 11).
 //!
 //! The session starts the lookups at the first accepted `MAIL FROM` of the connection, all zones at once
-//! ([`Dnsbl::start`]), and waits for them before its first `RCPT` reply ([`DnsblLookup::finish`]). The lookup of a zone
-//! is `Dns::a` of the query
-//! name ([`Dnsbl::query_name`]). An answer with an address in `127.0.0.0/8` is "listed", except `127.255.255.0/24`: that
-//! answer means that the zone refused the query, and it gives one `warn` line `mail_dnsbl_refused` with the zone
-//! (controller ruling of 2026-12-23). Another answer, an NXDOMAIN, a failure and a time-out are "not listed": the check
-//! is fail-open, as spec 12.3 says.
+//! ([`Dnsbl::start`]), and waits for them before its first `RCPT` reply ([`DnsblLookup::finish_with`]). The lookup of a
+//! zone is `Dns::a` of the query name ([`Dnsbl::query_name`]). An answer with an address in `127.0.0.0/8` is "listed",
+//! except `127.255.255.0/24`: that answer means that the zone refused the query, and it gives one `warn` line
+//! `mail_dnsbl_refused` with the zone (controller ruling of 2026-12-23). A zone that refuses each query writes at most
+//! one such line in [`REFUSED_LOG_INTERVAL`] for each instance (`MailInstance::dnsbl_finish`). Another answer, an
+//! NXDOMAIN, a failure and a time-out are "not listed": the check is fail-open, as spec 12.3 says.
 //!
 //! Each zone lookup has the time limit of the `Dns` resolver. All the zones of a session also have one bound together,
 //! [`WAIT`] from the start of the lookups (pre-flight F2). A zone with no answer in that bound is "not listed", and its
@@ -27,6 +27,10 @@ use crate::dns::{Dns, DnsError, normal_name};
 
 /// The bound of the wait for all the zones of one session together (ruling 11, pre-flight F2).
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// The shortest time on the package clock between two `mail_dnsbl_refused` lines of one zone of an instance
+/// (coordinator ruling): a zone that refuses each query does not fill the log.
+pub const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(600);
 
 /// The DNSBL answer for one client.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -154,8 +158,14 @@ fn outcome(answer: Result<Vec<Ipv4Addr>, DnsError>) -> Outcome {
 
 impl DnsblLookup {
     /// Waits for the lookups, until each ended or the bound ends. A zone that did not answer in the bound is "not
-    /// listed", and its lookup stops.
-    pub async fn finish(mut self) -> DnsblResult {
+    /// listed", and its lookup stops. Each refusal writes its `mail_dnsbl_refused` line.
+    pub async fn finish(self) -> DnsblResult {
+        self.finish_with(|_| true).await
+    }
+
+    /// [`DnsblLookup::finish`], where a refusal of a zone writes its `mail_dnsbl_refused` line only when `due` gives
+    /// `true` for the zone.
+    pub async fn finish_with(mut self, due: impl Fn(&str) -> bool) -> DnsblResult {
         let mut listed = vec![false; self.zones.len()];
         let mut ended = vec![false; self.zones.len()];
         loop {
@@ -174,7 +184,9 @@ impl DnsblLookup {
                         Outcome::NotListed => {}
                         Outcome::Refused => {
                             let zone = self.zones.get(index).map_or("", String::as_str);
-                            tracing::warn!(event = "mail_dnsbl_refused", zone, "a DNSBL zone refused the query");
+                            if due(zone) {
+                                tracing::warn!(event = "mail_dnsbl_refused", zone, "a DNSBL zone refused the query");
+                            }
                         }
                         Outcome::Failed(code) => self.log_failed(index, &code),
                     }

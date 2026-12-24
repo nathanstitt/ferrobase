@@ -22,7 +22,8 @@
 //! Each byte counts against `maxMessageBytes`: over it, the spool goes, the session reads and drops the rest of the data
 //! to the end mark, and answers `552 5.3.4`. A `BDAT` chunk above the limit alone is not read: the session answers
 //! `552 5.3.4` and closes, since it cannot skip the bytes of a chunk with no read. At the end of the data, the session
-//! takes one of the [`MAX_PARALLEL_DATA`] places of the instance, reads the spool, and checks the message in this order:
+//! takes one of the [`MAX_PARALLEL_DATA`] places of the instance (in [`DATA_PLACE_WAIT`]), reads the spool, and checks
+//! the message in this order:
 //! empty after the strip of our own `Authentication-Results` (`554 5.6.0`), the loop count (`554 5.4.6`), the header
 //! block (`552 5.3.4`, owner answer Q4). Task 11 then stores the message; until then it answers `250 2.0.0 Ok <id>`.
 //!
@@ -61,8 +62,19 @@ use crate::store::parse::MAX_HEADER_BLOCK_BYTES;
 use crate::store::trace::{Prepared, prepare};
 
 /// The most messages of one instance whose bytes are in memory at the end of their data, for the auth checks, the parse,
-/// the filters and the store (ruling 7). Another end of data waits for a place.
+/// the filters and the store (ruling 7). Another end of data waits for a place, in [`DATA_PLACE_WAIT`].
 pub const MAX_PARALLEL_DATA: usize = 4;
+
+/// The longest wait of an end of data for one of the [`MAX_PARALLEL_DATA`] places: the time that a client waits for the
+/// reply to the end of the data (RFC 5321 4.5.3.2, 10 minutes). At the bound the answer is `451 4.3.0`; a stop of the
+/// listener ends the wait with `421 4.3.2`.
+pub const DATA_PLACE_WAIT: Duration = Duration::from_secs(600);
+
+/// The end of the data of a transaction: the reply, or a stop of the listener in the wait for a place.
+enum Ended {
+    Reply(Reply),
+    Stop,
+}
 
 /// The bytes of one transaction on disk (mode 0600, in the temp area of the files root; owner answer Q1), removed on
 /// drop. The session writes to it, then [`Spool::finish`] flushes it, and [`Spool::read_all`] reads it.
@@ -146,6 +158,14 @@ impl Spool {
         }
         Ok(bytes)
     }
+
+    /// Closes the file and removes it on a blocking thread (`TempBlob::discard`). The drop of a spool also removes the
+    /// file, on the thread of the drop: that is the fallback for a cancel and an unwind.
+    pub async fn discard(self) {
+        let Spool { temp, file, .. } = self;
+        drop(file);
+        temp.discard().await;
+    }
 }
 
 /// The body of one transaction while its bytes come: the spool and the count of each byte (ruling 7, M4 of the Task 2
@@ -157,13 +177,23 @@ struct Body {
     total: u64,
     /// True after a failure of the spool: the end answers `451 4.3.0`.
     failed: bool,
+    /// The ids of the log lines of the body.
+    ids: LogIds,
+}
+
+/// The ids of a log line of a transaction (ruling 12): the session id and the transaction id (empty when no transaction
+/// is open).
+#[derive(Debug, Clone)]
+struct LogIds {
+    session: String,
+    transaction: String,
 }
 
 impl Body {
-    /// The body of `spool`; `None` is a spool that could not be made.
-    fn new(spool: Option<Spool>) -> Body {
+    /// The body of `spool` with the log ids `ids`; `None` is a spool that could not be made.
+    fn new(spool: Option<Spool>, ids: LogIds) -> Body {
         let failed = spool.is_none();
-        Body { spool, total: 0, failed }
+        Body { spool, total: 0, failed, ids }
     }
 
     /// True when the bytes are more than `max`.
@@ -173,18 +203,31 @@ impl Body {
 
     /// Counts `bytes` and writes them to the spool while the count is in `max`. Over `max` the spool goes at once (its
     /// file is removed), and later bytes are only counted.
-    async fn take(&mut self, bytes: &[u8], max: u64, id: &str) {
+    async fn take(&mut self, bytes: &[u8], max: u64) {
         self.total = self.total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if self.too_large(max) {
-            self.spool = None;
+            self.discard().await;
             return;
         }
         if let Some(spool) = self.spool.as_mut()
             && let Err(error) = spool.write(bytes).await
         {
-            tracing::warn!(event = "mail_smtp_spool_failed", id, code = %error.kind(), "a write of the spool failed");
-            self.spool = None;
+            tracing::warn!(
+                event = "mail_smtp_spool_failed",
+                id = self.ids.session.as_str(),
+                transaction = self.ids.transaction.as_str(),
+                code = %error.kind(),
+                "a write of the spool failed"
+            );
+            self.discard().await;
             self.failed = true;
+        }
+    }
+
+    /// Removes the spool file on a blocking thread, when there is one.
+    async fn discard(&mut self) {
+        if let Some(spool) = self.spool.take() {
+            spool.discard().await;
         }
     }
 }
@@ -350,10 +393,25 @@ impl SmtpSession {
         }
     }
 
-    /// Ends the open transaction and its chunks (the spool goes).
-    fn reset(&mut self) {
+    /// Ends the open transaction and its chunks (the spool file is removed on a blocking thread).
+    async fn reset(&mut self) {
         self.transaction = None;
-        self.chunks = None;
+        if let Some(mut chunks) = self.chunks.take() {
+            chunks.discard().await;
+        }
+    }
+
+    /// The log ids of the open transaction (ruling 12): the transaction id is empty when no transaction is open.
+    fn log_ids(&self) -> LogIds {
+        LogIds {
+            session: self.id.clone(),
+            transaction: self.transaction.as_ref().map_or_else(String::new, |transaction| transaction.id.clone()),
+        }
+    }
+
+    /// The transaction id of the open transaction, for a log line; empty when none is open.
+    fn transaction_id(&self) -> &str {
+        self.transaction.as_ref().map_or("", |transaction| transaction.id.as_str())
     }
 
     /// Runs to QUIT, the idle limit, a protocol close or the stop.
@@ -391,7 +449,7 @@ impl SmtpSession {
             }
         };
         // The spool of an open `BDAT` goes before the end line, so a test that reads the end line sees no file.
-        self.reset();
+        self.reset().await;
         log_end(&self.inst, &self.id, reason);
     }
 
@@ -507,8 +565,8 @@ impl SmtpSession {
             Err(reply) => return self.answer(&reply),
         };
         match request {
-            Request::Ehlo { host } => self.hello(host, true),
-            Request::Helo { host } => self.hello(host, false),
+            Request::Ehlo { host } => self.hello(host, true).await,
+            Request::Helo { host } => self.hello(host, false).await,
             Request::Mail { from } => self.mail(from),
             Request::Rcpt { to } => {
                 let offered = codec::rcpt_parameters_offered(&to);
@@ -517,7 +575,7 @@ impl SmtpSession {
             Request::Data => self.data().await,
             Request::Bdat { chunk_size, is_last } => self.bdat(chunk_size, is_last).await,
             Request::Rset => {
-                self.reset();
+                self.reset().await;
                 self.answer(&codec::OK)
             }
             Request::Noop { .. } => self.answer(&codec::OK),
@@ -552,12 +610,12 @@ impl SmtpSession {
     }
 
     /// `EHLO` or `HELO` (ruling 9): a valid name starts a new state with no transaction.
-    fn hello(&mut self, host: String, extended: bool) -> Then {
+    async fn hello(&mut self, host: String, extended: bool) -> Then {
         if !codec::helo_name_ok(&host) {
             return self.answer(&codec::BAD_ARGUMENT);
         }
         self.helo = Some(host);
-        self.reset();
+        self.reset().await;
         let hostname = &self.inst.settings.hostname;
         if extended {
             let starttls = self.offers_starttls();
@@ -629,7 +687,7 @@ impl SmtpSession {
                     biased;
                     // A closed watch is a stop too: the listener is gone.
                     _ = stopping.wait_for(|stopped| *stopped) => return None,
-                    result = lookup.finish() => result,
+                    result = self.inst.dnsbl_finish(lookup) => result,
                 }
             }
             DnsblState::Done(result) => result,
@@ -716,12 +774,13 @@ impl SmtpSession {
 
     /// The enabled users of the manager roles (`PackageUsers::admins`). A failed read is `Lookup`, never `Unknown`.
     async fn admins(&self) -> Result<Vec<String>, RcptRefusal> {
+        let (id, transaction) = (self.id.as_str(), self.transaction_id());
         let Some(users) = self.inst.cx.users() else {
-            tracing::warn!(event = "mail_smtp_admins_failed", id = self.id.as_str(), code = "no_users", "the admins cannot be read");
+            tracing::warn!(event = "mail_smtp_admins_failed", id, transaction, code = "no_users", "the admins cannot be read");
             return Err(RcptRefusal::Lookup);
         };
         users.admins().await.map_err(|error| {
-            tracing::warn!(event = "mail_smtp_admins_failed", id = self.id.as_str(), code = error.code, "the admins cannot be read");
+            tracing::warn!(event = "mail_smtp_admins_failed", id, transaction, code = error.code, "the admins cannot be read");
             RcptRefusal::Lookup
         })
     }
@@ -738,11 +797,17 @@ impl SmtpSession {
         // A system() handle, as for the routing: the reads are of the group members, the mailboxes and their quota;
         // nothing is written.
         let Some(data) = self.inst.cx.system() else {
-            tracing::warn!(event = "mail_smtp_quota_failed", id = self.id.as_str(), code = "no_data", "the quota cannot be read");
+            tracing::warn!(
+                event = "mail_smtp_quota_failed",
+                id = self.id.as_str(),
+                transaction = self.transaction_id(),
+                code = "no_data",
+                "the quota cannot be read"
+            );
             return Err(RcptRefusal::Lookup);
         };
         let settings = Arc::clone(&self.inst.settings);
-        let id = self.id.clone();
+        let LogIds { session: id, transaction } = self.log_ids();
         let inst = Arc::clone(&self.inst);
         let check = move || {
             // `targets` gives no error but `Lookup`, and it logs the code of the failure.
@@ -757,7 +822,13 @@ impl SmtpSession {
                     Ok(QuotaRoom::Fits) => return Ok(()),
                     Ok(QuotaRoom::Full | QuotaRoom::OverAfter) => {}
                     Err(error) => {
-                        tracing::warn!(event = "mail_smtp_quota_failed", id = id.as_str(), code = error.code(), "a quota read failed");
+                        tracing::warn!(
+                            event = "mail_smtp_quota_failed",
+                            id = id.as_str(),
+                            transaction = transaction.as_str(),
+                            code = error.code(),
+                            "a quota read failed"
+                        );
                         failed = true;
                     }
                 }
@@ -765,7 +836,13 @@ impl SmtpSession {
             Err(if failed { RcptRefusal::Lookup } else { RcptRefusal::Full })
         };
         ferrobase_spawn::spawn_blocking(check).await.unwrap_or_else(|_| {
-            tracing::warn!(event = "mail_smtp_quota_failed", id = self.id.as_str(), code = "task_failed", "the quota task failed");
+            tracing::warn!(
+                event = "mail_smtp_quota_failed",
+                id = self.id.as_str(),
+                transaction = self.transaction_id(),
+                code = "task_failed",
+                "the quota task failed"
+            );
             Err(RcptRefusal::Lookup)
         })
     }
@@ -773,7 +850,13 @@ impl SmtpSession {
     /// A refused recipient: one `debug` line with the reply code only (ruling 27), and the reply.
     fn refuse(&mut self, refusal: &RcptRefusal) -> Then {
         let reply = refusal.as_reply();
-        tracing::debug!(event = "mail_smtp_rcpt_refused", id = self.id.as_str(), code = reply.code, "a recipient was refused");
+        tracing::debug!(
+            event = "mail_smtp_rcpt_refused",
+            id = self.id.as_str(),
+            transaction = self.transaction_id(),
+            code = reply.code,
+            "a recipient was refused"
+        );
         self.answer(&reply)
     }
 
@@ -797,7 +880,13 @@ impl SmtpSession {
     /// `warn` line with the code). The probe of the instance gets the path.
     async fn new_spool(&self) -> Option<Spool> {
         let Some(files) = self.inst.cx.files() else {
-            tracing::warn!(event = "mail_smtp_spool_failed", id = self.id.as_str(), code = "no_files", "no spool can be made");
+            tracing::warn!(
+                event = "mail_smtp_spool_failed",
+                id = self.id.as_str(),
+                transaction = self.transaction_id(),
+                code = "no_files",
+                "no spool can be made"
+            );
             return None;
         };
         match Spool::create(&files).await {
@@ -808,7 +897,13 @@ impl SmtpSession {
                 Some(spool)
             }
             Err(error) => {
-                tracing::warn!(event = "mail_smtp_spool_failed", id = self.id.as_str(), code = %error.kind(), "no spool can be made");
+                tracing::warn!(
+                    event = "mail_smtp_spool_failed",
+                    id = self.id.as_str(),
+                    transaction = self.transaction_id(),
+                    code = %error.kind(),
+                    "no spool can be made"
+                );
                 None
             }
         }
@@ -829,13 +924,21 @@ impl SmtpSession {
         if let Err(reason) = self.flush().await {
             return Then::Close(reason);
         }
-        let mut body = Body::new(Some(spool));
+        let mut body = Body::new(Some(spool), self.log_ids());
         if let Err(reason) = self.read_data(&mut body).await {
             return Then::Close(reason);
         }
+        self.end_data(body).await
+    }
+
+    /// The end of the data of the open transaction, whose bytes are in `body`: the reply, or at a stop of the listener in
+    /// the wait for a place, `421 4.3.2` and the close.
+    async fn end_data(&mut self, body: Body) -> Then {
         let Some(transaction) = self.transaction.take() else { return self.answer(&codec::BAD_SEQUENCE) };
-        let reply = self.end_message(&transaction, body).await;
-        self.answer(&reply)
+        match self.end_message(&transaction, body).await {
+            Ended::Reply(reply) => self.answer(&reply),
+            Ended::Stop => Then::Close(self.close_with(&codec::SHUTTING_DOWN, "stop").await),
+        }
     }
 
     /// Reads the data of `DATA` into `body` to its end mark, a line `.` after a CRLF, and removes the first dot of each
@@ -857,7 +960,7 @@ impl SmtpSession {
                         Some((b'.', rest)) if after_crlf => rest,
                         _ => &line[..],
                     };
-                    body.take(bytes, max, &self.id).await;
+                    body.take(bytes, max).await;
                     after_crlf = line.ends_with(b"\r\n") || (line == b"\n" && last == b'\r');
                     last = b'\n';
                 }
@@ -869,7 +972,7 @@ impl SmtpSession {
                         Some((b'.', rest)) if after_crlf => rest,
                         _ => &part[..],
                     };
-                    body.take(bytes, max, &self.id).await;
+                    body.take(bytes, max).await;
                     after_crlf = false;
                     last = part.last().copied().unwrap_or(0);
                 }
@@ -892,14 +995,20 @@ impl SmtpSession {
         }
         let max = self.limits.max_message_bytes;
         if u64::try_from(size).map_or(true, |size| size > max) {
-            tracing::debug!(event = "mail_smtp_data_refused", id = self.id.as_str(), code = 552, "a BDAT chunk is above the limit");
-            self.reset();
+            tracing::debug!(
+                event = "mail_smtp_data_refused",
+                id = self.id.as_str(),
+                transaction = self.transaction_id(),
+                code = 552,
+                "a BDAT chunk is above the limit"
+            );
+            self.reset().await;
             return self.close_with(&codec::TOO_BIG, "chunk_too_large").await.into();
         }
         let submission = matches!(self.mode, SessionMode::Submission { .. });
         if submission || !self.has_recipients() {
             let reply = if submission { codec::NOT_SERVED } else { codec::BAD_SEQUENCE };
-            let mut dropped = Body::new(None);
+            let mut dropped = Body::new(None, self.log_ids());
             if let Err(reason) = self.read_chunk(&mut dropped, size).await {
                 return Then::Close(reason);
             }
@@ -907,7 +1016,7 @@ impl SmtpSession {
         }
         let mut body = match self.chunks.take() {
             Some(body) => body,
-            None => Body::new(self.new_spool().await),
+            None => Body::new(self.new_spool().await, self.log_ids()),
         };
         if let Err(reason) = self.read_chunk(&mut body, size).await {
             return Then::Close(reason);
@@ -916,9 +1025,7 @@ impl SmtpSession {
             self.chunks = Some(body);
             return self.answer(&codec::CHUNK_OK);
         }
-        let Some(transaction) = self.transaction.take() else { return self.answer(&codec::BAD_SEQUENCE) };
-        let reply = self.end_message(&transaction, body).await;
-        self.answer(&reply)
+        self.end_data(body).await
     }
 
     /// Reads the `size` bytes of a chunk into `body`, at most [`CHUNK_READ`] bytes at a time.
@@ -931,7 +1038,7 @@ impl SmtpSession {
             match self.conn.read(&mut part[..take]).await {
                 Ok(0) => return Err("client_closed"),
                 Ok(read) => {
-                    body.take(&part[..read], max, &self.id).await;
+                    body.take(&part[..read], max).await;
                     left -= read;
                 }
                 Err(_) => return Err("socket_error"),
@@ -943,48 +1050,80 @@ impl SmtpSession {
     /// The reply to the message of `transaction` whose bytes are in `body`, in the order of the module text. The place
     /// of [`MAX_PARALLEL_DATA`] is held until the bytes in memory are dropped. Each refusal writes one `debug` line with
     /// the transaction id and the reply code only (ruling 27).
-    async fn end_message(&mut self, transaction: &Transaction, body: Body) -> Reply {
+    async fn end_message(&mut self, transaction: &Transaction, mut body: Body) -> Ended {
         self.inst.note_smtp_envelope(&transaction.envelope);
-        let id = transaction.id.as_str();
-        let refuse = |reply: Reply, why: &'static str| {
-            tracing::debug!(event = "mail_smtp_data_refused", id, code = reply.code, why, "a message was refused");
-            reply
+        let (session, id) = (self.id.as_str(), transaction.id.as_str());
+        let refuse = |reply: Reply, why: &'static str, bytes: u64| {
+            tracing::debug!(
+                event = "mail_smtp_data_refused",
+                id = session,
+                transaction = id,
+                code = reply.code,
+                why,
+                bytes,
+                "a message was refused"
+            );
+            Ended::Reply(reply)
         };
+        let total = body.total;
         if body.too_large(self.limits.max_message_bytes) {
-            tracing::debug!(event = "mail_smtp_too_large", id, bytes = body.total, "the data is above the limit");
-            return refuse(codec::TOO_BIG, "too_large");
+            body.discard().await;
+            return refuse(codec::TOO_BIG, "too_large", total);
         }
-        let failed = body.failed;
-        let Some(mut spool) = body.spool.filter(|_| !failed) else { return refuse(codec::LOCAL_ERROR, "spool") };
+        if body.failed {
+            body.discard().await;
+            return refuse(codec::LOCAL_ERROR, "spool", total);
+        }
+        let Some(mut spool) = body.spool.take() else { return refuse(codec::LOCAL_ERROR, "spool", total) };
         if spool.finish().await.is_err() {
-            return refuse(codec::LOCAL_ERROR, "spool");
+            spool.discard().await;
+            return refuse(codec::LOCAL_ERROR, "spool", total);
         }
-        let Some(_place) = self.inst.data_place().await else { return refuse(codec::LOCAL_ERROR, "place") };
-        self.inst.data_gate().await;
-        let raw = match spool.read_all().await {
-            Ok(raw) => raw,
-            Err(error) => {
-                tracing::warn!(event = "mail_smtp_spool_failed", id, code = %error.kind(), "a read of the spool failed");
-                return refuse(codec::LOCAL_ERROR, "spool");
+        let mut stopping = self.conn.stopping();
+        // The place comes first: a free place is taken at the first poll, so a stop that came during the data does not
+        // refuse the data (ruling 26). Only a wait for a place ends at a stop.
+        let place = tokio::select! {
+            biased;
+            place = tokio::time::timeout(self.inst.data_place_wait(), self.inst.data_place()) => Some(place),
+            // A closed watch is a stop too: the listener is gone.
+            _ = stopping.wait_for(|stopped| *stopped) => None,
+        };
+        let _place = match place {
+            Some(Ok(Some(place))) => place,
+            None => {
+                spool.discard().await;
+                return Ended::Stop;
+            }
+            Some(Ok(None) | Err(_)) => {
+                spool.discard().await;
+                return refuse(codec::LOCAL_ERROR, "place", total);
             }
         };
+        self.inst.data_gate().await;
+        let read = spool.read_all().await;
         // The file goes as soon as its bytes are in memory.
-        drop(spool);
+        spool.discard().await;
+        let raw = match read {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::warn!(event = "mail_smtp_spool_failed", id = session, transaction = id, code = %error.kind(), "a read of the spool failed");
+                return refuse(codec::LOCAL_ERROR, "spool", total);
+            }
+        };
         self.inst.note_smtp_message(&raw);
-        let prepared = prepare(&self.inst, &raw).await;
-        drop(raw);
+        let prepared = prepare(&self.inst, raw).await;
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(RawError::Malformed) => return refuse(codec::EMPTY_MESSAGE, "empty"),
-            Err(_) => return refuse(codec::LOCAL_ERROR, "parse"),
+            Err(RawError::Malformed) => return refuse(codec::EMPTY_MESSAGE, "empty", total),
+            Err(_) => return refuse(codec::LOCAL_ERROR, "parse", total),
         };
         if prepared.received > self.limits.max_received {
-            return refuse(codec::MAIL_LOOP, "loop");
+            return refuse(codec::MAIL_LOOP, "loop", total);
         }
         if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
-            return refuse(codec::HEADER_TOO_BIG, "header_too_large");
+            return refuse(codec::HEADER_TOO_BIG, "header_too_large", total);
         }
-        accept(transaction, &prepared)
+        Ended::Reply(accept(transaction, &prepared))
     }
 
     /// `STARTTLS` (RFC 3207): the replies that wait are written, the listen layer drops each byte that the client sent

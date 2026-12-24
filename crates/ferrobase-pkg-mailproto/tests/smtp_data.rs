@@ -11,7 +11,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use ferrobase_pkg_mailproto::smtp::session::MAX_PARALLEL_DATA;
+use ferrobase_pkg_mailproto::smtp::session::{DATA_PLACE_WAIT, MAX_PARALLEL_DATA};
 use ferrobase_pkg_mailproto::store::parse::{MAX_HEADER_BLOCK_BYTES, ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::store::trace::count_received;
 use ferrobase_pkg_mailproto::test_support::SmtpClient;
@@ -218,7 +218,7 @@ async fn the_spool_is_private() {
     assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
     client.send(b"Subject: x\r\n\r\npart").await;
     let path = last_spool(&fx);
-    assert_eq!(path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()), Some("tmp"), "{path:?}");
+    assert_eq!(path.parent(), Some(fx.h.files_root().join("tmp").as_path()), "the temp area of the files root");
     let mode = std::fs::metadata(&path).expect("the spool file exists while the data is open").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "the mode of the spool file");
     client.send(b"\r\n.\r\n").await;
@@ -270,4 +270,84 @@ async fn places_bound_the_parallel_ends() {
     }
     assert_eq!(*fx.inst.data_places_waiting().borrow(), 0, "no end of data waits");
     assert_eq!(messages(&fx).len(), MAX_PARALLEL_DATA + 1);
+}
+
+/// Each place of `MAX_PARALLEL_DATA` held by a session whose end of data waits at the closed gate, and the senders of
+/// those sessions, which read no reply yet. The fifth session is in a transaction.
+async fn full_places(fx: &Fx) -> (watch::Sender<bool>, Vec<SmtpClient>) {
+    let (open, gate) = watch::channel(false);
+    fx.inst.set_data_gate(gate);
+    let mut holders = Vec::new();
+    for _ in 0..MAX_PARALLEL_DATA {
+        let mut client = in_transaction(fx).await;
+        assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
+        client.send(b"Subject: x\r\n\r\nbody\r\n.\r\n").await;
+        holders.push(client);
+    }
+    let mut held = fx.inst.data_places_held();
+    tokio::time::timeout(HANG_GUARD, held.wait_for(|held| *held == MAX_PARALLEL_DATA))
+        .await
+        .expect("each place is held in the hang guard")
+        .expect("the instance is alive");
+    (open, holders)
+}
+
+/// T7b (fix round 1, RFC 5321 4.5.3.2): the wait for a place has the bound `DATA_PLACE_WAIT` (10 min). With a bound of
+/// zero and each place held, the end of data answers `451 4.3.0` at once, and the transaction is gone. Twin: with a bound
+/// of one hour the same end of data waits, and gets `250` when the gate opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_place_wait_has_a_bound() {
+    assert_eq!(DATA_PLACE_WAIT, Duration::from_secs(600));
+    let fx = fixture(&[]).await;
+    let (open, mut holders) = full_places(&fx).await;
+    fx.inst.set_data_place_wait(Duration::ZERO);
+    let mut late = in_transaction(&fx).await;
+    assert_eq!(
+        send_data(&mut late, b"Subject: y\r\n\r\nbody\r\n").await,
+        (451, "4.3.0 Temporary local problem, try again later".to_string())
+    );
+    assert_eq!(codes(&ask(&mut late, "DATA\r\n").await), (503, "5.5.1"), "the transaction is gone");
+
+    fx.inst.set_data_place_wait(HOUR);
+    let mut twin = in_transaction(&fx).await;
+    assert_eq!(ask(&mut twin, "DATA\r\n").await.0, 354);
+    twin.send(b"Subject: z\r\n\r\nbody\r\n.\r\n").await;
+    let mut waiting = fx.inst.data_places_waiting();
+    tokio::time::timeout(HANG_GUARD, waiting.wait_for(|waiting| *waiting == 1))
+        .await
+        .expect("the twin waits in the hang guard")
+        .expect("the instance is alive");
+    open.send_replace(true);
+    assert_accepted(&twin.reply().await);
+    for holder in &mut holders {
+        assert_accepted(&holder.reply().await);
+    }
+}
+
+/// T7c (fix round 1, ruling 26): a stop of the listener while an end of data waits for a place ends the wait: the client
+/// reads `421 4.3.2` and the end of the stream. The bound is one hour, so only the stop can end the wait. Twin: the
+/// sessions that hold a place answer their data with `250`, then `421`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_ends_the_place_wait() {
+    let fx = fixture(&[]).await;
+    fx.inst.set_data_place_wait(HOUR);
+    let (open, mut holders) = full_places(&fx).await;
+    let mut late = in_transaction(&fx).await;
+    assert_eq!(ask(&mut late, "DATA\r\n").await.0, 354);
+    late.send(b"Subject: y\r\n\r\nbody\r\n.\r\n").await;
+    let mut waiting = fx.inst.data_places_waiting();
+    tokio::time::timeout(HANG_GUARD, waiting.wait_for(|waiting| *waiting == 1))
+        .await
+        .expect("the end of data waits in the hang guard")
+        .expect("the instance is alive");
+    let stop = ferrobase_spawn::spawn(fx.listener.stop(HOUR));
+    assert_eq!(late.reply().await, (421, "4.3.2 Service shutting down".to_string()));
+    assert_eq!(late.rest().await, b"", "the connection closes after the reply");
+    open.send_replace(true);
+    for holder in &mut holders {
+        assert_accepted(&holder.reply().await);
+        assert_eq!(codes(&holder.reply().await), (421, "4.3.2"), "twin: a holder ends its data first");
+    }
+    let counts = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ends before the hang guard").expect("the stop task");
+    assert_eq!(counts.closed_stop, 0, "each session ended before the grace");
 }

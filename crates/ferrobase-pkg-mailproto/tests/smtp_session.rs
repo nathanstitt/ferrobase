@@ -39,7 +39,7 @@ impl ConnThrottle for AdmitAll {
 
 /// The harness, the instance, the listener and its address.
 pub(crate) struct Fx {
-    _h: MailHarness,
+    pub(crate) h: MailHarness,
     pub(crate) inst: Arc<MailInstance>,
     pub(crate) listener: Listener,
     addr: SocketAddr,
@@ -90,7 +90,7 @@ pub(crate) async fn fixture(settings: &[(&str, &str)]) -> Fx {
         Arc::new(InboundHandler::new(Arc::clone(&inst))),
         stopping,
     );
-    Fx { _h: h, inst, listener, addr, pipes, _stop: stop }
+    Fx { h, inst, listener, addr, pipes, _stop: stop }
 }
 
 impl Fx {

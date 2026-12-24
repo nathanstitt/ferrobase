@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::dns::{Dns, dns_of};
-use crate::dnsbl::Dnsbl;
+use crate::dnsbl::{Dnsbl, DnsblLookup, DnsblResult};
 use crate::extract::job::ExtractCounts;
 use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
@@ -99,6 +99,15 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): an end of data that holds a place waits until this watch is true.
     #[cfg(feature = "test-support")]
     data_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// The number of ends of data that hold a place and wait at the test gate (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    data_gated: watch::Sender<usize>,
+    /// A test seam (feature `test-support`): the bound of the wait for a place, in place of
+    /// [`crate::smtp::session::DATA_PLACE_WAIT`].
+    #[cfg(feature = "test-support")]
+    data_place_wait: Mutex<Option<Duration>>,
+    /// The time (package clock, ms) of the last `mail_dnsbl_refused` line of each zone ([`MailInstance::note_refusal`]).
+    dnsbl_refusals: Mutex<BTreeMap<String, i64>>,
     /// The path of each spool file that a session of this instance made, in order (feature `test-support`).
     #[cfg(feature = "test-support")]
     spool_paths: watch::Sender<Vec<std::path::PathBuf>>,
@@ -235,6 +244,11 @@ impl MailInstance {
             #[cfg(feature = "test-support")]
             data_gate: Mutex::default(),
             #[cfg(feature = "test-support")]
+            data_gated: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            data_place_wait: Mutex::default(),
+            dnsbl_refusals: Mutex::default(),
+            #[cfg(feature = "test-support")]
             spool_paths: watch::Sender::new(Vec::new()),
             #[cfg(feature = "test-support")]
             smtp_messages: watch::Sender::new(Vec::new()),
@@ -272,7 +286,57 @@ impl MailInstance {
             // The clone is taken under the lock, and the wait is after it: no lock is held across the wait.
             let gate = self.data_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(mut gate) = gate {
+                self.data_gated.send_modify(|gated| *gated = gated.saturating_add(1));
                 let _ = gate.wait_for(|open| *open).await;
+                self.data_gated.send_modify(|gated| *gated = gated.saturating_sub(1));
+            }
+        }
+    }
+
+    /// The number of ends of data that hold a place and wait at the test gate (feature `test-support`): a test waits on
+    /// it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn data_places_held(&self) -> watch::Receiver<usize> {
+        self.data_gated.subscribe()
+    }
+
+    /// Sets the test seam of the wait for a place (feature `test-support`): the ends of data after this call wait at most
+    /// `wait`.
+    #[cfg(feature = "test-support")]
+    pub fn set_data_place_wait(&self, wait: Duration) {
+        *self.data_place_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(wait);
+    }
+
+    /// The bound of the wait for a place: [`crate::smtp::session::DATA_PLACE_WAIT`], or the value of the test seam
+    /// (feature `test-support`).
+    pub(crate) fn data_place_wait(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(wait) = *self.data_place_wait.lock().unwrap_or_else(PoisonError::into_inner) {
+            return wait;
+        }
+        crate::smtp::session::DATA_PLACE_WAIT
+    }
+
+    /// Waits for `lookup` ([`DnsblLookup::finish_with`]): a zone writes at most one `mail_dnsbl_refused` line in
+    /// [`crate::dnsbl::REFUSED_LOG_INTERVAL`] of the package clock.
+    pub async fn dnsbl_finish(&self, lookup: DnsblLookup) -> DnsblResult {
+        lookup.finish_with(|zone| self.note_refusal(zone)).await
+    }
+
+    /// True when a `mail_dnsbl_refused` line of `zone` is due: the zone had no line in the last
+    /// [`crate::dnsbl::REFUSED_LOG_INTERVAL`] of the package clock. A due line sets the time of the zone to now. The map
+    /// has at most one entry for each zone of `dnsbl.zones` (at most `MAX_DNSBL_ZONES`).
+    fn note_refusal(&self, zone: &str) -> bool {
+        let now = self.cx.clock().now_ms();
+        let interval = i64::try_from(crate::dnsbl::REFUSED_LOG_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+        let mut last = self.dnsbl_refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        match last.get(zone) {
+            // A clock that went back writes a line: the time of the zone is then in the future.
+            Some(&at) if now >= at && now.saturating_sub(at) < interval => false,
+            _ => {
+                last.insert(zone.to_string(), now);
+                true
             }
         }
     }

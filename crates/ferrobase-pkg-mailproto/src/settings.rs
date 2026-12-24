@@ -247,12 +247,11 @@ const MAX_RELAY_TIMEOUT_SECONDS: u64 = 300;
 /// 11), so this limits the DNS queries and the tasks of one connection.
 pub const MAX_DNSBL_ZONES: usize = 16;
 
-/// The zones of `dnsbl.zones` with each repeated zone removed (ASCII case and one trailing dot do not count; the first
-/// form stays), at most [`MAX_DNSBL_ZONES`].
+/// The zones of `dnsbl.zones` with each repeated zone removed (ASCII case does not count; the first form stays), at most
+/// [`MAX_DNSBL_ZONES`]. A zone with a trailing dot does not get here: `dns_name` refuses it.
 fn dnsbl_zones(zones: Vec<String>) -> Result<Vec<String>, SettingError> {
     let mut seen = std::collections::BTreeSet::new();
-    let unique: Vec<String> =
-        zones.into_iter().filter(|zone| seen.insert(zone.strip_suffix('.').unwrap_or(zone).to_ascii_lowercase())).collect();
+    let unique: Vec<String> = zones.into_iter().filter(|zone| seen.insert(zone.to_ascii_lowercase())).collect();
     if unique.len() > MAX_DNSBL_ZONES {
         return Err(SettingError { key: "dnsbl.zones".to_string(), why: format!("has more than {MAX_DNSBL_ZONES} zones") });
     }

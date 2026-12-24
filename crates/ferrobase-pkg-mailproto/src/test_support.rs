@@ -82,7 +82,7 @@ pub struct MailHarness {
     /// The auth server: the database, the auth service, the clock and the data directory.
     auth: TestAuth,
     /// The directory of the files service (mode 0700).
-    _files_dir: tempfile::TempDir,
+    files_dir: tempfile::TempDir,
     cx: Arc<PackageContext>,
     /// The role of each user that [`MailHarness::make_user`] made, by id.
     roles: Mutex<BTreeMap<String, String>>,
@@ -188,6 +188,7 @@ impl MailHarness {
         let files_dir = ferrobase_testlog::private_tempdir();
         let limits =
             FileLimits { max_upload_bytes: MAX_UPLOAD_BYTES, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
+        // The path of `MailHarness::files_root`.
         let files = Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
             .expect("the files service");
         let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
@@ -224,7 +225,7 @@ impl MailHarness {
             Some(convert) => cx.with_convert(convert),
             None => cx,
         };
-        MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
+        MailHarness { auth, files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
     }
 
     /// The context of the package.
@@ -243,6 +244,12 @@ impl MailHarness {
     #[must_use]
     pub fn data_dir(&self) -> &std::path::Path {
         self.auth.data_dir()
+    }
+
+    /// The root of the files service of the harness.
+    #[must_use]
+    pub fn files_root(&self) -> std::path::PathBuf {
+        self.files_dir.path().join("files")
     }
 
     /// The test clock of the database.

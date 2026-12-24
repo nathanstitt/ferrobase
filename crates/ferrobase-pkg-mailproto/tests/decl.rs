@@ -399,15 +399,20 @@ fn dnsbl_zones_have_a_limit() {
 }
 
 /// D3c (Task 5 review, folded into Task 6): a repeated zone of `dnsbl.zones` is removed (case does not count; the first
-/// form stays), so it is looked up once. The limit counts the zones after the removal: 16 zones and one repeat pass.
+/// form stays), so it is looked up once. The limit counts the zones after the removal: 16 zones and two repeats pass,
+/// and the list is the 16 zones in their order. A trailing dot is refused (the rule of `dns_name`), so it cannot make a
+/// repeat.
 #[test]
 fn repeated_dnsbl_zones_are_removed() {
     let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test, b.test, A.test, a.test"))])).expect("parses");
     assert_eq!(got.dnsbl_zones, ["a.test", "b.test"]);
+    assert!(MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test, a.test."))])).is_err(), "a trailing dot");
     let mut zones: Vec<String> = (0..16).map(|n| format!("z{n}.test")).collect();
     zones.push("Z0.test".to_string());
-    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones.join(",")))])).expect("16 zones and a repeat");
-    assert_eq!(got.dnsbl_zones.len(), 16);
+    zones.push("z15.TEST".to_string());
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones.join(",")))])).expect("16 zones and two repeats");
+    let want: Vec<String> = (0..16).map(|n| format!("z{n}.test")).collect();
+    assert_eq!(got.dnsbl_zones, want);
 }
 
 /// R1: the result checks of the four registries (spec 23). Each refused shape has a twin that passes.
