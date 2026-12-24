@@ -975,6 +975,43 @@ impl Store {
         .await
     }
 
+    /// Sets the plan of the org `slug` to `plan` only when its plan is still `expected` (a compare and set), with the
+    /// event `plan` at `at` with `detail`, in one transaction: both, or neither. True when it wrote them; false when the
+    /// plan is not `expected` (a later change of the operator stays).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownOrg`], or a failure of the store (then nothing is written).
+    pub async fn change_plan_if(&self, slug: &str, expected: &str, plan: &str, at: i64, detail: &str) -> Result<bool, StoreError> {
+        let (slug, expected, plan, detail) = (slug.to_owned(), expected.to_owned(), plan.to_owned(), detail.to_owned());
+        self.write(move |conn| {
+            // A dropped transaction rolls back: an error of the event undoes the change.
+            let tx = conn.transaction()?;
+            let id: String = tx
+                .query_row("SELECT id FROM orgs WHERE slug = ?1", params![slug], |row| row.get(0))
+                .optional()?
+                .ok_or(StoreError::UnknownOrg)?;
+            let changed = tx.execute("UPDATE orgs SET plan = ?3 WHERE id = ?1 AND plan = ?2", params![id, expected, plan])?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            tx.execute("INSERT INTO events (org, kind, at, detail) VALUES (?1, 'plan', ?2, ?3)", params![id, at, detail])?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The highest id of the operations, or 0 when there is none. Ids grow (no operation row is deleted): a later
+    /// operation has a higher id.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn highest_operation(&self) -> Result<i64, StoreError> {
+        self.read(|conn| Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM operations", [], |row| row.get(0))?)).await
+    }
+
     /// Writes `change` of the org `slug` and its event (`kind` at `at`, with `detail`) in one transaction: both, or
     /// neither. `detail` never holds a secret (checklist 51). The store checks no move of a status: the admin ops do.
     ///

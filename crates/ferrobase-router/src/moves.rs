@@ -28,7 +28,11 @@
 //! Ruling 28 (a): a move keeps the binary of the org (`Target::Placement`, `Target::Shard`), so no migration runs and
 //! the database files are the whole state to restore. The copy of `files/` and `packages/` of ruling 28 (b) is for a
 //! move to another binary (plan 9-3, Task 10).
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 
 use ferrobase_sync::time::{Every, TimerError, every};
 use nix::{fcntl::OFlag, sys::stat::Mode};
@@ -40,7 +44,7 @@ use crate::{
     fsat,
     packages::OPERATION_RESTORING,
     place::ShardChoice,
-    store::{OPERATION_STARTED, OperationRow, OrgChange},
+    store::{OPERATION_STARTED, OperationRow},
     supervise::{ShardHandle, ShardRefusal},
 };
 
@@ -295,9 +299,10 @@ fn listed_databases(files: &[String]) -> BTreeSet<&str> {
     files.iter().map(String::as_str).filter(|name| RESTORABLE.contains(name)).collect()
 }
 
-/// Removes each entry of the snapshot directory `dir` that is not a listed database file of `files` (M4), with no
-/// follow of a link. Each pass reads at most [`fsat::LIST_BATCH`] names more than it keeps, so no list of a whole
-/// directory is in memory; each pass removes at least one entry until none is left to remove.
+/// Removes each entry of the snapshot directory `dir` that is not a listed database file of `files` (M4), and each
+/// listed name that is not a regular file (R4: a directory or a link), with no follow of a link. Each pass reads at
+/// most [`fsat::LIST_BATCH`] names more than it keeps, so no list of a whole directory is in memory; each pass removes
+/// at least one entry until none is left to remove.
 ///
 /// # Errors
 ///
@@ -306,7 +311,13 @@ fn strip_unlisted(dir: &std::os::fd::OwnedFd, files: &[String]) -> std::io::Resu
     let wanted = listed_databases(files);
     loop {
         let names = fsat::names_first(dir, wanted.len() + fsat::LIST_BATCH)?;
-        let extra: Vec<&std::ffi::CString> = names.iter().filter(|name| !wanted.contains(fsat::text_of(name).as_str())).collect();
+        let mut extra: Vec<&std::ffi::CString> = Vec::new();
+        for name in &names {
+            let listed = wanted.contains(fsat::text_of(name).as_str());
+            if !listed || fsat::facts_at(dir, fsat::os(name))?.map(|facts| facts.kind) != Some(fsat::Kind::File) {
+                extra.push(name);
+            }
+        }
         if extra.is_empty() {
             return Ok(());
         }
@@ -423,14 +434,34 @@ impl SnapshotEntry {
     }
 }
 
-/// The entries of `control/deploy/*/` (of the slug `only`, when given) that the sweep checks: each `move-<id>.part`,
-/// and each `move-<id>` whose id is not in `kept` (M1: a kept snapshot does not count toward the bound). At most
-/// [`SWEEP_MOST`]; each directory is read in batches of at most `LIST_BATCH` names, so the next sweep reads the rest.
+/// What the sweep of the snapshots leaves out of its list: none of it counts toward [`SWEEP_MOST`].
+struct SweepSkip<'a> {
+    /// The moves whose snapshots stay (M1).
+    kept: &'a BTreeSet<i64>,
+    /// The highest id of the operations before the list (R5): an entry of a higher id can be the snapshot of a move
+    /// that began after it, so the sweep, which holds no org lock, does not touch it.
+    highest: i64,
+    /// The entries (the slug and the name) that an earlier sweep could not remove (R5).
+    unremovable: &'a BTreeSet<(String, String)>,
+}
+
+impl SweepSkip<'_> {
+    /// True when the sweep checks `entry`.
+    fn checks(&self, entry: &SnapshotEntry) -> bool {
+        (entry.part || !self.kept.contains(&entry.id))
+            && entry.id <= self.highest
+            && !self.unremovable.contains(&(entry.slug.clone(), entry.name.clone()))
+    }
+}
+
+/// The entries of `control/deploy/*/` (of the slug `only`, when given) that the sweep checks: each `move-<id>.part`
+/// and each `move-<id>` that `skip` does not leave out. At most [`SWEEP_MOST`]; each directory is read in batches of at
+/// most `LIST_BATCH` names, so the next sweep reads the rest.
 ///
 /// # Errors
 ///
 /// The error of the system.
-fn list_snapshots(root: &std::path::Path, only: Option<&str>, kept: &BTreeSet<i64>) -> std::io::Result<Vec<SnapshotEntry>> {
+fn list_snapshots(root: &std::path::Path, only: Option<&str>, skip: &SweepSkip<'_>) -> std::io::Result<Vec<SnapshotEntry>> {
     let deploy_path = root.join("control").join("deploy");
     // No operation made `deploy/` yet: there is no snapshot.
     match std::fs::symlink_metadata(&deploy_path) {
@@ -452,7 +483,7 @@ fn list_snapshots(root: &std::path::Path, only: Option<&str>, kept: &BTreeSet<i6
         fsat::for_each_name(&dir, None, |entry| -> std::io::Result<()> {
             let found_entry = entry.to_str().ok().and_then(|name| SnapshotEntry::of(&text, name));
             if let Some(found_entry) = found_entry
-                && (found_entry.part || !kept.contains(&found_entry.id))
+                && skip.checks(&found_entry)
                 && found.len() < SWEEP_MOST
             {
                 found.push(found_entry);
@@ -464,14 +495,24 @@ fn list_snapshots(root: &std::path::Path, only: Option<&str>, kept: &BTreeSet<i6
 }
 
 /// The note of a move row after the close in the source (state [`MOVE_CLOSED`], then `restoring`): the files of the
-/// snapshot, which the restore writes back, and the plan and the build of the org before the move, which the reopen
-/// after a restore uses (ruling 24).
+/// snapshot, which the restore writes back, the build of the org before the move, and for the move of a plan change
+/// the plans of that change, which the reopen after a restore uses (ruling 24).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ClosedNote {
     files: Vec<String>,
     build: Option<String>,
     hash: Option<String>,
-    plan: Option<String>,
+    /// Only for the move of `org plan --now` (R1): a move that is no plan change does not touch the plan.
+    plan: Option<PlanChange>,
+}
+
+/// The plans of the plan change of a move (R1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PlanChange {
+    /// The plan before the change, which a revert puts back.
+    before: String,
+    /// The plan that the move applies: a revert puts `before` back only while the row still has this plan.
+    applied: String,
 }
 
 /// The time `duration` in ms on a clock of ms.
@@ -695,8 +736,10 @@ impl Lifecycle {
     /// the snapshot of a move that ended `reverted` [`SNAPSHOT_KEEP`] after its end; at once the snapshot of a move that
     /// ended in another state, an entry `move-<id>` that no move row names (an orphan, also a link or a file of that
     /// name), and a cut copy `move-<id>.part` of a move that ended or that no row names. The snapshot and the copy of a
-    /// move with no end stay, and so does each other name. Each delete is with no follow of a link and has one `info`
-    /// line. Gives the count of deleted entries. A failure has one `warn` line; the next sweep tries again.
+    /// move with no end stay, and so does each other name. The sweep holds no org lock, so an entry whose id is above
+    /// the highest id of the operations before the list stays (R5): it can be the snapshot of a later move. Each delete
+    /// is with no follow of a link and has one `info` line. Gives the count of deleted entries. A failure has one `warn`
+    /// line; an entry that cannot be removed is skipped until the next start of the router.
     pub async fn sweep_snapshots(&self) -> usize {
         self.inner.sweep_snapshots_in(None).await
     }
@@ -853,12 +896,13 @@ impl Inner {
         // first.
         let _ = self.release(slug, &source).await;
         // The row still names the build before the move (the open in T builds the new plan); the plan of a plan change
-        // is the new one already, so the note takes the plan before it.
+        // is the new one already, so the note takes the plan before it. Only a plan change has plans in its note (R1):
+        // the plan of a change of the operator during the move stays.
         let note = ClosedNote {
             files,
             build: row.build_key.clone(),
             hash: row.inputs_hash.clone(),
-            plan: Some(old_plan.unwrap_or_else(|| row.plan.clone())),
+            plan: old_plan.map(|before| PlanChange { before, applied: row.plan.clone() }),
         };
         if let Err(error) = self.keep_snapshot(slug, id, &note).await {
             entry.set(Route::Closed);
@@ -951,22 +995,29 @@ impl Inner {
 
     /// Ruling 24: the restored data opens with the plan and the build of the org before the move (the note `note` of
     /// the move `id`). A plan change of `--now` changed the plan before the move, and the open in T built the new plan:
-    /// the row gets the old plan (with a `plan` event) and the old build again. When the sweep of the builds deleted
-    /// the old build, the open builds the old plan again (one `warn` line).
+    /// the row gets the old plan (with a `plan` event) and the old build again. The old plan goes back only while the
+    /// row still has the plan of the move (a compare and set, R1): a later change of the operator stays, and so does
+    /// the plan of a move that is no plan change. When the sweep of the builds deleted the old build, the open builds
+    /// the plan of the row (one `warn` line).
     async fn put_back(&self, slug: &str, id: i64, note: &ClosedNote) -> Result<(), String> {
+        if let Some(change) = note.plan.as_ref().filter(|change| change.before != change.applied) {
+            let detail = json!({ "plan": change.before, "from": change.applied, "move": id, "reverted": true }).to_string();
+            let changed = self
+                .store
+                .change_plan_if(slug, &change.applied, &change.before, self.timer.now_ms(), &detail)
+                .await
+                .map_err(|error| format!("the old plan: {error}"))?;
+            if changed {
+                tracing::warn!(org = %slug, plan = %change.before, from = %change.applied, "the org has its plan before the move again");
+            } else {
+                tracing::info!(org = %slug, plan = %change.before, "the plan of the org changed after the move began, so the revert keeps that plan");
+            }
+        }
         let row = match self.store.org_by_slug(slug).await {
             Ok(Some(row)) => row,
             Ok(None) => return Err("the org has no row".to_string()),
             Err(error) => return Err(format!("the row of the org: {error}")),
         };
-        if let Some(plan) = note.plan.as_deref().filter(|plan| *plan != row.plan) {
-            let detail = json!({ "plan": plan, "from": row.plan, "move": id, "reverted": true }).to_string();
-            self.store
-                .change_org(slug, OrgChange::Plan(plan.to_string()), "plan", self.timer.now_ms(), Some(&detail))
-                .await
-                .map_err(|error| format!("the old plan: {error}"))?;
-            tracing::warn!(org = %slug, plan = %plan, from = %row.plan, "the org has its plan before the move again");
-        }
         let (Some(key), Some(hash)) = (note.build.as_deref(), note.hash.as_deref()) else { return Ok(()) };
         if row.build_key.as_deref() == Some(key) && row.inputs_hash.as_deref() == Some(hash) {
             return Ok(());
@@ -1009,6 +1060,14 @@ impl Inner {
     /// [`Lifecycle::sweep_snapshots`] of the slug `only` (the end of a move of that org), or of each slug.
     pub(super) async fn sweep_snapshots_in(&self, only: Option<String>) -> usize {
         let now = self.timer.now_ms();
+        // R5: the highest id comes before the list, so each listed entry of an id up to it had its row before the list.
+        let highest = match self.store.highest_operation().await {
+            Ok(highest) => highest,
+            Err(error) => {
+                tracing::warn!(error = %error, "the store cannot read the highest id of the operations; the next sweep tries again");
+                return 0;
+            }
+        };
         let kept = match self.store.kept_operations(MOVE_KIND, MOVE_REVERTED, now.saturating_sub(ms(SNAPSHOT_KEEP))).await {
             Ok(kept) => kept,
             Err(error) => {
@@ -1016,8 +1075,11 @@ impl Inner {
                 return 0;
             }
         };
-        let root = self.settings.root.clone();
-        let found = match ferrobase_spawn::spawn_blocking(move || list_snapshots(&root, only.as_deref(), &kept)).await {
+        let (root, unremovable) = (self.settings.root.clone(), self.unremovable.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let listed = ferrobase_spawn::spawn_blocking(move || {
+            list_snapshots(&root, only.as_deref(), &SweepSkip { kept: &kept, highest, unremovable: &unremovable })
+        });
+        let found = match listed.await {
             Ok(Ok(found)) => found,
             Ok(Err(error)) => {
                 tracing::warn!(error = %error, "the snapshots of the moves cannot be read; the next sweep tries again");
@@ -1056,7 +1118,9 @@ impl Inner {
                     removed += 1;
                 }
                 Ok(Err(error)) => {
-                    tracing::warn!(org = %found.slug, entry = %found.name, error = %error, "a snapshot of a move cannot be removed; the next sweep tries again");
+                    // R5: the entry does not hold a place of the next sweeps; one line.
+                    self.unremovable.lock().unwrap_or_else(PoisonError::into_inner).insert((found.slug.clone(), found.name.clone()));
+                    tracing::warn!(org = %found.slug, entry = %found.name, error = %error, "a snapshot of a move cannot be removed; the sweeps skip it until the next start of the router");
                 }
                 Err(error) => {
                     tracing::warn!(org = %found.slug, entry = %found.name, error = %error, "the remove of a snapshot of a move stopped; the next sweep tries again");
@@ -1121,6 +1185,10 @@ impl Inner {
             MOVE_CLOSED | OPERATION_RESTORING => {
                 let Some(note) = operation.detail.as_deref().and_then(|detail| serde_json::from_str::<ClosedNote>(detail).ok()) else {
                     entry.set(Route::Closed);
+                    // R6: one line for the row, not one at each retry of the restores.
+                    if !self.bad_notes.lock().unwrap_or_else(PoisonError::into_inner).insert(id) {
+                        return;
+                    }
                     let snapshot = snapshot_dir(&self.settings.root, slug, id);
                     tracing::error!(
                         org = %slug,

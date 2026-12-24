@@ -21,7 +21,7 @@ use std::{
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
     admin::{Admin, AdminOp},
-    builds::{Builds, build_stamp},
+    builds::{BuildEvent, Builds, build_stamp},
     lifecycle::{
         DRAIN, DrainOutcome, END_WAIT, GetError, LifeEvent, Lifecycle, MoveError, MoveOutcome, OrgRequest, RestoreStep, RouteState,
         SNAPSHOT_KEEP, Target, copy_snapshot_files, restore_snapshot, restore_snapshot_traced, snapshot_dir,
@@ -32,7 +32,7 @@ use ferrobase_router::{
     privileged::{Direct, Privileged, sha256_file},
     root::Root,
     settings::{PrivMode, RouterSettings},
-    store::{NewOrg, OrgStatus, Store},
+    store::{NewOrg, OrgChange, OrgStatus, Store},
     supervise::{ShardHandle, Shards, client::CALL_LIMIT},
     test_support::{FAKE_SNAPSHOT, FakeShard, OpenCheck},
 };
@@ -56,18 +56,22 @@ const BINARY: [u8; 32] = [7; 32];
 const FAKE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The fake `ferrobase`: `shard` writes the ready line that names the three socket paths of its arguments and lives;
-/// `build` writes a small build into `--out`.
+/// `build` writes a small build into `--out`. The inputs of the build hold the upload limit of the plan (`--set
+/// files.maxUploadMb=…`), so the build key of each plan is different (R2).
 const FAKE: &str = r#"if [ "$1" = shard ]; then
     printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$3" "$5" "$7"
     exec sleep 300
 fi
-out=
+out=; mb=
 while [ $# -gt 0 ]; do
-    case "$1" in --out) out=$2; shift ;; esac
+    case "$1" in
+        --out) out=$2; shift ;;
+        --set) case "$2" in files.maxUploadMb=*) mb=${2#*=} ;; esac; shift ;;
+    esac
     shift
 done
 mkdir "$out"
-printf '{"buildId":"FAKE_ID","formatVersion":1,"inputs":{"app":"one"}}' > "$out/build.json"
+printf '{"buildId":"FAKE_ID","formatVersion":1,"inputs":{"app":"one","mb":"%s"}}' "$mb" > "$out/build.json"
 echo client > "$out/app.js"
 echo '{"ok":true}'"#;
 
@@ -143,6 +147,7 @@ struct World {
     store: Store,
     lifecycle: Lifecycle,
     ops: OrgOps,
+    builds: Builds,
     template: Arc<Mutex<Template>>,
     /// The hook of each open of each fake, when a test set one.
     open_hook: Arc<Mutex<Option<OpenHook>>>,
@@ -284,9 +289,32 @@ impl World {
                 counter.send_replace(attached.len());
             }));
         }
-        let ops = OrgOps::new(lifecycle.clone(), store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
+        let ops = OrgOps::new(
+            lifecycle.clone(),
+            store.clone(),
+            builds.clone(),
+            Arc::clone(&privileged),
+            Arc::clone(&settings),
+            Arc::clone(&timer),
+        );
         guarded(ops.resume(&[])).await;
-        World { parent, root, clock, timer, settings, store, lifecycle, ops, template, open_hook, attached, count, journal, violations }
+        World {
+            parent,
+            root,
+            clock,
+            timer,
+            settings,
+            store,
+            lifecycle,
+            ops,
+            builds,
+            template,
+            open_hook,
+            attached,
+            count,
+            journal,
+            violations,
+        }
     }
 
     /// Sets the open hook of the fakes: `hook` runs at each open that a fake gets, before the open is recorded.
@@ -1506,10 +1534,29 @@ async fn built_and_open(world: &World, slug: &str) -> ferrobase_router::store::O
     world.store.org_by_slug(slug).await.unwrap().unwrap()
 }
 
-/// C2 (ruling 24, I1): `org plan --now` of an open org whose open with the new plan fails in each shard. The snapshot is
-/// written back and the org opens again with its OLD plan and its OLD build (the row names them again), so the retry
-/// does not fail on the plan again. The fake build writes the same output for each plan, so the old and the new build
-/// have one key and differ by the hash of their inputs. The twin is `c2_twin_plan_now_opens_with_the_new_build`.
+/// The number of [`BuildEvent::Running`] events of `slug` that `events` holds now.
+fn builds_ran(events: &mut broadcast::Receiver<BuildEvent>, slug: &str) -> usize {
+    let mut ran = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(&event, BuildEvent::Running { slug: one } if one == slug) {
+            ran += 1;
+        }
+    }
+    ran
+}
+
+/// The detail of the last `plan` event of the org `slug`.
+async fn last_plan_event(world: &World, slug: &str) -> serde_json::Value {
+    let row = world.store.org_by_slug(slug).await.unwrap().unwrap();
+    let event = world.store.last_event(&row.id, "plan").await.unwrap().expect("a plan event");
+    serde_json::from_str(event.detail.as_deref().unwrap()).unwrap()
+}
+
+/// C2 (ruling 24, I1, R2): `org plan --now` of an open org whose open with the new plan fails in each shard. The snapshot
+/// is written back and the org opens again with its OLD plan and its OLD build (the row names them again), so the
+/// retry does not fail on the plan again. The fake build has a key for each plan: the refused open has the new build,
+/// the reopen has the old build again, and no build runs for the reopen. (The shard key has no build key, ruling 44:
+/// the build of an open is its `prebuilt`.) The twin is `c2_twin_plan_now_opens_with_the_new_build`.
 #[tokio::test]
 async fn c2_a_failed_plan_now_reopens_with_the_old_plan_and_build() {
     let world = World::start("cap = 3\n", "").await;
@@ -1518,6 +1565,7 @@ async fn c2_a_failed_plan_now_reopens_with_the_old_plan_and_build() {
     let refusal = ("files.maxUploadMb".to_string(), "50".to_string(), (500, "open_failed".to_string()));
     world.shard(0).await.fake.state().refuse_set = Some(refusal.clone());
     world.template().refuse_set = Some(refusal);
+    let mut built = world.builds.events();
     let admin =
         Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
     let answer = admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await;
@@ -1526,59 +1574,209 @@ async fn c2_a_failed_plan_now_reopens_with_the_old_plan_and_build() {
     let row = world.store.org_by_slug("a").await.unwrap().unwrap();
     assert_eq!(row.plan, "shared", "the row has the old plan again");
     assert_eq!((&row.build_key, &row.inputs_hash), (&old.build_key, &old.inputs_hash), "the row has the old build again");
+    let event = last_plan_event(&world, "a").await;
+    assert_eq!((event["plan"].as_str(), event["from"].as_str()), (Some("shared"), Some("bigger")), "R3: {event}");
+    assert_eq!(builds_ran(&mut built, "a"), 1, "only the build of the new plan ran; the reopen took the old build");
     let opens = opens_of(&world, "a");
     let refused: Vec<&OpenBody> = opens.iter().map(|(_, open)| open).filter(|open| upload_mb(open) == Some("50")).collect();
     assert_eq!(refused.len(), 1, "one open with the new plan: {opens:?}");
+    assert_ne!(refused[0].prebuilt, old_prebuilt, "the refused open has the new build");
+    assert_ne!(refused[0].prebuilt.file_name(), old.build_key.as_deref().map(std::ffi::OsStr::new), "a new build key");
     let kept: Vec<&OpenBody> = opens.iter().map(|(_, open)| open).filter(|open| upload_mb(open) == Some("5")).collect();
     assert_eq!(kept.len(), 2, "the first open and the open after the restore: {opens:?}");
     assert!(kept.iter().all(|open| open.prebuilt == old_prebuilt), "each open of the old plan has the old build: {opens:?}");
+    assert_eq!(opens.last().map(|(_, open)| upload_mb(open)), Some(Some("5")), "the reopen is the last open");
     assert!(world.open_in("a").is_some(), "the org is open with its old plan");
 }
 
 /// The twin of `c2_a_failed_plan_now_reopens_with_the_old_plan_and_build`: with no refusal the move ends `done`, and the
-/// org opens with the new plan and its new build.
+/// org opens with the new plan and its new build (a new build key).
 #[tokio::test]
 async fn c2_twin_plan_now_opens_with_the_new_build() {
     let world = World::start("cap = 3\n", "").await;
     let old = built_and_open(&world, "a").await;
     let old_prebuilt = opens_of(&world, "a")[0].1.prebuilt.clone();
+    let mut built = world.builds.events();
     let admin =
         Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
     admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await.unwrap();
     assert_eq!(world.operations("a").await, [op("move", "done", true)]);
     let row = world.store.org_by_slug("a").await.unwrap().unwrap();
     assert_eq!(row.plan, "bigger");
-    // The fake build writes the same output for each plan, so the builds differ by the hash of their inputs.
-    assert_ne!(row.inputs_hash, old.inputs_hash, "the new build");
+    assert_ne!(row.build_key, old.build_key, "the new build has a new key");
+    assert_eq!(builds_ran(&mut built, "a"), 1);
     let opens = opens_of(&world, "a");
     assert_eq!(opens.len(), 2);
     assert_eq!(upload_mb(&opens[1].1), Some("50"));
     assert_eq!(opens[1].1.prebuilt, old_prebuilt.parent().unwrap().join(row.build_key.unwrap()));
 }
 
-/// Plants the entries of `control/deploy/<slug>/` of the sweep tests: an orphan `move-99/` with a file, a cut copy
-/// `move-98.part/`, a link `move-97` to a directory outside (with a file), and a file `notes`, which is no snapshot.
-/// Gives the outside directory.
-fn plant_orphans(root: &Path, parent: &Path, slug: &str) -> PathBuf {
+/// The open in `world` of an org `slug` of the plan `shared` with a request in flight, and the move of it with
+/// `Target::Placement` on its own task, which waits for that request (the drain of a move). Gives the request and the
+/// move after the snapshot came.
+async fn moving_with_a_request(world: &World, slug: &str) -> (OrgRequest, tokio::task::JoinHandle<Result<MoveOutcome, MoveError>>) {
+    world.ready(slug, "shared", 1).await;
+    let early = world.get(slug).await.unwrap();
+    let s0 = world.shard(0).await;
+    let mut task = world.spawn_move(slug, Target::Placement);
+    assert!(until(&mut task, s0.fake.snapshots_came(1)).await.is_some(), "the snapshot came");
+    (early, task)
+}
+
+/// R1 (a): `org plan` during the drain of a move that is no plan change, and the open in T fails. The revert does not
+/// put the plan before the move back: the plan of the operator stays, with no `reverted` plan event, and the org opens
+/// with it. The twin is `r1_twin_a_plan_change_during_a_move_that_ends_done`.
+#[tokio::test]
+async fn r1_a_plan_change_during_a_reverted_move_stays() {
+    let world = World::start("cap = 3\n", "").await;
+    let (early, task) = moving_with_a_request(&world, "a").await;
+    world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: false }).await.unwrap();
+    drop(early);
+    assert_eq!(joined(task).await, Ok(MoveOutcome::Reverted));
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    assert_eq!(row.plan, "bigger", "the plan of the operator stays");
+    let event = last_plan_event(&world, "a").await;
+    assert_eq!((event["plan"].as_str(), event.get("reverted")), (Some("bigger"), None), "{event}");
+    assert_eq!(opens_of(&world, "a").last().map(|(_, open)| upload_mb(open)), Some(Some("50")), "the reopen has the new plan");
+}
+
+/// The twin of `r1_a_plan_change_during_a_reverted_move_stays`: the open in T does not fail, and the org opens in T
+/// with the plan of the operator.
+#[tokio::test]
+async fn r1_twin_a_plan_change_during_a_move_that_ends_done() {
+    let world = World::start("cap = 3\n", "").await;
+    let (early, task) = moving_with_a_request(&world, "a").await;
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: false }).await.unwrap();
+    drop(early);
+    assert_eq!(joined(task).await, Ok(MoveOutcome::Done));
+    assert_eq!(world.store.org_by_slug("a").await.unwrap().unwrap().plan, "bigger");
+    assert_eq!(opens_of(&world, "a").last().map(|(_, open)| upload_mb(open)), Some(Some("50")));
+}
+
+/// `org plan --now bigger` of `slug` on its own task, which waits for the org lock that the move holds: gives the
+/// task after the plan change started (the row has the new plan).
+async fn plan_now_waiting(world: &World, slug: &str) -> tokio::task::JoinHandle<Result<serde_json::Value, String>> {
+    let mut events = world.lifecycle.events();
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    let owned = slug.to_string();
+    let mut task = ferrobase_spawn::spawn(async move {
+        admin.run(AdminOp::OrgPlan { slug: owned, plan: "bigger".into(), now: true }).await.map_err(|error| format!("{error:?}"))
+    });
+    let started = until(&mut task, life_event(&mut events, |event| matches!(event, LifeEvent::PlanNowStarts { slug: one } if one == slug)));
+    assert!(started.await.is_some(), "the plan change started");
+    task
+}
+
+/// R1 (b): `org plan --now` during the drain of a move that is no plan change, and the open in T fails. The revert does
+/// not put the old plan back, so the plan change then applies the new plan, as the answer of the admin says. The twin
+/// is `r1_twin_plan_now_during_a_move_that_ends_done`.
+#[tokio::test]
+async fn r1_plan_now_during_a_reverted_move_applies_the_new_plan() {
+    let world = World::start("cap = 3\n", "").await;
+    let (early, task) = moving_with_a_request(&world, "a").await;
+    world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    let plan = plan_now_waiting(&world, "a").await;
+    drop(early);
+    assert_eq!(joined(task).await, Ok(MoveOutcome::Reverted));
+    let answer = joined(plan).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(world.store.org_by_slug("a").await.unwrap().unwrap().plan, "bigger", "the row has the plan of the answer");
+    assert_eq!(opens_of(&world, "a").last().map(|(_, open)| upload_mb(open)), Some(Some("50")), "the org opens with it");
+}
+
+/// R1 (the compare and set): the plan of the org changes in the store while the open in T of the move of `org plan
+/// --now` runs (after that open read the row), and that open fails. The revert puts the plan before the move back only
+/// while the row has the plan of the move, so the later plan stays (here `solo`), and the org opens with it. The twin,
+/// where the plan stays, is `c2_a_failed_plan_now_reopens_with_the_old_plan_and_build`.
+#[tokio::test]
+async fn r1_a_plan_write_during_a_plan_move_stays() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    let refusal = ("files.maxUploadMb".to_string(), "50".to_string(), (500, "open_failed".to_string()));
+    s0.fake.state().refuse_set = Some(refusal.clone());
+    world.template().refuse_set = Some(refusal);
+    let gate = Arc::new(Semaphore::new(0));
+    world.lifecycle.give_gate(Arc::clone(&gate));
+    let mut events = world.lifecycle.events();
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    let mut plan = ferrobase_spawn::spawn(async move {
+        admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await.map_err(|error| format!("{error:?}"))
+    });
+    let picked = until(&mut plan, life_event(&mut events, |event| matches!(event, LifeEvent::BeforeGive { slug, .. } if slug == "a")));
+    assert!(picked.await.is_some(), "the open in T read the row and picked its shard");
+    world.store.change_org("a", OrgChange::Plan("solo".to_string()), "plan", world.clock.now_ms(), None).await.unwrap();
+    gate.add_permits(16);
+    let answer = joined(plan).await;
+    assert!(answer.is_err(), "the new plan did not apply: {answer:?}");
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    assert_eq!(world.store.org_by_slug("a").await.unwrap().unwrap().plan, "solo", "the later plan stays");
+    assert!(world.open_in("a").is_some(), "the org is open");
+}
+
+/// The twin of `r1_plan_now_during_a_reverted_move_applies_the_new_plan`: the open in T does not fail.
+#[tokio::test]
+async fn r1_twin_plan_now_during_a_move_that_ends_done() {
+    let world = World::start("cap = 3\n", "").await;
+    let (early, task) = moving_with_a_request(&world, "a").await;
+    let plan = plan_now_waiting(&world, "a").await;
+    drop(early);
+    assert_eq!(joined(task).await, Ok(MoveOutcome::Done));
+    let answer = joined(plan).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(world.store.org_by_slug("a").await.unwrap().unwrap().plan, "bigger");
+    assert_eq!(opens_of(&world, "a").last().map(|(_, open)| upload_mb(open)), Some(Some("50")));
+}
+
+/// Writes three ended operations of `slug` that are no moves, and gives their ids: a `move-<id>` of such an id has no
+/// move row, and its id is not above the highest id of the store (R5), so it is an orphan.
+async fn other_operations(world: &World, slug: &str) -> [i64; 3] {
+    let row = world.store.org_by_slug(slug).await.unwrap().unwrap();
+    let mut ids = [0; 3];
+    for id in &mut ids {
+        *id = world.store.start_operation(&row.id, "package", world.clock.now_ms()).await.unwrap();
+        world.store.end_operation(*id, "done", world.clock.now_ms(), None).await.unwrap();
+    }
+    ids
+}
+
+/// The names of the entries of [`plant_orphans`] of the ids `ids`.
+fn orphan_names(ids: [i64; 3]) -> [String; 3] {
+    [format!("move-{}", ids[0]), format!("move-{}.part", ids[1]), format!("move-{}", ids[2])]
+}
+
+/// Plants the entries of `control/deploy/<slug>/` of the sweep tests, with the ids `ids` (of [`other_operations`]): an
+/// orphan `move-<id>/` with a file, a cut copy `move-<id>.part/`, a link `move-<id>` to a directory outside (with a
+/// file), and a file `notes`, which is no snapshot. Gives the outside directory.
+fn plant_orphans(root: &Path, parent: &Path, slug: &str, ids: [i64; 3]) -> PathBuf {
     let deploy = root.join("control").join("deploy").join(slug);
-    for dir in ["move-99", "move-98.part"] {
-        std::fs::create_dir_all(deploy.join(dir)).unwrap();
-        std::fs::write(deploy.join(dir).join("data.sqlite"), "old").unwrap();
+    let [dir, part, link] = orphan_names(ids);
+    for dir in [dir, part] {
+        std::fs::create_dir_all(deploy.join(&dir)).unwrap();
+        std::fs::write(deploy.join(&dir).join("data.sqlite"), "old").unwrap();
     }
     let outside = parent.join("outside-dir");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("kept"), "a file outside").unwrap();
-    std::os::unix::fs::symlink(&outside, deploy.join("move-97")).unwrap();
+    std::os::unix::fs::symlink(&outside, deploy.join(link)).unwrap();
     std::fs::write(deploy.join("notes"), "no snapshot").unwrap();
     outside
 }
 
-/// Checks the entries of [`plant_orphans`] after a sweep: the orphans, the cut copy and the link are gone (the link
-/// itself, not its target), and `notes` stays.
-fn swept(root: &Path, outside: &Path, slug: &str) {
+/// Checks the entries of [`plant_orphans`] of the ids `ids` after a sweep: the orphans, the cut copy and the link are
+/// gone (the link itself, not its target), and `notes` stays.
+fn swept(root: &Path, outside: &Path, slug: &str, ids: [i64; 3]) {
     let deploy = root.join("control").join("deploy").join(slug);
-    for name in ["move-99", "move-98.part", "move-97"] {
-        assert!(std::fs::symlink_metadata(deploy.join(name)).is_err(), "{name} is removed");
+    for name in orphan_names(ids) {
+        assert!(std::fs::symlink_metadata(deploy.join(&name)).is_err(), "{name} is removed");
     }
     assert_eq!(std::fs::read_to_string(outside.join("kept")).unwrap(), "a file outside", "the link was not followed");
     assert!(deploy.join("notes").exists(), "a name that is not move-<id> stays");
@@ -1591,22 +1789,22 @@ fn swept(root: &Path, outside: &Path, slug: &str) {
 fn c3_an_orphan_snapshot_goes_at_the_next_start() {
     let parent = Arc::new(private_dir());
     let first = runtime();
-    let kept = first.block_on(async {
+    let (kept, ids) = first.block_on(async {
         let world = World::start_in(Arc::clone(&parent), true, "cap = 3\n", "").await;
         world.ready("a", "shared", 1).await;
         world.open("a").await;
         world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
         assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
-        snapshot_dir(&world.root, "a", world.move_id("a").await)
+        (snapshot_dir(&world.root, "a", world.move_id("a").await), other_operations(&world, "a").await)
     });
     first.shutdown_background();
     wait_stopped_children(parent.path());
     let root = parent.path().join("root");
-    let outside = plant_orphans(&root, parent.path(), "a");
+    let outside = plant_orphans(&root, parent.path(), "a", ids);
     let second = runtime();
     second.block_on(async {
         let world = World::start_in(Arc::clone(&parent), false, "cap = 3\n", "").await;
-        swept(&world.root, &outside, "a");
+        swept(&world.root, &outside, "a", ids);
         assert!(kept.exists(), "the snapshot of a reverted move younger than 7 days stays");
     });
 }
@@ -1618,11 +1816,32 @@ async fn c3_an_orphan_snapshot_goes_after_a_move_ends() {
     let world = World::start("cap = 3\n", "").await;
     world.ready("a", "shared", 1).await;
     world.open("a").await;
-    let outside = plant_orphans(&world.root, world.parent.path(), "a");
+    let ids = other_operations(&world, "a").await;
+    let outside = plant_orphans(&world.root, world.parent.path(), "a", ids);
     world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
     assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
-    swept(&world.root, &outside, "a");
+    swept(&world.root, &outside, "a", ids);
     assert!(snapshot_dir(&world.root, "a", world.move_id("a").await).exists(), "the snapshot of this move stays");
+}
+
+/// R5: the hourly sweep holds no org lock, so it removes a `move-<id>` with no move row only when its id is not above
+/// the highest id of the store (ids grow): a `move-<id>` above it can be the snapshot of a later move. The twin in the
+/// same test: an orphan of a lower id goes.
+#[tokio::test]
+async fn r5_the_sweep_keeps_a_snapshot_above_the_highest_id() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let [low, _, highest] = other_operations(&world, "a").await;
+    let deploy = world.root.join("control").join("deploy").join("a");
+    for id in [low, highest + 1, highest + 2] {
+        std::fs::create_dir_all(deploy.join(format!("move-{id}"))).unwrap();
+    }
+    std::fs::create_dir_all(deploy.join(format!("move-{}.part", highest + 1))).unwrap();
+    assert_eq!(world.lifecycle.sweep_snapshots().await, 1);
+    let later: BTreeSet<String> =
+        [format!("move-{}", highest + 1), format!("move-{}.part", highest + 1), format!("move-{}", highest + 2)].into();
+    assert_eq!(names_in(&deploy), later, "the later ones stay, and the orphan move-{low} goes");
 }
 
 /// Plants a `move` row of `slug` in the state `closed` with `detail`, and its snapshot (0700, one main database of the
@@ -1647,7 +1866,7 @@ async fn i2_the_retry_restores_a_closed_move() {
     world.ready("a", "shared", 1).await;
     let row = world.store.org_by_slug("a").await.unwrap().unwrap();
     let note = format!(
-        r#"{{"files":["data.sqlite"],"build":"{}","hash":"{}","plan":"shared"}}"#,
+        r#"{{"files":["data.sqlite"],"build":"{}","hash":"{}","plan":null}}"#,
         row.build_key.clone().unwrap(),
         row.inputs_hash.clone().unwrap()
     );
@@ -1663,8 +1882,8 @@ async fn i2_the_retry_restores_a_closed_move() {
     assert!(world.open_in("a").is_some());
 }
 
-/// I2: a `closed` move row whose note does not parse: the retry tries it, the org stays unavailable, the row stays, and
-/// the one `error` line says what the operator does.
+/// I2 and R6: a `closed` move row whose note does not parse: each retry tries it, the org stays unavailable, the row
+/// stays, and one `error` line (not one at each retry) says what the operator does.
 #[tokio::test]
 async fn i2_a_closed_move_with_no_note_names_the_operator_action() {
     let capture = Capturing::start();
@@ -1673,6 +1892,7 @@ async fn i2_a_closed_move_with_no_note_names_the_operator_action() {
     let id = closed_move(&world, "a", "not a note").await;
     let admin = Admin::start(world.store.clone(), &world.settings, Arc::new(world.ops.clone()), Arc::clone(&world.timer)).await.unwrap();
     assert_eq!(guarded(admin.retry_restores()).await, ["a"]);
+    assert_eq!(guarded(admin.retry_restores()).await, ["a"], "the second retry");
     assert_eq!(world.operations("a").await, [op("move", "closed", false)]);
     assert!(matches!(world.get("a").await, Err(GetError::Unavailable { .. })));
     let lines = error_lines(&capture);
@@ -1767,5 +1987,30 @@ async fn m4_the_kept_snapshot_holds_only_the_listed_databases() {
     assert_eq!(names_in(&kept), set_of(&["data.sqlite"]), "only the listed database stays");
     assert_eq!(names_in(&world.db("a")), set_of(&["data.sqlite"]));
     assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), FAKE_SNAPSHOT);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "a file outside the snapshot", "the link was not followed");
+}
+
+/// R4: a listed database name that is no regular file (here a link to a file outside) does not stay in the kept
+/// snapshot either: it is removed with no follow of the link. The restore then refuses the snapshot (a listed file is
+/// absent), so the org is unavailable. The twin, where each listed name is a regular file, is
+/// `m4_the_kept_snapshot_holds_only_the_listed_databases`.
+#[tokio::test]
+async fn r4_a_listed_name_that_is_no_file_does_not_stay() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let outside = world.parent.path().join("outside");
+    std::fs::write(&outside, "a file outside the snapshot").unwrap();
+    let s0 = world.shard(0).await;
+    {
+        let mut state = s0.fake.state();
+        state.snapshot_files = Some([("data.sqlite".to_string(), FAKE_SNAPSHOT.to_vec())].into());
+        state.snapshot_links.insert("logs.sqlite".to_string(), outside.clone());
+        state.snapshot_answer = Some(vec!["data.sqlite".to_string(), "logs.sqlite".to_string()]);
+    }
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
+    let kept = snapshot_dir(&world.root, "a", world.move_id("a").await);
+    assert_eq!(names_in(&kept), set_of(&["data.sqlite"]), "the link with a listed name is removed");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "a file outside the snapshot", "the link was not followed");
 }

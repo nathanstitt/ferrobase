@@ -311,6 +311,11 @@ pub enum LifeEvent {
         /// The org.
         slug: String,
     },
+    /// The plan change of `org plan --now` of the org starts, before it takes the org lock (a test seam of R1).
+    PlanNowStarts {
+        /// The org.
+        slug: String,
+    },
 }
 
 /// The first wait before a connect to a lost root helper (ruling 40).
@@ -489,6 +494,11 @@ struct Inner {
     /// The events of the orgs: each open starts the poll of its events with them. A `Weak`, as the events hold the
     /// lifecycle through the host names.
     org_events: Mutex<Option<Weak<OrgEvents>>>,
+    /// The entries of `control/deploy/` (the slug and the name) that the sweep of the snapshots could not remove: each
+    /// has one `warn` line, and the sweeps skip it until the next start of the router (R5).
+    unremovable: Mutex<BTreeSet<(String, String)>>,
+    /// The move rows whose note does not parse: each has one `error` line, not one at each retry of the restores (R6).
+    bad_notes: Mutex<BTreeSet<i64>>,
 }
 
 /// The open and the close of the orgs of a router. A clone shares them.
@@ -554,6 +564,8 @@ impl Lifecycle {
             #[cfg(feature = "test-support")]
             end_gate: Mutex::new(None),
             org_events: Mutex::new(None),
+            unremovable: Mutex::new(BTreeSet::new()),
+            bad_notes: Mutex::new(BTreeSet::new()),
         };
         let inner = Arc::new(inner);
         // A weak link: the placement lives in `Inner`, so a strong one would keep `Inner` alive for ever.
@@ -1067,6 +1079,7 @@ impl Inner {
     /// and opens.
     async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
         let entry = self.entry(slug);
+        self.emit(|| LifeEvent::PlanNowStarts { slug: slug.to_string() });
         let mut org = entry.lock.lock().await;
         // The close would leave the directory with the slot, and the open could not run (M3).
         if self.halted() {
