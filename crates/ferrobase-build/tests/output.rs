@@ -759,32 +759,57 @@ fn identity_of(commit: &str) -> ferrobase_data::BuildIdentity {
     }
 }
 
-/// G85 ruling 9: both ids name the build identity, also in an app whose code does not import `ferrobase:packages`. The
-/// same identity at two paths gives the same bytes; another commit changes both ids and only `build.json`.
+/// A route that reads the build identity, so the client bytes hold it.
+const IDENTITY_ROUTE: &str = "import { build } from 'ferrobase:packages'\nexport default function Identity() { return build.app.commit }\n";
+
+/// G85: the `buildId` names the build identity, also in an app whose code does not import `ferrobase:packages`. The
+/// `clientBuildId` covers it only through the client bytes (the README rule: the client files and the public env), so a
+/// change that leaves the client bytes as they are (an install of a server package, a new commit of an app that does not
+/// import the module) keeps the client current. The same identity at two paths gives the same bytes.
 #[tokio::test]
 async fn the_ids_name_the_identity() {
     let (x, y) = (identity_of(&"a".repeat(40)), identity_of(&"b".repeat(40)));
-    let build = async |identity: &ferrobase_data::BuildIdentity, place: &str| {
+    let build = async |identity: &ferrobase_data::BuildIdentity, place: &str, imports: bool| {
         let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join(place);
         std::fs::create_dir_all(&app).unwrap();
         fixture_app("fixture-routes", &app);
+        if imports {
+            write(&app, "app/identity.tsx", IDENTITY_ROUTE);
+        }
         let out = root.path().join("out");
         let watch = ferrobase_build::CompileWatch::default().with_build_identity(identity.clone());
         let options = BuildOptions { minify: true, watch, ..Default::default() };
         let manifest = ferrobase_build::build_web(&app, &out, &options).await.unwrap().manifest;
         (manifest, walk(&out), root)
     };
-    let (first, first_tree, _first) = build(&x, "app").await;
-    let (again, again_tree, _again) = build(&x, "some/deeper/other-app").await;
-    let (other, other_tree, _other) = build(&y, "app").await;
+    let differ = |a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>| -> Vec<String> {
+        assert_eq!(
+            a.keys().filter(|n| !n.starts_with("assets/")).collect::<Vec<_>>(),
+            b.keys().filter(|n| !n.starts_with("assets/")).collect::<Vec<_>>()
+        );
+        let mut names: Vec<String> = a.iter().filter(|(name, bytes)| b.get(*name) != Some(*bytes)).map(|(n, _)| n.clone()).collect();
+        names.extend(b.keys().filter(|name| !a.contains_key(*name)).cloned());
+        names
+    };
+
+    // No code imports the module: only `build.json` and the `buildId` change.
+    let (first, first_tree, _first) = build(&x, "app", false).await;
+    let (again, again_tree, _again) = build(&x, "some/deeper/other-app", false).await;
+    let (other, other_tree, _other) = build(&y, "app", false).await;
     assert_eq!((&first.build_id, &first.client_build_id), (&again.build_id, &again.client_build_id));
     assert_same_trees("one identity", &first_tree, &again_tree);
     assert_ne!(first.build_id, other.build_id);
+    assert_eq!(first.client_build_id, other.client_build_id, "the client bytes are the same: the client stays current");
+    assert_eq!(differ(&first_tree, &other_tree), ["build.json"]);
+
+    // A route imports the module: the client bytes hold the commit, so both ids change.
+    let (first, first_tree, _first) = build(&x, "app", true).await;
+    let (other, other_tree, _other) = build(&y, "app", true).await;
+    assert_ne!(first.build_id, other.build_id);
     assert_ne!(first.client_build_id, other.client_build_id);
-    let differ: Vec<&String> = first_tree.iter().filter(|(name, bytes)| other_tree.get(*name) != Some(*bytes)).map(|(n, _)| n).collect();
-    assert_eq!(first_tree.keys().collect::<Vec<_>>(), other_tree.keys().collect::<Vec<_>>());
-    assert_eq!(differ, ["build.json"]);
+    let changed = differ(&first_tree, &other_tree);
+    assert!(changed.iter().any(|name| name.starts_with("assets/")), "{changed:?}");
 }
 
 fn env_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

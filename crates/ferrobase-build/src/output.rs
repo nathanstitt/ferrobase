@@ -361,7 +361,7 @@ impl ServerFiles {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildManifest {
     /// The build identity (G85): the commit and build time of the app, the version and commit of each package, and the
-    /// version of the server binary. Both ids cover it.
+    /// version of the server binary. The build id covers it; the client build id covers it only through the client files.
     pub build: ferrobase_data::BuildIdentity,
     /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
@@ -436,7 +436,7 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
 /// Starts a hash with everything that the client part of a build depends on: the pipeline, the options, the public env,
 /// the schema version and the client files. The two ids of a build start with it, under their own tag.
 fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> Sha256 {
-    let ManifestParts { options, build, public_env, react_compiler, schema_version, .. } = *parts;
+    let ManifestParts { options, public_env, react_compiler, schema_version, .. } = *parts;
     let mut hasher = Sha256::new();
     put(&mut hasher, tag);
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -465,10 +465,6 @@ fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, 
         }
         None => put(&mut hasher, "no schema version"),
     }
-    // The identity is in the files only where code imports `ferrobase:packages`; as a field of its own, both ids name it
-    // also when the bundler shook it out, so `build.json` never differs under one id.
-    put(&mut hasher, "build identity");
-    put(&mut hasher, &build.to_json());
     put(&mut hasher, &files.len().to_string());
     for (path, entry) in files {
         put(&mut hasher, path);
@@ -500,6 +496,12 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
         put(&mut hasher, &package.version);
         put(&mut hasher, &package.entry);
     }
+    // The identity is in the client files only where client code imports `ferrobase:packages`. As a field of its own, the
+    // build id names it also when no code imports it, so `build.json` never differs under one build id. The client build
+    // id covers it only through the client files: an install of a server package or a new commit that leaves the client
+    // bytes as they are keeps each client current.
+    put(&mut hasher, "build identity");
+    put(&mut hasher, &parts.build.to_json());
     hex(&hasher.finalize())
 }
 
