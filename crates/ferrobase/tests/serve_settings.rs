@@ -327,7 +327,7 @@ fn s9b_the_limit_keys_of_mail() {
     let limits = |mail: &ferrobase::mail_settings::MailSettings| {
         (mail.max_recipients, mail.max_attachments, mail.max_attachment_bytes, mail.max_message_bytes)
     };
-    assert_eq!(limits(&resolve("")), (50, 10, 5_242_880, 15_728_640));
+    assert_eq!(limits(&resolve("")), (50, 10, 10_485_760, 20_971_520));
     let bounds = resolve("[mail]\nmaxRecipients = 500\nmaxAttachments = 0\nmaxAttachmentBytes = 26214400\nmaxMessageBytes = 1048576\n");
     assert_eq!(limits(&bounds), (500, 0, 26_214_400, 1_048_576));
 }

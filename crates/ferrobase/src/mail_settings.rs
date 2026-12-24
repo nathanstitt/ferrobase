@@ -60,7 +60,7 @@ pub struct MailSettings {
     pub timeout_seconds: u64,
     /// `mail.smtp.pool`: the most SMTP connections open at once (server code gets at most `max(1, pool - 1)`).
     pub pool: usize,
-    /// `mail.sendsPerMinute`: the recipients of the mail of server code in one minute.
+    /// `mail.sendsPerMinute`: the mails of server code (`mail.send` calls) in one minute.
     pub sends_per_minute: u32,
     /// `mail.maxRecipients`: the most recipients (to, cc and bcc) of one `mail.send`.
     pub max_recipients: u32,
@@ -104,8 +104,8 @@ impl Default for MailSettings {
             sends_per_minute: 60,
             max_recipients: 50,
             max_attachments: 10,
-            max_attachment_bytes: 5_242_880,
-            max_message_bytes: 15_728_640,
+            max_attachment_bytes: 10_485_760,
+            max_message_bytes: 20_971_520,
         }
     }
 }
