@@ -186,7 +186,7 @@ pub enum NativeFingerprint {
     Given(String),
     /// The build computes the value after the bundle (`serve --native`): for iOS
     /// [`crate::update_fingerprint`] with the bundle's link set, so no `ios/one-link-set.json` is read; for Android
-    /// [`crate::fingerprint`]. Both with [`BYTECODE_VERSION`].
+    /// [`crate::fingerprint`](fn@crate::fingerprint). Both with [`BYTECODE_VERSION`].
     OfApp,
 }
 
@@ -1870,7 +1870,9 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, options.watch.package_imports())?));
+    let build = options.watch.build_identity();
+    let entry_code =
+        Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, &build, options.watch.package_imports())?));
     let worklets_version = worklets_version(app)?;
     let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;

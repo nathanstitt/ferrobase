@@ -158,6 +158,9 @@ pub struct App {
     pub rust: RustPackages,
     /// The map of the imports between packages by npm name (plan package-imports), read at the load.
     pub(crate) package_imports: ferrobase_build::PackageImports,
+    /// The build identity of this load (plan G85, ruling 2): the client builds, the server bundle and `build.json` of
+    /// the load all hold this one value.
+    pub(crate) build: ferrobase_data::BuildIdentity,
 }
 
 /// What a scan of `packages/` found: the directories that can be packages, and the entries that cannot.
@@ -562,6 +565,74 @@ fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     Ok(found)
 }
 
+/// The build identity of the app in `dir` with `packages` (plan G85): the env of the process ([`identity_env`]), the
+/// `.git` of the app and of each local package, the `gitHead` of each npm package, and the version of this binary.
+///
+/// # Errors
+/// A set `FERROBASE_BUILD_COMMIT` or `SOURCE_DATE_EPOCH` with a bad value (`invalid_build_commit`,
+/// `invalid_source_date_epoch`); the [`ferrobase_build::BuildError`] stays in the chain, and its message does not hold
+/// the value.
+pub(crate) fn build_identity_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_data::BuildIdentity> {
+    let list: Vec<ferrobase_build::IdentityPackage> = packages
+        .iter()
+        .map(|package| ferrobase_build::IdentityPackage {
+            name: package.name.as_str().to_string(),
+            version: package.manifest.version.clone(),
+            commit: match &package.source {
+                PackageSource::Local { dir } => ferrobase_build::CommitSource::Repository(dir.clone()),
+                PackageSource::Npm { dir, .. } => ferrobase_build::CommitSource::PackageJson(dir.clone()),
+                PackageSource::Rust(_) => ferrobase_build::CommitSource::None,
+            },
+        })
+        .collect();
+    Ok(ferrobase_build::read_build_identity(dir, &list, &identity_env(), env!("CARGO_PKG_VERSION"))?)
+}
+
+/// The two env values of the build identity, from the process environment (plan G85, ruling 3).
+fn identity_env() -> ferrobase_build::IdentityEnv {
+    ferrobase_build::IdentityEnv {
+        build_commit: std::env::var_os(ferrobase_build::BUILD_COMMIT_ENV),
+        source_date_epoch: std::env::var_os(ferrobase_build::SOURCE_DATE_EPOCH_ENV),
+    }
+}
+
+/// Checks `ferrobase.packageRoutes` of the app's `package.json` in `dir` (ruling 4 of plan package-mounts) with the check
+/// of the build, and that no URL path of its `dir` and `publicDir` is, holds or is below a declared top-level path of an
+/// installed Rust package of `packages`: the core gives such a path to the package before any page of the web shell.
+///
+/// # Errors
+/// `app_package_routes`; a `package.json` that cannot be read or is not JSON.
+fn package_routes_of(dir: &Path, packages: &[Package]) -> anyhow::Result<()> {
+    let refuse = |field: String, message: String| {
+        anyhow::Error::new(ManifestError {
+            code: "app_package_routes",
+            package: String::new(),
+            file: "package.json".to_string(),
+            field,
+            message,
+        })
+    };
+    let mounts = match ferrobase_build::package_mounts(dir) {
+        Ok(mounts) => mounts,
+        Err(ferrobase_build::BuildError::AppPackageRoutes { field, reason }) => return Err(refuse(field, reason)),
+        Err(error) => return Err(anyhow::Error::new(error)),
+    };
+    let overlaps =
+        |path: &str, declared: &str| crate::rust_runtime::belongs(path, declared) || crate::rust_runtime::belongs(declared, path);
+    for (field, path) in mounts.url_paths() {
+        for decl in packages.iter().filter_map(|package| package.rust()).map(|package| package.decl()) {
+            if let Some(declared) = decl.top_level_paths.iter().find(|declared| overlaps(&path, declared)) {
+                let message = format!(
+                    "{field} mounts the pages of the packages at {path}, which overlaps the path {declared} of the package {}; take another directory",
+                    decl.name
+                );
+                return Err(refuse(field.to_string(), message));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The map of the imports between packages of `packages` of the app in `dir` (rulings 1 and 5 of plan package-imports):
 /// the npm name and the `exports` of each JS package from its `package.json` (an npm package has the name of its
 /// source), the companion of a Rust package with no entries, the peers of each manifest, and the shell's
@@ -569,6 +640,7 @@ fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
 ///
 /// # Errors
 /// A [`PackageLoadFailed`] with each bad `package.json` (`package_exports`, `npm_name`); `app_optional_packages`;
+/// `app_package_routes`;
 /// `package_npm_name_taken` for two packages with one npm name, or a shell entry that another npm name contradicts.
 pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_build::PackageImports> {
     let mut found = Vec::with_capacity(packages.len());
@@ -621,6 +693,7 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
         return Err(PackageLoadFailed(failed).into());
     }
     let shell = shell_optional_of(dir)?;
+    package_routes_of(dir, packages)?;
     // Typed: `build --json` finds the code `package_npm_name_taken` by a downcast.
     ferrobase_build::PackageImports::new(found, shell).map_err(anyhow::Error::new)
 }
@@ -961,6 +1034,7 @@ fn client_package_of(app: &Path, package: &Package, installed: &BTreeSet<&str>) 
         companion,
         companion_missing,
         routes: client.routes.clone(),
+        public_routes: client.public_routes.clone(),
         nav: client.nav.as_ref().map(|nav| ferrobase_build::ClientNav {
             label: nav.label.clone(),
             icon: nav.icon.clone(),
@@ -1052,9 +1126,17 @@ impl App {
     ) -> anyhow::Result<App> {
         let packages = installed_set(dir, read, &rust, operator, data).await?;
         let package_imports = package_imports_of(dir, &packages)?;
+        let build = build_identity_of(dir, &packages)?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
-        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust, package_imports })
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust, package_imports, build })
+    }
+
+    /// The build identity of this load (plan G85): the app's commit and build time, each package's version and commit,
+    /// and the version of the binary.
+    #[must_use]
+    pub fn build_identity(&self) -> ferrobase_data::BuildIdentity {
+        self.build.clone()
     }
 
     /// The map of the imports between packages by npm name (plan package-imports): the npm name and the `exports` of
@@ -1106,6 +1188,21 @@ impl App {
                 .map(|package| (package.name.clone(), package.grants.clone()))
                 .collect(),
         )
+    }
+
+    /// The memory limit in bytes of the route and `rpc.define` calls of each JS package whose manifest gives
+    /// `routeMemoryMb`, as the manifest asks: the pool cuts it to the operator maximum (`Bundle::route_memory`, ruling 16
+    /// of user-sql-read).
+    #[must_use]
+    pub fn route_memory(&self) -> BTreeMap<PackageName, usize> {
+        self.packages
+            .iter()
+            .filter(|package| package.rust().is_none())
+            .filter_map(|package| {
+                let mb = usize::try_from(package.manifest.route_memory_mb?).unwrap_or(usize::MAX);
+                Some((package.name.clone(), mb.saturating_mul(1024 * 1024)))
+            })
+            .collect()
     }
 
     /// Sets the stored grants of the operator JS packages named in `stored`: each becomes `Grants::effective(stored,

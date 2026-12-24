@@ -132,6 +132,38 @@ impl RoutePattern {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// True when the last segment is `*name`.
+    #[must_use]
+    pub fn has_rest(&self) -> bool {
+        matches!(self.segments.last(), Some(Segment::Rest(_)))
+    }
+
+    /// The text of the first segment when it is a literal; `None` for the root, a `:name` or a `*name` first segment.
+    #[must_use]
+    pub fn first_segment(&self) -> Option<&str> {
+        match self.segments.first() {
+            Some(Segment::Literal(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// True when each literal segment of the pattern is, byte for byte, the segment at its place in `path` (the raw
+    /// request path, with its percent forms, split as `RouteTable::find` splits it). A page frame match needs it: the
+    /// client router compares raw paths, so `/p/%66orms/x` is another screen than `/p/forms/x` (ruling C12).
+    #[must_use]
+    pub fn literals_match_raw(&self, path: &str) -> bool {
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let mut raw = path.split('/').filter(|_| !path.is_empty());
+        self.segments.iter().all(|segment| {
+            let part = raw.next();
+            match segment {
+                Segment::Literal(text) => part == Some(text.as_str()),
+                Segment::Param(_) | Segment::Rest(_) => true,
+            }
+        })
+    }
 }
 
 /// A parameter name that no earlier segment has; `names` gets it.
@@ -236,15 +268,19 @@ impl RouteTable {
     /// shape (the same literals in the same places, a parameter in the same places, whatever the names); the table
     /// does not change.
     pub fn insert(&mut self, entry: RouteEntry) -> Result<(), String> {
-        let conflict = |held: &RouteEntry, entry: &RouteEntry| {
-            format!(
-                "route_conflict: {} {} and {} {}",
-                held.method.as_str(),
-                held.pattern.text(),
-                entry.method.as_str(),
-                entry.pattern.text()
-            )
-        };
+        let method = entry.method;
+        let text = entry.pattern.text().to_string();
+        self.insert_or_held(entry)
+            .map_err(|held| format!("route_conflict: {} {} and {} {text}", held.method.as_str(), held.pattern.text(), method.as_str()))
+    }
+
+    /// Adds `entry`, as `insert`.
+    ///
+    /// # Errors
+    ///
+    /// A copy of the entry that holds the place of `entry` (the same method and the same shape); the table does not
+    /// change.
+    pub(crate) fn insert_or_held(&mut self, entry: RouteEntry) -> Result<(), RouteEntry> {
         let mut node = self.tries.entry(entry.method).or_default();
         let (walk, ends_in_rest) = match entry.pattern.segments.split_last() {
             Some((Segment::Rest(_), init)) => (init, true),
@@ -258,7 +294,7 @@ impl RouteTable {
         }
         let slot = if ends_in_rest { &mut node.rest } else { &mut node.leaf };
         if let Some(held) = slot {
-            return Err(conflict(held, &entry));
+            return Err(held.clone());
         }
         *slot = Some(entry);
         Ok(())

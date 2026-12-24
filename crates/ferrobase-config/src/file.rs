@@ -121,7 +121,7 @@ pub struct FileRule {
     pub private: bool,
 }
 
-/// Reads `path` with the checks of the configuration file and `rule`. Messages say "the <what> <path> ...".
+/// Reads `path` with the checks of the configuration file and `rule`. Messages say "`the <what> <path> ...`".
 ///
 /// # Errors
 /// `ConfigError` with the path as given and the rule.

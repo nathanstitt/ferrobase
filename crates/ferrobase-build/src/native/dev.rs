@@ -507,7 +507,14 @@ impl Core {
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         let entry = match plain {
-            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client, options.watch.package_imports())?,
+            None => NativeEntry::of(
+                &app,
+                &scan,
+                NativeMode::Dev { fast_refresh },
+                &client,
+                &options.watch.build_identity(),
+                options.watch.package_imports(),
+            )?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
@@ -769,6 +776,7 @@ impl Core {
                 &scan,
                 NativeMode::Dev { fast_refresh: self.refresh_code },
                 &client,
+                &self.watch.build_identity(),
                 self.watch.package_imports(),
             )?)
         };

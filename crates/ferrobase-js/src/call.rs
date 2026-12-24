@@ -63,6 +63,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The function of `pages.frameAncestors`.
+    FrameAncestors {
+        /// The index of the registration.
+        index: usize,
+    },
     /// A function entry of a registry.
     Registry {
         /// The index of the registration.
@@ -99,6 +104,7 @@ impl CallTarget {
             CallTarget::Route { index } => ("route", index),
             CallTarget::Rpc { index } => ("rpc", index),
             CallTarget::ChannelRule { index } => ("channelRule", index),
+            CallTarget::FrameAncestors { index } => ("frameAncestors", index),
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
             CallTarget::Seed { index } => ("seed", index),
@@ -142,6 +148,11 @@ pub struct CallStart {
     /// The turn limit of this call, when it is not the one of the thread (`RuntimeKind::Shared::turn_limit`): the seed
     /// call of a pool with `PoolSettings::seed_turn_limit` (plan 4d, ruling 46). `None` keeps the one of the thread.
     pub turn_limit: Option<std::time::Duration>,
+    /// The memory limit of the runtime of this call on a shared thread, when it is not the one of the thread
+    /// (`RuntimeKind::Shared::call_memory_bytes`): a route call or an `rpc.define` call of a package with
+    /// `routeMemoryMb` (ruling 16 of user-sql-read). It is also the limit of the bytes that Rust holds for the call. The
+    /// pool gave the call its places for it. `None` keeps the one of the thread; a write runtime does not read it.
+    pub memory_bytes: Option<usize>,
 }
 
 impl std::fmt::Debug for CallStart {
@@ -155,8 +166,16 @@ impl std::fmt::Debug for CallStart {
             .field("deadline", &self.deadline)
             .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
+            .field("memory_bytes", &self.memory_bytes)
             .finish_non_exhaustive()
     }
+}
+
+/// The places of a shared thread that a call runtime of `memory` bytes takes, where one place holds `call_memory`
+/// bytes: `ceil(memory / call_memory)`, at least 1 (ruling 16 of user-sql-read). A thread of `places` places never runs
+/// calls whose places add up to more, so the memory of its calls stays within the memory of the thread.
+pub(crate) fn places_of(memory: usize, call_memory: usize) -> usize {
+    memory.div_ceil(call_memory.max(1)).max(1)
 }
 
 /// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
@@ -295,6 +314,7 @@ pub(crate) struct Begun {
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,
+    pub(crate) memory_bytes: Option<usize>,
 }
 
 impl std::fmt::Debug for Begun {

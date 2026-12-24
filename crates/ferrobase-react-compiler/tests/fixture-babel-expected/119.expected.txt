@@ -42,7 +42,7 @@ export default function Layout() {
   const pathname = usePathname();
   const userId = useShownUser();
   const signingOut = useSyncExternalStore(auth.subscribe, isSigningOut);
-  if (OPEN_PATHS.has(pathname)) {
+  if (OPEN_PATHS.has(pathname) || pathname.startsWith("/p/forms/")) {
     let t0;
     if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
       t0 = <Slot />;

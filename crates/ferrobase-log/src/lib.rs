@@ -7,7 +7,7 @@
 //!
 //! In a shard (plan 9-1, ruling 16 as the controller changed it in Task 4a), the process has one subscriber with a
 //! routing layer ([`route`]): each app has its own delivery and its own `org` span ([`OrgDispatch`]), and the helpers of
-//! [`spawn`] (the crate `ferrobase-spawn`, exported here again) keep the current span in each task and thread that our
+//! [`spawn`](mod@spawn) (the crate `ferrobase-spawn`, exported here again) keep the current span in each task and thread that our
 //! code starts.
 
 pub mod database;

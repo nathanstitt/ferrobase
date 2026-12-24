@@ -13,6 +13,9 @@
         "./auth/events": {
             "types": "./src/auth/events.ts"
         },
+        "./build-identity": {
+            "types": "./src/build-identity.ts"
+        },
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./manifest": "./src/manifest.ts",

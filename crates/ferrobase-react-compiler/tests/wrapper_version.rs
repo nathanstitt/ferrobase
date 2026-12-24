@@ -40,6 +40,8 @@ const RECORDED: &[(u32, &str)] = &[
     (14, "910e0c3dacb0121aaab0228c7b46724968fdd3aeaf78fda84526ae77195cfd71"),
     // 15: `Cargo.toml`: the test directories come from `ferrobase-testlog` (mode 0700); `src/` is the same.
     (15, "cc416bccfbaf2608a01c0def8e785e002064293e06d18d1bc3fad67d77ff5b98"),
+    // 16: a doc comment (rustdoc warnings); the code is the same.
+    (16, "8722ae924f17d44059be94cd942bc0ecf52ba8b16accef4ec9bc5b5bdf6551f0"),
 ];
 
 fn crate_dir() -> PathBuf {

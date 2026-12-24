@@ -423,23 +423,27 @@ impl Instance {
         };
         // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is
         // the one of the live generation (fact C30).
-        let route_service = routes_http::RouteService::new(
-            Box::new({
-                let live = Arc::downgrade(&live);
-                move || live.upgrade().map(|live| live.current().pool.clone())
-            }),
-            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-            route_settings,
-            mail.settings().public_origin(),
-            Arc::new(ferrobase_data::SystemClock),
-        )
-        .with_plain_http(plain_http.clone())
-        .with_rust(rust_source.clone());
+        let route_service = Arc::new(
+            routes_http::RouteService::new(
+                Box::new({
+                    let live = Arc::downgrade(&live);
+                    move || live.upgrade().map(|live| live.current().pool.clone())
+                }),
+                Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+                route_settings,
+                mail.settings().public_origin(),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_plain_http(plain_http.clone())
+            .with_rust(rust_source.clone()),
+        );
         // The claimed paths of the Rust packages follow the pool of the live generation (plan dav-1c, ruling 8): a reload
         // or an operation that changes the pool generation changes the claims at the next request.
         let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone())
             .with_claims(live.weak_pool_source());
-        let routes = routes_http::router(Arc::new(route_service));
+        // The frame functions of the pages run on the pool of the same service, with its caller and limits.
+        let pages = crate::page_frames::WebPages::new(site, Some(route_service.clone()));
+        let routes = routes_http::router(route_service);
         // The files service is one value of the start: no generation replaces it, and the pool of an operation gets it in
         // its step 4 (`backend::attach_services`).
         let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
@@ -502,7 +506,7 @@ impl Instance {
         // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
         let port80_rule = plain_http.clone();
         let sync = http::SyncSocket { hub: hub.clone(), caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)) };
-        let router = http::app_router(sync, plain_http, api(auth_http), routes, site, ota, top_level);
+        let router = http::app_router(sync, plain_http, api(auth_http), routes, pages, ota, top_level);
         // Each request of a supervised instance runs in the `org` span of its org (ruling 16).
         let router = match &org_log {
             Some(_) => router.layer(axum::middleware::from_fn_with_state(span.clone(), in_org_span)),

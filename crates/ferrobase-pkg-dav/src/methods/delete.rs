@@ -11,7 +11,7 @@
 //! A stale row is read and checked again one time, with the hook, then 409 (the rule of a PUT with no `If-Match`).
 //!
 //! A COPY or a MOVE with `Overwrite: T` onto a row that exists removes that row with the same checks and the same writes
-//! ([`removal`]), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
+//! (`removal`), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};

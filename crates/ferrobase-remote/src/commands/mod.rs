@@ -104,7 +104,7 @@ impl Run<'_> {
         Client::new(ClientOptions { origin, credential, verbose: self.verbose(), pause: None })
     }
 
-    /// The first `count` lines of stdin (at most [`MAX_STDIN`] bytes), with no line end. The client never asks a question:
+    /// The first `count` lines of stdin (at most `MAX_STDIN` bytes), with no line end. The client never asks a question:
     /// a missing line is a usage error.
     ///
     /// # Errors

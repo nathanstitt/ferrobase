@@ -357,7 +357,7 @@ pub struct CommitMark {
     pub user: UserId,
 }
 
-/// A failure point of [`Options::request_fault`]: the writer's connection and the request; an error replaces the
+/// A failure point of `Options::request_fault`: the writer's connection and the request; an error replaces the
 /// result of the request.
 pub type RequestFault = Box<dyn Fn(&Connection, &TxRequest) -> Option<WriteError> + Send + Sync>;
 
@@ -390,7 +390,7 @@ pub fn timer_is_held(timer: &dyn HookTimer) -> bool {
     timer.held()
 }
 
-/// [`HookTimer::held`] of `timer`: always false in a build without the feature `test-support`, so that a release build
+/// `HookTimer::held` of `timer`: always false in a build without the feature `test-support`, so that a release build
 /// has no branch of a held clock.
 #[cfg(not(any(test, feature = "test-support")))]
 #[must_use]
@@ -1779,8 +1779,8 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
     }
 }
 
-/// A UNIQUE failure. SQLite's text is "UNIQUE constraint failed: <table>.<column>, ..." or, for some indexes,
-/// "UNIQUE constraint failed: index '<name>'": the name is resolved to its fields by the schema (`index_name`). A
+/// A UNIQUE failure. SQLite's text is `UNIQUE constraint failed: <table>.<column>, ...` or, for some indexes,
+/// `UNIQUE constraint failed: index '<name>'`: the name is resolved to its fields by the schema (`index_name`). A
 /// failure on `id` alone is the `id` of the write's row (the primary key, as SQLite can report it for a text key):
 /// `Conflict` names that id, which the caller sent. Any other index is `Taken`, which names the fields and no row. When
 /// the fields cannot be found (no text, another form, an index name that the schema does not have), that is a
@@ -2228,6 +2228,9 @@ pub(crate) struct Writing<'a, 'f> {
     /// The cause of a seated system write (`Database::system_write_seated`): the kind of its inserts of `users`, and its
     /// actor. `None` for each other write.
     pub(crate) seat_cause: Option<crate::seat::SeatCause>,
+    /// The active ends of the progress handler of `conn` (`crate::progress`): one for each request of server code that
+    /// the writer serves now, and one for a raw statement. Shared, so that a request holds its end while it runs.
+    pub(crate) ends: std::rc::Rc<crate::progress::Ends>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2289,6 +2292,7 @@ impl<'t> Tools<'t> {
             next_job: self.next_job,
             seat: crate::seat::SeatSlot::Absent,
             seat_cause: None,
+            ends: std::rc::Rc::default(),
         }
     }
 }
@@ -2638,6 +2642,9 @@ pub(crate) fn call_hook(
             let thrown = error.thrown();
             let error = write_error(error, deadline.limits(), &collection);
             match (&error, thrown) {
+                // A fatal `hook_timeout` of a nested request was logged where it was found (one event for one stop);
+                // the call fails with it below.
+                (WriteError::HookTimeout { .. }, _) if matches!(w.batch.fatal, Some(WriteError::HookTimeout { .. })) => {}
                 (WriteError::HookTimeout { limit }, _) => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
                 }
@@ -3328,6 +3335,10 @@ type AlsoJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteErr
 ///
 /// The seat check (`crate::seat`) runs in `apply` for each op of `users` that grants a seat, on `seat` and with `cause`.
 /// It sees only the ops: an auth path must write `users` as an op, never with SQL in `first` or `also`.
+///
+/// `caller` is the signed-in user who caused the write (an admin route), else `None`. It goes in the origin, so the audit
+/// rows and a seat check with no cause name that user. It does not change the authority: the ops still run with full
+/// authority and no rule.
 fn system_batch(
     conn: &mut Connection,
     schema: &Schema,
@@ -3335,7 +3346,7 @@ fn system_batch(
     tools: Tools<'_>,
     (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
     (seat, cause): (crate::seat::SeatSlot, Option<crate::seat::SeatCause>),
-    (quiet_unchanged, kind): (bool, ActorKind),
+    (quiet_unchanged, kind, caller): (bool, ActorKind, Option<User>),
 ) -> Result<(u64, bool), WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -3345,7 +3356,7 @@ fn system_batch(
     if let Some(first) = first {
         first(&tx)?;
     }
-    let origin = Origin { kind, ..plain_origin(None) };
+    let origin = Origin { kind, ..plain_origin(caller.as_ref()) };
     let place = Place { origin: &origin, outer: None, chain: &[], guards_in_tx: false, records: false };
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     w.seat = seat;
@@ -3768,6 +3779,9 @@ pub(crate) enum WriterCommand {
         quiet_unchanged: bool,
         /// The actor kind of the audit rows of the write: `cli` for an op of the control socket, else `system`.
         kind: ActorKind,
+        /// The signed-in user who caused the write (an admin route, `Database::system_write_checked_by`); `None` for
+        /// each other system write.
+        caller: Option<User>,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
@@ -3782,6 +3796,9 @@ pub(crate) enum WriterCommand {
     Offboard {
         /// The actor of the audit rows of the write (`Database::offboard_write_as`).
         actor: AuditActor,
+        /// The signed-in user who caused the delete (R44, `Database::offboard_write_by`): the caller of the origin of the
+        /// published commit. `None` for each other delete.
+        caller: Option<User>,
         first: PartiesJob,
         plan: OffboardPlan,
         ops: Vec<Op>,
@@ -5454,7 +5471,9 @@ fn writer_loop(
                 last_optimize = clock.now_ms();
                 let _ = reply.send(optimize(&conn, &scope, &stats).map_err(WriterError::Storage));
             }
-            WriterCommand::System { in_scope, quiet_unchanged, kind, first, ops, also, seat, cause, span, reply } => {
+            WriterCommand::System { in_scope, quiet_unchanged, kind, caller, first, ops, also, seat, cause, span, reply } => {
+                // The origin of the commit event: its `after` hooks see the caller as their `user`.
+                let commit_origin = plain_origin(caller.as_ref());
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -5474,7 +5493,8 @@ fn writer_loop(
                 let ran = {
                     let _scope = in_scope.then(|| scope.enter());
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), (seat, cause), (quiet_unchanged, kind))
+                        let actor = (quiet_unchanged, kind, caller);
+                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), (seat, cause), actor)
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -5487,7 +5507,7 @@ fn writer_loop(
                 let answer = match ran {
                     Ok(Ok((seq, committed))) => {
                         if committed {
-                            let commit_of = (&plain_origin(None), HookAuthority::Full);
+                            let commit_of = (&commit_origin, HookAuthority::Full);
                             publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                             published = seq;
                             wal.after_commit();
@@ -5512,7 +5532,7 @@ fn writer_loop(
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
                 let _ = reply.send(answer);
             }
-            WriterCommand::Offboard { actor, first, plan, ops, also, span, reply } => {
+            WriterCommand::Offboard { actor, caller, first, plan, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -5546,9 +5566,12 @@ fn writer_loop(
                 }
                 let answer = match ran {
                     Ok(Ok(OffboardEnd::Committed(seq))) => {
-                        // No `after` hook runs for the commit: its origin has no generation (ruling F9). The delete
-                        // writes in the auth scope and through the offboard steps, with no rule of a user.
-                        let commit_of = (&plain_origin(None), HookAuthority::Full);
+                        // The delete ran no `beforeCommit` hook. Its `after` hooks run after the commit (ruling F9, as
+                        // corrected): the listener uses the current generation. The delete writes in the auth scope and
+                        // through the offboard steps, with no rule of a user. The caller of R44 (`offboard_write_by`)
+                        // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
+                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
+                        let commit_of = (&plain_origin(caller.as_ref()), HookAuthority::Full);
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                         published = seq;
                         wal.after_commit();
@@ -6991,7 +7014,7 @@ impl Database {
 
     /// Attaches the code source of the seat check (`crate::seat`), or replaces the one before: `finish_backend` attaches
     /// the pool, and `serve` replaces it with the hub's server code. Each later write that has no session of its own
-    /// and has an insert or update of `users` asks the source for a seat session ([`ServerCode::seat_session`]). The
+    /// and has an insert or update of `users` asks the source for a seat session (`ServerCode::seat_session`). The
     /// source must not hold the database strongly (the server code holds it): give it a `Weak`.
     pub fn attach_seat_code(&self, source: crate::seat::SeatCodeSource) {
         *self.seat_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
@@ -7744,7 +7767,7 @@ impl Database {
 
     /// One read statement as `user`, for code of the package of `scope`, in one read (one reader, one `BEGIN`): the
     /// assembly of `pieces` with `values` (`user_read::assemble`), its prepare under the read layer
-    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most [`MAX_SQL_RESULT_BYTES`]). The progress
+    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most `MAX_SQL_RESULT_BYTES`). The progress
     /// handler stops it at the limit of `db.transaction`.
     ///
     /// # Errors
@@ -7902,7 +7925,7 @@ impl Database {
         let read = self
             .with_reader_parts(false, |conn, stopped, triggers| {
                 let scope = scope.as_ref().map(|scope| (scope, triggers));
-                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers, scope)
+                Ok(prepare_raw(conn, text, params, end, &self.timer, (Some(stopped), None), auth_triggers, scope)
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
@@ -8079,7 +8102,26 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job((true, false, kind), Some(Box::new(first)), ops, also)
+        self.system_write_checked_by(kind, None, first, ops, also)
+    }
+
+    /// [`Database::system_write_checked_as`] that a signed-in user caused (`by`: a manager or a superuser on an admin
+    /// route). The commit's origin has `by` as its caller: an `after` hook sees it as its `user`, the audit rows record
+    /// the kind `user` with its id (in place of `kind`), and the seat check of a write with no cause names it. The
+    /// authority stays full. `None` is [`Database::system_write_checked_as`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write_checked`].
+    pub fn system_write_checked_by<T: Send + 'static>(
+        &self,
+        kind: ActorKind,
+        by: Option<User>,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send + 'static,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_cause((true, false, kind, by), (Some(Box::new(first)), None), ops, also)
     }
 
     /// A user delete with its offboard (plan offboard, D2, D3 and rulings F1, C2, C3, C5), in one transaction:
@@ -8090,7 +8132,8 @@ impl Database {
     ///    package-name order. Core checks the counts that each step gives back.
     /// 3. In the auth scope again: the ops (full authority, no session), then `also` with the report.
     ///
-    /// The commit runs no `beforeCommit` hook and no `after` hook. A dry run (`OffboardParties::dry_run`) runs all of it
+    /// The commit runs no `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in
+    /// caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete. A dry run (`OffboardParties::dry_run`) runs all of it
     /// and then rolls back: nothing commits and nothing is published. Returns the commit's number (`None` for a dry run)
     /// and the value of `also`.
     ///
@@ -8130,6 +8173,26 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(Option<u64>, T), WriteError> {
+        self.offboard_write_by(actor, None, first, plan, ops, also)
+    }
+
+    /// [`Database::offboard_write_as`] that a signed-in user caused (`by`: a manager or a superuser on R44, plan
+    /// small-fixes-6, Task 3). The published commit has `by` as the caller of its origin, so an `after` hook sees it as
+    /// its `user`. `actor` alone gives the actor of the audit rows. The authority stays full. `None` is
+    /// [`Database::offboard_write_as`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::offboard_write_as`].
+    pub fn offboard_write_by<T: Send + 'static>(
+        &self,
+        actor: AuditActor,
+        by: Option<User>,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
         self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (value_tx, value_rx) = mpsc::channel();
         let also: ReportJob = Box::new(move |tx, report| {
@@ -8139,7 +8202,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         let span = crate::TraceContext::capture();
-        let command = WriterCommand::Offboard { actor, first: Box::new(first), plan, ops, also, span, reply };
+        let command = WriterCommand::Offboard { actor, caller: by, first: Box::new(first), plan, ops, also, span, reply };
         self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the offboard write gave no value".into()))?;
@@ -8150,7 +8213,8 @@ impl Database {
     /// the write that grants a seat runs the seat hooks with the kind `cause.kind`, and each op with the actor
     /// `cause.actor`. An update gets its kind from the change. The other system writes run the same check with the kind
     /// `create` and the actor `system`. A write with no check passes `|_| Ok(())` as `first`. Its audit rows record the
-    /// actor kind `cli` when `cause.actor` is the command line, else `system` (a system write has no user).
+    /// actor kind `cli` when `cause.actor` is the command line, else `system` (this write has no user; see
+    /// [`Database::system_write_seated_by`] for a write that a signed-in user caused).
     ///
     /// # Errors
     ///
@@ -8163,30 +8227,49 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
+        self.system_write_seated_by(cause, None, first, ops, also)
+    }
+
+    /// [`Database::system_write_seated`] that a signed-in user caused (`by`), as
+    /// [`Database::system_write_checked_by`]: the commit's origin has `by` as its caller, and its audit rows record the
+    /// kind `user` with its id. `None` is [`Database::system_write_seated`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write_seated`].
+    pub fn system_write_seated_by<T: Send + 'static>(
+        &self,
+        cause: crate::seat::SeatCause,
+        by: Option<User>,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send + 'static,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
         let kind = match cause.actor {
             crate::seat::SeatActor::Cli => ActorKind::Cli,
             crate::seat::SeatActor::User(_) | crate::seat::SeatActor::Package(_) | crate::seat::SeatActor::System => ActorKind::System,
         };
-        self.system_write_cause((true, false, kind), (Some(Box::new(first)), Some(cause)), ops, also)
+        self.system_write_cause((true, false, kind, by), (Some(Box::new(first)), Some(cause)), ops, also)
     }
 
     /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put; `kind` is the actor kind of
     /// its audit rows (`WriterCommand::System`).
     fn system_write_job<T: Send + 'static>(
         &self,
-        flags: (bool, bool, ActorKind),
+        (in_scope, quiet_unchanged, kind): (bool, bool, ActorKind),
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_cause(flags, (first, None), ops, also)
+        self.system_write_cause((in_scope, quiet_unchanged, kind, None), (first, None), ops, also)
     }
 
-    /// [`Database::system_write_job`] with the cause of the seat check. The seat session is taken here, on the caller's
-    /// thread, before the writer holds the transaction, and only when an op is an insert or update of `users`.
+    /// [`Database::system_write_job`] with the caller of the write and the cause of the seat check. The seat session is
+    /// taken here, on the caller's thread, before the writer holds the transaction, and only when an op is an insert or
+    /// update of `users`.
     fn system_write_cause<T: Send + 'static>(
         &self,
-        (in_scope, quiet_unchanged, kind): (bool, bool, ActorKind),
+        (in_scope, quiet_unchanged, kind, caller): (bool, bool, ActorKind, Option<User>),
         (first, cause): (Option<AlsoJob>, Option<crate::seat::SeatCause>),
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
@@ -8202,7 +8285,7 @@ impl Database {
         let (reply, answer) = mpsc::channel();
         let span = crate::TraceContext::capture();
         self.writer
-            .send(WriterCommand::System { in_scope, quiet_unchanged, kind, first, ops, also, seat, cause, span, reply })
+            .send(WriterCommand::System { in_scope, quiet_unchanged, kind, caller, first, ops, also, seat, cause, span, reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;
@@ -8451,7 +8534,7 @@ impl Database {
     /// blocking task takes one reader for the life of the read and serves the requests of the handle in order, in one
     /// snapshot (`BEGIN DEFERRED`: the snapshot starts at the first statement). The read is in the registry of the reads
     /// that run for its whole life: a stop round of the WAL ceiling ends it, running or idle (`server_busy`), and so does
-    /// `shutdown`. It ends at [`UserRead::end`], at the drop of the handle, and at the end of `options.hold`
+    /// `shutdown`. It ends at `UserRead::end`, at the drop of the handle, and at the end of `options.hold`
     /// (`read_expired`); then it rolls back and gives its reader back to the pool.
     ///
     /// Call it inside a Tokio runtime: the task is a blocking task of it.
