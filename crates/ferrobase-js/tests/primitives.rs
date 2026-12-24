@@ -2019,16 +2019,90 @@ fn an_inherited_fields_option_is_not_an_option() {
     let server = server(&format!(
         "jobs.define('inherited', async () => {{
     Object.prototype.fields = ['title']
+    Object.prototype.maxBytes = 'not a number'
     try {{
         const found = await db.find('notes/notes', {{}})
         const got = await db.get('notes/notes', '{n1}', {{}})
         return ['owner' in found[0], 'owner' in got]
     }} finally {{
         delete Object.prototype.fields
+        delete Object.prototype.maxBytes
     }}
+}})
+jobs.define('accessor', async () => {{
+    const getter = (key, value) => Object.defineProperty({{}}, key, {{ get() {{ return value }}, enumerable: true }})
+    const tries = [
+        () => db.find('notes/notes', getter('fields', ['title'])),
+        () => db.get('notes/notes', '{n1}', getter('fields', ['title'])),
+        () => db.find('notes/notes', getter('maxBytes', 10)),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
 }})
 "
     ));
     server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
     assert_eq!(server.run("inherited", "null").map(|text| json(&text)), Ok(serde_json::json!([true, true])));
+    assert_eq!(
+        server.run("accessor", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields must be a data property",
+            "db.get: fields must be a data property",
+            "db.find: maxBytes must be a data property",
+        ]))
+    );
+}
+
+/// g123 fix round 1: an entry of `fields` (also of the `fields` of an expand item) that is not a string is a `TypeError`
+/// that names the entry by its index and its kind; an expand item with a symbol key or an accessor is a `TypeError`.
+#[test]
+fn a_bad_entry_of_fields_is_a_type_error_that_names_it() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('entries', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: [undefined] }}),
+        () => db.find('notes/notes', {{ fields: [null] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 1] }}),
+        () => db.find('notes/notes', {{ fields: [() => 1] }}),
+        () => db.find('notes/notes', {{ fields: [Symbol('s')] }}),
+        () => db.find('notes/notes', {{ fields: [1n] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [undefined] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['title', null] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a', undefined] }}] }}),
+        () => db.find('notes/notes', {{ expand: ['y', {{ path: 'x', fields: [null] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [], [Symbol('s')]: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ get path() {{ return 'x' }}, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', get fields() {{ return [] }} }}] }}),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(
+        server.run("entries", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields[0] is undefined, not a field name",
+            "db.find: fields[0] is null, not a field name",
+            "db.find: fields[1] is a number, not a field name",
+            "db.find: fields[0] is a function, not a field name",
+            "db.find: fields[0] is a symbol, not a field name",
+            "db.find: fields[0] is a bigint, not a field name",
+            "db.get: fields[0] is undefined, not a field name",
+            "db.get: fields[1] is null, not a field name",
+            "db.find: expand[0].fields[1] is undefined, not a field name",
+            "db.find: expand[1].fields[0] is null, not a field name",
+            "db.find: expand[0] has a symbol key: an expand item is a path or an object { path, fields }",
+            "db.find: expand[0].path must be a data property",
+            "db.find: expand[0].fields must be a data property",
+        ]))
+    );
 }

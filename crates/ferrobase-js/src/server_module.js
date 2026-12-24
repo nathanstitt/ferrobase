@@ -1840,38 +1840,71 @@ function listOption(name, options, key, nullAllowed) {
     return plainValue(list, key)
 }
 
-/** True when each item of `list` is a string. */
-function allStrings(list) {
-    for (let i = 0; i < list.length; i++) if (typeof list[i] !== 'string') return false
-    return true
+/**
+ * The value of the own property `key` of `object`, which must be a data property (`label` names it in the error); a
+ * missing property gives `undefined`. A getter is never run: it would run app code while the request is half made.
+ */
+function ownData(name, object, key, label) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(object, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${label} must be a data property`)
+    return descriptor.value
+}
+
+/** The kind of a value that is not a field name, for an error message. The value itself is not shown. */
+function kindOf(value) {
+    if (value === undefined || value === null) return StringConstructor(value)
+    return `a ${typeof value}`
+}
+
+/**
+ * Checks the ORIGINAL list `list` of field names (before the copy, whose strict writer would give `invalid_row` for an
+ * entry that is not JSON): an array whose entries are all strings, as data properties. An error names the entry.
+ */
+function checkFieldNames(name, list, label) {
+    if (!ArrayIsArray(list)) throw typeError(name, `${label} must be an array of field names`)
+    for (let i = 0; i < list.length; i++) {
+        const entry = ownData(name, list, StringConstructor(i), `${label}[${i}]`)
+        if (typeof entry !== 'string') throw typeError(name, `${label}[${i}] is ${kindOf(entry)}, not a field name`)
+    }
 }
 
 /** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
 function fieldsOption(name, options) {
-    const fields = listOption(name, options, 'fields', true)
-    if (fields !== null && !allStrings(fields)) throw typeError(name, 'fields must be an array of field names')
-    return fields
+    const fields = ownOption(name, options, 'fields')
+    if (fields === undefined || fields === null) return null
+    checkFieldNames(name, fields, 'fields')
+    return plainValue(fields, 'fields')
 }
 
 /**
- * The `expand` option of `db.find`: each item is a path, or a plain object whose own keys are exactly `path` (a string)
- * and `fields` (an array of field names), for the fields of the last node of the path. Null when it is not given.
+ * Checks one ORIGINAL item of `expand`: a path, or a plain object whose own keys are exactly `path` (a string) and
+ * `fields` (an array of field names), both data properties, for the fields of the last node of the path. A symbol key is
+ * refused here, since the copy would drop it.
  */
-function expandOption(name, options) {
-    const expand = listOption(name, options, 'expand', true)
-    if (expand === null) return null
-    const why = 'each expand item must be a path or an object { path, fields } with an array of field names'
-    for (let i = 0; i < expand.length; i++) {
-        const item = expand[i]
-        if (typeof item === 'string') continue
-        if (!isPlainObject(item)) throw typeError(name, why)
-        // The copy of `listOption` has only the string keys of the item, as data properties.
-        const keys = ReflectOwnKeys(item)
-        const own = (key) => ReflectGetOwnPropertyDescriptor(item, key) !== undefined
-        if (keys.length !== 2 || !own('path') || !own('fields')) throw typeError(name, why)
-        if (typeof item.path !== 'string' || !ArrayIsArray(item.fields) || !allStrings(item.fields)) throw typeError(name, why)
+function checkExpandItem(name, item, label) {
+    if (typeof item === 'string') return
+    const why = 'an expand item is a path or an object { path, fields }'
+    if (!isPlainObject(item)) throw typeError(name, `${label} is ${kindOf(item)}: ${why}`)
+    const keys = ReflectOwnKeys(item)
+    for (let k = 0; k < keys.length; k++) {
+        if (typeof keys[k] !== 'string') throw typeError(name, `${label} has a symbol key: ${why}`)
+        if (keys[k] !== 'path' && keys[k] !== 'fields') throw typeError(name, `${label} has the key ${StringSlice(keys[k], 0, 64)}: ${why}`)
     }
-    return expand
+    const path = ownData(name, item, 'path', `${label}.path`)
+    if (typeof path !== 'string') throw typeError(name, `${label}.path must be a string`)
+    const fields = ownData(name, item, 'fields', `${label}.fields`)
+    if (fields === undefined) throw typeError(name, `${label} has no fields: ${why}`)
+    checkFieldNames(name, fields, `${label}.fields`)
+}
+
+/** The `expand` option of `db.find`: a list of paths and `{ path, fields }` objects, or null when it is not given. */
+function expandOption(name, options) {
+    const expand = ownOption(name, options, 'expand')
+    if (expand === undefined || expand === null) return null
+    if (!ArrayIsArray(expand)) throw typeError(name, 'expand must be an array')
+    for (let i = 0; i < expand.length; i++) checkExpandItem(name, ownData(name, expand, StringConstructor(i), `expand[${i}]`), `expand[${i}]`)
+    return plainValue(expand, 'expand')
 }
 
 function findOptions(name, collection, options) {
