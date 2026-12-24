@@ -591,6 +591,11 @@ pub enum TxRequest {
         /// The number of the run in `_seed_runs`.
         run: i64,
     },
+    /// `tx.audit.event` (design `docs/specs/2026-12-22-audit-core-design.md`, section 12): the event joins the commit of
+    /// the explicit transaction, and its row is written with that commit, or not at all. The answer is [`TxReply::Done`];
+    /// a bad collection and more events than one commit holds get `audit_event`, and the transaction goes on. A hook and a
+    /// guard get `unavailable_here`.
+    AuditEvent(crate::audit::AuditEvent),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.

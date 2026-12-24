@@ -1239,10 +1239,11 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // (`tree_of_the_lock`): this test command takes no lock of the directory, and a repair deletes files that a server
     // or another command on the same directory can use. Its directory is a new one, or one that its test owns.
     let operator = crate::operation::record::operator_rows(&dir)?;
-    let loaded = App::load_in(&app, &dir, &auth_settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_settings);
+    let loaded = App::load_in(&app, &dir, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
     let limit = crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?;
     let system_now = system_now_ms.unwrap_or_else(|| {

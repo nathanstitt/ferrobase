@@ -5,7 +5,8 @@
 //! `demo/shared` is the model of fbtest `shared`: a member of the group (`_exists` on `group_members`) reads a row; its
 //! parent is `group_id` (into `user_groups`, which each user but a guest reads). `demo/chain` reads the same membership
 //! through a join step (`_through`). `demo/memo` (each user reads it) has no parent. Carol is in the group `g1`, bob is
-//! not, dave is a superuser.
+//! not, dave is a superuser. `demo/sealed` is read by no user (the read rule `{"_or": []}`). Ann has the role `admin`, the
+//! manager role of the sets with managers ([`managed`]), and is in no group.
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
 use crate::support;
@@ -13,8 +14,8 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    AuditEntry, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName, Row, RowId,
-    RowRule, RuleTree, Schema, SchemaError, User, Value, condition_from_str, test_id,
+    AuditEntry, AuditReaders, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName,
+    Row, RowId, RowRule, RuleTree, Schema, SchemaError, SessionKindValue, SessionValues, User, Value, condition_from_str, test_id,
 };
 
 /// The core: `users` (with `superuser`), `user_groups`, `group_members` and `audit` with its read rule.
@@ -22,7 +23,7 @@ const CORE: &str = r#"{"formatVersion":6,"collections":{
     "users":{"fields":{"name":{"type":"text","required":false},"superuser":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "user_groups":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
     "group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
-    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
+    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
 
 const MEMBER: &str =
     r#"{"_exists":{"_collection":"ferrobase/group_members","_on":{"group_id":{"_field":"group_id"},"user":{"_user":"id"}}}}"#;
@@ -36,11 +37,12 @@ fn demo() -> String {
         )
     };
     format!(
-        r#"{{"formatVersion":6,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{}}}}}"#,
+        r#"{{"formatVersion":6,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{},"sealed":{}}}}}"#,
         collection(MEMBER),
         collection(THROUGH),
         collection("{}"),
-        collection("{}")
+        collection("{}"),
+        collection(r#"{"_or":[]}"#)
     )
 }
 
@@ -49,7 +51,7 @@ fn name(address: &str) -> CollectionName {
 }
 
 fn entry(parent: Option<&str>) -> AuditEntry {
-    AuditEntry { fields: vec!["title".into()], parent: parent.map(str::to_string) }
+    AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: parent.map(str::to_string), readers: AuditReaders::Rule }
 }
 
 /// The set of the tests: `shared` and `chain` (parent `group_id`) and `memo` (no parent). `loose` is not registered.
@@ -99,6 +101,7 @@ pub(crate) fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
         insert("users", "carol", &[]),
         insert("users", "bob", &[]),
         insert("users", "dave", &[("superuser", Value::Bool(true))]),
+        insert("users", "ann", &[]),
         insert("user_groups", "g1", &[("name", text("one"))]),
         insert("group_members", "m1", &[("group_id", text(&test_id("g1"))), ("user", text(&test_id("carol")))]),
     ];
@@ -108,6 +111,7 @@ pub(crate) fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
         insert("demo/shared", "s1", &[("title", text("s")), group()]),
         insert("demo/chain", "c1", &[("title", text("c")), group()]),
         insert("demo/memo", "o1", &[("title", text("o")), group()]),
+        insert("demo/sealed", "x1", &[("title", text("x")), group()]),
     ];
     db.write_as(&Authority::Full, ops).unwrap();
     (db, dir)
@@ -178,7 +182,9 @@ fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only() {
         package: PackageName::parse("demo").unwrap(),
         collection: "loose".into(),
         fields: vec!["title".into()],
+        redact: Vec::new(),
         parent: None,
+        readers: AuditReaders::Rule,
     };
     assert!(db.install_audit(vec![loose], 1).unwrap());
     db.write_as(&Authority::Full, vec![insert("demo/loose", "l1", &[("title", text("l")), ("group_id", text(&test_id("g1")))])]).unwrap();
@@ -304,4 +310,176 @@ fn the_dependencies_of_the_rule_come_from_the_set_and_users() {
     let unknown: BTreeSet<CollectionName> = ["users"].into_iter().map(name).collect();
     assert_eq!(schema.audit_scope("demo/loose"), unknown, "not registered: only the superuser branch");
     assert_eq!(schema.audit_scope("not an address"), unknown);
+}
+
+/// The sets with managers (audit-read Task 1): `shared` (parent `group_id`) and `sealed` (no parent) with
+/// `readers: managers`, `chain` and `memo` with the default `rule`, and `managers` as the roles of a manager.
+fn managed(managers: &[&str]) -> AuditSet {
+    let with = |readers, parent: Option<&str>| AuditEntry { readers, ..entry(parent) };
+    AuditSet::new([
+        (name("demo/shared"), with(AuditReaders::Managers, Some("group_id"))),
+        (name("demo/sealed"), with(AuditReaders::Managers, None)),
+        (name("demo/chain"), entry(Some("group_id"))),
+        (name("demo/memo"), entry(None)),
+    ])
+    .with_managers(managers.iter().map(ToString::to_string).collect())
+}
+
+/// Ann: the role `admin`, in no group.
+fn ann() -> User {
+    ferrobase_data::test_user(test_id("ann"), "admin")
+}
+
+fn delete(collection: &str, id: &str) -> Op {
+    Op::Delete { collection: name(collection), id: RowId::from(test_id(id).as_str()) }
+}
+
+/// M1: a manager reads each row of a `managers` collection whose record the manager cannot read (ann is not in the
+/// group of `s1`; nobody reads `x1`), and still after the delete of the record, with a parent (`shared`) and with none
+/// (`sealed`).
+#[test]
+fn a_manager_reads_the_rows_of_a_managers_collection_also_after_the_delete() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(read(&db, &ann(), "demo/shared"), [test_id("s1")]);
+    assert_eq!(read(&db, &ann(), "demo/sealed"), [test_id("x1")]);
+    db.write_as(&Authority::Full, vec![delete("demo/shared", "s1"), delete("demo/sealed", "x1")]).unwrap();
+    let twice = |id: &str| vec![test_id(id), test_id(id)];
+    assert_eq!(read(&db, &ann(), "demo/shared"), twice("s1"));
+    assert_eq!(read(&db, &ann(), "demo/sealed"), twice("x1"), "no parent and no record: the manager branch alone");
+    assert_eq!(read(&db, &user("bob"), "demo/sealed"), Vec::<String>::new(), "no parent: a member reads none");
+}
+
+/// M2: a manager reads no row of a `rule` collection whose record the manager cannot read.
+#[test]
+fn a_manager_reads_nothing_of_a_rule_collection_that_the_manager_cannot_read() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(all(&db, "demo/chain"), [test_id("c1")], "the row exists");
+    assert_eq!(read(&db, &ann(), "demo/chain"), Vec::<String>::new());
+    assert_eq!(read(&db, &user("carol"), "demo/chain"), [test_id("c1")], "the twin: a member of the group reads it");
+}
+
+/// M3: a user who is not a manager reads a row of a `managers` collection by the record rule only; with no manager
+/// role in the set, an `admin` is no manager either.
+#[test]
+fn a_user_who_is_not_a_manager_reads_by_the_record_rule_only() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(read(&db, &user("bob"), "demo/shared"), Vec::<String>::new(), "bob is not in the group");
+    assert_eq!(read(&db, &user("carol"), "demo/shared"), [test_id("s1")], "carol is in the group");
+    assert_eq!(read(&db, &user("bob"), "demo/sealed"), Vec::<String>::new());
+    let owner = ferrobase_data::test_user(test_id("bob"), "owner");
+    assert_eq!(read(&db, &owner, "demo/sealed"), Vec::<String>::new(), "a role that is not a manager role");
+
+    let (db, _dir) = open(managed(&[]));
+    assert_eq!(read(&db, &ann(), "demo/shared"), Vec::<String>::new(), "no manager roles: no manager branch");
+    assert_eq!(read(&db, &ann(), "demo/sealed"), Vec::<String>::new());
+}
+
+/// M4: the manager branch binds the address and the roles (one JSON list, `json_each`); with no manager role there is
+/// no branch, and a collection with `rule` has none.
+#[test]
+fn the_manager_branch_binds_its_values_and_is_absent_with_no_roles() {
+    let schema = schema_with(managed(&["admin", "boss"]));
+    let rule = schema.collections[&name("audit")].rules.read.clone().unwrap();
+    let (sql, params) = rule.to_sql(&schema, &name("audit"), &ann());
+    assert!(!sql.contains("admin") && !sql.contains("boss"), "{sql}");
+    assert!(params.contains(&ferrobase_data::Scalar::Text(r#"["admin","boss"]"#.into())), "{params:?}");
+    assert_eq!(sql.matches("json_each(?)").count(), 3, "shared, sealed and the events with no collection: {sql}");
+    let schema = schema_with(managed(&[]));
+    let (sql, _) = rule.to_sql(&schema, &name("audit"), &ann());
+    assert!(!sql.contains("json_each"), "{sql}");
+}
+
+/// `who` with the role `role` in a session of `kind`.
+fn of_kind(who: &str, role: &str, kind: SessionKindValue) -> User {
+    User { id: test_id(who).into(), role: role.into(), session: SessionValues::of(kind, false) }
+}
+
+/// The label of an audit row: `<op>:<record>`, or `<op>:<kind>` for an event with no record.
+fn label(op: Option<&str>, record: Option<&str>, kind: Option<&str>) -> String {
+    format!("{}:{}", op.unwrap_or_default(), record.or(kind).unwrap_or_default())
+}
+
+fn text_of<'a>(row: &'a Row, key: &str) -> Option<&'a str> {
+    match row.get(key) {
+        Some(Value::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn row_labels<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<String> {
+    let mut labels: Vec<String> = rows.map(|row| label(text_of(row, "op"), text_of(row, "record"), text_of(row, "kind"))).collect();
+    labels.sort();
+    labels
+}
+
+fn sql_labels(rows: Vec<ferrobase_data::SqlRow>) -> Vec<String> {
+    let mut labels: Vec<String> = rows.iter().map(|row| label(row["op"].as_str(), row["record"].as_str(), row["kind"].as_str())).collect();
+    labels.sort();
+    labels
+}
+
+/// The audit rows that `user` reads by each read path of a user, which must agree: the query of a sync `sub`, the find of
+/// server code as the user (`ctx.db.find`), and the fragment and a read statement of `ctx.db.read`.
+fn every_path(db: &Database, user: &User) -> Vec<String> {
+    let audit = name("audit");
+    let by_sub = row_labels(db.query(user, &audit, None).unwrap().rows.iter());
+    let found = db.find_records(&Authority::User(user.clone()), &audit, None, &[], None).unwrap();
+    assert_eq!(row_labels(found.iter()), by_sub, "the find as {user:?}");
+    assert_eq!(sql_labels(db.fragment_rows_for_tests(user, &audit).unwrap()), by_sub, "the fragment as {user:?}");
+    let demo = PackageName::parse("demo").unwrap();
+    let scope =
+        ferrobase_data::SqlScope { package: demo.clone(), access: std::sync::Arc::new(ferrobase_data::PackageAccess::single(demo)) };
+    let pieces = [ferrobase_data::Piece::Text("SELECT * FROM ".into()), ferrobase_data::Piece::Table(audit)];
+    assert_eq!(sql_labels(db.read_once_for_tests(user, &scope, &pieces, &[]).unwrap()), by_sub, "a read statement as {user:?}");
+    by_sub
+}
+
+/// The database of [`managed`] with the manager role `admin`, and one event of `demo` with no collection.
+fn open_with_event() -> (Database, tempfile::TempDir) {
+    let (db, dir) = open(managed(&["admin"]));
+    let event =
+        ferrobase_data::AuditEvent::new(&PackageName::parse("demo").unwrap(), "demo.seen", None, None, serde_json::json!({})).unwrap();
+    db.write_events(ferrobase_data::Origin::new("events".into(), None), vec![event], None).unwrap();
+    (db, dir)
+}
+
+fn labels(items: &[&str]) -> Vec<String> {
+    let mut labels: Vec<String> = items
+        .iter()
+        .map(|item| item.split_once(':').map_or_else(|| (*item).to_string(), |(op, rest)| format!("{op}:{}", short(rest))))
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// The test id of a short record name; an event kind (with a dot) stays as it is.
+fn short(rest: &str) -> String {
+    if rest.contains('.') { rest.to_string() } else { test_id(rest) }
+}
+
+/// Final review I1: the manager branches of `_auditTarget` (each `managers` collection, and the events with no
+/// collection) read the session kind, on each read path of a user. Ann (a manager) reads the manager view in a sign-in
+/// session, in an impersonation session, and as server code (`db.as`, the kind `server`, as `db.as(user).auditLog`
+/// reads). An API token of ann reads only what the record rules give (`memo`, which each user reads), as `db.auditLog`
+/// refuses the token. Bob (not a manager) reads the same.
+#[test]
+fn an_api_token_of_a_manager_reads_no_row_by_the_manager_branches() {
+    let (db, _dir) = open_with_event();
+    let manager_view = labels(&["create:s1", "create:x1", "create:o1", "event:demo.seen"]);
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::User)), manager_view, "a sign-in session");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::Impersonation)), manager_view, "impersonation");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::Server)), manager_view, "server code as ann");
+    assert_eq!(every_path(&db, &of_kind("ann", "admin", SessionKindValue::ApiToken)), labels(&["create:o1"]), "an API token");
+    assert_eq!(every_path(&db, &of_kind("bob", "member", SessionKindValue::User)), labels(&["create:o1"]), "not a manager");
+}
+
+/// Final review I1 (the superuser branch, ruled into this PR): dave (a superuser, in no group) reads each row in a
+/// sign-in session and as server code; an API token of dave reads only what the record rules give.
+#[test]
+fn an_api_token_of_a_superuser_reads_no_row_by_the_superuser_branch() {
+    let (db, _dir) = open_with_event();
+    let all = labels(&["create:s1", "create:c1", "create:o1", "create:x1", "event:demo.seen"]);
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::User)), all, "a sign-in session");
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::Server)), all, "server code as dave");
+    assert_eq!(every_path(&db, &of_kind("dave", "member", SessionKindValue::ApiToken)), labels(&["create:o1"]), "an API token");
 }

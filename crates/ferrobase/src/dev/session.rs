@@ -1560,8 +1560,15 @@ impl DevSession {
         // holds the lock of the directory).
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
-        let mut loaded =
-            BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
+        let mut loaded = BackendInputs::load(
+            &app,
+            &crate::core_package::ManagerRoles::of(&auth_inputs.settings),
+            rust,
+            Arc::default(),
+            &operator,
+            Some(&data),
+        )
+        .await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
@@ -2709,7 +2716,7 @@ impl DevSession {
                 BackendInputs::load_reading(
                     &self.app,
                     &mut read,
-                    &self.auth.settings.manager_roles,
+                    &crate::core_package::ManagerRoles::of(&self.auth.settings),
                     rust,
                     config,
                     &operator,

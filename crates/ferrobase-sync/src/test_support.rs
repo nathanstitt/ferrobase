@@ -316,7 +316,7 @@ pub struct TestServer {
 
 /// The settings of a test server's database, kept for `TestServer::restart`.
 struct Reopen {
-    parts: Vec<Part>,
+    parts: Parts,
     /// The hub's limits at the start: a restart keeps them (an aggregate interval of 0, for example).
     limits: Limits,
     clock: Arc<dyn Clock>,
@@ -1222,7 +1222,7 @@ pub const PACKAGE: &str = "notes";
 /// collections `user_groups` and `group_members`, `app_passwords`, and `audit`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them. The private fields' rules and the group write rules keep the marker
 /// `$managerRoles` (no role equals it), so the test server has no manager roles and no group writer.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false},"demo_package":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false},"demo_package":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -1703,7 +1703,8 @@ async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) 
 ///
 /// When a schema is not valid.
 pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
-    let parts: Vec<Part> = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let packages = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let parts = Parts { packages, managers: Vec::new() };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
@@ -1711,17 +1712,37 @@ pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
 /// A package of a test server: its name, its compiled schema and its peers.
 type Part = (String, String, Peers);
 
-/// The one package `notes` with `schema_json` and no peers.
-fn single(schema_json: &str) -> Vec<Part> {
-    vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())]
+/// The packages of a test server, and the roles of a manager of its audit set (`AuditSet::managers`; empty: no user is
+/// a manager).
+#[derive(Clone)]
+struct Parts {
+    packages: Vec<Part>,
+    managers: Vec<String>,
 }
 
-/// The server's schema: the packages of `parts`, merged with the core schema.
-fn test_schema(parts: &[Part]) -> Schema {
+/// The one package `notes` with `schema_json` and no peers, and no manager role.
+fn single(schema_json: &str) -> Parts {
+    Parts { packages: vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())], managers: Vec::new() }
+}
+
+/// Like `start`, with `managers` as the roles of a manager of the audit set, as the loader of the app gives them
+/// (`auth.managerRoles`). A user whose role is one of them reads each audit row of a collection registered with
+/// `readers: managers`. A restart keeps them.
+pub async fn start_with_managers(schema_json: &str, managers: &[&str]) -> TestServer {
+    let parts = Parts { managers: managers.iter().map(ToString::to_string).collect(), ..single(schema_json) };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
+}
+
+/// The server's schema: the packages of `parts`, merged with the core schema, with the manager roles of `parts` in its
+/// audit set.
+fn test_schema(parts: &Parts) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
-    for (package, json, peers) in parts {
+    for (package, json, peers) in &parts.packages {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }
+    let audit = schema.audit().clone().with_managers(parts.managers.clone());
+    schema.set_audit(audit);
     schema.validate().unwrap();
     schema
 }
@@ -1797,7 +1818,7 @@ fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + S
 type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
 async fn start_with_options(
-    parts: &[Part],
+    parts: &Parts,
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
@@ -1845,7 +1866,7 @@ async fn start_with_options(
     hub.attach_clock(clock.clone());
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
-    let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
+    let reopen = Some(Reopen { parts: parts.clone(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
     TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
 }
 

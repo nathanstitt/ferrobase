@@ -1195,8 +1195,9 @@ fn client_package_of(app: &Path, package: &Package, installed: &BTreeSet<&str>) 
 
 impl App {
     /// Loads the base set of `packages/*` (each manifest, checked as a set, in dependency order) and the merged schema of
-    /// their `schema.ts` files, with `manager_roles` (the setting `auth.managerRoles`) in the core rules. The core text
-    /// in `compiled` has the roles filled in, so the schema version changes with them (spec 5.1 of 1c).
+    /// their `schema.ts` files, with `manager_roles` in the core rules (`marker`, the setting `auth.managerRoles`) and in
+    /// the audit set (`managers`, the roles of a manager). The core text in `compiled` has the roles filled in, so the
+    /// schema version changes with them (spec 5.1 of 1c).
     ///
     /// # Errors
     /// An app directory that is not there; each error of `base_set`; a schema that does not build, is not valid or cannot
@@ -1204,7 +1205,7 @@ impl App {
     ///
     /// The base set only: a load with the operator rows of `_packages` (rulings 4 and 36 of plan 4c) goes through
     /// `load_in`, which has the data directory that those rows need.
-    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages) -> anyhow::Result<App> {
+    pub async fn load(dir: &Path, manager_roles: &crate::core_package::ManagerRoles, rust: RustPackages) -> anyhow::Result<App> {
         App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, &[], None).await
     }
 
@@ -1216,7 +1217,7 @@ impl App {
     pub async fn load_in(
         dir: &Path,
         data: &Path,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         operator: &[PackageRow],
     ) -> anyhow::Result<App> {
@@ -1231,7 +1232,7 @@ impl App {
     pub async fn load_with_files(
         dir: &Path,
         read: &mut BTreeSet<PathBuf>,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         operator: &[PackageRow],
         data: Option<&Path>,
@@ -1376,7 +1377,7 @@ mod tests {
 
     use super::App;
     use crate::{
-        core_package::{MANAGER_ROLES_MARKER, compiled_schema},
+        core_package::{MANAGER_ROLES_MARKER, ManagerRoles, compiled_schema},
         schema_version::schema_version,
     };
 
@@ -1385,10 +1386,11 @@ mod tests {
     async fn the_schema_version_has_the_manager_roles() {
         let dir = ferrobase_testlog::private_tempdir();
         let managers = vec!["owner".to_string(), "admin".to_string()];
+        let roles = ManagerRoles::for_test(managers.clone(), managers.clone());
         // No data directory: no operator rows.
-        let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
-        let owners = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
-        let again = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
+        let none = App::load(dir.path(), &ManagerRoles::NONE, RustPackages::default()).await.expect("app");
+        let owners = App::load(dir.path(), &roles, RustPackages::default()).await.expect("app");
+        let again = App::load(dir.path(), &roles, RustPackages::default()).await.expect("app");
         let version = |app: &App| schema_version(&app.compiled, &[]);
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
@@ -1420,7 +1422,7 @@ mod tests {
         std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
         let mut read = BTreeSet::new();
         // No data directory: no operator rows.
-        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[], None).await.is_err());
+        assert!(App::load_with_files(&app, &mut read, &ManagerRoles::NONE, RustPackages::default(), &[], None).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }

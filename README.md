@@ -1339,6 +1339,18 @@ A `search` of a collection (see "Search") is part of the schema. The generator w
 
 SQL in a migration (and any SQL of an app) writes a text value in single quotes: `'draft'`. Ferrobase turns SQLite's double-quoted text off on each connection, so `"draft"` is always a name. A name that does not exist is then an error (`no such column: "draft"`), not a text value. In SQLite's default, a migration that rebuilds a table and copies a column that the table lacks copies the column's name as text into each row, with no error. A migration that wrote a text value in double quotes must use single quotes.
 
+### Indexes
+
+A collection declares its indexes in `schema.ts`, for example `indexes: [{ fields: ['owner', 'at'] }, { fields: ['slug'], unique: true }]`. The schema check refuses an index when:
+
+- it has no field, or another index of the collection has the same fields;
+- a field does not exist, is a `json` field, or occurs more than once;
+- it is unique and holds a field with a read rule;
+- it names `id` first or in a unique index. In a plain index, `id` is allowed only right after `_seq`, or as the last field of an index with no `_seq` before it;
+- it names `_seq` first, names `_seq` in a unique index, or names `_seq` more than once.
+
+`_seq` is the sequence number of the commit. A plain index can end with `id` or with `_seq`: then the rows with equal values of the other fields read in that order. Fields can come after `_seq`. They are covering fields: they are never keys of the order, but a read takes their values from the index and does not read the row. `id` can come right after `_seq` (the full order), with covering fields after it. For example, the core collection `audit` has `(collection, at, _seq, id, op)`.
+
 ### Decisions
 
 The generator does not guess. When a change can lose data or has two meanings, it writes nothing, exits with code 3, and prints the flags of each alternative. Run the command again with the flags of one alternative for each path. Each flag can be given more than once.
@@ -3628,7 +3640,7 @@ When a manager removes the membership, the user gets a delete of the row in its 
 
 ## The audit log
 
-The audit log records who changed a record, what changed, and when. It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+The audit log records who changed a record, what changed, and when. Server code can also write an event into it, for example "invoice sent" (see "Events"). It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`. Its section 12 has the read side: the readers, redact, events and the read API.
 
 ### Register a collection
 
@@ -3638,50 +3650,151 @@ A JS package gives one entry to the core registry `ferrobase.audit` for each col
 import { registries } from 'ferrobase:server'
 
 registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+registries.provide('ferrobase.audit', { collection: 'keys', fields: ['name'], redact: ['secret'], readers: 'managers' })
 ```
 
-A Rust package gives the same data in its `PackageDecl`:
+A Rust package gives the same data in its `PackageDecl`, as `audit: AUDIT`:
 
 ```rust
-audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+use ferrobase_packages::rust::{AuditDecl, AuditReaders};
+
+const AUDIT: &[AuditDecl] = &[
+    AuditDecl { collection: "notes", fields: &["title", "done"], redact: &[], parent: Some("project"), readers: AuditReaders::Rule },
+    AuditDecl { collection: "keys", fields: &["name"], redact: &["secret"], parent: None, readers: AuditReaders::Managers },
+];
 ```
 
 - `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
-- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
-- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- `fields` names the fields to record, with their values.
+- `redact` names the fields to record with no value (see "Redacted fields"). In JS it is optional: with no `redact`, no field is redacted. `fields` and `redact` together name 1 to 64 fields. One of the two lists can be empty. A field cannot be in both lists.
+- A system column (`id`, `_seq`, `_version`, `_doc`) cannot be registered. A field of `fields` cannot have a field read rule: one audit row has one read rule for all its values. A field of `redact` can have a field read rule, because a row never holds its value.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see "Read the rows"). Each reader of a row reads its `parent` column, so a `parent` that is in `redact`, or that has a field read rule, is refused.
+- `readers` is `rule` (the default) or `managers`. With `rule`, the readers of the record read its rows. With `managers`, each manager also reads each row of the collection (see "Who reads the rows").
 - Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
 
-A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+A JS entry of a wrong shape (an unknown member, a member of a wrong type, or a `readers` that is not `rule` or `managers`) refuses the bundle at load with `registry_value`. An entry that fails a check against the schema (each other rule above) refuses the bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with `audit_registration`.
 
 ### What a row holds
 
 | Field | Contents |
 |---|---|
 | `at` | The time of the commit, in ms |
-| `op` | `create`, `update` or `delete` |
-| `collection` | The address of the collection, `<package>/<short name>` |
-| `record` | The id of the record |
-| `parent` | The value of the `parent` field (for a delete: the last value), or null |
-| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `op` | `create`, `update`, `delete`, or `event` (an event of server code) |
+| `collection` | The address of the collection, `<package>/<short name>`. Null for an event with no collection |
+| `record` | The id of the record. Null for an event with no record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null. Always null for an event |
+| `actor_kind` | `user`, `system`, `cli` or `job` (see "Who made a change") |
 | `actor` | The user id when `actor_kind` is `user`, else null |
-| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value. Null for an event |
+| `kind` | The kind of an event, for example `invoice.sent`. Null for a record row |
+| `detail` | The JSON object of an event. Null for a record row |
+| `package` | The package of the server code that wrote an event. Null for a record row and for an event of the core |
 
 - A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
 - An update that changes no registered field gives no row.
 - Raw SQL writes and the cascades of foreign keys give rows too.
 - A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
-- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
 - Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+The indexes of `audit` are `(collection, record, at)`, `(collection, parent, at)`, `(at, _seq, collection, op)`, `(collection, at, _seq, id, op)`, `(actor, at, _seq, collection)` and `(kind, at, _seq)`, and the system index on `_seq`. The fields after `_seq` are covering fields (see "Indexes").
+
+### Redacted fields
+
+A field of `redact` records that it changed, and when, but not its value.
+
+- The old and the new value of a redacted field are each the marker `{"_redacted": true}`. So its entry in `changes` is `[{"_redacted":true},{"_redacted":true}]`.
+- A create and a delete write the marker for each redacted field. An update writes it only for a redacted field that changed. So an update still shows that the field changed, and when.
+- The marker is the same for each value. A row does not show the value, its length, or whether it is null.
+
+### Who made a change
+
+`actor_kind` and `actor` come from the write:
+
+| Write | `actor_kind` | `actor` |
+|---|---|---|
+| A client write, an RPC, a route or a channel, with a signed-in caller | `user` | the caller |
+| A caller with an API token | `user` | the user of the token |
+| A caller with an app password | `user` | the user of the app password |
+| A caller with a session that a package made for a user | `user` | that user. The row has no mark of the package |
+| An impersonated write | `user` | the target user, as all other users see it |
+| Server code with `db.withActor(u)` or `PackageData::with_actor(u)` | `user` | `u` |
+| A job or a cron run, also through `db.as(u)` | `job` | null |
+| An `after` hook, a seed, and a full-authority `PackageData` with no `with_actor` | `system` | null |
+| The control socket (`ferrobase auth ...`) | `cli` | null |
+| An admin HTTP op of a superuser | `system` | null |
+
+`db.as(u)` in a job sets the rules of the write, not its actor: the job did the write. For a write that must name a user, use `db.withActor(u)`.
+
+### Events
+
+Server code writes an event of the audit log with `db.audit.event` (JS) or `PackageData::audit_event` (Rust):
+
+```ts
+await db.audit.event({ kind: 'invoice.sent', collection: 'invoices', record: invoice.id, detail: { to: invoice.email } })
+```
+
+- An event is one row with `op` `event`. It gets the time, the commit number and the actor of its commit, and the package of the code that wrote it. No client message can write an event or set `kind`, `detail`, `package` or `actor`.
+- `kind` matches `^[a-z][a-z0-9_.-]{0,63}$`.
+- `detail` is a JSON object of at most 1 KiB of JSON text.
+- `collection` is optional. It is the short name of a collection of the same package. The full address of an own collection (`<package>/<short name>`) is accepted too. A collection of another package is refused.
+- `record` is optional, 1 to 255 bytes, and needs `collection`.
+- An event never has a `parent`, and the readers of a record never read an event (see "Who reads the rows").
+- A commit holds at most 64 events.
+- Outside a transaction, an event is a commit of its own. In `db.transaction`, an event joins the commit of the transaction, and a rollback writes no row.
+- In a job run, an event outside a transaction takes the next write key of the run, as a record write does. So a run again of the job does not write the event two times.
+- An event with a record counts in the cap of that record (`audit.maxPerRecord`), with the record rows.
+- A bad event fails with `audit_event`, and nothing is written. An actor that is not an enabled user fails with `unknown_actor`.
+- JS: the module's `db`, `db.withActor(u)`, `ctx.admin.db` and the `tx` of their `db.transaction` have `audit.event`. `db.as(u)` and `ctx.db` of a route do not have it. A hook and a guard fail with `unavailable_here`: an event joins no savepoint.
+- Rust: `PackageData::audit_event(AuditEventInput { kind, collection, record, detail })` returns `()`. It is a commit of its own. Its actor is the user of `with_actor`, else the user of a user handle, else `system`.
 
 ### Read the rows
 
-Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API (`db.get`, `db.find`) or with the pages of the audit log (see "Read the log in server code"). `audit` has no relation field, so no `expand` reaches it.
 
 - A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
-- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
-- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
-- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
 - The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Who reads the rows
+
+The read rule of `audit` gives each row to these readers, as the rules and the roles are now:
+
+- **The readers of the record.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only the managers (with `readers: 'managers'`) and a superuser read them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A manager** is a user whose role is in `auth.managerRoles` and in `auth.roles` (the start refuses a manager role that is not in `auth.roles`). With `readers: 'managers'`, each manager reads each row of the collection, also when the record and its parent are gone. Each manager also reads the events with no collection, and the events of a `managers` collection. A role change closes the sync connection of the user (`session_changed`), and it counts at once for a page of the read API.
+- **An event** is never read through the rule of a record. A superuser reads each event. A manager reads an event with no collection or of a `managers` collection. An event of any other collection is read only by a superuser.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- **An API token** never reads as a manager or as a superuser, on each read path: sync, `db.get`, `db.find`, `db.read` and the read API. A token of a manager or of a superuser reads only the rows of the records that the token can read, and the rows of a deleted record whose `parent` row the token can read. A sign-in session, an impersonation session and `db.as(user)` read as the user.
+
+### Read the log in server code
+
+`db.auditLog(query)` (JS) and `PackageData::audit_log(&AuditQuery)` (Rust) give one page of the audit log, newest first:
+
+```ts
+const page = await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], limit: 50 })
+const next = page.next === null ? null : await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], before: page.next })
+```
+
+- The order is `at DESC, _seq DESC, id DESC`. `next` is the cursor of the next page, or null after the last page. The cursor is opaque: give it back in `before` as it came.
+- All filters are optional, and a row must pass each filter that is given. An empty list is no filter.
+  - `actor`: a user id, 1 to 255 bytes.
+  - `collections`: at most 64 addresses.
+  - `record`: 1 to 255 bytes. It needs exactly one collection.
+  - `from` (included) and `to` (not included): times in ms. `from` must be less than `to`.
+  - `ops`: at most 4 of `create`, `update`, `delete` and `event`.
+  - `kinds`: at most 64 event kinds, each with the pattern of `kind`.
+  - `limit`: 1 to 200. The default is 50.
+- Who reads what:
+  - Full authority (the module's `db`, `ctx.admin.db`, a `system()` handle in Rust) reads all rows.
+  - `db.as(user)`, `ctx.db` of a route, and a user handle in Rust read as that user. The server reads the `users` row of the user again in the read transaction of each page. So a disable, a delete and a role change count at once.
+  - A superuser reads all rows.
+  - A manager reads the rows of each collection with `readers: 'managers'`, and the events with no collection. A collection of the query that the manager does not read gives no row, not an error.
+  - Each other user gets `forbidden`, also a disabled or a deleted user.
+- `ctx.db` of a route (and a Rust handle of a route caller) also refuses, with `forbidden`, a caller with an API token and a session that is not a sign-in or an impersonation session. `db.as(user)` names no session, so only the `users` row counts. The other read paths of `audit` (sync, `db.get`, `db.find`, `db.read`) use the same list of session kinds: an API token gets no row there as a manager or as a superuser (see "Who reads the rows").
+- In a route, `ctx.db.auditLog` and `ctx.admin.db.auditLog` read the caller again first: a caller whose session ended gets `session_ended`.
+- Other codes: `audit_query` (a bad query), `audit_cursor` (a `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a data step, or while a transaction of the call is open).
+
+The cost. On 1 000 000 rows, each form of query in the bench reads a page in 0.3 to 5.5 ms (mean). The worst form of the actor filter is an actor with many rows and few rows in the asked collections: the read goes through the index of the actor, to the end of that actor's rows in the time range, but it reads the collection from the index and no row. In the bench (an actor with about 6000 rows, 14 or 0 rows in the collection), a page took 1.4 to 2.2 ms. The bound grows with the rows of one actor in `audit.keepDays`. The design, section 12, has the full table.
 
 ### Retention
 
@@ -3689,8 +3802,8 @@ A core timer runs the trim every hour. Each step deletes at most 1000 rows in on
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
-| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes, also an event |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record. The events of a record count with its rows. An event with no record has no cap |
 
 A value out of its range stops the start.
 
@@ -3700,10 +3813,14 @@ A user delete keeps the `users` row with `deleted` set to true, and with its nam
 
 ### Package removal and schema changes
 
-- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped, and each event that the package wrote (by `package`), also an event with no collection.
 - A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
 - A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
 - When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
+
+### A dev database from before the read side
+
+The read side changed the core migration `0008_audit.sql` in place: the new columns, the nullable columns, `op` `event`, and the new indexes. This migration is not released. A dev database that applied the old `0008` must be made again: delete its data directory, or use a new one. The start refuses the old database with `changed_checksum`. The reads of the audit log also name indexes that the old database does not have.
 
 ## Filters and rules as JSON
 

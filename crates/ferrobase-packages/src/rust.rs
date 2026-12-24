@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use ferrobase_data::AuditReaders;
 use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
@@ -124,11 +125,18 @@ pub struct PackageDecl {
 pub struct AuditDecl {
     /// The short name of a collection of this package.
     pub collection: &'static str,
-    /// The fields to record. At least 1, at most 64.
+    /// The fields to record. With `redact`, at least 1, at most 64.
     pub fields: &'static [&'static str],
+    /// The fields whose change is recorded with no value: the old and the new value of each one is the marker
+    /// `{"_redacted": true}`. A redacted field may have a field read rule. `&[]`: none.
+    pub redact: &'static [&'static str],
     /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
-    /// user who can read the row that this field names. `None`: only a superuser reads them.
+    /// user who can read the row that this field names. `None`: only a superuser and, with `Managers`, each manager read
+    /// them.
     pub parent: Option<&'static str>,
+    /// Who reads the rows besides a superuser: `Rule` (the readers of the record, or of the parent after a delete), or
+    /// `Managers` (also each manager, for each row of the collection).
+    pub readers: AuditReaders,
 }
 
 /// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The
@@ -612,7 +620,9 @@ pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<Aud
             package: package.clone(),
             collection: audit.collection.to_string(),
             fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
+            redact: audit.redact.iter().map(|field| (*field).to_string()).collect(),
             parent: audit.parent.map(str::to_string),
+            readers: audit.readers,
         })
         .collect()
 }

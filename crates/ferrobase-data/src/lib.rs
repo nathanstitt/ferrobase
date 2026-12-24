@@ -7,6 +7,7 @@
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
 pub mod audit;
+pub mod audit_read;
 mod authority;
 pub mod authorizer;
 mod build_identity;
@@ -62,7 +63,11 @@ pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
-pub use audit::{AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditRegistration, AuditRegistrationError, AuditSet};
+pub use audit::{
+    AUDIT_EVENT, AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditEvent, AuditReaders, AuditRegistration,
+    AuditRegistrationError, AuditSet,
+};
+pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery, AuditReader, AuditReaderCheck, AuditRow};
 pub use authority::{Authority, CheckOperation};
 pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
 pub use cron::CronRow;

@@ -36,7 +36,9 @@ use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::offboard::OffboardContext;
 use ferrobase_packages::package_data::DataError;
-use ferrobase_packages::rust::{AuditDecl, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
+use ferrobase_packages::rust::{
+    AuditDecl, AuditReaders, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl,
+};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
 };
@@ -197,7 +199,9 @@ pub const DECL: PackageDecl = PackageDecl {
     audit: &[AuditDecl {
         collection: "states",
         fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
+        redact: &[],
         parent: Some("mailbox"),
+        readers: AuditReaders::Rule,
     }],
 };
 
