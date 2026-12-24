@@ -238,6 +238,11 @@ export const docsNav: DocSection[] = [
                 label: 'Native updates',
                 description: 'Publish updates that native apps download from the server.',
             },
+            {
+                slug: 'native-modules',
+                label: 'Native modules',
+                description: 'Download to a file and save with the system dialog, on native and web.',
+            },
         ],
     },
     {
