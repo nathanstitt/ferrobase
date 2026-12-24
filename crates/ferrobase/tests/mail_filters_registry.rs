@@ -24,7 +24,7 @@ const subject = (input) => (input.headers.subject || [''])[0]
 registries.provide('mailproto.filters', async (input, ctx) => {
     await ctx.db.create('filterapp/calls', { id: newId(), kind: 'filter', body: subject(input) })
     switch (subject(input)) {
-        case 'reject-me': return { verdict: 'reject', smtpCode: '5.7.1', reason: 'app_rule' }
+        case 'reject-me': return { verdict: 'reject', smtpCode: '5.7.26', reason: 'app_rule' }
         case 'throw': throw new Error('SECRET-THROW-TEXT the filter fails')
         case 'junk-me': return { verdict: 'junk', score: 9, reason: 'app_rule' }
         default: return undefined
@@ -58,14 +58,14 @@ fn filter_calls(s: &InboundScene) -> Vec<String> {
     subjects
 }
 
-/// G2: the subject `reject-me` is `550 5.7.1` (the `smtp_reply` of the filter result) and no message is stored; the twin
-/// with the subject `ok` is `250` and stored.
+/// G2: the subject `reject-me` is `550 5.7.26` (the `smtp_reply` of the filter result, with the `smtpCode` of the entry,
+/// which is not the default `5.7.1`) and no message is stored; the twin with the subject `ok` is `250` and stored.
 #[test]
 fn a_js_filter_rejects() {
     let s = InboundScene::start(options(&[]));
     let (code, text) = send(&s, "g2-a", "reject-me", "Refused.");
     assert_eq!(code, 550, "{text}");
-    assert!(text.starts_with("5.7.1 "), "{text}");
+    assert!(text.starts_with("5.7.26 "), "the code of the entry reaches the reply: {text}");
     assert!(s.rows("mailproto/messages").is_empty(), "the refused message is not stored");
     let (code, text) = send(&s, "g2-b", "ok", "Accepted.");
     assert_eq!(code, 250, "{text}");

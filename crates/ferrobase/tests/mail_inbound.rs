@@ -129,6 +129,27 @@ fn no_bind_serves_nothing() {
     drop(server.stop());
 }
 
+/// E3b (spec 13.1): with `inbound = webhook` a bound `smtp` still serves: the ready line names its port and a new
+/// connection gets the `220` greeting. The value of `inbound` does not gate the listener.
+#[test]
+fn a_webhook_inbound_still_serves_smtp() {
+    let mut opts = options(&[SMTP_PLAIN]);
+    opts.env.push(("FERROBASE_PKG_MAILPROTO_INBOUND".to_string(), "webhook".to_string()));
+    let server = MailServer::start(opts);
+    assert!(server.port("smtp") > 0, "the bind serves: {}", server.ready());
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], server.port("smtp")));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    runtime.block_on(async {
+        let mut client = SmtpClient::connect(address).await;
+        let (code, text) = client.reply().await;
+        assert_eq!(code, 220, "the greeting: {text}");
+        client.send(b"QUIT\r\n").await;
+        let (code, text) = client.reply().await;
+        assert_eq!(code, 221, "{text}");
+    });
+    drop(server.stop());
+}
+
 /// The bytes of the first read of a new connection to `address`: empty when the server closes it with no byte (a reset
 /// is a close too).
 async fn first_read(address: std::net::SocketAddr) -> Vec<u8> {
@@ -150,6 +171,31 @@ async fn first_read(address: std::net::SocketAddr) -> Vec<u8> {
 fn caps_apply() {
     let mut opts = options(&[SMTP_PLAIN]);
     opts.env.push(("FERROBASE_PKG_MAILPROTO_LISTEN_MAX_PER_ADDRESS".to_string(), "1".to_string()));
+    let server = MailServer::start(opts);
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], server.port("smtp")));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    runtime.block_on(async {
+        let mut first = SmtpClient::connect(address).await;
+        let (code, text) = first.reply().await;
+        assert_eq!(code, 220, "the first connection gets its greeting: {text}");
+        assert_eq!(first_read(address).await, Vec::<u8>::new(), "the second connection reads no byte");
+        first.send(b"EHLO client.b.test\r\n").await;
+        let (code, text) = first.reply().await;
+        assert_eq!(code, 250, "the first session goes on: {text}");
+        first.send(b"QUIT\r\n").await;
+        let (code, text) = first.reply().await;
+        assert_eq!(code, 221, "{text}");
+    });
+    drop(server.stop());
+}
+
+/// E4b (security C39): with `listen.maxConnections = 1` and the default per-address cap, a second connection reads the
+/// end of the stream with no byte, while the first one keeps its session (the total cap of the package reaches the
+/// listener). The twin is E4, which checks the per-address cap.
+#[test]
+fn the_total_cap_applies() {
+    let mut opts = options(&[SMTP_PLAIN]);
+    opts.env.push(("FERROBASE_PKG_MAILPROTO_LISTEN_MAX_CONNECTIONS".to_string(), "1".to_string()));
     let server = MailServer::start(opts);
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], server.port("smtp")));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");

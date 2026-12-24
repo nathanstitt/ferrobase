@@ -446,14 +446,16 @@ fn start_instance(instance: &Arc<MailInstance>, made: &Arc<Mutex<Made>>) -> Resu
     let (instance, made) = (Arc::clone(instance), Arc::clone(made));
     Ok(PackageHandle::new(move || {
         Box::pin(async move {
+            // The listeners stop first: no new mail comes in after the stop of the tasks, and a session in DATA ends
+            // while the after-commit runner still runs.
+            for listener in listeners {
+                listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
+            }
             instance.stop();
             for task in tasks {
                 if task.await.is_err() {
                     tracing::warn!(event = "mail_task_failed", code = "panic", "a task of the package ended with a panic");
                 }
-            }
-            for listener in listeners {
-                listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
             }
             made.lock().unwrap_or_else(PoisonError::into_inner).demote(&instance);
         })
