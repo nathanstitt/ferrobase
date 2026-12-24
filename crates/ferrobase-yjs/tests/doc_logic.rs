@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::Extractor;
 use ferrobase_yjs::{
-    AppliedUpdate, Awareness, DocError, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_ID_END, SERVER_ID_MIN, ServerEdit, UpdateScan, YDoc,
-    apply_with_roots, extract_text, has_new_blocks_of, has_new_deletes_of, restore_update, scan_update, server_client_id,
+    AppliedUpdate, Awareness, AwarenessMerge, DocError, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_ID_END, SERVER_ID_MIN, ServerEdit,
+    UpdateScan, YDoc, apply_with_roots, extract_text, has_new_blocks_of, has_new_deletes_of, restore_update, scan_update, server_client_id,
     touches_protected,
 };
 use y_octo::{Any, DeleteSet, Doc, IncomingUpdate, JwstCodecResult, Origin, StateVector, TextAttributes, TextDeltaOp, Value, XMLText};
@@ -1400,6 +1400,29 @@ fn a_snapshot_goes_in_parts() {
     assert_eq!(whole.len(), 1);
     assert_eq!(whole.first().map(|part| entries_of(part)), awareness.snapshot().map(|s| entries_of(&s)));
     assert!(Awareness::new().snapshot_parts(350).is_empty());
+}
+
+/// Ruling 49: a merge keeps the newest entry of each client id (a null entry at an equal clock wins), also a null
+/// entry; its parts hold each id once. The twin: an older entry does not replace a newer one. A bad update changes
+/// nothing.
+#[test]
+fn a_merge_keeps_the_newest_entry_of_each_id() {
+    let mut merge = AwarenessMerge::new();
+    for clock in 1..=10u64 {
+        ok(merge.add(&awareness_update(&[(11, clock, &format!("s{clock}"))])));
+    }
+    ok(merge.add(&awareness_update(&[(12, 4, "b"), (13, 2, "c")])));
+    ok(merge.add(&awareness_update(&[(12, 3, "older")])));
+    ok(merge.add(&awareness_update(&[(13, 2, "null")])));
+    assert!(matches!(merge.add(&[0xff; 3]), Err(DocError::InvalidUpdate)));
+    assert_eq!(merge.len(), 3);
+    let parts = merge.parts(1 << 20);
+    assert_eq!(parts.len(), 1);
+    let merged = parts.first().map_or_else(BTreeMap::new, |part| entries_of(part));
+    assert_eq!(merged, BTreeMap::from([(11, entry(10, "s10")), (12, entry(4, "b")), (13, entry(2, "null"))]));
+    let small = merge.parts(40);
+    assert_eq!(small.len(), 3, "one entry for each part of 40 bytes");
+    assert!(AwarenessMerge::new().parts(40).is_empty());
 }
 
 /// M1: the fields of `UpdateScan` are public, so a caller can build a range whose end is past `u64::MAX`; the check

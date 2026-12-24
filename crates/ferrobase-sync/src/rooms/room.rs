@@ -7,6 +7,10 @@
 //! states (spec 12.5). The inner lock ([`Room::lock`]) holds the state, the connections and the counts, for short reads.
 //! The order is: the work lock, then the lock of the table of the rooms, then the inner lock; and the work lock, then
 //! the awareness lock, then the inner lock. The lock of the table and the awareness lock are never held together.
+//!
+//! A room lock may be held while `RoomConn::send` calls the closer of a connection, which takes the hub's
+//! `connections` lock (and only that lock). So no code calls into the rooms while it holds `connections`: that would
+//! close a cycle (awareness → send → closer → `connections` against `connections` → leave → awareness).
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},

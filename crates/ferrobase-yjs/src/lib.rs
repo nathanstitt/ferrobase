@@ -17,7 +17,7 @@ mod roots;
 mod server_id;
 mod split;
 
-pub use awareness::{Awareness, MAX_IDS_PER_CONNECTION};
+pub use awareness::{Awareness, AwarenessMerge, MAX_IDS_PER_CONNECTION};
 pub use doc::{
     DocError, MAX_STATE_BYTES, ServerEdit, YDoc, decode_update, decode_update_with_limits, merge_updates, merge_updates_with_limits,
 };

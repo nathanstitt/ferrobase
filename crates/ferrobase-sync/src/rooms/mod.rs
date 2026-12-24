@@ -171,6 +171,8 @@ struct Hooks {
     checkpoints: std::sync::atomic::AtomicUsize,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
+    /// The room frames that came to a connection before its `state_reply` went out whole.
+    held_frames: std::sync::atomic::AtomicUsize,
     /// The gate that the next park checkpoint waits at after its read (`hold_next_park`).
     held_park: Mutex<Option<LoadGate>>,
     /// Woken at each change of the state of a room, for `until`.
@@ -672,6 +674,13 @@ impl Rooms {
         }
     }
 
+    /// Counts a room frame that waits for the `state_reply` of its connection (a test reading).
+    pub(crate) fn count_held(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.held_frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
     /// Counts a checkpoint of a compaction or a park (a test reading).
     fn count_checkpoint(&self) {
         #[cfg(feature = "test-support")]
@@ -795,6 +804,12 @@ impl Rooms {
     #[must_use]
     pub fn checkpoints(&self) -> usize {
         self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The room frames so far that came to a connection before its `state_reply` went out whole.
+    #[must_use]
+    pub fn held_frames(&self) -> usize {
+        self.hooks.held_frames.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The park checkpoints that the Yjs writer task started so far.

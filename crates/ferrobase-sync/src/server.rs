@@ -2418,7 +2418,7 @@ pub(crate) struct Connection {
     /// nothing more, so that the client reconnects and takes new snapshots.
     pub(crate) closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
-    close_with: Option<(u16, &'static str)>,
+    pub(crate) close_with: Option<(u16, &'static str)>,
     /// The calls in flight, each with its call id. The drop of the connection drops the set, which aborts them: the
     /// answer is lost, and the writes that committed stay (spec 8.2 step 9).
     calls: JoinSet<(String, CallAnswer)>,

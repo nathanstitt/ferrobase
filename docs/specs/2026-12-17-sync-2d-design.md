@@ -533,6 +533,8 @@ offset  size  field
 - A connection may change only the awareness client ids that it introduced. An update for another connection's id is dropped.
 - **Synthetic leave.** When a connection leaves the room for any reason (`close`, socket end with or without a close frame, access loss), the server makes an awareness update that sets each of its client ids to null with the clock plus one, and sends it to the room.
 - Awareness frames use the Yjs bucket (section 12.6) but are never refused with `rate_limited`; they are dropped.
+- An awareness frame over `yjs.awarenessBytes`, or one that does not decode, gets binary `error` `invalid_message` (seq 0); the socket stays open. It is not a failed update.
+- A new connection gets the awareness snapshot of the room after its `state_reply`, as one or more `awareness` frames. The awareness frames that come while a `state_reply` goes as chunks are merged into the newest entry of each client id and go after the reply (plan ruling 49).
 
 ### 12.6 Rate
 

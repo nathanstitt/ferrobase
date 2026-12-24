@@ -52,6 +52,80 @@ fn encode(states: AwarenessStates) -> Option<Vec<u8>> {
     holder.encode_update(None).ok()
 }
 
+/// The awareness updates of `states`, each of at most `max_bytes` when each entry fits (an entry larger than
+/// `max_bytes` goes alone).
+fn split<'a>(states: impl Iterator<Item = (&'a u64, &'a AwarenessState)>, max_bytes: usize) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    let mut part = AwarenessStates::new();
+    let mut size = VARINT_BYTES;
+    for (id, state) in states {
+        // An upper bound of the entry: the id, the clock and the length of the state as varints, then the state.
+        let entry = 3 * VARINT_BYTES + state.content().len();
+        if !part.is_empty() && size.saturating_add(entry) > max_bytes {
+            parts.extend(encode(std::mem::take(&mut part)));
+            size = VARINT_BYTES;
+        }
+        part.insert(*id, state.clone());
+        size = size.saturating_add(entry);
+    }
+    parts.extend(encode(part));
+    parts
+}
+
+/// Awareness updates merged into the newest entry of each client id, also a null entry (a leave): the awareness frames
+/// that wait for the `state_reply` of a connection. Its size is bounded by the entries of the room, not by the count
+/// of the frames (plan 2d-3 ruling 49).
+#[derive(Default)]
+pub struct AwarenessMerge {
+    states: AwarenessStates,
+}
+
+impl AwarenessMerge {
+    /// An empty merge.
+    #[must_use]
+    pub fn new() -> AwarenessMerge {
+        AwarenessMerge::default()
+    }
+
+    /// Merges `update`: an entry replaces the held entry of its client id when its clock is higher, or when the clocks
+    /// are equal and the new entry is null (as y-protocols applies a remote update).
+    ///
+    /// # Errors
+    /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing changes.
+    pub fn add(&mut self, update: &[u8]) -> Result<(), DocError> {
+        for (id, state) in decode(update)? {
+            if id == SERVER_LOCAL_ID {
+                continue;
+            }
+            let newer = self.states.get(&id).is_none_or(|held| {
+                state.clock() > held.clock() || (state.clock() == held.clock() && state.is_deleted() && !held.is_deleted())
+            });
+            if newer {
+                self.states.insert(id, state);
+            }
+        }
+        Ok(())
+    }
+
+    /// The client ids that the merge holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// True when the merge holds no entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// The merged entries as awareness updates of at most `max_bytes` each (null entries included).
+    #[must_use]
+    pub fn parts(&self, max_bytes: usize) -> Vec<Vec<u8>> {
+        split(self.states.iter(), max_bytes)
+    }
+}
+
 impl Awareness {
     /// An empty awareness.
     #[must_use]
@@ -101,7 +175,7 @@ impl Awareness {
         encode(leaves)
     }
 
-    /// The entries that the room holds now, with a state that a client set to null itself.
+    /// The entries that the room holds now, including a state that its client set to null.
     #[must_use]
     pub fn len(&self) -> usize {
         self.states.get_states().len()
@@ -117,21 +191,7 @@ impl Awareness {
     /// `max_bytes` each, so that each fits in one frame.
     #[must_use]
     pub fn snapshot_parts(&self, max_bytes: usize) -> Vec<Vec<u8>> {
-        let mut parts = Vec::new();
-        let mut part = AwarenessStates::new();
-        let mut size = VARINT_BYTES;
-        for (id, state) in self.states.get_states().iter().filter(|(_, state)| !state.is_deleted()) {
-            // An upper bound of the entry: the id, the clock and the length of the state as varints, then the state.
-            let entry = 3 * VARINT_BYTES + state.content().len();
-            if !part.is_empty() && size.saturating_add(entry) > max_bytes {
-                parts.extend(encode(std::mem::take(&mut part)));
-                size = VARINT_BYTES;
-            }
-            part.insert(*id, state.clone());
-            size = size.saturating_add(entry);
-        }
-        parts.extend(encode(part));
-        parts
+        split(self.states.get_states().iter().filter(|(_, state)| !state.is_deleted()), max_bytes)
     }
 
     /// The full awareness state for a new connection: each state that has not left. None when there is none.
