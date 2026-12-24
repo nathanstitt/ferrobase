@@ -50,6 +50,7 @@ use crate::{
         Importer, Judged, PackageImports, Side,
         optional::{self, OptionalJudge},
     },
+    packages_module::PACKAGES_MODULE,
     resolve::Tsconfig,
     schema_bundle::Reads,
     server_npm::{NODE_BUILTINS, Package, is_node_builtin, package_root},
@@ -557,6 +558,23 @@ struct Seen {
     entry_edges: BTreeMap<(String, String), String>,
     /// The ids of the files of a package that import `ferrobase:server` (the instance of their package).
     instance_importers: BTreeSet<String>,
+    /// The imports of client code that the resolve hook refused (ruling 6): at most `CLIENT_IMPORTS_KEPT`, the ones
+    /// with the first keys.
+    client_imports: Vec<ClientImport>,
+    /// The count of the refused imports of client code that `client_imports` does not keep.
+    client_imports_more: usize,
+}
+
+impl Seen {
+    /// Keeps `row` if it is one of the `CLIENT_IMPORTS_KEPT` rows with the first keys; counts the row that it drops.
+    fn client_import(&mut self, row: ClientImport) {
+        self.client_imports.push(row);
+        if self.client_imports.len() > CLIENT_IMPORTS_KEPT {
+            self.client_imports.sort_by(|a, b| a.key.cmp(&b.key));
+            self.client_imports.pop();
+            self.client_imports_more += 1;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -606,6 +624,93 @@ fn names_fields_module(package_dir: &Path, importer: &Path, specifier: &str) -> 
     path.parent() == Some(server.as_path()) && path.file_name().is_some_and(|name| FIELDS_IMPORT_NAMES.iter().any(|n| name == *n))
 }
 
+/// The npm modules that are client code (G77 of plan wrong-side-imports), with each of their submodules. Plain `react`
+/// stays allowed (G5); of `react-dom`, the `server` and `static` forms stay allowed (Q13).
+const CLIENT_MODULES: [&str; 3] = ["one", "react-native", "react-dom"];
+
+/// The first subpath parts of `react-dom` that server code may import (Q13): `react-dom/server`, `react-dom/static`, and
+/// their own forms (`server.browser`, `static.edge`, …, which react-dom 19 publishes beside them).
+const REACT_DOM_SERVER_PARTS: [&str; 2] = ["server", "static"];
+
+/// The most refused imports of client code that a build keeps: the ones with the first keys, so that the error is the
+/// same however many there are.
+const CLIENT_IMPORTS_KEPT: usize = 32;
+
+/// The fixed client module that the import `specifier` names (`react-native` for `react-native/Libraries/…`), or `None`.
+/// The text decides, so a module that is not installed is refused too (fail closed). `None` for an allowed form of
+/// `react-dom` (Q13).
+fn client_module(specifier: &str) -> Option<&'static str> {
+    let bare = split_query(specifier).0;
+    if bare == PACKAGES_MODULE || bare.strip_prefix(PACKAGES_MODULE).is_some_and(|rest| rest.starts_with('/')) {
+        return Some(PACKAGES_MODULE);
+    }
+    let npm = crate::sources::package_name(bare)?;
+    let module = CLIENT_MODULES.into_iter().find(|module| *module == npm)?;
+    (module != "react-dom" || !is_react_dom_server_form(bare)).then_some(module)
+}
+
+/// Whether `bare` is `react-dom/<part>` with an allowed first part `part` (Q13): `server`, `static`, `server.*` or
+/// `static.*`. Each other subpath, and `react-dom` itself, is no allowed form (the allowed list is closed).
+fn is_react_dom_server_form(bare: &str) -> bool {
+    let Some(rest) = bare.strip_prefix("react-dom/") else { return false };
+    let part = rest.split('/').next().unwrap_or_default();
+    REACT_DOM_SERVER_PARTS
+        .iter()
+        .any(|allowed| part == *allowed || part.strip_prefix(allowed).is_some_and(|tail| tail.starts_with('.') && tail.len() > 1))
+}
+
+/// The npm package of `path`: the name after its last `node_modules` part (`@scope/name` aware). `None` for a path with
+/// no `node_modules` part.
+fn npm_package_of_file(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    let is_separator = |c: char| c == '/' || c == std::path::MAIN_SEPARATOR;
+    let mut start = None;
+    let mut offset = 0;
+    for part in text.split(is_separator) {
+        offset += part.len() + 1;
+        if part == "node_modules" {
+            start = Some(offset);
+        }
+    }
+    let rest = text.get(start?..)?;
+    let mut parts = rest.split(is_separator);
+    let first = parts.next().filter(|first| !first.is_empty())?;
+    let length =
+        if first.starts_with('@') { first.len() + 1 + parts.next().filter(|second| !second.is_empty())?.len() } else { first.len() };
+    rest.get(..length)
+}
+
+/// Whether the module text `code` may name a fixed client module in an import: a cheap test before the parse of the
+/// `?optional` step, which blanks a type-only import of one (ruling 8).
+pub(crate) fn names_client_module(code: &str) -> bool {
+    let quoted = |module: &str| {
+        code.match_indices(module).any(|(at, _)| matches!(code.as_bytes().get(at.wrapping_sub(1)), Some(b'\'' | b'"' | b'`')))
+    };
+    CLIENT_MODULES.into_iter().chain([PACKAGES_MODULE]).any(quoted)
+}
+
+/// Text of a source in a message: escaped, so a control, line separator or bidi character never reaches a terminal or a
+/// log raw, and at most 120 characters.
+fn shown(text: &str) -> String {
+    let escaped = text.escape_debug().to_string();
+    match escaped.char_indices().nth(120) {
+        Some((at, _)) => format!("{}…", &escaped[..at]),
+        None => escaped,
+    }
+}
+
+/// An import of client code that the resolve hook refused (ruling 6).
+#[derive(Debug)]
+struct ClientImport {
+    /// The importer as an error names it, then the import as written (escaped): the key of the order.
+    key: (String, String),
+    /// The module id of the importer, for the chain.
+    importer_id: String,
+    /// The target: a file as an error names it, else the import as written (escaped).
+    target: String,
+    why: String,
+}
+
 impl ServerModulePlugin {
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
@@ -629,6 +734,25 @@ impl ServerModulePlugin {
         let importer = self.owners.name(Path::new(importer));
         let error = BuildError::FileRefused { importer: importer.clone(), import, path: refusal.path, reason: refusal.reason };
         self.refuse_with(&importer, specifier, error)
+    }
+
+    /// Records the import `specifier` of `importer` (a module id) as an import of client code (`target`, `why`), and
+    /// gives the error of the hook, so that Rolldown never loads the target. `build_in_span` makes the error of the
+    /// build from the record, with the chain.
+    fn refuse_client(&self, importer: &str, specifier: &str, target: Option<String>, why: String) -> anyhow::Error {
+        let name = self.owners.name(Path::new(split_query(importer).0));
+        let import = shown(specifier);
+        let message = format!("{name} imports {import}: client code cannot be imported by server code ({why})");
+        let target = target.unwrap_or_else(|| import.clone());
+        self.seen().client_import(ClientImport { key: (name, import), importer_id: importer.to_string(), target, why });
+        anyhow::anyhow!(message)
+    }
+
+    /// Whether the module `importer` is a file of the npm package `react-dom` itself, by its canonical path: its imports
+    /// of `react-dom` are no imports of server code (ruling 3a). A file that cannot be made canonical is not.
+    fn is_react_dom_file(importer: &str) -> bool {
+        let file = Path::new(split_query(importer).0).canonicalize().ok();
+        file.as_deref().and_then(npm_package_of_file) == Some("react-dom")
     }
 
     /// The package of `importer`, a module id: the package that a virtual entry is for, or the package whose directory holds
@@ -831,6 +955,10 @@ impl OptionalJudge for ServerJudge<'_> {
     fn names_package(&self, npm: &str) -> bool {
         self.plugin.imports.names_package(npm)
     }
+
+    fn is_client_code(&self, specifier: &str) -> bool {
+        client_module(specifier).is_some()
+    }
 }
 
 impl Plugin for ServerModulePlugin {
@@ -867,6 +995,13 @@ impl Plugin for ServerModulePlugin {
             return self.instance_import(args.importer);
         }
         let Some(importer) = args.importer else { return Ok(None) };
+        // Before each other rule and before the resolve (G4): the target never loads, so no error of its text comes
+        // first, and a client module that is not installed is refused too.
+        if let Some(module) = client_module(specifier)
+            && !(module == "react-dom" && Self::is_react_dom_file(importer))
+        {
+            return Err(self.refuse_client(importer, specifier, None, format!("{module} is a client module")));
+        }
         // No source names an instance or the runtime module itself: the build gives each package its own instance.
         if specifier.starts_with("ferrobase:") {
             self.seen().externals.push((importer.to_string(), specifier.to_string()));
@@ -945,6 +1080,15 @@ impl Plugin for ServerModulePlugin {
         }
         let (importer_file, _) = split_query(importer);
         let target = Path::new(file).canonicalize().ok();
+        // Ruling 2: the real file, so an alias or an `imports` entry cannot hide a client module. A target that cannot be
+        // made canonical is refused by the read rule below.
+        if let Some(npm) = target.as_deref().and_then(npm_package_of_file)
+            && let Some(module) = CLIENT_MODULES.into_iter().find(|module| *module == npm)
+            && !(module == "react-dom" && (is_react_dom_server_form(split_query(specifier).0) || Self::is_react_dom_file(importer)))
+        {
+            let shown_target = target.as_deref().map(|target| self.owners.name(target));
+            return Err(self.refuse_client(importer, specifier, shown_target, format!("{module} is a client module")));
+        }
         let target_package = target.as_deref().and_then(|target| self.owners.owner_of(target));
         // The first rule of the packages: a file of one package never imports a file of another (the target is the real
         // file, so a link does not hide it).
@@ -1000,7 +1144,7 @@ impl Plugin for ServerModulePlugin {
     /// option `only_remove_type_imports` would keep as a bare import (ruling 18). The lines stay where they are, so the
     /// map of the module is kept.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code) {
+        if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code, Side::Server) {
             return Ok(None);
         }
         let file = Path::new(split_query(args.id).0);
@@ -1914,6 +2058,17 @@ async fn build_in_span(
     watched.extend(bundler.watch_files().iter().map(|id| id.to_string()));
     let mut seen = std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
 
+    // First (G4): the hook refused the import before its target loaded, and each other error may follow from it.
+    seen.client_imports.sort_by(|a, b| a.key.cmp(&b.key));
+    if let Some(row) = std::mem::take(&mut seen.client_imports).into_iter().next() {
+        if seen.client_imports_more > 0 {
+            tracing::debug!(more = seen.client_imports_more, "the server build refused more imports of client code than it keeps");
+        }
+        let mut chain = import_chain(&owners, &seen.edges, &roots, |id| id == row.importer_id);
+        chain.push(row.target);
+        let (importer, import) = row.key;
+        return Err(BuildError::ClientCodeImported { importer, import, why: row.why.into_boxed_str(), chain });
+    }
     seen.refused.sort_by(|a, b| a.0.cmp(&b.0));
     if let Some((_, error)) = std::mem::take(&mut seen.refused).into_iter().next() {
         return Err(error);
@@ -2267,6 +2422,66 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan wrong-side-imports, rulings 1 and 19 and Q13: the fixed client modules by the text of the import.
+    #[test]
+    fn the_fixed_client_modules() {
+        let refused = [
+            ("react-native", "react-native"),
+            ("react-native/Libraries/x", "react-native"),
+            ("react-native?optional", "react-native"),
+            ("one", "one"),
+            ("one/router", "one"),
+            ("react-dom", "react-dom"),
+            ("react-dom/client", "react-dom"),
+            ("react-dom/test-utils", "react-dom"),
+            ("react-dom/", "react-dom"),
+            ("react-dom/server-x", "react-dom"),
+            ("react-dom/server.", "react-dom"),
+            ("react-dom/serverx", "react-dom"),
+            ("ferrobase:packages", PACKAGES_MODULE),
+            ("ferrobase:packages/file/x", PACKAGES_MODULE),
+        ];
+        for (specifier, module) in refused {
+            assert_eq!(client_module(specifier), Some(module), "{specifier}");
+        }
+        let allowed = [
+            "react",
+            "react/jsx-runtime",
+            "react-dom/server",
+            "react-dom/server.browser",
+            "react-dom/static",
+            "react-dom/static.edge",
+            "react-dom/server/x",
+            "react-native-web",
+            "one-thing",
+            "@one/x",
+            "./one",
+            "ferrobase:packagesx",
+            "ferrobase:server",
+        ];
+        for specifier in allowed {
+            assert_eq!(client_module(specifier), None, "{specifier}");
+        }
+    }
+
+    #[test]
+    fn the_npm_package_of_a_file() {
+        let rows = [
+            ("/app/node_modules/react-dom/cjs/x.js", Some("react-dom")),
+            ("/app/node_modules/.pnpm/react-dom@19/node_modules/react-dom/index.js", Some("react-dom")),
+            ("/app/node_modules/@scope/name/index.js", Some("@scope/name")),
+            ("/app/node_modules/mailer/node_modules/react-native/index.js", Some("react-native")),
+            ("/app/packages/notes/server/index.ts", None),
+            ("/app/node_modules/@scope", None),
+        ];
+        for (path, npm) in rows {
+            assert_eq!(npm_package_of_file(Path::new(path)), npm, "{path}");
+        }
+        assert!(names_client_module("import type { V } from 'react-native'"));
+        assert!(names_client_module("export { type V } from \"one/router\""));
+        assert!(!names_client_module("const one = react + native"));
+    }
 
     /// The file that the resolver of the server bundle gives for `specifier`, imported from `importer` of the fixture
     /// with `kind`.

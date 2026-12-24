@@ -185,9 +185,11 @@ impl PackageImports {
     }
 
     /// Whether the module text `code` may need the `?optional` step (ruling 10): it has a `?optional` import, or it names
-    /// a package of the map (a type-only import of it is dropped, ruling 18). A cheap test before the parse.
-    pub(crate) fn wants_optional_step(&self, code: &str) -> bool {
-        if code.contains(optional::QUERY) {
+    /// a package of the map (a type-only import of it is dropped, ruling 18), or, for the server build, it may name a
+    /// fixed client module (a type-only import of it is dropped, ruling 8 of plan wrong-side-imports). A cheap test
+    /// before the parse.
+    pub(crate) fn wants_optional_step(&self, code: &str, side: Side) -> bool {
+        if code.contains(optional::QUERY) || (side == Side::Server && crate::server_module::names_client_module(code)) {
             return true;
         }
         let named = |npm: &str| code.contains(npm);
