@@ -39,7 +39,8 @@ const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 2
 const ID: &str = "01JTESTTRANSACTION000000010";
 
 /// The filters of the app: the first entry answers by the subject; the second entry refuses a message with the subject
-/// `virus`, and throws too for the subject `throw`. `sizes` gives the byte counts of `headers` (name and value bytes; the test values are ASCII) and of `text`.
+/// `virus`, and throws too for the subject `throw`. `sizes` gives the byte counts of `headers` (name and value bytes;
+/// the test values are ASCII) and of `text`.
 const FILTERS: &str = "import { registries } from 'ferrobase:server'
 const subject = (input) => (input.headers.subject || [''])[0]
 registries.provide('mailproto.filters', (input) => {
@@ -213,8 +214,9 @@ async fn a_js_filter_rejects() {
 /// G3 (ruling 20, M-c; security C43; pre-flight F5): a filter that throws follows `filterFailure`. With the default
 /// `accept` the message goes on with the reason `registry_error`, and the log has one `error` line
 /// `mail_filter_failed` for each failed entry that names the package and the code; two failed entries give the reason
-/// one time. With `tempfail` it is `451 4.7.1` with the reason `registry_tempfail`. An answer that the result check refuses (security C18) is a failure too. With no pool (an app
-/// with no server code) the step changes nothing, also with `tempfail`.
+/// one time. With `tempfail` it is `451 4.7.1` with the reason `registry_tempfail`. An answer that the result check
+/// refuses (security C18) is a failure too. With no pool (an app with no server code) the step changes nothing, also
+/// with `tempfail`.
 #[tokio::test]
 async fn a_throw_follows_filter_failure() {
     let (_h, inst) = with_filters(&[]).await;

@@ -32,8 +32,10 @@ declare module 'ferrobase:server' {
               /** Replaces the score only when it is higher. */
               score?: number
               /**
-               * 1 to 64 characters of `[a-z0-9_]`. The codes of the steps of the chain (`virus`, `dmarc_reject`,
-               * `dmarc_quarantine`, and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`) are refused.
+               * 1 to 64 characters of `[a-z0-9_]`. The codes of the steps of the chain are refused: `virus`,
+               * `dmarc_reject`, `dmarc_quarantine`, the codes of the built-in heuristics (`no_date`, `no_message_id`,
+               * `own_domain_dmarc_fail`, `display_name_address`, `executable_attachment`, `many_recipients`,
+               * `ip_link_only`), and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`.
                */
               reason?: string
               /**

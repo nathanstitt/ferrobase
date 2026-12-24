@@ -3,8 +3,9 @@
 //! [`filter_input`] (the form `MailprotoFilterInput` of `mailproto-registries.d.ts`). The answers apply in catalogue
 //! order. An answer `undefined` or `{}` changes nothing. A `score` replaces the score only when it is higher (ruling
 //! T10-d). A `verdict` sets the action only when it is stronger than the action before it, so a filter never lowers
-//! the action of a step, and a virus stays a virus (ruling T10-b, security C15). A `reason` is added to the reasons. An entry that fails (a throw, a time-out, no
-//! place, an answer that the check of [`crate::registries::check_filter_result`] refuses) follows `filterFailure`.
+//! the action of a step, and a virus stays a virus (ruling T10-b, security C15). A `reason` is added to the reasons.
+//! An entry that fails (a throw, a time-out, no place, an answer that the check of
+//! [`crate::registries::check_filter_result`] refuses) follows `filterFailure`.
 
 use ferrobase_js::EntryOutcome;
 use serde_json::{Map, Value, json};
