@@ -218,12 +218,17 @@ impl Rooms {
         let awareness = room.awareness();
         let snapshot = awareness.snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES);
         let joined = self.next_join();
-        room.lock().conns.insert(conn.id, Member { conn, joined, read_only, sticky: false, warned: false, first_diff: true });
+        room.lock().conns.insert(conn.id, Member { conn: conn.clone(), joined, read_only, sticky: false, warned: false, first_diff: true });
         // Ruling 50: the mark comes before the awareness lock goes, so that no awareness relay reaches the new member
-        // before the hold of its recheck starts. The hold lock comes after the awareness lock in the lock order.
-        if self.access_epoch() != seen {
+        // before the hold of its recheck starts. The hold lock comes after the awareness lock in the lock order. The
+        // snapshot then waits in the hold too: a joiner that the recheck closes gets none of it.
+        let snapshot = if self.access_epoch() == seen {
+            snapshot
+        } else {
             self.queue_room_recheck(room);
-        }
+            room.deliver_snapshot(&conn, joined, snapshot);
+            Vec::new()
+        };
         drop(awareness);
         #[cfg(feature = "test-support")]
         self.hold_join_end();

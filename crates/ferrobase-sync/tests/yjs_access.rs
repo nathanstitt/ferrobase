@@ -1124,8 +1124,91 @@ async fn a_join_recheck_in_one_room_does_not_recheck_another_room() {
     assert_eq!(checks, before + 2, "the recheck of A");
     in_second.release();
     assert_eq!(next_yjs(&mut keeper).await.kind, FrameKind::StateReply);
-    other(&server, "o3").await;
-    assert_eq!(rooms.rechecks(), checks, "the join in room B queued no recheck of room B");
+    // A commit that the room of the pad checks: its entry comes after a recheck of B that the join may have queued, so
+    // once it is checked, that recheck has ended. The pad has three connections with two rules each.
+    pad_row(&server, "pad2").await;
+    assert_eq!(rooms.rechecks(), checks + 6, "the join in room B queued no recheck of room B");
+}
+
+/// Inserts the row `name` of `pads`, and waits for its recheck: the room of the pad is checked.
+async fn pad_row(server: &TestServer, name: &str) -> u64 {
+    write(server, json!([{"op": "insert", "collection": "notes/pads", "row": {"id": test_id(name), "body": document_of(name)}}])).await
+}
+
+/// Ruling 50 on the join path (coordinator ruling, round 4): the awareness snapshot of a join whose recheck is due
+/// waits for that recheck. A joiner whose read right went before the recheck gets `closed` `not_allowed` and no
+/// snapshot.
+#[tokio::test]
+async fn a_joiner_that_lost_the_read_right_gets_no_awareness_snapshot() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut keeper, &document).await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    assert_eq!(next_yjs(&mut keeper).await.kind, FrameKind::Awareness, "the room has an awareness state");
+    let insert = rooms.hold_next_join_insert();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    insert.reached().await;
+    unlink(&server, "members", "d1", "bob").await;
+    let gate = rooms.hold_next_recheck();
+    insert.release();
+    let reply = next_yjs(&mut bob).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    gate.reached().await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert!(frames.is_empty(), "the snapshot waits for the recheck of the join: {frames:?}");
+    gate.release();
+    // The recheck task takes its entries in order: once a later commit is checked, the recheck of the join has ended.
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert_eq!(frames.len(), 1, "only the closed: {frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "not_allowed");
+}
+
+/// The pass twin of the test above: a joiner that keeps the read right gets the awareness snapshot after the recheck
+/// of its join.
+#[tokio::test]
+async fn a_joiner_that_keeps_the_read_right_gets_the_snapshot_after_its_recheck() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut joiner = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut keeper, &document).await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    assert_eq!(next_yjs(&mut keeper).await.kind, FrameKind::Awareness, "the room has an awareness state");
+    let insert = rooms.hold_next_join_insert();
+    joiner.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    insert.reached().await;
+    other(&server, "o1").await;
+    let gate = rooms.hold_next_recheck();
+    insert.release();
+    let reply = next_yjs(&mut joiner).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    gate.reached().await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut joiner).await;
+    assert!(frames.is_empty(), "the snapshot waits for the recheck of the join: {frames:?}");
+    gate.release();
+    // A commit that affects no room is not queued behind the recheck that runs; this one affects d1, so once it is
+    // checked, the recheck of the join has ended. It links a user with no connection: no role changes.
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut joiner).await;
+    let kinds: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.document)).collect();
+    assert_eq!(kinds, [(FrameKind::Awareness, bits(&document))], "{frames:?}");
 }
 
 /// Inserts the row `name` of `other`, which no rule of a document reads, and waits for its recheck.

@@ -248,6 +248,15 @@ impl Room {
         Some(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(update) }))
     }
 
+    /// Sends the awareness snapshot `parts` of a join to its connection `conn` of the join `joined` as room frames, so
+    /// that they wait in the hold while a recheck of the join is due (ruling 50), and go only to a connection that the
+    /// recheck keeps. The caller holds the awareness lock: a relay after the join comes after the snapshot.
+    pub(crate) fn deliver_snapshot(&self, conn: &RoomConn, joined: u64, parts: Vec<Vec<u8>>) {
+        for frame in parts.into_iter().filter_map(|part| self.awareness_frame(part)) {
+            self.deliver(conn, joined, frame);
+        }
+    }
+
     /// The connections of the room other than `conn_id`, with the numbers of their joins.
     fn others(&self, conn_id: u64) -> Vec<(RoomConn, u64)> {
         let inner = self.lock();
