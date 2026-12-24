@@ -607,6 +607,12 @@ describe('the property of the offline queue against the real server', () => {
                 settling = incarnation.notes.delete(id)
                 steps.push(`${client.user}: delete ${id}`)
             } else {
+                // An update that changes nothing makes no transaction with a mutation, so no add: the run would count an
+                // add that never comes and wait for it at a later step. Titles are unique in a run, so a row with this
+                // title is one that the run did not write.
+                if (incarnation.notes.get(id)?.title === title) {
+                    throw new Error(`${client.user}: an update of ${id} to ${title} changes nothing: the row has that title already (a row of another run?)`)
+                }
                 settling = incarnation.notes.update(id, (draft) => {
                     draft.title = title
                 })
