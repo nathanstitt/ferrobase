@@ -768,6 +768,17 @@ Rule: index name follows the core naming (`"ix_users:role,id"` style; match what
 
 - [ ] Red test; migration + schema + list; green; README; commit `core: users(role, id) index; README: an index for a cursor ends with id`.
 
+### Task 28: G125 the call memory limit counts only the call (after G105 merges; merge origin/main first)
+
+(Owner add 2026-12-24. Same group as Tasks 22-25. After the first G118 merge: do not repeat G118's conversion-error fix.)
+
+**Files:** `crates/ferrobase-js/src/engine.rs` (~335 `set_memory_limit` in `Unit::create`, and the call start/end), the setting in `crates/ferrobase/src/server_code_settings.rs` (keep its key; its meaning becomes "memory of one call"), README (server code memory limit part; "The memory limit of server code is not exact"), tests in `crates/ferrobase-js/tests/limits.rs` (or where the memory-limit tests are now).
+
+Controller ruling (name and rule): re-measure after each call. After a runtime loads its packages, it runs a GC, reads its use (`rquickjs` `memory_usage().memory_used_size`), and sets the limit to `loaded + call memory`. At the end of each call on a kept runtime, it runs the GC it already runs (or one), reads the use again, and sets the limit for the next call to `used_now + call memory`. So a lazy chunk that a call loads counts against that call (it must fit in its call memory), and the next call gets its full call memory again. The start log has event `runtime_memory_loaded` with `bytes` (and package count). The README states the rule and the measured empty-app size (measure it in the test run; write the number). Tell the owner the rule name "call memory = the limit above the loaded size".
+
+- [ ] Red tests: `a_large_module_of_package_b_does_not_lower_the_rows_of_package_a` (package A reads N rows in one call near its limit; adding a large module to package B keeps A's call passing — fails today); `a_call_that_runs_out_of_memory_throws_an_error_with_code_out_of_memory` (in server code: `try { big() } catch (e) { return [e instanceof Error, e.code, typeof e.message] }` gives `[true, 'out_of_memory', 'string']`, never null). Implement; green.
+- [ ] Check G105's place counting (`places_of(memory)`) and the 160 MiB/org figure: say in the report how they change (the place size now = loaded + call memory per runtime), and update README text that names them. Commit.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
