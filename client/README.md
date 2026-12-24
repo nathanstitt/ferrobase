@@ -288,6 +288,17 @@ routes.get('/hello', async () => {
 - `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
+### `after` hooks: safe to run again
+
+The commit of a write stores one run for each `after` hook of each changed record. A run that throws, passes its limit or is cut by a stop runs again later, with the delays and the attempts of a job. Thus a run happens at least one time, and it can happen more than one time. The main README has the full rules ("`after` hooks are durable").
+
+- Make each `after` hook safe to run again. Its writes through `db` have write keys, so a write that committed is not done again.
+- For an effect outside the database (a mail, a `fetch`), use `run.id` as the key. The context has `run: { id: string; attempt: number }` (type `AfterRun`): `id` is the same at each attempt, and `attempt` is 1 for the first run.
+- `record` is the row at the commit. The runs have no order. When the hook needs the current row, read it with `db.get`.
+- A waiting run runs with the values that the current build captures, so a handler reads what it needs from the record and the context, not from captured values.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load (`after_hook_duplicate`).
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import (of the app, of a package bare entry or subpath, or of npm). Else the build stops (`after_hook_function`).
+
 ### The DAV package: `dav.files` and `dav.hooks`
 
 The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
@@ -358,6 +369,8 @@ const { afterFailed, afterAttemptsFailed } = await server.hooks.settled() // no 
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+`server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start of the server. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
 
 `server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
 

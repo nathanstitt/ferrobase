@@ -206,15 +206,18 @@ hooks.beforeCommit('notes/notes', async ({ changes, db }: BeforeCommitContext<'n
         }
     }
 })
-hooks.after('notes/notes', 'create', async ({ record, seq, db }: AfterCreateContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'create', async ({ record, seq, run, db }: AfterCreateContext<'notes/notes'>) => {
     const full: Db = db
     await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
-    log.info('notes.after', 'made', { seq })
+    const key: string = run.id
+    const attempt: number = run.attempt
+    log.info('notes.after', 'made', { seq, key, attempt })
 })
-hooks.after('notes/notes', 'update', ({ record, old }: AfterUpdateContext<'notes/notes'>) => {
-    log.info('notes.after', 'changed', { from: old.title, to: record.title })
+hooks.after('notes/notes', 'update', ({ record, old, run }: AfterUpdateContext<'notes/notes'>) => {
+    log.info('notes.after', 'changed', { from: old.title, to: record.title, run: run.id })
 })
-hooks.after('notes/notes', 'delete', ({ record, user, authority }: AfterDeleteContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'delete', ({ record, user, authority, run }: AfterDeleteContext<'notes/notes'>) => {
+    log.info('notes.after', 'attempt', { attempt: run.attempt })
     const caller: UserDb | null = user === null ? null : db.as(user)
     log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null, full: authority === 'full' })
 })

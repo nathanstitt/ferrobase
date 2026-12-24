@@ -1,8 +1,8 @@
 //! Functions of Rust packages that a client calls over the sync socket (plan 2d-1, Task 8; spec 2d section 8; rulings 10,
 //! 15, 16, 17). A Rust package gives its functions with [`crate::rust_package::RustPackage::functions`]; the binary keeps
 //! them in a table beside the table of the JS functions, and a `call` frame runs a function of either kind with the same
-//! rules: the scope of the function, the wall backstop of the call limit, the recheck of the caller before each write, and the commit sequence
-//! of the call.
+//! rules: the scope of the function, the wall backstop of the call limit, the recheck of the caller before each write, and
+//! the commit sequence of the call.
 //!
 //! A write of a function goes through one of two doors. [`RustCall::db`] acts for the caller: the rules of the caller hold
 //! for each op, and a token that may not write has no write. [`RustCall::admin`] is the database of the package, with full

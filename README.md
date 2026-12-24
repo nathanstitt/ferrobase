@@ -2178,11 +2178,11 @@ fn functions(&self) -> Vec<RustFunction> {
 - **The same rules as JS.** These rules are the same for the two kinds of package:
   - the name rules: `rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start
   - the `read` scope rule
-  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-limit-ms`
+  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-wall-limit-ms` (a JS function also has the CPU limit `--call-limit-ms`)
   - the `seq` rule and the whitelist of error codes.
 
   A function of an inactive package is `unknown_function`.
-- **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
+- **The call limit.** A Rust function runs as a tokio task. It has no CPU meter, so it runs under the wall backstop of the call limit, `--call-wall-limit-ms` (30 s by default), not under the CPU limit `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
 - **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
 **Channels.** A Rust package defines channels, as a JS package does with `channels.define` (see "Channels" in "Sync protocol"). The package returns them from `RustPackage::channels`. The default is no channel. A `RustChannel` has a short `name` (the full name is `<package>.<name>`), a `subscribe` rule, an optional `publish` rule (`None`: no client can publish), and optional `max_bytes` (1 to 65,536) and `publish_per_second` (1 to 50). `None` for a bound takes the setting.
@@ -2200,7 +2200,7 @@ fn channels(&self) -> Vec<RustChannel> {
 ```
 
 - **`RustChannelRule`** is `SignedIn`, `Row { collection, can }` (`RowCan::Read` or `RowCan::Update`) or `Function(handler)`. Each has the meaning and the checks of the JS rule. A row rule is checked again after commits, as in JS.
-- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under `--call-limit-ms`. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
+- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under the wall backstop `--call-wall-limit-ms`, as a Rust function does. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
 - **The start checks** are those of `channels.define`: `channel_name_taken`, `channel_name_package`, and `registration` for a bad name, a bad bound or a row collection that does not exist. A row collection of a package that is not a peer is `collection_not_a_peer`. A failed check stops the start of the package. A channel of an inactive package is `unknown_channel`.
 - **Publish.** `PackageContext::channels()` gives a `PackageChannels` handle (`None` when the binary gave no hub). `publish(channel, key, data)` takes the full name of a channel of the package and sends the message at once, with `from: null`. Its errors are those of `channels.publish` of JS: `unknown_channel`, `channel_name_package` (a channel of another package, whether it exists or not), `invalid_channel_key` and `message_too_large`. A Rust package has no transaction open across an `.await`, so it does not hold a message for a commit. To publish about a write, call `publish` after `PackageDb::write` returns: the write has committed then, and a subscriber gets the `commit` frame of the write before the message.
 
@@ -5118,7 +5118,7 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **Calls at the same time.** The calls of one connection run at the same time. The answers come in the order in which the calls end, not in the order of the frames.
 - **At most once.** A call has no key and the server does not store it. A client that loses the socket before the answer does not know if the function ran (`unknown_outcome`), and does not send the call again. A function that must be safe to repeat takes its own key in `args` and checks it, for example with `kv`.
 - **The id.** The id of a `call` has its own space: it does not meet the ids of `sub`, `agg` and `write`. An id of a call that has no answer yet cannot be used again (`id_in_use`, in a `callResult`). A call before `hello` gets an `error` frame `not_ready`.
-- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and `serverCode.callLimitMs` (`--call-limit-ms`) with the routes. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
+- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and the call limits `serverCode.callLimitMs` (`--call-limit-ms`, CPU time) and `serverCode.callWallLimitMs` (`--call-wall-limit-ms`, wall time) with the routes. `ready.limits.callLimitMs` gives the wall backstop, the longest time that a call can take, so the client waits that long for an answer. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
 - **The caller is checked again.** Before each write, `begin` and commit of a call, the server reads the session row (or the API token row) of the connection again. It does not check the access token of the `hello` again: the socket lives as long as the session, and the access token can expire first. Raw SQL is checked as a write, also a `SELECT`. The issue and the use of a code (`codes.issue`, `codes.redeem`) are checked as writes too. An ended session, a revoked API token, or a disabled or deleted user gives `session_ended`, and the write does not occur. A fault of this check (not a refusal) gives `server_busy` for that write. The socket stays open.
 - **The close with 4003.** When a check finds the caller gone, the answer of the call is `session_ended`, and the server closes the socket with 4003 after the answer. This occurs also when the function catches the refusal and returns a value. The server closes the socket for the check, not for the code: a function that throws `session_ended` itself does not close the socket.
 - **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
@@ -5374,7 +5374,7 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 
 - **The name** follows the rules of `rpc.define`: `<package>.<name>`, with the package of the module that calls `define` (`channel_name_package`), and a second `define` of a name is `channel_name_taken`.
 - **The options.** `subscribe` is required. `publish` is optional: with no `publish`, no client can publish. `maxBytes` (1 to 65,536; default `channels.maxMessageBytes`) bounds the JSON text of one message, from a client and from server code. `publishPerSecond` (1 to 50; default `channels.publishPerSecond`) bounds the client publishes of one subscription, with a burst of two times it. A bad value, a missing `subscribe`, a bad rule, an option key that is not one of these four, and a row rule of a collection that the package cannot address (also one that does not exist) are load errors with the code `registration`.
-- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under `--call-limit-ms`, as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
+- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under the call limits (`--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time), as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
 - **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
 - **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
 
@@ -5385,9 +5385,51 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `guard` | Before the transaction of a write, with the values that the client sent | Refuse the write with `reject`. It has no write access to the transaction |
 | `before` | In the transaction, for each record, before the write | Change the record, refuse the write, write other records |
 | `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
-| `after` | After the commit, outside the transaction | Do slow work, write, enqueue jobs. Its errors go to the log only |
+| `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
 The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+### `after` hooks are durable
+
+The commit of a write stores one run for each `after` hook of each changed record, in the same transaction. Thus a write that commits always has its runs, and a write that rolls back has none. This is true for a client batch, a server `db.transaction`, a system write (for example a user that the auth service makes) and a raw SQL statement in a transaction with a record write. A raw SQL statement alone starts no `after` hook.
+
+A run that throws, passes its limit, or is cut by a stop of the server runs again after 10 s, 20 s, 40 s and so on (`--job-retry-base-ms`, up to `--job-retry-max-ms`), up to `--job-attempts` runs. After the last run it is `failed`, and it stays in `_jobs` (kind `after`) for `--failed-job-retention-days`. No run is lost when many runs wait: `--after-hook-backlog` is a warning level only.
+
+**Make each `after` hook safe to run again.** A run happens at least one time, and it can happen more than one time. Its writes through `db` have write keys, so a write that committed is not done again. For an effect outside the database (a mail, a `fetch`), use `run.id` of the context as the key: `run` is `{ id, attempt }`, `id` is the same at each attempt, and `attempt` is 1 for the first run. The runs have no order: a retry can come after a run of a later commit. `record` is the row at the commit, and `user` is the user at the commit. When the hook needs the current row, read it with `db.get`. Before the hook acts for a user, read the user again.
+
+```ts
+import { hooks } from 'ferrobase:server'
+
+// `fetch` is a web global of server code.
+hooks.after('notes/notes', 'create', async ({ record, run, db }) => {
+    const note = await db.get('notes/notes', record.id)
+    if (note === null) return
+    await fetch('https://mail.example.com/send', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': run.id },
+        body: JSON.stringify({ subject: note.title }),
+    })
+})
+```
+
+**A run finds its hook by a fingerprint.** The build records a fingerprint of the source text of each function that a `hooks.after` call gets. A run finds its hook among the `after` hooks of the same package, collection and operation by that fingerprint. Thus a run of a hook finds that hook also when a new build changes the order of the hooks. After a new build, a waiting run of a hook whose code changed, or that was removed, does not run: it ends with the `info` event `after_hook_gone`. A waiting run runs with the values that the current build captures, so a handler reads what it needs from the record and the context, not from captured values.
+
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import: of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops with `after_hook_function`, with the file, the line and the column.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load with `after_hook_duplicate`.
+
+A run runs on the current build: a commit made just before a new build runs the hook of the new build. A run has full authority and no caller, as a job. A failed `after` run fails a fresh seed run, as a failed job does.
+
+The events of the runs:
+
+| Event | Level | When |
+|---|---|---|
+| `after_hook_attempt_failed` | `warn` | A run failed, and it runs again later |
+| `after_hook_failed` | `error` | The last run failed. The run is `failed` |
+| `after_hook_gone` | `info` | The build has no hook with the fingerprint of the run. The run ends and does not run |
+| `after_hook_recovered` | `info` | At the start: the runs that a stop cut wait again, or are `failed` at the attempts limit (also an `after_hook_failed` for each) |
+| `after_hook_backlog` | `warn` | More runs wait than `--after-hook-backlog`. At most one time in 60 s, with the count |
+
+In the tests of an app, `server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it. It gives `{ afterFailed, afterAttemptsFailed }`: the runs that are `failed` and the failed attempts since the start of the test server. When the after runner has stopped, `/_test/settled` answers 503 (`server_stopping`). See "Tests" in `client/README.md`.
 
 ### The seat rule
 
@@ -5419,7 +5461,7 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 
 ### Limits and their flags
 
-Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
+Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`, `FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS` for `--call-wall-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
 
 | Limit | Default | Flag |
 |---|---|---|
@@ -5428,7 +5470,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
-| JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
+| JS of one call with no `await`, on a shared thread: the CPU time of the turn. A turn also ends at a wall backstop of three times the limit, from the start of the turn | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
@@ -5438,18 +5480,19 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
 | Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
-| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
+| The CPU time of a route call (not a `stream` route), one run of an `after` hook, one run of a job, one call of a function (`rpc.define`) or one channel function rule. The time in which the call waits does not count | 10 s | `--call-limit-ms` |
+| Wall time of the same calls: the backstop of the call limit, so that a call that waits still ends. A Rust function and a Rust rule have no CPU meter: they end at this limit | Three times `--call-limit-ms` (30 s by default). A given value must not be below `--call-limit-ms` | `--call-wall-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
-| `after` runs that wait | 10,000 | `--after-hook-backlog` |
+| `after` runs that wait, above which the log gets the `warn` event `after_hook_backlog` (at most one time in 60 s, with the count). It is a warning level only: no run is dropped | 10,000 | `--after-hook-backlog` |
 | Jobs at one time | 4 for each shared thread | `--job-concurrency` |
-| Runs of a job before it fails | 5 | `--job-attempts` |
-| Delay before the second run of a job | 10 s | `--job-retry-base-ms` |
-| Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
-| How long a failed job is kept | 7 days | `--failed-job-retention-days` |
+| Runs of a job, or of an `after` hook, before it fails | 5 | `--job-attempts` |
+| Delay before the second run of a job or of an `after` hook | 10 s | `--job-retry-base-ms` |
+| Largest delay before a run of a job or of an `after` hook | 1 h | `--job-retry-max-ms` |
+| How long a failed job or a failed `after` run is kept | 7 days | `--failed-job-retention-days` |
 | Route calls at one time | Half of the places of the shared threads. At most 1,000,000 | `--route-calls` |
 | Wait of a route call for a place | 5 s. At most 1 minute | `--route-wait-ms` |
 | Body of a route that is not a `stream` route | 1 MiB. At most 256 MiB | `--route-body-limit-mb` |
@@ -5459,7 +5502,9 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
-A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`), and uses at most `--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+
+**The call limits count CPU time.** A route call, an `after` run, a job run, a function call (`rpc.define`) and a channel function rule can use 10 s of CPU time (`--call-limit-ms`). The time in which the call waits (for the database, a `fetch`, a place on the CPU) does not count. Many calls take turns on one shared thread, and each call counts only the CPU time of its own turns. A call also ends at 30 s of wall time (`--call-wall-limit-ms`, by default three times the call limit), so a call that waits for ever still ends. The span of a call that passed a limit names the limit in its field `reason`: `cpu` for the CPU limit, `call` for the wall backstop, `turn` for the turn limit. A listener call and a registry call use their own limits in the same way: CPU time, with a wall backstop of three times the limit. A Rust function and a Rust rule have no CPU meter: they end at the wall backstop. The limit of JS with no `await` on a shared thread (`--shared-turn-limit-ms`, 1 s) is CPU time of the turn too, with a wall backstop of three times the limit. If the CPU clock of a thread cannot be read, the limit counts wall time. A `stream` route keeps its wall limit (`--route-stream-limit-ms`). A seed call keeps its own limit (`seed.limitMs`).
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
@@ -5491,6 +5536,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
 - A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
+- An `after` run is a row of `_jobs` too (kind `after`), with the same attempts, delays and retention (see "`after` hooks are durable"). The job runner and the after runner each run only the rows of their own kind.
 
 ### Registries
 
@@ -5597,7 +5643,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 | `listeners.maxConnectionsPerAddress` | `--listeners-max-connections-per-address` | 32 | 10,000 | Open connections of one peer address on all JS listeners together |
 | `listeners.calls` | `--listeners-calls` | a quarter of the places | the places | Listener calls at one time |
 | `listeners.waitMs` | `--listeners-wait-ms` | 5,000 | 60,000 | Wait of a call for a place. 0 refuses at once when no place is free |
-| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | Time limit of one call. At least 1 |
+| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | CPU time limit of one call. A call also ends at a wall backstop of three times this limit. At least 1 |
 | `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
 | `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
 
@@ -5737,7 +5783,7 @@ Flags of `serve`:
 - `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
-- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
+- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the wall backstop of the call limit (`--call-wall-limit-ms`) in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limits of the routes: `--route-calls`, `--route-wait-ms`, `--call-limit-ms` (CPU time) and `--call-wall-limit-ms` (wall time) (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes a call limit is `timeout`, with the `seq` of the writes that already committed.
 - `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>`, `--convert-timeout-ms <ms>` and `--convert-background-workers <n>` (1 by default, 1 to 64): the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
 - `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
@@ -6163,7 +6209,7 @@ The router writes the `set` of each org into `orgs/<slug>/runtime/set.json`. It 
 - the plan's `set`;
 - `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`;
 - `backup.s3.prefix` = `<plan prefix>/<org id>`, or `<org id>` when the plan has no prefix, when the plan's `set` or the env sources of the org set `backup.target` to `s3` or give a `backup.s3.*` key. `files.s3.prefix` has the same rule with `files.store` and the `files.s3.*` keys. Only these sources can hold the operator's S3 keys, so those keys never reach the objects of another org. An org with a local store gets no prefix, and its open logs no `files_s3_keys_unused` or `backup_s3_keys_unused`.
-- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`.
+- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`. Two ceilings are wall backstops: `serverCode.callWallLimitMs` and `serverCode.hookWallLimitMs`. When the plan does not give a backstop, the router calculates it from the plan's limit with the rule of the core: `serverCode.callWallLimitMs` is 3 × `serverCode.callLimitMs`, and `serverCode.hookWallLimitMs` is `serverCode.transactionHookLimitMs`. Thus a plan that raises a limit does not get a backstop below that limit, which the core refuses.
 
 The `operator.env` of the org is the reset link line (see `[apps]`), then `<root>/operator.env`, then `control/orgs/<slug>.env` (it wins). Only `FERROBASE_*` lines are kept. At least one of the two sources must exist, and each must be a regular file of the router's uid with the mode 0600 or 0400. Else the org does not open. `FERROBASE_SECRET_KEY` is refused in both: each org makes its own `secret.key`. Both files are written through a temp file, an fsync and a rename. A shard never owns `control/`, so a shard cannot change its own env source.
 
@@ -6455,7 +6501,7 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `too_many_calls` | `callResult` | The connection already has `rpc.maxInFlight` calls with no answer |
 | `result_too_large` | `callResult`, with `seq` when a write stayed | The answer does not fit in one frame. The writes of the call stay committed |
 | `id_in_use` | `callResult` | A call with this id has no answer yet |
-| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
+| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms` (CPU time) or `--call-wall-limit-ms` (wall time). The writes that committed stay |
 | `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
 | `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
 | `session_ended` | `callResult` | The check before a write found the caller gone. The server closes the socket with 4003. A function that throws this code itself does not close the socket |
