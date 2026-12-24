@@ -6,5 +6,4 @@ export default defineManifest({
     description: 'A package whose route starts a demo session',
     peerVersions: { ferrobase: '*' },
     server: 'server/index.ts',
-    capabilities: { sessions: { start: ['guest'], demo: true } },
 })

@@ -20,7 +20,6 @@ use ferrobase::package_sessions_service::PackageSessionsService;
 use ferrobase::routes_http::{AuthRouteCaller, MasterTokenKey, RouteService, RouteSettings, router};
 use ferrobase_auth::mail::AUTH_TEMPLATES;
 use ferrobase_auth::test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth};
-use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{FrozenTimer, PackageName, Schema};
 use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_mail::templates::Templates;
@@ -65,22 +64,11 @@ fn proof_options(email: &str) -> Value {
 }
 
 impl Scene {
-    /// The scene of a package `demo` with no grant `sessions`.
+    /// The scene of a package `demo`. `admin` is the one manager role and `owner` the first role, so `guest` is a role
+    /// that a package can give.
     async fn start() -> Scene {
-        Scene::with_sessions(None).await
-    }
-
-    /// The scene of a package `demo` with the grant `sessions` `grant`. `admin` is the one manager role and `owner` the
-    /// first role, so `guest` is a role that the grant can give.
-    async fn with_sessions(grant: Option<SessionsGrant>) -> Scene {
         let app = server_code::fixture_copy("package_sessions");
-        let mut bundle = server_code::built_bundle(app.path()).await;
-        if let Some(grant) = grant {
-            let demo = PackageName::parse("demo").unwrap();
-            let mut grants = bundle.grants.of(&demo).cloned().unwrap_or_default();
-            grants.sessions = Some(grant);
-            bundle.grants.set(demo, grants);
-        }
+        let bundle = server_code::built_bundle(app.path()).await;
         let schema_json = compiled_schema(app.path()).await;
         let patch = SettingsPatch::default()
             .app_schema(&schema_json)
@@ -363,11 +351,6 @@ async fn a_failed_proof_redeem_counts_in_class_t() {
     assert_eq!(limited["code"], "rate_limited", "the 31st redeem from the address: {limited}");
 }
 
-/// The grant `sessions` of the ensure tests: sessions of `guest`, and new users of `guest`.
-fn guest_grant() -> SessionsGrant {
-    SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None }
-}
-
 impl Scene {
     /// The body of a route that redeems a new email-proof code of `proved` and then calls `ensure` of `email`.
     async fn proved_body(&self, proved: &str, email: &str) -> Value {
@@ -400,11 +383,10 @@ impl Scene {
 
 /// A route that redeems an email-proof code and then calls `ctx.auth.users.ensure` with the email in another case
 /// form makes the user (`created: true`, the normal form); the same again finds it (`created: false`). An rpc call and a
-/// call inside `ctx.admin.db.transaction` are `unavailable_here`; a package with no grant `sessions` is
-/// `capability_missing`.
+/// call inside `ctx.admin.db.transaction` are `unavailable_here`. The package has no grant and no manifest field for it.
 #[tokio::test]
 async fn ensure_after_redeem_in_one_route() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let body = scene.proved_body("ann@example.com", "ANN@example.com").await;
     let made = scene.call("POST", "/ensure-after-redeem", &body).await;
     let user = &made["ok"]["user"];
@@ -428,11 +410,6 @@ async fn ensure_after_redeem_in_one_route() {
     let refused = scene.call("POST", "/ensure-in-transaction", &in_transaction).await;
     assert_eq!(refused["code"], "unavailable_here", "in a transaction: {refused}");
     assert_eq!(scene.rpc_ensure("ann@example.com").await, json!({ "code": "unavailable_here" }), "in an rpc call");
-
-    let bare = Scene::start().await;
-    let body = bare.proved_body("ann@example.com", "ann@example.com").await;
-    let refused = bare.call("POST", "/ensure-after-redeem", &body).await;
-    assert_eq!(refused["code"], "capability_missing", "no grant: {refused}");
 }
 
 impl Scene {
@@ -483,7 +460,7 @@ impl Scene {
 /// session is live.
 #[tokio::test]
 async fn one_start_per_call() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let answer = scene.call("POST", "/start-twice", &body).await;
@@ -499,7 +476,7 @@ async fn one_start_per_call() {
 /// A start that is refused writes no row and gives the slot back: a second start in the same call passes.
 #[tokio::test]
 async fn a_refused_start_gives_the_slot_back() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let answer = scene.call("POST", "/start-retry", &body).await;
@@ -513,7 +490,7 @@ async fn a_refused_start_gives_the_slot_back() {
 /// plain route starts (`one_start_per_call`).
 #[tokio::test]
 async fn start_is_refused_outside_a_route() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let rpc = scene.rpc_value("demo.start", json!({ "user": user.id })).await;
     assert_eq!(rpc, json!({ "code": "unavailable_here" }), "in an rpc call");
@@ -602,7 +579,7 @@ impl Scene {
 /// cross-site request are `origin_refused` (403), write no session and set no cookie.
 #[tokio::test]
 async fn a_foreign_origin_cannot_start_a_browser_session() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let cases: [&[(&str, &str)]; 2] =
         [&[("origin", "https://evil.example")], &[("origin", TEST_PUBLIC_URL), ("sec-fetch-site", "cross-site")]];
@@ -619,7 +596,7 @@ async fn a_foreign_origin_cannot_start_a_browser_session() {
 /// attributes of spec 7.2; the cookie refreshes the session (R3).
 #[tokio::test]
 async fn a_browser_start_gets_the_cookie_from_rust() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let sent = scene.send("/start", &body, &[("origin", TEST_PUBLIC_URL), ("sec-fetch-site", "same-origin")]).await;
@@ -641,7 +618,7 @@ async fn a_browser_start_gets_the_cookie_from_rust() {
 /// A start with no `Origin` (a native client) gets the refresh token in the body and no cookie.
 #[tokio::test]
 async fn a_native_start_gets_the_refresh_token_in_the_body() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let sent = scene.send("/start", &body, &[]).await;
@@ -654,7 +631,7 @@ async fn a_native_start_gets_the_refresh_token_in_the_body() {
 /// cookie of its start.
 #[tokio::test]
 async fn a_route_cookie_cannot_pose_as_the_refresh_cookie() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let sent = scene.send("/start-cookie", &body, &[("origin", TEST_PUBLIC_URL)]).await;
@@ -668,7 +645,7 @@ async fn a_route_cookie_cannot_pose_as_the_refresh_cookie() {
 /// `route_failed` and sets no cookie.
 #[tokio::test]
 async fn a_route_that_throws_after_start_ends_the_session() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     for (path, status) in [("/start-throw", 500), ("/start-503", 503)] {
         let user = scene.auth.make_user("guest").await;
         let body = scene.start_body(&user).await;
@@ -685,7 +662,7 @@ async fn a_route_that_throws_after_start_ends_the_session() {
 /// cookie, and the session ends with the reason `route_failed` when the start commits.
 #[tokio::test]
 async fn a_start_that_finishes_after_the_answer_is_ended() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let (held, release) = scene.auth.database().hold_next_write_for_tests("system");
@@ -704,7 +681,7 @@ async fn a_start_that_finishes_after_the_answer_is_ended() {
 /// in the HEAD of that route, throws `invalid_request` and writes no session.
 #[tokio::test]
 async fn a_get_or_head_route_cannot_start() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let path = format!("/start-get?user={}", user.id);
     let got = scene.send_method("GET", &path, None, &[]).await;
@@ -719,7 +696,7 @@ async fn a_get_or_head_route_cannot_start() {
 /// with no `Origin` its start is `origin_refused` (403), with no session and no cookie.
 #[tokio::test]
 async fn a_fetch_metadata_header_marks_a_browser() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     for header in [("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")] {
         let body = scene.start_body(&user).await;
@@ -734,7 +711,7 @@ async fn a_fetch_metadata_header_marks_a_browser() {
 /// session with the reason `route_failed`: the drop of the request closes the slot.
 #[tokio::test]
 async fn a_dropped_request_ends_its_session() {
-    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let scene = Scene::start().await;
     let user = scene.auth.make_user("guest").await;
     let body = scene.start_body(&user).await;
     let (held, release) = scene.auth.database().hold_next_write_for_tests("write");

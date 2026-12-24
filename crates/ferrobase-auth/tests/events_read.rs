@@ -903,14 +903,13 @@ async fn manager_payloads_hold_no_secret() {
     let service = auth.auth().clone();
     let ensured = ferrobase_spawn::spawn_blocking(move || {
         let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
-        let grant = ferrobase_data::grants::SessionsGrant { start: vec!["guest".into()], create: Some("guest".into()), demo: None };
         let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
         let ip = std::net::IpAddr::from([127, 0, 0, 1]);
         service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
             package: &package,
-            grant: &grant,
             proof,
             email: "made@example.test",
+            role: "guest",
             name: None,
             ip,
             user_agent: "a browser",

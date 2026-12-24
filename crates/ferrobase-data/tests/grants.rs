@@ -2,112 +2,25 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::PackageName;
-use ferrobase_data::grants::{Capability, DemoGrant, Grants, PackageGrants, SessionsGrant, UrlHost, host_matches, pattern_covers};
+use ferrobase_data::grants::{Capability, Grants, PackageGrants, UrlHost, host_matches, pattern_covers};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
 fn grants(fetch: &[&str], sql: bool, listen: &[&str]) -> Grants {
-    Grants {
-        fetch: fetch.iter().map(ToString::to_string).collect(),
-        sql,
-        listen: listen.iter().map(ToString::to_string).collect(),
-        sessions: None,
-    }
-}
-
-fn texts(items: &[&str]) -> Vec<String> {
-    items.iter().map(ToString::to_string).collect()
-}
-
-fn sessions(start: &[&str], create: Option<&str>, demo: Option<DemoGrant>) -> SessionsGrant {
-    SessionsGrant { start: texts(start), create: create.map(ToString::to_string), demo }
-}
-
-fn with_sessions(grant: SessionsGrant) -> Grants {
-    Grants { sessions: Some(grant), ..Grants::default() }
-}
-
-/// The stored form has the key `sessions`; a text of the three older keys has no sessions grant.
-#[test]
-fn sessions_round_trip() {
-    let text =
-        r#"{"fetch":[],"sql":false,"listen":[],"sessions":{"start":["member","guest"],"create":"guest","demo":{"maxStartsPerHour":60}}}"#;
-    let parsed = Grants::parse(text).unwrap();
-    let demo = DemoGrant { max_starts_per_hour: Some(60) };
-    assert_eq!(parsed, with_sessions(sessions(&["member", "guest"], Some("guest"), Some(demo))));
-    assert_eq!(parsed.to_json(), text);
-    let plain = r#"{"fetch":[],"sql":false,"listen":[],"sessions":{"start":["member"],"create":null,"demo":null}}"#;
-    assert_eq!(with_sessions(sessions(&["member"], None, None)).to_json(), plain);
-    assert_eq!(Grants::parse(plain).unwrap(), with_sessions(sessions(&["member"], None, None)));
-    assert_eq!(Grants::parse(r#"{"fetch":[],"sql":true,"listen":[]}"#).unwrap().sessions, None);
-    for bad in [
-        r#"{"sessions":{"start":["member"],"other":1}}"#,
-        r#"{"sessions":{"start":["member"],"demo":{"other":1}}}"#,
-        r#"{"sessions":{"create":"guest"}}"#,
-        r#"{"sessions":true}"#,
-    ] {
-        assert!(Grants::parse(bad).is_err(), "{bad}");
-    }
-}
-
-/// A stored sessions grant covers only the same ask; the grant in force of an uncovered ask has no sessions.
-#[test]
-fn sessions_covers_only_the_same_ask() {
-    let stored = with_sessions(sessions(&["member"], None, None));
-    let same = with_sessions(sessions(&["member"], None, None));
-    let wider = with_sessions(sessions(&["member", "guest"], None, None));
-    let demo = with_sessions(sessions(&["member"], None, Some(DemoGrant::default())));
-    assert!(same.asks(Capability::Sessions));
-    assert!(!Grants::default().asks(Capability::Sessions));
-    assert_eq!(stored.covers(&same), Vec::<Capability>::new());
-    assert_eq!(stored.covers(&wider), [Capability::Sessions]);
-    assert_eq!(stored.covers(&demo), [Capability::Sessions]);
-    assert_eq!(Grants::default().covers(&same), [Capability::Sessions]);
-    assert_eq!(stored.covers(&Grants::default()), Vec::<Capability>::new());
-    assert_eq!(Grants::effective(&stored, &same).sessions, same.sessions);
-    assert_eq!(Grants::effective(&stored, &wider).sessions, None);
-    assert_eq!(Grants::effective(&stored, &demo).sessions, None);
-    assert_eq!(Grants::default().with_from(&wider, Capability::Sessions), wider);
-    assert_eq!(wider.without(Capability::Sessions), Grants::default());
-    assert_eq!(same.value_of(Capability::Sessions), serde_json::json!({"start": ["member"], "create": null, "demo": null}));
-    assert_eq!(Capability::parse("sessions"), Some(Capability::Sessions));
-}
-
-/// `role_problem` names the first bound that a sessions grant breaks.
-#[test]
-fn role_problem_names_each_bound() {
-    let (roles, managers) = (texts(&["owner", "admin", "member", "guest"]), texts(&["admin"]));
-    let problem = |grant: SessionsGrant| grant.role_problem(&roles, &managers, "owner");
-    let first = problem(sessions(&["owner"], None, None)).expect("owner is the first role");
-    assert!(first.contains("owner") && first.contains("auth.firstRole"), "{first}");
-    let manager = problem(sessions(&["admin"], None, None)).expect("admin is a manager role");
-    assert!(manager.contains("admin") && manager.contains("auth.managerRoles"), "{manager}");
-    let unknown = problem(sessions(&["nobody"], None, None)).expect("nobody is not a role");
-    assert!(unknown.contains("nobody") && unknown.contains("auth.roles"), "{unknown}");
-    let create = problem(sessions(&["member"], Some("guest"), None)).expect("guest is not in start");
-    assert!(create.contains("guest") && create.contains("sessions.create"), "{create}");
-    assert_eq!(problem(sessions(&["member", "guest"], Some("guest"), None)), None);
-    // Each text names the settings that an operator can change.
-    assert!(first.contains("set auth.firstRole"), "{first}");
-    assert!(manager.contains("take it out of auth.managerRoles"), "{manager}");
-    assert!(unknown.contains("add it to auth.roles"), "{unknown}");
-    assert!(create.contains("sessions.start"), "{create}");
-    // The default settings (one role, `member`, which is also the first role): the text says what to set.
-    let default = sessions(&["member"], None, None).role_problem(&texts(&["member"]), &[], "member").expect("the first role");
-    assert!(default.contains("auth.roles") && default.contains("auth.firstRole"), "{default}");
+    Grants { fetch: fetch.iter().map(ToString::to_string).collect(), sql, listen: listen.iter().map(ToString::to_string).collect() }
 }
 
 /// G1: the column reads and writes one form.
 #[test]
 fn the_grants_column_reads_and_writes_one_form() {
     assert_eq!(Grants::parse("{}").unwrap(), Grants::default());
-    let text = r#"{"fetch":["api.example.com"],"sql":true,"listen":["feed"],"sessions":null}"#;
+    let text = r#"{"fetch":["api.example.com"],"sql":true,"listen":["feed"]}"#;
     let parsed = Grants::parse(text).unwrap();
     assert_eq!(parsed, grants(&["api.example.com"], true, &["feed"]));
     assert_eq!(parsed.to_json(), text);
-    assert_eq!(Grants::default().to_json(), r#"{"fetch":[],"sql":false,"listen":[],"sessions":null}"#);
+    assert_eq!(Grants::default().to_json(), r#"{"fetch":[],"sql":false,"listen":[]}"#);
     for bad in [r#"{"extra":1}"#, r#"{"sql":"yes"}"#, "[]", "null", r#"{"sql":false,"sql":true}"#] {
         assert!(Grants::parse(bad).is_err(), "{bad}");
     }

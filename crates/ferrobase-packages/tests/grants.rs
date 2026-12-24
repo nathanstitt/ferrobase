@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::PackageName;
-use ferrobase_data::grants::{Capability, Grants, SessionsGrant};
+use ferrobase_data::grants::{Capability, Grants};
 use ferrobase_packages::grants::{GrantInput, GrantSpec, GrantState, asked_of};
 use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
 use ferrobase_packages::plan::{Change, ChangeKind, Installed, Plan, PlanInput, PlanRefusal, plan};
@@ -39,16 +39,11 @@ fn hosts(list: &[&str]) -> Vec<String> {
 }
 
 fn crm(version: &str, fetch: &[&str], sql: bool) -> CompiledManifest {
-    manifest("crm", version, PackageKind::Js, Capabilities { fetch: hosts(fetch), sql, listen: Vec::new(), sessions: None })
+    manifest("crm", version, PackageKind::Js, Capabilities { fetch: hosts(fetch), sql, listen: Vec::new() })
 }
 
 fn fbtest() -> CompiledManifest {
-    manifest(
-        "fbtest",
-        "0.0.1",
-        PackageKind::Rust,
-        Capabilities { fetch: Vec::new(), sql: false, listen: hosts(&["fbtest-hook"]), sessions: None },
-    )
+    manifest("fbtest", "0.0.1", PackageKind::Rust, Capabilities { fetch: Vec::new(), sql: false, listen: hosts(&["fbtest-hook"]) })
 }
 
 fn installed(manifest: CompiledManifest, stored: Grants) -> Installed {
@@ -63,7 +58,7 @@ fn installed(manifest: CompiledManifest, stored: Grants) -> Installed {
 }
 
 fn stored(fetch: &[&str], sql: bool) -> Grants {
-    Grants { fetch: hosts(fetch), sql, listen: Vec::new(), sessions: None }
+    Grants { fetch: hosts(fetch), sql, listen: Vec::new() }
 }
 
 fn run(
@@ -116,7 +111,7 @@ fn a_grant_spec_gives_it() {
     let given = [spec("crm:fetch")];
     let planned = run(ChangeKind::Install, &[], &changes, true, &given, false).expect("plan");
     assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Given), ("sql", GrantState::Missing)]);
-    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new(), sessions: None });
+    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new() });
     assert_eq!(planned.missing_grants(), ["crm:sql (true)"]);
 
     let planned = run(ChangeKind::Install, &[], &changes, true, &[], true).expect("plan");
@@ -131,7 +126,7 @@ fn an_upgrade_keeps_a_covering_grant_and_asks_for_a_wider_one() {
     let now = [installed(crm("1.0.0", &["api.example.com"], true), stored(&["api.example.com"], true))];
     let planned = run(ChangeKind::Upgrade, &now, &[upgrade(wide.clone())], true, &[], false).expect("plan");
     assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Missing), ("sql", GrantState::Kept)]);
-    assert_eq!(planned.new_grants["crm"], Grants { fetch: Vec::new(), sql: true, listen: Vec::new(), sessions: None });
+    assert_eq!(planned.new_grants["crm"], Grants { fetch: Vec::new(), sql: true, listen: Vec::new() });
 
     let given = [spec("crm:fetch")];
     let planned = run(ChangeKind::Upgrade, &now, &[upgrade(wide.clone())], true, &given, false).expect("plan");
@@ -141,7 +136,7 @@ fn an_upgrade_keeps_a_covering_grant_and_asks_for_a_wider_one() {
     let narrow = crm("1.2.0", &["api.example.com"], false);
     let planned = run(ChangeKind::Upgrade, &now, &[upgrade(narrow)], true, &[], false).expect("plan");
     assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Kept)]);
-    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new(), sessions: None });
+    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new() });
 
     let now = [installed(crm("1.0.0", &["api.example.com"], true), stored(&["*.example.com"], false))];
     let planned = run(ChangeKind::Upgrade, &now, &[upgrade(wide)], true, &[], false).expect("plan");
@@ -150,18 +145,17 @@ fn an_upgrade_keeps_a_covering_grant_and_asks_for_a_wider_one() {
 
 #[test]
 fn app_and_rust_packages_need_no_grant() {
-    let appkit =
-        manifest("appkit", "1.0.0", PackageKind::Js, Capabilities { fetch: Vec::new(), sql: true, listen: Vec::new(), sessions: None });
+    let appkit = manifest("appkit", "1.0.0", PackageKind::Js, Capabilities { fetch: Vec::new(), sql: true, listen: Vec::new() });
     let planned = run(ChangeKind::BaseSet, &[], &[install(appkit)], false, &[], false).expect("plan");
     assert_eq!(states(&planned, "appkit"), [("sql", GrantState::App)]);
     assert!(planned.missing_grants().is_empty());
-    assert_eq!(planned.new_grants["appkit"], Grants { fetch: Vec::new(), sql: true, listen: Vec::new(), sessions: None });
+    assert_eq!(planned.new_grants["appkit"], Grants { fetch: Vec::new(), sql: true, listen: Vec::new() });
 
     let planned = run(ChangeKind::Install, &[], &[install(fbtest())], true, &[], false).expect("plan");
     assert_eq!(states(&planned, "fbtest"), [("listen", GrantState::Binary)]);
     assert_eq!(planned.grants[0].asked, json!(["fbtest-hook"]));
     assert!(planned.missing_grants().is_empty());
-    assert_eq!(planned.new_grants["fbtest"], Grants { fetch: Vec::new(), sql: false, listen: hosts(&["fbtest-hook"]), sessions: None });
+    assert_eq!(planned.new_grants["fbtest"], Grants { fetch: Vec::new(), sql: false, listen: hosts(&["fbtest-hook"]) });
 }
 
 #[test]
@@ -226,42 +220,6 @@ fn a_grant_spec_is_read_strictly() {
     assert_eq!(GrantSpec::parse("crm:listen").expect("spec").capability, Capability::Listen);
 }
 
-fn asking_sessions(name: &str) -> CompiledManifest {
-    let sessions = SessionsGrant { start: hosts(&["member"]), create: None, demo: None };
-    manifest(name, "1.0.0", PackageKind::Js, Capabilities { sessions: Some(sessions), ..Capabilities::default() })
-}
-
-#[test]
-fn an_app_package_gets_sessions_and_an_operator_package_needs_it() {
-    let demo = asking_sessions("demo");
-    assert_eq!(asked_of(&demo).sessions, demo.capabilities.sessions);
-    let asked = json!({"start": ["member"], "create": null, "demo": null});
-
-    let planned = run(ChangeKind::BaseSet, &[], &[install(demo.clone())], false, &[], false).expect("plan");
-    assert_eq!(states(&planned, "demo"), [("sessions", GrantState::App)]);
-    assert_eq!(planned.grants[0].asked, asked);
-    assert_eq!(planned.new_grants["demo"], asked_of(&demo));
-
-    let planned = run(ChangeKind::Install, &[], &[install(demo.clone())], true, &[], false).expect("plan");
-    assert_eq!(states(&planned, "demo"), [("sessions", GrantState::Missing)]);
-    assert_eq!(planned.new_grants["demo"].sessions, None);
-    assert_eq!(planned.missing_grants().len(), 1, "{:?}", planned.missing_grants());
-
-    assert_eq!(GrantSpec::parse("demo:sessions").expect("spec").capability, Capability::Sessions);
-    let planned = run(ChangeKind::Install, &[], &[install(demo.clone())], true, &[spec("demo:sessions")], false).expect("plan");
-    assert_eq!(states(&planned, "demo"), [("sessions", GrantState::Given)]);
-    assert_eq!(planned.new_grants["demo"], asked_of(&demo));
-
-    // An upgrade with the same ask keeps the stored grant.
-    let now = [installed(asking_sessions("demo"), asked_of(&demo))];
-    let next = CompiledManifest { version: "1.1.0".to_owned(), ..asking_sessions("demo") };
-    let planned = run(ChangeKind::Upgrade, &now, &[upgrade(next)], true, &[], false).expect("plan");
-    assert_eq!(states(&planned, "demo"), [("sessions", GrantState::Kept)]);
-
-    let refused = GrantSpec::parse("demo:session").expect_err("no such capability");
-    assert!(refused.details[0].contains("sessions"), "{refused:?}");
-}
-
 #[test]
 fn a_downgrade_is_checked_as_an_upgrade() {
     let now = [installed(crm("1.2.0", &["api.example.com"], false), stored(&["api.example.com"], false))];
@@ -277,7 +235,7 @@ fn a_downgrade_that_asks_for_less_drops_the_extra_grants() {
     let down = [Change::Downgrade(crm("1.0.0", &["api.example.com"], false), "{}".to_owned())];
     let planned = run(ChangeKind::Downgrade, &now, &down, true, &[], false).expect("plan");
     assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Kept)]);
-    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new(), sessions: None });
+    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new() });
 }
 
 #[test]

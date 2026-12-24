@@ -253,8 +253,8 @@ impl Throttle {
         Throttle { timer, rules, maps, ceilings: Mutex::new(Map::default()) }
     }
 
-    /// As [`Throttle::check`] for a rule that the caller gives at each call (each request counts): the grant ceiling of
-    /// a package (`maxStartsPerHour`). One key is used with one limit and one window; the counters of all such keys are
+    /// As [`Throttle::check`] for a rule that the caller gives at each call (each request counts): the demo ceiling of
+    /// a package (`DEMO_STARTS_PER_HOUR`). One key is used with one limit and one window; the counters of all such keys are
     /// in one map, bounded at [`MAX_KEYS`].
     ///
     /// # Errors

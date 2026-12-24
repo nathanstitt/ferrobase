@@ -5,7 +5,7 @@ import { routes } from 'ferrobase:server'
 routes.post('/start', async (request, ctx) => {
     const { user } = await request.json()
     try {
-        return Response.json(await ctx.auth.sessions.start(user, { reason: 'the end test' }))
+        return Response.json(await ctx.auth.sessions.start(user, { reason: 'the end test', demo: true }))
     } catch (error) {
         const { code, message } = error as { code?: string; message?: string }
         return Response.json({ code, message })

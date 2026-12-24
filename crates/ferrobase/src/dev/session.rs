@@ -1562,7 +1562,6 @@ impl DevSession {
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
         let mut loaded =
             BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
-        loaded.app.check_session_grants(&auth_inputs.settings).map_err(|message| crate::StartRefusal::new("grant_invalid", message))?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
@@ -2721,7 +2720,6 @@ impl DevSession {
             Err(error) => Err(error),
         };
         let loaded = loaded.and_then(|mut new| {
-            new.app.check_session_grants(&self.auth.settings).map_err(|message| crate::StartRefusal::new("grant_invalid", message))?;
             crate::rust_runtime::check_paths(&new.app)?;
             self.listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&new.app)?;
             new.package_config = self.resolve_package_settings(&new.app)?;

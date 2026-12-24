@@ -244,7 +244,7 @@ pub fn token_for(data: &Path, name: &str) -> String {
 }
 
 /// The settings of a test of package sessions: the roles `owner, admin, member, guest`, the manager role `admin` and the
-/// first role `owner`, so that a `sessions` grant of `guest` keeps the role bounds. Written to `<data>/ferrobase.toml`.
+/// first role `owner`, so that `guest` is a role that a package session may have. Written to `<data>/ferrobase.toml`.
 pub fn write_session_roles(data: &Path) {
     let settings = data.join("ferrobase.toml");
     let text = "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";
@@ -282,14 +282,6 @@ pub fn demo_user(data: &Path, package: &str, name: &str) -> String {
     id
 }
 
-/// The ids of the package sessions of the user `user` in the database of `data`, live or ended.
-pub fn package_sessions_of(data: &Path, user: &str) -> Vec<String> {
-    let conn =
-        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut statement = conn.prepare("SELECT id FROM _sessions WHERE user = ?1 AND kind = 'package'").unwrap();
-    statement.query_map([user], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
-}
-
 /// The `ended_reason` of the session row `id` in the database of `data`; `None` while the session is live.
 pub fn session_end(data: &Path, id: &str) -> Option<String> {
     let conn =
@@ -313,18 +305,6 @@ pub fn refresh_answer(url: &str, refresh: &str) -> (u16, serde_json::Value) {
         Err(error) => panic!("R3: {error}"),
     };
     (status, serde_json::from_str(&text).unwrap_or_default())
-}
-
-/// The status and the error code of a `GET` of `path` with the bearer `token` on the server at `url`.
-pub fn bearer_code(url: &str, path: &str, token: &str) -> (u16, String) {
-    let answer = ureq::get(&format!("{url}{path}")).set("authorization", &format!("Bearer {token}")).call();
-    let (status, text) = match answer {
-        Ok(response) => (response.status(), response.into_string().unwrap()),
-        Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap()),
-        Err(error) => panic!("{path}: {error}"),
-    };
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    (status, value["error"]["code"].as_str().unwrap_or_default().to_string())
 }
 
 /// A socket of the user with the test id of `name` to the server on `port` of `data`: `hello` with a token of

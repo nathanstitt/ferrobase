@@ -207,27 +207,17 @@ The spec is section 22b of `docs/specs/2026-12-10-auth-1c-design.md`. A route of
 
 1. The visitor types an email. A route calls `codes.issue({ ..., proof: 'email', mail })`. The server makes the code and mails it. Server code gets only `{ id }`, never the code.
 2. The visitor types the code. A second route calls `codes.redeem(...)`. This proves the email, for this route call only.
-3. In the same call, `ctx.auth.users.ensure({ email })` finds the user of that email, or makes one with the role `create` of the capability.
+3. In the same call, `ctx.auth.users.ensure({ email, role })` finds the user of that email, or makes one with the role `role`.
 4. In the same call, `ctx.auth.sessions.start(user.id, { reason })` starts the session. The route puts the answer in its body.
 5. The app calls `auth.adoptSession(answer)` of `@ferrobase/client/auth`, and is signed in.
 
-A demo user skips steps 1 to 3: when the user has the demo marker of the package and the capability has `demo`, `start` needs no proof.
+A demo user skips steps 1 to 3: `ctx.auth.sessions.start(user.id, { reason, demo: true })` needs no proof when the user has the demo marker of this package.
 
-**The capability.** The manifest asks for `sessions` (see "Capabilities and grants"):
-
-```ts
-capabilities: {
-    sessions: { start: ['member', 'guest'], create: 'guest', demo: true },
-},
-```
-
-Each role of `start` and `create` must be in `auth.roles`, must not be in `auth.managerRoles`, and must not be `auth.firstRole`. With the default settings (`auth.roles` is `["member"]`, so `member` is the first role), each ask is invalid, and the start of the server fails with `grant_invalid`. Set the roles first, for example in `package.json`:
+**No capability.** Any package may call `ensure` and `start`. The manifest has no field for it, and no grant is necessary. The bound is fixed: a package never starts a session of a superuser, of a user whose role is in `auth.managerRoles`, of a user of `auth.firstRole`, or of a user whose role is not in `auth.roles` (`invalid_target`). `ensure` refuses the same roles. With the default settings (`auth.roles` is `["member"]`, so `member` is the first role), no user can get a package session. Set the roles first, for example in `package.json`:
 
 ```json
 { "ferrobase": { "auth": { "roles": ["owner", "member", "guest"], "firstRole": "owner" } } }
 ```
-
-For an operator package, `install --dry-run` with an invalid ask gives `grant_invalid` and no plan.
 
 **What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
 
@@ -236,11 +226,11 @@ For an operator package, `install --dry-run` with an invalid ask gives `grant_in
 - **`ttlMs`** of `start` is 300000 (5 minutes) to `auth.sessionMaxDays`. Without it, the normal limits hold. Give a short `ttlMs` for a demo.
 - **The idle end:** a package session ends after `auth.sessionIdleDays` (30) with no use, as each session does.
 - **The cap:** `auth.packageSessions.maxPerUser` (default 1000) live sessions for one user and one package. A start at the cap ends the oldest (reason `replaced`). One demo user can take many visitors.
-- **Throttles (class K):** 30 starts, ensures and code mails in 15 minutes for one client address (`auth.throttle.packageSessions`); 5 code mails for one email in `auth.throttle.windowMinutes` (15) (`auth.throttle.packageCodesPerEmail`); 10 email-proof starts in 15 minutes for one user. The capability can add `demo: { maxStartsPerHour: n }` for the demo starts of one user. A wrong code of an email-proof code counts in class T (30 in 15 minutes for one address). Over a limit: `rate_limited`.
+- **Throttles (class K):** 30 starts, ensures and code mails in 15 minutes for one client address (`auth.throttle.packageSessions`); 5 code mails for one email in `auth.throttle.windowMinutes` (15) (`auth.throttle.packageCodesPerEmail`); 10 email-proof starts in 15 minutes for one user; 600 demo starts in 60 minutes for one user and one package. A wrong code of an email-proof code counts in class T (30 in 15 minutes for one address). Over a limit: `rate_limited`.
 
 **The browser and the cookie.** A request with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header is a browser. A browser start needs the app's own `Origin`, else `origin_refused` (403): a page of another site cannot sign a visitor in. The refresh token of a browser goes only into the cookie `__Host-fb_refresh`, which Rust adds to the answer of the route; JS cannot set that cookie. A browser has one such cookie, so a start in a browser replaces the cookie of the session that the browser had. That old session does not end: it stays live with no cookie until its idle limit ends it. To end it, sign out first. A native request gets `refreshToken` in the answer. Note: the `fetch` of Node sends `Sec-Fetch-Mode: cors`, so a Node script needs an allowed `Origin`. A session starts only in a `POST`, `PUT`, `PATCH` or `DELETE` request: a link or an image of another site sends a `GET`.
 
-**When the session ends.** A route that throws, answers 500 or more, or answers before its start ends (a start that it did not await) ends the session (reason `route_failed`), and sends no cookie. An uninstall of the package, a revoke of its grant `sessions`, and an upgrade whose manifest drops `sessions` end its sessions (reason `package_revoked`). A clear of the demo marker of a user ends the demo sessions of that user (reason `demo_cleared`). A disable, a delete and a sign-out everywhere end them as each session.
+**When the session ends.** A route that throws, answers 500 or more, or answers before its start ends (a start that it did not await) ends the session (reason `route_failed`), and sends no cookie. An uninstall of the package ends its sessions (reason `package_revoked`): a live uninstall at once, an uninstall with no server at the next start. A clear of the demo marker of a user ends the demo sessions of that user (reason `demo_cleared`). A disable, a delete and a sign-out everywhere end them as each session.
 
 **The demo marker.** `users.demo_package` names the one package whose route can start a session of the user with no proof. The user and a manager read it. Only these set it:
 
@@ -1794,21 +1784,19 @@ With `--native`, an operation builds the native bundles in step 3 and imports th
 
 ### Capabilities and grants
 
-A package can ask for four capabilities in `manifest.ts`, in the field `capabilities`. Each one has its own form:
+A package can ask for three capabilities in `manifest.ts`, in the field `capabilities`. Each one has its own form:
 
 ```ts
 capabilities: {
     fetch: ['api.example.com', '*.example.com'],
     sql: true,
     listen: ['imap'],
-    sessions: { start: ['member', 'guest'], create: 'guest', demo: true },
 },
 ```
 
 - `fetch` is a list of host patterns: a host name, `*.<name>` (each name below it), or `*`. The server checks the host of each `fetch`, and of each redirect. The port, the scheme and the path take no part. A host that is an IP address matches only the same address or `*`. Without the capability, `fetch` fails with `capability_missing`.
 - `sql` is `true`. Without it, `sql` fails with `capability_missing`. The record API does not need it.
 - `listen` is a list of listener names. A JS listener of a name that is not granted stops the load of the code with `capability_missing` (see "Listeners" in "Server code").
-- `sessions` lets the routes of the package sign a visitor in (see "Sessions from a package route" in "Auth"). `start` is 1 to 16 roles that a started session may have; `create` is the role of a user that `ctx.auth.users.ensure` makes (no `create`: no `ensure`); `demo` is `true` or `{ maxStartsPerHour: n }` (1 to 100000), and lets a route start a session of a demo user with no proof. Each role must be in `auth.roles`, must not be a manager role and must not be `auth.firstRole`, and `create` must be in `start`; else the load, the start of the server or the operation fails with `grant_invalid`. Without the capability, each call fails with `capability_missing`. A revoke ends the live sessions of the package at once. A Rust package cannot ask for it.
 - A bad value is the error `manifest_capability`.
 
 An app package (origin `app`) gets each capability that its manifest asks for. It must list each capability that its code uses. A package of the binary (Rust) is the same. An operator package needs a grant from the operator. A grant is all or nothing for each capability: `--grant crm:fetch` grants the whole host list that the manifest asks for.
@@ -5646,7 +5634,7 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 
 #### Sessions from a route
 
-A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). The package needs the capability `sessions`. Two routes do it: one mails a code, one takes the code back and starts the session.
+A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). Any package may do it: no capability and no grant. Two routes do it: one mails a code, one takes the code back and starts the session.
 
 ```ts
 import { codes, routes } from 'ferrobase:server'
@@ -5668,7 +5656,7 @@ routes.post('/sign-in/code', async (request) => {
 routes.post('/sign-in/verify', async (request, ctx) => {
     const { id, code, email } = (await request.json()) as { id: string; code: string; email: string }
     await codes.redeem({ id, code, purpose: 'sign-in' })
-    const { user } = await ctx.auth.users.ensure({ email })
+    const { user } = await ctx.auth.users.ensure({ email, role: 'guest' })
     const answer = await ctx.auth.sessions.start(user.id, { reason: 'sign-in with a mailed code', ttlMs: 86_400_000 })
     return Response.json(answer)
 }, { public: true })
@@ -5676,8 +5664,8 @@ routes.post('/sign-in/verify', async (request, ctx) => {
 
 - **`codes.issue({ purpose, subject, ttl, digits?, proof: 'email', mail: { subject, text } })`.** `subject` is an email (`invalid_email`). `ttl` is at most 15 minutes. The mail is plain text only: an `html` is a `TypeError`. `mail.text` holds `{code}` one time, as a word of its own: the character before it and the character after it are each a space, a tab, a line end, or the start or end of the text. So `Code: {code}` is correct, and `https://example.com/?c={code}` or `x{code}.` is a `TypeError`. An HTML part or a link could send the code to a remote image load or a link scanner. The server puts the code there. A wrong option is a `TypeError`. It works only in a route call (`unavailable_here`). The limits of class K apply; over a limit, no mail goes (`rate_limited`).
 - **The proof** is for the route call of the redeem only. Another request, an `after` hook, a job and a retry of the call do not see it.
-- **`ctx.auth.users.ensure({ email, name? })`** gives `{ user: { id, role, name, email }, created }`. It needs a proof of exactly that email (`proof_required`). A user that it finds comes back with no change. A new user gets the role `create` of the capability, a verified email and no password; `hooks.beforeSeat` sees the actor `{ kind: 'package', name }`.
-- **`ctx.auth.sessions.start(userId, { reason, ttlMs? })`** gives the session answer. `reason` is 1 to 200 bytes on one line. It needs a proof of the user's email now, or the demo marker of this package and `demo` in the capability (`proof_required`). It refuses a superuser, a manager, a user of the first role and a role that is not in `start` (`invalid_target`), a user with a second factor (`mfa_enrolled`), and any user while `requireMfa` is on (`mfa_required`). One start for each call (`conflict`), only in a `POST`, `PUT`, `PATCH` or `DELETE` route (`invalid_request`), before the route answers.
+- **`ctx.auth.users.ensure({ email, role, name? })`** gives `{ user: { id, role, name, email }, created }`. It needs a proof of exactly that email (`proof_required`). `role` must be in `auth.roles`, must not be a manager role and must not be `auth.firstRole` (`invalid_target`, also for a user that exists). A user that it finds comes back with no change. A new user gets `role`, a verified email and no password; `hooks.beforeSeat` sees the actor `{ kind: 'package', name }`.
+- **`ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })`** gives the session answer. `reason` is 1 to 200 bytes on one line. Without `demo`, it needs a proof of the user's email now. With `demo: true`, it needs no proof, but the demo marker of the user must be this package (`proof_required` for each). It refuses a superuser, a manager, a user of the first role and a role that is not in `auth.roles` (`invalid_target`), a user with a second factor (`mfa_enrolled`), and any user while `requireMfa` is on (`mfa_required`). One start for each call (`conflict`), only in a `POST`, `PUT`, `PATCH` or `DELETE` route (`invalid_request`), before the route answers.
 - **Await the start, and answer with a status below 500.** A throw, a status of 500 or more, or an answer before the start ends, ends the session (reason `route_failed`). The promise of a start that the route did not await never settles.
 - Both work only in a route call, outside `db.transaction`, a hook, a guard and `after` (`unavailable_here`). An RPC function, a job, cron, a listener and a seed cannot call them.
 - **`ctx.session`** of a route and of a function is `{ kind, package, reason }`, frozen. `kind` is `user`, `api_token`, `impersonation` or `package`. `package` and `reason` are null for each kind but `package`. In a public route with no caller, `ctx.session` is `null`. The caller of a hook has the same values in `ctx.user.session`, with `mfa`.

@@ -1532,9 +1532,6 @@ async fn start(
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
-    // The role bounds of each `sessions` grant, before any write: a package of the app passes no grant check of an
-    // operation.
-    app.check_session_grants(&auth_inputs.settings).map_err(|message| StartRefusal::new("grant_invalid", message))?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.
@@ -2160,7 +2157,6 @@ async fn start(
         site: site.clone(),
         hub: Arc::downgrade(&hub),
         database: Arc::downgrade(&database),
-        auth: Arc::downgrade(&auth),
     });
     let reloader = reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run);
     // A build of the app source with another base set or schema runs as a `base_set` operation (Task 13 of plan 4c);

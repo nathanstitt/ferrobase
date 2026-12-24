@@ -1,13 +1,13 @@
 //! A session that the route of a package starts (the package-sessions design): its proof and the rule of its reason.
 //! The session has the kind `package`; in `/api/auth` it can only refresh (R3), sign out (R4), read itself (R6) and read
 //! its own row (R9). The demo marker `users.demo_package` (R10) names the one package that can start a session of the
-//! user with no proof.
-use std::collections::{BTreeMap, BTreeSet};
+//! user with no proof. Any package may start such a session: no grant is needed. The bound is fixed: never a superuser,
+//! a manager role or `auth.firstRole`.
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{Op, PackageName, Row, SeatActor, SeatCause, SeatKind, UserId, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
@@ -73,6 +73,10 @@ pub fn check_reason(text: &str) -> AuthResult<()> {
 /// The email-proof starts of one target user in 15 minutes (class K, decision D3).
 pub const PACKAGE_STARTS_PER_TARGET: u32 = 10;
 
+/// The demo starts of one package and one target user in 60 minutes (class K, the demo ceiling). Many visitors share one
+/// demo user, so the ceiling is high: it stops a loop, not a busy demo.
+pub const DEMO_STARTS_PER_HOUR: u32 = 600;
+
 /// The shortest life of a package session that a start may ask for (`ttlMs`, R14): 5 minutes.
 pub const MIN_PACKAGE_TTL_MS: i64 = 300_000;
 
@@ -99,11 +103,11 @@ pub fn check_ttl(settings: &AuthSettings, ttl_ms: i64) -> AuthResult<()> {
 pub struct StartArgs<'a> {
     /// The package of the route call.
     pub package: &'a PackageName,
-    /// The grant `sessions` of the package.
-    pub grant: &'a SessionsGrant,
     /// The normal-form email that a code of this package proved in this call, if any. The caller gives only the proof of
     /// the same package.
     pub proof_email: Option<&'a str>,
+    /// A demo start (`demo: true`): no proof, but the demo marker of the user must be this package.
+    pub demo: bool,
     /// The id of the user of the session.
     pub user: &'a str,
     /// The reason of the session: see [`check_reason`].
@@ -166,12 +170,12 @@ pub struct ProvedEmail<'a> {
 pub struct EnsureArgs<'a> {
     /// The package of the route call.
     pub package: &'a PackageName,
-    /// The grant `sessions` of the package.
-    pub grant: &'a SessionsGrant,
     /// The email proof of the call, if any.
     pub proof: Option<ProvedEmail<'a>>,
     /// The email of the user, as server code gave it.
     pub email: &'a str,
+    /// The role of a new user: a role of `auth.roles` that is not a manager role and not `auth.firstRole`.
+    pub role: &'a str,
     /// The name of a new user; `None` gives the local part of the email.
     pub name: Option<&'a str>,
     /// The client address of the route request.
@@ -206,13 +210,25 @@ impl Ensured {
     }
 }
 
-/// The refusal of a start of a package whose `sessions` grant is not in force (R19).
-fn capability_missing(package: &str) -> AuthError {
-    AuthError::new(
-        "capability_missing",
-        403,
-        format!("a start or an ensure needs the capability sessions of the package {package}, and it is not in force"),
-    )
+/// The refusal of a start or an ensure of a package that is not installed now (R19): a route call of the old pool after
+/// an uninstall.
+fn package_not_installed(package: &str) -> AuthError {
+    AuthError::new("not_found", 404, format!("the package {package} is not installed: it cannot start a session or make a user"))
+}
+
+/// The role bound of a user that a package makes or starts a session of: the first text of a broken bound, or `None`.
+/// The role must be in `auth.roles`, must not be a manager role and must not be `auth.firstRole`.
+fn role_problem(settings: &AuthSettings, role: &str) -> Option<String> {
+    if !settings.roles.iter().any(|each| each == role) {
+        return Some(format!("the role {role} is not in auth.roles"));
+    }
+    if settings.manager_roles.iter().any(|each| each == role) {
+        return Some(format!("the role {role} is a manager role: a package cannot give it"));
+    }
+    if settings.first_role == role {
+        return Some(format!("the role {role} is the role of the first user (auth.firstRole): a package cannot give it"));
+    }
+    None
 }
 
 /// `proof_required` (403): the call has no email proof of this package for this email (R9).
@@ -332,26 +348,24 @@ impl Auth {
 
     /// `ctx.auth.users.ensure` (R12): the user of the email that the call proved, or a new one. A user that is found (by
     /// the normal form, not deleted) comes back as it is, with no change (Q4). A new user is one seated system write: the
-    /// `users` row (a new ULID, the role `create` of the grant, `email_verified` true, the given name or the local part
+    /// `users` row (a new ULID, the role of the call, `email_verified` true, the given name or the local part
     /// of the email), its `_credentials` row with no password and the mark `package_made_at` (so it is no pending
     /// invite), and the event `user.created` with the actor `package:<name>`. The seat check of the app sees the kind
     /// `create` and the package as the actor. Of two calls for one email at once, the loser finds the email inside its
     /// write (before the seat check) or loses on the unique index of `_credentials.email`; it reads the winner and
     /// answers `created: false`. Call it on a blocking thread.
     ///
-    /// The checks, in order: a `create` role (`invalid_request`), the email (`invalid_email`) and the name
-    /// (`invalid_request`), the proof (`proof_required`: a proof of this package for the normal form of this email), the
-    /// roles of the grant with the settings of now (`invalid_target`), and class K by the client address
-    /// (`rate_limited`).
+    /// The checks, in order: the email (`invalid_email`) and the name (`invalid_request`), the proof (`proof_required`: a
+    /// proof of this package for the normal form of this email), the role of the call with the settings of now
+    /// (`invalid_target`: not in `auth.roles`, a manager role or `auth.firstRole`), class K by the client address
+    /// (`rate_limited`), and a package that is installed (`not_found`, also in the write). The role is checked also when
+    /// the user exists, so a call with a bad role always fails.
     ///
     /// # Errors
     ///
     /// The refusals above, `seat_refused` (402), `seat_check_failed` (503), `conflict` (the email is taken outside the
     /// users of the runtime), `busy`, `storage`.
     pub fn package_ensure(&self, args: EnsureArgs<'_>) -> AuthResult<Ensured> {
-        let Some(role) = args.grant.create.clone() else {
-            return Err(AuthError::new("invalid_request", 400, "the grant has no create role: add sessions.create to the manifest"));
-        };
         let email = names::email(args.email)?;
         if let Some(name) = args.name {
             check_name(name)?;
@@ -360,15 +374,15 @@ impl Auth {
         if !args.proof.is_some_and(|proof| proof.package == args.package && proof.email == email) {
             return Err(proof_required());
         }
-        let settings = &self.settings;
-        if let Some(problem) = args.grant.role_problem(&settings.roles, &settings.manager_roles, &settings.first_role) {
+        if let Some(problem) = role_problem(&self.settings, args.role) {
             return Err(AuthError::new("invalid_target", 422, problem));
         }
+        let role = args.role.to_string();
         self.throttle.check(LimitClass::K, &ThrottleKey::Address(limit_key(args.ip)))?;
-        // R19: a package whose grant is not in force (revoked, or out of the app) gets no user, also not one that is
-        // found. The write checks it again, as a start does: a revoke between here and the write is refused there.
-        if !self.session_grant_in_force(args.package.as_str()) {
-            return Err(capability_missing(args.package.as_str()));
+        // R19: a package that is not installed (a route call of the old pool after an uninstall) gets no user, also not
+        // one that is found. The write checks it again, as a start does: an uninstall before the write is refused there.
+        if !self.package_installed(args.package.as_str()) {
+            return Err(package_not_installed(args.package.as_str()));
         }
         let found = || -> AuthResult<Option<Ensured>> {
             let email = email.clone();
@@ -405,9 +419,9 @@ impl Auth {
             let (kept, taken) = (refusal.clone(), email.clone());
             let (auth, package) = (self.arc()?, args.package.as_str().to_string());
             move |tx: &Transaction<'_>| {
-                // R19, in the write: a revoke sets the set before its own write, so an ensure after it is refused here.
-                if !auth.session_grant_in_force(&package) {
-                    return Err(kept.refuse(capability_missing(&package)));
+                // R19, in the write: an uninstall sets the set before its own write, so an ensure after it is refused here.
+                if !auth.package_installed(&package) {
+                    return Err(kept.refuse(package_not_installed(&package)));
                 }
                 let in_use: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1 AND deleted = 0) \
@@ -443,12 +457,12 @@ impl Auth {
     ///
     /// First the reason and the ttl (`invalid_request`), then class K by the client address (`rate_limited`). Then ONE
     /// system write reads the user again and refuses, in this order: `not_found` (missing or deleted), `user_disabled`,
-    /// `invalid_target` (a superuser, a role not in `start`, a manager role, `auth.firstRole`, or a grant that breaks
-    /// the role bounds of the settings now), `proof_required` (no email proof of the user's current email, and no demo
-    /// start: the demo marker of the user is this package and the grant has `demo`), `mfa_enrolled` (a confirmed TOTP),
-    /// `mfa_required` (`requireMfa` on), and `insecure_transport` (a browser on a plain-http public URL). Then, in the
-    /// same write: class K by the target for an email proof ([`PACKAGE_STARTS_PER_TARGET`], counted just before the insert),
-    /// the grant ceiling `maxStartsPerHour` of a demo start (by package and target, in 60 minutes), the cap
+    /// `invalid_target` (a superuser, a role that is not in `auth.roles`, a manager role or `auth.firstRole`),
+    /// `proof_required` (a normal start with no email proof of the user's current email; a demo start of a user whose demo
+    /// marker is not this package), `mfa_enrolled` (a confirmed TOTP), `mfa_required` (`requireMfa` on), and
+    /// `insecure_transport` (a browser on a plain-http public URL). Then, in the same write: class K by the target for an
+    /// email proof ([`PACKAGE_STARTS_PER_TARGET`], counted just before the insert), the demo ceiling of a demo start
+    /// ([`DEMO_STARTS_PER_HOUR`], by package and target, in 60 minutes), the cap
     /// `auth.packageSessions.maxPerUser` (the oldest live sessions of the user and the package end with the reason
     /// `replaced`), and the row with the event `session.package_start` (actor `package:<name>`).
     ///
@@ -480,19 +494,19 @@ impl Auth {
         let (by_email, by_demo) = (prepare(Proof::Email)?, prepare(Proof::Demo)?);
         let auth = self.arc()?;
         let now = self.timer.now_ms();
-        let (package, grant, target) = (args.package.as_str().to_string(), args.grant.clone(), args.user.to_string());
+        let (package, demo, target) = (args.package.as_str().to_string(), args.demo, args.user.to_string());
         let proof_email = args.proof_email.map(str::to_string);
         let (ip, user_agent, browser) = (args.request.ip, args.request.user_agent.to_string(), args.request.browser);
         let (_, outcome) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<StartOutcome, WriteError> {
-                // R19, in the write: an end of the package's sessions sets the set before its own write, so a start
+                // R19, in the write: an uninstall sets the set before its own end of the package's sessions, so a start
                 // that comes after that end is refused here, also from a route call of the old pool.
-                if !auth.session_grant_in_force(&package) {
-                    return Ok(StartOutcome::Refused(capability_missing(&package)));
+                if !auth.package_installed(&package) {
+                    return Ok(StartOutcome::Refused(package_not_installed(&package)));
                 }
                 let request = Request { ip, user_agent: &user_agent, browser };
-                let proof = match auth.start_checks_in(tx, &target, &package, &grant, proof_email.as_deref(), &request) {
+                let proof = match auth.start_checks_in(tx, &target, &package, demo, proof_email.as_deref(), &request) {
                     Ok(proof) => proof,
                     Err(error) => return Ok(StartOutcome::Refused(error)),
                 };
@@ -500,13 +514,10 @@ impl Auth {
                     // A check that does not count: the count comes just before the insert, so a refused start does not
                     // count for the target.
                     Proof::Email => auth.throttle.check(LimitClass::K, &ThrottleKey::User(target.clone())),
-                    Proof::Demo => match grant.demo.as_ref().and_then(|demo| demo.max_starts_per_hour) {
-                        Some(limit) => {
-                            let key = ThrottleKey::Ceiling(format!("{package}\u{0}{target}"));
-                            auth.throttle.check_ceiling(&key, limit, Duration::from_secs(60 * 60))
-                        }
-                        None => Ok(()),
-                    },
+                    Proof::Demo => {
+                        let key = ThrottleKey::Ceiling(format!("{package}\u{0}{target}"));
+                        auth.throttle.check_ceiling(&key, DEMO_STARTS_PER_HOUR, Duration::from_secs(60 * 60))
+                    }
                 };
                 if let Err(error) = limited {
                     return Ok(StartOutcome::Refused(error));
@@ -544,7 +555,7 @@ impl Auth {
         tx: &Transaction<'_>,
         target: &str,
         package: &str,
-        grant: &SessionsGrant,
+        demo: bool,
         proof_email: Option<&str>,
         request: &Request<'_>,
     ) -> AuthResult<Proof> {
@@ -553,25 +564,28 @@ impl Auth {
         if user.disabled {
             return Err(user_disabled());
         }
-        let settings = &self.settings;
-        if above_demo(settings, &user.role, user.superuser) || !grant.start.contains(&user.role) {
+        // The fixed bound: never a superuser, a manager role, `auth.firstRole`, or a role that is not in `auth.roles`
+        // (fail closed).
+        if user.superuser || role_problem(&self.settings, &user.role).is_some() {
             return Err(AuthError::new(
                 "invalid_target",
                 422,
-                "a package starts sessions only for a role of sessions.start that is not a manager role or the first role, and never for a superuser",
+                "a package starts sessions only for a role of auth.roles that is not a manager role or the first role, and never for a superuser",
             ));
         }
-        if let Some(problem) = grant.role_problem(&settings.roles, &settings.manager_roles, &settings.first_role) {
-            return Err(AuthError::new("invalid_target", 422, problem));
-        }
-        // The email proof is of the user's email now: a proof of an email that the user no longer has proves nothing.
-        let current = user.email.as_deref().and_then(|email| names::email(email).ok());
-        let proof = if proof_email.is_some_and(|proved| current.as_deref() == Some(proved)) {
-            Proof::Email
-        } else if user.marker.as_deref() == Some(package) && grant.demo.is_some() {
+        // A demo start needs the demo marker of this package and no proof; a normal start needs the email proof of the
+        // user's email now: a proof of an email that the user no longer has proves nothing.
+        let proof = if demo {
+            if user.marker.as_deref() != Some(package) {
+                return Err(AuthError::new("proof_required", 403, "a demo start needs a user whose demo marker is this package"));
+            }
             Proof::Demo
         } else {
-            return Err(proof_required());
+            let current = user.email.as_deref().and_then(|email| names::email(email).ok());
+            if !proof_email.is_some_and(|proved| current.as_deref() == Some(proved)) {
+                return Err(proof_required());
+            }
+            Proof::Email
         };
         if crate::mfa::enrolled_in(tx, target).map_err(storage)? {
             return Err(AuthError::new("mfa_enrolled", 403, "the user has a second factor: a package cannot start a session of it"));
@@ -642,77 +656,37 @@ impl Auth {
         self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str())).map(|ended| ended.is_some())
     }
 
-    /// Sets the `sessions` grant of `package` in force to `grant` (R19: a live grant, change or revoke). A revoke
-    /// (`None`) takes the package out of the set first and then ends each live session of it with the reason
-    /// `package_revoked`, so a start after the end is refused. A grant puts the package in the set, and in one write ends
-    /// each live session of the package that the grant no longer covers (see [`Auth::set_session_packages`]): a narrower
-    /// grant leaves no session that it would refuse now. Before the server set the packages a grant adds nothing: each
-    /// start stays refused. Returns how many sessions ended.
-    ///
-    /// # Errors
-    ///
-    /// `storage`; nothing ended then, and the set is as `grant` says.
-    pub fn set_session_grant(&self, package: &str, grant: Option<&SessionsGrant>) -> AuthResult<usize> {
-        if let Some(set) = self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            if grant.is_some() {
-                set.insert(package.to_string());
-            } else {
-                set.remove(package);
-            }
-        }
-        let grants: BTreeMap<String, SessionsGrant> = grant.map(|grant| (package.to_string(), grant.clone())).into_iter().collect();
-        self.end_outside_grants(Some(package), grants)
+    /// True when `package` is installed now (see [`Auth::set_installed_packages`]).
+    fn package_installed(&self, package: &str) -> bool {
+        self.installed_packages.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|set| set.contains(package))
     }
 
-    /// True when the `sessions` grant of `package` is in force (see [`Auth::set_session_packages`]).
-    fn session_grant_in_force(&self, package: &str) -> bool {
-        self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|set| set.contains(package))
-    }
-
-    /// Sets the packages whose `sessions` grant is in force to the keys of `grants` (R19), then, in one write, ends with
-    /// the reason `package_revoked` each live package session that the grants in force do not cover: a session of
-    /// another package, a demo session (`method = 'demo'`) of a package whose grant has no `demo`, and a session whose
-    /// user has a role that is not in the `start` of the grant (or that has no user row). The set comes first: a start
-    /// whose write runs after the end reads the new set in its write and is refused, and a start whose write ran before
-    /// it is ended by it. The start, an operation and a reload call it with the grants of their app. It covers a package
-    /// that left the app, a manifest that dropped or narrowed `sessions`, and an uninstall or a revoke by the CLI with no
-    /// server. Returns how many sessions ended.
+    /// Sets the installed JS packages to `installed` (R19: only these can start a session or make a user), then, in one
+    /// write, ends with the reason `package_revoked` each live package session of a package that is not in `installed`.
+    /// The set comes first: a start whose write runs after the end reads the new set in its write and is refused, and a
+    /// start whose write ran before it is ended by it. The start of a server, an operation and a reload call it with the
+    /// packages of their app. It covers a package that left the app between two starts, a live uninstall, and an
+    /// uninstall by the CLI with no server. Returns how many sessions ended.
     ///
     /// # Errors
     ///
     /// `storage`; nothing ended then, and the new set is in force.
-    pub fn set_session_packages(&self, grants: &BTreeMap<String, SessionsGrant>) -> AuthResult<usize> {
-        let keep: BTreeSet<String> = grants.keys().cloned().collect();
-        *self.session_packages.lock().unwrap_or_else(PoisonError::into_inner) = Some(keep);
-        self.end_outside_grants(None, grants.clone())
-    }
-
-    /// In one write, ends with the reason `package_revoked` each live package session (of `only`, or of each package
-    /// for `None`) that `grants` does not cover; see [`Auth::set_session_packages`]. Returns how many sessions ended.
-    fn end_outside_grants(&self, only: Option<&str>, grants: BTreeMap<String, SessionsGrant>) -> AuthResult<usize> {
-        let (auth, only, now) = (self.arc()?, only.map(str::to_string), self.timer.now_ms());
+    pub fn set_installed_packages(&self, installed: &BTreeSet<String>) -> AuthResult<usize> {
+        *self.installed_packages.lock().unwrap_or_else(PoisonError::into_inner) = Some(installed.clone());
+        let (auth, installed, now) = (self.arc()?, installed.clone(), self.timer.now_ms());
         let (_, ended) = self
             .db
             .system_write(Vec::new(), move |tx| {
-                // The role is read in the write, so a role change that commits first is seen.
-                let live: Vec<(String, String, String, Option<String>)> = {
+                let live: Vec<(String, String)> = {
                     let mut statement = tx.prepare(
-                        "SELECT s.id, s.package, s.method, u.role FROM _sessions s LEFT JOIN users u ON u.id = s.user \
-                         WHERE s.kind = 'package' AND s.package IS NOT NULL AND s.ended_at IS NULL \
-                         AND (?1 IS NULL OR s.package = ?1)",
+                        "SELECT id, package FROM _sessions \
+                         WHERE kind = 'package' AND package IS NOT NULL AND ended_at IS NULL",
                     )?;
-                    statement
-                        .query_map([&only], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
-                        .collect::<rusqlite::Result<_>>()?
-                };
-                let covered = |package: &str, method: &str, role: Option<&str>| {
-                    grants.get(package).is_some_and(|grant| {
-                        (method != "demo" || grant.demo.is_some()) && role.is_some_and(|role| grant.start.iter().any(|start| start == role))
-                    })
+                    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
                 };
                 let mut ended = Vec::new();
-                for (id, package, method, role) in &live {
-                    if !covered(package, method, role.as_deref()) {
+                for (id, package) in &live {
+                    if !installed.contains(package) {
                         ended.extend(auth.ended_in(tx, Which::One(id), "package_revoked", now)?);
                     }
                 }

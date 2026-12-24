@@ -12,7 +12,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::PackageName;
-use ferrobase_data::grants::SessionsGrant;
 use zeroize::Zeroizing;
 
 use crate::side::{SideContext, Taken, error_message, unavailable_here};
@@ -226,12 +225,12 @@ pub struct EnsureRequest {
     pub package: PackageName,
     /// The client of the route request.
     pub client: RouteClient,
-    /// The grant `sessions` of the package, from the generation of the call.
-    pub grant: Option<SessionsGrant>,
     /// The email proof of the call.
     pub proof: Option<EmailProof>,
     /// The email of the user.
     pub email: String,
+    /// The role of a new user.
+    pub role: String,
     /// The name of a new user.
     pub name: Option<String>,
 }
@@ -243,10 +242,10 @@ pub struct StartRequest {
     pub package: PackageName,
     /// The client of the route request.
     pub client: RouteClient,
-    /// The grant `sessions` of the package, from the generation of the call.
-    pub grant: Option<SessionsGrant>,
     /// The email proof of the call.
     pub proof: Option<EmailProof>,
+    /// A demo start (`demo: true`): no proof, the demo marker of the user must be the package.
+    pub demo: bool,
     /// The id of the user.
     pub user: String,
     /// The reason of the session.
@@ -349,7 +348,7 @@ pub(crate) fn mail_problem(mail: &CodeMail) -> Option<&'static str> {
 pub(crate) type SideWork = Pin<Box<dyn Future<Output = String> + Send>>;
 
 /// The names that a request of `auth.users.ensure` may have.
-const ENSURE_NAMES: [&str; 4] = ["op", "h", "email", "name"];
+const ENSURE_NAMES: [&str; 5] = ["op", "h", "email", "name", "role"];
 
 /// The text field `field` of an ensure request: `None` when absent or null.
 fn ensure_text(json: &serde_json::Map<String, serde_json::Value>, field: &str) -> Result<Option<String>, String> {
@@ -362,9 +361,9 @@ fn ensure_text(json: &serde_json::Map<String, serde_json::Value>, field: &str) -
 
 /// The checks of `ctx.auth.users.ensure` (side kind `auth.users.ensure`) that need no service, in order: a route call
 /// that is not a listener call or a seed (`unavailable_here`; the side requests refuse a transaction and a hook before
-/// this), a sessions service (`unavailable_here`), the grant `sessions` of the package of the call
-/// (`capability_missing`), and the names and types of the request (`invalid_request`). The package, the client, the grant
-/// and the email proof come from the call, never from the text of the request. The service checks the rest.
+/// this), a sessions service (`unavailable_here`), and the names and types of the request (`invalid_request`; `email`
+/// and `role` are strings). The package, the client and the email proof come from the call, never from the text of the
+/// request. The service checks the rest.
 pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) -> Result<SideWork, String> {
     let name = "ctx.auth.users.ensure";
     let route = context.route.as_ref().filter(|_| context.listener.is_none() && context.seed.is_none());
@@ -377,9 +376,6 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
     let Some(package) = context.fetch.package.clone() else {
         return Err(unavailable_here(format!("{name} works only in the call of a package")));
     };
-    let Some(grant) = context.fetch.grants.sessions.clone() else {
-        return Err(error_message("capability_missing", &format!("{name} needs the capability sessions of the package {package}")));
-    };
     let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
         return Err(error_message("invalid_request", &format!("a request of {name} is a JSON object")));
     };
@@ -391,11 +387,13 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
         return Err(error_message("invalid_request", &format!("{name}: email must be a string")));
     };
     let user_name = ensure_text(&json, "name")?;
+    let Some(role) = ensure_text(&json, "role")? else {
+        return Err(error_message("invalid_request", &format!("{name}: role must be a string")));
+    };
     let permit = taken.ok_or_else(|| {
         error_message("limit_exceeded", &format!("a call has too many requests in flight: wait for one to end before {name}"))
     })?;
-    let request =
-        EnsureRequest { package, client: http.client().clone(), grant: Some(grant), proof: route.proof.get(), email, name: user_name };
+    let request = EnsureRequest { package, client: http.client().clone(), proof: route.proof.get(), email, role, name: user_name };
     let work = service.ensure(request);
     Ok(Box::pin(async move {
         let _held = permit;
@@ -410,16 +408,15 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
 pub const START_METHODS: &str = "a session starts only in a POST, PUT, PATCH or DELETE route";
 
 /// The names that a request of `auth.sessions.start` may have.
-const START_NAMES: [&str; 5] = ["op", "h", "user", "reason", "ttlMs"];
+const START_NAMES: [&str; 6] = ["op", "h", "user", "reason", "ttlMs", "demo"];
 
 /// The checks of `ctx.auth.sessions.start` (side kind `auth.sessions.start`, R13) in the host, in order:
 /// `unavailable_here` (not a route call, a listener call or a seed, no session slot, the head of the answer went out
-/// already, or no sessions service; the side requests refuse a transaction and a hook before this), the grant
-/// `sessions` of the package of the call (`capability_missing`), a request whose method is not POST, PUT, PATCH or
-/// DELETE (`invalid_request`, [`START_METHODS`]), the names and types of the request and the checks of
-/// [`AppSessions::start_check`] (`invalid_request`), a browser request of an origin that the server does not allow
-/// (`origin_refused`), then the session slot of the call (`conflict` for a second start).
-/// The package, the client, the grant and the email proof come from the call, never from the text of the request.
+/// already, or no sessions service; the side requests refuse a transaction and a hook before this), a request whose
+/// method is not POST, PUT, PATCH or DELETE (`invalid_request`, [`START_METHODS`]), the names and types of the request
+/// and the checks of [`AppSessions::start_check`] (`invalid_request`), a browser request of an origin that the server
+/// does not allow (`origin_refused`), then the session slot of the call (`conflict` for a second start).
+/// The package, the client and the email proof come from the call, never from the text of the request.
 pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> Result<SideWork, String> {
     let name = "ctx.auth.sessions.start";
     let route = context.route.as_ref().filter(|_| context.listener.is_none() && context.seed.is_none());
@@ -434,9 +431,6 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
     };
     let Some(package) = context.fetch.package.clone() else {
         return Err(unavailable_here(format!("{name} works only in the call of a package")));
-    };
-    let Some(grant) = context.fetch.grants.sessions.clone() else {
-        return Err(error_message("capability_missing", &format!("{name} needs the capability sessions of the package {package}")));
     };
     let invalid = |message: &str| error_message("invalid_request", &format!("{name}: {message}"));
     // A GET or a HEAD is safe to send from another site (a link, an image), so it never starts a session.
@@ -456,6 +450,11 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.as_i64().ok_or_else(|| invalid("ttlMs must be a whole number of milliseconds"))?),
     };
+    let demo = match json.get("demo") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(demo)) => *demo,
+        Some(_) => return Err(invalid("demo must be a boolean")),
+    };
     service.start_check(reason, ttl_ms).map_err(|refusal| error_message(refusal.code, &refusal.message))?;
     // A browser gets the refresh cookie, so only a request of the app's own origin may start one (checklist 7).
     if http.client().browser && !http.client().origin_allowed {
@@ -469,8 +468,8 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
     let request = StartRequest {
         package,
         client: http.client().clone(),
-        grant: Some(grant),
         proof: route.proof.get(),
+        demo,
         user: user.clone(),
         reason: reason.clone(),
         ttl_ms,

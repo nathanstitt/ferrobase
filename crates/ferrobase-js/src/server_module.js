@@ -981,11 +981,11 @@ async function authEvents(P, filter) {
     return { events: answer.events, next: answer.next }
 }
 
-// `ctx.auth.users.ensure({ email, name? })` (the package-sessions design, R12): the side request `auth.users.ensure`.
-// Rust serves it only in a route call, outside a transaction, with the grant `sessions` of the package and the email
-// proof of the call: the package, the grant and the proof come from the call, never from this request. This half checks
-// that the options are a plain object of `email` and `name` with string values; Rust checks them again.
-const ENSURE_OPTIONS = ObjectFreeze(['email', 'name'])
+// `ctx.auth.users.ensure({ email, role, name? })` (the package-sessions design, R12): the side request
+// `auth.users.ensure`. Rust serves it only in a route call, outside a transaction, with the email proof of the call: the
+// package and the proof come from the call, never from this request. This half checks that the options are a plain
+// object of `email`, `role` and `name` with string values; Rust checks them again, and the role bound.
+const ENSURE_OPTIONS = ObjectFreeze(['email', 'role', 'name'])
 
 function isEnsureOption(key) {
     for (let i = 0; i < ENSURE_OPTIONS.length; i++) if (ENSURE_OPTIONS[i] === key) return true
@@ -1005,6 +1005,9 @@ async function authEnsure(P, options) {
     const email = ownOption(name, options, 'email')
     if (typeof email !== 'string') throw typeError(name, 'email must be a string')
     defineValue(fields, 'email', email)
+    const role = ownOption(name, options, 'role')
+    if (typeof role !== 'string') throw typeError(name, 'role must be a string')
+    defineValue(fields, 'role', role)
     const userName = ownOption(name, options, 'name')
     if (userName !== undefined && userName !== null) {
         if (typeof userName !== 'string') throw typeError(name, 'name must be a string')
@@ -1016,11 +1019,11 @@ async function authEnsure(P, options) {
     return { user: { id: user.id, role: user.role, name: user.name, email: user.email }, created: answer.created }
 }
 
-// `ctx.auth.sessions.start(userId, { reason, ttlMs? })` (the package-sessions design, R13): the side request
+// `ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })` (the package-sessions design, R13): the side request
 // `auth.sessions.start`. Rust serves it only in a route call, outside a transaction, before the answer, one time for each
-// call, with the grant `sessions` of the package and the email proof of the call. This half checks the types; Rust
-// checks them again, and the rest.
-const START_OPTIONS = ObjectFreeze(['reason', 'ttlMs'])
+// call, with the email proof of the call. `demo: true` asks for a demo start (no proof; the demo marker of the user must
+// be the package). This half checks the types; Rust checks them again, and the rest.
+const START_OPTIONS = ObjectFreeze(['reason', 'ttlMs', 'demo'])
 
 function isStartOption(key) {
     for (let i = 0; i < START_OPTIONS.length; i++) if (START_OPTIONS[i] === key) return true
@@ -1046,6 +1049,11 @@ async function authStart(P, userId, options) {
     if (ttlMs !== undefined && ttlMs !== null) {
         if (typeof ttlMs !== 'number' || !NumberIsInteger(ttlMs)) throw typeError(name, 'ttlMs must be a whole number')
         defineValue(fields, 'ttlMs', ttlMs)
+    }
+    const demo = ownOption(name, options, 'demo')
+    if (demo !== undefined && demo !== null) {
+        if (typeof demo !== 'boolean') throw typeError(name, 'demo must be a boolean')
+        defineValue(fields, 'demo', demo)
     }
     // `askIn` throws the `FerrobaseError` of an answer with an error.
     return await askIn(P, sideRequest('auth.sessions.start', newSideHandle(), fields))

@@ -1243,11 +1243,7 @@ fn start_is_refused_in_an_after_run_and_a_job() {
         hooks.after('notes/notes', 'create', async (ctx) => { __test.mark(`after:${await seen(ctx)}`) })
         jobs.define('job', async (ctx) => seen(ctx))
     ";
-    let mut bundle = bundle(&format!("{PRELUDE}{code}"));
-    let notes = PackageName::parse("notes").unwrap();
-    let mut grants = bundle.grants.of(&notes).cloned().unwrap_or_default();
-    grants.sessions = Some(ferrobase_data::grants::SessionsGrant { start: vec!["guest".to_string()], create: None, demo: None });
-    bundle.grants.set(notes, grants);
+    let bundle = bundle(&format!("{PRELUDE}{code}"));
     let server = server_of(bundle, Some(Arc::new(FixedKey)), PoolSettings { idle_runtimes: 1, ..shared_settings(1, 1) });
     let sessions = Arc::new(RecordingSessions::default());
     server.pool.attach_sessions(sessions.clone());

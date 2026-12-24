@@ -667,36 +667,37 @@ declare module 'ferrobase:server' {
          * that has no caller, or a server with no auth service).
          */
         events(filter?: EventFilter): Promise<EventPage>
-        /** The users of the package (the capability `sessions`). */
+        /** The users that the package signs in. Any package may use it: no capability is necessary. */
         readonly users: {
             /**
              * The user of `email`, or a new one. The route call must first redeem an email-proof code of this package for
-             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. A user that is found (not deleted) comes
-             * back as it is, with no change, and `created` is false. A new user gets the role `create` of the capability
-             * `sessions`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
+             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. `role` must be in `auth.roles`, must
+             * not be a manager role and must not be `auth.firstRole` (else `invalid_target`, also for a user that exists).
+             * A user that is found (not deleted) comes back as it is, with no change, and `created` is false. A new user
+             * gets `role`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
              * the seat check of the app (`hooks.beforeSeat`) sees the actor `package`. The event is `user.created`.
              *
              * It works only in a route call, outside a transaction (else `unavailable_here`). Other codes:
-             * `capability_missing` (no capability `sessions`), `invalid_request` (a capability with no `create` role, a bad
-             * name, an unknown option), `invalid_email`, `invalid_target` (the roles of the capability break the role bounds
-             * of the settings now), `rate_limited` (class K of the client address), `seat_refused` (402, the message of the
-             * app) and `conflict` (the email is taken outside the users of the server). Options that are not a plain object,
-             * and an `email` or a `name` that is not a string, throw a `TypeError` (no code).
+             * `invalid_request` (a bad name, an unknown option), `invalid_email`, `invalid_target`, `rate_limited` (class K
+             * of the client address), `not_found` (the package is not installed now), `seat_refused` (402, the message of
+             * the app) and `conflict` (the email is taken outside the users of the server). Options that are not a plain
+             * object, and an `email`, a `role` or a `name` that is not a string, throw a `TypeError` (no code).
              */
-            ensure(options: { readonly email: string; readonly name?: string }): Promise<{
+            ensure(options: { readonly email: string; readonly role: string; readonly name?: string }): Promise<{
                 user: { id: string; role: string; name: string; email: string }
                 created: boolean
             }>
         }
-        /** The sessions that the package starts (the capability `sessions`). */
+        /** The sessions that the package starts. Any package may use it: no capability is necessary. */
         readonly sessions: {
             /**
              * Starts a session of the kind `package` for the user `userId`, and answers the sign-in answer for the route to
              * put in its body. A browser request (one with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header)
              * gets no `refreshToken`: the server adds the refresh cookie `__Host-fb_refresh` to the answer of the route.
              * Another request gets `refreshToken` in the answer. The route call must first redeem an email-proof code of
-             * this package for the user's email now (`codes.issue` with `proof: 'email'`), or the user must be a demo user
-             * of this package and the capability must have `demo`; else `proof_required`. The session never passes
+             * this package for the user's email now (`codes.issue` with `proof: 'email'`). With `demo: true` no proof is
+             * necessary, but the demo marker of the user must be this package. Else `proof_required`. A demo start counts
+             * in a fixed ceiling: 600 for one package and one user in 60 minutes. The session never passes
              * step-up. `reason` is 1 to 200 bytes with no control, format or line character. `ttlMs` is from 300000
              * (5 minutes) to `auth.sessionMaxDays`; with no `ttlMs` the normal limits hold. When the user has
              * `auth.packageSessions.maxPerUser` live sessions of the package (default 1000), the oldest ends.
@@ -708,23 +709,23 @@ declare module 'ferrobase:server' {
              * It works only in a route call of the method `POST`, `PUT`, `PATCH` or `DELETE`, outside a transaction, before
              * the route answers, and one time for each call (else `unavailable_here`; `invalid_request` for another method;
              * a second start is `conflict`). Other codes:
-             * - `capability_missing`: the package has no capability `sessions`.
-             * - `invalid_request`: a bad option, `reason` or `ttlMs`.
+             * - `invalid_request`: a bad option, `reason`, `ttlMs` or `demo`.
              * - `origin_refused`: a browser request whose origin is not the app's own.
-             * - `not_found`: no such user, or a deleted one.
+             * - `not_found`: the package is not installed now, no such user, or a deleted one.
              * - `user_disabled`.
-             * - `invalid_target`: a superuser, a manager role, the first role, or a role that is not in `sessions.start`.
-             * - `proof_required`: no email proof of the user in this call, and no demo start.
+             * - `invalid_target`: a superuser, a manager role, the first role, or a role that is not in `auth.roles`.
+             * - `proof_required`: no email proof of the user in this call, or a demo start of a user without the marker of
+             *   this package.
              * - `mfa_enrolled`: the user has a second factor.
              * - `mfa_required`: the org requires a second factor.
              * - `insecure_transport` and `rate_limited`.
              *
              * A `userId` or a `reason` that is not a string, options that are not a plain object, and a `ttlMs` that is
-             * not a whole number throw a `TypeError` (no code).
+             * not a whole number, and a `demo` that is not a boolean throw a `TypeError` (no code).
              */
             start(
                 userId: string,
-                options: { readonly reason: string; readonly ttlMs?: number },
+                options: { readonly reason: string; readonly ttlMs?: number; readonly demo?: boolean },
             ): Promise<{
                 accessToken: string
                 expiresAt: number
@@ -756,8 +757,8 @@ declare module 'ferrobase:server' {
         readonly admin: { readonly db: AdminDb }
         /**
          * The auth of the call: `events` reads the auth event log for the caller (in a public route with no caller, a call
-         * throws `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (the capability `sessions`; a
-         * public route may call them).
+         * throws `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (any package; a public route
+         * may call them).
          */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>

@@ -346,9 +346,9 @@ pub struct Auth {
     /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
     /// ([`Auth::supervise`]). Empty when unset.
     held_keys: std::sync::OnceLock<BTreeSet<String>>,
-    /// The packages whose `sessions` grant is in force (R19): a package start of another package is refused inside its
-    /// write. `None` until the server sets it at its start, so each start is refused until then (fail closed).
-    pub(crate) session_packages: Mutex<Option<BTreeSet<String>>>,
+    /// The installed JS packages (R19): a package start or ensure of another package is refused inside its write. `None`
+    /// until the server sets it at its start, so each start is refused until then (fail closed).
+    pub(crate) installed_packages: Mutex<Option<BTreeSet<String>>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -562,7 +562,7 @@ impl Auth {
             extra_ops: std::sync::OnceLock::new(),
             offboard: RwLock::new(None),
             held_keys: std::sync::OnceLock::new(),
-            session_packages: Mutex::default(),
+            installed_packages: Mutex::default(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]

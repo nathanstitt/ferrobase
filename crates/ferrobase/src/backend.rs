@@ -1066,18 +1066,17 @@ pub(crate) fn finish_backend(
         };
         attach_services(&pool, &services, &inputs.app);
         // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
-        // open of a seed run) and before the hub takes a request: the packages of the app with `sessions` in force are
-        // the only ones that can start a session, and a live package session of another package ends. This covers a
-        // package that left between two starts, a manifest that dropped `sessions`, and an uninstall or a revoke by the
-        // CLI with no server, none of which had an `Auth`.
+        // open of a seed run) and before the hub takes a request: the JS packages of the app are the only ones that can
+        // start a session, and a live package session of another package ends. This covers a package that left between
+        // two starts and an uninstall by the CLI with no server, neither of which had an `Auth`.
         let ended = service
-            .set_session_packages(&inputs.app.session_grants())
+            .set_installed_packages(&inputs.app.js_package_names())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
         if ended > 0 {
             tracing::info!(
                 event = "package_sessions_ended",
                 ended,
-                "package_sessions_ended: the start ended the sessions of packages with no sessions grant"
+                "package_sessions_ended: the start ended the sessions of packages that are not installed"
             );
         }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
@@ -2352,7 +2351,7 @@ mod tests {
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
         use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind};
-        let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, ..Capabilities::default() };
+        let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
             kind: PackageKind::Js,
@@ -2409,17 +2408,14 @@ mod tests {
         assert!(missing.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "{missing:?}");
 
         let given = Grants { fetch: vec!["api.example.test".to_string()], ..Grants::default() };
-        assert_eq!(
-            row_grants(&operator, None, Some(&given)).unwrap(),
-            r#"{"fetch":["api.example.test"],"sql":false,"listen":[],"sessions":null}"#
-        );
+        assert_eq!(row_grants(&operator, None, Some(&given)).unwrap(), r#"{"fetch":["api.example.test"],"sql":false,"listen":[]}"#);
 
         let stored = r#"{"fetch":[],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&operator, Some(&crm_row(stored)), None).unwrap(), stored, "an untouched row keeps its text");
         let both = row_grants(&operator, Some(&crm_row(stored)), Some(&given)).map_err(|error| format!("{error:#}"));
         assert!(both.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "a package is changed or not: {both:?}");
 
-        let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[],"sessions":null}"#;
+        let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
     }

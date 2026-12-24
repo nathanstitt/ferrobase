@@ -112,8 +112,8 @@ async fn backend_state(h: &mut Harness) -> BackendState {
     }
 }
 
-/// The package `notes` of the fixture with the capability `sessions` (sessions of `guest`).
-const SESSIONS_MANIFEST: &str = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, server: 'server/index.ts', capabilities: { sessions: { start: ['guest'] } } }\n";
+/// The package `notes` of the fixture with server code (any package may start sessions: no capability).
+const SESSIONS_MANIFEST: &str = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, server: 'server/index.ts' }\n";
 
 /// The routes of the sessions test of `dev`: `/issue` makes an email-proof code; `/start` redeems it and starts a
 /// session of `user` (a throw answers its code).

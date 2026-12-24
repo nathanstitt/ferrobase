@@ -26,12 +26,12 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/grant
 /// The operator directories of the fixture.
 const OPERATOR_DIRS: [&str; 4] = ["fetcher-1.0.0", "holder-1.0.0", "seeder-1.0.0", "sqluser-1.0.0"];
 /// The stored grants of `sqluser` after its grant.
-const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#;
+const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
 /// The same, after a revoke of `sql`.
-const SQLUSER_REVOKED: &str = r#"{"fetch":[],"sql":false,"listen":[],"sessions":null}"#;
+const SQLUSER_REVOKED: &str = r#"{"fetch":[],"sql":false,"listen":[]}"#;
 /// The answer of `package revoke sqluser:sql`.
 fn revoke_answer() -> Value {
-    json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": false, "listen": [], "sessions": null}})
+    json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": false, "listen": []}})
 }
 /// The secret that `fbtest` needs to be active.
 const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
@@ -352,128 +352,15 @@ async fn grants_lists_asked_and_granted() {
 async fn check_grants(fixture: &Arc<Fixture>) {
     let sqluser = json!({
         "package": "sqluser", "kind": "js", "origin": "operator",
-        "capabilities": {"fetch": [], "sql": true, "listen": [], "sessions": null},
-        "grants": {"fetch": [], "sql": true, "listen": [], "sessions": null},
+        "capabilities": {"fetch": [], "sql": true, "listen": []},
+        "grants": {"fetch": [], "sql": true, "listen": []},
         "grantedBy": "operator",
     });
     assert_eq!(fixture.grants_op_async(&["grants", "sqluser"]).await.ok(), sqluser);
     let demo = fixture.grants_op_async(&["grants", "demo"]).await.ok();
     assert_eq!(demo["grantedBy"], "app", "{demo}");
-    assert_eq!(demo["capabilities"], json!({"fetch": ["127.0.0.1"], "sql": true, "listen": [], "sessions": null}), "{demo}");
+    assert_eq!(demo["capabilities"], json!({"fetch": ["127.0.0.1"], "sql": true, "listen": []}), "{demo}");
     assert_eq!(fixture.grants_op_async(&["grants", "ghost"]).await.refused(), "package_not_installed");
-}
-
-/// `<data>/ferrobase.toml` with the roles `owner, admin, member, guest`, the first role `owner` and the manager roles
-/// `managers` (a TOML list body).
-fn write_roles(data: &Path, managers: &str) {
-    let settings = data.join("ferrobase.toml");
-    let text =
-        format!("[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [{managers}]\nfirstRole = \"owner\"\n");
-    std::fs::write(&settings, text).unwrap();
-    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-}
-
-/// `package grant <pkg>:sessions` checks the role bounds of the settings, with no server and on a running server: after a
-/// revoke, `guest` becomes a manager role, and the grant of `start: [member, guest]` is `grant_invalid` and writes
-/// nothing. The start passes, because the revoked grant is not in force.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sessions_grant_checks_the_role_bounds() {
-    let fixture = Arc::new(Fixture::new());
-    copy_dir(&Path::new(FIXTURE).join("sessioner-1.0.0"), &fixture.root.path().join("sessioner-1.0.0"));
-    write_roles(fixture.data(), "\"admin\"");
-    drop(start_once(&fixture));
-    fixture.op(&["install", &fixture.spec("sessioner-1.0.0"), "--grant", "sessioner:sessions"]).done();
-    fixture.grants_op_async(&["revoke", "sessioner:sessions"]).await.ok();
-    write_roles(fixture.data(), "\"admin\", \"guest\"");
-    let before = fixture.rows();
-
-    let check = |run: Run| {
-        let value = run.json();
-        assert_eq!((run.code, value["code"].as_str()), (Some(1), Some("grant_invalid")), "{}\n{}", run.stdout, run.stderr);
-        let detail = value["details"][0].as_str().unwrap_or_default().to_owned();
-        assert!(detail.contains("sessioner") && detail.contains("guest") && detail.contains("auth.managerRoles"), "{value}");
-    };
-    check(fixture.grants_op_async(&["grant", "sessioner:sessions"]).await);
-    assert_eq!(fixture.rows(), before, "with no server: a refusal writes nothing");
-
-    let serving = fixture.serving(&[]);
-    check(fixture.grants_op_async(&["grant", "sessioner:sessions"]).await);
-    assert_eq!(fixture.rows(), before, "on a running server: a refusal writes nothing");
-    drop(serving);
-
-    // The twin: with the first settings the grant passes.
-    write_roles(fixture.data(), "\"admin\"");
-    fixture.grants_op_async(&["grant", "sessioner:sessions"]).await.ok();
-    assert_ne!(fixture.rows(), before);
-}
-
-/// A `SIGHUP` reload of a manifest whose `sessions` breaks a role bound is refused with `grant_invalid`; the running build
-/// serves.
-#[test]
-fn a_reload_refuses_a_bad_sessions_ask() {
-    let fixture = Fixture::new();
-    write_roles(fixture.data(), "\"admin\"");
-    let mut serving = fixture.serving(&[]);
-    let manifest = fixture.app().join("packages/plain/manifest.ts");
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    let changed =
-        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['admin'] } },");
-    assert_ne!(text, changed, "the manifest of the fixture changed");
-    std::fs::write(&manifest, changed).unwrap();
-    serving.sighup();
-    let line = serving.wait_line(reload_end);
-    assert!(line.contains("event=\"reload_failed\"") && line.contains("grant_invalid"), "{line}");
-    assert!(line.contains("plain") && line.contains("auth.managerRoles"), "{line}");
-    drop(serving);
-}
-
-/// A `dev` start whose app package asks for a manager role in `sessions` stops with `grant_invalid`.
-#[test]
-fn dev_refuses_a_bad_sessions_ask() {
-    let (dir, app, data) = dev_server::dev_copy();
-    copy_dir(&Path::new(FIXTURE).join("packages/plain"), &app.join("packages/plain"));
-    let manifest = app.join("packages/plain/manifest.ts");
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    let changed =
-        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['admin'] } },");
-    assert_ne!(text, changed, "the manifest of the fixture changed");
-    std::fs::write(&manifest, changed).unwrap();
-    std::fs::create_dir(&data).unwrap();
-    std::fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    write_roles(&data, "\"admin\"");
-    let refused = exit_output(&mut dev_server::dev_command(&app, &data));
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert_ne!(refused.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("grant_invalid") && stderr.contains("plain"), "{stderr}");
-    drop(dir);
-}
-
-/// The grant listing has a `sessions` line with its asked value, for a package of the app and for an operator package;
-/// the JSON has the same values.
-#[test]
-fn the_listing_shows_sessions() {
-    let fixture = Fixture::new();
-    copy_dir(&Path::new(FIXTURE).join("sessioner-1.0.0"), &fixture.root.path().join("sessioner-1.0.0"));
-    write_roles(fixture.data(), "\"admin\"");
-    let manifest = fixture.app().join("packages/plain/manifest.ts");
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    let changed =
-        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['member'] } },");
-    assert_ne!(text, changed, "the manifest of the fixture changed");
-    std::fs::write(&manifest, changed).unwrap();
-    drop(start_once(&fixture));
-    fixture.op(&["install", &fixture.spec("sessioner-1.0.0"), "--grant", "sessioner:sessions"]).done();
-
-    let plain = json!({"start": ["member"], "create": null, "demo": null});
-    let sessioner = json!({"start": ["member", "guest"], "create": "guest", "demo": {"maxStartsPerHour": null}});
-    for (package, asked) in [("plain", &plain), ("sessioner", &sessioner)] {
-        let shown = fixture.grants_op(&["grants", package]).ok();
-        assert_eq!((&shown["capabilities"]["sessions"], &shown["grants"]["sessions"]), (asked, asked), "{shown}");
-        let listed = Run::of(ferrobase(&["package", "grants", package, "--data"]).arg(fixture.data()));
-        assert_eq!(listed.code, Some(0), "{}", listed.stderr);
-        let line = format!("  sessions  asked {asked}  granted {asked}");
-        assert!(listed.stdout.lines().any(|text| text == line), "{line:?} in {}", listed.stdout);
-    }
 }
 
 /// GC2: a revoke on a running server applies at once; a grant gives it back; the row says the same; a seed run and a
@@ -489,10 +376,7 @@ async fn a_revoke_on_a_running_server_applies_at_once() {
     assert_eq!(fixture.grants("sqluser"), SQLUSER_REVOKED);
 
     let granted = fixture.grants_op_async(&["grant", "sqluser:sql"]).await.ok();
-    assert_eq!(
-        granted,
-        json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": true, "listen": [], "sessions": null}})
-    );
+    assert_eq!(granted, json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": true, "listen": []}}));
     assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, granted_call());
     assert_eq!(fixture.grants("sqluser"), SQLUSER_GRANTED);
 
@@ -516,25 +400,6 @@ async fn a_revoke_on_a_running_server_applies_at_once() {
     assert!(line.contains("event=\"reloaded\""), "{line}");
     assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, missing_call(), "after a SIGHUP");
     assert_eq!(fixture.grants("sqluser"), SQLUSER_REVOKED);
-}
-
-/// R19: `package revoke <pkg>:sessions` on a running server ends the live sessions of the package with the reason
-/// `package_revoked`, after the swap; a revoke of another package leaves them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_live_revoke_of_sessions_ends_them() {
-    let fixture = Fixture::with_sqluser(false);
-    copy_dir(&Path::new(FIXTURE).join("starter-1.0.0"), &fixture.root.path().join("starter-1.0.0"));
-    common::write_session_roles(fixture.data());
-    fixture.op(&["install", &fixture.spec("starter-1.0.0"), "--grant", "starter:sessions"]).done();
-    let fixture = Arc::new(fixture);
-    let serving = fixture.serving(&[]);
-    let (url, data) = (serving.url(), fixture.data().to_path_buf());
-    let (session, _) = ferrobase_log::spawn_blocking(move || common::demo_session(&url, &data, "starter", "rva")).await.unwrap();
-
-    fixture.grants_op_async(&["revoke", "sqluser:sql"]).await.ok();
-    assert_eq!(common::session_end(fixture.data(), &session), None, "a revoke of another package keeps the session");
-    fixture.grants_op_async(&["revoke", "starter:sessions"]).await.ok();
-    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
 }
 
 /// GC3: each refusal comes before any write; a twin shows that a valid change passes.
@@ -694,40 +559,6 @@ async fn a_call_in_flight_keeps_the_old_grant() {
     drop(serving);
 }
 
-/// R19, review I2: a route call of the old pool that starts a session after a revoke of `sessions` is refused
-/// (`capability_missing`) and writes no row. The call of `waiter` waits on a fetch that the test holds until the revoke
-/// answered, then starts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_in_flight_across_a_revoke_is_refused() {
-    let fixture = Fixture::new();
-    copy_dir(&Path::new(FIXTURE).join("waiter-1.0.0"), &fixture.root.path().join("waiter-1.0.0"));
-    common::write_session_roles(fixture.data());
-    drop(start_once(&fixture));
-    let fixture = Arc::new(fixture);
-    let serving = fixture.serving(&[]);
-    fixture.op_async(&["install", &fixture.spec("waiter-1.0.0"), "--grant-all"]).await.done();
-    let data = fixture.data().to_path_buf();
-    let user = ferrobase_log::spawn_blocking(move || common::demo_user(&data, "waiter", "wta")).await.unwrap();
-    let (port, arrived, release) = held_listener();
-    let held = ferrobase_log::spawn_blocking({
-        let (url, body) = (serving.url(), json!({"user": user}).to_string());
-        move || {
-            let answer = ureq::post(&format!("{url}/api/waiter/start-held?port={port}"))
-                .set("content-type", "application/json")
-                .send_string(&body)
-                .unwrap();
-            serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()
-        }
-    });
-    ferrobase_log::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the call reached its fetch");
-    fixture.grants_op_async(&["revoke", "waiter:sessions"]).await.ok();
-    release.send(()).unwrap();
-    let answer = held.await.unwrap();
-    assert_eq!(answer["code"], "capability_missing", "{answer}");
-    assert_eq!(common::package_sessions_of(fixture.data(), &user), Vec::<String>::new(), "no row");
-    drop(serving);
-}
-
 /// A revoke of `fetch` on a running server is seen by the next call (`Place::side_context` reads the generation that the
 /// swap made), and a grant gives it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -795,9 +626,9 @@ async fn a_reload_records_the_grants_of_an_app_package() {
     assert!(line.contains("event=\"reloaded\""), "{line}");
     assert_eq!(get_async(&serving.url(), "/api/plain/sql").await, json!({"n": 1}), "the pool");
     let shown = fixture.grants_op_async(&["grants", "plain"]).await.ok();
-    assert_eq!(shown["capabilities"], json!({"fetch": [], "sql": true, "listen": [], "sessions": null}), "{shown}");
-    assert_eq!(shown["grants"], json!({"fetch": [], "sql": true, "listen": [], "sessions": null}), "{shown}");
-    assert_eq!(fixture.grants("plain"), r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#, "the row");
+    assert_eq!(shown["capabilities"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
+    assert_eq!(shown["grants"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
+    assert_eq!(fixture.grants("plain"), r#"{"fetch":[],"sql":true,"listen":[]}"#, "the row");
 }
 
 /// M1 of the final review: the grant that a live change puts in the pool comes from the manifest of the directory, as a

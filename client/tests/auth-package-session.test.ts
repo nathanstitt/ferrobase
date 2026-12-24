@@ -1,6 +1,6 @@
 // A session that a package route started (the package-sessions design, R17 and R20): `auth.adoptSession` signs in with
 // the answer of the route, and `TestServer.adopt` and `TestServer.fetch(…, { origin: true })` of
-// `@ferrobase/client/testing` act as that session. The package `visit` of the fixture has the capability `sessions`: a
+// `@ferrobase/client/testing` act as that session. The package `visit` of the fixture has a
 // route that starts a session after an email-proof code, and a route that starts one for its seeded demo user.
 //
 // The native path sends its requests with `node:http`: the `fetch` of Node sends `Sec-Fetch-Mode`, which marks a browser,
@@ -21,7 +21,7 @@ import { untilEvent } from './helpers.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 
-/** The roles of both servers: `guest` and `member` are roles that the capability may give (not a manager, not the first). */
+/** The roles of both servers: `guest` and `member` are roles that a package session may have (not a manager, not the first). */
 const ROLES = { 'auth.roles': 'owner,admin,member,guest', 'auth.managerRoles': 'admin', 'auth.firstRole': 'owner' }
 const ROLE_ENV: Record<string, string> = {
     FERROBASE_AUTH_ROLES: ROLES['auth.roles'],

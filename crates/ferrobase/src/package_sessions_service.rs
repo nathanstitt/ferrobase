@@ -18,7 +18,6 @@ use ferrobase_auth::sessions::Which;
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_auth::{Actor, Auth, AuthError};
 use ferrobase_data::PackageName;
-use ferrobase_data::grants::SessionsGrant;
 use ferrobase_js::mail::{AppMail, AppMailContent, AppMailRefusal, AppMailRequest};
 use ferrobase_js::package_sessions::{
     AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, START_METHODS, SessionsFuture, SessionsRefusal, StartRequest, StartedSession,
@@ -69,7 +68,7 @@ fn server_error() -> SessionsRefusal {
 /// request. A browser gets its refresh token only in the cookie that Rust sets, never in the body (R15). A session that
 /// the slot does not take (the route answered first), or whose answer cannot be made, ends with the reason
 /// `route_failed`, and the answer is `server_error`.
-fn start_in_slot(auth: &Auth, request: &StartRequest, grant: &SessionsGrant) -> Result<serde_json::Value, SessionsRefusal> {
+fn start_in_slot(auth: &Auth, request: &StartRequest) -> Result<serde_json::Value, SessionsRefusal> {
     // Only the proof of this package counts: a proof of another package proves nothing here.
     let proof_email = request.proof.as_ref().filter(|proof| proof.package == request.package).map(|proof| proof.email.as_str());
     let client = &request.client;
@@ -77,8 +76,8 @@ fn start_in_slot(auth: &Auth, request: &StartRequest, grant: &SessionsGrant) -> 
     let mut answer = auth
         .package_start(StartArgs {
             package: &request.package,
-            grant,
             proof_email,
+            demo: request.demo,
             user: &request.user,
             reason: &request.reason,
             ttl_ms: request.ttl_ms,
@@ -148,18 +147,14 @@ impl AppSessions for PackageSessionsService {
     fn ensure(&self, request: EnsureRequest) -> SessionsFuture {
         let auth = self.auth.clone();
         Box::pin(async move {
-            let Some(grant) = request.grant.clone() else {
-                let message = format!("ctx.auth.users.ensure needs the capability sessions of the package {}", request.package);
-                return Err(SessionsRefusal { code: "capability_missing", status: 403, message });
-            };
             let auth = auth.upgrade().ok_or_else(stopping)?;
             let ensured = ferrobase_log::spawn_blocking(move || {
                 let proof = request.proof.as_ref().map(|proof| ProvedEmail { package: &proof.package, email: &proof.email });
                 auth.package_ensure(EnsureArgs {
                     package: &request.package,
-                    grant: &grant,
                     proof,
                     email: &request.email,
+                    role: &request.role,
                     name: request.name.as_deref(),
                     ip: request.client.ip,
                     user_agent: &request.client.user_agent,
@@ -187,10 +182,6 @@ impl AppSessions for PackageSessionsService {
     }
 
     fn start(&self, request: StartRequest) -> SessionsFuture {
-        let Some(grant) = request.grant.clone() else {
-            let message = format!("ctx.auth.sessions.start needs the capability sessions of the package {}", request.package);
-            return Box::pin(std::future::ready(Err(SessionsRefusal { code: "capability_missing", status: 403, message })));
-        };
         // The host refuses these before the slot; the checks fail closed when it did not.
         if !request.client.start_method {
             let message = format!("ctx.auth.sessions.start: {START_METHODS}");
@@ -207,7 +198,7 @@ impl AppSessions for PackageSessionsService {
         // The work starts now, on a blocking thread that runs to its end when the future is dropped: the write and the
         // hand-over of the session to the slot are one piece of work, so a committed session is either in the slot or
         // ended.
-        let started = ferrobase_log::spawn_blocking(move || start_in_slot(&auth, &request, &grant));
+        let started = ferrobase_log::spawn_blocking(move || start_in_slot(&auth, &request));
         Box::pin(async move {
             started.await.unwrap_or_else(|error| {
                 tracing::error!(%error, "a start of server code did not run");

@@ -519,7 +519,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
         // The refusals of `ctx.auth.users.ensure` and `ctx.auth.sessions.start` keep the status of the auth service.
         "insufficient_scope" | "origin_refused" | "proof_required" | "user_disabled" | "mfa_enrolled" | "mfa_required"
-        | "capability_missing" | "insecure_transport" => app(403),
+        | "insecure_transport" => app(403),
         "seat_refused" => app(402),
         "not_found" => app(404),
         "invalid_target" | "invalid_email" => app(422),
@@ -798,7 +798,6 @@ mod tests {
             ("user_disabled", 403),
             ("mfa_enrolled", 403),
             ("mfa_required", 403),
-            ("capability_missing", 403),
             ("invalid_email", 422),
             ("insecure_transport", 403),
             ("origin_refused", 403),

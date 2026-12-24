@@ -19,7 +19,7 @@ routes.post(
     async (request, ctx) => {
         const { id, code, email } = await request.json()
         await codes.redeem({ id, code, purpose: 'signin' })
-        const { user } = await ctx.auth.users.ensure({ email })
+        const { user } = await ctx.auth.users.ensure({ email, role: 'guest' })
         return Response.json(await ctx.auth.sessions.start(user.id, { reason: 'sign in by mail' }))
     },
     { public: true }
@@ -30,7 +30,7 @@ routes.post(
     '/demo',
     async (request, ctx) => {
         const { user } = await request.json()
-        return Response.json(await ctx.auth.sessions.start(user, { reason: 'demo visit' }))
+        return Response.json(await ctx.auth.sessions.start(user, { reason: 'demo visit', demo: true }))
     },
     { public: true }
 )

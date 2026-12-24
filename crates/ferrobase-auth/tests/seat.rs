@@ -17,7 +17,6 @@ use ferrobase_auth::{
     service::Actor,
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
 };
-use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{HookError, SeatActor, SeatInput, SeatKind, SeatScript, UserId, test_id};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -329,13 +328,12 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
     assert_eq!(kinds_and_actors(&script), [once.clone(), once].concat());
 }
 
-/// `ensure` of `ann@example.com` by the package `demo`, with a proof of it and a grant of guests, on this thread.
+/// `ensure` of `ann@example.com` by the package `demo`, with a proof of it and the role `guest`, on this thread.
 fn ensure_ann(service: &ferrobase_auth::Auth) -> ferrobase_auth::AuthResult<ferrobase_auth::package_sessions::Ensured> {
     let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
-    let grant = SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None };
     let proof = Some(ProvedEmail { package: &package, email: "ann@example.com" });
     let ip = std::net::IpAddr::from([192, 0, 2, 1]);
-    let args = EnsureArgs { package: &package, grant: &grant, proof, email: "ann@example.com", name: None, ip, user_agent: "" };
+    let args = EnsureArgs { package: &package, proof, email: "ann@example.com", role: "guest", name: None, ip, user_agent: "" };
     service.package_ensure(args)
 }
 

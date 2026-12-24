@@ -253,11 +253,10 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
     ("Signing key rotated", &[("secrets.rs", "rotate_key")]),
     ("`reset-secrets`", &[("rotate_master.rs", "reset_secrets_offline")]),
     (
-        "A package is removed, or loses its grant `sessions` (section 22b)",
+        "A package is removed (section 22b)",
         &[
-            ("package_sessions.rs", "a_start_needs_the_grant_in_force"),
-            ("package_sessions.rs", "a_narrower_grant_ends_the_sessions_it_does_not_cover"),
-            ("package_sessions.rs", "the_grants_of_the_app_end_the_sessions_they_do_not_cover"),
+            ("package_sessions.rs", "a_start_needs_an_installed_package"),
+            ("package_sessions.rs", "the_installed_packages_end_the_sessions_of_the_others"),
         ],
     ),
     ("The demo marker of a user is cleared or changed (section 22b)", &[("package_sessions.rs", "a_marker_clear_ends_demo_sessions")]),
@@ -690,14 +689,13 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let service = auth.auth().clone();
     let ensured = ferrobase_spawn::spawn_blocking(move || {
         let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
-        let grant = ferrobase_data::grants::SessionsGrant { start: vec!["member".into()], create: Some("member".into()), demo: None };
         let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
         let ip = std::net::IpAddr::from([127, 0, 0, 1]);
         service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
             package: &package,
-            grant: &grant,
             proof,
             email: "made@example.test",
+            role: "member",
             name: None,
             ip,
             user_agent: "a browser",

@@ -1136,15 +1136,11 @@ impl App {
         Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
     }
 
-    /// The `sessions` grant in force of each JS package that has one: only these packages keep live package sessions,
-    /// and only the sessions that the grant covers (R19). [`App::grants`] has the same grants.
+    /// The names of the JS packages of the app: only these can start a package session, and only their package sessions
+    /// stay live (R19). A Rust package has no route call that starts one.
     #[must_use]
-    pub fn session_grants(&self) -> std::collections::BTreeMap<String, ferrobase_data::grants::SessionsGrant> {
-        self.packages
-            .iter()
-            .filter(|package| package.rust().is_none())
-            .filter_map(|package| Some((package.name.as_str().to_string(), package.grants.sessions.clone()?)))
-            .collect()
+    pub fn js_package_names(&self) -> BTreeSet<String> {
+        self.packages.iter().filter(|package| package.rust().is_none()).map(|package| package.name.as_str().to_string()).collect()
     }
 
     /// The grants in force of each JS package (ruling 10 of plan 4f; operator packages: ruling 4).
@@ -1157,29 +1153,6 @@ impl App {
                 .map(|package| (package.name.clone(), package.grants.clone()))
                 .collect(),
         )
-    }
-
-    /// The first JS package whose grant in force of `sessions` breaks a role bound of `auth` (`auth.roles`,
-    /// `auth.managerRoles`, `auth.firstRole`), as `(package, text)`; `None` when each bound holds. A package of the app
-    /// passes no grant check of an operation, so each load that serves calls this and refuses with `grant_invalid`.
-    #[must_use]
-    pub fn session_grant_problem(&self, auth: &ferrobase_auth::settings::AuthSettings) -> Option<(String, String)> {
-        self.packages.iter().filter(|package| package.rust().is_none()).find_map(|package| {
-            let sessions = package.grants.sessions.as_ref()?;
-            let text = sessions.role_problem(&auth.roles, &auth.manager_roles, &auth.first_role)?;
-            Some((package.name.to_string(), text))
-        })
-    }
-
-    /// [`App::session_grant_problem`] as a result. The caller makes the `grant_invalid` refusal of the text.
-    ///
-    /// # Errors
-    /// The text `<package>: <text>`, when a bound is broken.
-    pub fn check_session_grants(&self, auth: &ferrobase_auth::settings::AuthSettings) -> Result<(), String> {
-        match self.session_grant_problem(auth) {
-            Some((package, text)) => Err(format!("{package}: {text}")),
-            None => Ok(()),
-        }
     }
 
     /// The memory limit in bytes of the route and `rpc.define` calls of each JS package whose manifest gives

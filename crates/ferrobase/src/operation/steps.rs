@@ -797,23 +797,6 @@ async fn plan_inner(
             details: missing,
         });
     }
-    // The role bounds of each `sessions` ask of a changed package, also in a dry run: no grant can make it valid.
-    let invalid: Vec<String> = asked
-        .changes
-        .iter()
-        .filter_map(|change| match change {
-            Change::Install(manifest, _) | Change::Upgrade(manifest, _) | Change::Downgrade(manifest, _) => Some(manifest),
-            Change::Uninstall(_) => None,
-        })
-        .filter_map(|manifest| {
-            let sessions = manifest.capabilities.sessions.as_ref()?;
-            let text = sessions.role_problem(&dir.auth.roles, &dir.auth.manager_roles, &dir.auth.first_role)?;
-            Some(format!("{}: {text}", manifest.name))
-        })
-        .collect();
-    if !invalid.is_empty() {
-        return Err(OpRefused { code: "grant_invalid".to_string(), message: invalid.join("; "), details: invalid });
-    }
 
     // The new set: the operator rows that stay, with the changed ones in their place.
     let changed: BTreeSet<&str> =
@@ -832,8 +815,6 @@ async fn plan_inner(
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
     new_app.set_grants(&plan.new_grants);
-    // The grants in force of the whole new set, the packages of the app with them.
-    new_app.check_session_grants(&dir.auth).map_err(|message| OpRefused::with_detail("grant_invalid", message))?;
     refuse_route_memory_above_maximum(&new_app, &changed, dir.server_code.call_memory_max_mb)?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)

@@ -6,7 +6,6 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use ferrobase_auth::settings::AuthSettings;
 use ferrobase_data::{
     PackageRow, connection,
     grants::{Capability, Grants},
@@ -80,12 +79,11 @@ pub fn show(row: &PackageRow) -> anyhow::Result<Value> {
 /// Checks a change against a row and gives the new stored grants. The refusals, in this order (ruling 26):
 /// `capability_of_binary` (kind `rust`), `package_origin_app`, `capability_not_asked` (a grant of what the manifest does not
 /// ask), `already_granted` (the stored grant covers the ask of that capability) and `not_granted` (a revoke of an empty
-/// stored value; ruling 38), and for a grant of `sessions` `grant_invalid` (the ask breaks a role bound of `auth`, or
-/// `auth` is `None`: only a grant of `sessions` reads it). Each comes before any write.
+/// stored value; ruling 38). Each comes before any write.
 ///
 /// # Errors
 /// The refusal.
-pub fn change(row: &PackageRow, capability: Capability, kind: GrantChange, auth: Option<&AuthSettings>) -> Result<Grants, Refusal> {
+pub fn change(row: &PackageRow, capability: Capability, kind: GrantChange) -> Result<Grants, Refusal> {
     let name = capability.name();
     if row.kind == "rust" {
         return Err(OpRefused::new(
@@ -115,17 +113,6 @@ pub fn change(row: &PackageRow, capability: Capability, kind: GrantChange, auth:
             if !stored.covers(&asked).contains(&capability) {
                 return Err(OpRefused::new("already_granted", format!("the package {} has the grant {name} already", row.name)));
             }
-            if capability == Capability::Sessions
-                && let Some(sessions) = &asked.sessions
-            {
-                let problem = match auth {
-                    Some(auth) => sessions.role_problem(&auth.roles, &auth.manager_roles, &auth.first_role),
-                    None => Some("the auth settings that bound its roles are not known".to_string()),
-                };
-                if let Some(text) = problem {
-                    return Err(OpRefused::with_detail("grant_invalid", format!("{}: {text}", row.name)));
-                }
-            }
             Ok(stored.with_from(&asked, capability))
         }
         GrantChange::Revoke => {
@@ -147,17 +134,6 @@ pub(crate) fn answer(spec: &GrantSpec, grants: &Grants) -> anyhow::Result<Value>
     Ok(json!({ "package": spec.package, "capability": spec.capability.name(), "grants": serde_json::to_value(grants)? }))
 }
 
-/// The auth settings of the data directory `data` as a start reads them (its settings file, `.env` and the environment;
-/// the command has no app, so a key of the app's `package.json` is not read: the next start checks the bounds again).
-fn dir_auth(data: &Path) -> anyhow::Result<AuthSettings> {
-    let registry = crate::serve_settings::registry()?;
-    // The auth settings need a public URL; no answer of this command has one.
-    let flags = vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())];
-    let start = crate::AuthStart { flags, ..crate::AuthStart::default() };
-    let (auth, _) = crate::load_auth_settings_of(None, data, None, &start, &registry)?;
-    Ok(auth)
-}
-
 /// With no server: the data-directory lock, `BEGIN IMMEDIATE`, `rows_on`, `change`, `set_grants_on`, `COMMIT`. The next
 /// start applies the new row. It blocks: the caller runs it off the async workers.
 ///
@@ -166,8 +142,6 @@ fn dir_auth(data: &Path) -> anyhow::Result<AuthSettings> {
 /// database that cannot be written.
 pub fn change_offline(data: &Path, spec: &GrantSpec, kind: GrantChange) -> anyhow::Result<Value> {
     let _lock = crate::lock_data_dir(data)?;
-    // Only a grant of `sessions` reads the settings: a revoke must not fail on a settings file that does not read.
-    let auth = if kind == GrantChange::Grant && spec.capability == Capability::Sessions { Some(dir_auth(data)?) } else { None };
     let file = database_file(data)?;
     let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to write", file.display()))?;
@@ -175,7 +149,7 @@ pub fn change_offline(data: &Path, spec: &GrantSpec, kind: GrantChange) -> anyho
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rows = rows_on(&tx).with_context(|| format!("cannot read the installed packages of {}", file.display()))?;
     let row = rows.iter().find(|row| row.name == spec.package).ok_or_else(|| not_installed(&spec.package))?;
-    let grants = change(row, spec.capability, kind, auth.as_ref())?;
+    let grants = change(row, spec.capability, kind)?;
     if !set_grants_on(&tx, &spec.package, &grants.to_json(), crate::operation::steps::now_ms())? {
         return Err(not_installed(&spec.package).into());
     }

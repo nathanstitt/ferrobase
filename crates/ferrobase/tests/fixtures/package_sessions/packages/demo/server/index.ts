@@ -40,7 +40,7 @@ routes.post('/ensure-after-redeem', async (request, ctx) => {
     const { id, code, email } = await request.json()
     return answer(async () => {
         await codes.redeem({ id, code, purpose: 'signin' })
-        return await ctx.auth.users.ensure({ email })
+        return await ctx.auth.users.ensure({ email, role: 'guest' })
     })
 }, { public: true })
 
@@ -49,7 +49,7 @@ routes.post('/ensure-in-transaction', async (request, ctx) => {
     const { id, code, email } = await request.json()
     return answer(async () => {
         await codes.redeem({ id, code, purpose: 'signin' })
-        return await ctx.admin.db.transaction(async () => ctx.auth.users.ensure({ email }))
+        return await ctx.admin.db.transaction(async () => ctx.auth.users.ensure({ email, role: 'guest' }))
     })
 }, { public: true })
 
@@ -203,7 +203,7 @@ rpc.define('demo.start', async (args: { user: string }, ctx) => {
 // `ctx.auth.users.ensure` in an rpc call: the code of the throw, or the answer.
 rpc.define('demo.ensure', async (args: { email: string }, ctx) => {
     try {
-        return { ok: await ctx.auth.users.ensure({ email: args.email }) }
+        return { ok: await ctx.auth.users.ensure({ email: args.email, role: 'guest' }) }
     } catch (error) {
         return { code: (error as { code?: string }).code }
     }

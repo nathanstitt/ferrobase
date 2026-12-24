@@ -428,9 +428,8 @@ impl From<OpRefused> for GrantFailure {
 
 /// The blocking work of a grant change (ruling 28): the row is read, checked and written, the pool generation is swapped
 /// with the server bundle that the pool serves and the new grant of the package, and the generation of `live` takes the
-/// new row (ruling 27). When the swap fails the old grants are written back. After the swap, a grant in force with no
-/// `sessions` ends the live sessions of the package (R19). The caller holds the one-run mutex.
-fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantChange, auth: &Auth) -> Result<Value, GrantFailure> {
+/// new row (ruling 27). When the swap fails the old grants are written back. The caller holds the one-run mutex.
+fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantChange) -> Result<Value, GrantFailure> {
     let failed = |error: &dyn std::fmt::Display| GrantFailure::Failed(AuthError::storage(error.to_string()));
     let read = |name: &str| -> Result<Option<ferrobase_data::PackageRow>, GrantFailure> {
         let rows = database.package_rows().map_err(|error| failed(&error))?;
@@ -438,7 +437,7 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     };
     let old_row = read(&spec.package)?.ok_or_else(|| crate::grants_command::not_installed(&spec.package))?;
     // Each refusal of the rules comes before the write.
-    let new = grants_change(&old_row, spec.capability, kind, Some(auth.settings()))?;
+    let new = grants_change(&old_row, spec.capability, kind)?;
     let old = Grants::parse(&old_row.grants).map_err(|error| failed(&error))?;
     // The grant in force comes from the manifest that the app loaded (the directory), as `App::set_grants` has it, not from
     // the manifest of the stored row: after an edit of the directory and a reload they differ (M1 of the final review).
@@ -447,7 +446,6 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
         Some(effective) => effective,
         None => crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?,
     };
-    let sessions_grant = effective.sessions.clone();
     let package = PackageName::parse(&spec.package).map_err(|error| failed(&error))?;
     if !database.set_grants(&spec.package, &new).map_err(|error| failed(&error))? {
         return Err(crate::grants_command::not_installed(&spec.package).into());
@@ -485,19 +483,6 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     // new grants (the stored time of change is not read by any consumer of the generation).
     live.replace_grants(bundle, ferrobase_data::PackageRow { grants: new.to_json(), ..old_row }, &new);
     tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
-    // R19: the grant in force after the swap decides. A revoke takes the package out of the set of the auth service
-    // first, so a route call of the old pool that starts later is refused in its write, then ends the sessions that
-    // started before. A grant puts the package in the set and ends each live session that it does not cover (a demo
-    // session with no `demo`, a role out of `start`). A failure of the end leaves the sessions for the sweep of the next
-    // start, and the answer says so.
-    if let Err(error) = auth.set_session_grant(&spec.package, sessions_grant.as_ref()) {
-        tracing::error!(event = "package_sessions_not_ended", package = %spec.package, error = %error.message, "package_sessions_not_ended: the grant is in force; the next start ends the sessions");
-        return Err(GrantFailure::Failed(AuthError::new(
-            "sessions_not_ended",
-            500,
-            format!("the grant is in force, and the sessions of {} did not end: {}", spec.package, error.message),
-        )));
-    }
     crate::grants_command::answer(spec, &new).map_err(|error| failed(&format!("{error:#}")))
 }
 
@@ -601,9 +586,6 @@ impl Operations {
         let _guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
         let live = self.parts.live.upgrade().ok_or_else(stopping)?;
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
-        // The settings of this start bound the roles of a `sessions` grant, as the start checked the grants in force; the
-        // service ends the sessions of a revoked `sessions`.
-        let auth = self.parts.auth.upgrade().ok_or_else(stopping)?;
         #[cfg(feature = "test-support")]
         let gate = self.parts.data.join(TEST_GATE);
         let done = blocking(move || {
@@ -613,7 +595,7 @@ impl Operations {
             {
                 return Err(GrantFailure::Failed(AuthError::new("test_gate", 500, error.to_string())));
             }
-            grant_work(&live, &database, &spec, kind, &auth)
+            grant_work(&live, &database, &spec, kind)
         })
         .await?;
         match done {
@@ -1197,8 +1179,8 @@ impl Operations {
                 Ok(())
             }
         };
-        // R19: after the commit, only the packages of the new set with `sessions` in force keep their package sessions.
-        let session_packages = planned.new_app.session_grants();
+        // R19: after the commit, only the JS packages of the new set keep their package sessions.
+        let installed = planned.new_app.js_package_names();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -1321,14 +1303,13 @@ impl Operations {
                 Some(step_error("writer", "migrate", &error.to_string()))
             }
         };
-        // R19: the commit stands, so the packages of the new set with `sessions` become the set of the auth service, and
-        // an uninstalled package and a package that lost `sessions` end their live sessions. The hold has no `Auth`, so
-        // this comes as soon as the hold ends; a start of the old pool between the swap and here is ended by it, and one
-        // after it is refused in its write. A failure leaves the sessions for the sweep of the next start, and the
-        // operation is done with errors.
+        // R19: the commit stands, so the JS packages of the new set become the set of the auth service, and an
+        // uninstalled package ends its live sessions. The hold has no `Auth`, so this comes as soon as the hold ends; a
+        // start of the old pool between the swap and here is ended by it, and one after it is refused in its write. A
+        // failure leaves the sessions for the sweep of the next start, and the operation is done with errors.
         let committed = {
             let auth = context.auth.clone();
-            match blocking(move || auth.set_session_packages(&session_packages)).await {
+            match blocking(move || auth.set_installed_packages(&installed)).await {
                 Ok(Ok(_)) => committed,
                 Ok(Err(error)) | Err(error) => {
                     tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");

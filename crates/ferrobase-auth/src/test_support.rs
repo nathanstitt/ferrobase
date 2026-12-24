@@ -104,7 +104,7 @@ impl Drop for HashHold {
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
 
-/// The packages whose `sessions` grant is in force in a [`TestAuth`]: a start of another package is `capability_missing`.
+/// The installed packages of a [`TestAuth`]: a start of another package is `not_found`.
 pub const TEST_SESSION_PACKAGES: [&str; 2] = ["demo", "other"];
 
 /// The start-time settings of a test server, as flags: (key, value), and the variables of its process environment.
@@ -594,17 +594,10 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
-        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force, and
-        // each start passes its own grant. At a restart the sweep ends each live package session that these grants do
-        // not cover, as the start of `serve` does, so they cover the role `member` and the demo start: a session of a
-        // member stays live through a restart.
-        let grant = ferrobase_data::grants::SessionsGrant {
-            start: vec!["member".to_string()],
-            create: None,
-            demo: Some(ferrobase_data::grants::DemoGrant::default()),
-        };
-        let packages = TEST_SESSION_PACKAGES.iter().map(|name| (name.to_string(), grant.clone())).collect();
-        auth.set_session_packages(&packages).expect("the packages of package sessions");
+        // As the start of `serve` sets the packages of its app: the packages of the tests are installed. At a restart the
+        // sweep ends each live package session of another package, as the start of `serve` does.
+        let packages = TEST_SESSION_PACKAGES.iter().map(ToString::to_string).collect();
+        auth.set_installed_packages(&packages).expect("the packages of package sessions");
         // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
         auth.set_offboard(Arc::new(NoOffboardSteps));
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
@@ -929,7 +922,7 @@ impl TestAuth {
     }
 
     /// A package session of `user` for `package` with `reason` and `proof` (the package-sessions design), started
-    /// through the grant `PackageStart` with no other check: no grant of the package, no role bound and no proof slot.
+    /// through the grant `PackageStart` with no other check: no installed package, no role bound and no proof slot.
     /// The request is a native app on 127.0.0.1 with no user agent.
     ///
     /// # Panics

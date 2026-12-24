@@ -6,11 +6,10 @@ use std::collections::BTreeSet;
 use ferrobase_auth::{
     AuthResult,
     http::{LimitedKinds, ROUTES, StepUp, guard::BODY_LIMIT},
-    package_sessions::{EnsureArgs, Ensured, Proof, ProvedEmail, StartArgs, check_reason},
+    package_sessions::{DEMO_STARTS_PER_HOUR, EnsureArgs, Ensured, Proof, ProvedEmail, StartArgs, check_reason},
     service::{Actor, Request, SessionAnswer},
     test_support::{HttpClient, NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
 };
-use ferrobase_data::grants::{DemoGrant, SessionsGrant};
 use ferrobase_data::{Clock as _, PackageName};
 use serde_json::{Value, json};
 
@@ -635,30 +634,25 @@ async fn codes_per_email_and_address() {
     auth.auth().package_code_check("other@y.example", std::net::IpAddr::from([198, 51, 100, 2])).expect("another address");
 }
 
-/// The grant `sessions` of the ensure tests: sessions of `guest`, and new users of `guest`.
-fn guest_grant() -> SessionsGrant {
-    SessionsGrant { start: vec!["guest".to_string()], create: Some("guest".to_string()), demo: None }
-}
-
-/// One call of `ensure`: the package, the grant, the proof as (package, email), the email and the name.
+/// One call of `ensure`: the package, the proof as (package, email), the email, the role and the name.
 struct EnsureCall {
     package: &'static str,
-    grant: SessionsGrant,
     proof: Option<(&'static str, String)>,
     email: String,
+    role: String,
     name: Option<String>,
     ip: std::net::IpAddr,
 }
 
 impl EnsureCall {
-    /// A call of `demo` with the guest grant and a proof of `email` by `demo`.
+    /// A call of `demo` with the role `guest` and a proof of `email` by `demo`.
     fn proved(email: &str) -> EnsureCall {
         let proof = ferrobase_auth::names::email(email).expect("an email");
         EnsureCall {
             package: "demo",
-            grant: guest_grant(),
             proof: Some(("demo", proof)),
             email: email.to_string(),
+            role: "guest".to_string(),
             name: None,
             ip: std::net::IpAddr::from([192, 0, 2, 1]),
         }
@@ -674,9 +668,9 @@ impl EnsureCall {
         };
         let args = EnsureArgs {
             package: &package,
-            grant: &self.grant,
             proof,
             email: &self.email,
+            role: &self.role,
             name: self.name.as_deref(),
             ip: self.ip,
             user_agent: "ensure-browser/1.0",
@@ -733,7 +727,7 @@ async fn ensure_creates_once() {
     assert_eq!(created_events(&auth).len(), 1, "one event");
 }
 
-/// A new user of `ensure` has the role of `create`, a verified email, the local part as its name, a `_credentials` row
+/// A new user of `ensure` has the role of the call, a verified email, the local part as its name, a `_credentials` row
 /// with the email, no password and the mark `package_made_at`; it is active (R41 is `conflict`); one event
 /// `user.created` with the actor `package:demo`. A given name is kept.
 #[tokio::test]
@@ -774,6 +768,8 @@ async fn ensure_makes_an_active_guest() {
     assert_eq!((again.status, code(&again).as_str()), (409, "conflict"), "the user is active: {again:?}");
     let named = EnsureCall { name: Some("Bea B".to_string()), ..EnsureCall::proved("bea@example.com") };
     assert_eq!(named.on(&auth).await.expect("a named user").name, "Bea B");
+    let member = EnsureCall { role: "member".to_string(), ..EnsureCall::proved("cy@example.com") };
+    assert_eq!(member.on(&auth).await.expect("a member").role, "member", "the role of the call");
 }
 
 /// The values of the user `id` that `ensure` must not change, and its credential.
@@ -812,18 +808,17 @@ async fn ensure_changes_no_existing_user() {
     assert!(created_events(&auth).is_empty(), "no event");
 }
 
-/// The refusals of `ensure`, in order: a grant with no `create` and a bad name (`invalid_request`) and a bad email
-/// (`invalid_email`) before the proof; no proof, a proof of another email and a proof of package `other`
-/// (`proof_required`); a grant whose roles break the bounds of now (`invalid_target`); then class K by the address (30
-/// in 15 minutes; a refusal before it does not count). No refusal writes a user.
+/// The refusals of `ensure`, in order: a bad name (`invalid_request`) and a bad email (`invalid_email`) before the
+/// proof; no proof, a proof of another email and a proof of package `other` (`proof_required`); a role that breaks the
+/// fixed bound (`invalid_target`: the manager role `admin`, the first role `owner`, a role that is not in `auth.roles`),
+/// also for an email of a user that exists; then class K by the address (30 in 15 minutes; a refusal before it does not
+/// count). No refusal writes a user.
 #[tokio::test]
 async fn ensure_refusals_in_order() {
     let auth = TestAuth::start(demo_settings()).await;
     let held = &auth;
     let refused = move |call: EnsureCall| async move { call.on(held).await.expect_err("refused") };
     let good = || EnsureCall::proved("ann@example.com");
-    let no_create = EnsureCall { grant: SessionsGrant { create: None, ..guest_grant() }, proof: None, ..good() };
-    assert_eq!(refused(no_create).await.code, "invalid_request", "no create role, before the proof");
     let long_name = EnsureCall { name: Some("n".repeat(201)), proof: None, ..good() };
     assert_eq!(refused(long_name).await.code, "invalid_request", "a name of 201 bytes, before the proof");
     let bad_email = EnsureCall { email: "not an email".to_string(), proof: None, ..good() };
@@ -834,14 +829,18 @@ async fn ensure_refusals_in_order() {
     assert_eq!(refused(other_email).await.code, "proof_required", "a proof of another email");
     let other_package = EnsureCall { proof: Some(("other", "ann@example.com".to_string())), ..good() };
     assert_eq!(refused(other_package).await.code, "proof_required", "a proof of another package");
-    let admin = SessionsGrant { start: vec!["admin".to_string()], create: Some("admin".to_string()), demo: None };
-    let unproved = refused(EnsureCall { grant: admin.clone(), proof: None, ..good() }).await;
-    assert_eq!(unproved.code, "proof_required", "no proof and a bad grant: the proof first");
-    let manager = refused(EnsureCall { grant: admin, ..good() }).await;
-    assert_eq!((manager.code, manager.status), ("invalid_target", 422), "admin is a manager role: {}", manager.message);
+    let with_role = |role: &str| EnsureCall { role: role.to_string(), ..good() };
+    let unproved = refused(EnsureCall { proof: None, ..with_role("admin") }).await;
+    assert_eq!(unproved.code, "proof_required", "no proof and a bad role: the proof first");
+    for (role, what) in [("admin", "a manager role"), ("owner", "the first role"), ("nosuch", "a role not in auth.roles")] {
+        let error = refused(with_role(role)).await;
+        assert_eq!((error.code, error.status), ("invalid_target", 422), "{what}: {}", error.message);
+    }
     assert!(ids_of_email(&auth, "ann@example.com").is_empty(), "no refusal wrote a user");
-    // Class K by the address: the refusals above did not count, so 30 calls pass and the 31st is `rate_limited`.
     let member = auth.make_user("member").await;
+    let found = EnsureCall { role: "admin".to_string(), ..EnsureCall::proved(&member.email) };
+    assert_eq!(refused(found).await.code, "invalid_target", "a bad role fails also for a user that exists");
+    // Class K by the address: the refusals above did not count, so 30 calls pass and the 31st is `rate_limited`.
     for n in 0..30 {
         EnsureCall::proved(&member.email).on(&auth).await.unwrap_or_else(|error| panic!("call {n}: {error:?}"));
     }
@@ -869,16 +868,11 @@ async fn ensure_of_a_taken_sign_in_name_is_conflict() {
     assert!(created_events(&auth).is_empty(), "no event");
 }
 
-/// The grant `sessions` of the start tests: sessions of `guest`, and demo starts with no ceiling.
-fn start_grant() -> SessionsGrant {
-    SessionsGrant { start: vec!["guest".to_string()], create: None, demo: Some(DemoGrant { max_starts_per_hour: None }) }
-}
-
-/// One call of `start`: the package, the grant, the proved email, the user, the reason, the ttl and the request.
+/// One call of `start`: the package, the proved email, the demo option, the user, the reason, the ttl and the request.
 struct StartCall {
     package: &'static str,
-    grant: SessionsGrant,
     proof_email: Option<String>,
+    demo: bool,
     user: String,
     reason: String,
     ttl_ms: Option<i64>,
@@ -887,18 +881,23 @@ struct StartCall {
 }
 
 impl StartCall {
-    /// A native start of `demo` for `user` with the start grant and a proof of `email` (in its normal form).
+    /// A native start of `demo` for `user` with a proof of `email` (in its normal form).
     fn proved(user: &TestUser) -> StartCall {
         let proof = ferrobase_auth::names::email(&user.email).expect("an email");
         StartCall { proof_email: Some(proof), ..StartCall::bare(&user.id) }
     }
 
-    /// A native start of `demo` for the user `id` with the start grant and no proof.
+    /// A native demo start (`demo: true`) of `demo` for the user `id`, with no proof.
+    fn demo(id: &str) -> StartCall {
+        StartCall { demo: true, ..StartCall::bare(id) }
+    }
+
+    /// A native normal start of `demo` for the user `id` with no proof.
     fn bare(id: &str) -> StartCall {
         StartCall {
             package: "demo",
-            grant: start_grant(),
             proof_email: None,
+            demo: false,
             user: id.to_string(),
             reason: "the demo".to_string(),
             ttl_ms: None,
@@ -913,8 +912,8 @@ impl StartCall {
         let request = Request { ip: self.ip, user_agent: "start-browser/1.0", browser: self.browser };
         let args = StartArgs {
             package: &package,
-            grant: &self.grant,
             proof_email: self.proof_email.as_deref(),
+            demo: self.demo,
             user: &self.user,
             reason: &self.reason,
             ttl_ms: self.ttl_ms,
@@ -965,16 +964,18 @@ fn start_settings() -> SettingsPatch {
 
 /// R13: one user breaks each check at once; each step removes one cause, in the order of R13, and the next refusal comes:
 /// `not_found` (deleted: a twin, because a delete cannot be undone), `user_disabled`, `invalid_target` (a superuser
-/// with the role `guest`, which is in `start`; the manager role `admin` also when `start` has it; the role `member` that
-/// is not in `start`), `proof_required` (no proof and no marker; the marker of another package; the marker with a grant
-/// with no `demo`), `mfa_enrolled`, `mfa_required`, `insecure_transport`. Each call is a browser request on a plain-http
+/// with the role `guest`; the manager role `admin`; the first role `owner`; a role that is not in `auth.roles`),
+/// `proof_required` (a normal start with no proof; a demo start with no marker and with the marker of another package; a
+/// normal start of a user with the marker of this package), `mfa_enrolled`, `mfa_required`, `insecure_transport`. Each
+/// call is a browser request on a plain-http
 /// public URL until the `insecure_transport` step, so that check is the last one; then a native start passes. No refusal
 /// writes a session row.
 #[tokio::test]
 async fn start_refusals_in_order() {
     let auth = TestAuth::start(start_settings()).await;
-    // Another superuser, so that the target can stop being one.
+    // Another superuser and another owner, so that the target can stop being one.
     auth.make_superuser().await;
+    auth.make_user("owner").await;
     let new = || NewTestUser { role: "guest".to_string(), superuser: true, disabled: true, ..NewTestUser::default() };
     // A delete cannot be undone, so the first step is a twin of the target with each cause and the delete.
     let deleted = auth.make_user_with(new()).await;
@@ -999,28 +1000,29 @@ async fn start_refusals_in_order() {
     // A browser request until the `insecure_transport` step.
     let proved = || StartCall { browser: true, ..StartCall::proved(&target) };
     let bare = || StartCall { browser: true, ..StartCall::bare(&id) };
+    let demo = || StartCall { browser: true, ..StartCall::demo(&id) };
     assert_eq!(refused(proved(), "disabled").await, ("user_disabled", 403));
     exec(&auth, "UPDATE users SET disabled = 0 WHERE id = ?1", &id);
     assert_eq!(refused(proved(), "a superuser of the role guest").await, ("invalid_target", 422));
     exec(&auth, "UPDATE users SET superuser = 0, role = 'admin' WHERE id = ?1", &id);
-    let with_admin = StartCall { grant: SessionsGrant { start: vec!["guest".into(), "admin".into()], ..start_grant() }, ..proved() };
-    assert_eq!(refused(with_admin, "the manager role admin, in start").await, ("invalid_target", 422));
     assert_eq!(refused(proved(), "the manager role admin").await, ("invalid_target", 422));
-    exec(&auth, "UPDATE users SET role = 'member' WHERE id = ?1", &id);
-    assert_eq!(refused(proved(), "a role not in start").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET role = 'owner' WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "the first role owner").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET role = 'nosuch' WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "a role not in auth.roles").await, ("invalid_target", 422));
     exec(&auth, "UPDATE users SET role = 'guest' WHERE id = ?1", &id);
-    assert_eq!(refused(bare(), "no proof and no marker").await, ("proof_required", 403));
+    assert_eq!(refused(bare(), "a normal start with no proof").await, ("proof_required", 403));
+    assert_eq!(refused(demo(), "a demo start with no marker").await, ("proof_required", 403));
     exec(&auth, "UPDATE users SET demo_package = 'other' WHERE id = ?1", &id);
-    assert_eq!(refused(bare(), "the marker of another package").await, ("proof_required", 403));
+    assert_eq!(refused(demo(), "a demo start with the marker of another package").await, ("proof_required", 403));
     exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &id);
-    let no_demo = StartCall { grant: SessionsGrant { demo: None, ..start_grant() }, ..bare() };
-    assert_eq!(refused(no_demo, "the marker with a grant with no demo").await, ("proof_required", 403));
-    assert_eq!(refused(bare(), "a confirmed TOTP").await, ("mfa_enrolled", 403));
+    assert_eq!(refused(bare(), "the marker, but a normal start with no proof").await, ("proof_required", 403));
+    assert_eq!(refused(demo(), "a confirmed TOTP").await, ("mfa_enrolled", 403));
     exec(&auth, "DELETE FROM _totp WHERE user = ?1", &id);
-    assert_eq!(refused(bare(), "requireMfa").await, ("mfa_required", 403));
+    assert_eq!(refused(demo(), "requireMfa").await, ("mfa_required", 403));
     exec(&auth, "DELETE FROM _settings WHERE key = 'requireMfa'", "");
-    assert_eq!(refused(bare(), "a browser on plain http").await, ("insecure_transport", 403));
-    let started = StartCall::bare(&id).on(&auth).await.expect("a native start passes");
+    assert_eq!(refused(demo(), "a browser on plain http").await, ("insecure_transport", 403));
+    let started = StartCall::demo(&id).on(&auth).await.expect("a native demo start passes");
     assert_eq!(package_rows(&auth, &id), [(started.session.id.clone(), None)], "one live row");
     assert_eq!(row(&auth, &started.session.id).1, "demo", "a demo start");
 }
@@ -1117,7 +1119,7 @@ async fn ttl_bounds() {
 async fn the_cap_ends_the_oldest() {
     let auth = TestAuth::start(demo_settings().set("auth.packageSessions.maxPerUser", "2")).await;
     let user = auth.make_user("guest").await;
-    let other = StartCall { package: "other", ..StartCall::bare(&user.id) };
+    let other = StartCall { package: "other", ..StartCall::demo(&user.id) };
     exec(&auth, "UPDATE users SET demo_package = 'other' WHERE id = ?1", &user.id);
     let kept = other.on(&auth).await.expect("a session of package other").session.id;
     let mut ids = Vec::new();
@@ -1133,9 +1135,9 @@ async fn the_cap_ends_the_oldest() {
 }
 
 /// Class K of the starts: 10 email-proof starts of one target pass and the 11th is `rate_limited`. Demo starts of one
-/// target from different addresses are not limited by the target (11 pass), but by the grant ceiling
-/// `maxStartsPerHour: 3` (the 4th is `rate_limited`). One address passes 30 starts and ensures in sum; the 31st is
-/// `rate_limited`.
+/// target from different addresses are not limited by the target (11 pass), but by the demo ceiling
+/// [`DEMO_STARTS_PER_HOUR`] (the next one is `rate_limited`). One address passes 30 starts and ensures in sum; the 31st
+/// is `rate_limited`.
 #[tokio::test]
 async fn limits_of_class_k() {
     let auth = TestAuth::start(demo_settings()).await;
@@ -1150,57 +1152,84 @@ async fn limits_of_class_k() {
     let demo = auth.make_user("guest").await;
     exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &demo.id);
     for n in 0..11u8 {
-        let call = StartCall { ip: address(20 + n), ..StartCall::bare(&demo.id) };
+        let call = StartCall { ip: address(20 + n), ..StartCall::demo(&demo.id) };
         call.on(&auth).await.unwrap_or_else(|error| panic!("demo start {n}: {error:?}"));
     }
+    // The demo ceiling: each start from its own address, so class K by the address does not stop it first.
     let capped = auth.make_user("guest").await;
     exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &capped.id);
-    let ceiling = SessionsGrant { demo: Some(DemoGrant { max_starts_per_hour: Some(3) }), ..start_grant() };
-    for n in 0..3u8 {
-        let call = StartCall { ip: address(40 + n), grant: ceiling.clone(), ..StartCall::bare(&capped.id) };
+    let spread = |n: u32| std::net::IpAddr::from([10, 1, u8::try_from(n / 256).unwrap(), u8::try_from(n % 256).unwrap()]);
+    for n in 0..DEMO_STARTS_PER_HOUR {
+        let call = StartCall { ip: spread(n), ..StartCall::demo(&capped.id) };
         call.on(&auth).await.unwrap_or_else(|error| panic!("ceiling start {n}: {error:?}"));
     }
-    let over = StartCall { ip: address(43), grant: ceiling, ..StartCall::bare(&capped.id) }.on(&auth).await.expect_err("the 4th");
+    let over = StartCall { ip: spread(DEMO_STARTS_PER_HOUR), ..StartCall::demo(&capped.id) };
+    let over = over.on(&auth).await.expect_err("one over the ceiling");
     assert_eq!(over.code, "rate_limited", "{}", over.message);
     // One address: 15 demo starts and 15 ensures pass, the 31st request is `rate_limited`.
     let one = std::net::IpAddr::from([203, 0, 113, 1]);
     let member = auth.make_user("member").await;
     for n in 0..15 {
-        StartCall { ip: one, ..StartCall::bare(&demo.id) }.on(&auth).await.unwrap_or_else(|error| panic!("start {n}: {error:?}"));
+        StartCall { ip: one, ..StartCall::demo(&demo.id) }.on(&auth).await.unwrap_or_else(|error| panic!("start {n}: {error:?}"));
         let ensure = EnsureCall { ip: one, ..EnsureCall::proved(&member.email) };
         ensure.on(&auth).await.unwrap_or_else(|error| panic!("ensure {n}: {error:?}"));
     }
-    let limited = StartCall { ip: one, ..StartCall::bare(&demo.id) }.on(&auth).await.expect_err("the 31st of one address");
+    let limited = StartCall { ip: one, ..StartCall::demo(&demo.id) }.on(&auth).await.expect_err("the 31st of one address");
     assert_eq!(limited.code, "rate_limited");
 }
 
-/// R19, review I2: the check of the grant in force is in the write. A start of a package that is not in the set is
-/// `capability_missing` (403) and writes no row. A revoke takes the package out of the set and ends its live session
-/// (`package_revoked`); a start after it is refused; a grant gives the start back.
+/// The demo option of a start (`demo: true`): a demo start of a user whose marker is this package starts with no proof
+/// (method `demo`). The same demo start from another package, or of a user with no marker, is `proof_required`. A
+/// normal start of the marked user still needs the email proof. No grant and no manifest field is read: a user of the
+/// role `member` starts too, as each role that is not a manager role or the first role.
 #[tokio::test]
-async fn a_start_needs_the_grant_in_force() {
+async fn a_demo_start_needs_the_marker_of_this_package() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let marked = auth.make_user("member").await;
+    exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &marked.id);
+    let plain = auth.make_user("guest").await;
+
+    let started = StartCall::demo(&marked.id).on(&auth).await.expect("a demo start of a marked user");
+    assert_eq!(row(&auth, &started.session.id).1, "demo", "the method of a demo start");
+    let other = StartCall { package: "other", ..StartCall::demo(&marked.id) }.on(&auth).await.expect_err("another package");
+    assert_eq!((other.code, other.status), ("proof_required", 403), "{}", other.message);
+    let unmarked = StartCall::demo(&plain.id).on(&auth).await.expect_err("an unmarked user");
+    assert_eq!((unmarked.code, unmarked.status), ("proof_required", 403), "{}", unmarked.message);
+    let normal = StartCall::bare(&marked.id).on(&auth).await.expect_err("a normal start with no proof");
+    assert_eq!(normal.code, "proof_required");
+    let proved = StartCall::proved(&marked).on(&auth).await.expect("a normal start with the proof");
+    assert_eq!(row(&auth, &proved.session.id).1, "email");
+    assert_eq!(package_rows(&auth, &plain.id), [], "a refused start writes no row");
+}
+
+/// [`ferrobase_auth::service::Auth::set_installed_packages`] with `packages`, on a blocking thread: how many sessions
+/// ended.
+async fn set_installed(auth: &TestAuth, packages: &[&str]) -> AuthResult<usize> {
+    let (service, packages) = (auth.auth().clone(), packages.iter().map(ToString::to_string).collect::<BTreeSet<_>>());
+    ferrobase_spawn::spawn_blocking(move || service.set_installed_packages(&packages)).await.expect("the call ends")
+}
+
+/// R19, review I2: the check of the installed packages is in the write. A start of a package that is not installed is
+/// `not_found` (404) and writes no row. An uninstall takes the package out of the set and ends its live session
+/// (`package_revoked`); a start after it is refused; an install gives the start back.
+#[tokio::test]
+async fn a_start_needs_an_installed_package() {
     let auth = TestAuth::start(demo_settings()).await;
     let user = auth.make_user("guest").await;
     let live = StartCall::proved(&user).on(&auth).await.expect("a start of demo").session.id;
-    let ghost = StartCall { package: "ghost", ..StartCall::proved(&user) }.on(&auth).await.expect_err("ghost is not in force");
-    assert_eq!((ghost.code, ghost.status), ("capability_missing", 403), "{}", ghost.message);
+    let ghost = StartCall { package: "ghost", ..StartCall::proved(&user) }.on(&auth).await.expect_err("ghost is not installed");
+    assert_eq!((ghost.code, ghost.status), ("not_found", 404), "{}", ghost.message);
 
-    assert_eq!(set_grant(&auth, "demo", None).await.expect("a revoke"), 1, "one session ended");
+    assert_eq!(set_installed(&auth, &["other"]).await.expect("an uninstall of demo"), 1, "one session ended");
     assert_eq!(package_rows(&auth, &user.id), [(live.clone(), Some("package_revoked".to_string()))]);
-    let refused = StartCall::proved(&user).on(&auth).await.expect_err("a start after the revoke");
-    assert_eq!(refused.code, "capability_missing");
+    let refused = StartCall::proved(&user).on(&auth).await.expect_err("a start after the uninstall");
+    assert_eq!(refused.code, "not_found");
     assert_eq!(package_rows(&auth, &user.id).len(), 1, "a refused start writes no row");
 
-    assert_eq!(set_grant(&auth, "demo", Some(start_grant())).await.expect("a grant"), 0);
-    let back = StartCall::proved(&user).on(&auth).await.expect("a start after the grant").session.id;
+    assert_eq!(set_installed(&auth, &["demo", "other"]).await.expect("an install"), 0);
+    let back = StartCall::proved(&user).on(&auth).await.expect("a start after the install").session.id;
     let ids: BTreeSet<String> = package_rows(&auth, &user.id).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, BTreeSet::from([live, back]));
-}
-
-/// [`ferrobase_auth::service::Auth::set_session_grant`] of `package` to `grant`, on a blocking thread.
-async fn set_grant(auth: &TestAuth, package: &'static str, grant: Option<SessionsGrant>) -> AuthResult<usize> {
-    let service = auth.auth().clone();
-    ferrobase_spawn::spawn_blocking(move || service.set_session_grant(package, grant.as_ref())).await.expect("the call ends")
 }
 
 /// The reason of the end of each package session of the user `id`, by session id (`None`: live).
@@ -1208,70 +1237,39 @@ fn reasons(auth: &TestAuth, id: &str) -> std::collections::BTreeMap<String, Opti
     package_rows(auth, id).into_iter().collect()
 }
 
-/// R19, final review: a narrower grant ends, in one write and with the reason `package_revoked`, each live session of
-/// the package that it no longer covers: a demo session when the grant has no `demo`, and a session whose user has a
-/// role that is not in `start`. A session that the grant still covers stays live, and a session of another package is
-/// not touched. The twin: a grant that covers each session ends none.
+/// R19: the installed packages of the app (a start of the server, an operation) end in one write each live package
+/// session of a package that is not installed, of each proof. Each session of an installed package stays live, the demo
+/// sessions too.
 #[tokio::test]
-async fn a_narrower_grant_ends_the_sessions_it_does_not_cover() {
-    let auth = TestAuth::start(demo_settings()).await;
-    let (guest, member) = (auth.make_user("guest").await, auth.make_user("member").await);
-    let by_email = auth.package_session(&guest, "demo", "r", Proof::Email).await.session.id;
-    let by_demo = auth.package_session(&guest, "demo", "r", Proof::Demo).await.session.id;
-    let of_member = auth.package_session(&member, "demo", "r", Proof::Email).await.session.id;
-    let other = auth.package_session(&member, "other", "r", Proof::Email).await.session.id;
-    let wide = SessionsGrant { start: vec!["guest".into(), "member".into()], ..start_grant() };
-    assert_eq!(set_grant(&auth, "demo", Some(wide.clone())).await.expect("a wide grant"), 0, "the twin");
-
-    let no_demo = SessionsGrant { demo: None, ..wide };
-    assert_eq!(set_grant(&auth, "demo", Some(no_demo)).await.expect("a grant with no demo"), 1);
-    let revoked = Some("package_revoked".to_string());
-    assert_eq!(reasons(&auth, &guest.id), [(by_email.clone(), None), (by_demo.clone(), revoked.clone())].into());
-
-    let guest_only = SessionsGrant { demo: None, ..start_grant() };
-    assert_eq!(set_grant(&auth, "demo", Some(guest_only)).await.expect("a grant of guest only"), 1);
-    assert_eq!(reasons(&auth, &member.id), [(of_member, revoked.clone()), (other, None)].into(), "other is not touched");
-    assert_eq!(reasons(&auth, &guest.id), [(by_email, None), (by_demo, revoked)].into(), "the covered session stays");
-}
-
-/// R19, final review: the grants in force of the app (a start of the server, a reload, an operation) end in one write
-/// each live package session that they do not cover: a package with no grant, a demo session of a grant with no `demo`,
-/// and a role out of `start`. A covered session stays live.
-#[tokio::test]
-async fn the_grants_of_the_app_end_the_sessions_they_do_not_cover() {
+async fn the_installed_packages_end_the_sessions_of_the_others() {
     let auth = TestAuth::start(demo_settings()).await;
     let (guest, member) = (auth.make_user("guest").await, auth.make_user("member").await);
     let kept = auth.package_session(&guest, "demo", "r", Proof::Email).await.session.id;
     let by_demo = auth.package_session(&guest, "demo", "r", Proof::Demo).await.session.id;
     let ghost = auth.package_session(&guest, "ghost", "r", Proof::Email).await.session.id;
+    let ghost_demo = auth.package_session(&member, "ghost", "r", Proof::Demo).await.session.id;
     let of_member = auth.package_session(&member, "other", "r", Proof::Email).await.session.id;
-    let grants = std::collections::BTreeMap::from([
-        ("demo".to_string(), SessionsGrant { demo: None, ..start_grant() }),
-        ("other".to_string(), start_grant()),
-    ]);
-    let service = auth.auth().clone();
-    let ended = ferrobase_spawn::spawn_blocking(move || service.set_session_packages(&grants)).await.expect("the call ends");
-    assert_eq!(ended.expect("the grants of the app"), 3);
+    assert_eq!(set_installed(&auth, &["demo", "other"]).await.expect("the packages of the app"), 2);
     let revoked = Some("package_revoked".to_string());
-    assert_eq!(reasons(&auth, &guest.id), [(kept, None), (by_demo, revoked.clone()), (ghost, revoked.clone())].into());
-    assert_eq!(reasons(&auth, &member.id), [(of_member, revoked)].into());
+    assert_eq!(reasons(&auth, &guest.id), [(kept, None), (by_demo, None), (ghost, revoked.clone())].into());
+    assert_eq!(reasons(&auth, &member.id), [(ghost_demo, revoked), (of_member, None)].into());
 }
 
-/// R19, final review: an ensure needs the grant in force, as a start does. After a revoke it is `capability_missing`
-/// (403): it makes no user, and it does not give a user that exists. A grant gives the ensure back.
+/// R19: an ensure needs an installed package, as a start does. After an uninstall it is `not_found` (404): it makes no
+/// user, and it does not give a user that exists. An install gives the ensure back.
 #[tokio::test]
-async fn an_ensure_needs_the_grant_in_force() {
+async fn an_ensure_needs_an_installed_package() {
     let auth = TestAuth::start(demo_settings()).await;
     let made = EnsureCall::proved("first@example.test").on(&auth).await.expect("an ensure");
     assert!(made.created);
-    set_grant(&auth, "demo", None).await.expect("a revoke");
+    set_installed(&auth, &["other"]).await.expect("an uninstall of demo");
     for email in ["new@example.test", "first@example.test"] {
-        let refused = EnsureCall::proved(email).on(&auth).await.expect_err("an ensure after the revoke");
-        assert_eq!((refused.code, refused.status), ("capability_missing", 403), "{email}: {}", refused.message);
+        let refused = EnsureCall::proved(email).on(&auth).await.expect_err("an ensure after the uninstall");
+        assert_eq!((refused.code, refused.status), ("not_found", 404), "{email}: {}", refused.message);
     }
     assert!(ids_of_email(&auth, "new@example.test").is_empty(), "no user row");
-    set_grant(&auth, "demo", Some(guest_grant())).await.expect("a grant");
-    let back = EnsureCall::proved("new@example.test").on(&auth).await.expect("an ensure after the grant");
+    set_installed(&auth, &["demo", "other"]).await.expect("an install");
+    let back = EnsureCall::proved("new@example.test").on(&auth).await.expect("an ensure after the install");
     assert!(back.created);
 }
 

@@ -31,11 +31,11 @@ const OPS_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/o
 /// The operator directories of the fixture.
 const OPERATOR_DIRS: [&str; 5] = ["fetcher-1.0.0", "fetcher-1.1.0", "fetcher-1.2.0", "sqluser-1.0.0", "heap-1.0.0"];
 /// The stored grants of `fetcher` 1.0.0 after its grant.
-const FETCHER_GRANTED: &str = r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[],"sessions":null}"#;
+const FETCHER_GRANTED: &str = r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[]}"#;
 /// The stored grants of `sqluser` after its grant.
-const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#;
+const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
 /// The stored grants of the app package `demo`: what its manifest asks.
-const DEMO_ASKED: &str = r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[],"sessions":null}"#;
+const DEMO_ASKED: &str = r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[]}"#;
 
 /// A copy of the fixture (`<root>/app` and the operator directories beside it) and an empty data directory.
 struct Fixture {
@@ -393,7 +393,7 @@ fn an_upgrade_that_asks_for_more_needs_a_new_grant() {
     assert_eq!(fixture.state(), before, "a refusal writes nothing");
 
     fixture.op(&["upgrade", &fixture.spec("fetcher-1.1.0"), "--grant", "fetcher:fetch", "--grant", "fetcher:sql"]).done();
-    assert_eq!(fixture.grants("fetcher"), r#"{"fetch":["127.0.0.1","*.example.test"],"sql":true,"listen":[],"sessions":null}"#);
+    assert_eq!(fixture.grants("fetcher"), r#"{"fetch":["127.0.0.1","*.example.test"],"sql":true,"listen":[]}"#);
     let server = fixture.serve();
     assert_eq!(get_json(&server.url, "/api/fetcher/sql"), json!({"n": 1}));
 }
@@ -438,7 +438,7 @@ fn an_operator_rust_row_stores_what_it_asks() {
         value["plan"]["grants"],
         json!([{"package": "fbtest", "capability": "listen", "asked": ["greet", "secure"], "state": "binary"}])
     );
-    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet","secure"],"sessions":null}"#);
+    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet","secure"]}"#);
 }
 
 /// GO7: an install with its grant on a running server serves the capability with no restart; an install with no grant
@@ -491,18 +491,17 @@ async fn a_sighup_base_set_keeps_operator_grants() {
     assert_eq!(answer, json!({"n": 1}));
 }
 
-/// The copy with the `starter` directories (1.0.0 and 1.1.0 with `sessions`, 1.2.0 with none) and the roles of
-/// [`common::write_session_roles`], started once; then a running `serve` with `starter` 1.0.0 installed with its grant.
+/// The copy with the `starter` directory (a route that starts a demo session) and the roles of
+/// [`common::write_session_roles`], started once; then a running `serve` with `starter` 1.0.0 installed. The install
+/// needs no grant: any package may start sessions.
 async fn serving_starter() -> (Arc<Fixture>, Serving) {
     let fixture = Fixture::new();
-    for name in ["starter-1.0.0", "starter-1.1.0", "starter-1.2.0"] {
-        copy_dir(&Path::new(FIXTURE).join(name), &fixture.root.path().join(name));
-    }
+    copy_dir(&Path::new(FIXTURE).join("starter-1.0.0"), &fixture.root.path().join("starter-1.0.0"));
     common::write_session_roles(fixture.data());
     drop(start_app(&fixture.app(), fixture.data()));
     let fixture = Arc::new(fixture);
     let serving = fixture.serving();
-    fixture.op_async(&["install", &fixture.spec("starter-1.0.0"), "--grant", "starter:sessions"]).await.done();
+    fixture.op_async(&["install", &fixture.spec("starter-1.0.0")]).await.done();
     (fixture, serving)
 }
 
@@ -531,38 +530,9 @@ async fn uninstall_ends_the_package_sessions() {
     assert_eq!(refresh_code(&serving, &refresh).await, (401, "invalid_refresh".to_string()));
 }
 
-/// R19: a live upgrade that keeps the same `sessions` keeps the live sessions of the package; an upgrade whose manifest
-/// has no `sessions` ends them with the reason `package_revoked`: the refresh token and the access token of the R3
-/// after the first upgrade are refused (`invalid_refresh`, `session_ended`), and the socket of the session closes with
-/// 4003.
+/// Review M1: a restart keeps the live session of an installed operator package: the row stays live and R3 answers 200.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upgrade_without_sessions_ends_them() {
-    let (fixture, serving) = serving_starter().await;
-    let (session, refresh) = starter_session(&fixture, &serving, "upa").await;
-
-    fixture.op_async(&["upgrade", &fixture.spec("starter-1.1.0")]).await.done();
-    assert_eq!(common::session_end(fixture.data(), &session), None, "the same sessions keep the session");
-    let (url, old) = (serving.server.url.clone(), refresh.clone());
-    let (status, renewed) = ferrobase_log::spawn_blocking(move || common::refresh_answer(&url, &old)).await.unwrap();
-    assert_eq!(status, 200, "{renewed}");
-    let access = renewed["accessToken"].as_str().unwrap_or_else(|| panic!("no access token: {renewed}")).to_string();
-    let refresh = renewed["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {renewed}")).to_string();
-    let (mut client, ready) = Client::connect_with_token_resuming(serving.port(), &access, None).await;
-    assert_eq!(ready["t"], "ready", "{ready}");
-
-    fixture.op_async(&["upgrade", &fixture.spec("starter-1.2.0")]).await.done();
-    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
-    assert_eq!(refresh_code(&serving, &refresh).await, (401, "invalid_refresh".to_string()));
-    let (url, token) = (serving.server.url.clone(), access.clone());
-    let me = ferrobase_log::spawn_blocking(move || common::bearer_code(&url, "/api/auth/me", &token)).await.unwrap();
-    assert_eq!(me, (401, "session_ended".to_string()));
-    assert_eq!(client.close_before_pong().await, Some(4003), "the socket of the session closes");
-}
-
-/// Review M1: a restart keeps the live session of an operator package whose `sessions` is in force: the row stays live
-/// and R3 answers 200.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restart_keeps_a_session_in_force() {
+async fn a_restart_keeps_a_session_of_an_installed_package() {
     let (fixture, serving) = serving_starter().await;
     let (session, refresh) = starter_session(&fixture, &serving, "rsa").await;
     drop(serving);
@@ -570,33 +540,6 @@ async fn a_restart_keeps_a_session_in_force() {
     assert_eq!(common::session_end(fixture.data(), &session), None, "the start sweep keeps the session");
     let (status, code) = refresh_code(&serving, &refresh).await;
     assert_eq!(status, 200, "{code}");
-}
-
-/// The roles of the settings of a sessions test: `admin` is a manager role, `owner` the first role.
-const SESSION_ROLES: &str =
-    "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";
-
-/// The role bounds of `sessions` are checked at install: a manifest that asks for a manager role is refused with
-/// `grant_invalid`, after the grant check and before any change, also with `--grant`.
-#[test]
-fn grant_invalid_stops_the_install() {
-    let fixture = Fixture::new();
-    copy_dir(&Path::new(FIXTURE).join("sessadmin-1.0.0"), &fixture.root.path().join("sessadmin-1.0.0"));
-    let settings = fixture.data().join("ferrobase.toml");
-    std::fs::write(&settings, SESSION_ROLES).unwrap();
-    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    drop(start_app(&fixture.app(), fixture.data()));
-    let before = fixture.state();
-
-    let refused = fixture.op(&["install", &fixture.spec("sessadmin-1.0.0")]).refused();
-    assert_eq!(refused["code"], "grant_missing", "the grant check comes first: {refused}");
-
-    let refused = fixture.op(&["install", &fixture.spec("sessadmin-1.0.0"), "--grant", "sessadmin:sessions"]).refused();
-    assert_eq!(refused["code"], "grant_invalid", "{refused}");
-    let detail = refused["details"][0].as_str().unwrap_or_default();
-    assert!(detail.contains("sessadmin") && detail.contains("admin") && detail.contains("auth.managerRoles"), "{refused}");
-    assert_eq!(fixture.state(), before, "a refusal writes nothing");
-    assert!(ops_rows(fixture.data()).is_empty());
 }
 
 /// The env name of `serverCode.callMemoryMaxMb`.
