@@ -270,7 +270,18 @@ impl ferrobase_sync::rooms::share::ShareVerifier for ShareTokens {
         if verified.subject != package {
             return Err(AuthRefusal::InvalidToken);
         }
-        share_claims(&package, &verified.data, verified.expires_at).ok_or(AuthRefusal::InvalidToken)
+        let claims = share_claims(&package, &verified.data, verified.expires_at).ok_or(AuthRefusal::InvalidToken)?;
+        // Plan 2d-3 ruling 53 (owner decision): a package may share a document of another package. The line names the
+        // two packages only: no token, no row and no user.
+        let document_package = claims.document.collection.package().map(PackageName::as_str);
+        if document_package != Some(package.as_str()) {
+            tracing::info!(
+                minter = %package,
+                document_package = document_package.unwrap_or("core"),
+                "a share token for a document of another package"
+            );
+        }
+        Ok(claims)
     }
 }
 
@@ -1247,6 +1258,30 @@ mod tests {
         );
         clock.set(2_000_000);
         assert_eq!(verifier.verify(&good), Err(AuthRefusal::TokenExpired), "at the end");
+    }
+
+    /// Plan 2d-3 ruling 53 (owner decision): a package may mint a share for a document of another package. The verifier
+    /// takes it and logs one line with the minting package and the document's package, and no token value. The twin: a
+    /// share of a document of its own package logs no such line.
+    #[test]
+    fn a_share_of_a_document_of_another_package_is_taken_and_logged() {
+        use ferrobase_sync::rooms::share::ShareVerifier as _;
+        let verifier = ShareTokens::with_key(Arc::new(FixedKey), Arc::new(TestClock::at(1_000_000)));
+        let foreign = json!({"c": "crm/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
+        let own = json!({"c": "notes/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
+        let foreign_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &foreign, 2_000_000));
+        let own_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &own, 2_000_000));
+        let (logs, (foreign_claims, own_claims)) =
+            ferrobase_testlog::capture(|| (verifier.verify(&foreign_token), verifier.verify(&own_token)));
+        assert_eq!(foreign_claims.map(|claims| claims.document.collection.to_string()), Ok("crm/docs".to_string()));
+        assert!(own_claims.is_ok());
+        let lines = logs.events_named("a share token for a document of another package");
+        assert_eq!(lines.len(), 1, "one line, for the foreign document only: {lines:?}");
+        assert_eq!((lines[0].field("minter"), lines[0].field("document_package")), (Some("notes"), Some("crm")), "{lines:?}");
+        let text = format!("{:?}", lines[0]);
+        for secret in [foreign_token.as_str(), "r1", "l1"] {
+            assert!(!text.contains(secret), "the line holds no token and no row: {text}");
+        }
     }
 
     /// The recheck of a caller (of a route and of a socket call): a fault of the read (`storage`, and `server_busy` of a

@@ -712,12 +712,12 @@ fn client_source(batch: &Batch) -> BatchSource {
     }
     match share {
         _ if mixed => BatchSource::Users(Vec::new()),
-        Some(claims) => BatchSource::Share {
+        Some(claims) => BatchSource::Share(Box::new(ferrobase_data::yjs::ShareSource {
             collection: claims.share.0.clone(),
             id: claims.share.1.clone(),
             document: claims.document.clone(),
             edit: claims.edit,
-        },
+        })),
         None => BatchSource::Users(users),
     }
 }

@@ -53,14 +53,21 @@ pub struct TestAuthenticator {
 /// `token_expired`.
 pub struct TestShareVerifier {
     tokens: Mutex<BTreeMap<String, crate::rooms::share::ShareClaims>>,
-    clock: Arc<dyn Clock>,
+    /// The clock of the expiry check; `None` for a verifier that does not check the expiry.
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl TestShareVerifier {
     /// A verifier with no token, whose expiry reads `clock`.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Arc<TestShareVerifier> {
-        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock })
+        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock: Some(clock) })
+    }
+
+    /// A verifier with no token that does not check the expiry of a claim: a test of the hub's own expiry check.
+    #[must_use]
+    pub fn ignoring_expiry() -> Arc<TestShareVerifier> {
+        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock: None })
     }
 
     /// Makes `token` verify to `claims`.
@@ -73,7 +80,7 @@ impl crate::rooms::share::ShareVerifier for TestShareVerifier {
     fn verify(&self, token: &str) -> Result<crate::rooms::share::ShareClaims, AuthRefusal> {
         let claims = self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(token).cloned();
         let claims = claims.ok_or(AuthRefusal::InvalidToken)?;
-        if self.clock.now_ms() >= claims.expires_at {
+        if self.clock.as_ref().is_some_and(|clock| clock.now_ms() >= claims.expires_at) {
             return Err(AuthRefusal::TokenExpired);
         }
         Ok(claims)

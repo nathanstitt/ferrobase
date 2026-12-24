@@ -274,12 +274,14 @@ impl Rooms {
                 return UpdateAnswer::Refused("read_only");
             }
             let first = std::mem::replace(&mut member.first_diff, false);
-            // A share connection writes only with the edit role of its credential (spec 14.5); a connection with no user
-            // and no share writes nothing.
+            // A connection with no user and no share writes nothing. A share member here is not read-only, so its role is
+            // edit: `read_only` is set only from the edit right of `share_rights` (open and recheck), which is `claims.edit`
+            // of the member's own claims; the store binds the role again (fix round 1: a check of `claims.edit` here
+            // could not refuse).
             let who = match (&member.conn.user, &member.conn.share) {
                 (Some(user), _) => Sender::User(user.clone()),
-                (None, Some(claims)) if claims.edit => Sender::Share(claims.clone()),
-                (None, _) => return UpdateAnswer::Refused("not_allowed"),
+                (None, Some(claims)) => Sender::Share(claims.clone()),
+                (None, None) => return UpdateAnswer::Refused("not_allowed"),
             };
             let Some(opened) = opened else { return UpdateAnswer::Refused("storage") };
             (opened, who, first, member.joined)

@@ -197,8 +197,12 @@ impl Rooms {
         }
         // A room with a share connection whose share collection changed: the share row can be gone (spec 14.5; Review
         // Focus 5). A share connection of the read role never appends, so the store's check of its row never runs for it.
+        // The members are scanned only when a ready share connection holds a changed collection (review M8): each share
+        // connection holds its collection from its `hello` on, before it can join a room.
+        let any_share = self.share_collections.any_of(&collections);
         let shares_changed = |room: &Arc<Room>| {
-            room.members().iter().any(|(conn, _)| conn.share.as_ref().is_some_and(|claims| collections.contains(&claims.share.0)))
+            any_share
+                && room.members().iter().any(|(conn, _)| conn.share.as_ref().is_some_and(|claims| collections.contains(&claims.share.0)))
         };
         rooms
             .into_iter()

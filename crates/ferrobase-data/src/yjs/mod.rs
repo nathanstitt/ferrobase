@@ -193,23 +193,27 @@ pub struct Loaded {
     pub notified_seq: u64,
 }
 
+/// The share of a batch of a share connection (spec 14.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareSource {
+    /// The collection of the share rows.
+    pub collection: CollectionName,
+    /// The id of the share row.
+    pub id: RowId,
+    /// The document that the share credential names.
+    pub document: DocTarget,
+    /// True when the share credential gives the edit role.
+    pub edit: bool,
+}
+
 /// Who sent the updates of a batch: users (each checked with the update rule) or a share row, or the server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchSource {
     /// The users of the batch: the update rule of the row must pass for each.
     Users(Vec<User>),
     /// A share link (spec 14.5): its row must exist, the share must name the document of the batch, and give the edit
-    /// role.
-    Share {
-        /// The collection of the share rows.
-        collection: CollectionName,
-        /// The id of the share row.
-        id: RowId,
-        /// The document that the share credential names.
-        document: DocTarget,
-        /// True when the share credential gives the edit role.
-        edit: bool,
-    },
+    /// role. Boxed: the share data is large, and an `AppendBatch` is in `TxRequest` (review I2).
+    Share(Box<ShareSource>),
     /// Server code. With `notify_from: Some(s)`, a document whose `notified_seq` is `s` moves its mark to the new
     /// sequence (the append of the after-append trigger, ruling 19).
     Server {

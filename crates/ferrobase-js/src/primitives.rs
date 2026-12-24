@@ -879,6 +879,14 @@ fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) 
     let database = pool.database().ok_or_else(|| unavailable(name, "the database is not attached to the pool"))?;
     let now_ms = database.clock().now_ms();
     match secret {
+        // Plan 2d-3 ruling 53: the `yjs.` purposes are the server's (a share token of spec 14.5 is minted only by the
+        // server path, which checks the caller's rights); the JS of a package cannot mint one by hand.
+        Secret::Sign { purpose, .. } if purpose.starts_with(tokens::SERVER_PURPOSE_PREFIX) => Err(DbError {
+            code: "not_allowed",
+            message: format!("{name}: a purpose that starts with `{}` is the server's", tokens::SERVER_PURPOSE_PREFIX),
+            field: None,
+            reason: None,
+        }),
         Secret::Sign { purpose, subject, data, ttl_ms } => {
             let request = SignRequest { purpose, subject, data, ttl_ms: *ttl_ms };
             tokens::sign(key.as_ref(), package.as_str(), &request, now_ms).map(|token| json!({ "token": token }))

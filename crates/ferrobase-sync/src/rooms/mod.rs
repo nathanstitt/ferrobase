@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{Clock, Database, SystemClock, User, yjs::DocumentId};
+use ferrobase_data::{Clock, CollectionName, Database, SystemClock, User, yjs::DocumentId};
 use tokio::sync::{Notify, mpsc};
 
 #[cfg(feature = "test-support")]
@@ -250,6 +250,8 @@ pub struct Rooms {
     rechecked_through: AtomicU64,
     /// The number of the last join of a connection: a recheck changes only the member of the join that it checked.
     joins: AtomicU64,
+    /// The share collections of the ready share connections (review M8).
+    share_collections: Arc<share::ShareCollections>,
     #[cfg(feature = "test-support")]
     hooks: Hooks,
 }
@@ -299,9 +301,16 @@ impl Rooms {
             access_epoch: AtomicU64::new(0),
             rechecked_through: AtomicU64::new(0),
             joins: AtomicU64::new(0),
+            share_collections: Arc::default(),
             #[cfg(feature = "test-support")]
             hooks: Hooks::default(),
         })
+    }
+
+    /// Counts a share connection of the share collection `collection` while the hold lives (review M8): the access
+    /// recheck scans the rooms for share members only after a commit that changes a held collection.
+    pub(crate) fn hold_share_collection(&self, collection: &CollectionName) -> share::ShareCollectionHold {
+        share::ShareCollections::hold(&self.share_collections, collection)
     }
 
     /// The database of the rooms; set once, by `Hub::attach`.

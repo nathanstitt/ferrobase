@@ -110,6 +110,9 @@ const TOKEN_HEAD: &str = "fb1";
 
 /// The most bytes of a token text: a longer text is `invalid_token` before any work.
 pub(crate) const MAX_TOKEN_BYTES: usize = 4096;
+/// The start of the purposes that only the server mints (plan 2d-3 ruling 53): `tokens.sign` of package JS refuses
+/// them with `not_allowed`.
+pub const SERVER_PURPOSE_PREFIX: &str = "yjs.";
 /// The most bytes of the purpose of a token or a code.
 pub(crate) const MAX_PURPOSE_BYTES: usize = 64;
 /// The most bytes of the subject of a token or a code.

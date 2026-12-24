@@ -29,6 +29,11 @@ const SCHEMA: &str = r#"{
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
+        "links": {
+            "fields": { "doc": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
         "docs": {
             "fields": { "body": { "type": "yjs", "required": true, "protectedKeys": ["meta"] } },
             "indexes": [],
@@ -47,16 +52,22 @@ const START: i64 = 1_800_000_000_000;
 const S_ID: u64 = 7;
 const W_ID: u64 = 98;
 
-/// A server on a test clock with the rows `d1` and `d2` of `docs` and the share rows `s1` and `s2`, and its share
-/// verifier.
+/// A server on a test clock with the rows `d1` and `d2` of `docs`, the share rows `s1` and `s2` of `shares` and the share
+/// row `s1` of `links` (the same id in another share collection), and its share verifier.
 async fn server_with(tune: impl FnOnce(&mut Limits)) -> (TestServer, TestClock, Arc<TestShareVerifier>) {
     let clock = TestClock::at(START);
+    let verifier = TestShareVerifier::new(Arc::new(clock.clone()));
+    let server = server_of(tune, clock.clone(), verifier.clone()).await;
+    (server, clock, verifier)
+}
+
+/// The server of `server_with` with the share verifier `verifier`.
+async fn server_of(tune: impl FnOnce(&mut Limits), clock: TestClock, verifier: Arc<TestShareVerifier>) -> TestServer {
     let mut limits = Limits { yjs: YjsLimits { batch_window: WINDOW, ..YjsLimits::default() }, ..Limits::default() };
     tune(&mut limits);
     let config = HubConfig { limits, ..HubConfig::default() };
-    let server = start_with_config_and_clock(SCHEMA, config, clock.clone()).await;
-    let verifier = TestShareVerifier::new(Arc::new(clock.clone()));
-    server.hub.attach_share_verifier(verifier.clone());
+    let server = start_with_config_and_clock(SCHEMA, config, clock).await;
+    server.hub.attach_share_verifier(verifier);
     let mut ops = Vec::new();
     for name in ["d1", "d2"] {
         ops.push(json!({"op": "insert", "collection": "notes/docs", "row": {"id": test_id(name), "body": document_of(name)}}));
@@ -64,8 +75,9 @@ async fn server_with(tune: impl FnOnce(&mut Limits)) -> (TestServer, TestClock, 
     for (share, doc) in [("s1", "d1"), ("s2", "d1")] {
         ops.push(json!({"op": "insert", "collection": "notes/shares", "row": {"id": test_id(share), "doc": test_id(doc)}}));
     }
+    ops.push(json!({"op": "insert", "collection": "notes/links", "row": {"id": test_id("s1"), "doc": test_id("d1")}}));
     write(&server, Value::Array(ops)).await;
-    (server, clock, verifier)
+    server
 }
 
 /// `server_with` the default limits.
@@ -514,6 +526,11 @@ async fn share_connections_count_under_their_share_key() {
     assert_eq!(answer["code"], "too_many_connections", "{answer}");
     assert!(third.read_close().await.is_some());
     let _other = share_client(&server, "other").await;
+    // Review M2: the row `s1` of another share collection has its own count (the key names the collection too).
+    let mut link = claims("d1", false, "s1", START + 3_600_000);
+    link.share.0 = CollectionName::parse("notes/links").unwrap();
+    verifier.issue("link", link);
+    let _link = share_client(&server, "link").await;
     let _alice = Client::connect(server.port, &test_id("alice")).await;
     let open = server.hub.open_sockets();
     drop(first);
@@ -577,13 +594,154 @@ async fn a_share_cannot_take_the_awareness_id_of_a_user_who_left() {
     assert_eq!(kinds, [(Some("user"), Some("share")), (Some("user"), Some("user"))], "{warnings:?}");
     for event in warnings {
         assert_eq!(event.level, tracing::Level::WARN);
-        // The line itself (its message and fields) names no principal. The span of the sending connection is the context
-        // of each line of that connection (the user id of a user's connection, as for any of its lines).
-        let line = format!("{} {:?}", event.message, event.fields);
+        // Review M7: no part of the event names a principal or the credential, also not a span of the connection.
+        let text = format!("{event:?}");
         for secret in [test_id("alice"), test_id("bob"), test_id("s1"), "share-read".to_string()] {
-            assert!(!line.contains(&secret), "the log line names no principal: {line}");
+            assert!(!text.contains(&secret), "the log line names no principal: {text}");
         }
-        assert!(!format!("{event:?}").contains("share-read"), "no part of the log names the credential: {event:?}");
         assert!(event.field("room").is_some(), "{event:?}");
     }
+}
+
+/// Ruling 54 (Review Focus 5): a binary frame of a share connection for a document that it has not opened gets a binary
+/// `error` `not_allowed` with its seq, and does nothing: `yjs_seq(d2)` stays 0, and a connection with `d2` open gets no
+/// frame. The probe is a frame of its own document `d1`, which must come after the errors.
+#[tokio::test]
+async fn a_frame_of_a_share_for_an_unopened_document_is_not_allowed() {
+    let (server, _clock, verifier) = server().await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert!(!open(&mut alice, &document_of("d2")).await);
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document_of("d1")).await);
+    let other = document_of("d2");
+    editor.send_yjs(&frame(FrameKind::Update, &other, 3, item(S_ID, 0, "x"))).await;
+    editor.send_yjs(&frame(FrameKind::Awareness, &other, 0, awareness(S_ID, 1, "{\"s\":1}"))).await;
+    editor.send_yjs(&frame(FrameKind::Chunk, &other, 4, vec![0; 16])).await;
+    editor.send_yjs(&frame(FrameKind::ChunkAck, &other, 0, chunk_ack_payload(0, 0).to_vec())).await;
+    editor.send_yjs(&frame(FrameKind::Close, &other, 0, Vec::new())).await;
+    let frames = settle(&mut editor, &document_of("d1")).await;
+    let codes: Vec<(u64, String)> = frames.iter().map(|frame| (frame.seq, code_of(frame, FrameKind::Error, &other, frame.seq))).collect();
+    let expected: Vec<(u64, String)> = [3, 0, 4, 0, 0].into_iter().map(|seq| (seq, "not_allowed".to_string())).collect();
+    assert_eq!(codes, expected, "{frames:?}");
+    assert_eq!(server.database.yjs_seq(&DocumentId::from(other.as_str())).unwrap(), 0);
+    assert!(settle(&mut alice, &other).await.is_empty(), "the connection with d2 open gets nothing");
+}
+
+/// Ruling 54 (the Task 9 rule): the twin for a user connection: its binary frame for a document that it has not opened
+/// is a JSON `error` `invalid_message` that names the document, and does nothing.
+#[tokio::test]
+async fn a_frame_of_a_user_for_an_unopened_document_is_invalid_message() {
+    let (server, _clock, _verifier) = server().await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let other = document_of("d2");
+    alice.send_yjs(&frame(FrameKind::Update, &other, 3, item(11, 0, "x"))).await;
+    let answer = alice.next().await;
+    assert_eq!(
+        (answer["code"].as_str(), answer["id"].as_str()),
+        (Some("invalid_message"), Some(format!("y:{other}").as_str())),
+        "{answer}"
+    );
+    assert_eq!(server.database.yjs_seq(&DocumentId::from(other.as_str())).unwrap(), 0);
+    alice.send(json!({"t": "ping"})).await;
+    assert_eq!(alice.next().await["t"], "pong", "the probe: nothing else came");
+}
+
+/// An awareness update of the entries `(id, clock, state)`.
+fn awareness_of(entries: &[(u64, u64, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varuint(u64::try_from(entries.len()).unwrap(), &mut out);
+    for (id, clock, state) in entries {
+        varuint(*id, &mut out);
+        varuint(*clock, &mut out);
+        varuint(u64::try_from(state.len()).unwrap(), &mut out);
+        out.extend_from_slice(state.as_bytes());
+    }
+    out
+}
+
+/// Ruling 55 (Review I5): one principal binds at most 32 awareness client ids in a room, also when it closes and opens
+/// the document again (a leave keeps each binding). Its frames for a new id past 32 are dropped, with one warn line.
+/// The twin: another principal still binds a new id.
+#[tokio::test]
+async fn a_principal_binds_at_most_32_awareness_ids() {
+    let (logs, ()) = ferrobase_testlog::capture_async(async {
+        let (server, _clock, verifier) = server_with(|limits| limits.yjs.awareness_per_second = 1_000).await;
+        let document = document_of("d1");
+        let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+        assert!(!open(&mut watcher, &document).await);
+        let mut share = share_client(&server, &token(&verifier, false)).await;
+        // Six opens of 8 ids each (the cap of one connection): ids 100 to 147; two frames go past the cap of the principal.
+        for round in 0..6u64 {
+            assert!(open(&mut share, &document).await);
+            let entries: Vec<(u64, u64, &str)> = (0..8).map(|n| (100 + round * 8 + n, 1, "{\"s\":1}")).collect();
+            share.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness_of(&entries))).await;
+            share.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+        }
+        let mut alice = Client::connect(server.port, &test_id("alice")).await;
+        assert!(!open(&mut alice, &document).await);
+        alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(300, 1, "{\"a\":1}"))).await;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let next = next_yjs(&mut watcher).await;
+            if next.kind != FrameKind::Awareness {
+                continue;
+            }
+            let ids = awareness_ids(&next.payload);
+            seen.extend(ids.iter().copied());
+            if ids.contains(&300) {
+                break;
+            }
+        }
+        let share_ids: Vec<u64> = seen.iter().copied().filter(|id| *id < 300).collect();
+        assert_eq!(share_ids, (100..132).collect::<Vec<u64>>(), "the share bound its first 32 ids only");
+    })
+    .await;
+    let over = logs.events_named("an awareness client id over the cap of its principal");
+    assert_eq!(over.len(), 1, "one line for the principal: {over:?}");
+    assert_eq!((over[0].field("sender"), over[0].level), (Some("share"), tracing::Level::WARN), "{over:?}");
+}
+
+/// The hub checks the end of a share credential on its own clock too (a layer under the verifier's check): with a
+/// verifier that does not check the expiry, a claim past its end is `token_expired`, 4002. The twin: a claim 1 ms before
+/// its end is `ready`.
+#[tokio::test]
+async fn the_hub_refuses_an_expired_share_claim_itself() {
+    let clock = TestClock::at(START);
+    let verifier = TestShareVerifier::ignoring_expiry();
+    let server = server_of(|_| {}, clock, verifier.clone()).await;
+    verifier.issue("ended", claims("d1", false, "s1", START));
+    verifier.issue("open", claims("d1", false, "s1", START + 1));
+    let (mut ended, answer) = Client::hello_with_share(server.port, "ended").await;
+    assert_eq!(answer["code"], "token_expired", "{answer}");
+    assert_eq!(ended.read_close().await, Some((4002, "token_expired".to_string())));
+    let _open = share_client(&server, "open").await;
+}
+
+/// A share row removed by another tool (no commit, so no recheck of the commit path): the store refuses the next append
+/// of the share, and the writer then rechecks the room, which closes the document for the share with `closed`
+/// `not_allowed`. This is the only layer that closes it here. The twin: before the removal an update commits.
+#[tokio::test]
+async fn a_share_row_removed_behind_the_server_closes_the_share_at_its_next_append() {
+    let (server, clock, verifier) = server().await;
+    let document = document_of("d1");
+    let id = DocumentId::from(document.as_str());
+    let mut editor = share_client(&server, &token(&verifier, true)).await;
+    assert!(!open(&mut editor, &document).await);
+    assert!(send(&mut editor, &document, 1, item(S_ID, 0, "a")).await.is_empty());
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut editor, 1).await, 1, "the twin: the share row exists");
+    let removed = server.database.behind_the_writer(|conn| conn.execute("DELETE FROM notes_shares WHERE id = ?1", [test_id("s1")]));
+    assert_eq!(removed.unwrap(), 1);
+    // The update joins its batch before the window moves (the probe of `send`).
+    assert!(send(&mut editor, &document, 2, item(S_ID, 1, "b")).await.is_empty());
+    clock.advance(WINDOW);
+    let closed = loop {
+        let next = next_yjs(&mut editor).await;
+        if next.kind == FrameKind::Close {
+            break next;
+        }
+        assert_eq!(code_of(&next, FrameKind::Error, &document, 2), "not_allowed");
+    };
+    assert_eq!(code_of(&closed, FrameKind::Close, &document, 0), "not_allowed");
+    assert_eq!(server.database.yjs_seq(&id).unwrap(), 1, "the store refused the append");
 }

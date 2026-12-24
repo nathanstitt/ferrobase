@@ -3,8 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
-    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow,
-    storage, stored, unsigned,
+    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, ShareSource, StoreError, VersionKind,
+    VersionRow, storage, stored, unsigned,
 };
 use crate::authority::{CheckOperation, check_on};
 use crate::database::{Database, QueryError, read_row};
@@ -119,7 +119,8 @@ fn refusal_of(
             }
             Ok(None)
         }
-        BatchSource::Share { collection, id, document, edit } => {
+        BatchSource::Share(share) => {
+            let ShareSource { collection, id, document, edit } = share.as_ref();
             // The credential binds the share to one document and one role (Task 6 review M6): a share of another
             // document, or of the read role, writes nothing, also when its row exists.
             if !edit || target_of(target.clone())? != *document {

@@ -323,18 +323,21 @@ async fn a_read_only_connection_sends_awareness() {
 }
 
 /// A7 (Task 4i, K10): 1,000 connections join, set a state and leave, one at a time, beside one live connection. After
-/// each leave the room holds 1 entry, and the snapshot of each new connection holds the live state only.
+/// each leave the room holds 1 entry, and the snapshot of each new connection holds the live state only. Each of the
+/// 1,000 is another user (a document that each user reads): one principal binds at most `MAX_IDS_PER_PRINCIPAL` ids in
+/// a room (plan 2d-3 ruling 55), and the 1,000 ids stay under the room's `MAX_BOUND_IDS`.
 #[tokio::test]
 async fn left_entries_do_not_accumulate() {
     let server = start(SCHEMA).await;
-    insert(&server, "docs", &["d1"], "alice");
+    insert(&server, "shared", &["d1"], "alice");
+    server.add_users(&(0..1_000u64).map(|n| test_id(&format!("u{n}"))).collect::<Vec<_>>());
     let document = document_of("d1");
     let room = DocumentId::from(document.as_str());
     let mut live = joined(&server, "alice", &document).await;
     send(&mut live, &document, &[(1, 1, r#"{"live":1}"#)]).await;
     probe(&mut live).await;
     for n in 0..1_000u64 {
-        let mut client = joined(&server, "alice", &document).await;
+        let mut client = joined(&server, &format!("u{n}"), &document).await;
         assert_eq!(relayed(&mut client, &document).await, expected(&[(1, 1, r#"{"live":1}"#)]), "the snapshot of {n}");
         let id = 1_000 + n;
         send(&mut client, &document, &[(id, 1, "{}")]).await;

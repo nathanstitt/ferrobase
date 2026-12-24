@@ -6,7 +6,8 @@
 //!   frame gets `error` `rate_limited` with its `seq`.
 //! - A frame that does not decode, a kind that a client does not send, and a frame for a document that the connection
 //!   has not opened (other than `state_request`) are a JSON `error` `invalid_message`, which names the document as
-//!   `y:<ULID>`. The socket stays open.
+//!   `y:<ULID>`; for a share connection a frame for a document that it has not opened is a binary `error` `not_allowed`
+//!   with its seq (ruling 54). The socket stays open.
 //! - `state_request` opens the room ([`super::Rooms::open`]); `close` leaves it.
 //! - A `chunk` of an inbound transfer is checked and reassembled (`chunks::Reassembly`). One connection holds at most
 //!   `yjs.maxTransferBytes` of the hub's reassembly budget at a time (ruling 41): a start over it is `server_busy`. A
@@ -332,6 +333,13 @@ impl Connection {
             FrameKind::StateReply | FrameKind::Ack | FrameKind::Error => {
                 vec![invalid(frame.document, "a client does not send a frame of this kind")]
             }
+            // Ruling 54: a share connection has one document; a frame of any other is a binary `not_allowed` with its seq.
+            _ if !opened && self.share.is_some() => {
+                tracing::debug!(code = "not_allowed", "refused");
+                let message = "a share connection opens one document; this frame names another";
+                self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "not_allowed", message));
+                Vec::new()
+            }
             _ if !opened => vec![invalid(frame.document, "the connection has not opened this document; send a state request first")],
             FrameKind::Close => {
                 if let Some(document) = self.yjs.forget(frame.document) {
@@ -471,10 +479,9 @@ impl Connection {
             (None, Some(share)) => (None, Some(share.claims.clone()), None),
             (None, None) => return Vec::new(),
         };
-        let may_write = match &share {
-            Some(claims) => claims.edit,
-            None => scopes.is_none_or(|scopes| scopes.write),
-        };
+        // The scopes of an API token; a share has none. The role of a share is the edit right of `share_rights`, which
+        // is the role of its claims, at the open and at each recheck (fix round 1: a second copy of it here had no effect).
+        let may_write = scopes.is_none_or(|scopes| scopes.write);
         let conn = RoomConn { id: self.id, user, share, may_write, out: self.yjs.out_tx.clone(), closer: self.hub.closer(self.id) };
         // A document is data: an API token with no `read` scope opens none.
         if scopes.is_some_and(|scopes| !scopes.read) {

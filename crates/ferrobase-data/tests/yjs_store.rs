@@ -14,8 +14,8 @@ use std::{
 use ferrobase_data::{
     AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, Compacted, DEFAULT_WAL_CEILING, Database, DocTarget,
     DocumentId, HookCall, HookDeadline, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin,
-    PackageName, QueryError, Row, RowId, Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow,
-    WriteError, YjsAppendFault, test_id,
+    PackageName, QueryError, Row, RowId, Schema, ShareSource, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind,
+    VersionRow, WriteError, YjsAppendFault, test_id,
 };
 
 use crate::events;
@@ -572,7 +572,12 @@ fn a_share_batch_needs_its_share_row() {
     };
     fx.db.write_as(&Authority::Full, vec![share]).unwrap();
     let by_share = |name: &str| AppendBatch {
-        source: BatchSource::Share { collection: shares(), id: RowId::from(test_id(name)), document: target("d1"), edit: true },
+        source: BatchSource::Share(Box::new(ShareSource {
+            collection: shares(),
+            id: RowId::from(test_id(name)),
+            document: target("d1"),
+            edit: true,
+        })),
         ..server(&document, b"s")
     };
     assert_eq!(fx.append(vec![by_share("s1")]), vec![ok(&document, 1)]);
@@ -594,7 +599,12 @@ fn a_share_batch_binds_its_document_and_role() {
     };
     fx.db.write_as(&Authority::Full, vec![share]).unwrap();
     let by_share = |named: &str, edit: bool| AppendBatch {
-        source: BatchSource::Share { collection: shares(), id: RowId::from(test_id("s1")), document: target(named), edit },
+        source: BatchSource::Share(Box::new(ShareSource {
+            collection: shares(),
+            id: RowId::from(test_id("s1")),
+            document: target(named),
+            edit,
+        })),
         ..server(&document, b"s")
     };
     assert_eq!(fx.append(vec![by_share("d2", true)]), vec![refused(&document, AppendRefusal::NotAllowed)], "another document");

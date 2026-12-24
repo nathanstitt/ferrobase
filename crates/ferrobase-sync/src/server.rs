@@ -1787,6 +1787,8 @@ pub(crate) struct ShareSession {
     /// The claims of the credential of the `hello`.
     pub(crate) claims: Arc<crate::rooms::share::ShareClaims>,
     _registration: Registration,
+    /// The share collection of the claims in the rooms' set of share collections (review M8).
+    _collection: crate::rooms::share::ShareCollectionHold,
 }
 
 impl Drop for Registration {
@@ -3823,7 +3825,8 @@ impl Connection {
         tracing::debug!(seq, kind = "share", "ready");
         self.expiry = Some(clock.sleep_until(claims.expires_at));
         // A share connection has no user and no session: its registration lives with the share state.
-        self.share = Some(ShareSession { claims: Arc::new(claims), _registration: registration });
+        let collection = self.hub.rooms().hold_share_collection(&claims.share.0);
+        self.share = Some(ShareSession { claims: Arc::new(claims), _registration: registration, _collection: collection });
         self.places.share = Some(share_slot);
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready {

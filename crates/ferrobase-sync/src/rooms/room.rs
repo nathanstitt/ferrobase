@@ -321,9 +321,12 @@ impl Room {
         let mut awareness = self.awareness();
         let Some(principal) = self.lock().conns.get(&from).map(|member| member.conn.principal()) else { return Ok(()) };
         // Ruling 52: an id that another principal used in this room is dropped with no error.
-        let Relayed { update: sent, foreign } = awareness.apply_as(from, &principal, update)?;
+        let Relayed { update: sent, foreign, over_cap } = awareness.apply_as(from, &principal, update)?;
         if !foreign.is_empty() {
             self.warn_foreign(&principal, &foreign);
+        }
+        if over_cap {
+            self.warn_over_cap(&principal);
         }
         if sent.is_empty() {
             return Ok(());
@@ -345,13 +348,31 @@ impl Room {
             if warned.len() >= MAX_BOUND_IDS || !warned.insert((*id, sender.to_string())) {
                 continue;
             }
+            // No parent span: the span of a connection names its user (review M7).
             tracing::warn!(
+                parent: None,
                 room = %self.document.as_str(),
                 bound = principal_kind(bound),
                 sender = principal_kind(sender),
                 "an awareness client id of another principal: the entry is dropped"
             );
         }
+    }
+
+    /// Logs at warn level, once for each principal of the room, that `sender` is at its cap of bound awareness ids
+    /// (ruling 55), with the room and the kind of the principal only. The set of the lines is the leaf lock of
+    /// [`Room::warn_foreign`]; the client id `u64::MAX` (which no client uses) marks a line of the cap.
+    fn warn_over_cap(&self, sender: &str) {
+        let mut warned = self.awareness_warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned.len() >= MAX_BOUND_IDS || !warned.insert((u64::MAX, sender.to_string())) {
+            return;
+        }
+        tracing::warn!(
+            parent: None,
+            room = %self.document.as_str(),
+            sender = principal_kind(sender),
+            "an awareness client id over the cap of its principal: the entry is dropped"
+        );
     }
 
     /// The synthetic leave of the connection `conn_id`, which left the room (spec 12.5): each other connection gets one
