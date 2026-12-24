@@ -30,7 +30,13 @@
 //! recovery after a stop does not count the cut run (it takes the cut run's attempt back) → property 4 (a repeat of an
 //! attempt; the generator makes a stop while a run waits at a gate by `Hold`); (b) an enqueue in a hook commits its row at
 //! once (`COMMIT; BEGIN IMMEDIATE` after the insert in `tx.rs`), so a rolled-back write keeps its job → the run of the
-//! rolled-back job breaks the writer of the same case, and the case ends at the hang guard of `idle()`.
+//! rolled-back job breaks the writer of the same case, and the case ends at the hang guard of `idle()`; (c) the after
+//! runner does not store the end of a run (it skips `end_job` for the kind `after`) → property 5 (`after rows that did not
+//! end: [(…, "running")]`, minimal input: one `Enqueue` with no key, no delay, not rejected).
+//!
+//! The tally also counts the after rows that the stops failed (`failed` with `server_stopped…`: a stop cut each of their
+//! attempts). It shows that the stops reach the after runner. It is printed, not asserted: the after hook of a note returns
+//! at once, so a stop cuts an after run only when it meets one in flight, which the timing of the machine decides.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The limits of the pool are held; the jobs have
 //! a `TestClock`. The runner is awaited with `Jobs::idle()`. The generator runs from a fixed seed: the same 64 cases each time.
@@ -105,6 +111,8 @@ struct Observed {
     rows: Vec<(String, String)>,
     /// The rows of `_jobs` of the kind `after` that are left `waiting` or `running`: (id, state).
     after_open: Vec<(String, String)>,
+    /// The rows of `_jobs` of the kind `after` that the stops failed: `failed` with a `server_stopped` error.
+    after_stopped: usize,
 }
 
 /// The runs that the pool marked so far.
@@ -228,14 +236,26 @@ async fn one_case(schema: &str, bundle: &Bundle, script: &[Step]) -> Observed {
             statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
         })
         .unwrap();
+    seen.after_stopped = built
+        .server
+        .database
+        .read_for_tests(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM _jobs WHERE kind = 'after' AND state = 'failed' AND error LIKE 'server_stopped%'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
     seen
 }
 
-/// The counts of jobs over all cases.
+/// The counts of jobs over all cases, and the after rows that the stops failed.
 #[derive(Debug, Default)]
 struct Tally {
     done: usize,
     failed: usize,
+    after_stopped: usize,
 }
 
 fn check(seen: &Observed, tally: &mut Tally) -> Result<(), TestCaseError> {
@@ -277,6 +297,7 @@ fn check(seen: &Observed, tally: &mut Tally) -> Result<(), TestCaseError> {
     // 5. No `after` run is lost under the stops: after the end of the script each after row is done (gone) or `failed`.
     // The clock moves past each retry delay, and the after runner is idle, so no row stays `waiting` or `running`.
     prop_assert!(seen.after_open.is_empty(), "after rows that did not end: {:?}", seen.after_open);
+    tally.after_stopped += seen.after_stopped;
     Ok(())
 }
 
