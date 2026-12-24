@@ -285,6 +285,7 @@ Section 12 adds these rules:
 - A manager reads only the collections with `readers: managers`, and the events with no collection or of such a collection (12.2).
 - The read API checks its reader in the read transaction of the page. A disabled or deleted user is refused, and a role change counts at once (12.6).
 - The read API refuses an API token, and each session kind that is not `user` or `impersonation` (12.6).
+- The refusal of an API token covers each read path of `audit`, not only the read API. The manager branches and the superuser branch of `_auditTarget` have a bound term on the session kind, so a token gets no row through them on sync, `db.get`, `db.find` and `db.read`. A token reads only the rows that a record branch or a parent branch gives it (12.6).
 - No client message sets `kind`, `detail`, `package` or `actor`. A package cannot name the collection of another package in an event (12.5).
 - A cursor that does not parse is refused (`audit_cursor`). It is never SQL.
 
@@ -388,6 +389,7 @@ The README part "Indexes" has the user form of the rule.
   - each other user gets `forbidden`.
 - `db.as(id)` (and a Rust handle of `as_user`) names a user and no session. The server reads that `users` row live, in the read transaction of the page. A disabled or deleted user is `forbidden`, and a role change counts at once.
 - `ctx.db` of a route, and a Rust handle of a route caller, also refuse an API token caller and each session kind that is not `user` or `impersonation` (`forbidden`), as `ctx.auth.events` does.
+- The rule path uses the same list (`SessionKindValue::AUDIT_READERS`: `user`, `impersonation`, and `server` for `db.as`). Each manager branch and the superuser branch of `_auditTarget` has the term `(? IN (?, ?, ?))`, with the session kind and the list bound. So an API token of a manager or of a superuser gets no row through those branches on sync, `db.get`, `db.find` and `db.read`. It reads only the rows that a record branch or a parent branch gives it. A read of full authority uses no session and does not change.
 - In a route, `ctx.db.auditLog` and `ctx.admin.db.auditLog` read the caller again first (`session_ended`, `server_busy`).
 - The plan of a read:
   - a record: `(collection, record, at)`;

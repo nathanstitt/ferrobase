@@ -131,7 +131,8 @@ pub struct AuditDecl {
     /// `{"_redacted": true}`. A redacted field may have a field read rule. `&[]`: none.
     pub redact: &'static [&'static str],
     /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
-    /// user who can read the row that this field names. `None`: only a superuser reads them.
+    /// user who can read the row that this field names. `None`: only a superuser and, with `Managers`, each manager read
+    /// them.
     pub parent: Option<&'static str>,
     /// Who reads the rows besides a superuser: `Rule` (the readers of the record, or of the parent after a delete), or
     /// `Managers` (also each manager, for each row of the collection).

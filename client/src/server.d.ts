@@ -336,9 +336,11 @@ declare module 'ferrobase:server' {
          * in `auth.managerRoles` and in `auth.roles`) reads the rows of the collections registered with
          * `readers: 'managers'` and the events of no collection (a collection of the query that a manager does not read
          * gives no row); a disabled or deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route
-         * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). In a
-         * route, `ctx.db` and `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller
-         * ended, `server_busy` when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
+         * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). This
+         * refusal covers each read path of `audit`: through sync, `db.find`, `db.get` and `db.read`, an API token gets no
+         * row as a manager or as a superuser, only the rows of the records that it can read. In a route, `ctx.db` and
+         * `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller ended, `server_busy`
+         * when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
          * `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a
          * data step, or while a transaction of the call is open). A query that is not a plain object throws a `TypeError`.
          */
@@ -1063,7 +1065,7 @@ declare module 'ferrobase:server' {
          * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
          * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
          * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
-         * only a superuser reads the rows of a deleted record.
+         * only a superuser and, with `readers: 'managers'`, each manager read the rows of a deleted record.
          */
         readonly parent?: string
         /**
