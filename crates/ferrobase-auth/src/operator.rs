@@ -276,6 +276,11 @@ fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::
     let Some((_, keys)) = OPERATOR_EVENTS.iter().find(|(name, _)| *name == kind) else {
         return Err(WriteError::Storage(format!("{kind:?} is not an operator event")));
     };
+    // The readers of the events of a group match the group text of the row. A text that is not a group, such as
+    // `settings:` with no section, must never reach a row.
+    if OperatorGroup::parse(event.group).is_none() {
+        return Err(WriteError::Storage(format!("the group of the operator event {kind} is not an operator group")));
+    }
     let extra = match &event.extra {
         Value::Object(map) => map.clone(),
         Value::Null => serde_json::Map::new(),
@@ -299,7 +304,8 @@ fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::
 ///
 /// # Errors
 ///
-/// `Storage`: a kind or a detail key that is not in [`OPERATOR_EVENTS`]. `Storage`: a database error.
+/// `Storage`: a kind or a detail key that is not in [`OPERATOR_EVENTS`]. `Storage`: a group that
+/// [`OperatorGroup::parse`] does not read. `Storage`: a database error.
 pub fn record_operator_in(tx: &Transaction<'_>, kind: &str, event: OperatorEvent<'_>) -> Result<(), WriteError> {
     let detail = operator_detail(kind, &event)?;
     let (session, api_token) = match event.actor {

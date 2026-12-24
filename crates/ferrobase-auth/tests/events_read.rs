@@ -1358,3 +1358,63 @@ async fn a_reader_whose_role_changed_reads_nothing() {
         assert!(page.events.is_empty() && page.next.is_none(), "{name}: the old reader reads nothing: {page:?}");
     }
 }
+
+/// A group of a family with no section (`settings:`) is not a group. A `settings:*` reader does not read a row with it,
+/// and the writer of the operator events refuses it. The twins: `settings:mail` is read and written.
+#[tokio::test]
+async fn a_group_with_no_section_is_neither_read_nor_written() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let root = auth.make_superuser().await;
+    let admin = auth.make_user("admin").await;
+    let row = |group: &str| Row {
+        actor: Some(user_actor(&root, true, "owner", false)),
+        detail: json!({"group": group, "fn": null, "outcome": "ok"}),
+        ..Row::new("operator.grant.created", Some(&root.id), 1_000)
+    };
+    let ids = write_rows(&auth, vec![row("settings:"), row("secrets:"), row("settings:mail")]).await;
+    let as_admin = reader_of(&auth, &admin).await.expect("a manager");
+    let seen = ids_in(&auth, &as_admin, &EventQuery::default());
+    assert!(!seen.contains(&ids[0]), "a settings:* reader reads no row of the group settings:");
+    assert!(!seen.contains(&ids[1]), "a settings:* reader reads no row of the group secrets:");
+    assert!(seen.contains(&ids[2]), "the twin: the row of settings:mail");
+
+    let write = |group: &'static str| {
+        let actor = user_actor(&root, true, "owner", false);
+        auth.database().system_write(Vec::new(), move |tx| {
+            let source = source();
+            let event =
+                OperatorEvent { at: 1_000, actor: &actor, source: &source, group, function: None, outcome: "ok", extra: Value::Null };
+            record_operator_in(tx, "operator.grant.created", event)
+        })
+    };
+    for group in ["settings:", "secrets:", "settings", "nope"] {
+        assert!(write(group).is_err(), "the writer refuses the group {group:?}");
+    }
+    assert!(write("settings:mail").is_ok(), "the twin: the writer writes settings:mail");
+}
+
+/// R48 over HTTP: a role that holds only a group (not a manager, not a superuser) reads the operator events of its
+/// group and no event of another group. A role with no group gets `forbidden`.
+#[tokio::test]
+async fn a_group_role_reads_its_operator_events_over_r48() {
+    let auth = TestAuth::start(operator_roles()).await;
+    let root = auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    let owner = auth.make_user("owner").await;
+    let by_root = user_actor(&root, true, "owner", false);
+    let ids =
+        write_operator(&auth, vec![("operator.grant.created", by_root.clone(), "backups"), ("operator.grant.created", by_root, "restore")])
+            .await;
+    let token = auth.sign_in(&member).await.access_token;
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "a role with a group reads R48: {reply:?}");
+    let page = reply.json();
+    let seen: BTreeSet<i64> = page["events"].as_array().expect("events").iter().filter_map(|event| event["id"].as_i64()).collect();
+    assert_eq!(seen, BTreeSet::from([ids[0]]), "only the row of backups: {page}");
+    let kinds = auth.http().with_bearer(&token).get("/api/auth/admin/events?event=operator.grant.created").await;
+    assert_eq!(kinds.status, 200, "{kinds:?}");
+    assert_eq!(kinds.json()["events"].as_array().map(Vec::len), Some(1), "a filter shows no row of restore");
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let refused = auth.http().with_bearer(&owner_token).get("/api/auth/admin/events").await;
+    assert_eq!((refused.status, refused.json()["error"]["code"].as_str()), (403, Some("forbidden")), "{refused:?}");
+}

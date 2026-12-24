@@ -257,7 +257,8 @@ const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.ses
 /// The read of a user that is not a superuser (plan G16 PR 2, ruling 13). It has two terms. The manager view applies
 /// only when `?12 = 1` (a manager role). `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`], `?8` the reader's
 /// id, `?9` the reader's role. The operator term holds each `operator.%` row whose detail `group` is in `?10` (the
-/// exact groups of the reader) or starts with a prefix of `?11` (`settings:`, `secrets:` for a family with `*`). An
+/// exact groups of the reader) or starts with a prefix of `?11` (`settings:`, `secrets:` for a family with `*`) and is
+/// longer than it: a group with no section is not a group, so no reader reads it (the writer also refuses it). An
 /// operator row is in the term whoever the actor is, also a superuser or the CLI (owner item O3): a `backups` role must
 /// see who restored. The filters `?1` to `?6` apply to both terms. The reader's own users row is read again in the same
 /// statement: it must still hold that role, with no superuser flag, not disabled and not deleted, or the page is empty.
@@ -283,7 +284,8 @@ const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.sessi
        OR (e.event LIKE 'operator.%' \
          AND (json_extract(e.detail, '$.group') IN (SELECT value FROM json_each(?10)) \
            OR EXISTS (SELECT 1 FROM json_each(?11) p \
-             WHERE substr(json_extract(e.detail, '$.group'), 1, length(p.value)) = p.value)))) \
+             WHERE substr(json_extract(e.detail, '$.group'), 1, length(p.value)) = p.value \
+               AND length(json_extract(e.detail, '$.group')) > length(p.value))))) \
      ORDER BY e.id DESC LIMIT ?6";
 
 /// The detail keys that a non-superuser reader reads for `kind`: the keys of [`OPERATOR_EVENTS`] for an operator kind,

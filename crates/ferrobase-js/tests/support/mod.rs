@@ -1078,7 +1078,7 @@ impl ferrobase_js::auth_events::AppAuthEvents for RecordingEvents {
             } else {
                 Err(ferrobase_js::auth_events::AuthEventsRefusal {
                     code: "forbidden",
-                    message: "only a superuser or a manager can read the auth event log".to_string(),
+                    message: "only a superuser, a manager or a role with an operator group can read the auth event log".to_string(),
                 })
             }
         })
