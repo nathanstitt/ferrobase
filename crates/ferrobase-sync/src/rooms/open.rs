@@ -15,11 +15,15 @@ use ferrobase_data::{
 };
 
 use super::{
-    OpenRefusal, RoomConn, RoomState, Rooms,
+    Joined, OpenRefusal, RoomConn, RoomState, Rooms,
     compact::{load_document, store_refusal},
     room::{Member, Opened, Room},
 };
-use crate::{server::blocking, yjs_wire::state_reply_payload};
+use crate::{
+    limits::MAX_FRAME_BYTES,
+    server::blocking,
+    yjs_wire::{HEADER_BYTES, state_reply_payload},
+};
 
 /// The answers of the read rule and of the update rule of the row of `target` for a user.
 fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) -> Result<(bool, bool), OpenRefusal> {
@@ -89,18 +93,13 @@ impl Rooms {
     /// small read), the user, the read rule of the row (Task 12 adds the recompute), the count of the connection; only
     /// then the load of the room when the hub holds none, and the connection joins the room. It gives the `seq` and the
     /// payload of the `state_reply`: the flags (bit 0 when the update rule refuses the user or the connection may not
-    /// write), the server's state vector, and the diff of the full state against `client_sv` (spec 11.4). `client_seq` is
-    /// the client's last sequence; an answer from the log is not built yet, so the diff is always from the full state.
+    /// write), the server's state vector, and the diff of the full state against `client_sv` (spec 11.4); and the awareness
+    /// snapshot of the room at the join (spec 12.5). `client_seq` is the client's last sequence; an answer from the log is
+    /// not built yet, so the diff is always from the full state.
     ///
     /// # Errors
     /// The [`OpenRefusal`] of the first check that fails, in the order above.
-    pub async fn open(
-        &self,
-        conn: &RoomConn,
-        document: &DocumentId,
-        client_sv: &[u8],
-        client_seq: u64,
-    ) -> Result<(u64, Vec<u8>), OpenRefusal> {
+    pub async fn open(&self, conn: &RoomConn, document: &DocumentId, client_sv: &[u8], client_seq: u64) -> Result<Joined, OpenRefusal> {
         // The log answer of spec 11.4 (a `seq` at or above the checkpoint) is not built: the full-state diff is always
         // correct.
         let _ = client_seq;
@@ -146,7 +145,7 @@ impl Rooms {
     /// The join of `conn` to `room` under its work lock: the `seq` of the committed state, the encode of the reply (of the
     /// committed state only, ruling 47), and the connection in the room, in one critical section that each commit's
     /// bookkeeping also takes.
-    fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8]) -> Result<(u64, Vec<u8>), OpenRefusal> {
+    fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8]) -> Result<Joined, OpenRefusal> {
         let work = room.work();
         #[cfg(feature = "test-support")]
         self.hold_join();
@@ -192,9 +191,14 @@ impl Rooms {
             }
         };
         drop(copy);
+        // The snapshot and the entry in the room under the awareness lock (spec 12.5): each awareness update of the room
+        // is in the snapshot or goes to the new connection after it, never both and never neither.
+        let awareness = room.awareness();
+        let snapshot = awareness.snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES);
         room.lock().conns.insert(conn.id, Member { conn, read_only, warned: false, first_diff: true });
+        drop(awareness);
         drop(work);
-        Ok((seq, payload))
+        Ok(Joined { seq, payload, awareness: snapshot })
     }
 
     /// The load of a new room, in a task of its own: an open that goes away (its connection ended) does not stop it, so

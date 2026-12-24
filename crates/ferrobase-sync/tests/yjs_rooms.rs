@@ -687,13 +687,14 @@ async fn the_frames_that_wait_for_an_open_are_bounded() {
     let gate = server.hub.rooms().hold_next_load();
     client.send_yjs(&state_request(document.as_str())).await;
     server.hub.rooms().until("the load waits at the gate", |rooms| rooms.state(&document) == Some(RoomState::Loading)).await;
-    // Three awareness frames (dropped after the open: Task 11) and a `close`: four frames wait, none is refused.
+    // Three awareness frames (with no entry) and a `close`: four frames wait, none is refused.
     for _ in 0..3 {
         client.send_yjs(&frame(FrameKind::Awareness, document.as_str(), 0, vec![0])).await;
     }
     client.send_yjs(&frame(FrameKind::Close, document.as_str(), 0, Vec::new())).await;
     probe(&mut client).await;
-    client.send_yjs(&frame(FrameKind::Awareness, document.as_str(), 9, vec![0])).await;
+    // One more frame is refused. An awareness frame over the bound is dropped with no error (Task 11).
+    client.send_yjs(&frame(FrameKind::Update, document.as_str(), 9, vec![0])).await;
     let refused = client.next_binary().await;
     assert_eq!((code_of(&refused, FrameKind::Error), refused.seq), ("rate_limited".to_string(), 9));
     gate.release();

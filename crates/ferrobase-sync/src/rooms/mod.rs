@@ -78,6 +78,18 @@ impl OpenRefusal {
     }
 }
 
+/// The answer of an open that joined the room: its `state_reply`, and the awareness snapshot that goes after it.
+#[derive(Debug, Clone)]
+pub struct Joined {
+    /// The document sequence that the reply covers.
+    pub seq: u64,
+    /// The payload of the `state_reply`.
+    pub payload: Vec<u8>,
+    /// The awareness states of the room at the join (spec 12.5), as awareness updates that each fit in one frame. Empty
+    /// when the room has no state.
+    pub awareness: Vec<Vec<u8>>,
+}
+
 /// Closes a connection with `fell_behind` (ruling 44): the hub drops it from its index, as for a commit feed that is
 /// full.
 #[derive(Clone)]
@@ -317,7 +329,8 @@ impl Rooms {
         lock_table(&self.table).rooms.len()
     }
 
-    /// The connection `conn_id` leaves the room of `document` (a `close`). After the last leave the room is idle.
+    /// The connection `conn_id` leaves the room of `document` (a `close`), and the others get the synthetic leave of its
+    /// awareness ids. After the last leave the room is idle.
     pub fn leave(&self, conn_id: u64, document: &DocumentId) {
         let mut table = lock_table(&self.table);
         if let Some(open) = table.open_by.get_mut(&conn_id) {
@@ -333,6 +346,9 @@ impl Rooms {
         inner.last_use = used;
         drop(inner);
         drop(table);
+        // The synthetic leave (spec 12.5): for each way out (a `close`, the end of the socket with or without a close
+        // frame, an access loss), after the connection left the room, so that it gets no frame of its own leave.
+        room.leave_awareness(conn_id);
         self.idle_if_unused(&room);
     }
 

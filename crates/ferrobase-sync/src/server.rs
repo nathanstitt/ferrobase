@@ -5758,7 +5758,8 @@ async fn serve(
                 connection.yjs_room_frame(frame);
                 Vec::new()
             }
-            // A stalled inbound transfer, or a chunked `state_reply` with no `chunk_ack` in time, on the hub's clock.
+            // A stalled inbound transfer, a chunked `state_reply` with no `chunk_ack` in time, or the end of the second of an
+            // awareness frame that waits (spec 12.5), on the hub's clock.
             () = yjs_wait => {
                 let now = connection.hub.rooms().now();
                 connection.yjs_due(now);

@@ -20,6 +20,9 @@ pub const MAX_IDS_PER_CONNECTION: usize = 8;
 /// The content of a state that left (y-protocols).
 const NULL: &str = "null";
 
+/// The most bytes of a lib0 varint of a `u64`.
+const VARINT_BYTES: usize = 10;
+
 /// The awareness states of one room, and the connection that introduced each client id.
 pub struct Awareness {
     states: y_octo::Awareness,
@@ -96,6 +99,39 @@ impl Awareness {
         self.states = y_octo::Awareness::new(SERVER_LOCAL_ID);
         self.states.apply_update(kept);
         encode(leaves)
+    }
+
+    /// The entries that the room holds now, with a state that a client set to null itself.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.states.get_states().len()
+    }
+
+    /// True when the room holds no entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The full awareness state for a new connection ([`Awareness::snapshot`]) as awareness updates of at most
+    /// `max_bytes` each, so that each fits in one frame.
+    #[must_use]
+    pub fn snapshot_parts(&self, max_bytes: usize) -> Vec<Vec<u8>> {
+        let mut parts = Vec::new();
+        let mut part = AwarenessStates::new();
+        let mut size = VARINT_BYTES;
+        for (id, state) in self.states.get_states().iter().filter(|(_, state)| !state.is_deleted()) {
+            // An upper bound of the entry: the id, the clock and the length of the state as varints, then the state.
+            let entry = 3 * VARINT_BYTES + state.content().len();
+            if !part.is_empty() && size.saturating_add(entry) > max_bytes {
+                parts.extend(encode(std::mem::take(&mut part)));
+                size = VARINT_BYTES;
+            }
+            part.insert(*id, state.clone());
+            size = size.saturating_add(entry);
+        }
+        parts.extend(encode(part));
+        parts
     }
 
     /// The full awareness state for a new connection: each state that has not left. None when there is none.

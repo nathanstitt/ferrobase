@@ -13,6 +13,10 @@
 //!   second transfer of the same document, and a client chunk of a `state_reply`, are refused.
 //! - A `state_reply` over `yjs.chunkBytes` goes as chunks, at most `yjs.chunkWindow` with no `chunk_ack`. A connection
 //!   that acknowledges none for `yjs.transferIdleMs` leaves the room with `closed` `slow_client`.
+//! - An `awareness` frame (spec 12.5) goes to the room, which sends it to the other connections, at most
+//!   `yjs.awarenessPerSecond` for each document in each second of the hub's clock; over it, the newest waits for the end
+//!   of the second and the others are dropped with no error. Over the bound of the frames that wait for an open or an
+//!   update it is dropped with no error too (Task 9 N2). The snapshot of the room follows the `state_reply`.
 use std::{
     collections::{HashMap, VecDeque},
     time::Duration,
@@ -23,7 +27,7 @@ use ferrobase_data::yjs::DocumentId;
 use futures_util::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::mpsc;
 
-use super::{OpenRefusal, RoomConn, UpdateAnswer, batch::message_of};
+use super::{Joined, OpenRefusal, RoomConn, UpdateAnswer, batch::message_of};
 use crate::{
     chunks::{ChunkSender, Reassembly},
     limits::{TokenBucket, YjsLimits},
@@ -76,16 +80,36 @@ pub(crate) struct ConnYjs {
     /// The frames of each document whose update runs, in the order of arrival (at most `RATE_BURST`): the updates of a
     /// document keep their order.
     behind: HashMap<[u8; 16], VecDeque<YjsFrame>>,
-    /// The `update` frames of the room of each document that came before its `state_reply` went out whole (the open
-    /// runs, or the reply goes as chunks): they go after the reply, in order (Task 9 review M2).
-    held: HashMap<[u8; 16], VecDeque<(u64, Vec<u8>)>>,
+    /// The `update` and `awareness` frames of the room of each document that came before its `state_reply` went out
+    /// whole (the open runs, or the reply goes as chunks): they go after the reply, in order (Task 9 review M2). An
+    /// `update` has its document sequence; an `awareness` frame has none and is always kept.
+    held: HashMap<[u8; 16], HeldFrames>,
+    /// The awareness rate of each open document (spec 12.5).
+    awareness: HashMap<[u8; 16], AwarenessWindow>,
 }
 
-/// The end of an open: the document, and the `seq` and payload of its `state_reply`, or the refusal.
+/// The frames of the room of one document that wait for its `state_reply`: the document sequence of an `update` (none
+/// for an `awareness` frame), and the frame.
+type HeldFrames = VecDeque<(Option<u64>, Vec<u8>)>;
+
+/// The awareness frames of one connection for one document in the second that started at `start` (the hub's clock).
+#[derive(Debug)]
+struct AwarenessWindow {
+    start: Duration,
+    /// The frames that went to the room in this second.
+    count: u32,
+    /// The newest frame over `yjs.awarenessPerSecond` in this second: it goes to the room at the end of the second.
+    newest: Option<Bytes>,
+}
+
+/// The length of the window of the awareness rate (`yjs.awarenessPerSecond`).
+const AWARENESS_SECOND: Duration = Duration::from_secs(1);
+
+/// The end of an open: the document, and its `state_reply` with the awareness snapshot, or the refusal.
 pub(crate) struct OpenDone {
     document: [u8; 16],
     id: DocumentId,
-    result: Result<(u64, Vec<u8>), OpenRefusal>,
+    result: Result<Joined, OpenRefusal>,
 }
 
 /// The end of an update: its document and counter, and the answer of the room.
@@ -134,6 +158,7 @@ impl ConnYjs {
             updates: FuturesUnordered::new(),
             behind: HashMap::new(),
             held: HashMap::new(),
+            awareness: HashMap::new(),
         }
     }
 
@@ -145,13 +170,15 @@ impl ConnYjs {
         self.behind.get_mut(&document)
     }
 
-    /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls or a sender waits too long for its
-    /// `chunk_ack`; `None` with no transfer. A part of a millisecond rounds up: a wake before the due time finds nothing due
+    /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls, a sender waits too long for its
+    /// `chunk_ack`, or an awareness frame that waits ends its second; `None` with none of them. A part of a millisecond rounds up: a wake before the due time finds nothing due
     /// and would wake again at once.
     pub(crate) fn due_ms(&self, idle: Duration) -> Option<i64> {
         let inbound = self.inbound.values().map(|inbound| due_at(inbound.reassembly.last_chunk_at(), idle));
         let outbound = self.outbound.values().map(|outbound| due_at(outbound.last, idle));
-        inbound.chain(outbound).min().map(|at| {
+        let awareness =
+            self.awareness.values().filter(|window| window.newest.is_some()).map(|window| due_at(window.start, AWARENESS_SECOND));
+        inbound.chain(outbound).chain(awareness).min().map(|at| {
             let part = u128::from(at.subsec_nanos() % 1_000_000 != 0);
             i64::try_from(at.as_millis().saturating_add(part)).unwrap_or(i64::MAX)
         })
@@ -165,6 +192,7 @@ impl ConnYjs {
         self.updates.clear();
         self.behind.clear();
         self.held.clear();
+        self.awareness.clear();
         self.open.clear();
         self.inbound.clear();
         self.outbound.clear();
@@ -174,6 +202,7 @@ impl ConnYjs {
     /// Forgets the document `document`: its transfers and its place in `open`.
     fn forget(&mut self, document: [u8; 16]) -> Option<DocumentId> {
         self.held.remove(&document);
+        self.awareness.remove(&document);
         self.inbound.remove(&document);
         self.outbound.remove(&document);
         self.open.remove(&document)
@@ -196,7 +225,7 @@ impl ConnYjs {
         }
     }
 
-    /// Queues the held `update` frames of `document`: its `state_reply` went out whole.
+    /// Queues the held `update` and `awareness` frames of `document`: its `state_reply` went out whole.
     fn release_held(&mut self, document: [u8; 16]) {
         if let Some(held) = self.held.remove(&document) {
             self.pending.extend(held.into_iter().map(|(_, frame)| frame));
@@ -231,7 +260,9 @@ impl Connection {
         // `RATE_BURST`.
         let bound = usize::try_from(self.hub.limits.rate_burst).unwrap_or(usize::MAX).max(1);
         if let Some(waiting) = self.yjs.line_of(frame.document) {
-            if waiting.len() >= bound {
+            if waiting.len() >= bound && frame.kind == FrameKind::Awareness {
+                // Over the bound an awareness frame is dropped with no error, as over the rate (spec 12.5; Task 9 N2).
+            } else if waiting.len() >= bound {
                 tracing::debug!(code = "rate_limited", "refused");
                 let message = "the frames that wait for the state reply or an update of this document are at their bound; send fewer";
                 self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "rate_limited", message));
@@ -261,8 +292,62 @@ impl Connection {
             FrameKind::Update => self.yjs_update(frame.document, frame.seq, frame.payload.to_vec(), false).await,
             FrameKind::Chunk => self.yjs_chunk(&frame, now).await,
             FrameKind::ChunkAck => self.yjs_chunk_ack(&frame, now),
-            // Task 11 relays awareness.
-            FrameKind::Awareness => Vec::new(),
+            FrameKind::Awareness => self.yjs_awareness(frame, now).await,
+        }
+    }
+
+    /// An `awareness` frame of an open document (spec 12.5): its size (`yjs.awarenessBytes`), the actor check of the
+    /// connection (ruling 42), then the rate. At most `yjs.awarenessPerSecond` frames of the document go to the room in
+    /// each second; of the frames over it the newest waits for the end of the second, and the others are dropped with no
+    /// error.
+    async fn yjs_awareness(&mut self, frame: YjsFrame, now: Duration) -> Vec<ServerMessage> {
+        let document = frame.document;
+        let limits = self.hub.rooms().limits();
+        let per_second = limits.awareness_per_second;
+        if frame.payload.len() > limits.awareness_bytes {
+            tracing::debug!(code = "invalid_message", "refused");
+            let message = "the awareness update is larger than yjs.awarenessBytes";
+            self.yjs.pending.push(coded(FrameKind::Error, document, 0, "invalid_message", message));
+            return Vec::new();
+        }
+        if let Some(refusal) = self.yjs_actor_refusal(document).await {
+            return refusal;
+        }
+        self.roll_awareness(document, now);
+        let window = self.yjs.awareness.entry(document).or_insert(AwarenessWindow { start: now, count: 0, newest: None });
+        if window.count < per_second {
+            window.count = window.count.saturating_add(1);
+            self.relay_awareness(document, &frame.payload);
+        } else {
+            window.newest = Some(frame.payload);
+        }
+        Vec::new()
+    }
+
+    /// The end of the awareness second of `document` at `now`: the newest frame that waited goes to the room and starts
+    /// the next second; with none the window goes.
+    fn roll_awareness(&mut self, document: [u8; 16], now: Duration) {
+        let Some(window) = self.yjs.awareness.get_mut(&document) else { return };
+        if now < due_at(window.start, AWARENESS_SECOND) {
+            return;
+        }
+        let Some(newest) = window.newest.take() else {
+            self.yjs.awareness.remove(&document);
+            return;
+        };
+        window.start = now;
+        window.count = 1;
+        self.relay_awareness(document, &newest);
+    }
+
+    /// Gives an awareness update of this connection to the room of `document`, which sends it to the other connections.
+    /// An update that does not decode gets `error` `invalid_message`.
+    fn relay_awareness(&mut self, document: [u8; 16], update: &[u8]) {
+        let Some(room) = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().room(id)) else { return };
+        if room.relay_awareness(self.id, update).is_err() {
+            tracing::debug!(code = "invalid_message", "refused");
+            let message = "the awareness frame does not hold an awareness update";
+            self.yjs.pending.push(coded(FrameKind::Error, document, 0, "invalid_message", message));
         }
     }
 
@@ -369,12 +454,17 @@ impl Connection {
     /// refusal. A refusal of a document that the connection had open removes it from the room.
     fn answer_open(&mut self, done: OpenDone) {
         match done.result {
-            Ok((seq, payload)) => {
+            Ok(Joined { seq, payload, awareness }) => {
                 self.yjs.open.insert(done.document, done.id);
                 self.yjs.outbound.remove(&done.document);
+                let held = self.yjs.held.entry(done.document).or_default();
                 // The updates that the room sent before the join are in the state of the reply.
-                if let Some(held) = self.yjs.held.get_mut(&done.document) {
-                    held.retain(|(update_seq, _)| *update_seq > seq);
+                held.retain(|(update_seq, _)| update_seq.is_none_or(|update_seq| update_seq > seq));
+                // The awareness snapshot goes after the reply and before the awareness frames that the room sent after
+                // the join (spec 12.5).
+                for part in awareness.into_iter().rev() {
+                    let frame = YjsFrame { kind: FrameKind::Awareness, document: done.document, seq: 0, payload: Bytes::from(part) };
+                    held.push_front((None, encode_frame(&frame)));
                 }
                 self.send_state_reply(done.document, seq, payload);
                 if !self.yjs.outbound.contains_key(&done.document) {
@@ -392,15 +482,16 @@ impl Connection {
     }
 
     /// A frame that a room sent to this connection. A `closed` (the room broke) also ends the document on this side. An
-    /// `update` of a document whose `state_reply` has not gone out whole waits for it (Task 9 review M2).
+    /// `update` or an `awareness` frame of a document whose `state_reply` has not gone out whole waits for it (Task 9
+    /// review M2; spec 12.5: the awareness of a new connection starts after its reply).
     pub(crate) fn yjs_room_frame(&mut self, frame: Vec<u8>) {
         if let Ok(decoded) = decode_frame(&frame) {
+            let before_reply = self.yjs.waiting.contains_key(&decoded.document) || self.yjs.outbound.contains_key(&decoded.document);
             if decoded.kind == FrameKind::Close {
                 self.yjs.forget(decoded.document);
-            } else if decoded.kind == FrameKind::Update
-                && (self.yjs.waiting.contains_key(&decoded.document) || self.yjs.outbound.contains_key(&decoded.document))
-            {
-                self.yjs.held.entry(decoded.document).or_default().push_back((decoded.seq, frame));
+            } else if before_reply && matches!(decoded.kind, FrameKind::Update | FrameKind::Awareness) {
+                let seq = (decoded.kind == FrameKind::Update).then_some(decoded.seq);
+                self.yjs.held.entry(decoded.document).or_default().push_back((seq, frame));
                 return;
             }
         }
@@ -524,10 +615,22 @@ impl Connection {
         Vec::new()
     }
 
-    /// The transfers whose time is up at `now`: a stalled inbound transfer is dropped with `transfer_order`; a connection
+    /// The work whose time is up at `now`: an awareness frame that waited for the end of its second goes to the room; a
+    /// stalled inbound transfer is dropped with `transfer_order`; a connection
     /// whose chunked `state_reply` waited `yjs.transferIdleMs` for a `chunk_ack` leaves the room with `closed`
     /// `slow_client` (the socket stays).
     pub(crate) fn yjs_due(&mut self, now: Duration) {
+        // The awareness frames that waited for the end of their second (spec 12.5).
+        let waited: Vec<[u8; 16]> = self
+            .yjs
+            .awareness
+            .iter()
+            .filter(|(_, window)| window.newest.is_some() && now >= due_at(window.start, AWARENESS_SECOND))
+            .map(|(document, _)| *document)
+            .collect();
+        for document in waited {
+            self.roll_awareness(document, now);
+        }
         let idle = self.hub.rooms().limits().transfer_idle;
         // The same time as `due_ms` (`due_at`), so that a wake at the due time always finds the transfer due.
         let stalled: Vec<[u8; 16]> = self

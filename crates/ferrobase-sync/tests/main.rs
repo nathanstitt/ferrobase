@@ -48,6 +48,7 @@ mod session_rules;
 mod sub_queries;
 mod time;
 mod write_keys;
+mod yjs_awareness;
 mod yjs_rooms;
 mod yjs_schema;
 mod yjs_wire;

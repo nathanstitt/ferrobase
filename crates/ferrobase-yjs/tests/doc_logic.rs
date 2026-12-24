@@ -1371,6 +1371,37 @@ fn a_connection_has_at_most_8_ids() {
     assert_eq!(awareness.leave(1).map(|leave| entries_of(&leave).len()), Some(8));
 }
 
+/// The snapshot in parts (plan 2d-3 Task 11): each part is at most the size given, the parts hold each live state once,
+/// and no state that left. After a leave the room holds only the entries of the other connections (K10).
+#[test]
+fn a_snapshot_goes_in_parts() {
+    let mut awareness = Awareness::new();
+    let state = "s".repeat(100);
+    for id in 1..=10u64 {
+        ok(awareness.apply_from(id, &awareness_update(&[(id, 1, &state)])));
+    }
+    ok(awareness.apply_from(11, &awareness_update(&[(11, 1, "gone")])));
+    assert_eq!(awareness.len(), 11);
+    assert!(awareness.leave(11).is_some());
+    assert_eq!(awareness.len(), 10, "the entry of a connection that left is not kept");
+    let parts = awareness.snapshot_parts(350);
+    assert!(parts.len() >= 4, "10 states of 100 bytes do not fit in fewer parts of 350 bytes: {}", parts.len());
+    let mut all = BTreeMap::new();
+    for part in &parts {
+        assert!(part.len() <= 350, "a part of {} bytes", part.len());
+        for (id, held) in entries_of(part) {
+            assert!(all.insert(id, held).is_none(), "the state of {id} is in two parts");
+        }
+    }
+    let expected: BTreeMap<u64, (u64, String)> = (1..=10).map(|id| (id, entry(1, &state))).collect();
+    assert_eq!(all, expected);
+    // The twin: a size that holds all gives one part, the same as the snapshot.
+    let whole = awareness.snapshot_parts(1 << 20);
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole.first().map(|part| entries_of(part)), awareness.snapshot().map(|s| entries_of(&s)));
+    assert!(Awareness::new().snapshot_parts(350).is_empty());
+}
+
 /// M1: the fields of `UpdateScan` are public, so a caller can build a range whose end is past `u64::MAX`; the check
 /// does not overflow, and the range is past the state.
 #[test]
