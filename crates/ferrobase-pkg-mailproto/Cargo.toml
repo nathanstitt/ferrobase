@@ -118,6 +118,9 @@ rustls-pki-types.workspace = true
 rcgen.workspace = true
 # The certificate of that leaf for `MailTls` (`parse_chain_and_key`, `CertResolver`).
 ferrobase-tls = { path = "../ferrobase-tls" }
+# The paused clock of the test of the auth deadline (tests/auth_results.rs): a lookup that does not end meets the
+# deadline with no real wait.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "integration"

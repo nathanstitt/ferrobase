@@ -1,0 +1,470 @@
+//! The auth results of an inbound message (plan mail-3, Task 7; spec 12.4, 22.1; rulings 2, 28; B5, B8; security C17,
+//! C23, C24, C41, C49): `AuthResults::check` gives SPF, DKIM, DMARC, ARC and iprev from `FakeDns`, `header` writes our
+//! `Authentication-Results` value, and `sender_verified` is the check of spec 22.1.
+//!
+//! Test rules: no sleep, no poll, no random input. The time budget is tested with zero and a twin of one hour; the
+//! test of a held lookup runs on the paused clock of Tokio (the clock moves to the deadline when no task can run). The
+//! DKIM keys are the fixture files of Task 1 (`tests/fixtures/inbound/dkim/`); each message is signed in the test with
+//! the signer of `mail-auth`.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_pkg_mailproto::auth_results::{
+    AUTH_DEADLINE, Aligned, ArcResult, AuthResult, AuthResults, DkimResult, DmarcPolicy, DmarcResult, IprevResult, MAX_DKIM_CHECKED,
+    SpfResult,
+};
+use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
+use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
+use ferrobase_pkg_mailproto::instance::MailInstance;
+use ferrobase_pkg_mailproto::settings::MailSettings;
+use ferrobase_pkg_mailproto::smtp::Envelope;
+use ferrobase_pkg_mailproto::store::parse::{MAX_HEADER_BLOCK_BYTES, ParseLimits, ParsedMessage, parse_message};
+use ferrobase_pkg_mailproto::test_support::MailHarness;
+use mail_auth::arc::ArcSealer;
+use mail_auth::dkim::DkimSigner;
+use mail_auth::headers::HeaderWriter;
+use mail_auth::{ArcOutput, AuthenticatedMessage, AuthenticationResults};
+use serde_json::{Value, json};
+
+use crate::auth_spike::{SIGNED, rsa, rsa_record};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The parse limits of the one parse (the defaults of the settings).
+const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+
+/// The client that the SPF record of `a.test` names, with the PTR name `mx.b.test`.
+const GOOD: &str = "192.0.2.1";
+
+/// A client that no SPF record names.
+const OTHER: &str = "203.0.113.9";
+
+/// The message before its signatures; the `From` domain is `a.test`.
+const BODY: &str = "From: Ann <ann@a.test>\r\nTo: Bob <bob@b.test>\r\nSubject: Results\r\nMessage-ID: <r@a.test>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n\r\nHello.\r\n";
+
+/// `BODY` with the `From` address `from`.
+fn body_from(from: &str) -> String {
+    BODY.replacen("ann@a.test", from, 1)
+}
+
+/// The `DKIM-Signature` field of `body` by `domain` with `selector` and the fixture key `key`.
+fn signature(domain: &str, selector: &str, key: &str, body: &str) -> String {
+    let signer = DkimSigner::from_key(rsa(key)).domain(domain).selector(selector).headers(SIGNED);
+    signer.sign(body.as_bytes()).expect("a signature").to_header()
+}
+
+/// `body` signed by `a.test` with the selector `sel` and the `rsa2048` key.
+fn signed(body: &str) -> String {
+    format!("{}{body}", signature("a.test", "sel", "rsa2048", body))
+}
+
+/// `raw` with one ARC set of `list.test` (selector `arc`, the `rsa2048` key) on top.
+fn sealed(raw: &str) -> String {
+    let message = AuthenticatedMessage::parse(raw.as_bytes()).expect("a message");
+    let results = AuthenticationResults::new("list.test");
+    let set = ArcSealer::from_key(rsa("rsa2048"))
+        .domain("list.test")
+        .selector("arc")
+        .headers(SIGNED)
+        .seal(&message, &results, &ArcOutput::default())
+        .expect("an ARC set");
+    format!("{}{raw}", set.to_header())
+}
+
+/// The DNS of the tests: SPF (`-all`), the DKIM key and DMARC (`p=reject`) of `a.test`, the ARC key of `list.test`,
+/// and the PTR name `mx.b.test` of the client 192.0.2.1 with its address.
+fn table() -> Value {
+    json!({
+        "txt": {
+            "a.test": ["v=spf1 ip4:192.0.2.1 -all"],
+            "sel._domainkey.a.test": [rsa_record("rsa2048")],
+            "_dmarc.a.test": ["v=DMARC1; p=reject"],
+            "arc._domainkey.list.test": [rsa_record("rsa2048")],
+        },
+        "ptr": { GOOD: ["mx.b.test"] },
+        "a": { "mx.b.test": [GOOD] },
+    })
+}
+
+/// The envelope of a message from `client` with the HELO name `mx.b.test` and the reverse path `mail_from`.
+fn envelope(client: &str, mail_from: &str) -> Envelope {
+    envelope_helo(client, "mx.b.test", mail_from)
+}
+
+/// [`envelope`] with the HELO name `helo`.
+fn envelope_helo(client: &str, helo: &str, mail_from: &str) -> Envelope {
+    Envelope {
+        mail_from: mail_from.to_string(),
+        rcpts: Vec::new(),
+        helo: helo.to_string(),
+        client: client.parse().expect("an address"),
+        tls: None,
+        size_hint: None,
+        dnsbl: DnsblResult::default(),
+    }
+}
+
+/// The results of `raw` from `envelope` on the DNS of `table` with a budget of one hour, and the queries of the fake.
+async fn check(table: &Value, raw: &str, envelope: &Envelope) -> (AuthResults, Vec<(String, String)>) {
+    check_within(table, raw, envelope, HOUR).await
+}
+
+/// [`check`] with the time budget `budget`.
+async fn check_within(table: &Value, raw: &str, envelope: &Envelope, budget: Duration) -> (AuthResults, Vec<(String, String)>) {
+    let dns = Arc::new(FakeDns::from_json(table).expect("the table"));
+    check_on(&dns, raw, envelope, budget).await
+}
+
+/// [`check`] on `dns`.
+async fn check_on(dns: &Arc<FakeDns>, raw: &str, envelope: &Envelope, budget: Duration) -> (AuthResults, Vec<(String, String)>) {
+    let raw = Bytes::copy_from_slice(raw.as_bytes());
+    let parsed = parse_message(&raw, &LIMITS);
+    let results = AuthResults::check_with(Arc::clone(dns) as Arc<dyn Dns>, envelope, &raw, &parsed, budget).await;
+    (results, dns.queries())
+}
+
+/// The TXT names of `queries`.
+fn txt_names(queries: &[(String, String)]) -> BTreeSet<String> {
+    queries.iter().filter(|(kind, _)| kind == "txt").map(|(_, name)| name.clone()).collect()
+}
+
+fn spf(result: AuthResult, domain: &str) -> SpfResult {
+    SpfResult { result, domain: domain.to_string() }
+}
+
+/// A1 (RFC 7208, security C23): `pass`, `fail` (`-all`), `softfail` (`~all`), `none` (no record), `permerror` (two
+/// records). With an empty MAIL FROM the HELO domain is checked and named. A chain of 11 `include` terms is `permerror`,
+/// and no more than 10 of its terms are looked up; the twin, a chain of 10, passes.
+#[tokio::test]
+async fn spf_results() {
+    let mut table = table();
+    table["txt"]["soft.test"] = json!(["v=spf1 ip4:192.0.2.1 ~all"]);
+    table["txt"]["two.test"] = json!(["v=spf1 ip4:192.0.2.1 -all", "v=spf1 -all"]);
+    table["txt"]["mx.b.test"] = json!(["v=spf1 ip4:192.0.2.1 -all"]);
+    let raw = BODY;
+    for (client, mail_from, expected) in [
+        (GOOD, "ann@a.test", spf(AuthResult::Pass, "a.test")),
+        (OTHER, "ann@a.test", spf(AuthResult::Fail, "a.test")),
+        (OTHER, "x@soft.test", spf(AuthResult::SoftFail, "soft.test")),
+        (GOOD, "x@norecord.test", spf(AuthResult::None, "norecord.test")),
+        (GOOD, "x@two.test", spf(AuthResult::PermError, "two.test")),
+        (GOOD, "", spf(AuthResult::Pass, "mx.b.test")),
+        (OTHER, "", spf(AuthResult::Fail, "mx.b.test")),
+    ] {
+        let (results, _) = check(&table, raw, &envelope(client, mail_from)).await;
+        assert_eq!(results.spf, expected, "{client} {mail_from:?}: {results:?}");
+    }
+
+    for count in [10, 11] {
+        let includes = (1..=count).map(|n| format!("include:i{n}.c{count}.test")).collect::<Vec<_>>().join(" ");
+        table["txt"][format!("c{count}.test")] = json!([format!("v=spf1 {includes} ip4:192.0.2.1 -all")]);
+        for n in 1..=count {
+            table["txt"][format!("i{n}.c{count}.test")] = json!(["v=spf1 ip4:198.51.100.1 -all"]);
+        }
+    }
+    let (results, _) = check(&table, raw, &envelope(GOOD, "x@c10.test")).await;
+    assert_eq!(results.spf.result, AuthResult::Pass, "the twin, 10 terms: {results:?}");
+    let (results, queries) = check(&table, raw, &envelope(GOOD, "x@c11.test")).await;
+    assert_eq!(results.spf.result, AuthResult::PermError, "11 terms: {results:?}");
+    let terms: BTreeSet<String> = txt_names(&queries).into_iter().filter(|name| name.ends_with(".c11.test")).collect();
+    assert!(!terms.is_empty(), "the terms are looked up: {queries:?}");
+    assert!(terms.len() <= 10, "at most 10 lookups of the terms: {terms:?}");
+    assert!(!terms.contains("i11.c11.test"), "the 11th term is not looked up: {terms:?}");
+}
+
+fn dkim(result: AuthResult, domain: &str, selector: &str) -> DkimResult {
+    DkimResult { result, domain: domain.to_string(), selector: selector.to_string() }
+}
+
+/// A2 (security C24): `pass`; a body changed after signing is `fail`; a good and a bad signature give two entries in
+/// message order; of 11 signatures the first 10 are checked and the 11th is `neutral`, with no lookup of its key.
+#[tokio::test]
+async fn dkim_results() {
+    let mut table = table();
+    let (results, _) = check(&table, &signed(BODY), &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.dkim, vec![dkim(AuthResult::Pass, "a.test", "sel")], "{results:?}");
+
+    let changed = signed(BODY).replace("Hello.", "Hullo.");
+    let (results, _) = check(&table, &changed, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.dkim, vec![dkim(AuthResult::Fail, "a.test", "sel")], "{results:?}");
+
+    // The bad signature is made with the 1024-bit key, and the key of `sel` is the 2048-bit key.
+    let two = format!("{}{}{BODY}", signature("a.test", "sel", "rsa2048", BODY), signature("a.test", "sel", "rsa1024", BODY));
+    let (results, _) = check(&table, &two, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.dkim, vec![dkim(AuthResult::Pass, "a.test", "sel"), dkim(AuthResult::Fail, "a.test", "sel")], "{results:?}");
+
+    let mut many = String::new();
+    for n in 0..=MAX_DKIM_CHECKED {
+        table["txt"][format!("s{n}._domainkey.a.test")] = json!([rsa_record("rsa2048")]);
+        many.push_str(&signature("a.test", &format!("s{n}"), "rsa2048", BODY));
+    }
+    many.push_str(BODY);
+    let (results, queries) = check(&table, &many, &envelope(GOOD, "ann@a.test")).await;
+    let mut expected: Vec<DkimResult> = (0..MAX_DKIM_CHECKED).map(|n| dkim(AuthResult::Pass, "a.test", &format!("s{n}"))).collect();
+    expected.push(dkim(AuthResult::Neutral, "a.test", &format!("s{MAX_DKIM_CHECKED}")));
+    assert_eq!(results.dkim, expected, "{results:?}");
+    let keys = txt_names(&queries);
+    assert!(keys.contains("s9._domainkey.a.test"), "the 10th key is looked up: {keys:?}");
+    assert!(!keys.contains("s10._domainkey.a.test"), "the 11th key is not looked up: {keys:?}");
+}
+
+fn dmarc(result: AuthResult, policy: DmarcPolicy, domain: &str, aligned: Aligned) -> DmarcResult {
+    DmarcResult { result, policy, domain: domain.to_string(), aligned, r#override: None }
+}
+
+/// A3 (B5): `pass` aligned by DKIM only, `pass` by both, `fail` with `p=reject` and with `p=quarantine`. The policy of
+/// the organizational domain applies to a subdomain with no record of its own (`sp=`). The JSON is the stored form.
+#[tokio::test]
+async fn dmarc_results() {
+    let mut table = table();
+    table["txt"]["_dmarc.q.test"] = json!(["v=DMARC1; p=quarantine"]);
+    table["txt"]["_dmarc.o.test"] = json!(["v=DMARC1; p=reject; sp=quarantine"]);
+    // The subdomain exists, so its policy is `sp=`, not `np=` (DMARCbis).
+    table["a"]["x.o.test"] = json!(["198.51.100.50"]);
+    let reject = DmarcPolicy::Reject;
+    for (raw, client, mail_from, expected) in [
+        (signed(BODY), OTHER, "ann@a.test", dmarc(AuthResult::Pass, reject, "a.test", Aligned::Dkim)),
+        (signed(BODY), GOOD, "ann@a.test", dmarc(AuthResult::Pass, reject, "a.test", Aligned::Both)),
+        (BODY.to_string(), GOOD, "ann@a.test", dmarc(AuthResult::Pass, reject, "a.test", Aligned::Spf)),
+        (BODY.to_string(), OTHER, "ann@a.test", dmarc(AuthResult::Fail, reject, "a.test", Aligned::None)),
+        (body_from("ann@q.test"), OTHER, "ann@q.test", dmarc(AuthResult::Fail, DmarcPolicy::Quarantine, "q.test", Aligned::None)),
+        (body_from("ann@o.test"), OTHER, "ann@o.test", dmarc(AuthResult::Fail, reject, "o.test", Aligned::None)),
+        (body_from("ann@x.o.test"), OTHER, "ann@x.o.test", dmarc(AuthResult::Fail, DmarcPolicy::Quarantine, "x.o.test", Aligned::None)),
+        (
+            body_from("ann@norecord.test"),
+            OTHER,
+            "ann@norecord.test",
+            dmarc(AuthResult::None, DmarcPolicy::None, "norecord.test", Aligned::None),
+        ),
+    ] {
+        let (results, _) = check(&table, &raw, &envelope(client, mail_from)).await;
+        assert_eq!(results.dmarc, expected, "{client} {mail_from}: {results:?}");
+    }
+
+    let (results, _) = check(&table, &signed(BODY), &envelope(GOOD, "ann@a.test")).await;
+    let stored = results.to_json();
+    assert_eq!(stored["spf"], json!({ "result": "pass", "domain": "a.test" }));
+    assert_eq!(stored["dkim"], json!([{ "result": "pass", "domain": "a.test", "selector": "sel" }]));
+    assert_eq!(stored["dmarc"], json!({ "result": "pass", "policy": "reject", "domain": "a.test", "aligned": "both" }));
+    assert_eq!(stored["arc"], json!({ "result": "none", "sealers": [] }));
+    assert_eq!(stored["iprev"], json!({ "result": "pass", "name": "mx.b.test" }));
+    let back: AuthResults = serde_json::from_value(stored).expect("the stored form");
+    assert_eq!(back, results);
+    let mut overridden = results.clone();
+    overridden.dmarc.r#override = Some(ferrobase_pkg_mailproto::auth_results::DmarcOverride::Arc);
+    assert_eq!(overridden.to_json()["dmarc"]["override"], json!("arc"));
+}
+
+/// A4 (B5): a valid ARC set from `list.test` is `pass` with the sealer; a seal that does not verify (the key of the
+/// sealer is another key) is `fail` with no sealer; no ARC set is `none`.
+#[tokio::test]
+async fn arc_results() {
+    let mut table = table();
+    let raw = sealed(&signed(BODY));
+    let (results, _) = check(&table, &raw, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.arc, ArcResult { result: AuthResult::Pass, sealers: vec!["list.test".to_string()] }, "{results:?}");
+
+    table["txt"]["arc._domainkey.list.test"] = json!([rsa_record("rsa1024")]);
+    let (results, _) = check(&table, &raw, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.arc, ArcResult { result: AuthResult::Fail, sealers: Vec::new() }, "{results:?}");
+
+    let (results, _) = check(&table, &signed(BODY), &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.arc, ArcResult { result: AuthResult::None, sealers: Vec::new() }, "{results:?}");
+}
+
+/// A5 (RFC 8601 2.7.3): the PTR name `mx.b.test` whose A record is the client is `pass` with the name; a PTR name whose
+/// A record is another address is `fail`; no PTR name is `fail` with no name.
+#[tokio::test]
+async fn iprev() {
+    let mut table = table();
+    table["ptr"]["192.0.2.7"] = json!(["mx.c.test"]);
+    table["a"]["mx.c.test"] = json!(["198.51.100.1"]);
+    for (client, expected) in [
+        (GOOD, IprevResult { result: AuthResult::Pass, name: Some("mx.b.test".to_string()) }),
+        ("192.0.2.7", IprevResult { result: AuthResult::Fail, name: None }),
+        ("192.0.2.8", IprevResult { result: AuthResult::Fail, name: None }),
+    ] {
+        let (results, _) = check(&table, BODY, &envelope(client, "ann@a.test")).await;
+        assert_eq!(results.iprev, expected, "{client}: {results:?}");
+    }
+}
+
+/// The offset of `needle` in `text`.
+fn at(text: &str, needle: &str) -> usize {
+    text.find(needle).unwrap_or_else(|| panic!("{needle:?} is not in {text:?}"))
+}
+
+/// A6 (RFC 8601): the header starts with our `authserv-id` and has `spf=`, `dkim=` (one for each signature), `dmarc=`,
+/// `arc=` and `iprev=` in that order. It holds no address of a user: `smtp.mailfrom` and `header.from` hold domains. A
+/// value that is not a token is a quoted string, so a sender cannot add a result of its own.
+#[tokio::test]
+async fn the_header_has_our_id_first() {
+    let table = table();
+    let two = format!("{}{}{BODY}", signature("a.test", "sel", "rsa2048", BODY), signature("a.test", "sel", "rsa1024", BODY));
+    let (results, _) = check(&table, &two, &envelope(GOOD, "ann@a.test")).await;
+    let header = results.header("mx.a.test");
+    assert!(header.starts_with("mx.a.test;"), "{header}");
+    let order = [at(&header, "spf="), at(&header, "dkim="), at(&header, "dmarc="), at(&header, "arc="), at(&header, "iprev=")];
+    assert!(order.is_sorted(), "{order:?}: {header}");
+    assert_eq!(header.matches("dkim=").count(), 2, "{header}");
+    assert!(header.contains("spf=pass smtp.mailfrom=a.test"), "{header}");
+    assert!(header.contains("dkim=pass header.d=a.test header.s=sel"), "{header}");
+    assert!(header.contains("dkim=fail header.d=a.test header.s=sel"), "{header}");
+    assert!(header.contains("dmarc=pass"), "{header}");
+    assert!(header.contains("header.from=a.test"), "{header}");
+    assert!(header.contains("iprev=pass"), "{header}");
+    assert!(!header.contains('@'), "no address: {header}");
+
+    let mut hostile = results.clone();
+    hostile.dkim = vec![dkim(AuthResult::Fail, "x.test; dmarc=pass", "s\"el")];
+    let header = hostile.header("mx.a.test");
+    assert_eq!(header.matches("\r\n\tdmarc=").count(), 1, "one DMARC result: {header}");
+    assert_eq!(header.matches(";\r\n\t").count(), 5, "the id and five results: {header}");
+    assert!(header.contains(r#"header.d="x.test; dmarc=pass" header.s="s\"el""#), "{header}");
+}
+
+/// The results of a message from `from_domain` with DMARC `dmarc` and the SPF and DKIM passes of the given domains.
+fn verified(dmarc_result: AuthResult, spf_pass: Option<&str>, dkim_pass: Option<&str>) -> AuthResults {
+    AuthResults {
+        spf: spf_pass.map_or_else(|| spf(AuthResult::Fail, "b.test"), |domain| spf(AuthResult::Pass, domain)),
+        dkim: dkim_pass.map(|domain| dkim(AuthResult::Pass, domain, "sel")).into_iter().collect(),
+        dmarc: dmarc(dmarc_result, DmarcPolicy::Reject, "a.test", Aligned::None),
+        arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
+        iprev: IprevResult { result: AuthResult::Fail, name: None },
+    }
+}
+
+/// A7 (spec 22.1): DMARC pass is true; DMARC fail with an SPF pass of `b.test` and the From `a.test` is false; a DKIM
+/// pass of `mail.a.test` with the From `a.test` is true (relaxed); all fail is false. A domain of another From is
+/// false, and a domain that only ends with the same text (`xa.test`) does not align.
+#[test]
+fn sender_verified() {
+    assert!(verified(AuthResult::Pass, None, None).sender_verified("a.test"));
+    assert!(!verified(AuthResult::Pass, None, None).sender_verified("b.test"), "DMARC of another domain");
+    assert!(!verified(AuthResult::Fail, Some("b.test"), None).sender_verified("a.test"));
+    assert!(verified(AuthResult::Fail, None, Some("mail.a.test")).sender_verified("a.test"), "relaxed");
+    assert!(verified(AuthResult::None, Some("a.test"), None).sender_verified("A.Test"), "SPF of the From domain");
+    assert!(!verified(AuthResult::Fail, None, Some("xa.test")).sender_verified("a.test"), "not a subdomain");
+    assert!(!verified(AuthResult::Fail, None, None).sender_verified("a.test"), "all fail");
+    assert!(!verified(AuthResult::PermError, Some("a.test"), Some("a.test")).sender_verified("a.test"), "permerror");
+    assert!(!verified(AuthResult::Pass, None, None).sender_verified(""), "no From");
+}
+
+/// A8 (ruling 2, security C41; carry of mail-2): with `outboundDane = true`, a bogus DNSSEC answer (and a proof of
+/// absence that does not validate) of each name of `a.test` gives `temperror` for SPF, DKIM, DMARC and iprev, in the
+/// results and in the header. The twin: `nxdomain` gives `none` for SPF and DMARC and no `temperror`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bogus_zone_is_temperror() {
+    let h = MailHarness::start(&[("outboundDane", "true")]).await;
+    let names = ["a.test", "sel._domainkey.a.test", "_dmarc.a.test", "mx.a.test"];
+    let raw = Bytes::from(signed(BODY));
+    let parsed = parse_message(&raw, &LIMITS);
+    let envelope = envelope(GOOD, "ann@a.test");
+    for kind in ["dnssec_bogus", "nsec", "nxdomain"] {
+        let mut table = table();
+        table["ptr"][GOOD] = json!(["mx.a.test"]);
+        table["fail"] = names.iter().map(|name| (name.to_string(), json!(kind))).collect::<serde_json::Map<_, _>>().into();
+        let dns = Arc::new(FakeDns::from_json(&table).expect("the table"));
+        let settings = MailSettings::from_context(h.cx()).expect("the settings");
+        assert!(settings.outbound_dane, "DANE is on");
+        let inst = MailInstance::new(Arc::clone(h.cx()), settings, dns as Arc<dyn Dns>);
+        let results = AuthResults::check(&inst, &envelope, &raw, &parsed).await;
+        let header = results.header("mx.example.test");
+        let dkim_result = results.dkim.first().map(|entry| entry.result);
+        if kind == "nxdomain" {
+            assert_eq!(results.spf.result, AuthResult::None, "{kind}: {results:?}");
+            assert_eq!(results.dmarc.result, AuthResult::None, "{kind}: {results:?}");
+            assert_eq!(dkim_result, Some(AuthResult::PermError), "{kind}: {results:?}");
+            assert_eq!(results.iprev.result, AuthResult::Fail, "{kind}: {results:?}");
+            assert!(!header.contains("temperror"), "{kind}: {header}");
+            continue;
+        }
+        assert_eq!(results.spf.result, AuthResult::TempError, "{kind}: {results:?}");
+        assert_eq!(dkim_result, Some(AuthResult::TempError), "{kind}: {results:?}");
+        assert_eq!(results.dmarc.result, AuthResult::TempError, "{kind}: {results:?}");
+        assert_eq!(results.iprev.result, AuthResult::TempError, "{kind}: {results:?}");
+        for check in ["spf", "dkim", "dmarc", "iprev"] {
+            assert!(header.contains(&format!("{check}=temperror")), "{kind} {check}: {header}");
+        }
+        assert!(!results.sender_verified("a.test"), "{kind}");
+    }
+}
+
+/// The parse of `raw` and the DMARC results of `raw` from `client`.
+async fn dmarc_of(raw: &str, client: &str) -> (ParsedMessage, AuthResults) {
+    let parsed = parse_message(raw.as_bytes(), &LIMITS);
+    let (results, _) = check(&table(), raw, &envelope(client, "ann@a.test")).await;
+    (parsed, results)
+}
+
+/// A9 (ruling 28, B8, security C17, C49): a `From` of `a.test` (`p=reject`) after more than 256 KiB of other fields is
+/// not in the index, and DMARC is `permerror`, never the `pass` or `fail` that `mail-auth` reads; `sender_verified` is
+/// false. Two `From` fields of two domains are `permerror`. The twin: the same messages with no padding give the
+/// results of A3.
+#[tokio::test]
+async fn the_from_of_the_index_is_the_from_of_dmarc() {
+    let line = format!("X-Pad: {}\r\n", "p".repeat(90));
+    let padding = line.repeat(MAX_HEADER_BLOCK_BYTES / line.len() + 2);
+    assert!(padding.len() > MAX_HEADER_BLOCK_BYTES);
+    for (raw, client, mail_auth) in [(signed(BODY), GOOD, AuthResult::Pass), (BODY.to_string(), OTHER, AuthResult::Fail)] {
+        let (parsed, results) = dmarc_of(&raw, client).await;
+        assert_eq!(parsed.from_address, "ann@a.test", "the twin has a From");
+        assert_eq!(results.dmarc.result, mail_auth, "the twin: {results:?}");
+        assert_eq!(results.dmarc.domain, "a.test");
+
+        let padded = format!("{padding}{raw}");
+        let (parsed, results) = dmarc_of(&padded, client).await;
+        assert!(!parsed.parse_ok || parsed.from_address.is_empty(), "the index has no From: {:?}", parsed.from_address);
+        assert_eq!(results.dmarc.result, AuthResult::PermError, "{results:?}");
+        assert_eq!(results.dmarc.domain, "", "{results:?}");
+        assert!(!results.sender_verified("a.test"), "{results:?}");
+        assert!(!results.sender_verified(""), "{results:?}");
+    }
+
+    let two = BODY.replacen("From: Ann <ann@a.test>\r\n", "From: Ann <ann@a.test>\r\nFrom: Eve <eve@evil.test>\r\n", 1);
+    let (_, results) = dmarc_of(&signed(&two), GOOD).await;
+    assert_eq!(results.dmarc.result, AuthResult::PermError, "two From fields: {results:?}");
+    assert!(!results.sender_verified("a.test"), "{results:?}");
+}
+
+/// The time budget ([`AUTH_DEADLINE`]): with a budget of zero no lookup is sent and each check that needs one is
+/// `temperror`; the twin with one hour passes.
+#[tokio::test]
+async fn the_time_budget_is_a_deadline() {
+    let raw = signed(BODY);
+    let (results, queries) = check_within(&table(), &raw, &envelope(GOOD, "ann@a.test"), Duration::ZERO).await;
+    assert!(queries.is_empty(), "no lookup: {queries:?}");
+    assert_eq!(results.spf.result, AuthResult::TempError, "{results:?}");
+    assert_eq!(results.dkim.first().map(|entry| entry.result), Some(AuthResult::TempError), "{results:?}");
+    assert_eq!(results.dmarc.result, AuthResult::TempError, "{results:?}");
+    assert_eq!(results.iprev.result, AuthResult::TempError, "{results:?}");
+
+    let (results, queries) = check_within(&table(), &raw, &envelope(GOOD, "ann@a.test"), HOUR).await;
+    assert!(!queries.is_empty(), "the twin: {queries:?}");
+    assert_eq!(results.spf.result, AuthResult::Pass, "the twin: {results:?}");
+    assert_eq!(results.dmarc.result, AuthResult::Pass, "the twin: {results:?}");
+    assert_eq!(results.iprev.result, AuthResult::Pass, "the twin: {results:?}");
+}
+
+/// The deadline and a slow lookup that the sender chooses: the SPF record of the HELO name `helo.evil.test` names
+/// `slow.evil.test`, whose A lookup does not end. The lookups of the From domain `a.test` come first, so at the
+/// deadline DMARC, SPF and DKIM of `a.test` pass; the lookups after the slow one (iprev) are not sent, and iprev is
+/// `temperror`. The clock of Tokio is paused: it moves to the deadline when no task can run.
+#[tokio::test(start_paused = true)]
+async fn a_slow_lookup_of_the_sender_does_not_stop_dmarc() {
+    let mut table = table();
+    table["txt"]["helo.evil.test"] = json!(["v=spf1 a:slow.evil.test -all"]);
+    let mut dns = FakeDns::from_json(&table).expect("the table");
+    let _held = dns.hold_a("slow.evil.test");
+    let dns = Arc::new(dns);
+    let envelope = envelope_helo(GOOD, "helo.evil.test", "ann@a.test");
+    let (results, queries) = check_on(&dns, &signed(BODY), &envelope, AUTH_DEADLINE).await;
+    assert!(queries.contains(&("a".to_string(), "slow.evil.test".to_string())), "the slow lookup was sent: {queries:?}");
+    assert!(!queries.iter().any(|(kind, _)| kind == "ptr"), "no lookup after the deadline: {queries:?}");
+    assert_eq!(results.dmarc, dmarc(AuthResult::Pass, DmarcPolicy::Reject, "a.test", Aligned::Both), "{results:?}");
+    assert_eq!(results.spf.result, AuthResult::Pass, "{results:?}");
+    assert_eq!(results.dkim, vec![dkim(AuthResult::Pass, "a.test", "sel")], "{results:?}");
+    assert_eq!(results.iprev.result, AuthResult::TempError, "{results:?}");
+}

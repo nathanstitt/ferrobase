@@ -33,11 +33,12 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE32_NOPAD;
-use mail_auth::dkim::{AtpsRecord, DomainKey, Signature, VerifySignature};
-use mail_auth::dmarc::{DmarcRecord, Psd};
+use mail_auth::dkim::{AtpsRecord, DkimError, DomainKey, Signature, VerifySignature};
+use mail_auth::dmarc::verify::DmarcParameters;
+use mail_auth::dmarc::{DmarcRecord, Policy, Psd};
 use mail_auth::dns::{ToFqdn, TxtRecordParser};
 use mail_auth::hickory_resolver::config::{ResolveHosts, ResolverConfig, ResolverOpts};
 use mail_auth::hickory_resolver::proto::op::ResponseCode;
@@ -45,11 +46,16 @@ use mail_auth::hickory_resolver::proto::rr::Name;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::spf::{Mechanism, SpfRecord, Variables};
 use mail_auth::{
-    AuthenticatedMessage, DnsCache, DnssecStatus, Error, MessageAuthenticator, Mx, Negative, Parameters, RecordSet, ResolverCache,
-    TxtRecord,
+    ArcOutput, AuthenticatedMessage, DkimOutput, DmarcOutput, DnsCache, DnssecStatus, Error, MessageAuthenticator, Mx, Negative,
+    Parameters, RecordSet, ResolverCache, TxtRecord,
 };
 
+use bytes::Bytes;
+
 use crate::dns::{Dns, DnsError, is_lookup_name};
+use crate::instance::MailInstance;
+use crate::smtp::Envelope;
+use crate::store::parse::ParsedMessage;
 
 /// The most `_domainkey` names of the ARC sets of one message that the bridge looks up (a chain of 50 sets has 51
 /// names). Each later name is a negative answer with the code `Refused` (no lookup): the ARC check is `permerror`,
@@ -74,6 +80,24 @@ pub const MAX_ARC_KEYS: usize = 10;
 /// `mx` terms of 10 hosts in its SPF record) can get `temperror` for SPF, and then for its DKIM keys, which come after.
 pub const MAX_LOOKUPS: usize = 100;
 
+/// The most DKIM signatures of one message that are checked (spec 12.4). The bridge looks up the keys of the first 10
+/// signatures only (in message order), and [`AuthResults::check`] gives each later signature as `neutral`; DMARC reads
+/// the first 10 only.
+pub const MAX_DKIM_CHECKED: usize = 10;
+
+/// The most entries of [`AuthResults::dkim`]: the signatures that `mail-auth` keeps (16), then the fields that it
+/// could not parse. A sender cannot make the stored results or the header grow with more fields.
+const MAX_DKIM_LISTED: usize = 16;
+
+/// The time budget of the auth checks of one message (one deadline from the start of [`AuthResults::check`]). It
+/// covers the lookups of [`DnsBridge::prepare`] and the checks, which read only the filled caches and send no lookup.
+/// At the deadline, a lookup that has not ended is a time-out, and the lookups after it are not sent: each such check
+/// is `temperror` (a cause of `temperror` besides a failed lookup). The lookups of the From domain and of its aligned
+/// identities come first ([`MAX_LOOKUPS`]), so a slow lookup that the sender chooses (an unaligned name on the sender's
+/// own servers) can make only the later checks `temperror`, not the DMARC result of the From domain. 30 s holds the
+/// 100 lookups of a message when each answers in less than 0.3 s; each lookup of `HickoryDns` also has its own limit.
+pub const AUTH_DEADLINE: Duration = Duration::from_secs(30);
+
 /// The most lookups of one SPF check (RFC 7208, section 4.6.4), as `mail-auth` counts them.
 const SPF_LOOKUPS: u32 = 10;
 
@@ -95,6 +119,8 @@ pub struct PrepareCount {
     pub failures: usize,
     /// The lookups not sent because the message reached [`MAX_LOOKUPS`].
     pub over_limit: usize,
+    /// The lookups not sent because the deadline of the message ([`DnsBridge::set_deadline`]) passed.
+    pub late: usize,
 }
 
 /// One cache of `mail-auth`, filled only by [`DnsBridge`]. The checks read it; they do not write it.
@@ -248,12 +274,21 @@ enum Kind {
 impl Kind {
     fn parse(self, records: &[Vec<u8>]) -> TxtRecord {
         match self {
+            // RFC 7208 4.5: more than one SPF record is `permerror`. `mail-auth` 0.17.3 takes the first record that
+            // parses, so the bridge gives `Error::Parse`, which its check gives as `permerror`.
+            Kind::Spf if records.iter().filter(|record| is_spf_record(record)).count() > 1 => TxtRecord::Error(Error::Parse),
             Kind::Spf => TxtRecord::from(SpfRecord::parse_records(records)),
             Kind::Key => TxtRecord::from(DomainKey::parse_records(records)),
             Kind::Dmarc => TxtRecord::from(DmarcRecord::parse_records(records)),
             Kind::Atps => TxtRecord::from(AtpsRecord::parse_records(records)),
         }
     }
+}
+
+/// True when `record` is an SPF record (RFC 7208 4.5): it starts with the version section `v=spf1` (case is ignored),
+/// and an SP or the end of the record follows.
+fn is_spf_record(record: &[u8]) -> bool {
+    record.get(..6).is_some_and(|version| version.eq_ignore_ascii_case(b"v=spf1")) && matches!(record.get(6), None | Some(b' '))
 }
 
 /// The kind of a lookup that failed and stays out of the cache, so that the walk does not send it again.
@@ -276,6 +311,8 @@ pub struct DnsBridge {
     target: Target,
     failed: HashSet<FailedLookup>,
     count: PrepareCount,
+    /// After this time no lookup is sent, and a lookup that has not ended is a time-out ([`DnsBridge::set_deadline`]).
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl std::fmt::Debug for DnsBridge {
@@ -304,7 +341,35 @@ impl DnsBridge {
             target: Target::Spf,
             failed: HashSet::new(),
             count: PrepareCount::default(),
+            deadline: None,
         })
+    }
+
+    /// The deadline of the lookups of this bridge (the time budget of one message, [`AUTH_DEADLINE`]). At and after
+    /// `deadline` no lookup is sent (counted in [`PrepareCount::late`]), and a lookup that has not ended at `deadline`
+    /// is a time-out. Each such lookup stays out of the caches, so its check is `temperror`. The order of
+    /// [`MAX_LOOKUPS`] holds: a slow lookup that the sender chooses comes after the lookups of the From domain. With no
+    /// deadline (the default) only the limit of each [`Dns`] lookup applies.
+    pub fn set_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.deadline = Some(deadline);
+    }
+
+    /// The PTR name of `ip` whose forward records of the SPF caches hold `ip`: the name that `verify_iprev` of
+    /// `mail-auth` confirmed (it reads the first two names of the PTR answer). With no last dot. No lookup.
+    #[must_use]
+    pub fn confirmed_name(&self, ip: IpAddr) -> Option<String> {
+        let Some(Ok(names)) = self.spf.ptr.map.get(&ip) else {
+            return None;
+        };
+        names
+            .records
+            .iter()
+            .take(2)
+            .find(|name| match ip {
+                IpAddr::V4(v4) => matches!(self.spf.ipv4.map.get(*name), Some(Ok(set)) if set.records.contains(&v4)),
+                IpAddr::V6(v6) => matches!(self.spf.ipv6.map.get(*name), Some(Ok(set)) if set.records.contains(&v6)),
+            })
+            .map(|name| name.strip_suffix('.').unwrap_or(name).to_string())
     }
 
     /// The caches of the next fill.
@@ -352,8 +417,10 @@ impl DnsBridge {
             self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
         }
         let authors: &[String] = message.as_ref().map_or(&[], AuthenticatedMessage::from_addresses);
-        let signatures: Vec<&Signature> =
+        let mut signatures: Vec<&Signature> =
             message.iter().flat_map(AuthenticatedMessage::dkim_signatures).map(|signature| &signature.header).collect();
+        // The signatures after the first `MAX_DKIM_CHECKED` are not checked (spec 12.4): their keys are not looked up.
+        let unchecked = signatures.split_off(signatures.len().min(MAX_DKIM_CHECKED));
         for signature in signatures.iter().filter(|signature| aligns(&a_label(&signature.d))) {
             let key = self.fill_signature(signature, authors).await;
             // `mail-auth` reads the organizational domain of a DKIM domain only for a pass or a `temperror`.
@@ -372,6 +439,14 @@ impl DnsBridge {
         if let Some(message) = &message {
             self.fill_arc_keys(message).await;
         }
+        // A key name of an unchecked signature is a negative answer with no lookup (`Refused`), so its check is a
+        // `permerror` that [`AuthResults::check`] gives as `neutral`. A name that a checked signature or an ARC set
+        // also names keeps its key.
+        self.target = Target::Keys;
+        for signature in unchecked {
+            let key = fqdn(&signature.domain_key());
+            self.cache().txt.map.entry(key).or_insert_with(|| TxtRecord::Error(not_found(ResponseCode::Refused)));
+        }
         self.target = Target::Spf;
         if !mail_from_aligns {
             self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
@@ -386,6 +461,7 @@ impl DnsBridge {
             lookups: self.count.lookups - before.lookups,
             failures: self.count.failures - before.failures,
             over_limit: self.count.over_limit - before.over_limit,
+            late: self.count.late - before.late,
         }
     }
 
@@ -498,8 +574,12 @@ impl DnsBridge {
         Some(found)
     }
 
-    /// One more lookup, when the message has not reached [`MAX_LOOKUPS`].
+    /// One more lookup, when the message has not reached [`MAX_LOOKUPS`] or its deadline.
     fn take_lookup(&mut self) -> bool {
+        if self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            self.count.late += 1;
+            return false;
+        }
         if self.count.lookups >= MAX_LOOKUPS {
             self.count.over_limit += 1;
             return false;
@@ -529,7 +609,7 @@ impl DnsBridge {
         if !self.take_lookup() {
             return TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver("over_limit".to_string())));
         }
-        let record = match self.dns.txt(&dns_name(&key)).await {
+        let record = match within(self.deadline, self.dns.txt(&dns_name(&key))).await {
             Ok(texts) => kind.parse(&texts.into_iter().map(String::into_bytes).collect::<Vec<_>>()),
             Err(DnsError::NxDomain) => TxtRecord::Error(not_found(ResponseCode::NXDomain)),
             Err(DnsError::NoRecords) => TxtRecord::Error(not_found(ResponseCode::NoError)),
@@ -582,7 +662,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::A(key.clone()))
             && self.take_lookup()
         {
-            let lookup = self.dns.a(&dns_name(&key)).await;
+            let lookup = within(self.deadline, self.dns.a(&dns_name(&key))).await;
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().ipv4.map.insert(key.clone(), answer);
@@ -610,7 +690,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::Aaaa(key.clone()))
             && self.take_lookup()
         {
-            let lookup = self.dns.aaaa(&dns_name(&key)).await;
+            let lookup = within(self.deadline, self.dns.aaaa(&dns_name(&key))).await;
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().ipv6.map.insert(key.clone(), answer);
@@ -643,7 +723,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::Mx(key.clone()))
             && self.take_lookup()
         {
-            let lookup = self.dns.mx(&dns_name(&key)).await.map(group_mx);
+            let lookup = within(self.deadline, self.dns.mx(&dns_name(&key))).await.map(group_mx);
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().mx.map.insert(key.clone(), answer);
@@ -662,9 +742,7 @@ impl DnsBridge {
     /// The PTR names of `ip`, each with a last dot, as `mail-auth` keeps them.
     async fn fill_ptr(&mut self, ip: IpAddr) -> Vec<Box<str>> {
         if !self.cache().ptr.map.contains_key(&ip) && !self.failed.contains(&FailedLookup::Ptr(ip)) && self.take_lookup() {
-            let lookup = self
-                .dns
-                .ptr(ip)
+            let lookup = within(self.deadline, self.dns.ptr(ip))
                 .await
                 .map(|names| names.into_iter().filter(|name| name != ".").map(|name| fqdn(&name)).collect::<Vec<_>>());
             match self.answer(lookup) {
@@ -833,6 +911,513 @@ impl DnsBridge {
             domain = parent_domain;
             vars.set_domain(domain.as_bytes().to_vec());
         }
+    }
+}
+
+/// The result of one check, as RFC 8601 names it (the stored `result` of spec 12.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthResult {
+    /// `pass`.
+    Pass,
+    /// `fail`.
+    Fail,
+    /// `softfail` (SPF only).
+    SoftFail,
+    /// `neutral` (SPF, and a DKIM signature that was not checked).
+    Neutral,
+    /// `none`: no record, no signature or no ARC set.
+    None,
+    /// `temperror`: a lookup failed, or the time budget ([`AUTH_DEADLINE`]) ended first.
+    TempError,
+    /// `permerror`.
+    PermError,
+}
+
+impl AuthResult {
+    /// The RFC 8601 name of the result.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthResult::Pass => "pass",
+            AuthResult::Fail => "fail",
+            AuthResult::SoftFail => "softfail",
+            AuthResult::Neutral => "neutral",
+            AuthResult::None => "none",
+            AuthResult::TempError => "temperror",
+            AuthResult::PermError => "permerror",
+        }
+    }
+}
+
+/// The SPF result of the MAIL FROM identity, or of the HELO identity for a null sender.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpfResult {
+    /// The result.
+    pub result: AuthResult,
+    /// The checked domain: the domain of MAIL FROM, or the HELO name.
+    pub domain: String,
+}
+
+/// The result of one DKIM signature.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DkimResult {
+    /// The result: `neutral` for a signature after the first [`MAX_DKIM_CHECKED`], and for a field that `mail-auth`
+    /// could not parse.
+    pub result: AuthResult,
+    /// The `d=` of the signature (empty for a field that `mail-auth` could not parse).
+    pub domain: String,
+    /// The `s=` of the signature (empty for a field that `mail-auth` could not parse).
+    pub selector: String,
+}
+
+/// The DMARC policy that applies to the From domain (`p=`, `sp=` or `np=`, lowered by `t=y`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DmarcPolicy {
+    /// `none`, or no record.
+    None,
+    /// `quarantine`.
+    Quarantine,
+    /// `reject`.
+    Reject,
+}
+
+impl DmarcPolicy {
+    /// The name of the policy.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DmarcPolicy::None => "none",
+            DmarcPolicy::Quarantine => "quarantine",
+            DmarcPolicy::Reject => "reject",
+        }
+    }
+}
+
+/// The identities that gave an aligned pass for DMARC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Aligned {
+    /// SPF only.
+    Spf,
+    /// DKIM only.
+    Dkim,
+    /// SPF and DKIM.
+    Both,
+    /// Neither.
+    None,
+}
+
+/// Why the DMARC action does not apply to a DMARC `fail` (ruling 15; the built-in filter sets it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DmarcOverride {
+    /// An ARC `pass` whose newest sealer is in `arcTrustedSealers`.
+    Arc,
+}
+
+/// The DMARC result of the From domain of the index (ruling 28).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DmarcResult {
+    /// The result. `permerror` when the From domain of `mail-auth` differs from the From domain of the index.
+    pub result: AuthResult,
+    /// The policy that applies.
+    pub policy: DmarcPolicy,
+    /// The From domain of the index (the domain of `ParsedMessage::from_address`; empty when the index has no From).
+    pub domain: String,
+    /// The identities with an aligned pass.
+    pub aligned: Aligned,
+    /// The ARC override; [`AuthResults::check`] never sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#override: Option<DmarcOverride>,
+}
+
+/// The ARC result (read only: the package does not seal).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArcResult {
+    /// `pass`, `fail` or `none` (RFC 8617, section 4.4).
+    pub result: AuthResult,
+    /// The `d=` of each ARC set of a chain that passed, newest first, in lower case; empty for another result.
+    pub sealers: Vec<String>,
+}
+
+/// The iprev result of the client (RFC 8601, section 3).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IprevResult {
+    /// `pass`, `fail` (also for no PTR name, RFC 8601 2.7.3), `temperror` or `permerror`.
+    pub result: AuthResult,
+    /// The PTR name whose forward records hold the client, with no last dot; only for `pass`.
+    pub name: Option<String>,
+}
+
+/// The auth results of one inbound message (spec 12.4): the `auth` field of each index row (spec 9.4) and the
+/// `Authentication-Results` field of the trace block. The JSON form is stored: a change of a field name is a change of
+/// a stored format.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AuthResults {
+    /// SPF.
+    pub spf: SpfResult,
+    /// DKIM: one entry for each signature, at most [`MAX_DKIM_CHECKED`] checked; the rest `neutral`.
+    pub dkim: Vec<DkimResult>,
+    /// DMARC.
+    pub dmarc: DmarcResult,
+    /// ARC.
+    pub arc: ArcResult,
+    /// iprev.
+    pub iprev: IprevResult,
+}
+
+impl AuthResults {
+    /// The checks of one message with the resolver of `inst` and the budget [`AUTH_DEADLINE`]. `raw` is
+    /// `Prepared::stripped` and `parsed` its one parse (ruling 28): the DMARC From domain is the domain of
+    /// `parsed.from_address`.
+    pub async fn check(inst: &MailInstance, envelope: &Envelope, raw: &Bytes, parsed: &ParsedMessage) -> AuthResults {
+        AuthResults::check_with(Arc::clone(&inst.dns), envelope, raw, parsed, AUTH_DEADLINE).await
+    }
+
+    /// [`AuthResults::check`] with the resolver `dns` and the time budget `budget` (from the call).
+    ///
+    /// The steps: (1) on a blocking thread, the parse of `mail-auth` finds the end of the header section; (2) on this
+    /// task, [`DnsBridge::prepare`] reads the header section only (no body hash) and does the lookups until the
+    /// deadline; (3) on a blocking thread, the checks hash the body and verify the signatures from the filled caches,
+    /// with no lookup. The header section of step 2 is the one that `mail-auth` parses in step 3, so each name that a
+    /// check reads was filled. A step that does not end (a panic, a stop of the runtime) gives `temperror` for each
+    /// check.
+    pub async fn check_with(dns: Arc<dyn Dns>, envelope: &Envelope, raw: &Bytes, parsed: &ParsedMessage, budget: Duration) -> AuthResults {
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(budget).unwrap_or(now + AUTH_DEADLINE);
+        let from_domain = index_from_domain(parsed);
+        let failed = |code: &str| {
+            tracing::warn!(event = "mail_auth_failed", code, "the auth checks of a message did not run");
+            AuthResults::unchecked(envelope, &from_domain, AuthResult::TempError)
+        };
+        let Ok(mut bridge) = DnsBridge::new(dns) else {
+            return failed("resolver");
+        };
+        bridge.set_deadline(deadline);
+
+        let bytes = raw.clone();
+        let Ok(header_end) = ferrobase_spawn::spawn_blocking(move || header_section_len(&bytes)).await else {
+            return failed("header_scan");
+        };
+        let header = raw.get(..header_end).unwrap_or(raw);
+        bridge.prepare(envelope.client, &envelope.helo, &envelope.mail_from, &from_domain, header).await;
+
+        let handle = tokio::runtime::Handle::current();
+        let input = CheckInput {
+            raw: raw.clone(),
+            client: envelope.client,
+            helo: envelope.helo.clone(),
+            mail_from: envelope.mail_from.clone(),
+            from_domain: from_domain.clone(),
+        };
+        // The checks read only the filled caches: a miss fails at once (the resolver has no name server), so the
+        // blocking thread does not wait on the network.
+        match ferrobase_spawn::spawn_blocking(move || handle.block_on(verify(&bridge, &input))).await {
+            Ok(results) => results,
+            Err(_) => failed("checks"),
+        }
+    }
+
+    /// The results of a message whose checks did not run: `result` for each check, and no ARC result.
+    fn unchecked(envelope: &Envelope, from_domain: &str, result: AuthResult) -> AuthResults {
+        AuthResults {
+            spf: SpfResult { result, domain: spf_domain(envelope).to_string() },
+            dkim: Vec::new(),
+            dmarc: DmarcResult {
+                result,
+                policy: DmarcPolicy::None,
+                domain: from_domain.to_string(),
+                aligned: Aligned::None,
+                r#override: None,
+            },
+            arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
+            iprev: IprevResult { result, name: None },
+        }
+    }
+
+    /// The value of our Authentication-Results field (RFC 8601), with `authserv_id` first. Each result is on its own
+    /// line (a CRLF and a tab, a fold), in this order: `spf`, each `dkim`, `dmarc`, `arc`, `iprev`. The value holds no
+    /// address of a user: `smtp.mailfrom` and `header.from` hold domains only (spec 25.3). A value that is not a token
+    /// (a domain or a selector that the sender chose) is a quoted string, so it cannot add a result of its own.
+    #[must_use]
+    pub fn header(&self, authserv_id: &str) -> String {
+        let mut items = vec![format!("spf={} smtp.mailfrom={}", self.spf.result.as_str(), pvalue(&self.spf.domain))];
+        if self.dkim.is_empty() {
+            items.push("dkim=none".to_string());
+        }
+        for entry in &self.dkim {
+            let mut item = format!("dkim={}", entry.result.as_str());
+            if !entry.domain.is_empty() {
+                item.push_str(&format!(" header.d={} header.s={}", pvalue(&entry.domain), pvalue(&entry.selector)));
+            }
+            items.push(item);
+        }
+        let mut dmarc = format!("dmarc={} (p={})", self.dmarc.result.as_str(), self.dmarc.policy.as_str());
+        if !self.dmarc.domain.is_empty() {
+            dmarc.push_str(&format!(" header.from={}", pvalue(&self.dmarc.domain)));
+        }
+        items.push(dmarc);
+        items.push(format!("arc={}", self.arc.result.as_str()));
+        let mut iprev = format!("iprev={}", self.iprev.result.as_str());
+        if let Some(name) = self.iprev.name.as_deref().filter(|name| is_token(name)) {
+            iprev.push_str(&format!(" ({name})"));
+        }
+        items.push(iprev);
+        format!("{};\r\n\t{}", clean(authserv_id), items.join(";\r\n\t"))
+    }
+
+    /// DMARC pass, or SPF or DKIM pass for a domain aligned (relaxed) with `from_domain` (spec 22.1).
+    ///
+    /// `from_domain` must be the From domain of the index (the DMARC domain of these results). It is false when the
+    /// index has no From, for another domain, and for a DMARC `temperror` or `permerror` (a hidden or a second From,
+    /// ruling 28). Relaxed alignment is checked with no public suffix list: the same domain, a subdomain of
+    /// `from_domain`, or a parent of it with at least two labels.
+    #[must_use]
+    pub fn sender_verified(&self, from_domain: &str) -> bool {
+        let from = a_label(from_domain);
+        if from.is_empty() || from != a_label(&self.dmarc.domain) {
+            return false;
+        }
+        match self.dmarc.result {
+            AuthResult::Pass => true,
+            AuthResult::TempError | AuthResult::PermError => false,
+            _ => {
+                (self.spf.result == AuthResult::Pass && relaxed_aligned(&self.spf.domain, &from))
+                    || self.dkim.iter().any(|entry| entry.result == AuthResult::Pass && relaxed_aligned(&entry.domain, &from))
+            }
+        }
+    }
+
+    /// The JSON of the `auth` field (spec 9.4).
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// The owned input of the checks on the blocking thread.
+struct CheckInput {
+    raw: Bytes,
+    client: IpAddr,
+    helo: String,
+    mail_from: String,
+    /// The From domain of the index (ruling 28).
+    from_domain: String,
+}
+
+/// The length of the header section of `raw` as the parse of `mail-auth` finds it (its body offset): the header
+/// section of [`DnsBridge::prepare`]. A parse of these bytes finds the same fields as a parse of `raw`, because the
+/// parse reads the fields in order and stops at the end of the section. 0 when `mail-auth` finds no field.
+fn header_section_len(raw: &[u8]) -> usize {
+    AuthenticatedMessage::parse(raw).map_or(0, |message| message.body_offset())
+}
+
+/// The checks of `mail-auth` from the filled caches of `bridge`, and their results (spec 12.4).
+async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
+    let resolver = bridge.resolver();
+    let spf = resolver.verify_spf(bridge.spf_parameters(input.client, &input.helo, &input.mail_from)).await;
+    let mail_from_domain = input.mail_from.rsplit_once('@').map_or(input.helo.as_str(), |(_, domain)| domain);
+    let message = AuthenticatedMessage::parse(&input.raw);
+    let outputs = match &message {
+        Some(message) => resolver.verify_dkim(bridge.parameters(AuthCheck::Dkim, message)).await,
+        None => Vec::new(),
+    };
+    // Only the first `MAX_DKIM_CHECKED` signatures count, also for DMARC; a field that did not parse (no signature)
+    // counts for nothing.
+    let checked: Vec<DkimOutput<'_>> =
+        outputs.iter().filter(|output| output.signature().is_some()).take(MAX_DKIM_CHECKED).cloned().collect();
+    let arc = match &message {
+        Some(message) => resolver.verify_arc(bridge.parameters(AuthCheck::Arc, message)).await,
+        None => ArcOutput::default(),
+    };
+    let dmarc = match &message {
+        Some(message) => {
+            resolver
+                .verify_dmarc(bridge.parameters(AuthCheck::Dmarc, DmarcParameters::new(message, &checked, mail_from_domain, &spf)))
+                .await
+        }
+        None => DmarcOutput::default(),
+    };
+    let iprev = resolver.verify_iprev(bridge.parameters(AuthCheck::Iprev, input.client)).await;
+
+    AuthResults {
+        spf: SpfResult { result: spf_result(spf.result()), domain: spf.domain().to_string() },
+        dkim: dkim_results(&outputs),
+        dmarc: dmarc_result(&dmarc, &input.from_domain),
+        arc: arc_result(&arc),
+        iprev: IprevResult {
+            result: iprev_result(iprev.result()),
+            name: (*iprev.result() == mail_auth::IprevResult::Pass).then(|| bridge.confirmed_name(input.client)).flatten(),
+        },
+    }
+}
+
+fn spf_result(result: mail_auth::SpfResult) -> AuthResult {
+    match result {
+        mail_auth::SpfResult::Pass => AuthResult::Pass,
+        mail_auth::SpfResult::Fail => AuthResult::Fail,
+        mail_auth::SpfResult::SoftFail => AuthResult::SoftFail,
+        mail_auth::SpfResult::Neutral => AuthResult::Neutral,
+        mail_auth::SpfResult::TempError => AuthResult::TempError,
+        mail_auth::SpfResult::PermError => AuthResult::PermError,
+        mail_auth::SpfResult::None => AuthResult::None,
+    }
+}
+
+/// The result of one DKIM signature. A body that changed after the signature (`mail-auth`: `neutral`, body hash
+/// mismatch) is `fail` (RFC 6376 6.3: the signature does not verify).
+fn dkim_result(result: &mail_auth::DkimResult) -> AuthResult {
+    match result {
+        mail_auth::DkimResult::Pass => AuthResult::Pass,
+        mail_auth::DkimResult::Fail(_) | mail_auth::DkimResult::Neutral(Error::Dkim(DkimError::BodyHashMismatch)) => AuthResult::Fail,
+        mail_auth::DkimResult::Neutral(_) => AuthResult::Neutral,
+        mail_auth::DkimResult::PermError(_) => AuthResult::PermError,
+        mail_auth::DkimResult::TempError(_) => AuthResult::TempError,
+        mail_auth::DkimResult::None => AuthResult::None,
+    }
+}
+
+/// The DKIM entries: the signatures in message order (the first [`MAX_DKIM_CHECKED`] checked, the rest `neutral`),
+/// then the fields that did not parse (`neutral`), at most [`MAX_DKIM_LISTED`] entries.
+fn dkim_results(outputs: &[DkimOutput<'_>]) -> Vec<DkimResult> {
+    let signed = outputs.iter().filter_map(|output| output.signature().map(|signature| (output, signature)));
+    let entries = signed.enumerate().map(|(n, (output, signature))| DkimResult {
+        result: if n < MAX_DKIM_CHECKED { dkim_result(output.result()) } else { AuthResult::Neutral },
+        domain: signature.d.to_ascii_lowercase(),
+        selector: signature.s.clone(),
+    });
+    let unparsed = outputs.iter().filter(|output| output.signature().is_none()).map(|_| DkimResult {
+        result: AuthResult::Neutral,
+        domain: String::new(),
+        selector: String::new(),
+    });
+    entries.chain(unparsed).take(MAX_DKIM_LISTED).collect()
+}
+
+/// The DMARC result of the From domain of the index `from_domain` (ruling 28). When the From domain that `mail-auth`
+/// read from its own parse differs (a From hidden after the header limit of the index, two From fields, no From in
+/// the index), the result is `permerror` with no alignment: the result of `mail-auth` is of another domain.
+fn dmarc_result(output: &DmarcOutput, from_domain: &str) -> DmarcResult {
+    let mut result = DmarcResult {
+        result: AuthResult::PermError,
+        policy: DmarcPolicy::None,
+        domain: from_domain.to_string(),
+        aligned: Aligned::None,
+        r#override: None,
+    };
+    if !output.domain().eq_ignore_ascii_case(from_domain) {
+        return result;
+    }
+    result.result = match output.result() {
+        mail_auth::DmarcResult::Pass => AuthResult::Pass,
+        mail_auth::DmarcResult::Fail(_) => AuthResult::Fail,
+        mail_auth::DmarcResult::TempError(_) => AuthResult::TempError,
+        mail_auth::DmarcResult::PermError(_) => AuthResult::PermError,
+        mail_auth::DmarcResult::None => AuthResult::None,
+    };
+    result.policy = match output.policy() {
+        Policy::Reject => DmarcPolicy::Reject,
+        Policy::Quarantine => DmarcPolicy::Quarantine,
+        Policy::None | Policy::Unspecified => DmarcPolicy::None,
+    };
+    let spf = *output.spf_result() == mail_auth::DmarcResult::Pass;
+    let dkim = *output.dkim_result() == mail_auth::DmarcResult::Pass;
+    result.aligned = match (spf, dkim) {
+        (true, true) => Aligned::Both,
+        (true, false) => Aligned::Spf,
+        (false, true) => Aligned::Dkim,
+        (false, false) => Aligned::None,
+    };
+    result
+}
+
+/// The ARC result (RFC 8617 4.4: `pass`, `fail` or `none`; each error is `fail`), with the sealers of a chain that
+/// passed, newest first.
+fn arc_result(output: &ArcOutput<'_>) -> ArcResult {
+    match output.result() {
+        mail_auth::DkimResult::Pass => ArcResult {
+            result: AuthResult::Pass,
+            sealers: output.chain().iter().rev().map(|link| link.seal.header.d.to_ascii_lowercase()).collect(),
+        },
+        mail_auth::DkimResult::None => ArcResult { result: AuthResult::None, sealers: Vec::new() },
+        _ => ArcResult { result: AuthResult::Fail, sealers: Vec::new() },
+    }
+}
+
+/// The iprev result (RFC 8601 2.7.3). No PTR name, or no forward record of it, is `fail` (`mail-auth`: `permerror`
+/// with no record); another permanent error (a name that cannot exist) is `permerror`.
+fn iprev_result(result: &mail_auth::IprevResult) -> AuthResult {
+    match result {
+        mail_auth::IprevResult::Pass => AuthResult::Pass,
+        mail_auth::IprevResult::Fail(_) | mail_auth::IprevResult::PermError(Error::Dns(mail_auth::DnsError::RecordNotFound(_))) => {
+            AuthResult::Fail
+        }
+        mail_auth::IprevResult::PermError(_) => AuthResult::PermError,
+        mail_auth::IprevResult::TempError(_) => AuthResult::TempError,
+        mail_auth::IprevResult::None => AuthResult::None,
+    }
+}
+
+/// True when `text` is a token of RFC 8601 that holds only the characters of a DNS name or a selector: letters,
+/// digits, `.`, `-` and `_`.
+fn is_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// A property value of the header: `text` as it is when it is a token, else a quoted string (RFC 5322 3.2.4) with
+/// each `"` and `\` escaped and each control character removed.
+fn pvalue(text: &str) -> String {
+    if is_token(text) {
+        return text.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if matches!(ch, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `text` with no control character and no white space (the `authserv-id`).
+fn clean(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control() && !ch.is_whitespace()).collect()
+}
+
+/// Relaxed alignment with no public suffix list: `domain` is `from`, a subdomain of `from`, or a parent of `from` with
+/// at least two labels (never a top-level domain). Both are in the A-label form.
+fn relaxed_aligned(domain: &str, from: &str) -> bool {
+    let domain = a_label(domain);
+    let below = |child: &str, parent: &str| child.strip_suffix(parent).is_some_and(|prefix| prefix.ends_with('.'));
+    !domain.is_empty() && (domain == from || below(&domain, from) || (domain.contains('.') && below(from, &domain)))
+}
+
+/// The domain of the SPF identity of `envelope`: the domain of MAIL FROM, or the HELO name for a null sender.
+fn spf_domain(envelope: &Envelope) -> &str {
+    envelope.mail_from.rsplit_once('@').map_or(envelope.helo.as_str(), |(_, domain)| domain)
+}
+
+/// The From domain of the index (ruling 28): the domain of `from_address`, in its A-label form; empty when the parse
+/// failed or found no From.
+fn index_from_domain(parsed: &ParsedMessage) -> String {
+    if !parsed.parse_ok {
+        return String::new();
+    }
+    parsed.from_address.rsplit_once('@').map_or_else(String::new, |(_, domain)| a_label(domain))
+}
+
+/// The answer of `lookup`, or [`DnsError::Timeout`] when it has not ended at `deadline` (the lookup is dropped).
+async fn within<T>(
+    deadline: Option<tokio::time::Instant>,
+    lookup: impl std::future::Future<Output = Result<T, DnsError>>,
+) -> Result<T, DnsError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, lookup).await.unwrap_or(Err(DnsError::Timeout)),
+        None => lookup.await,
     }
 }
 

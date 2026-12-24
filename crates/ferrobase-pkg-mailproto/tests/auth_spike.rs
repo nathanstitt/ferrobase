@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferrobase_pkg_mailproto::auth_results::{AuthCheck, DnsBridge, MAX_ARC_KEYS, MAX_LOOKUPS, PrepareCount};
+use ferrobase_pkg_mailproto::auth_results::{AuthCheck, DnsBridge, MAX_ARC_KEYS, MAX_DKIM_CHECKED, MAX_LOOKUPS, PrepareCount};
 use ferrobase_pkg_mailproto::dns::FakeDns;
 use mail_auth::arc::ArcSealer;
 use mail_auth::crypto::{Ed25519Key, RsaKey, Sha256, SigningKey};
@@ -32,7 +32,7 @@ const FROM_DOMAIN: &str = "a.test";
 const BODY: &str = "From: Ann <ann@a.test>\r\nTo: Bob <bob@b.test>\r\nSubject: The spike\r\nMessage-ID: <spike@a.test>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\n\r\nHello.\r\n";
 
 /// The signed header fields.
-const SIGNED: [&str; 5] = ["From", "To", "Subject", "Message-ID", "Date"];
+pub(crate) const SIGNED: [&str; 5] = ["From", "To", "Subject", "Message-ID", "Date"];
 
 fn client() -> IpAddr {
     "192.0.2.1".parse().expect("an address")
@@ -48,7 +48,7 @@ fn public_key(name: &str) -> String {
     String::from_utf8(fixture(&format!("{name}.pub"))).expect("a text").trim().to_string()
 }
 
-fn rsa(name: &str) -> RsaKey<Sha256> {
+pub(crate) fn rsa(name: &str) -> RsaKey<Sha256> {
     let der = PrivateKeyDer::from_pem_slice(&fixture(&format!("{name}.key"))).expect("a PEM key");
     RsaKey::from_key_der(der).expect("an RSA key")
 }
@@ -99,7 +99,7 @@ fn sealed(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn rsa_record(name: &str) -> String {
+pub(crate) fn rsa_record(name: &str) -> String {
     format!("v=DKIM1; k=rsa; p={}", public_key(name))
 }
 
@@ -351,8 +351,10 @@ fn txt_queries(queries: &[(String, String)], suffix: &str) -> BTreeSet<String> {
     queries.iter().filter(|(kind, name)| kind == "txt" && name.ends_with(suffix)).map(|(_, name)| name.clone()).collect()
 }
 
-/// K6: a message with 17 DKIM signatures of other selectors. The parse of `mail-auth` keeps the first 16; the bridge
-/// looks up the keys of those 16 only, and each passes.
+/// K6 (changed by Task 7, `MAX_DKIM_CHECKED`): a message with 17 DKIM signatures of other selectors. The parse of
+/// `mail-auth` keeps the first 16; the bridge looks up the keys of the first 10 only, and each passes. The keys of the
+/// 11th to the 16th are a negative answer with no lookup (`Refused`, a `permerror` that `AuthResults` gives as
+/// `neutral`), and no read misses.
 #[tokio::test]
 async fn the_dkim_keys_are_those_that_mail_auth_reads() {
     let mut table = table();
@@ -363,11 +365,18 @@ async fn the_dkim_keys_are_those_that_mail_auth_reads() {
     }
     raw.push_str(BODY);
     let checked = check(&table, raw.as_bytes(), client(), MAIL_FROM).await;
-    let kept: BTreeSet<String> = (0..16).map(|n| format!("s{n}")).collect();
+    let kept: BTreeSet<String> = (0..MAX_DKIM_CHECKED).map(|n| format!("s{n}")).collect();
     let passed: BTreeSet<String> = checked.dkim.iter().filter(|(_, result)| *result == DkimResult::Pass).map(|(s, _)| s.clone()).collect();
     assert_eq!(passed, kept, "{checked:?}");
+    let refused: BTreeSet<String> = checked
+        .dkim
+        .iter()
+        .filter(|(_, result)| *result == DkimResult::PermError(not_found(ResponseCode::Refused)))
+        .map(|(s, _)| s.clone())
+        .collect();
+    assert_eq!(refused, (MAX_DKIM_CHECKED..16).map(|n| format!("s{n}")).collect::<BTreeSet<_>>(), "{checked:?}");
     let expected: BTreeSet<String> = kept.iter().map(|s| format!("{s}._domainkey.a.test")).collect();
-    assert_eq!(txt_queries(&checked.queries, "._domainkey.a.test"), expected, "the 17th key is not looked up");
+    assert_eq!(txt_queries(&checked.queries, "._domainkey.a.test"), expected, "the 11th key and later are not looked up");
     assert_eq!(checked.misses, 0, "{checked:?}");
 }
 
@@ -509,16 +518,17 @@ async fn an_atps_of_another_domain_is_not_looked_up() {
     assert_eq!(txt_queries(&checked.queries, "._atps.evil.test"), BTreeSet::new(), "{:?}", checked.queries);
 }
 
-/// N1 (the order holds for each limit): 16 signatures of `a.test`, 8 with the real selector and 8 with false selectors,
-/// each with `atps=` set to a domain of the sender. The SPF record of `a.test` needs 89 lookups (8 `mx` terms of 10
-/// hosts). The SPF walk of the aligned MAIL FROM comes before the lookups of the signatures, so the DMARC SPF result of
-/// `a.test` passes, never `temperror`, though the limit is reached.
+/// N1 (the order holds for each limit): 16 signatures of `a.test`, 2 with the real selector and 14 with false
+/// selectors, each with `atps=` set to a domain of the sender (the first 10 are checked, `MAX_DKIM_CHECKED`). The SPF
+/// record of `a.test` needs 89 lookups (8 `mx` terms of 10 hosts). The SPF walk of the aligned MAIL FROM comes before
+/// the lookups of the signatures, so the DMARC SPF result of `a.test` passes, never `temperror`, though the limit is
+/// reached.
 #[tokio::test]
 async fn aligned_signatures_come_after_the_spf_of_the_from_domain() {
     let mut table = table();
     let mut raw = String::new();
     for n in 0..16 {
-        let selector = if n < 8 { "sel".to_string() } else { format!("no{n}") };
+        let selector = if n < 2 { "sel".to_string() } else { format!("no{n}") };
         raw.push_str(&signature_by(FROM_DOMAIN, &selector, Some(&format!("evil{n}.test")), BODY));
     }
     raw.push_str(BODY);
