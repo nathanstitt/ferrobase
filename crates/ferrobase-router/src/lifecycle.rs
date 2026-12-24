@@ -66,12 +66,12 @@ use crate::{
 #[path = "moves.rs"]
 mod moves;
 
-#[cfg(feature = "test-support")]
-pub use moves::restore_snapshot_traced;
 pub use moves::{
     DrainOutcome, END_WAIT, MOVE_CLOSED, MOVE_KIND, MoveError, MoveOutcome, RESTORABLE, RestoreStep, SNAPSHOT_KEEP, SNAPSHOT_SWEEP_EVERY,
     Target, restore_snapshot, snapshot_dir,
 };
+#[cfg(feature = "test-support")]
+pub use moves::{copy_snapshot_files, restore_snapshot_traced};
 
 /// The drain of a close (ruling 15): the time that the shard gives the requests of the org to end.
 pub const DRAIN: Duration = Duration::from_secs(10);
@@ -1041,6 +1041,27 @@ async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
 }
 
 impl Inner {
+    /// The plan of `slug` before its last plan change: the `from` of its last `plan` event (the admin op writes it), or
+    /// `None` when the store has none. A failure has one `warn` line.
+    async fn plan_before(&self, slug: &str) -> Option<String> {
+        let row = match self.store.org_by_slug(slug).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(org = %slug, error = %error, "the store cannot read the org for its plan before the change");
+                return None;
+            }
+        };
+        let event = match self.store.last_event(&row.id, "plan").await {
+            Ok(event) => event?,
+            Err(error) => {
+                tracing::warn!(org = %slug, error = %error, "the store cannot read the last plan change of the org");
+                return None;
+            }
+        };
+        let detail: serde_json::Value = serde_json::from_str(event.detail.as_deref()?).ok()?;
+        detail.get("from").and_then(serde_json::Value::as_str).map(str::to_string)
+    }
+
     /// The plan change of `slug` (see [`Lifecycle`]'s hook `on_plan_now`). An open org moves (9-3 ruling 26): the order
     /// of a move, with the build of the new plan before the open; the target may be the same shard. A closed org builds
     /// and opens.
@@ -1064,8 +1085,12 @@ impl Inner {
         }
         let (_place, _org) = (place, org);
         if self.open_now(&entry).is_some() {
-            return match self.move_locked(&entry, moves::Dest::Any).await {
+            let from = self.plan_before(slug).await;
+            return match self.move_locked(&entry, moves::Dest::Plan(from)).await {
                 Ok(MoveOutcome::Done) => Ok(()),
+                Ok(MoveOutcome::Reverted) => Err(HookError(
+                    "the new plan did not apply now: the move ended reverted, and the org has its old plan again".to_string(),
+                )),
                 Ok(outcome) => Err(HookError(format!("the new plan did not apply now: the move ended {}", outcome.code()))),
                 Err(error) => Err(HookError(format!("the new plan did not apply now: {error}"))),
             };

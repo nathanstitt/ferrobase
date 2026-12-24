@@ -11,7 +11,7 @@
 //! so each path that the router makes from a row has a checked name. A slug is never free again: an archived and a
 //! purged org keep their row (ruling 5).
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::OpenOptions,
     io,
@@ -1117,6 +1117,42 @@ impl Store {
                         ended_at: row.get(5)?,
                         detail: row.get(6)?,
                     })
+                })
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// The ids of the operations of the kind `kind` whose files stay (9-3 ruling 24): each one with no end, and each one
+    /// that ended in the state `state` after `since`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn kept_operations(&self, kind: &str, state: &str, since: i64) -> Result<BTreeSet<i64>, StoreError> {
+        let (kind, state) = (kind.to_owned(), state.to_owned());
+        self.read(move |conn| {
+            let mut statement =
+                conn.prepare_cached("SELECT id FROM operations WHERE kind = ?1 AND (ended_at IS NULL OR (state = ?2 AND ended_at > ?3))")?;
+            let ids = statement.query_map(params![kind, state, since], |row| row.get(0))?;
+            Ok(ids.collect::<Result<BTreeSet<i64>, _>>()?)
+        })
+        .await
+    }
+
+    /// The last event of the kind `kind` of the org `org` (an org id), or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn last_event(&self, org: &str, kind: &str) -> Result<Option<EventRow>, StoreError> {
+        let (org, kind) = (org.to_owned(), kind.to_owned());
+        self.read(move |conn| {
+            let row = conn
+                .prepare_cached("SELECT id, org, kind, at, detail FROM events WHERE org = ?1 AND kind = ?2 ORDER BY id DESC LIMIT 1")?
+                .query_row(params![org, kind], |row| {
+                    Ok(EventRow { id: row.get(0)?, org: row.get(1)?, kind: row.get(2)?, at: row.get(3)?, detail: row.get(4)? })
                 })
                 .optional()?;
             Ok(row)

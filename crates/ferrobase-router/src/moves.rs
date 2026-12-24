@@ -40,7 +40,7 @@ use crate::{
     fsat,
     packages::OPERATION_RESTORING,
     place::ShardChoice,
-    store::{OPERATION_STARTED, OperationRow},
+    store::{OPERATION_STARTED, OperationRow, OrgChange},
     supervise::{ShardHandle, ShardRefusal},
 };
 
@@ -139,6 +139,19 @@ pub fn restore_snapshot_traced(
     restore_snapshot_with(org, snapshot, files, &mut |step| steps.push(step))
 }
 
+/// Copies the listed database files of the snapshot `source` into the new directory `dest`, as the keep of a snapshot
+/// does on another file system (a test seam of that copy; see `copy_listed`).
+///
+/// # Errors
+///
+/// `InvalidInput` for a `dest` with no parent or name; as the copy.
+#[cfg(feature = "test-support")]
+pub fn copy_snapshot_files(source: &std::path::Path, dest: &std::path::Path, files: &[String], bound: u64) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "the copy has no parent or no name");
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(std::ffi::OsStr::to_str)) else { return Err(invalid()) };
+    copy_listed(&fsat::open_dir_path(source)?, &fsat::open_dir_path(parent)?, name, files, bound)
+}
+
 /// [`restore_snapshot`], which gives each step to `step`.
 fn restore_snapshot_with(
     org: &std::path::Path,
@@ -186,8 +199,13 @@ fn restore_snapshot_with(
         let source = fsat::component(std::ffi::OsStr::new(name))?;
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
         let fd = nix::fcntl::openat(&dir, source.as_c_str(), flags, Mode::empty()).map_err(fsat::io_error)?;
-        if fsat::facts_of(&fd)?.kind != fsat::Kind::File {
+        let facts = fsat::facts_of(&fd)?;
+        if facts.kind != fsat::Kind::File {
             return Err(refuse(format!("{name:?} of the snapshot changed its kind")));
+        }
+        // A second name of the file (a hard link that a shard made) can be a file outside the snapshot (M5).
+        if facts.nlink != 1 {
+            return Err(refuse(format!("{name:?} of the snapshot has {} names", facts.nlink)));
         }
         sources.push((*name, std::fs::File::from(fd)));
     }
@@ -236,7 +254,7 @@ fn restore_snapshot_with(
 /// # Errors
 ///
 /// `InvalidData` when `tmp/move` is not a directory; the error of the system.
-fn keep_snapshot_files(root: &std::path::Path, slug: &str, id: i64, bound: u64) -> std::io::Result<()> {
+fn keep_snapshot_files(root: &std::path::Path, slug: &str, id: i64, files: &[String], bound: u64) -> std::io::Result<()> {
     let tmp_path = root.join("orgs").join(slug).join("tmp");
     let tmp = fsat::open_dir_path(&tmp_path)?;
     let source = std::ffi::OsStr::new("move");
@@ -256,18 +274,99 @@ fn keep_snapshot_files(root: &std::path::Path, slug: &str, id: i64, bound: u64) 
     match nix::fcntl::renameat(&tmp, "move", &slug_dir, name.as_str()) {
         Ok(()) => {}
         Err(nix::errno::Errno::EXDEV) => {
-            crate::packages::copy_data(&tmp_path.join("move"), &snapshot_dir(root, slug, id), bound)?;
+            copy_listed(&fsat::open_dir(&tmp, source)?, &slug_dir, &name, files, bound)?;
             fsat::remove_tree(&tmp, source)?;
         }
         Err(errno) => return Err(fsat::io_error(errno)),
     }
     let moved = fsat::open_dir(&slug_dir, os_name)?;
     fsat::chmod_fd(&moved, 0o700)?;
+    // M4: no file that the shard parked outside its org directory stays for the keep time.
+    strip_unlisted(&moved, files)?;
     std::fs::File::from(moved).sync_all()?;
     std::fs::File::from(slug_dir).sync_all()?;
     std::fs::File::from(deploy).sync_all()?;
     std::fs::File::from(control).sync_all()?;
     std::fs::File::from(tmp).sync_all()
+}
+
+/// The names of `files` that a restore writes: each listed name that is in [`RESTORABLE`].
+fn listed_databases(files: &[String]) -> BTreeSet<&str> {
+    files.iter().map(String::as_str).filter(|name| RESTORABLE.contains(name)).collect()
+}
+
+/// Removes each entry of the snapshot directory `dir` that is not a listed database file of `files` (M4), with no
+/// follow of a link. Each pass reads at most [`fsat::LIST_BATCH`] names more than it keeps, so no list of a whole
+/// directory is in memory; each pass removes at least one entry until none is left to remove.
+///
+/// # Errors
+///
+/// The error of the system.
+fn strip_unlisted(dir: &std::os::fd::OwnedFd, files: &[String]) -> std::io::Result<()> {
+    let wanted = listed_databases(files);
+    loop {
+        let names = fsat::names_first(dir, wanted.len() + fsat::LIST_BATCH)?;
+        let extra: Vec<&std::ffi::CString> = names.iter().filter(|name| !wanted.contains(fsat::text_of(name).as_str())).collect();
+        if extra.is_empty() {
+            return Ok(());
+        }
+        for name in extra {
+            fsat::remove_tree(dir, fsat::os(name))?;
+        }
+        std::fs::File::from(dir.try_clone()?).sync_all()?;
+    }
+}
+
+/// The copy of a snapshot to another file system (`EXDEV`): the listed database files of `files` of the directory
+/// `source` go into the new directory `name` of `parent` (0700), through `<name>.part`, with at most `bound` bytes in
+/// all. More names than [`RESTORABLE`] holds fail (M3: a count bound), and so does a listed file that is not a regular
+/// file with one name; each open is with no follow of a link. A failed copy leaves no directory.
+///
+/// # Errors
+///
+/// `InvalidData` for a refused snapshot or a copy over the bound; the error of the system.
+fn copy_listed(
+    source: &std::os::fd::OwnedFd,
+    parent: &std::os::fd::OwnedFd,
+    name: &str,
+    files: &[String],
+    bound: u64,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read as _};
+    if files.len() > RESTORABLE.len() {
+        return Err(Error::new(ErrorKind::InvalidData, format!("the snapshot names {} files", files.len())));
+    }
+    let part = format!("{name}.part");
+    let part_name = std::ffi::OsStr::new(&part);
+    fsat::remove_tree(parent, part_name)?;
+    fsat::mkdir_at(parent, part_name, 0o700)?;
+    let copied = (|| -> std::io::Result<()> {
+        let dest = fsat::open_dir(parent, part_name)?;
+        fsat::chmod_fd(&dest, 0o700)?;
+        let mut left = bound;
+        for file in listed_databases(files) {
+            let c_name = fsat::component(std::ffi::OsStr::new(file))?;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+            let fd = nix::fcntl::openat(source, c_name.as_c_str(), flags, Mode::empty()).map_err(fsat::io_error)?;
+            let facts = fsat::facts_of(&fd)?;
+            if facts.kind != fsat::Kind::File || facts.nlink != 1 {
+                return Err(Error::new(ErrorKind::InvalidData, format!("{file:?} of the snapshot is not a regular file with one name")));
+            }
+            let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let out = nix::fcntl::openat(&dest, c_name.as_c_str(), flags, Mode::from_bits_truncate(0o600)).map_err(fsat::io_error)?;
+            let mut out = std::fs::File::from(out);
+            let written = std::io::copy(&mut std::fs::File::from(fd).take(left.saturating_add(1)), &mut out)?;
+            left = left.checked_sub(written).ok_or_else(|| Error::new(ErrorKind::InvalidData, "the snapshot is larger than the bound"))?;
+            out.sync_all()?;
+        }
+        std::fs::File::from(dest).sync_all()
+    })();
+    if let Err(error) = copied {
+        fsat::remove_tree(parent, part_name)?;
+        return Err(error);
+    }
+    nix::fcntl::renameat(parent, part.as_str(), parent, name).map_err(fsat::io_error)?;
+    std::fs::File::from(parent.try_clone()?).sync_all()
 }
 
 /// Removes the snapshot directory of the move `id` of `slug`, with no follow of a link; an absent one is no error.
@@ -283,17 +382,55 @@ fn remove_snapshot_files(root: &std::path::Path, slug: &str, id: i64) -> std::io
         Ok(_) => {}
     }
     let slug_dir = fsat::open_dir_path(&slug_path)?;
-    fsat::remove_tree(&slug_dir, std::ffi::OsStr::new(&format!("move-{id}")))?;
+    for name in [format!("move-{id}"), format!("move-{id}.part")] {
+        fsat::remove_tree(&slug_dir, std::ffi::OsStr::new(&name))?;
+    }
     std::fs::File::from(slug_dir).sync_all()
 }
 
-/// The snapshot directories below `control/deploy/`, as (slug, move id), at most [`SWEEP_MOST`]; each directory is read
-/// in batches of at most `LIST_BATCH` names.
+/// Removes the entry `name` of `control/deploy/<slug>/` (a snapshot, a cut copy or a link), with no follow of a link.
 ///
 /// # Errors
 ///
 /// The error of the system.
-fn list_snapshots(root: &std::path::Path) -> std::io::Result<Vec<(String, i64)>> {
+fn remove_deploy_entry(root: &std::path::Path, slug: &str, name: &str) -> std::io::Result<()> {
+    let slug_dir = fsat::open_dir_path(&root.join("control").join("deploy").join(slug))?;
+    fsat::remove_tree(&slug_dir, std::ffi::OsStr::new(name))?;
+    std::fs::File::from(slug_dir).sync_all()
+}
+
+/// One entry of `control/deploy/<slug>/` that the sweep checks: `move-<id>` (any kind: a directory, or a link or a
+/// file that has the name of one) or the cut copy `move-<id>.part`.
+#[derive(Debug, Clone)]
+struct SnapshotEntry {
+    slug: String,
+    name: String,
+    id: i64,
+    part: bool,
+}
+
+impl SnapshotEntry {
+    /// The entry of the name `name` of the slug `slug`, when the name is `move-<id>` or `move-<id>.part`.
+    fn of(slug: &str, name: &str) -> Option<SnapshotEntry> {
+        let rest = name.strip_prefix("move-")?;
+        let (number, part) = match rest.strip_suffix(".part") {
+            Some(number) => (number, true),
+            None => (rest, false),
+        };
+        // Only the digits of an id: `move-+1` and `move-01` are no names of the router.
+        let id = number.parse::<i64>().ok().filter(|id| *id >= 0 && id.to_string() == number)?;
+        Some(SnapshotEntry { slug: slug.to_string(), name: name.to_string(), id, part })
+    }
+}
+
+/// The entries of `control/deploy/*/` (of the slug `only`, when given) that the sweep checks: each `move-<id>.part`,
+/// and each `move-<id>` whose id is not in `kept` (M1: a kept snapshot does not count toward the bound). At most
+/// [`SWEEP_MOST`]; each directory is read in batches of at most `LIST_BATCH` names, so the next sweep reads the rest.
+///
+/// # Errors
+///
+/// The error of the system.
+fn list_snapshots(root: &std::path::Path, only: Option<&str>, kept: &BTreeSet<i64>) -> std::io::Result<Vec<SnapshotEntry>> {
     let deploy_path = root.join("control").join("deploy");
     // No operation made `deploy/` yet: there is no snapshot.
     match std::fs::symlink_metadata(&deploy_path) {
@@ -304,18 +441,21 @@ fn list_snapshots(root: &std::path::Path) -> std::io::Result<Vec<(String, i64)>>
     let deploy = fsat::open_dir_path(&deploy_path)?;
     let mut found = Vec::new();
     fsat::for_each_name(&deploy, None, |slug| -> std::io::Result<()> {
-        if found.len() >= SWEEP_MOST || fsat::facts_at(&deploy, fsat::os(&slug))?.map(|facts| facts.kind) != Some(fsat::Kind::Dir) {
+        let Ok(text) = slug.to_str().map(str::to_string) else { return Ok(()) };
+        if found.len() >= SWEEP_MOST
+            || only.is_some_and(|only| only != text)
+            || fsat::facts_at(&deploy, fsat::os(&slug))?.map(|facts| facts.kind) != Some(fsat::Kind::Dir)
+        {
             return Ok(());
         }
-        let Ok(text) = slug.to_str().map(str::to_string) else { return Ok(()) };
         let dir = fsat::open_dir(&deploy, fsat::os(&slug))?;
         fsat::for_each_name(&dir, None, |entry| -> std::io::Result<()> {
-            let id = entry.to_str().ok().and_then(|name| name.strip_prefix("move-")).and_then(|id| id.parse::<i64>().ok());
-            if let Some(id) = id
+            let found_entry = entry.to_str().ok().and_then(|name| SnapshotEntry::of(&text, name));
+            if let Some(found_entry) = found_entry
+                && (found_entry.part || !kept.contains(&found_entry.id))
                 && found.len() < SWEEP_MOST
-                && fsat::facts_at(&dir, fsat::os(&entry))?.map(|facts| facts.kind) == Some(fsat::Kind::Dir)
             {
-                found.push((text.clone(), id));
+                found.push(found_entry);
             }
             Ok(())
         })
@@ -324,12 +464,14 @@ fn list_snapshots(root: &std::path::Path) -> std::io::Result<Vec<(String, i64)>>
 }
 
 /// The note of a move row after the close in the source (state [`MOVE_CLOSED`], then `restoring`): the files of the
-/// snapshot, which the restore writes back, and the build of the org before the move.
+/// snapshot, which the restore writes back, and the plan and the build of the org before the move, which the reopen
+/// after a restore uses (ruling 24).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ClosedNote {
     files: Vec<String>,
     build: Option<String>,
     hash: Option<String>,
+    plan: Option<String>,
 }
 
 /// The time `duration` in ms on a clock of ms.
@@ -353,8 +495,9 @@ pub(super) enum Dest {
     Placement,
     /// [`Target::Shard`].
     Named(String),
-    /// Each shard of the key, also the source (a plan change: it applies the new plan, not a new place).
-    Any,
+    /// Each shard of the key, also the source (a plan change: it applies the new plan, not a new place), with the plan
+    /// before the change: a revert puts it back.
+    Plan(Option<String>),
 }
 
 impl From<Target> for Dest {
@@ -548,43 +691,14 @@ impl Lifecycle {
         DrainOutcome { moved, stayed, stopped }
     }
 
-    /// Deletes each snapshot of a move whose time is over (ruling 24): the snapshot of a move that ended `reverted`
-    /// [`SNAPSHOT_KEEP`] after its end, and at once the snapshot of a move that ended in another state (a stop of the
-    /// router or a failed delete left it). A snapshot of a move with no end stays. Gives the count of deleted snapshots.
-    /// A failure has one `warn` line; the next sweep tries again.
+    /// Deletes each entry of `control/deploy/*/` named as a snapshot of a move whose time is over (ruling 24; C3, M1):
+    /// the snapshot of a move that ended `reverted` [`SNAPSHOT_KEEP`] after its end; at once the snapshot of a move that
+    /// ended in another state, an entry `move-<id>` that no move row names (an orphan, also a link or a file of that
+    /// name), and a cut copy `move-<id>.part` of a move that ended or that no row names. The snapshot and the copy of a
+    /// move with no end stay, and so does each other name. Each delete is with no follow of a link and has one `info`
+    /// line. Gives the count of deleted entries. A failure has one `warn` line; the next sweep tries again.
     pub async fn sweep_snapshots(&self) -> usize {
-        let inner = &self.inner;
-        let root = inner.settings.root.clone();
-        let found = match ferrobase_spawn::spawn_blocking(move || list_snapshots(&root)).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "the snapshots of the moves cannot be read; the next sweep tries again");
-                return 0;
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "the read of the snapshots of the moves stopped; the next sweep tries again");
-                return 0;
-            }
-        };
-        let now = inner.timer.now_ms();
-        let mut removed = 0;
-        for (slug, id) in found {
-            let operation = match inner.store.operation(id).await {
-                Ok(Some(operation)) => operation,
-                // No row of the router names it: it is not deleted.
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(error = %error, "the store cannot read the row of a move snapshot; the next sweep tries again");
-                    return removed;
-                }
-            };
-            let Some(ended) = operation.ended_at.filter(|_| operation.kind == MOVE_KIND) else { continue };
-            let due = operation.state != MOVE_REVERTED || now >= ended.saturating_add(ms(SNAPSHOT_KEEP));
-            if due && inner.remove_snapshot(&slug, id).await {
-                removed += 1;
-            }
-        }
-        removed
+        self.inner.sweep_snapshots_in(None).await
     }
 
     /// Runs [`Lifecycle::sweep_snapshots`] every [`SNAPSHOT_SWEEP_EVERY`] on the router's timer, until the drop of the
@@ -663,15 +777,27 @@ impl Inner {
         Some(open)
     }
 
-    /// The move of the org of `entry` to `dest`; the caller holds a place of the moves and the org lock.
+    /// The move of the org of `entry` to `dest`; the caller holds a place of the moves and the org lock. After it, the
+    /// sweep of the snapshots of that org runs (C3): an orphan of the org does not wait for the next start.
     pub(super) async fn move_locked(&self, entry: &Entry, dest: Dest) -> Result<MoveOutcome, MoveError> {
+        let outcome = self.move_steps(entry, dest).await;
+        self.sweep_snapshots_in(Some(entry.slug.clone())).await;
+        outcome
+    }
+
+    /// The steps of [`Inner::move_locked`].
+    async fn move_steps(&self, entry: &Entry, dest: Dest) -> Result<MoveOutcome, MoveError> {
         let slug = entry.slug.as_str();
         if self.halted() {
             return Err(MoveError::Halted);
         }
         let Some(source) = self.open_now(entry).map(|open| open.handle.clone()) else { return Err(MoveError::NotOpen) };
+        let old_plan = match &dest {
+            Dest::Plan(from) => from.clone(),
+            Dest::Placement | Dest::Named(_) => None,
+        };
         let choice = match dest {
-            Dest::Any => ShardChoice::Any,
+            Dest::Plan(_) => ShardChoice::Any,
             Dest::Placement => ShardChoice::Except(source.generation),
             Dest::Named(name) if name == source.name => return Err(MoveError::SameShard),
             Dest::Named(name) if !self.placement.runs(&name) => return Err(MoveError::UnknownShard),
@@ -726,7 +852,14 @@ impl Inner {
         // A failed give back has its line, and the org is pending: the keep of the snapshot gives the directory back
         // first.
         let _ = self.release(slug, &source).await;
-        let note = ClosedNote { files, build: row.build_key.clone(), hash: row.inputs_hash.clone() };
+        // The row still names the build before the move (the open in T builds the new plan); the plan of a plan change
+        // is the new one already, so the note takes the plan before it.
+        let note = ClosedNote {
+            files,
+            build: row.build_key.clone(),
+            hash: row.inputs_hash.clone(),
+            plan: Some(old_plan.unwrap_or_else(|| row.plan.clone())),
+        };
         if let Err(error) = self.keep_snapshot(slug, id, &note).await {
             entry.set(Route::Closed);
             tracing::error!(org = %slug, error = %error, "the snapshot of the moving org was not kept after the close; the org stays closed with the data of its close, and its next request opens it");
@@ -745,7 +878,7 @@ impl Inner {
             }
             Err(error) => {
                 tracing::warn!(org = %slug, error = %error, "the open of the moving org in its target failed; its snapshot is written back, and it opens again in a shard of its key");
-                self.revert(entry, id, &note.files).await
+                self.revert(entry, id, &note).await
             }
         }
     }
@@ -759,7 +892,8 @@ impl Inner {
             self.give_pending(slug, slot).await.map_err(|error| format!("the give back: {error}"))?;
         }
         let (root, owned, bound) = (self.settings.root.clone(), slug.to_string(), crate::packages::copy_bound(&self.settings));
-        ferrobase_spawn::spawn_blocking(move || keep_snapshot_files(&root, &owned, id, bound))
+        let files = note.files.clone();
+        ferrobase_spawn::spawn_blocking(move || keep_snapshot_files(&root, &owned, id, &files, bound))
             .await
             .map_err(|error| format!("the move of the snapshot stopped: {error}"))?
             .map_err(|error| format!("the move of the snapshot: {error}"))?;
@@ -770,8 +904,8 @@ impl Inner {
     /// The open in the target failed (ruling 24): the snapshot is written back and the org opens again in a shard of
     /// its key; the row ends `reverted`. When that fails, the org is unavailable: the route is closed, the row stays
     /// `restoring` (each request gets `Unavailable`), and one `error` line names the step (checklist 34).
-    async fn revert(&self, entry: &Entry, id: i64, files: &[String]) -> Result<MoveOutcome, MoveError> {
-        match self.restore_and_open(entry, id, files).await {
+    async fn revert(&self, entry: &Entry, id: i64, note: &ClosedNote) -> Result<MoveOutcome, MoveError> {
+        match self.restore_and_open(entry, id, note).await {
             Ok(parts) => {
                 if self.end_then_open(entry, parts, id, MOVE_REVERTED, "the open in the target failed").await {
                     Ok(MoveOutcome::Reverted)
@@ -797,7 +931,7 @@ impl Inner {
     /// carry 6): the row becomes `restoring` before the first write; a shard that still holds the org (an open with no
     /// answer) closes it first and the directory comes back to the router's uid, so no shard writes while the restore
     /// writes. Gives the open, or the failed step.
-    async fn restore_and_open(&self, entry: &Entry, id: i64, files: &[String]) -> Result<OpenParts, String> {
+    async fn restore_and_open(&self, entry: &Entry, id: i64, note: &ClosedNote) -> Result<OpenParts, String> {
         let slug = entry.slug.as_str();
         self.store.set_operation_state(id, OPERATION_RESTORING).await.map_err(|error| format!("the row: {error}"))?;
         self.free_holder(slug).await.map_err(|error| format!("a shard holds the org: {error}"))?;
@@ -805,12 +939,46 @@ impl Inner {
         if let Some(slot) = pending {
             self.give_pending(slug, slot).await.map_err(|error| format!("the give back: {error}"))?;
         }
-        let (org, snapshot, files) = (self.org_dir(slug), snapshot_dir(&self.settings.root, slug, id), files.to_vec());
+        let (org, snapshot, files) = (self.org_dir(slug), snapshot_dir(&self.settings.root, slug, id), note.files.clone());
         ferrobase_spawn::spawn_blocking(move || restore_snapshot(&org, &snapshot, &files))
             .await
             .map_err(|error| format!("the restore stopped: {error}"))?
             .map_err(|error| format!("the restore: {error}"))?;
+        self.put_back(slug, id, note).await?;
+        // The row names the old build: the shard that the placement picks has the old key (ruling 24).
         self.open_locked(entry, Opener::OwnOperation, &ShardChoice::Any).await.map_err(|error| format!("the open: {error}"))
+    }
+
+    /// Ruling 24: the restored data opens with the plan and the build of the org before the move (the note `note` of
+    /// the move `id`). A plan change of `--now` changed the plan before the move, and the open in T built the new plan:
+    /// the row gets the old plan (with a `plan` event) and the old build again. When the sweep of the builds deleted
+    /// the old build, the open builds the old plan again (one `warn` line).
+    async fn put_back(&self, slug: &str, id: i64, note: &ClosedNote) -> Result<(), String> {
+        let row = match self.store.org_by_slug(slug).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err("the org has no row".to_string()),
+            Err(error) => return Err(format!("the row of the org: {error}")),
+        };
+        if let Some(plan) = note.plan.as_deref().filter(|plan| *plan != row.plan) {
+            let detail = json!({ "plan": plan, "from": row.plan, "move": id, "reverted": true }).to_string();
+            self.store
+                .change_org(slug, OrgChange::Plan(plan.to_string()), "plan", self.timer.now_ms(), Some(&detail))
+                .await
+                .map_err(|error| format!("the old plan: {error}"))?;
+            tracing::warn!(org = %slug, plan = %plan, from = %row.plan, "the org has its plan before the move again");
+        }
+        let (Some(key), Some(hash)) = (note.build.as_deref(), note.hash.as_deref()) else { return Ok(()) };
+        if row.build_key.as_deref() == Some(key) && row.inputs_hash.as_deref() == Some(hash) {
+            return Ok(());
+        }
+        match self.builds.restore_build(slug, key, hash).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                tracing::warn!(org = %slug, build = %key, "the build of the org before the move was deleted; the open builds its old plan again");
+                Ok(())
+            }
+            Err(error) => Err(format!("the old build: {}", error.code())),
+        }
     }
 
     /// Ends the move row `id` with `state` and `note`, and only then opens the route with `parts`: a stop between the
@@ -838,8 +1006,68 @@ impl Inner {
         false
     }
 
-    /// Removes the snapshot of the move `id` of `slug`; true when it is gone. A failure has one `warn` line (the sweep
-    /// tries again).
+    /// [`Lifecycle::sweep_snapshots`] of the slug `only` (the end of a move of that org), or of each slug.
+    pub(super) async fn sweep_snapshots_in(&self, only: Option<String>) -> usize {
+        let now = self.timer.now_ms();
+        let kept = match self.store.kept_operations(MOVE_KIND, MOVE_REVERTED, now.saturating_sub(ms(SNAPSHOT_KEEP))).await {
+            Ok(kept) => kept,
+            Err(error) => {
+                tracing::warn!(error = %error, "the store cannot read the moves whose snapshots stay; the next sweep tries again");
+                return 0;
+            }
+        };
+        let root = self.settings.root.clone();
+        let found = match ferrobase_spawn::spawn_blocking(move || list_snapshots(&root, only.as_deref(), &kept)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "the snapshots of the moves cannot be read; the next sweep tries again");
+                return 0;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "the read of the snapshots of the moves stopped; the next sweep tries again");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for found in found {
+            // The row is read again: a move can start or end after the read of the kept moves.
+            let operation = match self.store.operation(found.id).await {
+                Ok(operation) => operation.filter(|operation| operation.kind == MOVE_KIND),
+                Err(error) => {
+                    tracing::warn!(error = %error, "the store cannot read the row of a move snapshot; the next sweep tries again");
+                    return removed;
+                }
+            };
+            let reason = match operation {
+                None => "no move row names it",
+                Some(operation) => match operation.ended_at {
+                    None => continue,
+                    Some(_) if found.part => "the copy of an ended move",
+                    Some(_) if operation.state != MOVE_REVERTED => "the move did not end reverted",
+                    Some(ended) if now >= ended.saturating_add(ms(SNAPSHOT_KEEP)) => "the keep time of the revert is over",
+                    Some(_) => continue,
+                },
+            };
+            let (root, entry) = (self.settings.root.clone(), found.clone());
+            let gone = ferrobase_spawn::spawn_blocking(move || remove_deploy_entry(&root, &entry.slug, &entry.name)).await;
+            match gone {
+                Ok(Ok(())) => {
+                    tracing::info!(org = %found.slug, entry = %found.name, reason, "the sweep removed a snapshot of a move");
+                    removed += 1;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(org = %found.slug, entry = %found.name, error = %error, "a snapshot of a move cannot be removed; the next sweep tries again");
+                }
+                Err(error) => {
+                    tracing::warn!(org = %found.slug, entry = %found.name, error = %error, "the remove of a snapshot of a move stopped; the next sweep tries again");
+                }
+            }
+        }
+        removed
+    }
+
+    /// Removes the snapshot of the move `id` of `slug` and its cut copy; true when they are gone. A failure has one
+    /// `warn` line (the sweep tries again).
     pub(super) async fn remove_snapshot(&self, slug: &str, id: i64) -> bool {
         let (root, owned) = (self.settings.root.clone(), slug.to_string());
         let removed = ferrobase_spawn::spawn_blocking(move || remove_snapshot_files(&root, &owned, id)).await;
@@ -893,10 +1121,16 @@ impl Inner {
             MOVE_CLOSED | OPERATION_RESTORING => {
                 let Some(note) = operation.detail.as_deref().and_then(|detail| serde_json::from_str::<ClosedNote>(detail).ok()) else {
                     entry.set(Route::Closed);
-                    tracing::error!(org = %slug, operation = id, "a cut move has no list of the files of its snapshot; the org stays unavailable");
+                    let snapshot = snapshot_dir(&self.settings.root, slug, id);
+                    tracing::error!(
+                        org = %slug,
+                        operation = id,
+                        snapshot = %snapshot.display(),
+                        "a cut move has no list of the files of its snapshot, so the router does not restore it, and the org stays unavailable; the operator stops the router, writes the database files of the org (orgs/{slug}/data/db/) back by hand from the snapshot move-{id} or from a backup, ends the operation {id} in router.sqlite, and starts the router"
+                    );
                     return;
                 };
-                match self.restore_and_open(entry, id, &note.files).await {
+                match self.restore_and_open(entry, id, &note).await {
                     Ok(parts) => {
                         if self.end_then_open(entry, parts, id, MOVE_REVERTED, "the router stopped during the move").await {
                             tracing::warn!(org = %slug, operation = id, "a move that a stop cut after the close was restored, and the org is open again");

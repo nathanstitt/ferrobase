@@ -44,6 +44,9 @@ pub struct FakeState {
     pub drop_open: bool,
     /// A refusal of the open of one org, by org name: the status and the code.
     pub refuse_open: BTreeMap<String, (u16, String)>,
+    /// A refusal of each open whose `set` has this key with this value (an open of one plan): the key, the value, and
+    /// the status and the code.
+    pub refuse_set: Option<(String, String, (u16, String))>,
     /// When set, each open waits for one permit of this gate after it was recorded in `opens`, before its answer.
     pub open_gate: Option<Arc<Semaphore>>,
     /// When set, each close waits for one permit of this gate after it was recorded in `closes`, before its answer.
@@ -755,6 +758,11 @@ async fn open(body: &[u8], shared: &Shared, now: u64) -> Result<Response<Full<By
     pass(gate).await;
     let mut state = lock(shared);
     if let Some((status, code)) = state.refuse_open.get(&open.org).cloned() {
+        return refused(status, &code, bytes);
+    }
+    if let Some((key, value, (status, code))) = state.refuse_set.clone()
+        && open.set.get(&key) == Some(&value)
+    {
         return refused(status, &code, bytes);
     }
     let report = OrgReport {

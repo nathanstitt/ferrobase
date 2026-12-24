@@ -24,7 +24,7 @@ use ferrobase_router::{
     builds::{Builds, build_stamp},
     lifecycle::{
         DRAIN, DrainOutcome, END_WAIT, GetError, LifeEvent, Lifecycle, MoveError, MoveOutcome, OrgRequest, RestoreStep, RouteState,
-        SNAPSHOT_KEEP, Target, restore_snapshot, restore_snapshot_traced, snapshot_dir,
+        SNAPSHOT_KEEP, Target, copy_snapshot_files, restore_snapshot, restore_snapshot_traced, snapshot_dir,
     },
     org_files::OrgFiles,
     packages::OrgOps,
@@ -113,6 +113,12 @@ struct Template {
     /// The refusals of the open of one org of the next new fakes, one fake for each, in order. Unlike
     /// `refuse_next_open`, the open comes to the fake first: its open check runs (the open hook of the world).
     refuse_org_next: VecDeque<(String, (u16, String))>,
+    /// `refuse_set` of each new fake: each open of one plan is refused.
+    refuse_set: Option<(String, String, (u16, String))>,
+    /// `drop_open` of the next new fake: its opens get no answer until a test turns it off.
+    drop_open_next: bool,
+    /// The close gate of each new fake.
+    close_gate: Option<Arc<Semaphore>>,
 }
 
 /// A hook of each open that a fake gets: the body and the generation of the shard.
@@ -270,6 +276,9 @@ impl World {
                     if let Some((org, refusal)) = template.refuse_org_next.pop_front() {
                         state.refuse_open.insert(org, refusal);
                     }
+                    state.refuse_set = template.refuse_set.clone();
+                    state.drop_open = std::mem::take(&mut template.drop_open_next);
+                    state.close_gate = template.close_gate.clone();
                 }
                 attached.push(Arc::new(Attached { handle: handle.clone(), fake }));
                 counter.send_replace(attached.len());
@@ -678,7 +687,17 @@ async fn v4_the_wait_for_requests_has_a_bound() {
     let s0 = world.shard(0).await;
     let mut task = world.spawn_move("a", Target::Placement);
     assert!(until(&mut task, s0.fake.snapshots_came(1)).await.is_some(), "the snapshot came");
-    guarded(world.clock.sleeping_until(world.clock.now_ms() + i64::try_from(DRAIN.as_millis()).unwrap())).await;
+    let drain_end = world.clock.now_ms() + i64::try_from(DRAIN.as_millis()).unwrap();
+    // A close that does not wait comes before the move sleeps: then the assertion fails (not the hang guard).
+    let closed_early = guarded(async {
+        tokio::select! {
+            biased;
+            () = s0.fake.closes_came(1) => true,
+            () = world.clock.sleeping_until(drain_end) => false,
+        }
+    })
+    .await;
+    assert!(!closed_early, "no close before the bound");
     assert_eq!(s0.fake.state().closes.len(), 0, "no close before the bound");
     world.clock.advance(DRAIN);
     assert_eq!(joined(task).await, Ok(MoveOutcome::Done));
@@ -832,7 +851,9 @@ async fn v6_restore_writes_only_listed_files() {
         let mut state = s0.fake.state();
         let files = [("data.sqlite", FAKE_SNAPSHOT.to_vec()), ("x", b"a file of no database".to_vec())];
         state.snapshot_files = Some(files.into_iter().map(|(name, bytes)| (name.to_string(), bytes)).collect());
-        state.snapshot_answer = Some(vec!["data.sqlite".to_string()]);
+        // The answer names a file that a restore does not write: the restore fails closed. (A file that the answer does
+        // not name is removed from the kept snapshot: `m4_the_kept_snapshot_holds_only_the_listed_databases`.)
+        state.snapshot_answer = Some(vec!["data.sqlite".to_string(), "x".to_string()]);
     }
     world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
     world.half_first_open();
@@ -953,7 +974,7 @@ fn v6_the_order_of_a_restore() {
 fn v6_the_restore_refuses_each_bad_snapshot() {
     type Change = fn(&RestoreScene);
     let both = ["data.sqlite", "logs.sqlite"];
-    let cases: [(&str, &[&str], Change); 10] = [
+    let cases: [(&str, &[&str], Change); 11] = [
         ("an extra file", &["data.sqlite"], |_| {}),
         ("a listed file that is a link", &both, |scene| {
             std::fs::remove_file(scene.snap.join("logs.sqlite")).unwrap();
@@ -979,6 +1000,10 @@ fn v6_the_restore_refuses_each_bad_snapshot() {
         ("a link in place of the snapshot directory", &both, |scene| {
             std::fs::rename(&scene.snap, scene.dir.path().join("real-snap")).unwrap();
             std::os::unix::fs::symlink(scene.dir.path().join("real-snap"), &scene.snap).unwrap();
+        }),
+        // M5: a second name of the same file (a hard link that a shard made to a file outside the snapshot).
+        ("a listed file with a second hard link", &both, |scene| {
+            std::fs::hard_link(scene.snap.join("data.sqlite"), scene.dir.path().join("second-name")).unwrap();
         }),
     ];
     for (what, files, change) in cases {
@@ -1450,4 +1475,297 @@ async fn v11_a_plan_change_of_a_closed_org_takes_no_place() {
     for task in [first, second] {
         assert_eq!(joined(task).await, Ok(MoveOutcome::Done));
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fix round 1 of Task 9b.
+
+/// The bodies of the opens of `slug` in all the fakes, with the generation of each shard.
+fn opens_of(world: &World, slug: &str) -> Vec<(u64, OpenBody)> {
+    let shards = world.attached.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    shards
+        .iter()
+        .flat_map(|one| {
+            let generation = one.handle.generation;
+            one.fake.state().opens.clone().into_iter().filter(|open| open.org == slug).map(move |open| (generation, open))
+        })
+        .collect()
+}
+
+/// The upload limit of the plan of an open: `5` for `shared`, `50` for `bigger`.
+fn upload_mb(open: &OpenBody) -> Option<&str> {
+    open.set.get("files.maxUploadMb").map(String::as_str)
+}
+
+/// Makes `slug` of the plan `shared` with a stale hash and opens it: its first open builds, so its build is a real build
+/// of the plan `shared` below `builds/`. Gives its row after the open.
+async fn built_and_open(world: &World, slug: &str) -> ferrobase_router::store::OrgRow {
+    world.ready(slug, "shared", 1).await;
+    world.store.set_build(slug, &key_for(1), "stale").await.unwrap();
+    world.open(slug).await;
+    world.store.org_by_slug(slug).await.unwrap().unwrap()
+}
+
+/// C2 (ruling 24, I1): `org plan --now` of an open org whose open with the new plan fails in each shard. The snapshot is
+/// written back and the org opens again with its OLD plan and its OLD build (the row names them again), so the retry
+/// does not fail on the plan again. The fake build writes the same output for each plan, so the old and the new build
+/// have one key and differ by the hash of their inputs. The twin is `c2_twin_plan_now_opens_with_the_new_build`.
+#[tokio::test]
+async fn c2_a_failed_plan_now_reopens_with_the_old_plan_and_build() {
+    let world = World::start("cap = 3\n", "").await;
+    let old = built_and_open(&world, "a").await;
+    let old_prebuilt = opens_of(&world, "a")[0].1.prebuilt.clone();
+    let refusal = ("files.maxUploadMb".to_string(), "50".to_string(), (500, "open_failed".to_string()));
+    world.shard(0).await.fake.state().refuse_set = Some(refusal.clone());
+    world.template().refuse_set = Some(refusal);
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    let answer = admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await;
+    assert!(answer.is_err(), "the new plan did not apply: {answer:?}");
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    assert_eq!(row.plan, "shared", "the row has the old plan again");
+    assert_eq!((&row.build_key, &row.inputs_hash), (&old.build_key, &old.inputs_hash), "the row has the old build again");
+    let opens = opens_of(&world, "a");
+    let refused: Vec<&OpenBody> = opens.iter().map(|(_, open)| open).filter(|open| upload_mb(open) == Some("50")).collect();
+    assert_eq!(refused.len(), 1, "one open with the new plan: {opens:?}");
+    let kept: Vec<&OpenBody> = opens.iter().map(|(_, open)| open).filter(|open| upload_mb(open) == Some("5")).collect();
+    assert_eq!(kept.len(), 2, "the first open and the open after the restore: {opens:?}");
+    assert!(kept.iter().all(|open| open.prebuilt == old_prebuilt), "each open of the old plan has the old build: {opens:?}");
+    assert!(world.open_in("a").is_some(), "the org is open with its old plan");
+}
+
+/// The twin of `c2_a_failed_plan_now_reopens_with_the_old_plan_and_build`: with no refusal the move ends `done`, and the
+/// org opens with the new plan and its new build.
+#[tokio::test]
+async fn c2_twin_plan_now_opens_with_the_new_build() {
+    let world = World::start("cap = 3\n", "").await;
+    let old = built_and_open(&world, "a").await;
+    let old_prebuilt = opens_of(&world, "a")[0].1.prebuilt.clone();
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await.unwrap();
+    assert_eq!(world.operations("a").await, [op("move", "done", true)]);
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    assert_eq!(row.plan, "bigger");
+    // The fake build writes the same output for each plan, so the builds differ by the hash of their inputs.
+    assert_ne!(row.inputs_hash, old.inputs_hash, "the new build");
+    let opens = opens_of(&world, "a");
+    assert_eq!(opens.len(), 2);
+    assert_eq!(upload_mb(&opens[1].1), Some("50"));
+    assert_eq!(opens[1].1.prebuilt, old_prebuilt.parent().unwrap().join(row.build_key.unwrap()));
+}
+
+/// Plants the entries of `control/deploy/<slug>/` of the sweep tests: an orphan `move-99/` with a file, a cut copy
+/// `move-98.part/`, a link `move-97` to a directory outside (with a file), and a file `notes`, which is no snapshot.
+/// Gives the outside directory.
+fn plant_orphans(root: &Path, parent: &Path, slug: &str) -> PathBuf {
+    let deploy = root.join("control").join("deploy").join(slug);
+    for dir in ["move-99", "move-98.part"] {
+        std::fs::create_dir_all(deploy.join(dir)).unwrap();
+        std::fs::write(deploy.join(dir).join("data.sqlite"), "old").unwrap();
+    }
+    let outside = parent.join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "a file outside").unwrap();
+    std::os::unix::fs::symlink(&outside, deploy.join("move-97")).unwrap();
+    std::fs::write(deploy.join("notes"), "no snapshot").unwrap();
+    outside
+}
+
+/// Checks the entries of [`plant_orphans`] after a sweep: the orphans, the cut copy and the link are gone (the link
+/// itself, not its target), and `notes` stays.
+fn swept(root: &Path, outside: &Path, slug: &str) {
+    let deploy = root.join("control").join("deploy").join(slug);
+    for name in ["move-99", "move-98.part", "move-97"] {
+        assert!(std::fs::symlink_metadata(deploy.join(name)).is_err(), "{name} is removed");
+    }
+    assert_eq!(std::fs::read_to_string(outside.join("kept")).unwrap(), "a file outside", "the link was not followed");
+    assert!(deploy.join("notes").exists(), "a name that is not move-<id> stays");
+}
+
+/// C3 and M1: at the next start of the router, a snapshot directory with no row (an orphan), a cut copy `.part` and a
+/// link named as a snapshot are removed, with no follow of the link; a name that is not `move-<id>` stays. The twin in
+/// the same test: the snapshot of a `reverted` move younger than 7 days stays.
+#[test]
+fn c3_an_orphan_snapshot_goes_at_the_next_start() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    let kept = first.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), true, "cap = 3\n", "").await;
+        world.ready("a", "shared", 1).await;
+        world.open("a").await;
+        world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+        assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
+        snapshot_dir(&world.root, "a", world.move_id("a").await)
+    });
+    first.shutdown_background();
+    wait_stopped_children(parent.path());
+    let root = parent.path().join("root");
+    let outside = plant_orphans(&root, parent.path(), "a");
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Arc::clone(&parent), false, "cap = 3\n", "").await;
+        swept(&world.root, &outside, "a");
+        assert!(kept.exists(), "the snapshot of a reverted move younger than 7 days stays");
+    });
+}
+
+/// C3: the end of a move removes the orphans of its org (as the start does). The twin: the snapshot of that move, which
+/// ended `reverted`, stays.
+#[tokio::test]
+async fn c3_an_orphan_snapshot_goes_after_a_move_ends() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let outside = plant_orphans(&world.root, world.parent.path(), "a");
+    world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
+    swept(&world.root, &outside, "a");
+    assert!(snapshot_dir(&world.root, "a", world.move_id("a").await).exists(), "the snapshot of this move stays");
+}
+
+/// Plants a `move` row of `slug` in the state `closed` with `detail`, and its snapshot (0700, one main database of the
+/// bytes `FAKE_SNAPSHOT`): a move whose end was not written. Gives the id of the row.
+async fn closed_move(world: &World, slug: &str, detail: &str) -> i64 {
+    let row = world.store.org_by_slug(slug).await.unwrap().unwrap();
+    let id = world.store.start_operation(&row.id, "move", world.clock.now_ms()).await.unwrap();
+    let snapshot = snapshot_dir(&world.root, slug, id);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(snapshot.join("data.sqlite"), FAKE_SNAPSHOT).unwrap();
+    world.store.set_operation_step(id, "closed", detail).await.unwrap();
+    id
+}
+
+/// I2: a `move` row left `closed` (the end of a move was not written) is tried again by the retry of the restores, with
+/// no restart: the snapshot is written back, and the org opens. The twin with a note that does not parse is
+/// `i2_a_closed_move_with_no_note_names_the_operator_action`.
+#[tokio::test]
+async fn i2_the_retry_restores_a_closed_move() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    let note = format!(
+        r#"{{"files":["data.sqlite"],"build":"{}","hash":"{}","plan":"shared"}}"#,
+        row.build_key.clone().unwrap(),
+        row.inputs_hash.clone().unwrap()
+    );
+    // The org opened once (so it has its directory) and is closed, as after the close of a move.
+    world.open("a").await;
+    assert!(world.lifecycle.close("a").await.unwrap());
+    closed_move(&world, "a", &note).await;
+    assert!(matches!(world.get("a").await, Err(GetError::Unavailable { .. })), "no open while the move has no end");
+    let admin = Admin::start(world.store.clone(), &world.settings, Arc::new(world.ops.clone()), Arc::clone(&world.timer)).await.unwrap();
+    assert_eq!(guarded(admin.retry_restores()).await, ["a"]);
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), FAKE_SNAPSHOT, "the snapshot was written back");
+    assert!(world.open_in("a").is_some());
+}
+
+/// I2: a `closed` move row whose note does not parse: the retry tries it, the org stays unavailable, the row stays, and
+/// the one `error` line says what the operator does.
+#[tokio::test]
+async fn i2_a_closed_move_with_no_note_names_the_operator_action() {
+    let capture = Capturing::start();
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    let id = closed_move(&world, "a", "not a note").await;
+    let admin = Admin::start(world.store.clone(), &world.settings, Arc::new(world.ops.clone()), Arc::clone(&world.timer)).await.unwrap();
+    assert_eq!(guarded(admin.retry_restores()).await, ["a"]);
+    assert_eq!(world.operations("a").await, [op("move", "closed", false)]);
+    assert!(matches!(world.get("a").await, Err(GetError::Unavailable { .. })));
+    let lines = error_lines(&capture);
+    let action: Vec<&String> = lines.iter().filter(|line| line.contains("the operator")).collect();
+    assert_eq!(action.len(), 1, "one line names the operator action: {lines:?}");
+    assert!(action[0].contains(&format!("move-{id}")) && action[0].contains("router.sqlite"), "{lines:?}");
+}
+
+/// M2 (risk 2): the open in T gets no answer, so T holds the org (checklist 4). Before the restore writes, the router
+/// closes the org in T; the restore comes only after that close, and the org opens again with the snapshot's data.
+#[tokio::test]
+async fn m2_an_open_with_no_answer_in_t_is_closed_before_the_restore() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let gate = Arc::new(Semaphore::new(0));
+    {
+        let mut template = world.template();
+        template.drop_open_next = true;
+        template.close_gate = Some(Arc::clone(&gate));
+    }
+    let seen: Arc<Mutex<Vec<OpenSeen>>> = Arc::new(Mutex::new(Vec::new()));
+    let (recorded, attached) = (Arc::clone(&seen), Arc::clone(&world.attached));
+    world.on_open(move |open, generation| {
+        let db = open.data.join("db");
+        let mut seen = recorded.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push((generation, std::fs::read(db.join("data.sqlite")).ok()));
+        if seen.len() == 1 {
+            half_open(&db);
+        }
+        // The open that gets no answer is the first one in this shard; a later open there gets its answer.
+        let mine = attached.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|one| one.handle.generation == generation).cloned();
+        if let Some(one) = mine {
+            one.fake.state().drop_open = false;
+        }
+    });
+    let mut task = world.spawn_move("a", Target::Placement);
+    let t = until(&mut task, world.shard(1)).await;
+    assert!(t.is_some(), "the move starts a target");
+    let t = t.unwrap();
+    assert!(until(&mut task, t.fake.closes_came(1)).await.is_some(), "the router closes the org in T, which holds it");
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), HALF, "no restore before T closed the org");
+    gate.add_permits(16);
+    assert_eq!(joined(task).await, Ok(MoveOutcome::Reverted));
+    let last = seen.lock().unwrap_or_else(PoisonError::into_inner).last().cloned();
+    assert_eq!(last.and_then(|(_, bytes)| bytes), Some(FAKE_SNAPSHOT.to_vec()), "the reopen came after the restore");
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// M3: the copy of a snapshot to another file system copies only the listed database files and has bounds: more names
+/// than `RESTORABLE` holds, or more bytes than the bound, fail with no copy left. The twin copies the listed files.
+#[test]
+fn m3_the_copy_of_a_snapshot_has_bounds() {
+    let scene = restore_scene();
+    std::fs::write(scene.snap.join("x"), "a file that the answer names").unwrap();
+    std::fs::write(scene.snap.join("y"), "a file that the answer does not name").unwrap();
+    let copy = scene.dir.path().join("copy");
+    let over = listed(&["data.sqlite", "logs.sqlite", "x"]);
+    assert!(copy_snapshot_files(&scene.snap, &copy, &over, 1 << 20).is_err(), "more names than RESTORABLE are refused");
+    assert!(std::fs::symlink_metadata(&copy).is_err(), "no copy is left");
+    let both = listed(&["data.sqlite", "logs.sqlite"]);
+    assert!(copy_snapshot_files(&scene.snap, &copy, &both, 4).is_err(), "more bytes than the bound are refused");
+    assert!(std::fs::symlink_metadata(&copy).is_err(), "no copy is left");
+    let copied = copy_snapshot_files(&scene.snap, &copy, &both, 1 << 20);
+    assert!(copied.is_ok(), "the twin: the listed files are copied: {copied:?}");
+    assert_eq!(names_in(&copy), set_of(&["data.sqlite", "logs.sqlite"]));
+    assert_eq!(mode_of(&copy), 0o700);
+    assert_eq!(std::fs::read(copy.join("data.sqlite")).unwrap(), FAKE_SNAPSHOT);
+}
+
+/// M4: the kept snapshot holds only the listed database files: a file and a link that the answer does not name are
+/// removed when the snapshot goes below `control/deploy/` (the link with no follow), so the revert passes.
+#[tokio::test]
+async fn m4_the_kept_snapshot_holds_only_the_listed_databases() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let outside = world.parent.path().join("outside");
+    std::fs::write(&outside, "a file outside the snapshot").unwrap();
+    let s0 = world.shard(0).await;
+    {
+        let mut state = s0.fake.state();
+        let files = [("data.sqlite", FAKE_SNAPSHOT.to_vec()), ("x", b"data parked by the shard".to_vec())];
+        state.snapshot_files = Some(files.into_iter().map(|(name, bytes)| (name.to_string(), bytes)).collect());
+        state.snapshot_links.insert("y".to_string(), outside.clone());
+        state.snapshot_answer = Some(vec!["data.sqlite".to_string()]);
+    }
+    world.template().refuse_org_next.push_back(("a".to_string(), (500, "open_failed".to_string())));
+    world.half_first_open();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Reverted));
+    let kept = snapshot_dir(&world.root, "a", world.move_id("a").await);
+    assert_eq!(names_in(&kept), set_of(&["data.sqlite"]), "only the listed database stays");
+    assert_eq!(names_in(&world.db("a")), set_of(&["data.sqlite"]));
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), FAKE_SNAPSHOT);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "a file outside the snapshot", "the link was not followed");
 }

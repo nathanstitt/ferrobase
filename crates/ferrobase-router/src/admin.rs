@@ -660,7 +660,15 @@ impl Admin {
                 return Vec::new();
             }
         };
-        let restoring: Vec<OperationRow> = operations.into_iter().filter(|operation| operation.state == OPERATION_RESTORING).collect();
+        // A move row left `closed` (the end of its move was not written) is tried again too (9-3 checklist 23): its org
+        // does not open until the row ends. A move that runs holds its org lock; its row is read again under that lock.
+        let restoring: Vec<OperationRow> = operations
+            .into_iter()
+            .filter(|operation| {
+                operation.state == OPERATION_RESTORING
+                    || (operation.kind == crate::lifecycle::MOVE_KIND && operation.state == crate::lifecycle::MOVE_CLOSED)
+            })
+            .collect();
         if restoring.is_empty() {
             return Vec::new();
         }
@@ -926,7 +934,8 @@ impl Admin {
             let (op, needs) = if now { ("org plan --now", "active") } else { ("org plan", "provisioning, active or suspended") };
             return Err(AdminError::bad_status(&org, op, needs));
         }
-        let detail = json!({ "plan": plan, "now": now }).to_string();
+        // `from` is the plan before: a move of `--now` whose open fails puts it back (9-3 ruling 24).
+        let detail = json!({ "plan": plan, "now": now, "from": org.plan }).to_string();
         self.store.change_org(slug, OrgChange::Plan(plan.to_owned()), "plan", self.timer.now_ms(), Some(&detail)).await?;
         let org = self.org(slug).await?;
         if now {
