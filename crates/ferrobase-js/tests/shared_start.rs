@@ -89,6 +89,59 @@ fn an_ahead_call_starts_before_earlier_low_calls() {
     }
 }
 
+/// The rounds of `a_started_job_is_not_cut_when_its_start_and_its_start_bound_are_ready_at_once`. The select of an attempt
+/// takes a random first branch, so one round of the old code can take the start by chance. In 4 of the 5 orders of its
+/// branches the bound comes before the events, so 8 rounds make a pass of the old code about 1 in 390,000 (the old
+/// code cut J in each of the 8 rounds of the first run).
+const RACE_ROUNDS: usize = 8;
+
+/// One round of the race of review Minor 1 of g105: the attempt of job J sees its `Started` and the end of its start
+/// bound in the same poll. The calls run on a current-thread tokio runtime that only the test drives, so the attempt
+/// of J is not polled between the two events. Job A holds the one thread at its gate; J (limit 10 s) has its place at
+/// 0 s and waits in the mailbox. At 9 s the gate of A opens; the thread starts J (before its bound), and J sends
+/// `Started` and then its end. The clock moves to 11 s (past the bound of 10 s) and the test wakes the held limits.
+/// Only then does the runtime run again: the attempt must take the start, and J ends `Ok`, not `Timeout(Call)`.
+fn start_and_bound_at_once() -> Result<String, CallError> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (pool, timer) = support::pool_timed(BLOCKS, shared_settings(1, 8));
+    pool.hold_limits_for_tests();
+    let gates: Vec<_> = ["a", "j"].iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
+    let a = spawn_job(&runtime, &pool, "block-a", HOUR);
+    let j = spawn_job(&runtime, &pool, "block-j", Duration::from_secs(10));
+    let waiter = pool.clone();
+    runtime
+        .block_on(runtime.spawn_blocking(move || {
+            seen(&waiter, "block:a");
+            wait_for_shared(&waiter, |counts| counts.begun_calls == 2 && counts.started_limits == 2);
+        }))
+        .unwrap();
+    // The runtime does not run from here: the attempt of J reads no event until the test drives it again.
+    timer.advance(Duration::from_secs(9));
+    // The gate of J opens first, so J runs to its end with no wait. Then A ends, J starts at 9 s and ends, and the thread
+    // parks: J's `Started` and its end wait in its channel. The record of `block:j` is made by the attempt of J, which
+    // does not run now, so the test waits for the park of the thread.
+    gates[1].send(()).unwrap();
+    gates[0].send(()).unwrap();
+    pool.wait_for_shared_parked_for_tests(0);
+    timer.advance(Duration::from_secs(2));
+    {
+        // The wake needs the handle of the runtime, but it does not run the runtime.
+        let _context = runtime.enter();
+        pool.wake_limits_for_tests();
+    }
+    let result = runtime.block_on(runtime.spawn_blocking(move || job_result(&j, "J"))).unwrap();
+    assert_eq!(runtime.block_on(runtime.spawn_blocking(move || job_result(&a, "A"))).unwrap(), Ok("1".to_string()));
+    result
+}
+
+/// Review Minor 1 of g105. A started job whose `Started` and start bound are ready in one poll runs to its end: the
+/// bound does not cut a call that has started.
+#[test]
+fn a_started_job_is_not_cut_when_its_start_and_its_start_bound_are_ready_at_once() {
+    let results: Vec<_> = (0..RACE_ROUNDS).map(|_| start_and_bound_at_once()).collect();
+    assert_eq!(results, vec![Ok("1".to_string()); RACE_ROUNDS], "each round: J started, so its bound does not cut it");
+}
+
 /// Review Focus 1. A low job L, then three route-class calls, wait behind job A. The ahead calls go first, and L still
 /// starts after them: priority never keeps a low call from its start.
 #[test]
@@ -120,10 +173,15 @@ fn a_low_call_still_starts_after_the_ahead_calls() {
 /// Review Focus 3. A raised route call (2 places of a thread of 4) waits with a low job L that came before it. The
 /// thread keeps 3 idle runtimes of one place: with them the raised call does not fit, so the engine must drop one
 /// before the start. The raised call starts first, each call ends, and no peak of the thread passes its memory.
+///
+/// The order is read from the thread, not from the order of the records: each request is recorded by the task of its
+/// own call, so two calls can record in either order. L holds the whole thread at its gate. While it holds it, no call
+/// can start, so `wait:raised` comes only when the raised call started before L. With the gate of L closed, a raised
+/// call that did not start first never makes the request, and the wait fails at `HANG_GUARD`.
 #[test]
 fn a_raised_ahead_call_keeps_its_places_rule_with_low_calls_waiting() {
     let body = "jobs.define('block-x', () => { __test.block('x'); return 1 })
-jobs.define('mark-l', () => { __test.mark('l'); return 1 })
+jobs.define('block-l', () => { __test.block('l'); return 1 })
 ";
     let settings = PoolSettings { idle_runtimes: 3, ..shared_settings(1, 4) };
     let routes = support::RoutePool::start_with(&[("notes", Some(2 * support::CALL_MEMORY))], settings, body);
@@ -136,19 +194,23 @@ jobs.define('mark-l', () => { __test.mark('l'); return 1 })
         assert_eq!(job_result(hold, "hold"), Ok("\"held\"".to_string()));
     }
     let gate = pool.shared_gate_for_tests(0, "x");
+    let gate_l = pool.shared_gate_for_tests(0, "l");
     let x = spawn_job(&routes.runtime, pool, "block-x", HOUR);
     seen(pool, "block:x");
-    let l = spawn_job(&routes.runtime, pool, "mark-l", HOUR);
+    let l = spawn_job(&routes.runtime, pool, "block-l", HOUR);
     wait_for_shared(pool, |counts| counts.begun_calls == 5);
     let raised = routes.spawn_route("notes", "/big/raised");
     wait_for_shared(pool, |counts| counts.begun_calls == 6);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("1".to_string()));
+    // L holds the thread from here until its gate opens.
+    seen(pool, "block:l");
+    // The raised route starts before L: its request comes while L holds the thread.
+    seen(pool, "wait:raised");
+    gate_l.send(()).unwrap();
     assert_eq!(job_result(&l, "L"), Ok("1".to_string()));
     pool.open_for_tests("raised");
     assert_eq!(routes.status(raised), 200);
-    let order: Vec<String> = pool.requests_for_tests().into_iter().filter(|text| text == "wait:raised" || text == "mark:l").collect();
-    assert_eq!(order, ["wait:raised", "mark:l"], "the raised route starts before L");
     let peaks = pool.memory_peaks_of_shared_for_tests();
     assert!(peaks.iter().all(|peak| *peak <= 4 * support::CALL_MEMORY), "a peak passes the thread memory: {peaks:?}");
 }

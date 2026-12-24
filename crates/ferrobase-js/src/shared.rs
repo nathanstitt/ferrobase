@@ -1445,6 +1445,16 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
     Ok(thread)
 }
 
+/// Moves each event that waits in `events` to the end of `later`, in its order. True when a `Started` is among them.
+fn started_in_channel(events: &mut tokio::sync::mpsc::UnboundedReceiver<CallEvent>, later: &mut VecDeque<CallEvent>) -> bool {
+    let mut started = false;
+    while let Ok(event) = events.try_recv() {
+        started |= matches!(event, CallEvent::Started);
+        later.push_back(event);
+    }
+    started
+}
+
 /// True when `text` is a request of the database primitive: a JSON object that is not a side request.
 fn is_database(text: &str) -> bool {
     is_primitive(text) && side_kind(text).is_none()
@@ -1487,7 +1497,10 @@ impl CallLimit {
         call_limit
     }
 
-    /// The limit now ends at `end`, and its wall time runs again from the next poll.
+    /// The limit now ends at `end`. Its wall time runs again from its first poll: the next poll of the attempt, or, in a
+    /// build with `test-support`, the poll of `prime` here at the rearm. A held limit of such a build does not run by wall
+    /// time: it ends at an `end_limits` of the test after the first poll of the limit before the rearm (a rearm keeps that
+    /// start), or at a wake of the test when the pool's timer is past `end`.
     fn rearm(&mut self, end: Instant) {
         self.ended = self.ending_at(end);
         #[cfg(feature = "test-support")]
@@ -1805,8 +1818,9 @@ impl Place {
                     }
                     // The thread is parked, no event waits in the channel, and the call has only timers open: it waits
                     // for time. The wait is registered with the clock before the pool says so, so the clock knows the
-                    // time that the run has to move it to. The events come first in this select, and a turn sends its
-                    // requests before its message ends, so an event that the turn made is read before the count is 0.
+                    // time that the run has to move it to. The select is not biased, so this branch checks that no event
+                    // waits in the channel before it engages; a turn sends its requests before its message ends, so an
+                    // event that the turn made is in the channel before the count is 0.
                     Some(()) = async {
                         match parked.as_mut() {
                             Some(parked) => parked.wait_for(|pending| *pending == 0).await.ok().map(|_| ()),
@@ -1829,6 +1843,13 @@ impl Place {
                         continue;
                     }
                     () = limit.ended() => {
+                        // The select takes a random first branch, so the end of the start bound of an `after` run or a
+                        // job can win over a `Started` that is in the channel too (review Minor 1 of g105). A call that
+                        // started is not cut by its start bound: the events go to `later` in their order, and the
+                        // `Started` among them rearms the limit from the start.
+                        if run_limit.is_some() && !started && started_in_channel(&mut events, &mut later) {
+                            continue;
+                        }
                         side.clear();
                         guard.armed = false;
                         if let Some(runtime) = self.thread.runtime().as_ref() {
