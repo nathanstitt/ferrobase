@@ -4,8 +4,8 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use ferrobase_data::{
-    CollectionName, Database, DbError, MAX_READ_PIECES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess, PackageName, Piece,
-    Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
+    CollectionName, Database, DbError, FrozenTimer, MAX_READ_PIECES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess,
+    PackageName, Piece, Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
 };
 
 use crate::{auth_fixture, support};
@@ -58,8 +58,12 @@ fn user(short: &str) -> User {
 }
 
 /// A database with the tables of `schema` and the rows `rows` (static SQL of the test).
+///
+/// The timer is frozen: no test here is of a time limit, and the statements at the size limits (32,766 values, 2 MiB of
+/// text) can take more than the 1 s of `db_transaction` on a loaded debug build, and the read then fails by the clock.
 fn open_with(dir: &Path, schema: Schema, rows: &'static str) -> Database {
-    let db = Database::open(&dir.join("data"), schema.clone(), Options::default()).unwrap();
+    let options = Options { hook_timer: Arc::new(FrozenTimer::new()), ..Options::default() };
+    let db = Database::open(&dir.join("data"), schema.clone(), options).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(rows))).unwrap().unwrap();
     db
