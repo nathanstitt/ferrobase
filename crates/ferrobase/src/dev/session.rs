@@ -1317,6 +1317,10 @@ impl OpenFiles {
     /// a package path to the package first, and a package path keeps both checks). `None`: the refusal stands. The
     /// router never runs, so no route gets the request. An answer of the site with no mark of a file of `public/` is
     /// 403 (fail closed; the one read lock makes it a case that does not occur).
+    ///
+    /// A path of a route of the dev router or of a native engine (`/api/<package>/x`, `/message`, a bundle) gets the
+    /// file here, where a request of the dev page gets the route. This difference is accepted: no route runs for another
+    /// site, and the bytes are public. A check of each route here would be a second list of the routes.
     fn public_file(&self, request: &Request, lists: &Lists, peer: std::net::IpAddr) -> Option<Response> {
         let (method, uri, headers) = (request.method(), request.uri(), request.headers());
         if method != Method::GET && method != Method::HEAD {
@@ -2197,7 +2201,10 @@ impl DevSession {
                         }
                     };
                     // A package or a native answer keeps the resource policy; only the site marks a file of `public/`.
-                    if file_route || response.extensions().get::<guard::PublicFile>().is_some() {
+                    // A file download keeps its own policy: only a file of `public/` gets the frame headers.
+                    if response.extensions().get::<guard::PublicFile>().is_some() {
+                        guard::protect_public(response.headers_mut());
+                    } else if file_route {
                         guard::protect_open(response.headers_mut());
                     } else {
                         guard::protect(response.headers_mut());
