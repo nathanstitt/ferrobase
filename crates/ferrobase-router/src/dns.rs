@@ -11,8 +11,11 @@ use std::{future::Future, net::SocketAddr, pin::Pin};
 use hickory_resolver::{
     TokioResolver,
     config::{ConnectionConfig, NameServerConfig, ResolverConfig},
-    net::{NetError, runtime::TokioRuntimeProvider},
-    proto::rr::{Name, RData, RecordType},
+    net::{DnsError, NetError, NoRecords, runtime::TokioRuntimeProvider},
+    proto::{
+        op::ResponseCode,
+        rr::{Name, RData, RecordType},
+    },
 };
 
 /// The most records of one answer: the records after it are dropped (a hostile zone cannot fill the memory).
@@ -112,9 +115,16 @@ impl HickoryDns {
     }
 }
 
-/// The answer of a failed lookup: NXDOMAIN and NODATA are definitive, each other failure is not.
+/// The answer of a failed lookup: a "no records" answer with the response code NXDOMAIN, or NOERROR (NODATA), is
+/// definitive; each other failure (SERVFAIL, REFUSED, a time-out, a "no records" error with another code) is not
+/// (checklist 33).
 fn failure(error: &NetError) -> Lookup<Vec<String>> {
-    if error.is_nx_domain() || error.is_no_records_found() { Lookup::NoRecords } else { Lookup::Failed }
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords { response_code: ResponseCode::NXDomain | ResponseCode::NoError, .. })) => {
+            Lookup::NoRecords
+        }
+        _ => Lookup::Failed,
+    }
 }
 
 fn cname_of(data: &RData) -> Option<String> {
@@ -289,5 +299,34 @@ mod fake {
         fn mx<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
             Box::pin(self.answer(name, Kind::Mx))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_resolver::{
+        net::{DnsError, NetError, NoRecords},
+        proto::op::{Query, ResponseCode},
+    };
+
+    use super::{Lookup, failure};
+
+    /// A "no records" error of the resolver with the response code `code`.
+    fn no_records(code: ResponseCode) -> NetError {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(Query::default(), code)))
+    }
+
+    /// Checklist 33: only NXDOMAIN and NODATA (NOERROR with no answer) are a definitive "no"; SERVFAIL, REFUSED, a
+    /// time-out and a "no records" error with another response code are not.
+    #[test]
+    fn only_nxdomain_and_nodata_are_no() {
+        assert_eq!(failure(&no_records(ResponseCode::NXDomain)), Lookup::NoRecords);
+        assert_eq!(failure(&no_records(ResponseCode::NoError)), Lookup::NoRecords);
+        for code in [ResponseCode::ServFail, ResponseCode::Refused, ResponseCode::FormErr, ResponseCode::NotAuth] {
+            assert_eq!(failure(&no_records(code)), Lookup::Failed, "no records with {code:?}");
+            assert_eq!(failure(&NetError::Dns(DnsError::ResponseCode(code))), Lookup::Failed, "{code:?}");
+        }
+        assert_eq!(failure(&NetError::Timeout), Lookup::Failed);
+        assert_eq!(failure(&NetError::ConnectionClosed), Lookup::Failed);
     }
 }

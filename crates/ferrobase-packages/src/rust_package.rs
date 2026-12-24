@@ -194,7 +194,7 @@ pub struct PackageContext {
     convert: Option<PackageConvert>,
     /// The supervisor of the server: the events of the package go to it (plan 9-1, ruling 22).
     supervisor: Arc<dyn Supervisor>,
-    /// The value of the core key `supervisor.verifyName` (plan 9-3, Q9), when the supervisor set it.
+    /// The value of the core key `supervisor.verifyName` (plan 9-3, Q9), when the settings set it.
     verify_name: Option<String>,
 }
 
@@ -300,8 +300,9 @@ impl PackageContext {
     }
 
     /// The name that a DNS proof of a custom name must point to (the core key `supervisor.verifyName`, plan 9-3, Q9): a
-    /// CNAME to it, or the TXT text `ferrobase-verify=<it>` at `_ferrobase.<name>`. Only the supervisor of a shard sets
-    /// the key; `None` with no supervisor.
+    /// CNAME to it, or the TXT text `ferrobase-verify=<it>` at `_ferrobase.<name>`. In a shard the supervisor (the
+    /// router) sets the key, and a plan cannot set it. In plain `serve` it comes from the settings like each other key
+    /// (an env variable or a settings file of the operator can set it); `None` when nothing sets it.
     #[must_use]
     pub fn verify_name(&self) -> Option<&str> {
         self.verify_name.as_deref()

@@ -447,6 +447,16 @@ async fn t22_hostname_rows() {
     assert_eq!(names_in(&store.hostnames_of(&acme.id).await.unwrap()), ["a.example", "b.example", "shop.example"].into());
     assert_eq!(names_in(&store.hostnames_of(&beta.id).await.unwrap()), ["c.example", "old.example"].into());
 
+    // Only a verified row can be the primary (plan 9-3, ruling 13): a pending row is `NotVerified`, and nothing changes.
+    let error = store.set_primary(&acme.id, Some("a.example")).await.unwrap_err();
+    assert!(matches!(error, StoreError::NotVerified), "{error:?}");
+    assert_eq!(error.code(), "not_verified");
+    assert!(store.hostnames_of(&acme.id).await.unwrap().iter().all(|row| !row.primary));
+    let verify = NameCheck { state: NameState::Verified, at: 800, fails: 0 };
+    for (name, org) in [("a.example", &acme.id), ("b.example", &acme.id), ("old.example", &beta.id)] {
+        store.set_hostname_state(name, org, verify).await.unwrap();
+    }
+
     // One primary for each org: a second `set_primary` clears the first; the primary of another org stays.
     store.set_primary(&acme.id, Some("shop.example")).await.unwrap();
     store.set_primary(&beta.id, Some("old.example")).await.unwrap();
@@ -461,6 +471,12 @@ async fn t22_hostname_rows() {
     store.set_primary(&acme.id, None).await.unwrap();
     assert!(primaries(store.hostnames_of(&acme.id).await.unwrap()).is_empty());
     assert_eq!(primaries(store.hostnames_of(&beta.id).await.unwrap()), ["old.example"]);
+    // A demoted row (verified, then pending again) is `NotVerified` too, and the primary of the org stays.
+    store.set_primary(&acme.id, Some("a.example")).await.unwrap();
+    store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Pending, at: 900, fails: 0 }).await.unwrap();
+    let error = store.set_primary(&acme.id, Some("shop.example")).await.unwrap_err();
+    assert!(matches!(error, StoreError::NotVerified), "{error:?}");
+    assert_eq!(primaries(store.hostnames_of(&acme.id).await.unwrap()), ["a.example"]);
     store.set_primary(&acme.id, Some("b.example")).await.unwrap();
 
     // A remove by another org is `UnknownName` and the row stays; the remove by the holder deletes it.

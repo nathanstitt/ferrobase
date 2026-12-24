@@ -234,11 +234,8 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     };
     let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer)).await?.with_hostnames(hostnames.clone());
     for slug in admin.resume_purges() {
+        // `Hostnames::start` removed the custom host names of the org already.
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
-        // A purge that a stop cut frees the custom host names of its org too.
-        if let Some(org) = store.org_by_slug(slug).await? {
-            hostnames.org_changed(&org).await;
-        }
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
@@ -277,7 +274,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     // `router.tls.httpBind`: only HTTP-01 answers and redirects to `https` (9-3 ruling 3).
     let http01 = async {
         match (http01, &tls) {
-            (Some(listener), Some(tls)) => serve_http01(listener, tls.challenges(), Arc::clone(&settings)).await,
+            (Some(listener), Some(tls)) => serve_http01(listener, tls.challenges(), Arc::clone(&settings), hostnames.table()).await,
             _ => std::future::pending().await,
         }
     };

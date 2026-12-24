@@ -195,8 +195,14 @@ fn store_error(error: StoreError) -> AdminError {
             AdminError::new("limit", 409, format!("the org holds {limit} host names, the most that router.hostnames.perOrg permits"))
         }
         StoreError::UnknownName => AdminError::new("unknown_name", 404, "the org holds no such host name"),
+        StoreError::NotVerified => not_verified(),
         other => other.into(),
     }
+}
+
+/// The error of a primary name that is not verified.
+fn not_verified() -> AdminError {
+    AdminError::new("not_verified", 409, "only a verified host name can be the primary name")
 }
 
 /// The error of a proof with no definitive answer.
@@ -206,7 +212,8 @@ fn dns_failed() -> AdminError {
 
 impl Hostnames {
     /// The host names of the router over `store`, with the DNS `dns`, the timer `timer`, the org locks of `lifecycle`
-    /// and the TLS names of `tls`. It reads the table of the front from the store.
+    /// and the TLS names of `tls`. It removes the rows of each org that is `purging` or purged (a purge that a stop
+    /// cut), then reads the table of the front from the store.
     ///
     /// # Errors
     /// A failure of the store.
@@ -231,6 +238,16 @@ impl Hostnames {
             rounds: watch::Sender::new(0),
         };
         let hostnames = Hostnames { inner: Arc::new(inner) };
+        // A purge that a stop cut frees the names of its org here (the start of the TLS service released their
+        // certificates already: such an org has no TLS name).
+        for org in hostnames.inner.store.orgs().await? {
+            if org.purged || org.status == OrgStatus::Purging {
+                let removed = hostnames.inner.store.remove_hostnames_of(&org.id).await?;
+                if !removed.is_empty() {
+                    tracing::warn!(org = %org.slug, names = removed.len(), "the purge of this org was cut; its host names are removed now");
+                }
+            }
+        }
         hostnames.reload_table().await?;
         Ok(hostnames)
     }
@@ -408,7 +425,7 @@ impl Hostnames {
                 let row = self.inner.store.hostname(name).await?.filter(|row| row.org == org.id);
                 let row = row.ok_or(StoreError::UnknownName).map_err(store_error)?;
                 if row.state != NameState::Verified {
-                    return Err(AdminError::new("not_verified", 409, "only a verified host name can be the primary name"));
+                    return Err(not_verified());
                 }
             }
             self.inner.store.set_primary(&org.id, name.as_deref()).await.map_err(store_error)?;
@@ -433,23 +450,26 @@ impl Hostnames {
     /// After a change of the status or of the flag `hidden` of `org`: the purge frees its names; each other change makes
     /// the table and the TLS names of its names follow the org (a hidden org keeps its rows, gets the one 404, and has
     /// no certificate).
-    pub async fn org_changed(&self, org: &OrgRow) {
+    ///
+    /// # Errors
+    /// The failure of the store when the rows of a purged org cannot be removed.
+    pub async fn org_changed(&self, org: &OrgRow) -> Result<(), StoreError> {
         let names = if org.purged || org.status == OrgStatus::Purging {
-            let removed = {
-                let _org = self.inner.lifecycle.hold(&org.slug).await;
-                self.inner.store.remove_hostnames_of(&org.id).await
-            };
-            removed.map_err(|error| tracing::error!(org = %org.slug, error = %error, "the host names of a purged org cannot be removed"))
+            // A failure stops the purge: the org stays `purging`, and a second purge removes the rows (as the release
+            // of the TLS name does).
+            let _org = self.inner.lifecycle.hold(&org.slug).await;
+            Ok(self.inner.store.remove_hostnames_of(&org.id).await?)
         } else {
             let rows = self.inner.store.hostnames_of(&org.id).await;
             rows.map(|rows| rows.into_iter().map(|row| row.name).collect()).map_err(|error| {
                 tracing::error!(org = %org.slug, error = %error, "the host names of the org cannot be read; their TLS names did not change");
             })
         };
-        let Ok(names) = names else { return };
+        let Ok(names) = names else { return Ok(()) };
         for name in names {
             self.refresh(&name).await;
         }
+        Ok(())
     }
 
     /// The names that the TLS service must hold at the start (ACME mode): each `verified` name of an org with a TLS
@@ -470,6 +490,10 @@ impl Hostnames {
     /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, [`ROWS_AT_ONCE`] at a
     /// time. Gives the count of rows that it checked.
     pub async fn check_due(&self) -> usize {
+        // Each run reads the table again, so a refresh that failed leaves no stale table for long.
+        if let Err(error) = self.reload_table().await {
+            tracing::error!(error = %error, "the store cannot read the host names; the table of the front did not change");
+        }
         let checked = self.check_due_rows().await;
         self.inner.rounds.send_modify(|count| *count += 1);
         checked

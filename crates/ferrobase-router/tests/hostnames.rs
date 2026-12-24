@@ -19,12 +19,12 @@ use ferrobase_router::{
     org_files::{OrgFiles, SET_FILE},
     privileged::sha256_file,
     settings::RouterSettings,
-    store::{NameState, OrgRow, PENDING_REPLACE_MS},
-    tls::{RouterTls, TlsHooks},
+    store::{NameState, OrgChange, OrgRow, OrgStatus, PENDING_REPLACE_MS},
+    tls::{RouterTls, TlsHooks, serve_http01},
     tls_store::RouterCertStore,
 };
 use ferrobase_sync::test_support::TestClock;
-use ferrobase_tls::{acme_http::Roots, store::CertStore as _, test_acme::AcmeServer};
+use ferrobase_tls::{acme::Challenges, acme_http::Roots, store::CertStore as _, test_acme::AcmeServer};
 use serde_json::{Value, json};
 
 use crate::front::{Answer, World, exchange_on, get, guarded};
@@ -741,4 +741,227 @@ async fn h14_eight_lookups_at_once() {
         assert_eq!(guarded(task).await.unwrap().unwrap()["proved"], false);
     }
     assert_eq!(names.hostnames.free_lookups(), 8);
+}
+
+/// The names in ACME mode, with the test ACME server (kept alive), the TLS service and its roots.
+struct AcmeNames {
+    names: Names,
+    tls: Arc<RouterTls>,
+    tls_clock: TestClock,
+    roots: Roots,
+    _server: AcmeServer,
+}
+
+impl AcmeNames {
+    async fn start() -> AcmeNames {
+        let world = World::start().await;
+        let tls_clock = TestClock::at(NOW_MS);
+        let server = AcmeServer::start(Arc::new(tls_clock.clone())).await;
+        let roots = Roots::Only(vec![server.directory_root()]);
+        let settings = world.settings_with(&acme_lines(&server), "").unwrap();
+        let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap());
+        let names = Names::start_with(world, &acme_lines(&server), "", Some(Arc::clone(&tls))).await;
+        AcmeNames { names, tls, tls_clock, roots, _server: server }
+    }
+
+    /// A restart of the TLS service over the same store (the old one ends first).
+    async fn restart_tls(&self) -> RouterTls {
+        self.tls.end().await;
+        let store = &self.names.world.store;
+        RouterTls::start(&self.names.settings, store, Arc::new(self.tls_clock.clone()), &self.roots).await.unwrap().unwrap()
+    }
+}
+
+/// Adds `name` to the org `slug` and verifies it with a CNAME.
+async fn verified(names: &Names, slug: &str, name: &str) {
+    names.add(slug, name).await.unwrap();
+    names.cname_to(name, slug);
+    assert_eq!(names.verify(slug, name).await.unwrap()["proved"], true, "{name}");
+}
+
+/// The answer of a GET of `path` on the host `host` from the port-80 router at `address`.
+async fn plain(address: SocketAddr, host: &str, path: &str) -> Answer {
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    Answer::parse(exchange_on(stream, &get(host, path, "")).await)
+}
+
+/// H15 (ruling 3, fix round 1 C1): on the port-80 router a verified custom host name gets the 308 to `https`; a pending
+/// or unknown name keeps the 421; the challenge path answers for any host.
+#[tokio::test]
+async fn h15_http01_redirects_verified_names() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    verified(&names, "a", SHOP).await;
+    names.add("a", "pending.example").await.unwrap();
+    let challenges = Challenges::default();
+    challenges.put("tok-1", "tok-1.thumb");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = ferrobase_spawn::spawn(serve_http01(listener, challenges, Arc::clone(&names.settings), names.hostnames.table()));
+
+    let answer = plain(address, "Shop.Example.", "/x?y=1").await;
+    assert_eq!(answer.status, 308, "a verified name");
+    assert_eq!(answer.header("location"), ["https://shop.example:8080/x?y=1"]);
+    for host in ["pending.example", "evil.example"] {
+        let answer = plain(address, host, "/").await;
+        assert_eq!((answer.status, answer.code()), (421, "unknown_host".to_owned()), "{host}");
+    }
+    for host in [SHOP, "pending.example", "evil.example"] {
+        let answer = plain(address, host, "/.well-known/acme-challenge/tok-1").await;
+        assert_eq!((answer.status, answer.body.as_slice()), (200, &b"tok-1.thumb"[..]), "{host}");
+    }
+    serving.abort();
+}
+
+/// H16 (fix round 1 I3): the purge of an org frees its names: no row stays, and another org can add a name of it.
+#[tokio::test]
+async fn h16_purge_frees_the_names() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    names.world.ready("b", 2).await;
+    verified(&names, "a", SHOP).await;
+    names.add("a", "other.example").await.unwrap();
+    assert_eq!(code(names.add("b", SHOP).await), "hostname_taken", "the twin: before the purge the name is a's");
+    names.run(AdminOp::OrgDelete { slug: "a".into() }).await.unwrap();
+    names.run(AdminOp::OrgPurge { slug: "a".into(), confirm: "a".into() }).await.unwrap();
+    assert_eq!(names.world.store.hostnames_of(&names.org("a").await.id).await.unwrap(), Vec::new());
+    assert_eq!(names.hostnames.table().slug_of(SHOP), None);
+    names.add("b", SHOP).await.unwrap();
+    names.add("b", "other.example").await.unwrap();
+}
+
+/// H17 (fix round 1 I3): `org delete` (archived) releases the certificate of each custom name of the org.
+#[tokio::test]
+async fn h17_delete_releases_the_certificate() {
+    let acme = AcmeNames::start().await;
+    let names = &acme.names;
+    names.world.ready("a", 1).await;
+    verified(names, "a", SHOP).await;
+    assert!(stored_names(names).contains(SHOP), "the twin: a verified name of an active org has its certificate");
+    names.run(AdminOp::OrgDelete { slug: "a".into() }).await.unwrap();
+    assert!(!stored_names(names).contains(SHOP), "the delete releases it");
+    acme.tls.end().await;
+}
+
+/// H18 (fix round 1 I3): a start of `Hostnames` removes the rows of an org whose purge a stop cut (`purging`); the rows
+/// of another org stay.
+#[tokio::test]
+async fn h18_start_removes_the_names_of_a_cut_purge() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    names.world.ready("b", 2).await;
+    verified(&names, "a", SHOP).await;
+    verified(&names, "b", "other.example").await;
+    names.world.store.change_org("a", OrgChange::Status(OrgStatus::Purging), "purging", NOW_MS, None).await.unwrap();
+    let again = Hostnames::start(
+        names.world.store.clone(),
+        Arc::clone(&names.settings),
+        names.dns.clone(),
+        Arc::new(names.clock.clone()),
+        names.world.lifecycle.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(names.world.store.hostnames_of(&names.org("a").await.id).await.unwrap(), Vec::new());
+    assert_eq!(names.row("other.example").await, Some(("b".to_owned(), NameState::Verified, 0)), "the twin: b keeps its row");
+    let table: Vec<(String, String)> = again.table().entries().into_iter().collect();
+    assert_eq!(table, [("other.example".to_owned(), "b".to_owned())]);
+}
+
+/// H19 (fix round 1 M2): when the rows of a purged org cannot be removed, the purge fails and the org stays `purging`;
+/// the twin: a second purge removes them.
+#[tokio::test]
+async fn h19_purge_fails_when_the_names_stay() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    verified(&names, "a", SHOP).await;
+    names.run(AdminOp::OrgDelete { slug: "a".into() }).await.unwrap();
+    names.world.store.fail_hostname_deletes(true).await.unwrap();
+    let purge = || AdminOp::OrgPurge { slug: "a".into(), confirm: "a".into() };
+    assert_eq!(code(names.run(purge()).await), "store_failed", "the purge fails");
+    assert_eq!(names.org("a").await.status, OrgStatus::Purging);
+    assert_eq!(names.row(SHOP).await.map(|row| row.0), Some("a".to_owned()), "the row stays");
+    names.world.store.fail_hostname_deletes(false).await.unwrap();
+    names.run(purge()).await.unwrap();
+    assert_eq!(names.row(SHOP).await, None);
+}
+
+/// H20 (fix round 1 M3): each run of the checks reads the table of the front again, also with no row due: a change that
+/// no refresh followed does not leave a stale table.
+#[tokio::test]
+async fn h20_check_reloads_the_table() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    verified(&names, "a", SHOP).await;
+    let org = names.org("a").await;
+    for _ in 0..DEMOTE_AFTER {
+        names.world.store.record_hostname_check(SHOP, &org.id, false, NOW_MS, DEMOTE_AFTER).await.unwrap();
+    }
+    assert_eq!(names.hostnames.table().slug_of(SHOP).as_deref(), Some("a"), "no refresh ran");
+    assert_eq!(names.hostnames.check_due().await, 0, "no row is due");
+    assert_eq!(names.hostnames.table().slug_of(SHOP), None, "the run read the table again");
+}
+
+/// H21 (fix round 1 M4): a move to an org that holds `router.hostnames.perOrg` names is `limit`, and the row stays.
+#[tokio::test]
+async fn h21_move_refused_by_limit() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    names.world.ready("b", 2).await;
+    verified(&names, "a", SHOP).await;
+    for n in 1..=5 {
+        names.add("b", &format!("n{n}.example")).await.unwrap();
+    }
+    names.cname_to(SHOP, "b");
+    assert_eq!(refusal(names.verify("b", SHOP).await), ("limit", 409));
+    assert_eq!(names.row(SHOP).await, Some(("a".to_owned(), NameState::Verified, 0)));
+    assert!(!names.name_events("a").await.iter().any(|(kind, _)| kind == "hostname_moved"));
+    names.remove("b", "n1.example").await.unwrap();
+    names.verify("b", SHOP).await.unwrap();
+    assert_eq!(names.row(SHOP).await, Some(("b".to_owned(), NameState::Verified, 0)), "the twin: with a free place it moves");
+}
+
+/// H22 (fix round 1 M4): the front finds a verified name in any case, with a last dot and a port; an `xn--` name (an
+/// IDNA name) is a valid name.
+#[tokio::test]
+async fn h22_host_forms_and_idna() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    verified(&names, "a", SHOP).await;
+    verified(&names, "a", "xn--bcher-kva.example").await;
+    for host in ["Shop.Example.:8080", "SHOP.EXAMPLE", "XN--Bcher-KVA.Example.:8080"] {
+        assert_eq!(names.request(host).await.echo().values("ferrobase-org"), ["a"], "{host}");
+    }
+}
+
+/// H23 (fix round 1 M4, R-T4a): a restart with a hidden org that has a verified name: the name is not routed (the one
+/// 404) and has no certificate, also after a hide that a stop cut (its certificate was still stored).
+#[tokio::test]
+async fn h23_restart_with_a_hidden_org() {
+    let acme = AcmeNames::start().await;
+    let names = &acme.names;
+    names.world.ready("a", 1).await;
+    verified(names, "a", SHOP).await;
+    // A cut hide: the flag is written, and the certificate is still stored.
+    names.world.store.change_org("a", OrgChange::Hidden(true), "hidden", NOW_MS, None).await.unwrap();
+    assert!(stored_names(names).contains(SHOP));
+    let again = acme.restart_tls().await;
+    assert!(!stored_names(names).contains(SHOP), "the restart releases the name of a hidden org");
+    let answer = names.request(SHOP).await;
+    assert_eq!((answer.status, answer.body.as_slice()), (404, NOT_FOUND_PAGE));
+    again.end().await;
+}
+
+/// H24 (fix round 1 M4): an add or a verify on an archived org is `bad_status`; the twin: an active org adds.
+#[tokio::test]
+async fn h24_add_on_an_archived_org() {
+    let names = Names::start("", "").await;
+    names.world.ready("a", 1).await;
+    names.world.ready("b", 2).await;
+    names.run(AdminOp::OrgDelete { slug: "a".into() }).await.unwrap();
+    assert_eq!(refusal(names.add("a", SHOP).await), ("bad_status", 409));
+    assert_eq!(refusal(names.verify("a", SHOP).await), ("bad_status", 409));
+    assert_eq!(names.row(SHOP).await, None);
+    names.add("b", SHOP).await.unwrap();
 }

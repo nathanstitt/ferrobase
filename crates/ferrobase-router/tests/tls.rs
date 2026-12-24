@@ -14,8 +14,9 @@ use std::{collections::BTreeSet, net::SocketAddr, os::unix::fs::PermissionsExt a
 use ferrobase_router::{
     admin::{Admin, AdminHooks, AdminOp, HookFuture, OpFuture},
     front::Front,
+    hostnames::HostTable,
     settings::RouterSettings,
-    store::{OrgRow, Store},
+    store::{OrgChange, OrgRow, Store},
     tls::{HSTS, RouterTls, RouterTlsError, TlsHooks, serve_http01},
     tls_store::RouterCertStore,
 };
@@ -498,7 +499,7 @@ async fn t5_acme_http01() {
     }
     let settings = Arc::new(settings(&world, &acme.lines("challenge = \"http-01\"\nhttpBind = \"127.0.0.1:0\"\n"), ""));
     let tls = RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
-    let serving = ferrobase_spawn::spawn(serve_http01(http01, tls.challenges(), Arc::clone(&settings)));
+    let serving = ferrobase_spawn::spawn(serve_http01(http01, tls.challenges(), Arc::clone(&settings), HostTable::default()));
     acme.issued_at_least(2).await;
     assert_eq!(acme.server.validations("http-01"), (2, 0), "both validations read the answer of the challenge path");
 
@@ -769,4 +770,53 @@ async fn t12_hidden_org_has_no_name() {
     assert!(!second.tls.tls.resolver().manages("a.example.test"));
     assert_eq!(leaf(second.address, Some("a.example.test")).await, None);
     second.tls.end().await;
+}
+
+/// T13 (Task 4 ruling R-T4a): hidden always means no name. An archived org keeps its name over a restart until its
+/// purge, but a hidden archived org (also after a hide that a stop cut) loses its name and its custom names at the
+/// start.
+#[tokio::test]
+async fn t13_hidden_archived_org_has_no_name_at_start() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    let settings = settings(&world, &acme.lines(""), "");
+    let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap());
+    let admin = admin(&world, &settings, &tls).await;
+    for slug in ["a", "b"] {
+        create(&admin, slug).await;
+        admin.run(AdminOp::OrgDelete { slug: slug.into() }).await.unwrap();
+    }
+    // The custom names stored for the two orgs, as a stop before their release leaves them.
+    for name in ["shop-a.example", "shop-b.example"] {
+        tls.request(name).await.unwrap();
+    }
+    // A cut hide of a: the flag is written, and the names are still stored.
+    world.store.change_org("a", OrgChange::Hidden(true), "hidden", NOW_MS, None).await.unwrap();
+    let before = names(&["a.example.test", "b.example.test", "shop-a.example", "shop-b.example"]);
+    assert_eq!(stored_names(&world.store), before);
+    tls.end().await;
+
+    let again = RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+    assert_eq!(stored_names(&world.store), names(&["b.example.test"]), "the twin: b (archived, shown) keeps its name");
+    again.end().await;
+}
+
+/// T14 (Task 4 ruling R-T4b): when `router.mail.mxHostname` changes to another name outside the base, the start
+/// releases the old MX name and stores the new one.
+#[tokio::test]
+async fn t14_old_mx_name_is_released() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    let start = |mx: &str| {
+        let lines = format!("{}[router.mail]\nmxHostname = \"{mx}\"\n", acme.lines(""));
+        settings(&world, &lines, "")
+    };
+    let first = RouterTls::start(&start("mx.mail-a.test"), &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+    assert_eq!(stored_names(&world.store), names(&["mx.mail-a.test"]));
+    first.end().await;
+    let second = RouterTls::start(&start("mx.mail-b.test"), &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+    assert_eq!(stored_names(&world.store), names(&["mx.mail-b.test"]), "the old MX name is released, the new one stored");
+    second.end().await;
 }

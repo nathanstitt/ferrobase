@@ -550,6 +550,9 @@ pub enum StoreError {
     /// The org holds no row with this name.
     #[error("the org holds no such name")]
     UnknownName,
+    /// The row of the name is not `verified` (only a verified custom host name can be the primary name).
+    #[error("the name is not verified")]
+    NotVerified,
     /// The name of a binary is not a SHA-256 in lower hex.
     #[error("the name of a binary is 64 of 0-9 and a-f (its SHA-256 in lower hex)")]
     InvalidBinary,
@@ -604,6 +607,7 @@ impl StoreError {
             StoreError::Taken => "name_taken",
             StoreError::TooMany { .. } => "too_many_names",
             StoreError::UnknownName => "unknown_name",
+            StoreError::NotVerified => "not_verified",
             StoreError::InvalidBinary => "invalid_binary",
             StoreError::InvalidParallel => "invalid_parallel",
             StoreError::RolloutActive => "rollout_active",
@@ -1233,21 +1237,27 @@ impl Store {
     }
 
     /// Makes `name` the one primary host name of the org `org` (an org id), and clears the primary flag of each other
-    /// name of the org, in one transaction (9-3 ruling 13). `None` clears the flag only. The store does not check the
-    /// state of the row; the caller does.
+    /// name of the org, in one transaction (9-3 ruling 13). `None` clears the flag only. Only a `verified` row can be
+    /// the primary.
     ///
     /// # Errors
     ///
-    /// [`StoreError::UnknownName`] when the org holds no row `name` (then nothing changes), or a failure of the store.
+    /// [`StoreError::UnknownName`] when the org holds no row `name`, [`StoreError::NotVerified`] when the row is not
+    /// `verified` (then nothing changes), or a failure of the store.
     pub async fn set_primary(&self, org: &str, name: Option<&str>) -> Result<(), StoreError> {
         let (org, name) = (org.to_owned(), name.map(str::to_owned));
         self.write(move |conn| {
             // A dropped transaction rolls back: an error after the clear undoes it.
             let tx = conn.transaction()?;
             if let Some(name) = &name {
-                let held = tx.prepare_cached("SELECT 1 FROM hostnames WHERE name = ?1 AND org = ?2")?.exists(params![name, org])?;
-                if !held {
-                    return Err(StoreError::UnknownName);
+                let state: Option<String> = tx
+                    .prepare_cached("SELECT state FROM hostnames WHERE name = ?1 AND org = ?2")?
+                    .query_row(params![name, org], |row| row.get(0))
+                    .optional()?;
+                match state {
+                    None => return Err(StoreError::UnknownName),
+                    Some(state) if state != NameState::Verified.as_str() => return Err(StoreError::NotVerified),
+                    Some(_) => {}
                 }
             }
             tx.prepare_cached("UPDATE hostnames SET primary_name = 0 WHERE org = ?1 AND primary_name = 1")?.execute(params![org])?;
@@ -1699,6 +1709,26 @@ impl Store {
     #[cfg(feature = "test-support")]
     pub async fn writer_synchronous(&self) -> Result<i64, StoreError> {
         self.write(|conn| Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?)).await
+    }
+
+    /// From now on (`on`), or no longer, each delete of a row of `hostnames` fails (a fault of the tests): a temporary
+    /// trigger of the writer connection.
+    ///
+    /// # Errors
+    /// A failure of the store.
+    #[cfg(feature = "test-support")]
+    pub async fn fail_hostname_deletes(&self, on: bool) -> Result<(), StoreError> {
+        self.write(move |conn| {
+            let sql = if on {
+                "CREATE TEMP TRIGGER IF NOT EXISTS fault_hostname_delete BEFORE DELETE ON hostnames \
+                 BEGIN SELECT RAISE(ABORT, 'a fault of the tests'); END"
+            } else {
+                "DROP TRIGGER IF EXISTS temp.fault_hostname_delete"
+            };
+            conn.execute_batch(sql)?;
+            Ok(())
+        })
+        .await
     }
 }
 

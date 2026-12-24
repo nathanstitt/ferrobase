@@ -491,9 +491,14 @@ impl Admin {
     }
 
     /// After a change of the org `org`: its custom host names follow it.
-    async fn names_follow(hostnames: Option<&Hostnames>, org: &OrgRow) {
-        if let Some(hostnames) = hostnames {
-            hostnames.org_changed(org).await;
+    ///
+    /// # Errors
+    /// The failure of the store when the rows of a purged org cannot be removed: the purge stops, and the org stays
+    /// `purging` for a second purge.
+    async fn names_follow(hostnames: Option<&Hostnames>, org: &OrgRow) -> Result<(), StoreError> {
+        match hostnames {
+            Some(hostnames) => hostnames.org_changed(org).await,
+            None => Ok(()),
         }
     }
 
@@ -648,13 +653,13 @@ impl Admin {
                 let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org suspend", &[OrgStatus::Active], OrgStatus::Suspended, "suspended").await?;
                 hooked(self.hooks.on_suspend(&org).await)?;
-                Admin::names_follow(self.hostnames.as_ref(), &org).await;
+                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgResume { slug } => {
                 let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org resume", &[OrgStatus::Suspended], OrgStatus::Active, "resumed").await?;
-                Admin::names_follow(self.hostnames.as_ref(), &org).await;
+                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgHide { slug } => self.set_hidden(&slug, true).await,
@@ -664,7 +669,7 @@ impl Admin {
                 let from = [OrgStatus::Provisioning, OrgStatus::Active, OrgStatus::Suspended];
                 let org = self.move_status(&slug, "org delete", &from, OrgStatus::Archived, "deleted").await?;
                 // The certificates of its names go before the close: an archived org has no TLS name.
-                Admin::names_follow(self.hostnames.as_ref(), &org).await;
+                Admin::names_follow(self.hostnames.as_ref(), &org).await?;
                 hooked(self.hooks.on_delete(&org).await)?;
                 Ok(json!({ "org": org_view(&org) }))
             }
@@ -716,7 +721,7 @@ impl Admin {
                 tracing::error!(org = %slug, error = %error, "the hook of the move to active failed; the org is active");
             }
             // A name that was verified while the org was `provisioning` gets its certificate now.
-            Admin::names_follow(hostnames.as_ref(), &active).await;
+            Admin::names_follow(hostnames.as_ref(), &active).await?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&active), "owner": owner }))
         });
         task.await.map_err(|error| op_stopped(&error))?
@@ -759,7 +764,7 @@ impl Admin {
             store.change_org(&slug, OrgChange::Status(OrgStatus::Purging), "purging", timer.now_ms(), None).await?;
             let org = org_of(&store, &slug).await?;
             // The purge frees the custom host names of the org, and their certificates go after the rows.
-            Admin::names_follow(hostnames.as_ref(), &org).await;
+            Admin::names_follow(hostnames.as_ref(), &org).await?;
             hooked(hooks.on_purge(&org).await)?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
         });
@@ -796,7 +801,7 @@ impl Admin {
         self.store.change_org(slug, OrgChange::Hidden(hidden), event, self.timer.now_ms(), None).await?;
         let org = self.org(slug).await?;
         // A hidden org's names get the one 404 and lose their certificates; a shown org's names get them again.
-        Admin::names_follow(self.hostnames.as_ref(), &org).await;
+        Admin::names_follow(self.hostnames.as_ref(), &org).await?;
         hooked(self.hooks.on_hidden(&org).await)?;
         Ok(json!({ "org": org_view(&org) }))
     }

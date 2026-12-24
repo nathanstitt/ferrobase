@@ -60,6 +60,7 @@ use crate::{
         host::{request_host, route},
         pages,
     },
+    hostnames::HostTable,
     settings::{RouterSettings, TlsMode},
     store::{OperationRow, OrgRow, OrgStatus, Store, StoreError},
     tls_store::RouterCertStore,
@@ -170,10 +171,11 @@ impl RouterTls {
     async fn start_names(&self, settings: &RouterSettings, store: &Store) -> Result<(), RouterTlsError> {
         let orgs = store.orgs().await?;
         let mut wanted: BTreeSet<String> = orgs.iter().filter(|org| has_name(org)).map(|org| self.org_name(&org.slug)).collect();
-        // The name of a deleted org stays until its purge (the purge path releases it), so a start keeps it.
+        // The name of a deleted org stays until its purge (the purge path releases it), so a start keeps it; a hidden
+        // org has no name in each status (Task 4 ruling R-T4a), also after a hide that a stop cut.
         let waiting: BTreeSet<String> = orgs
             .iter()
-            .filter(|org| !org.purged && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
+            .filter(|org| !org.purged && !org.hidden && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
             .map(|org| self.org_name(&org.slug))
             .collect();
         wanted.extend(settings.mail.mx_hostname.iter().cloned());
@@ -391,13 +393,15 @@ impl std::fmt::Debug for FrontResolver {
 struct Http01 {
     challenges: Challenges,
     settings: Arc<RouterSettings>,
+    hosts: HostTable,
 }
 
-/// The router of `router.tls.httpBind` (ruling 3): `GET /.well-known/acme-challenge/<token>` answers from `challenges`;
-/// each other request of a host of the base domain gets 308 to `https://<host>[:<publicPort>]<path>`, a foreign host the
-/// 421 of the front. It never serves an org.
-pub fn http01_router(challenges: Challenges, settings: Arc<RouterSettings>) -> axum::Router {
-    axum::Router::new().fallback(http01).with_state(Arc::new(Http01 { challenges, settings }))
+/// The router of `router.tls.httpBind` (ruling 3): `GET /.well-known/acme-challenge/<token>` answers from `challenges`
+/// for any host; each other request of a host of the base domain, or of a verified custom host name of `hosts` (plan
+/// 9-3, Task 5), gets 308 to `https://<host>[:<publicPort>]<path>`; each other host gets the 421 of the front. It never
+/// serves an org.
+pub fn http01_router(challenges: Challenges, settings: Arc<RouterSettings>, hosts: HostTable) -> axum::Router {
+    axum::Router::new().fallback(http01).with_state(Arc::new(Http01 { challenges, settings, hosts }))
 }
 
 async fn http01(State(state): State<Arc<Http01>>, request: Request) -> Response {
@@ -407,7 +411,8 @@ async fn http01(State(state): State<Arc<Http01>>, request: Request) -> Response 
         return challenge_answer(&state.challenges, token);
     }
     let Ok(host) = request_host(request.headers(), request.uri()) else { return pages::bad_request() };
-    if route(&host, &state.settings.base_domain) == HostRoute::Foreign {
+    // A verified custom host name redirects as a host of the base does; a pending or unknown name is foreign.
+    if route(&host, &state.settings.base_domain) == HostRoute::Foreign && state.hosts.slug_of(&host).is_none() {
         return pages::unknown_host();
     }
     let port = state.settings.public_port.map_or_default(|port| format!(":{port}"));
@@ -429,10 +434,10 @@ fn challenge_answer(challenges: &Challenges, token: &str) -> Response {
 
 /// Serves `listener` (`router.tls.httpBind`) with [`http01_router`] until the task is dropped; at most
 /// [`PORT_80_MAX_OPEN`] connections, [`MAX_PER_PEER`] of one address.
-pub async fn serve_http01(listener: TcpListener, challenges: Challenges, settings: Arc<RouterSettings>) {
+pub async fn serve_http01(listener: TcpListener, challenges: Challenges, settings: Arc<RouterSettings>, hosts: HostTable) {
     let capped = CappedListener::new(listener, ConnCap::new(PORT_80_MAX_OPEN, MAX_PER_PEER));
     // `serve_public` gives no error: it accepts for ever.
-    let _ = ferrobase_tls::public_serve::serve_public(capped, http01_router(challenges, settings), HTTP01_LIMITS).await;
+    let _ = ferrobase_tls::public_serve::serve_public(capped, http01_router(challenges, settings, hosts), HTTP01_LIMITS).await;
 }
 
 /// The admin hooks of `inner` with the TLS names of ruling 4: the move to `active` asks for the name of the org, the
