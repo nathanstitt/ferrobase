@@ -71,6 +71,8 @@ const CORE_COMPILED = {
                 superuser: { type: 'bool', required: true, default: false, read: PRIVATE },
                 // Spec 1c, section 6a (Q1): no field rule, so each signed-in user reads it, as `id` and `name`.
                 deleted: { type: 'bool', required: true, default: false },
+                // The package-sessions design, T3: the demo marker is private, as `role`.
+                demo_package: { type: 'text', required: false, read: PRIVATE },
             },
             indexes: [],
             rules: { read: {}, create: null, update: null, delete: null },
@@ -1304,11 +1306,12 @@ describe('the JSON form of the compiled schema (format 6)', () => {
             'disabled',
             'superuser',
             'deleted',
+            'demo_package',
         ])
         // The server fills the marker of each private field's read rule and of each write rule of the 2 group
         // collections; the marker is in no other place.
         const text = JSON.stringify(ferrobaseSchema.compiled)
-        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6 + 2 * 3)
+        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(7 + 2 * 3)
     })
 
     it('a rule with no JSON form fails with the collection and the rule in the message', () => {
@@ -1371,6 +1374,22 @@ describe('session values in rules (spec 1c, section 22a)', () => {
         expect(compiled.collections.docs?.fields.secret?.read).toEqual({ _session: { kind: { _neq: 'api_token' } } })
     })
 
+    it('compiles session.package and session.reason (the package-sessions plan, Task 2)', () => {
+        const { compiled } = docs({
+            read: () => eq(session.package, 'demo'),
+            create: () => isNull(session.reason),
+            update: () => inList(session.kind, ['package']),
+            delete: (doc) => eq(doc.kind, session.reason),
+        })
+        const rules = compiled.collections.docs?.rules
+        expect(rules?.read).toEqual({ _session: { package: { _eq: 'demo' } } })
+        expect(rules?.create).toEqual({ _session: { reason: { _is_null: true } } })
+        expect(rules?.update).toEqual({ _session: { kind: { _in: ['package'] } } })
+        expect(rules?.delete).toEqual({ kind: { _eq: { _session: 'reason' } } })
+        expect(Object.isFrozen(session.package)).toBe(true)
+        expect(Object.isFrozen(session.reason)).toBe(true)
+    })
+
     it('freezes the session marker and refuses one that the module did not make', () => {
         expect(Object.isFrozen(session)).toBe(true)
         expect(Object.isFrozen(session.mfa)).toBe(true)
@@ -1398,6 +1417,24 @@ describe('session values in rules (spec 1c, section 22a)', () => {
         expect(thrown instanceof FerrobaseError && thrown.code === 'unsupported_expression').toBe(true)
         expect(String(thrown)).toMatch(/session\.kind/)
         expect(compileFilter(handle, (row) => eq(row.kind, 'x'))).toEqual({ eq: [{ field: 'kind' }, { value: 'x' }] })
+    })
+
+    it('refuses session.package and session.reason in a filter with unsupported_expression', () => {
+        const handle = defineSchema({ docs: collection({ fields: { kind: text() } }) }).docs
+        const wheres = [
+            (row: { kind: FieldRef<'ordered'> }) => eq(row.kind, session.package),
+            () => isNull(session.reason),
+        ]
+        for (const where of wheres) {
+            let thrown: unknown
+            try {
+                compileFilter(handle, where as never)
+            } catch (error) {
+                thrown = error
+            }
+            expect(thrown instanceof FerrobaseError && thrown.code === 'unsupported_expression').toBe(true)
+            expect(String(thrown)).toMatch(/session\.(package|reason)/)
+        }
     })
 })
 

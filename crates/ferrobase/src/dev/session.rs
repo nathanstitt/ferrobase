@@ -1949,7 +1949,12 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone())
-            .with_rust(shared.rust_source()),
+            .with_rust(shared.rust_source())
+            // A browser start of a route needs an origin of this listener, the list that its guard applies.
+            .with_origins({
+                let lists = lists.clone();
+                Box::new(move |origin| lists.origin(origin))
+            }),
         ));
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();

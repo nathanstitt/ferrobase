@@ -10,12 +10,14 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
+    AuthAuthenticator,
     keys::SigningKeys,
     mail::{CaptureMailer, Mail, MailKind, Mailer},
     test_support::{Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth},
     token::{AccessClaims, sign_access},
 };
-use ferrobase_data::{Clock as _, replace_database_id};
+use ferrobase_data::{Clock as _, SessionKindValue, SessionValues, WriteError, replace_database_id};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator as _, Binding, SessionKind};
 use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -619,6 +621,130 @@ async fn ended_set_after_restart() {
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("session_ended")), "{answer}");
     assert_eq!(socket.close_code().await, Some(4003));
     assert_eq!(auth.socket(&live.access_token).await.1["t"], "ready");
+}
+
+/// A live `_sessions` row of `user` with the kind text `kind`, and `package` and `reason`, written by a system write of
+/// the test: the id of the session.
+fn write_session(auth: &TestAuth, user: &str, kind: &str, package: Option<&str>, reason: Option<&str>) -> String {
+    let id = format!("session-{kind}");
+    let now = auth.clock().now_ms();
+    let expires_at = now + i64::try_from(DAY.as_millis()).expect("a day in milliseconds");
+    let row = (id.clone(), user.to_string(), kind.to_string(), package.map(str::to_string), reason.map(str::to_string));
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            let seq: i64 = tx.query_row("UPDATE _session_seq SET last = last + 1 WHERE one = 1 RETURNING last", [], |r| r.get(0))?;
+            let (id, user, kind, package, reason) = row;
+            if package.is_none() && reason.is_none() {
+                // A row of no package names neither column, so it is written the same way on a table of any shape.
+                tx.execute(
+                    "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, expires_at, user_agent, \
+                     ip, tokens_until, seq) VALUES (?1, ?2, ?3, 'password', ?4, ?4, 0, ?5, '', '', ?5, ?6)",
+                    rusqlite::params![id, user, kind, now, expires_at, seq],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO _sessions (id, user, kind, package, reason, method, created_at, last_used_at, proved_at, \
+                     expires_at, user_agent, ip, tokens_until, seq) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'package', ?6, ?6, 0, ?7, '', '', ?7, ?8)",
+                    rusqlite::params![id, user, kind, package, reason, now, expires_at, seq],
+                )?;
+            }
+            Ok::<(), WriteError>(())
+        })
+        .expect("the session row");
+    id
+}
+
+/// An access token of the session `session` of `user` whose claim `knd` is `kind`, signed by the server.
+fn access_of_kind(auth: &TestAuth, user: &str, session: &str, kind: &str) -> String {
+    let now = auth.clock().now_ms() / 1000;
+    let claims = AccessClaims {
+        iss: TEST_PUBLIC_URL.to_string(),
+        aud: auth.database().database_id().expect("the id").to_string(),
+        sub: user.to_string(),
+        sid: session.to_string(),
+        knd: kind.to_string(),
+        iat: now,
+        exp: now + 600,
+    };
+    sign_access(auth.auth().keys(), &claims)
+}
+
+/// The package-sessions plan, Task 1: a `_sessions` row whose kind text is not one of the four kinds is refused on
+/// each path that reads the kind (fail closed): the socket recheck of its binding, an access token that names the
+/// kind, and `Auth::bearer`. It is never a session of kind `user`.
+#[tokio::test]
+async fn a_session_row_of_an_unknown_kind_is_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let authenticator = AuthAuthenticator::new(auth.auth().clone());
+    // The positive control: a row of kind `user`, written the same way, gives an identity.
+    let good = write_session(&auth, &user.id, "user", None, None);
+    assert!(authenticator.recheck(&Binding::Session(good)).is_ok(), "a row of kind user");
+    let bogus = write_session(&auth, &user.id, "bogus", None, None);
+    let rechecked = authenticator.recheck(&Binding::Session(bogus.clone())).map(|identity| identity.kind);
+    assert_eq!(rechecked, Err(AuthRefusal::InvalidToken), "the recheck of a row of an unknown kind");
+    let token = access_of_kind(&auth, &user.id, &bogus, "bogus");
+    let authenticated = authenticator.authenticate(&token).map(|identity| identity.kind);
+    assert_eq!(authenticated, Err(AuthRefusal::InvalidToken), "an access token of an unknown kind");
+    let refused = whoami(&auth, &token).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "{refused:?}");
+}
+
+/// The identity of a package session of `user` by the recheck of its binding and by an access token of kind
+/// `package`; both must be the kind `package` with the package and the reason of the row.
+fn assert_package_identity(auth: &TestAuth, user: &str, session: &str) {
+    let authenticator = AuthAuthenticator::new(auth.auth().clone());
+    let wanted = SessionValues {
+        kind: SessionKindValue::Package,
+        mfa: false,
+        package: Some("demo".to_string()),
+        reason: Some("demo visit".to_string()),
+    };
+    let rechecked = authenticator.recheck(&Binding::Session(session.to_string())).expect("the recheck of a package row");
+    assert_eq!((rechecked.kind, rechecked.mfa), (SessionKind::Package, false));
+    assert_eq!(rechecked.user.session, wanted, "the recheck");
+    assert_eq!(rechecked.user.id.as_str(), user);
+    let token = access_of_kind(auth, user, session, "package");
+    let authenticated = authenticator.authenticate(&token).expect("an access token of kind package");
+    assert_eq!((authenticated.kind, authenticated.mfa), (SessionKind::Package, false));
+    assert_eq!(authenticated.user.session, wanted, "the access token");
+}
+
+/// The package-sessions plan, Task 1: a row of kind `package` gives an identity of kind `package`, with no MFA, and the
+/// session values of the rules carry its package and reason.
+#[tokio::test]
+async fn a_package_row_gives_the_kind_package() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let session = write_session(&auth, &user.id, "package", Some("demo"), Some("demo visit"));
+    assert_package_identity(&auth, &user.id, &session);
+    // An access token that names another kind than the row is refused.
+    let token = access_of_kind(&auth, &user.id, &session, "user");
+    let refused = AuthAuthenticator::new(auth.auth().clone()).authenticate(&token).map(|identity| identity.kind);
+    assert_eq!(refused, Err(AuthRefusal::InvalidToken), "a token of kind user on a package row");
+    // A package session never has MFA, also when its row says that a second factor was proved.
+    let id = session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET mfa_at = 1 WHERE id = ?1", [id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the mfa mark");
+    let rechecked = AuthAuthenticator::new(auth.auth().clone()).recheck(&Binding::Session(session)).expect("the recheck");
+    assert_eq!((rechecked.mfa, rechecked.user.session.mfa), (false, false), "a package row with mfa_at");
+}
+
+/// The package-sessions plan, Task 1, and Global Constraint 5: the kind, the package and the reason are in the row, so
+/// a restart keeps them.
+#[tokio::test]
+async fn a_package_row_survives_a_restart() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let session = write_session(&auth, &user.id, "package", Some("demo"), Some("demo visit"));
+    assert_package_identity(&auth, &user.id, &session);
+    let auth = auth.restart().await;
+    assert_package_identity(&auth, &user.id, &session);
 }
 
 /// A writer for the log lines of one test.

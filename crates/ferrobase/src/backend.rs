@@ -815,6 +815,9 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // The checks and the mail of an email-proof code, and class T of a redeem in a route call (the package-sessions
+    // design). The code mail goes through the app mail, with its limits.
+    pool.attach_sessions(Arc::new(crate::package_sessions_service::PackageSessionsService::of(&services.auth, services.mail.clone())));
     // `auth.admin.remove` and `auth.removeSelf` of a route, an rpc and a listener call delete as the user of the call.
     pool.attach_auth_delete(Arc::new(crate::auth_delete_service::AuthDeleteService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
@@ -1064,6 +1067,20 @@ pub(crate) fn finish_backend(
             convert: convert.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
+        // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
+        // open of a seed run) and before the hub takes a request: the JS packages of the app are the only ones that can
+        // start a session, and a live package session of another package ends. This covers a package that left between
+        // two starts and an uninstall by the CLI with no server, neither of which had an `Auth`.
+        let ended = service
+            .set_installed_packages(&inputs.app.js_package_names())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
+        if ended > 0 {
+            tracing::info!(
+                event = "package_sessions_ended",
+                ended,
+                "package_sessions_ended: the start ended the sessions of packages that are not installed"
+            );
+        }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {

@@ -401,6 +401,45 @@ fn class_g_counts_each_call_by_user_id() {
 }
 
 #[test]
+fn a_ceiling_counts_with_the_limit_of_the_call() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let key = ThrottleKey::Ceiling("demo\u{0}01USERAAAAAAAAAAAAAAAAAAAA".to_string());
+    let hour = Duration::from_secs(3600);
+    for _ in 0..3 {
+        throttle.check_ceiling(&key, 3, hour).expect("below the ceiling");
+    }
+    let retry = limited(throttle.check_ceiling(&key, 3, hour));
+    assert!((1..=3600).contains(&retry), "{retry}");
+    throttle.check_ceiling(&ThrottleKey::Ceiling("demo\u{0}other".to_string()), 3, hour).expect("another key is not counted");
+    for class in [LimitClass::A, LimitClass::G, LimitClass::K] {
+        throttle.check(class, &key).expect("no class counts a ceiling key");
+    }
+    clock.advance(hour);
+    throttle.check_ceiling(&key, 3, hour).expect("the window passed");
+    assert_eq!(format!("{key:?}"), "Ceiling(..)");
+}
+
+#[test]
+fn class_k_counts_each_request_by_address_and_by_email() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let a = address("198.51.100.7");
+    for _ in 0..30 {
+        throttle.check(LimitClass::K, &a).expect("below the limit");
+    }
+    limited(throttle.check(LimitClass::K, &a));
+    for _ in 0..5 {
+        throttle.check(LimitClass::K, &name(1)).expect("below the limit");
+    }
+    limited(throttle.check(LimitClass::K, &name(1)));
+    throttle.check(LimitClass::M, &name(1)).expect("class M has its own map");
+    clock.advance(Duration::from_secs(15 * 60));
+    throttle.check(LimitClass::K, &a).expect("the window passed");
+    throttle.check(LimitClass::K, &name(1)).expect("the window passed");
+}
+
+#[test]
 fn class_l_window_opens_on_the_clock() {
     let clock = TestClock::at(1_700_000_000_000);
     let throttle = throttle(&clock);

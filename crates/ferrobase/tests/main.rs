@@ -154,6 +154,7 @@ mod ota_store;
 mod ota_store_review11;
 mod package_command;
 mod package_routes;
+mod package_sessions;
 mod page_frames;
 mod process_state;
 mod push_cli;

@@ -286,7 +286,7 @@ The full rules are in the main README (`../README.md`), "A page in a frame of an
 - A token works again and again until its end. The server keeps no record of it, so no one can revoke it. Use a short `ttl`, or use a code when one use must end it.
 - The `data` of a token is in the text as base64. Its holder can read it. It is not encrypted: put no secret in it.
 - A master key rotation (`ferrobase auth rotate-master-key`) or a secrets reset makes each token and each live code invalid: a token answers `invalid_token` and a code answers `invalid_code`. A link that you sent for 30 days stops working. Plan for it, and ask the person for a new link or code.
-- `codes.issue` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
+- `codes.issue` with no `proof` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`. An email-proof code (`proof: 'email'`) has caps of its own, and the server mails it: see "Sessions from a package route" in the main README (`../README.md`).
 
 ### Web globals
 

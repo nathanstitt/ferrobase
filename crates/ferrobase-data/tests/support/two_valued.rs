@@ -98,6 +98,8 @@ fn operand(expr: &Expr, row: &Row, user: &User) -> Option<Scalar> {
         Expr::User(key) => user_value(key, user),
         Expr::Session(SessionField::Mfa) => Some(Scalar::Bool(user.session.mfa)),
         Expr::Session(SessionField::Kind) => Some(Scalar::Text(user.session.kind.as_str().to_string())),
+        Expr::Session(SessionField::Package) => Some(user.session.package.clone().map_or(Scalar::Null, Scalar::Text)),
+        Expr::Session(SessionField::Reason) => Some(user.session.reason.clone().map_or(Scalar::Null, Scalar::Text)),
         Expr::Value(value) => Some(value.clone()),
         Expr::Masked { .. } => panic!("the proof makes no masked operand"),
         _ => Some(Scalar::Null),

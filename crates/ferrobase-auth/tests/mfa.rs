@@ -142,8 +142,9 @@ fn recovery_codes_of(body: &Value) -> Vec<String> {
     codes
 }
 
-/// Plan decision P12: `Grant::FirstFactorDone` is built in `mfa.rs` only. The test reads each source file of the crate;
-/// the enum's definition names the variant with no `Grant::` before it.
+/// Plan decision P12: `Grant::FirstFactorDone` is built in `mfa.rs` only. The test reads each source file of the crate up
+/// to its `#[cfg(test)]` unit-test module: a unit test (the grant check in `sessions.rs`) may name the variant, as it builds
+/// no session. The enum's definition names the variant with no `Grant::` before it.
 #[test]
 fn first_factor_grant_has_one_caller() {
     fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
@@ -162,7 +163,11 @@ fn first_factor_grant_has_one_caller() {
     assert!(found.len() > 10, "the source files: {found:?}");
     let naming: Vec<String> = found
         .iter()
-        .filter(|path| std::fs::read_to_string(path).expect("a source file").contains("Grant::FirstFactorDone"))
+        .filter(|path| {
+            let text = std::fs::read_to_string(path).expect("a source file");
+            let production = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or_default();
+            production.contains("Grant::FirstFactorDone")
+        })
         .map(|path| path.strip_prefix(&src).expect("below src").display().to_string())
         .collect();
     assert_eq!(naming, ["mfa.rs"], "the files that name Grant::FirstFactorDone");

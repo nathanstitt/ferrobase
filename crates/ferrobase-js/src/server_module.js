@@ -95,6 +95,7 @@ const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, 
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
 const StringSlice = uncurry(String.prototype.slice)
+const StringIndexOf = uncurry(String.prototype.indexOf)
 const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
@@ -1009,9 +1010,89 @@ async function authEvents(P, filter) {
     return { events: answer.events, next: answer.next }
 }
 
+// `ctx.auth.users.ensure({ email, role, name? })` (the package-sessions design, R12): the side request
+// `auth.users.ensure`. Rust serves it only in a route call, outside a transaction, with the email proof of the call: the
+// package and the proof come from the call, never from this request. This half checks that the options are a plain
+// object of `email`, `role` and `name` with string values; Rust checks them again, and the role bound.
+const ENSURE_OPTIONS = ObjectFreeze(['email', 'role', 'name'])
+
+function isEnsureOption(key) {
+    for (let i = 0; i < ENSURE_OPTIONS.length; i++) if (ENSURE_OPTIONS[i] === key) return true
+    return false
+}
+
+async function authEnsure(P, options) {
+    const name = 'ctx.auth.users.ensure'
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isEnsureOption(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not an option of ${name}`)
+        }
+    }
+    const fields = {}
+    const email = ownOption(name, options, 'email')
+    if (typeof email !== 'string') throw typeError(name, 'email must be a string')
+    defineValue(fields, 'email', email)
+    const role = ownOption(name, options, 'role')
+    if (typeof role !== 'string') throw typeError(name, 'role must be a string')
+    defineValue(fields, 'role', role)
+    const userName = ownOption(name, options, 'name')
+    if (userName !== undefined && userName !== null) {
+        if (typeof userName !== 'string') throw typeError(name, 'name must be a string')
+        defineValue(fields, 'name', userName)
+    }
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.users.ensure', newSideHandle(), fields))
+    const user = answer.user
+    return { user: { id: user.id, role: user.role, name: user.name, email: user.email }, created: answer.created }
+}
+
+// `ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })` (the package-sessions design, R13): the side request
+// `auth.sessions.start`. Rust serves it only in a route call, outside a transaction, before the answer, one time for each
+// call, with the email proof of the call. `demo: true` asks for a demo start (no proof; the demo marker of the user must
+// be the package). This half checks the types; Rust checks them again, and the rest.
+const START_OPTIONS = ObjectFreeze(['reason', 'ttlMs', 'demo'])
+
+function isStartOption(key) {
+    for (let i = 0; i < START_OPTIONS.length; i++) if (START_OPTIONS[i] === key) return true
+    return false
+}
+
+async function authStart(P, userId, options) {
+    const name = 'ctx.auth.sessions.start'
+    if (typeof userId !== 'string') throw typeError(name, 'userId must be a string')
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isStartOption(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not an option of ${name}`)
+        }
+    }
+    const fields = {}
+    defineValue(fields, 'user', userId)
+    const reason = ownOption(name, options, 'reason')
+    if (typeof reason !== 'string') throw typeError(name, 'reason must be a string')
+    defineValue(fields, 'reason', reason)
+    const ttlMs = ownOption(name, options, 'ttlMs')
+    if (ttlMs !== undefined && ttlMs !== null) {
+        if (typeof ttlMs !== 'number' || !NumberIsInteger(ttlMs)) throw typeError(name, 'ttlMs must be a whole number')
+        defineValue(fields, 'ttlMs', ttlMs)
+    }
+    const demo = ownOption(name, options, 'demo')
+    if (demo !== undefined && demo !== null) {
+        if (typeof demo !== 'boolean') throw typeError(name, 'demo must be a boolean')
+        defineValue(fields, 'demo', demo)
+    }
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    return await askIn(P, sideRequest('auth.sessions.start', newSideHandle(), fields))
+}
+
 /** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the auth event log (ruling 7). */
 function authOf(P) {
-    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+    const users = ObjectFreeze({ __proto__: null, ensure: (options) => authEnsure(P, options) })
+    const sessions = ObjectFreeze({ __proto__: null, start: (userId, options) => authStart(P, userId, options) })
+    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter), users, sessions })
 }
 
 // `auth.admin.remove` and `auth.removeSelf` of the module (plan offboard, rulings C4 and C6): the side request `auth.delete`.
@@ -1256,6 +1337,11 @@ const MAX_TOKEN_DATA_BYTES = 2048
 const MIN_TOKEN_TTL = 1000
 const MAX_TOKEN_TTL = 30 * 86_400_000
 const MAX_CODE_TTL = 3_600_000
+// An email-proof code (the package-sessions design, R7, R8): at most 15 minutes, and a mail that the server sends.
+const MAX_PROOF_CODE_TTL = 900_000
+const CODE_PLACE = '{code}'
+const MAX_MAIL_SUBJECT_BYTES = 512
+const MAX_MAIL_BODY_BYTES = 1024 * 1024
 const MIN_CODE_DIGITS = 6
 const MAX_CODE_DIGITS = 10
 const MAX_CODE_ID_BYTES = 64
@@ -1355,20 +1441,73 @@ async function tokenVerify(P, text, options) {
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
 
-/** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
+/** True for the code unit of a character that may stand next to `{code}`: a space, a tab, a line feed or a carriage return (as `code_space` in Rust). */
+function codeSpace(unit) {
+    return unit === 0x20 || unit === 0x09 || unit === 0x0a || unit === 0x0d
+}
+
+/**
+ * True when `text` holds `{code}` exactly one time, as a word of its own: the character before it and the one after it
+ * are each a `codeSpace` or the start or the end of the text. So no URL, tag or word holds the code.
+ */
+function oneCodePlace(text) {
+    const first = StringIndexOf(text, CODE_PLACE)
+    if (first === -1 || StringIndexOf(text, CODE_PLACE, first + CODE_PLACE.length) !== -1) return false
+    const end = first + CODE_PLACE.length
+    return (first === 0 || codeSpace(StringCharCodeAt(text, first - 1))) && (end === text.length || codeSpace(StringCharCodeAt(text, end)))
+}
+
+/**
+ * The `mail` of an email-proof code: a plain object with `subject` (one line of 1 to 512 bytes) and `text` (at most
+ * 1 MiB, with `{code}` one time, as a word of its own). It is plain text only: an `html` could put the code in a URL that
+ * a remote image load or a link scanner opens. Each other value is a `TypeError`.
+ */
+function proofMail(name, mail) {
+    if (!isPlainObject(mail)) throw typeError(name, 'the mail must be a plain object { subject, text }')
+    const keys = ReflectOwnKeys(mail)
+    for (let i = 0; i < keys.length; i++) {
+        if (keys[i] === 'html') throw typeError(name, 'an email-proof mail is plain text: it has no html')
+        if (keys[i] !== 'subject' && keys[i] !== 'text') throw typeError(name, 'the mail has only subject and text')
+    }
+    const subject = ownOption(name, mail, 'subject')
+    const text = ownOption(name, mail, 'text')
+    if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_MAIL_SUBJECT_BYTES) || StringIndexOf(subject, '\n') !== -1 || StringIndexOf(subject, '\r') !== -1) {
+        throw typeError(name, `the mail subject must be one line of 1 to ${MAX_MAIL_SUBJECT_BYTES} bytes`)
+    }
+    if (typeof text !== 'string' || utf8Over(text, MAX_MAIL_BODY_BYTES) || !oneCodePlace(text)) {
+        throw typeError(name, 'the mail text must hold {code} one time, as a word of its own, in at most 1 MiB')
+    }
+    // No prototype: a `toJSON` that app code put on `Object.prototype` cannot rewrite the request.
+    return { __proto__: null, subject, text }
+}
+
+/**
+ * `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6).
+ * With `proof: 'email'` and `mail`, the server checks that `subject` is an email, keeps its normal form, and mails the
+ * code itself: the answer is `{ id }` only, and `ttl` is at most 15 minutes. `mail` without `proof` is a `TypeError`.
+ */
 async function codeIssue(P, options) {
     const name = 'codes.issue'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     const subject = secretSubject(name, options)
-    const ttl = secretTtl(name, options, MAX_CODE_TTL, '1 hour')
+    const proof = ownOption(name, options, 'proof')
+    const mail = ownOption(name, options, 'mail')
+    if (proof !== undefined && proof !== 'email') throw typeError(name, "the proof must be 'email'")
+    if (proof === undefined && mail !== undefined) throw typeError(name, "a mail needs proof: 'email'")
+    const ttl = proof === undefined ? secretTtl(name, options, MAX_CODE_TTL, '1 hour') : secretTtl(name, options, MAX_PROOF_CODE_TTL, '15 minutes')
     const given = ownOption(name, options, 'digits')
     const digits = given === undefined ? MIN_CODE_DIGITS : given
     if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
         throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
     }
-    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
-    return { id: answer.id, code: answer.code }
+    if (proof === undefined) {
+        const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+        return { id: answer.id, code: answer.code }
+    }
+    const fields = proofMail(name, mail)
+    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits, proof, mail: fields }))
+    return { id: answer.id }
 }
 
 /**
@@ -2431,7 +2570,7 @@ async function seedAsk(P, op, fields) {
 function seedUserFields(user) {
     if (user === null || typeof user !== 'object') throw new TypeErrorConstructor('ctx.users.create: the user must be an object')
     const fields = {}
-    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'id']
+    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'demo', 'id']
     for (let i = 0; i < names.length; i++) {
         const value = user[names[i]]
         if (value !== undefined) defineValue(fields, names[i], value)
@@ -3007,6 +3146,10 @@ if (native.test !== undefined) {
         },
         // A stream that Rust backs (`Incoming`) with the given chunks: a number (that many bytes), a string, or
         // `{ error: 'cut' }`; `options` has `limit` (bytes) and `open` (the stream does not end after its chunks).
+        // proof(): the email proof of this attempt of the call (`{ package, email }`), or null.
+        async proof() {
+            return (await ask(sideRequest('test.proof', newSideHandle()))).proof
+        },
         async incoming(chunks, options) {
             const fields = { chunks }
             if (options !== undefined && options.limit !== undefined) fields.limit = options.limit

@@ -940,6 +940,7 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
             client: None,
             body: None,
             request_id: format!("request-{package}-{path}"),
+            session_slot: None,
         };
         let limits = ferrobase_js::RouteLimits { call: HOUR, stream_call: HOUR, wait };
         let pool = self.pool.clone();

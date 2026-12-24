@@ -104,6 +104,9 @@ impl Drop for HashHold {
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
 
+/// The installed packages of a [`TestAuth`]: a start of another package is `not_found`.
+pub const TEST_SESSION_PACKAGES: [&str; 2] = ["demo", "other"];
+
 /// The start-time settings of a test server, as flags: (key, value), and the variables of its process environment.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsPatch {
@@ -591,6 +594,10 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
+        // As the start of `serve` sets the packages of its app: the packages of the tests are installed. At a restart the
+        // sweep ends each live package session of another package, as the start of `serve` does.
+        let packages = TEST_SESSION_PACKAGES.iter().map(ToString::to_string).collect();
+        auth.set_installed_packages(&packages).expect("the packages of package sessions");
         // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
         auth.set_offboard(Arc::new(NoOffboardSteps));
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
@@ -912,6 +919,58 @@ impl TestAuth {
         .expect("the write ends")
         .expect("the session is written");
         Signed { access_token, refresh_token: String::new(), session, body: Value::Null }
+    }
+
+    /// A package session of `user` for `package` with `reason` and `proof` (the package-sessions design), started
+    /// through the grant `PackageStart` with no other check: no installed package, no role bound and no proof slot.
+    /// The request is a native app on 127.0.0.1 with no user agent.
+    ///
+    /// # Panics
+    ///
+    /// When the session does not start.
+    pub async fn package_session(
+        &self,
+        user: &TestUser,
+        package: &str,
+        reason: &str,
+        proof: crate::package_sessions::Proof,
+    ) -> crate::service::SessionAnswer {
+        let auth = self.auth.clone();
+        let (user, package, reason) = (ferrobase_data::UserId::from(user.id.clone()), package.to_string(), reason.to_string());
+        ferrobase_spawn::spawn_blocking(move || {
+            let request = crate::service::Request { ip: std::net::IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+            let new = crate::sessions::NewSession {
+                user: &user,
+                kind: ferrobase_sync::auth::SessionKind::Package,
+                method: proof.as_str(),
+                mfa: false,
+                request: &request,
+                actor: None,
+                package: Some(crate::sessions::PackageStart { package: &package, reason: &reason, ttl_ms: None }),
+            };
+            auth.start_session(crate::sessions::Grant::PackageStart(proof), new)
+        })
+        .await
+        .expect("the start ends")
+        .unwrap_or_else(|error| panic!("the package session: {error:?}"))
+    }
+
+    /// The patch of R43 (`patch`, its JSON body) of the user `id` by `actor`, with no HTTP: how many sessions it ended.
+    ///
+    /// # Errors
+    ///
+    /// As R43.
+    ///
+    /// # Panics
+    ///
+    /// When `patch` is not a body of R43.
+    pub async fn patch_user(&self, actor: &crate::service::Actor, id: &str, patch: &Value) -> crate::AuthResult<usize> {
+        let patch: crate::ops::UserPatch = serde_json::from_value(patch.clone()).expect("a body of R43");
+        let (auth, actor, id) = (self.auth.clone(), actor.clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || auth.update_user(&actor, None, &id, &patch, &crate::events::Source::default()))
+            .await
+            .expect("the patch ends")
+            .map(|(_, ended)| ended)
     }
 
     /// The stored password text of `user`, if any.

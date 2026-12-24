@@ -154,12 +154,16 @@ pub struct UserView {
 pub struct SessionView {
     /// The session id.
     pub id: String,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
     /// The time of the last proof of identity, in milliseconds.
     pub proved_at: i64,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// A session answer (spec 12): the access token, and the refresh token for the route to put in the body or the cookie.
@@ -216,8 +220,8 @@ impl fmt::Debug for PendingAnswer {
 /// The result of a first factor: a session, or a pending step when a second factor is necessary (Task 25).
 #[derive(Debug, Clone)]
 pub enum SignedIn {
-    /// A session.
-    Session(SessionAnswer),
+    /// A session (boxed: it is much larger than a pending step).
+    Session(Box<SessionAnswer>),
     /// A pending step.
     Pending(PendingAnswer),
 }
@@ -342,6 +346,9 @@ pub struct Auth {
     /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
     /// ([`Auth::supervise`]). Empty when unset.
     held_keys: std::sync::OnceLock<BTreeSet<String>>,
+    /// The installed JS packages (R19): a package start or ensure of another package is refused inside its write. `None`
+    /// until the server sets it at its start, so each start is refused until then (fail closed).
+    pub(crate) installed_packages: Mutex<Option<BTreeSet<String>>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -383,6 +390,9 @@ pub struct Auth {
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
+    /// The count of the ends of sessions (`after_end`), for a test that waits for an end that it cannot hold.
+    #[cfg(feature = "test-support")]
+    pub(crate) session_ends: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for Auth {
@@ -552,6 +562,7 @@ impl Auth {
             extra_ops: std::sync::OnceLock::new(),
             offboard: RwLock::new(None),
             held_keys: std::sync::OnceLock::new(),
+            installed_packages: Mutex::default(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -578,11 +589,21 @@ impl Auth {
             otp_steps: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            session_ends: tokio::sync::watch::Sender::new(0),
         });
         crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
         auth.start_timers()?;
         Ok(auth)
+    }
+
+    /// A watch that moves after each commit that ended sessions, once their ids are in the ended-session set (a test
+    /// reads the rows again at each move).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn session_ends_for_tests(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.session_ends.subscribe()
     }
 
     /// The reports of the three timers of [`Auth::open`]: the trim, the write of `last_used_at`, and the reload of

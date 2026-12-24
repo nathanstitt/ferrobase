@@ -257,7 +257,8 @@ async fn list_users(State(state): State<HttpState>, bearer: Bearer, RawQuery(que
     Ok(Json(page).into_response())
 }
 
-/// R43: a change of the name, the role, `disabled` or `superuser`. `superuser` needs a superuser and step-up.
+/// R43: a change of the name, the role, `disabled`, `superuser` or the demo marker `demoPackage`. `superuser` and
+/// `demoPackage` need a superuser and step-up.
 async fn change_user(
     State(state): State<HttpState>,
     UlidId(id): UlidId,
@@ -266,7 +267,7 @@ async fn change_user(
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> AuthResult<Response> {
     let (caller, actor, by) = admin_write(&state, &bearer, "R43").await?;
-    if patch.superuser.is_some() {
+    if patch.superuser.is_some() || patch.demo_package.is_some() {
         allow(&state.settings, &actor, None, Act::SetSuperuser)?;
         let step = caller.clone();
         state.auth.blocking(move |auth| auth.require_step_up(&step)).await?;
