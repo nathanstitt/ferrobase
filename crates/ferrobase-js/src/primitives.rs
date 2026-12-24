@@ -1972,6 +1972,11 @@ fn with_session(
 ) -> Result<Written, DbError> {
     let Ready { authority, origin, ops, key, replayed } = ready;
     let authority = &authority;
+    // A call that ended runs no guard: a guard after the end could store a keyed refusal (plan dav-4, Task 3d). This
+    // also stops a retry after a `write_conflict` whose claim the end gave up.
+    if claim.is_gone() {
+        return Err(ended());
+    }
     // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c). A replayed key runs no
     // guard: it gives its stored answer.
     let guards = database.write_guards();

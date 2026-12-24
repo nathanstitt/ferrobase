@@ -1425,6 +1425,39 @@ fn a_db_as_user_write_runs_again_after_a_conflict_with_the_same_claim() {
     assert_eq!(server.title("nu"), Some(text("mine")));
 }
 
+/// Plan dav-4, Task 3d, fix round 3 (Minor A): the call of a `db.as(user)` write ends while the writer holds its begun
+/// attempt 1 (the end gives the claim up and waits). Attempt 1 gets `write_conflict`, the writer gives it back, and the
+/// claim is gone: the retry stops before its guards. So the guard runs one time, after the end it runs no more (a
+/// keyed refusal cannot be stored after the end), and the row keeps the value of the other write.
+#[test]
+fn the_retry_of_a_db_as_user_write_after_the_end_of_its_call_runs_no_guard() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran'
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "up", &format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu")));
+    hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+    let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+    server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+    let (begun, go_on) = server.db.hold_next_write_for_tests("write_begun");
+    hold.release.send(()).unwrap();
+    let begun = runtime.block_on(async { tokio::time::timeout(support::HANG_GUARD, begun).await });
+    begun.expect("the writer holds the begun write").expect("the hold");
+    server.pool.end_limits_for_tests();
+    seen(&server.pool, "call_end:waits_for_write");
+    go_on.send(()).unwrap();
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1, "a guard ran after the end of the call");
+    assert_eq!(server.title("nu"), Some(text("between")));
+}
+
 /// Fix round 1, item 7: the guard of a Rust package runs for an update and a delete of `tx.as(user)` (the update and
 /// delete branches of the write inside the transaction). The update with the title `rust-no` and the delete of the note
 /// `rust-keep` are refused and change nothing; the twins (another title, the delete of another note) pass.

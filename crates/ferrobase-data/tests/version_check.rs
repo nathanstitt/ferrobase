@@ -297,3 +297,19 @@ fn a_key_replay_comes_before_the_check_and_a_conflict_is_not_stored() {
     let again = keyed("guarded-key-00002", "second", &[("n1", Some(2))]);
     assert!(again.as_ref().is_ok_and(|seq| *seq > first), "the key stored no answer: {again:?}");
 }
+
+/// Fix round 3 (Minor B; fail closed): `check_guards` with other ops than the read of the guards fails the write with
+/// `server_error`, so no op past the read runs with no guard. The twin: the same ops pass.
+#[test]
+fn check_guards_with_other_ops_than_the_read_fails_closed() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = seeded(dir.path());
+    db.write_guards().add(&PackageName::parse("covers").unwrap(), std::sync::Arc::new(CoversUpdates));
+    let ops = vec![update("n1", "mine")];
+    let read = db.guard_read(&alice(), &ops, None).unwrap();
+    let more = vec![update("n1", "mine"), update("n1", "again")];
+    let refused = read.check_guards(&alice(), &origin(), &more);
+    assert_eq!(refused.map_err(|error| error.code()), Err("server_error"), "more ops than the read");
+    assert_eq!(read.check_guards(&alice(), &origin(), &[]).map_err(|error| error.code()), Err("server_error"), "fewer ops");
+    assert_eq!(read.check_guards(&alice(), &origin(), &ops), Ok(()), "the twin: the ops of the read");
+}

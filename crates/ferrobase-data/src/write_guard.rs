@@ -68,8 +68,14 @@ impl GuardRead {
     ///
     /// # Errors
     ///
-    /// The first refusal, or `server_error` for a guard that panicked (in `covers` or in `check`).
+    /// The first refusal, or `server_error` for a guard that panicked (in `covers` or in `check`) and for `ops` whose
+    /// count is not that of the read.
     pub fn check_guards(&self, user: &User, origin: &Origin, ops: &[Op]) -> Result<(), WriteError> {
+        // Other ops than those of the read would run an op with no guard: fail closed.
+        if ops.len() != self.rust.len() || ops.len() != self.olds.len() {
+            tracing::error!(ops = ops.len(), read = self.rust.len(), "the guards got other ops than their read; the write fails");
+            return Err(WriteError::ServerError("the guards of a write got other ops than their read".into()));
+        }
         for (place, op) in ops.iter().enumerate() {
             let Some(covering) = self.rust.get(place).filter(|covering| !covering.is_empty()) else { continue };
             let values = match op {
