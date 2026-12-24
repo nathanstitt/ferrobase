@@ -6544,7 +6544,7 @@ A key that the file does not know is a start error. A parse error names the line
 | `uidBase`, `uidRange` | none | The uid range of the shards and the jobs (see "Per-shard uids"). |
 | `set` | none | The keys `shard.*`, `convert.*`, `log.sentry.environment` and `log.sentry.sampleRate`, on the command line of each shard. Not `shard.maxOrgs` (the router sets it from `cap`), and not `shard.memoryMb` when `memoryMb` is set. A `shard.*` value is a whole number. |
 
-At the start the router computes the most orgs that `shard.memoryMb` holds with the `shard.org.*` sizes in force (144 MiB for each org with the default sizes). A `cap` above that number is a start error that names both numbers.
+At the start the router computes the most orgs that `shard.memoryMb` holds with the `shard.org.*` sizes in force. It counts an org as the shard does: its write runtimes, and on each shared thread one call place for each idle runtime of the default (2, at least one place, at most the places of a thread). With the default sizes an org counts 160 MiB, so the default `shard.memoryMb` (8192 MiB) fits 51 orgs. These numbers follow the default of the idle runtimes. A `cap` above that number is a start error that names the cap, the MiB of one org and the largest cap that fits. 90% of an 8 GiB `shards.memoryMb` (7372 MiB) fits 46 orgs, so with that limit the default `cap` of 50 does not fit: give `cap` 46 or less.
 
 `[builds]`:
 

@@ -158,21 +158,23 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
 ];
 
-/// The defaults of the core of the two `shard.org.*` sizes that the derived ceilings read.
-const CORE_SHARED_THREADS: u64 = 1;
+/// The default of the core of `shard.org.sharedThreads`. The derived ceilings and the memory of an org
+/// (`ShardsSettings::org_memory_mb`) read it.
+pub(crate) const CORE_SHARED_THREADS: u64 = 1;
 
 /// The default of the core of `shard.org.sharedCallMemoryMb`.
-const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
+pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
-const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
+pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
 
 /// The core's `DEFAULT_IDLE_RUNTIMES` (`crates/ferrobase/src/server_code_settings.rs`): the default of
-/// `serverCode.sharedIdleRuntimes`.
-const CORE_IDLE_RUNTIMES: u64 = 2;
+/// `serverCode.sharedIdleRuntimes`. The pin of the ceiling and the memory of an org (`ShardsSettings::org_memory_mb`)
+/// both read it, so the two follow one value; the test O2 compares it with the core's default.
+pub(crate) const CORE_IDLE_RUNTIMES: u64 = 2;
 
 /// The core's `AFTER_RUNS_PER_THREAD` (`crates/ferrobase/src/server_code_settings.rs`): the `after` runs at one time for
 /// each shared thread in the default of `serverCode.afterHookConcurrency`.

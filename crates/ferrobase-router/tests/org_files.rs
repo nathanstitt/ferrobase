@@ -176,7 +176,8 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
+    // An org of two shared threads counts 2 × 64 + 2 × 2 × 16 = 192 MiB: 8192 MiB fits 42, below the default cap.
+    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
@@ -189,7 +190,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
 
     // Two shared threads of 128 places: the route calls are half of the places, the `after` runs two for each thread
     // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
-    let sizes = "[plans.basic]\n\n[shards]\nset = { \"shard.org.sharedThreads\" = \"2\", \"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let sizes = "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\", \"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
     let (_parent, root, settings) = world("", sizes);
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();

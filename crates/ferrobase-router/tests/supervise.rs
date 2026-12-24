@@ -141,7 +141,8 @@ impl World {
             }
         }
         if let Some(cgroup) = setup.cgroup_root {
-            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroup.display()));
+            // 90% of 640 MiB is 576 MiB: 3 orgs of 160 MiB, the `cap = 3` of `settings_text`.
+            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 640\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = settings_text(&bin, setup.router_extra, &shards_toml);
         let settings = RouterSettings::parse(root.clone(), &text).unwrap();
@@ -907,18 +908,18 @@ async fn u7_the_cgroup_files_and_their_order() {
         std::fs::read_dir(cgroups.path()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
     let [cgroup] = made.as_slice() else { panic!("one cgroup: {made:?}") };
     let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap();
-    assert_eq!(read("memory.max"), (512u64 * 1024 * 1024).to_string());
+    assert_eq!(read("memory.max"), (640u64 * 1024 * 1024).to_string());
     assert_eq!(read("pids.max"), "256");
     assert_eq!(read("cpu.max"), "50000 100000");
     assert_eq!(read("cgroup.procs"), handle.pid.to_string(), "the pid is in cgroup.procs when the start ends");
     let SpawnForm::Shard { set, limits, .. } = &world.shards.sent_forms()[0] else { panic!("a shard form") };
-    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("460"), "90% of 512");
+    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("576"), "90% of 640");
     assert!(limits.is_some());
     std::fs::write(cgroup.join("cgroup.events"), "populated 0\n").unwrap();
     world.shards.stop_all(STOP_GRACE).await;
     world.exit().await;
     let seen: Vec<String> = capture.named("shard output").iter().filter_map(|event| event.field("text").map(str::to_string)).collect();
-    assert!(seen.contains(&format!("limits={} 256", 512u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
+    assert!(seen.contains(&format!("limits={} 256", 640u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
 }
 
 /// U7: a cgroup write that fails stops the start: no shard runs, and its directories are gone (the twin: the test
@@ -939,7 +940,7 @@ async fn u7_a_failed_cgroup_write_stops_the_start() {
 /// with all three passes. In `Direct` mode a `cgroup.subtree_control` with no `pids` is a start error that names it.
 #[tokio::test]
 async fn u7b_a_cgroup_root_needs_its_limits() {
-    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 512\npids = 256\ncpu = 50\n";
+    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 640\npids = 256\ncpu = 50\n";
     for missing in ["memoryMb", "pids", "cpu"] {
         let text: String = all.lines().filter(|line| !line.starts_with(missing)).map(|line| format!("{line}\n")).collect();
         let error =
@@ -950,7 +951,7 @@ async fn u7b_a_cgroup_root_needs_its_limits() {
 
     let cgroups = fake_cgroup_root("cpu memory io");
     let parent = private_dir();
-    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroups.path().display());
+    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 640\npids = 256\ncpu = 50\n", cgroups.path().display());
     let settings = RouterSettings::parse(parent.path().to_path_buf(), &settings_text(Path::new("/bin/f"), "", &text)).unwrap();
     let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
     let direct =

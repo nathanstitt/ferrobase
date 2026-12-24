@@ -89,16 +89,32 @@ fn the_settings_parse_and_check() {
     assert!(error_text("[router2]\n").contains("router2"));
     assert!(error_text("[plans.p]\nidle = 3\n").contains("idle"));
 
-    // `shards.cap` above `floor(shard.memoryMb / 144)` is a start error that names both numbers (ruling 17).
-    let cap = error_text("[shards]\ncap = 57\n");
-    assert!(cap.contains("57") && cap.contains("56") && cap.contains("8192") && cap.contains("144"), "{cap}");
-    assert_eq!(parse("[shards]\ncap = 56\n").unwrap().shards.cap, 56);
-    let cap = error_text("[shards]\ncap = 52\nmemoryMb = 8192\n");
-    assert!(cap.contains("52") && cap.contains("51") && cap.contains("7372"), "{cap}");
-    assert!(parse("[shards]\ncap = 51\nmemoryMb = 8192\n").is_ok());
-    // Smaller sizes of an org hold more orgs: 2 × 32 + 16 = 80 MiB, so 8192 MiB holds 102.
-    assert!(parse("[shards]\ncap = 102\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
-    assert!(error_text("[shards]\ncap = 103\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").contains("102"));
+    // `shards.cap` above `floor(shard.memoryMb / org memory)` is a start error that names the cap, the MiB of one org and
+    // the largest cap that fits (ruling 17). An org counts what the core counts (g105): 2 × 64 MiB of write runtimes and
+    // 2 call places of 16 MiB, one for each idle runtime of the default (the router's pin), so 160 MiB, and the default
+    // 8192 MiB fits 51 orgs. The old count (144 MiB, 56 orgs) let caps 52 to 56 pass.
+    let refused = |extra: &str, cap: &str, org: &str, most: &str| {
+        let result = parse(extra);
+        assert!(result.is_err(), "shards.cap {cap} must not fit: {extra}");
+        let text = result.err().map_or_default(|error| error.to_string());
+        for number in [cap, org, most] {
+            assert!(text.contains(number), "{number} is not in: {text}");
+        }
+        assert!(text.contains(&format!("{org} MiB for each org")) && text.contains(&format!("at most {most} orgs")), "{text}");
+    };
+    for cap in ["52", "56", "57"] {
+        refused(&format!("[shards]\ncap = {cap}\n"), cap, "160", "51");
+    }
+    assert_eq!(parse("[shards]\ncap = 51\n").unwrap().shards.cap, 51);
+    // 90% of a `shards.memoryMb` of 8192 is 7372 MiB: 46 orgs.
+    refused("[shards]\ncap = 47\nmemoryMb = 8192\n", "47", "160", "46");
+    assert!(parse("[shards]\ncap = 46\nmemoryMb = 8192\n").is_ok());
+    // Smaller sizes of an org hold more orgs: 2 × 32 + 2 × 16 = 96 MiB, so 8192 MiB holds 85.
+    assert!(parse("[shards]\ncap = 85\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
+    refused("[shards]\ncap = 86\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n", "86", "96", "85");
+    // A thread of one place keeps at most one runtime: 2 × 64 + 16 = 144 MiB, so 8192 MiB holds 56.
+    assert!(parse("[shards]\ncap = 56\n[shards.set]\n\"shard.org.sharedThreadMemoryMb\" = 16\n").is_ok());
+    refused("[shards]\ncap = 57\n[shards.set]\n\"shard.org.sharedThreadMemoryMb\" = 16\n", "57", "144", "56");
 
     // `shards.pids` below `64 + 12 × cap` is a start error.
     let pids = error_text("[shards]\ncap = 50\npids = 663\n");
