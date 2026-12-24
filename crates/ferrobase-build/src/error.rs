@@ -502,7 +502,8 @@ pub enum BuildError {
         /// entry, or the `load` hook, which knows no importer).
         chain: Vec<String>,
         /// How to fix it, when the build knows: a file that server code reaches only by an inline type import is fixed
-        /// by `import type` in that server file.
+        /// by `import type` in that server file, and one that it reaches only by an inline type re-export by
+        /// `export type`.
         hint: Option<Box<str>>,
     },
     /// Server code imports client code (G77 of plan wrong-side-imports): a fixed client module (`react-native`, `one`,

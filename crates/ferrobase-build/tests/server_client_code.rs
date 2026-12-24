@@ -553,14 +553,20 @@ async fn a_type_only_import_of_a_client_file_is_no_import() {
 }
 
 /// Q11 (Task 4): a folder of `ferrobase.clientOnly` is client-only for the server build: a server file that reaches a
-/// file in it through a tsconfig alias is refused, with the app as the owner of the folder. A shell file outside the
-/// folder builds.
+/// file in it through a tsconfig alias or a relative path, also through a shell file outside the folder, is refused,
+/// with the app as the owner of the folder. A shell file outside the folder builds.
 #[tokio::test]
 async fn a_shell_client_folder_is_refused() {
     let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"]}}}"#;
     let index = |import: &str| format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ x }} from '{import}'\nhooks.use(x)\n");
     let why = "components is a client-only folder of the app (ferrobase.clientOnly)";
-    let rows = [("~/components/x", expected(INDEX, "~/components/x", why, &[INDEX, "components/x.ts"])), ("~/lib/y", None)];
+    let relative = "../../../components/x";
+    let rows = [
+        ("~/components/x", expected(INDEX, "~/components/x", why, &[INDEX, "components/x.ts"])),
+        (relative, expected(INDEX, relative, why, &[INDEX, "components/x.ts"])),
+        ("~/lib/z", expected("lib/z.ts", "../components/x", why, &[INDEX, "lib/z.ts", "components/x.ts"])),
+        ("~/lib/y", None),
+    ];
     let mut wrong = Vec::new();
     for (import, want) in rows {
         let index = index(import);
@@ -569,6 +575,7 @@ async fn a_shell_client_folder_is_refused() {
             (INDEX, &index),
             ("components/x.ts", "export const x = 'MARKER_SHELL_COMPONENT'\n"),
             ("lib/y.ts", "export const x = 'MARKER_SHELL_LIB'\n"),
+            ("lib/z.ts", "import { x as component } from '../components/x'\nexport const x = component\n"),
         ]);
         let notes = map_package(dir.path(), "notes", &serde_json::json!({}), (&[], &[]), &[]);
         let imports = PackageImports::new(vec![notes], BTreeMap::new(), vec!["components".to_string()]).unwrap();

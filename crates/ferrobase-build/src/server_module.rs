@@ -164,13 +164,53 @@ pub(crate) struct ServerCode {
     roots: Vec<PathBuf>,
     /// The canonical files of the server module graph of each package.
     graph: BTreeSet<PathBuf>,
-    /// The files of `graph` that it reaches only through an inline type import (`Graph::inline_only`).
-    inline_only: BTreeSet<PathBuf>,
+    /// The files of `graph` that it reaches only through an inline type import, with its forms (`Graph::inline_only`).
+    inline_only: BTreeMap<PathBuf, InlineForms>,
 }
 
-/// The hint of a refused import of a file that server code reaches only through an inline type import.
-const INLINE_TYPE_HINT: &str = "server code reaches this file only by an inline type import (`import { type X } from …`), \
+/// The inline type forms on the paths by which server code reaches a file: `import { type X } from` and
+/// `export { type X } from`. None: a plain path (or no inline form so far).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InlineForms {
+    import: bool,
+    export: bool,
+}
+
+impl InlineForms {
+    const IMPORT: Self = InlineForms { import: true, export: false };
+    const EXPORT: Self = InlineForms { import: false, export: true };
+
+    fn is_plain(self) -> bool {
+        !self.import && !self.export
+    }
+
+    fn union(self, other: Self) -> Self {
+        InlineForms { import: self.import || other.import, export: self.export || other.export }
+    }
+
+    /// The hint of a refused import of a file that server code reaches only by these forms (none for a plain path).
+    fn hint(self) -> Option<&'static str> {
+        match (self.import, self.export) {
+            (true, false) => Some(INLINE_IMPORT_HINT),
+            (false, true) => Some(INLINE_EXPORT_HINT),
+            (true, true) => Some(INLINE_BOTH_HINT),
+            (false, false) => None,
+        }
+    }
+}
+
+/// The hint of a refused import of a file that server code reaches only through `import { type X } from`.
+const INLINE_IMPORT_HINT: &str = "server code reaches this file only by an inline type import (`import { type X } from …`), \
 which the server build keeps as a bare import, so the file runs on the server; in that server file, write `import type`";
+
+/// The hint of a refused import of a file that server code reaches only through `export { type X } from`.
+const INLINE_EXPORT_HINT: &str = "server code reaches this file only by an inline type re-export (`export { type X } from …`), \
+which the server build keeps as a bare import, so the file runs on the server; in that server file, write `export type`";
+
+/// The hint of a refused import of a file that server code reaches only through both inline type forms.
+const INLINE_BOTH_HINT: &str = "server code reaches this file only by inline type imports and re-exports \
+(`import { type X } from …`, `export { type X } from …`), which the server build keeps as bare imports, so the file runs \
+on the server; in those server files, write `import type` and `export type`";
 
 /// The extensions that a relative import of server code may leave out, as the server build resolves them.
 const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
@@ -245,20 +285,27 @@ impl ServerCode {
             let relative = imports.packages().iter().find(|mapped| &mapped.name == name).map_or(&[][..], |mapped| &mapped.client_only);
             let stops = client_folders(name, package, relative)?;
             let graph = server_graph(package, declared.get(name).unwrap_or(&default), &stops)?;
-            plain.extend(graph.files.iter().filter(|file| !graph.inline_only.contains(*file)).cloned());
+            plain.extend(graph.files.iter().filter(|file| !graph.inline_only.contains_key(*file)).cloned());
             code.graph.extend(graph.files);
-            code.inline_only.extend(graph.inline_only);
+            for (file, forms) in graph.inline_only {
+                let known = code.inline_only.entry(file).or_default();
+                *known = known.union(forms);
+            }
         }
         // One directory under two names: a file that one listing reaches by a plain path is no inline-only file.
-        code.inline_only.retain(|file| !plain.contains(file));
+        code.inline_only.retain(|file, _| !plain.contains(file));
         Ok(code)
     }
 
     /// The hint of a refused import of the server file `canonical`, when the server graph reaches it only through an
-    /// inline type import (review I1 of Task 3): the fix is `import type`.
+    /// inline type form (review I1 of Task 3): the fix is `import type` for `import { type X } from`, and
+    /// `export type` for `export { type X } from`.
     pub(crate) fn inline_type_hint(&self, canonical: &Path) -> Option<&'static str> {
         let in_root = self.roots.iter().any(|root| canonical.starts_with(root));
-        (!in_root && self.inline_only.contains(canonical)).then_some(INLINE_TYPE_HINT)
+        if in_root {
+            return None;
+        }
+        self.inline_only.get(canonical).and_then(|forms| forms.hint())
     }
 
     /// Whether `canonical` (a canonical path) is server code: a file under the `server/` directory of a package, or a file
@@ -349,9 +396,10 @@ struct Walk<'a> {
 struct Graph {
     files: BTreeSet<PathBuf>,
     /// The files that each path from a start reaches through an import whose names are all inline `type`
-    /// (`import { type X } from`, `export { type X } from`). The server build keeps such an import as a bare import, so
-    /// the file is server code; its fix is `import type` (review I1 of Task 3).
-    inline_only: BTreeSet<PathBuf>,
+    /// (`import { type X } from`, `export { type X } from`), with the inline forms of those paths. The server build keeps
+    /// such an import as a bare import, so the file is server code; its fix is `import type` or `export type` (review
+    /// I1 of Task 3).
+    inline_only: BTreeMap<PathBuf, InlineForms>,
 }
 
 /// The files of the package at `package` that the files `pending` reach by relative imports, `pending` included.
@@ -362,38 +410,40 @@ fn import_graph(package: &Path, pending: Vec<PathBuf>, walk: &Walk<'_>) -> Resul
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    // Each file with whether it is reached only through an inline type import so far. A file first reached that way and
-    // then by a plain path is walked again with the plain flag, from its imports that were read once.
-    let mut reached: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let mut imports: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
-    let mut pending: Vec<(PathBuf, bool)> = pending.into_iter().map(|file| (file, false)).collect();
-    while let Some((file, inline)) = pending.pop() {
-        match reached.get(&file) {
-            Some(false) => continue,
-            Some(true) if inline => continue,
-            _ => {}
-        }
-        reached.insert(file.clone(), inline);
+    // Each file with the inline forms of the paths that reach it so far (none: a plain path). A file is walked again
+    // when a plain path reaches it, or a path with a form that it did not have, from its imports that were read once.
+    // The forms only grow until they become plain, so each file is walked at most four times.
+    let mut reached: BTreeMap<PathBuf, InlineForms> = BTreeMap::new();
+    let mut imports: BTreeMap<PathBuf, Vec<(PathBuf, InlineForms)>> = BTreeMap::new();
+    let mut pending: Vec<(PathBuf, InlineForms)> = pending.into_iter().map(|file| (file, InlineForms::default())).collect();
+    while let Some((file, forms)) = pending.pop() {
+        let forms = match reached.get(&file) {
+            Some(known) if known.is_plain() => continue,
+            Some(known) if !forms.is_plain() && known.union(forms) == *known => continue,
+            Some(known) if !forms.is_plain() => known.union(forms),
+            _ => forms,
+        };
+        reached.insert(file.clone(), forms);
         if !imports.contains_key(&file) {
             let found = file_imports(package, &file, walk, &resolver)?;
             imports.insert(file.clone(), found);
         }
         for (target, by_inline) in imports.get(&file).into_iter().flatten() {
-            pending.push((target.clone(), inline || *by_inline));
+            pending.push((target.clone(), forms.union(*by_inline)));
         }
     }
-    let inline_only = reached.iter().filter(|(_, inline)| **inline).map(|(file, _)| file.clone()).collect();
+    let inline_only = reached.iter().filter(|(_, forms)| !forms.is_plain()).map(|(file, forms)| (file.clone(), *forms)).collect();
     Ok(Graph { files: reached.into_keys().collect(), inline_only })
 }
 
-/// The files of the package at `package` that the file `file` imports by a relative path, each with whether the import
-/// is an inline type import.
+/// The files of the package at `package` that the file `file` imports by a relative path, each with the inline type form
+/// of the import (none for a plain import).
 fn file_imports(
     package: &Path,
     file: &Path,
     walk: &Walk<'_>,
     resolver: &oxc_resolver::Resolver,
-) -> Result<Vec<(PathBuf, bool)>, BuildError> {
+) -> Result<Vec<(PathBuf, InlineForms)>, BuildError> {
     let text = std::fs::read_to_string(file).map_err(io("read", file))?;
     let Some(dir) = file.parent() else { return Ok(Vec::new()) };
     let allocator = Allocator::default();
@@ -401,8 +451,8 @@ fn file_imports(
     let parsed = Parser::new(&allocator, &text, source_type).parse();
     let mut scan = ImportScan { skip_type_only: walk.skip_type_only, ..ImportScan::default() };
     scan.visit_program(&parsed.program);
-    let plain = scan.specifiers.into_iter().flatten().map(|specifier| (specifier, false));
-    let inline = scan.inline_type_specifiers.into_iter().map(|specifier| (specifier, true));
+    let plain = scan.specifiers.into_iter().flatten().map(|specifier| (specifier, InlineForms::default()));
+    let inline = scan.inline_type_specifiers.into_iter();
     let mut found = Vec::new();
     for (specifier, by_inline) in plain.chain(inline).filter(|(text, _)| text.starts_with("./") || text.starts_with("../")) {
         let target = resolver.resolve(dir, &specifier).ok().and_then(|resolution| resolution.full_path().canonicalize().ok());
@@ -2401,8 +2451,9 @@ struct ImportScan {
     /// `export type … from`, `export type *`) is no import, and an inline type import goes to `inline_type_specifiers`.
     /// The scan of the output leaves it off (the output has no type imports).
     skip_type_only: bool,
-    /// With `skip_type_only`: the specifiers of the imports and re-exports whose names are all inline `type`.
-    inline_type_specifiers: Vec<String>,
+    /// With `skip_type_only`: the specifiers of the imports and re-exports whose names are all inline `type`, each with
+    /// its form.
+    inline_type_specifiers: Vec<(String, InlineForms)>,
 }
 
 impl ImportScan {
@@ -2459,7 +2510,7 @@ impl<'a> Visit<'a> for ImportScan {
             if crate::package_imports::optional::is_type_only(it)
                 && let Some(specifier) = it.source.value.as_str()
             {
-                self.inline_type_specifiers.push(specifier.to_string());
+                self.inline_type_specifiers.push((specifier.to_string(), InlineForms::IMPORT));
                 return;
             }
         }
@@ -2482,7 +2533,7 @@ impl<'a> Visit<'a> for ImportScan {
             if crate::package_imports::optional::is_type_only_export(it)
                 && let Some(specifier) = it.source.value.as_str()
             {
-                self.inline_type_specifiers.push(specifier.to_string());
+                self.inline_type_specifiers.push((specifier.to_string(), InlineForms::EXPORT));
                 return;
             }
         }
