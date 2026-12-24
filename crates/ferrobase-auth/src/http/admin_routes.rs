@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
+use ferrobase_data::User;
 use ferrobase_sync::auth::SessionKind;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -193,6 +194,15 @@ async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: 
     }
 }
 
+/// [`admin`] for a route that writes users (R40 to R47), and the user who causes its writes ([`Auth::admin_writer`]):
+/// the signed-in caller, from the session of the route. Its `after` hooks and its audit rows name that user.
+async fn admin_write(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<(Caller, Actor, Option<User>)> {
+    let (caller, actor) = admin(state, bearer, route, false).await?;
+    let (of_caller, of_actor) = (caller.clone(), actor.clone());
+    let by = state.auth.blocking(move |auth| auth.admin_writer(&of_caller, &of_actor)).await?;
+    Ok((caller, actor, by))
+}
+
 fn invalid(message: impl Into<String>) -> AuthError {
     AuthError::new("invalid_request", 400, message)
 }
@@ -256,14 +266,14 @@ async fn change_user(
     client: ClientInfo,
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> AuthResult<Response> {
-    let (caller, actor) = admin(&state, &bearer, "R43", false).await?;
+    let (caller, actor, by) = admin_write(&state, &bearer, "R43").await?;
     if patch.superuser.is_some() || patch.demo_package.is_some() {
         allow(&state.settings, &actor, None, Act::SetSuperuser)?;
         let step = caller.clone();
         state.auth.blocking(move |auth| auth.require_step_up(&step)).await?;
     }
     let source = source_of(&request_of(&client));
-    let (user, _) = state.auth.blocking(move |auth| auth.update_user(&actor, &id, &patch, &source)).await?;
+    let (user, _) = state.auth.blocking(move |auth| auth.update_user(&actor, by, &id, &patch, &source)).await?;
     Ok(Json(json!({"user": user})).into_response())
 }
 
@@ -274,10 +284,10 @@ async fn create_user(
     client: ClientInfo,
     JsonBody(args): JsonBody<InviteArgs>,
 ) -> AuthResult<Response> {
-    let (_, actor) = admin(&state, &bearer, "R40", false).await?;
+    let (_, actor, by) = admin_write(&state, &bearer, "R40").await?;
     state.auth.mail_limit(client.ip, Some(&args.email))?;
     let source = source_of(&request_of(&client));
-    let invited = state.auth.blocking(move |auth| auth.invite_from(&actor, args, &source)).await?;
+    let invited = state.auth.blocking(move |auth| auth.invite_from(&actor, by, args, &source)).await?;
     Ok(Json(invited).into_response())
 }
 
@@ -290,7 +300,7 @@ async fn invite_again(
     client: ClientInfo,
     JsonBody(send): JsonBody<SendMail>,
 ) -> AuthResult<Response> {
-    let (_, actor) = admin(&state, &bearer, "R41", false).await?;
+    let (_, actor, by) = admin_write(&state, &bearer, "R41").await?;
     let to = match send.send_to.clone() {
         Some(to) => Some(to),
         None => {
@@ -301,7 +311,7 @@ async fn invite_again(
     };
     state.auth.mail_limit(client.ip, to.as_deref())?;
     let source = source_of(&request_of(&client));
-    let issued = state.auth.blocking(move |auth| auth.invite_again_from(&actor, &id, send, &source)).await?;
+    let issued = state.auth.blocking(move |auth| auth.invite_again_from(&actor, by, &id, send, &source)).await?;
     Ok(Json(json!({"invite": InviteAnswer::from(issued)})).into_response())
 }
 
@@ -314,7 +324,7 @@ async fn reset_link(
     client: ClientInfo,
     JsonBody(send): JsonBody<SendMail>,
 ) -> AuthResult<Response> {
-    let (caller, actor) = admin(&state, &bearer, "R45", false).await?;
+    let (caller, actor, by) = admin_write(&state, &bearer, "R45").await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let to = match send.send_to.clone() {
         Some(to) => Some(to),
@@ -326,15 +336,15 @@ async fn reset_link(
     };
     state.auth.mail_limit(client.ip, to.as_deref())?;
     let source = source_of(&request_of(&client));
-    let issued = state.auth.blocking(move |auth| auth.password_reset_link_from(&actor, &id, send, &source)).await?;
+    let issued = state.auth.blocking(move |auth| auth.password_reset_link_from(&actor, by, &id, send, &source)).await?;
     Ok(Json(json!({"reset": InviteAnswer::from(issued)})).into_response())
 }
 
 /// R42: the end of the invite token of a user; the user row stays.
 async fn revoke_invite(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
-    let (_, actor) = admin(&state, &bearer, "R42", false).await?;
+    let (_, actor, by) = admin_write(&state, &bearer, "R42").await?;
     let source = source_of(&request_of(&client));
-    state.auth.blocking(move |auth| auth.invite_revoke_from(&actor, &id, &source)).await?;
+    state.auth.blocking(move |auth| auth.invite_revoke_from(&actor, by, &id, &source)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -372,14 +382,14 @@ async fn delete_user(
     RawQuery(query): RawQuery,
     MaybeJsonBody(body): MaybeJsonBody<DeleteBody>,
 ) -> AuthResult<Response> {
-    let (caller, actor) = admin(&state, &bearer, "R44", false).await?;
+    let (caller, actor, by) = admin_write(&state, &bearer, "R44").await?;
     let query = query_of(query.as_deref(), &["transferTo", "dryRun"])?;
     // The write checks the new owner (`transfer_target_invalid`), with the id as a bound value.
     let transfer_to = query.get("transferTo").cloned();
     let request = DeleteRequest { transfer_to, options: body.unwrap_or_default().options()?, dry_run: dry_run_of(query.get("dryRun"))? };
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
-    let answer = state.auth.blocking(move |auth| user_delete_from(auth, &actor, &id, &request, &source)).await?;
+    let answer = state.auth.blocking(move |auth| user_delete_from(auth, &actor, by, &id, &request, &source)).await?;
     Ok(Json(answer).into_response())
 }
 
@@ -387,18 +397,18 @@ async fn delete_user(
 /// the user ends. A superuser target needs a superuser; no user resets the own MFA here. It takes no body (spec 12, as
 /// R47; the ruling after Task 26).
 async fn reset_mfa(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
-    let (caller, actor) = admin(&state, &bearer, "R46", false).await?;
+    let (caller, actor, by) = admin_write(&state, &bearer, "R46").await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
-    state.auth.blocking(move |auth| user_reset_mfa_from(auth, &actor, &id, &source)).await?;
+    state.auth.blocking(move |auth| user_reset_mfa_from(auth, &actor, by, &id, &source)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// R47: the end of each session of a user.
 async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
-    let (_, actor) = admin(&state, &bearer, "R47", false).await?;
+    let (_, actor, by) = admin_write(&state, &bearer, "R47").await?;
     let source = source_of(&request_of(&client));
-    state.auth.blocking(move |auth| user_end_sessions_from(auth, &actor, &id, &source)).await?;
+    state.auth.blocking(move |auth| user_end_sessions_from(auth, &actor, by, &id, &source)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

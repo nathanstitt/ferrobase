@@ -1213,6 +1213,35 @@ impl Auth {
             .map_err(storage)
     }
 
+    /// The user who causes the writes of an admin route (R40 to R47): the signed-in user of `actor`, with the session
+    /// values of `caller` (its kind, and `mfa` of its session row), as the socket gives them. The `after` hooks of these
+    /// writes see this user, and their audit rows name it. Only `Actor::User` gives a user: `None` for each other actor.
+    /// The value comes from the session of the route, never from the body of the request, and it changes no authority.
+    ///
+    /// # Errors
+    ///
+    /// `session_ended` when the session row is gone, `storage`.
+    pub(crate) fn admin_writer(&self, caller: &Caller, actor: &Actor) -> AuthResult<Option<ferrobase_data::User>> {
+        let Actor::User { id, role, .. } = actor else { return Ok(None) };
+        // Only a session of the kind `user` has `mfa` (spec 22a); an API token and impersonation never do.
+        let mfa = if caller.kind == SessionKind::User {
+            let (session, user) = (caller.session.clone(), id.to_string());
+            self.db
+                .auth_read(move |conn| {
+                    conn.query_row("SELECT mfa_at IS NOT NULL FROM _sessions WHERE id = ?1 AND user = ?2", params![session, user], |row| {
+                        row.get::<_, bool>(0)
+                    })
+                    .optional()
+                })
+                .map_err(storage)?
+                .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?
+        } else {
+            false
+        };
+        // A package session never reaches an admin route, so the writer has no package and no reason.
+        Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), caller.kind, mfa, None, None)))
+    }
+
     /// R2: a sign-in with a name and a password (spec 12.1, 13, 14). The order: a browser on a plain HTTP origin that
     /// is not local is refused; class A is checked by address and by name; the call takes its place in the hash queue
     /// (by name and by address); one hash runs in each case (the dummy hash for an unknown name or a user with no

@@ -52,6 +52,7 @@ mod seed_clock;
 mod seed_put;
 mod seed_runtime;
 mod server_sessions;
+mod settle;
 mod shared_abandon;
 mod shared_kept;
 mod shared_pool;

@@ -202,13 +202,14 @@ type Written = (Subject, Option<String>, Vec<(&'static str, i64)>);
 
 impl Subject {
     fn manager_sees(self) -> bool {
-        matches!(self, Subject::Reader | Subject::Managed | Subject::Deleted | Subject::UnknownRole)
+        matches!(self, Subject::Reader | Subject::Managed | Subject::Deleted | Subject::UnknownRole | Subject::Peer | Subject::Higher)
     }
 }
 
 /// The manager view: for each kind of `EVENTS` × each subject × each reader, the row is in or out of the reader's page
 /// as the design says. A superuser reads each row with each key; a manager reads only the listed kinds about the own
-/// user and the users below, with only the listed keys; R11 reads the own rows; a member is `forbidden`.
+/// user and each user that is not a superuser (also a peer and a higher role), with only the listed keys; R11 reads the
+/// own rows; a member is `forbidden`.
 #[tokio::test]
 async fn manager_view_matrix() {
     let auth = TestAuth::start(tinycld()).await;
@@ -603,6 +604,27 @@ async fn filters_and_paging() {
             let refused = auth.auth().read_events(reader, query).expect_err("since >= until");
             assert_eq!(code(&refused), "invalid_request", "reader {reader_name}, since {since}, until {until}");
         }
+    }
+}
+
+/// The filter `user` with the id of an owner, read by an admin manager: the page holds the owner's rows of the listed
+/// kinds (owner decision 2026-12-23), and no row of a kind for a superuser only. The owner's own request fields stay.
+#[tokio::test]
+async fn a_manager_reads_the_rows_of_a_higher_role() {
+    let auth = TestAuth::start(tinycld()).await;
+    let manager = auth.make_user("admin").await;
+    let owner = auth.make_user("owner").await;
+    let rows = each_kind_about(&auth, Some(&owner.id)).await;
+    let as_manager = reader_of(&auth, &manager).await.expect("a manager");
+    let query = EventQuery { user: Some(owner.id.clone()), ..EventQuery::default() };
+    let page = read_all(&auth, &as_manager, &query);
+    let got: BTreeSet<i64> = page.iter().map(|event| event.id).collect();
+    let expected: BTreeSet<i64> = rows.iter().filter(|(kind, _)| listed(kind).is_some()).map(|(_, id)| *id).collect();
+    assert!(!expected.is_empty(), "the positive control: listed kinds are written");
+    assert_eq!(got, expected, "the owner's rows of the listed kinds");
+    for event in &page {
+        assert_eq!(event.user.as_deref(), Some(owner.id.as_str()), "only rows about the owner");
+        assert_eq!((event.ip.as_str(), event.user_agent.as_str()), (source().ip.as_str(), source().user_agent.as_str()), "{}", event.event);
     }
 }
 

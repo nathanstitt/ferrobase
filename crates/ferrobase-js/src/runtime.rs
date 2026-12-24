@@ -8,9 +8,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -240,7 +240,50 @@ pub(crate) enum Message {
     /// Replies with the `malloc_size` of the runtime of the call `call`; `None` when the call has no runtime.
     #[cfg(feature = "test-support")]
     CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
+    /// Loads the write runtime again when its last load failed, and replies true when the runtime is ready: the take of
+    /// a slot of `Settle::LoadFailed` sends it before it gives the lease.
+    Prepare { reply: PrepareReply },
 }
+
+/// The answer of a `Message::Prepare`: true when the runtime is ready. The take that waits for it is woken by the call,
+/// or by its drop when the thread ends with no answer.
+pub(crate) type PrepareReply = Box<dyn FnOnce(bool) + Send>;
+
+/// The state of a write thread between its calls (spec 7.5): the queue gives its slot to a new session only when the
+/// runtime is settled. Only the engine thread changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settle {
+    /// A call runs, or the runtime loads again after the end of a call.
+    Busy,
+    /// No call runs, and the runtime is loaded.
+    Ready,
+    /// No call runs, and the last load of the runtime failed: the take of the slot loads it again first.
+    LoadFailed,
+}
+
+impl Settle {
+    fn code(self) -> u8 {
+        match self {
+            Settle::Busy => 0,
+            Settle::Ready => 1,
+            Settle::LoadFailed => 2,
+        }
+    }
+
+    /// The state of `code`; `None` for a code that is not known (the queue gives no such slot: fail closed).
+    fn of(code: u8) -> Option<Settle> {
+        match code {
+            0 => Some(Settle::Busy),
+            1 => Some(Settle::Ready),
+            2 => Some(Settle::LoadFailed),
+            _ => None,
+        }
+    }
+}
+
+/// What the queue of the pool does when a write thread settles: it takes the lock of the queue and wakes the sessions
+/// that wait.
+pub(crate) type SettleWake = Box<dyn Fn() + Send + Sync>;
 
 /// What each runtime thread of one pool gets from the pool at its start.
 #[derive(Clone)]
@@ -303,10 +346,17 @@ pub(crate) struct Control {
     /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
     pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
+    /// The code of the `Settle` state of a write thread. A thread starts with its runtime loaded and no call.
+    settle: AtomicU8,
+    /// The wake of the queue for a settle, which the queue sets when the thread goes into a slot.
+    settle_wake: OnceLock<SettleWake>,
     /// The reloads of the write runtime whose limits started (feature `test-support`): a test waits for one before it
     /// moves the clock past the wall backstop of the load, as the end of the load is read at the start of its limits.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
+    /// Wakes the waits of `wait_for_gate_taken` when the JS takes a gate of `__test.block` (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    gate_taken: std::sync::Condvar,
     /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub(crate) drop_witness: Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -407,8 +457,12 @@ impl Control {
             answer_limit,
             pending: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(ControlState::default()),
+            settle: AtomicU8::new(Settle::Ready.code()),
+            settle_wake: OnceLock::new(),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
+            #[cfg(feature = "test-support")]
+            gate_taken: std::sync::Condvar::new(),
             #[cfg(feature = "test-support")]
             drop_witness: Mutex::new(None),
         }
@@ -618,6 +672,24 @@ impl Control {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// Sets the `Settle` state of the write thread; the engine thread calls it. A change to a state that settles the
+    /// thread (`Ready`, `LoadFailed`) wakes the queue, which may give the slot now. The state is stored before the wake,
+    /// so a session that the queue wakes later (a give back) reads it too.
+    pub(crate) fn settle(&self, settle: Settle) {
+        let before = self.settle.swap(settle.code(), Ordering::SeqCst);
+        if settle != Settle::Busy
+            && before != settle.code()
+            && let Some(wake) = self.settle_wake.get()
+        {
+            wake();
+        }
+    }
+
+    /// The `Settle` state of the write thread; `None` for a code that is not known.
+    pub(crate) fn settled(&self) -> Option<Settle> {
+        Settle::of(self.settle.load(Ordering::SeqCst))
+    }
+
     /// Takes the cut of the call `call` (the thread serves it now).
     pub(crate) fn take_cut(&self, call: u64) {
         self.state().cut.remove(&call);
@@ -626,7 +698,19 @@ impl Control {
     /// The receiver of the gate `name`.
     #[cfg(feature = "test-support")]
     fn take_gate(&self, name: &str) -> Option<Receiver<()>> {
-        self.state().gates.remove(name)
+        let gate = self.state().gates.remove(name);
+        self.gate_taken.notify_all();
+        gate
+    }
+
+    /// Blocks until the JS took the gate `name` of `__test.block` (it waits at the gate from then on, in native code, so
+    /// no limit of its interrupt handler ends it); false when it did not in `guard`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn wait_for_gate_taken(&self, name: &str, guard: Duration) -> bool {
+        let state = self.state();
+        self.gate_taken
+            .wait_timeout_while(state, guard, |state| state.gates.contains_key(name))
+            .is_ok_and(|(_, timeout)| !timeout.timed_out())
     }
 
     /// True when the flag `name` is set on this thread or for the process (`set_process_flag_for_tests`).
@@ -994,6 +1078,26 @@ impl RuntimeThread {
         self.control.kept.load(Ordering::SeqCst)
     }
 
+    /// The `Settle` state of the write thread, for the queue; `None` for a code that is not known.
+    pub(crate) fn settled(&self) -> Option<Settle> {
+        self.control.settled()
+    }
+
+    /// Sets the wake of the queue for a settle of this thread. A second wake is ignored: a thread goes into one slot.
+    pub(crate) fn on_settle(&self, wake: SettleWake) {
+        let _ = self.control.settle_wake.set(wake);
+    }
+
+    /// Asks the thread to load its write runtime again when its last load failed (`Message::Prepare`). The thread calls
+    /// `reply` with true when the runtime is ready; it drops `reply` with no call when it ends first.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended (`reply` is dropped).
+    pub(crate) fn prepare(&self, reply: PrepareReply) -> Result<(), ThreadGone> {
+        self.message(Message::Prepare { reply })
+    }
+
     /// The places of this shared thread that its kept runtimes hold.
     pub(crate) fn kept_places(&self) -> usize {
         self.control.kept_places.load(Ordering::SeqCst)
@@ -1173,6 +1277,9 @@ fn serve(
                 drop(inbox);
                 control.disconnect_all();
                 std::mem::forget(engine);
+                // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to
+                // settle. The take of the slot then finds the thread gone, and the slot becomes dead.
+                control.settle(Settle::LoadFailed);
                 return;
             }
         }
@@ -2000,9 +2107,15 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     test.set(
         "block",
         Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
-            let (call, request) = block.new_request("block")?;
+            // A load has no call: its block sends no request (a test waits for the start of the reload instead).
+            let request = match block.call.get() {
+                Some(_) => Some(block.new_request("block")?),
+                None => None,
+            };
             let gate = block.control.take_gate(&name).ok_or_else(|| native_error("block", "no gate of this name"))?;
-            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None, package: None });
+            if let Some((call, request)) = request {
+                block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None, package: None });
+            }
             gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
         })?,
     )?;

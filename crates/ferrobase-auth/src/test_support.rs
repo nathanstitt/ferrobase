@@ -967,7 +967,7 @@ impl TestAuth {
     pub async fn patch_user(&self, actor: &crate::service::Actor, id: &str, patch: &Value) -> crate::AuthResult<usize> {
         let patch: crate::ops::UserPatch = serde_json::from_value(patch.clone()).expect("a body of R43");
         let (auth, actor, id) = (self.auth.clone(), actor.clone(), id.to_string());
-        ferrobase_spawn::spawn_blocking(move || auth.update_user(&actor, &id, &patch, &crate::events::Source::default()))
+        ferrobase_spawn::spawn_blocking(move || auth.update_user(&actor, None, &id, &patch, &crate::events::Source::default()))
             .await
             .expect("the patch ends")
             .map(|(_, ended)| ended)
