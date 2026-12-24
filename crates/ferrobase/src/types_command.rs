@@ -26,9 +26,9 @@
 //! The names in the text come from a validated schema: a package name matches `^[a-z][a-z0-9]*$`
 //! (`PackageName::parse`), a collection name and a field name match `^[a-z][a-z0-9_]*$` (`CollectionName::new` and
 //! the field check of `Schema::validate`). So no name holds a quote, a backslash, a line end, `*/`, `__proto__` or a
-//! character that is not ASCII. Each name in a string literal still goes through [`quote`]. A package name can be a
+//! character that is not ASCII. Each name in a string literal still goes through `quote`. A package name can be a
 //! reserved word (`class`) or a type name of TypeScript (`string`): it is not the import binding then (see
-//! [`binding`]).
+//! `binding`).
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -491,7 +491,7 @@ fn log_rust_peers(app: &App, package: &PackageName) {
     }
 }
 
-/// Writes each generated file whose content differs: the files of the server code (see [`write_server_types`]), the rpc
+/// Writes each generated file whose content differs: the files of the server code (see `write_server_types`), the rpc
 /// stubs, the files of the imports between packages (the module `imports`) and the slot files. The slot files are made
 /// before any write, so a missing slot type writes nothing.
 ///
@@ -710,7 +710,7 @@ fn slot_types<'a>(app: &'a App, definers: &BTreeSet<&str>) -> anyhow::Result<Vec
 ///
 /// # Errors
 ///
-/// See [`slot_types`]; `owner` is not a package of the app.
+/// See `slot_types`; `owner` is not a package of the app.
 pub fn slots_text(app: &App, owner: Option<&PackageName>) -> anyhow::Result<Option<String>> {
     let installed: BTreeSet<&str> = app.packages.iter().map(|package| package.name.as_str()).collect();
     let (definers, own) = match owner {
@@ -1023,7 +1023,7 @@ mod tests {
 
     /// A JS package `name` of `origin` whose directory is `dir`.
     fn js_package(name: &str, origin: Origin, dir: &str) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let manifest = CompiledManifest {
             format_version: MANIFEST_FORMAT,
             kind: PackageKind::Js,
@@ -1040,8 +1040,10 @@ mod tests {
             config: BTreeMap::new(),
             secrets: BTreeMap::new(),
             capabilities: Capabilities::default(),
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: PackageName::parse(name).unwrap(),

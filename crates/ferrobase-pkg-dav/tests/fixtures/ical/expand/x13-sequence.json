@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {
+      "window": ["2026-01-06T00:00:00Z", "2026-01-07T00:00:00Z"],
+      "instances": [
+        { "comp": 2, "start": "2026-01-06T09:00:00Z", "end": "2026-01-06T11:00:00Z", "recurrence_id": "2026-01-06T09:00:00Z", "all_day": false, "status": null, "transp": null }
+      ]
+    }
+  ]
+}

@@ -262,6 +262,7 @@ ota_maestro() {
     local flow="$1" envs=()
     shift
     for value in "$@"; do envs+=(-e "$value"); done
+    device_gate "$STEP $flow"
     (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
         "$HERE/maestro/$flow.yaml") > "$RUN/maestro-$STEP-$flow.log" 2>&1
 }
@@ -275,6 +276,7 @@ ota_flow() {
         record ok "$STEP: Maestro flow $flow until $state ($(($(date +%s) - began)) s)"
     else
         record FAIL "$STEP: Maestro flow $flow until $state: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$STEP-$flow.log" | head -2 | tr '\n' ' ')"
+        device_dialog_check "$STEP $flow"
     fi
 }
 
@@ -376,7 +378,7 @@ ota_steps() {
     ota_server_start 1 "${SERVER_PORTS[1]}" --prebuilt-native "${DIR[A]}" \
         || record FAIL "$STEP: S1 did not start again on port ${SERVER_PORTS[1]}: $(tail -3 "$RUN/server-1.log")"
     local damage_ok=1
-    ota_maestro ota-damage || damage_ok=0
+    ota_maestro ota-damage || { damage_ok=0; device_dialog_check "$STEP ota-damage"; }
     local step="$STEP"
     STEP="$step-damage"
     read_window "$STEP" || return 0
@@ -512,6 +514,8 @@ ota_killed_step() {
     ota_begin ota-killed
     ota_cmd "ota publish --bundle H" publish --data "$RUN/data-1" --bundle "${DIR[H]}"
     app_stop > /dev/null 2>&1 || true
+    # Before the reader of the live log starts: the wait for the hang line must not hold the gate's wait.
+    device_gate "$STEP launch"
     local wait_log="$RUN/steps/ota-killed.wait.log" status=0
     if log_wait_start "$wait_log"; then
         if app_launch; then
@@ -549,9 +553,11 @@ ota_main() {
     ota_setup
 
     echo "== device"
+    load_gate boot || fail_setup "the load gate before the boot failed (see the line above)"
     device_start
     echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
     appearance light
+    device_gate install
     install_clean "$RUN/copy" > "$RUN/install.log" 2>&1 || fail_setup "the install of the copy failed (see $RUN/install.log)"
     log_reader_start
     windows_begin

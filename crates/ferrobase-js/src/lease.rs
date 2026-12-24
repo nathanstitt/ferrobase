@@ -9,13 +9,23 @@ use std::time::{Duration, Instant};
 use ferrobase_data::DbError;
 
 /// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
-/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+/// reaches. The wait then cuts the call and ends with a failure of its own (`HANG_GUARD_FAILURE`), so the test fails at
+/// its assertion and does not hang.
 const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The failure of a held wait of a lease that reached `HELD_HANG_GUARD`.
+const HANG_GUARD_FAILURE: &str = "the held wait of the lease reached its hang guard (a test failure)";
+
+/// The request of `__test.mark('lease-wall-end')` (feature `test-support`): on a held timer, the lease ends its wait at
+/// it as at its wall end on the real clock, while the engine still runs the call. A test reaches the wall end of a lease
+/// with it and with no real time.
+#[cfg(feature = "test-support")]
+const HELD_WALL_END: &str = "mark:lease-wall-end";
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation,
-    PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue, WriteSource,
+    HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, OffboardInput,
+    Operation, PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue, WriteSource,
 };
 use serde_json::{Map, Value, json};
 
@@ -60,6 +70,13 @@ impl Lease {
         generation: Arc<Generation>,
     ) -> Lease {
         Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false, charges: Vec::new() }
+    }
+
+    /// The number of the slot of the lease.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slot_for_tests(&self) -> usize {
+        self.slot
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -179,6 +196,8 @@ impl Lease {
                 events.recv_timeout(rest)
             };
             match event {
+                #[cfg(feature = "test-support")]
+                Ok(CallEvent::Request { text, .. }) if held && text == HELD_WALL_END => return Waited::Deadline,
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
@@ -192,6 +211,7 @@ impl Lease {
                 }
                 Ok(CallEvent::Used { cpu }) => used = Some(cpu),
                 Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
+                Err(RecvTimeoutError::Timeout) if held => return Waited::HangGuard,
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -205,6 +225,8 @@ enum Waited {
     Ended(CallEnd, Option<Duration>),
     Deadline,
     Gone,
+    /// A held wait reached `HELD_HANG_GUARD` (tests only): a failure that no test accepts.
+    HangGuard,
 }
 
 impl HookSession for Lease {
@@ -270,6 +292,7 @@ impl Lease {
             HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
             HookKind::Before => hook_span!("ferrobase.before", "before"),
             HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+            HookKind::Offboard => hook_span!("ferrobase.offboard", "offboard"),
             HookKind::Seat => hook_span!("ferrobase.seat", "seat"),
         }
     }
@@ -370,6 +393,7 @@ impl Lease {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {
@@ -406,6 +430,10 @@ impl Lease {
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
                 Drove::refused(HookError::Timeout(TimeoutKind::Wall), None)
+            }
+            Waited::HangGuard => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                Drove::refused(HookError::Failed(HANG_GUARD_FAILURE.to_string()), None)
             }
             Waited::Gone => {
                 self.gone = true;
@@ -548,6 +576,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
                 Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
                 None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             },
+            HookKind::Offboard => offboard_reply(&result),
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
         },
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
@@ -565,6 +594,18 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }
+}
+
+/// The reply of an offboard hook that returned the JSON text `result` (ruling C2): nothing, or a flat object whose each value
+/// is a whole number of 0 or more. The data layer checks the keys and the limits of the counts.
+fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
+    if result == "null" {
+        return Ok(HookReply::Done);
+    }
+    let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
+    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
+    Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
 
 /// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
@@ -632,9 +673,27 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
+        HookInput::Offboard { input, .. } => return offboard_text(input),
         HookInput::Seat(_) => {}
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The context of an offboard hook as JSON text (`client/src/server.d.ts`, `OffboardContext`): the leaver as the row was
+/// before the delete (its email goes to package server code, which is trusted), the new owner, the actor, the options and
+/// the marks. The runtime adds `db` and freezes `options`.
+fn offboard_text(input: &OffboardInput) -> Result<String, serde_json::Error> {
+    let user = &input.user;
+    let to = input.to.as_ref().map_or(Value::Null, |to| json!({ "id": to.id.as_str(), "name": to.name, "role": to.role }));
+    let context = json!({
+        "user": { "id": user.id.as_str(), "name": user.name, "email": user.email, "username": user.username, "role": user.role },
+        "to": to,
+        "actor": input.actor.as_ref().map_or(Value::Null, user_value),
+        "options": input.options,
+        "dryRun": input.dry_run,
+        "self": input.self_delete,
+    });
+    serde_json::to_string(&context)
 }
 
 /// The `authority` of a hook context: `user` or `full`. An authority that this runtime does not know fails the call, and

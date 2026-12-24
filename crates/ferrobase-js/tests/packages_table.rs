@@ -46,6 +46,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
         grants: Default::default(),
         build_id: "table".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -413,4 +414,14 @@ fn the_entry_place_is_the_place_among_all() {
     assert_eq!(of_crm.expect("an answer").unwrap(), [answered_by("crm", "place 1")]);
     let all = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, pool.call_registry("test.greeters", &input, None)).await });
     assert_eq!(all.expect("an answer").unwrap(), [answered_by("notes", "place 0"), answered_by("crm", "place 1")]);
+}
+
+#[test]
+fn a_page_pattern_of_two_packages_refuses_the_load() {
+    let code = "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => 'any')\n";
+    let other = "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:id', () => 'any')\n";
+    let bundle = bundle(&[("notes", code), ("crm", other)], access(&[("notes", peers(&[], &[])), ("crm", peers(&[], &[]))]));
+    let (code, message) = refused(check(&bundle, &Catalogue::empty()));
+    assert_eq!(code, "registration");
+    assert_eq!(message, "frame_conflict: /p/forms/:token (package notes) and /p/forms/:id (package crm)");
 }

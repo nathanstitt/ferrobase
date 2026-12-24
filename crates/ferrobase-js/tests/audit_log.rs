@@ -214,7 +214,7 @@ fn of_kind(name: &str, role: &str, kind: SessionKindValue) -> User {
 
 /// A caller of a sign-in session, with no recheck.
 fn caller(name: &str, role: &str) -> RouteIdentity {
-    RouteIdentity { user: of_kind(name, role, SessionKindValue::User), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: of_kind(name, role, SessionKindValue::User), scopes: None, mark: None, session: None, recheck: None }
 }
 
 struct FixedCheck(RouteIdentity);

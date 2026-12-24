@@ -591,6 +591,8 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
+        // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
+        auth.set_offboard(Arc::new(NoOffboardSteps));
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
         // authenticator of the auth service.
         hub.attach(database.clone(), TEST_SCHEMA_VERSION.to_string());
@@ -1127,6 +1129,16 @@ impl Drop for TestAuth {
     }
 }
 
+/// The offboard source of the test server: no step, so a user delete runs the core reassign only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoOffboardSteps;
+
+impl ferrobase_data::OffboardSource for NoOffboardSteps {
+    fn plan(&self) -> Result<ferrobase_data::OffboardPlan, ferrobase_data::Busy> {
+        Ok(ferrobase_data::OffboardPlan::default())
+    }
+}
+
 fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<UserChange>>>, patch: &SettingsPatch) -> Database {
     open_database_with(dir, clock, user_changes, None, patch)
 }
@@ -1134,7 +1146,7 @@ fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<User
 /// The callback of a [`UserChanges`] cell and the hub's `on_commit`, for a server's database.
 type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>);
 
-/// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
+/// As `open_database`; with `server`, the changes also go to the cell and the commits to the hub.
 /// The compiled schema of the package `demo` of the test server: one collection, `notes`.
 pub const APP_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 

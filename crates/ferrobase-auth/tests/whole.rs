@@ -62,10 +62,14 @@ fn quoted(cell: &str) -> Vec<String> {
     cell.split('`').skip(1).step_by(2).map(ToString::to_string).collect()
 }
 
-/// The routes of spec 12: the number, the method and the path (`:id` as `{id}`, with no query).
+/// The routes of spec 12: the number, the method and the path (`:id` as `{id}`, with no query). Only the lines of
+/// section 12 count, because other tables of the spec start a row with a route number too (the actor table of 6c).
+/// Each number is in one row only, and the count of rows is the count of the line "There are N routes".
 fn spec_routes() -> BTreeSet<(String, String, String)> {
-    spec()
-        .lines()
+    let spec = spec();
+    let lines = section(&spec, "## 12.", "## 13.");
+    let rows: Vec<(String, String, String)> = lines
+        .iter()
         .filter_map(|line| {
             let cells = cells(line);
             let id = cells.first()?;
@@ -77,13 +81,24 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
             let path = path.split('?').next()?.replace(":id", "{id}");
             Some((id.clone(), method, path))
         })
-        .collect()
+        .collect();
+    let ids: BTreeSet<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids.len(), rows.len(), "each route of spec 12 has one row: {rows:?}");
+    let stated: Vec<usize> =
+        lines.iter().filter_map(|line| line.strip_prefix("There are ")?.split_once(" routes")?.0.parse().ok()).collect();
+    assert_eq!(stated, [rows.len()], "the line \"There are N routes\" of spec 12 and its rows: {ids:?}");
+    rows.into_iter().collect()
 }
 
-/// The routes that later specs add after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
-/// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
-/// plan dav-1a, ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, section 2b;
-/// plan remote-cli-1, rulings 15 to 17).
+/// The numbers of the routes of spec 12: R1 to R53 of part 1c and the self-delete R57 (plan offboard, ruling C6).
+fn spec_route_ids() -> BTreeSet<String> {
+    (1..=53).chain([57]).map(|n| format!("R{n}")).collect()
+}
+
+/// The routes that later specs add to spec 12 (spec 12 is of part 1c). They are routes of a later spec, not routes
+/// that are built later: the create of an app password (the spec of the DAV package, section 8.1; plan dav-1a,
+/// ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, section 2b; plan
+/// remote-cli-1, rulings 15 to 17). The self-delete R57 is a row of spec 12 (plan offboard, ruling C6).
 const LATER_ROUTES: [(&str, &str, &str); 3] =
     [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current")];
 
@@ -96,19 +111,20 @@ const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked",
 const LATER_OPS: [&str; 6] =
     ["app_password.list", "app_password.revoke", "api_token.create", "api_token.list", "api_token.revoke", "user.password_reset_link"];
 
-/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 56 rows, R1 to R56: the method and the path of
-/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 to R56.
+/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 57 rows, R1 to R57: the method and the path of
+/// spec 12 for R1 to R53 and R57, and of [`LATER_ROUTES`] for R54 to R56.
 #[test]
 fn routes_table_is_the_spec() {
     let mut spec = spec_routes();
-    assert_eq!(spec.len(), 53, "spec 12 has 53 routes: {spec:?}");
+    let ids: BTreeSet<String> = spec.iter().map(|(id, _, _)| id.clone()).collect();
+    assert_eq!(ids, spec_route_ids(), "the routes of spec 12: {spec:?}");
     spec.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let code: BTreeSet<(String, String, String)> =
         ROUTES.iter().map(|route| (route.id.to_string(), route.method.as_str().to_string(), route.path.to_string())).collect();
-    assert_eq!(ROUTES.len(), 56, "one row for each route");
-    let expected: BTreeSet<String> = (1..=56).map(|n| format!("R{n}")).collect();
+    assert_eq!(ROUTES.len(), 57, "one row for each route");
+    let expected: BTreeSet<String> = (1..=57).map(|n| format!("R{n}")).collect();
     let ids: BTreeSet<String> = code.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_eq!(ids, expected, "R1 to R56");
+    assert_eq!(ids, expected, "R1 to R57");
     let missing: Vec<_> = spec.difference(&code).collect();
     let extra: Vec<_> = code.difference(&spec).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");
@@ -126,7 +142,8 @@ const NO_ROUTE: [&str; 2] = ["no route has this path", "no route has this method
 async fn the_router_serves_each_route_of_the_spec() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let mut routes = spec_routes();
-    assert_eq!(routes.len(), 53);
+    let ids: BTreeSet<String> = routes.iter().map(|(id, _, _)| id.clone()).collect();
+    assert_eq!(ids, spec_route_ids(), "the routes of spec 12");
     routes.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let message = |reply: &Reply| serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)["error"]["message"].clone();
     let mut unserved = Vec::new();
@@ -208,7 +225,15 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
         "User disabled (R43, the control socket, the CLI)",
         &[("revoke.rs", "users_commit_closes_sockets"), ("api_tokens.rs", "a_disable_revokes_api_tokens")],
     ),
-    ("User deleted (R44, the control socket, the CLI)", &[("revoke.rs", "revoke_delete")]),
+    (
+        "User deleted (R44, R57, the control socket, the CLI, server code)",
+        &[
+            ("revoke.rs", "revoke_delete"),
+            ("revoke.rs", "revoke_self_delete"),
+            ("revoke.rs", "revoke_server_delete"),
+            ("revoke.rs", "revoke_server_self_delete"),
+        ],
+    ),
     ("Role change (R43, the control socket, the CLI)", &[("revoke.rs", "control_role_change_reconnects")]),
     ("`superuser` removed", &[("impersonation.rs", "impersonation_ends_with_the_superuser_flag")]),
     ("MFA reset by a manager (R46) or the CLI", &[("revoke.rs", "revoke_mfa_reset"), ("mfa.rs", "mfa_reset_of_a_superuser")]),
@@ -702,7 +727,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     // ends at its idle limit (session.expired).
     let root = seen.sign_in(&auth, root_email, ROOT_PASSWORD).await;
     let root = http.clone().with_bearer(&access(&root));
-    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 204);
+    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 200);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
     assert_eq!(seen.post(&http.clone().with_bearer(&access(&member)), "/api/auth/sign-out", json!({})).await.status, 204);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;

@@ -77,6 +77,8 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         }
         "R38" => send("DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), json!({})).await,
         "R54" => send("POST", "/api/auth/app-passwords".into(), json!({"name": "a phone"})).await,
+        // A dry run: the step-up check runs, and the root stays.
+        "R57" => send("DELETE", "/api/auth/me?dryRun=true".into(), json!({})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -88,6 +90,8 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
 async fn step_up_each_route() {
     let auth = TestAuth::start(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
     let root = auth.make_superuser().await;
+    // A second superuser: the dry run of R57 by the root passes the last-superuser check whatever the other routes did.
+    auth.make_superuser().await;
     let mut session = Session::of(&auth, &root).await;
     let mut password = root.password.clone();
     let mut found = Vec::new();
@@ -117,13 +121,16 @@ async fn step_up_each_route() {
             "R34" => assert_eq!(passed.status, 200, "{passed:?}"),
             "R38" => assert_eq!(answer(&passed), (404, "not_found".to_string()), "no such identity: {passed:?}"),
             "R54" => assert_eq!(passed.status, 200, "{passed:?}"),
+            // The second superuser of the test lets the last-superuser check pass; the dry run deletes nothing.
+            "R57" => assert_eq!((passed.status, &passed.json()["dryRun"]), (200, &json!(true)), "{passed:?}"),
             _ => {}
         }
     }
     let sign_in = ROUTES.iter().find(|route| route.id == "R34").expect("R34");
     assert_eq!(sign_in.step_up, StepUp::FieldIs("purpose", "link"), "R34 needs step-up for a link only");
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R34", "R38", "R43", "R44", "R45", "R46", "R50", "R52", "R53", "R54"]
-    {
+    for id in [
+        "R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R34", "R38", "R43", "R44", "R45", "R46", "R50", "R52", "R53", "R54", "R57",
+    ] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

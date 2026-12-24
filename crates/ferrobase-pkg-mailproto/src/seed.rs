@@ -5,7 +5,7 @@
 //! special folders (the same functions as the reconciler, with [`email_name`]); the index row of a message from
 //! [`parse_message`]; the thread, state and `thread_states` rows of a delivery. Each id is `cx.id(<key>)`, so a second
 //! run writes the same rows again. Each time comes from the `Date` of its corpus message (else
-//! [`FALLBACK_RECEIVED_MS`]), never from the seed clock, so a second run writes the same values: its puts only mark.
+//! `FALLBACK_RECEIVED_MS`), never from the seed clock, so a second run writes the same values: its puts only mark.
 //!
 //! The seed writes:
 //! - for each user of the app who is not a guest, is not deleted (core spec 6a) and has no profile: a profile and a

@@ -306,12 +306,12 @@ impl Auth {
         }
     }
 
-    /// [`Auth::permit`] for the tests of the package actor. Only in a build with the feature `test-support`: the other
+    /// `Auth::permit` for the tests of the package actor. Only in a build with the feature `test-support`: the other
     /// crates never call the check alone, only the writes that run it.
     ///
     /// # Errors
     ///
-    /// As [`Auth::permit`].
+    /// As `Auth::permit`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn permit_for_tests(&self, actor: &Actor, id: &str, act: Act<'_>) -> AuthResult<()> {
         self.permit(actor, id, act)

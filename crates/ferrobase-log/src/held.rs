@@ -5,7 +5,7 @@
 //! `ferrobase`) log at `TRACE`. Each other target is held above `DEBUG`: a dependency can write the payload of a
 //! connection at `TRACE` (`tungstenite` 0.29 writes each frame with its payload, and the dev socket's `hello` frame holds
 //! the session secret; `reqwest` 0.13 writes the raw socket bytes with `connection_verbose`), and a new dependency can do
-//! the same. Some targets are held lower ([`CAPS`]).
+//! the same. Some targets are held lower (`CAPS`).
 //!
 //! The table is a `const`: no setting changes it. [`Hold`] is the outermost layer of each subscriber, so a held record
 //! reaches no layer (stderr, the log database, Sentry, the layer of a test); the delivery filter reads the same table

@@ -43,6 +43,7 @@ use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
 use crate::listener_settings::Sockets;
+use crate::offboard::StartedPackages;
 use crate::routes_http::{self, NoCallers, RouteCaller};
 
 /// The route of one installed Rust package.
@@ -210,7 +211,7 @@ impl RustRoutes {
         self.by_name.get(name)
     }
 
-    /// The route of the declared top-level path that serves `path` ([`served_by`]).
+    /// The route of the declared top-level path that serves `path` (`served_by`).
     #[must_use]
     pub fn top_level(&self, path: &str) -> Option<&RustRoute> {
         self.by_name.get(self.top_level_owner(path)?)
@@ -237,7 +238,7 @@ impl RustRoutes {
     }
 
     /// Sends `request` to `route`: a router gets it with its full path and with no parameter of an outer route
-    /// ([`crate::outer_route::without_outer_route`]); an inactive package answers 503.
+    /// (`crate::outer_route::without_outer_route`); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
             RustRoute::Active(router) => match router.clone().oneshot(crate::outer_route::without_outer_route(request)).await {
@@ -469,6 +470,8 @@ pub struct RustRunning {
     functions: RustFunctions,
     /// The channels of the started packages, in the table that the channel service reads.
     channels: RustChannels,
+    /// The started packages, in the table that the offboard source reads.
+    started: StartedPackages,
     /// The typed handles of the started packages (plan mail-1b, ruling 14), shared by each context of this start. The
     /// entry of a package goes out before its services stop.
     peers: HandleTable,
@@ -509,6 +512,7 @@ impl RustRunning {
         handles: Vec<(PackageName, PackageHandle)>,
         functions: RustFunctions,
         channels: RustChannels,
+        started: StartedPackages,
         peers: HandleTable,
     ) -> RustRunning {
         RustRunning {
@@ -517,6 +521,7 @@ impl RustRunning {
             handles: Mutex::new(handles),
             functions,
             channels,
+            started,
             peers,
             doors: ListenerDoors::default(),
         }
@@ -535,6 +540,8 @@ impl RustRunning {
         };
         self.functions.remove(name.as_str());
         self.channels.remove(name.as_str());
+        // A user delete runs no offboard step of a package that stops.
+        self.started.remove(name);
         // No other package gets a handle of a package that stops.
         self.peers.remove(name.as_str());
         handle.stop().await;
@@ -548,6 +555,7 @@ impl RustRunning {
         for (package, handle) in handles.into_iter().rev() {
             self.functions.remove(package.as_str());
             self.channels.remove(package.as_str());
+            self.started.remove(&package);
             self.peers.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
@@ -632,7 +640,7 @@ pub struct RustStart<'a> {
     /// The bound sockets of the listeners of each package, by package and short name, with the mode of each.
     pub listeners: Sockets,
     /// The server code of the data handles of the packages, read at each write (plan dav-1b, ruling 4). In `serve` it is
-    /// [`pinned_code`] of the live generation, so that a write names the generation of its code.
+    /// `pinned_code` of the live generation, so that a write names the generation of its code.
     pub code: CodeSource,
     /// The files service, for `PackageContext::files` (spec 8.3).
     pub files: Option<Arc<Files>>,
@@ -648,6 +656,9 @@ pub struct RustStart<'a> {
     pub functions: RustFunctions,
     /// The table of the channels that a client subscribes to: each package that starts adds its channels to it.
     pub channels: RustChannels,
+    /// The table of the started packages that the offboard source of the backend reads: each package that starts adds
+    /// itself with its scope, so a user delete runs its offboard steps (plan offboard, F11).
+    pub started: StartedPackages,
     /// The publish of a Rust package (`PackageContext::channels`): the delivery to the hub.
     pub publisher: Arc<dyn ChannelPublisher>,
     /// The one convert service of the process or of the dev session: each package gets this handle, never a new service
@@ -691,6 +702,10 @@ impl ServerCode for PinnedCode {
 
     fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
         self.code.seat_session()
+    }
+
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        self.code.offboard_session()
     }
 }
 
@@ -878,6 +893,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         throttle,
         functions,
         channels,
+        started,
         publisher,
         convert,
         convert_background,
@@ -946,7 +962,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
+                    RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
                     return Err(error);
                 }
             };
@@ -956,8 +972,9 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 None => (bound, Vec::new()),
             };
             let own_channels = declared_channels.remove(&package.name).unwrap_or_default();
-            // The seal handle writes in the same scope as the package's database handle.
+            // The seal handle and the offboard steps write in the same scope as the package's database handle.
             let seal = PackageSeal::new(package.name.clone(), auth.clone(), database.clone(), scope.clone());
+            let offboard_scope = Arc::new(scope.clone());
             let context = PackageContext::new(
                 package.name.clone(),
                 PackageDb::new(database.clone(), scope),
@@ -1011,7 +1028,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                             untaken.join(", ")
                         );
                         handles.push((package.name.clone(), handle));
-                        RustRunning::stopping(handles, functions, channels, peers).stop().await;
+                        RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
                         return Err(crate::StartRefusal::new("listener_in_shard", message).into());
                     }
                     doors.extend(package_doors.into_iter().map(|door| (door.full, door.door)));
@@ -1022,9 +1039,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
                     // The same for channels: a channel of a package that is not active is `unknown_channel`.
                     channels.install(&package.name, &cx, own_channels);
+                    // The same for the offboard steps: a user delete runs none of a package that is not active.
+                    started.add(&package.name, offboard_scope);
                 }
                 Err(error) => {
-                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
+                    RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -1035,7 +1054,16 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     }
     let routes =
         RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: peers.clone() };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers, doors: ListenerDoors(Arc::new(doors)) })
+    Ok(RustRunning {
+        states,
+        routes,
+        handles: Mutex::new(handles),
+        functions,
+        channels,
+        started,
+        peers,
+        doors: ListenerDoors(Arc::new(doors)),
+    })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -1084,7 +1112,7 @@ pub fn offline_states(data: &std::path::Path, rust: &[&str]) -> anyhow::Result<V
 #[cfg(test)]
 mod tests {
     //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
     use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
@@ -1289,6 +1317,7 @@ mod tests {
             throttle: Arc::new(AdmitAll),
             functions: functions.clone(),
             channels: RustChannels::default(),
+            started: crate::offboard::StartedPackages::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
@@ -1357,6 +1386,7 @@ mod tests {
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
+            started: crate::offboard::StartedPackages::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
@@ -1409,6 +1439,7 @@ mod tests {
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
+            started: crate::offboard::StartedPackages::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
@@ -1517,6 +1548,7 @@ mod tests {
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
+            started: crate::offboard::StartedPackages::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
@@ -1577,13 +1609,19 @@ mod tests {
         let (result, _ends) = start_probes(false).await;
         let running = result.expect("both start");
         let name = |package: &str| running.peers.get::<str>(package).map(|handle| handle.to_string());
+        // The packages whose offboard steps a user delete runs (plan offboard, F11).
+        let started = || running.started.snapshot().keys().map(ToString::to_string).collect::<BTreeSet<_>>();
+        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
         assert_eq!((name("aaprobe"), name("zzprobe")), (Some("aaprobe".to_string()), Some("zzprobe".to_string())));
+        assert_eq!(started(), set(&["aaprobe", "zzprobe"]));
 
         assert!(running.stop_one(&PackageName::parse("aaprobe").unwrap()).await, "aaprobe had services");
         assert_eq!((name("aaprobe"), name("zzprobe")), (None, Some("zzprobe".to_string())), "only aaprobe is out");
+        assert_eq!(started(), set(&["zzprobe"]), "a stopped package has no offboard step");
 
         running.stop().await;
         assert_eq!(name("zzprobe"), None, "no entry after the stop");
+        assert_eq!(started(), set(&[]), "no offboard step after the stop");
     }
 
     /// A package that records its start and gives no service.
@@ -1643,6 +1681,7 @@ mod tests {
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
+            started: crate::offboard::StartedPackages::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),

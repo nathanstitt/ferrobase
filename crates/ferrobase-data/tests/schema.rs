@@ -1501,3 +1501,94 @@ fn validate_refuses_a_search_index_that_code_set() {
         other => panic!("merge did not refuse: {other:?}"),
     }
 }
+
+/// A compiled schema of collections, each `(name, fields)` with the fields as the JSON text inside their braces.
+fn collections(list: &[(&str, &str)]) -> String {
+    let body: Vec<String> = list
+        .iter()
+        .map(|(name, fields)| {
+            format!(r#""{name}":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}"#)
+        })
+        .collect();
+    format!(r#"{{"formatVersion":6,"collections":{{{}}}}}"#, body.join(","))
+}
+
+const REASSIGN: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"reassign"}"#;
+const PLAIN_USER: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false}"#;
+
+#[test]
+fn offboard_fields_are_listed_in_package_table_field_order() {
+    let mut schema = core_users();
+    // The packages, tables and fields are given out of order, so the order of the list comes from the schema.
+    let tasks = collections(&[
+        ("tasks", &format!(r#""owner":{REASSIGN},"assignee":{REASSIGN},"author":{PLAIN_USER}"#)),
+        ("boards", &format!(r#""lead":{REASSIGN}"#)),
+    ]);
+    let billing = collections(&[("invoices", &format!(r#""clerk":{REASSIGN}"#))]);
+    schema.merge(Schema::from_compiled(&package("tasks"), &tasks).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&package("billing"), &billing).unwrap()).unwrap();
+    schema.validate().unwrap();
+    let listed: Vec<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    let expected: Vec<(String, String)> =
+        [("billing/invoices", "clerk"), ("tasks/boards", "lead"), ("tasks/tasks", "assignee"), ("tasks/tasks", "owner")]
+            .iter()
+            .map(|(c, f)| (c.to_string(), f.to_string()))
+            .collect();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn offboard_needs_a_relation_to_core_users() {
+    let cases = [
+        // A local collection named users shadows the core one: the relation names the package's own table.
+        ("a relation to a local users", collections(&[("users", ""), ("things", &format!(r#""who":{REASSIGN}"#))])),
+        (
+            "a relation to notes",
+            collections(&[
+                ("notes", ""),
+                ("things", r#""who":{"type":"relation","target":"notes","onDelete":"restrict","required":false,"offboard":"reassign"}"#),
+            ]),
+        ),
+        // A target of the built-in package that is not users: only the name clause refuses it.
+        (
+            "a relation to another core collection",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"ferrobase/other","onDelete":"restrict","required":false,"offboard":"reassign"}"#,
+            )]),
+        ),
+        ("a text field", collections(&[("things", r#""who":{"type":"text","required":false,"offboard":"reassign"}"#)])),
+        (
+            "the value keep",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"keep"}"#,
+            )]),
+        ),
+    ];
+    for (case, json) in cases {
+        let error = match Schema::from_compiled(&package("notes"), &json) {
+            Ok(schema) => panic!("{case}: accepted: {schema:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "offboard_field_invalid", "{case}: {error}");
+        let text = error.to_string();
+        assert!(text.starts_with("offboard_field_invalid"), "{case}: {text}");
+        match error {
+            SchemaError::OffboardField { collection, field, .. } => {
+                assert_eq!((collection.as_str(), field.as_str()), ("notes/things", "who"), "{case}");
+            }
+            other => panic!("{case}: not refused with OffboardField: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn offboard_does_not_change_the_field() {
+    let json = collections(&[("things", &format!(r#""marked":{REASSIGN},"plain":{PLAIN_USER}"#))]);
+    let schema = Schema::from_compiled(&package("notes"), &json).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.fields["marked"], things.fields["plain"]);
+    let listed: BTreeSet<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    assert_eq!(listed, BTreeSet::from([("notes/things".to_string(), "marked".to_string())]));
+}

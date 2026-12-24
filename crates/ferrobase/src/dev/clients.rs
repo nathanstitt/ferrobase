@@ -384,7 +384,7 @@ impl Clients {
         self.frames_held.send_replace(held);
     }
 
-    /// Ends when no test holds the frames ([`Clients::hold_frames`]); at once in the product.
+    /// Ends when no test holds the frames (`Clients::hold_frames`); at once in the product.
     async fn frames_released(&self) {
         #[cfg(feature = "test-support")]
         {
@@ -402,7 +402,7 @@ impl Clients {
     }
 
     /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`. In a test build only
-    /// [`Clients::fire_hello_limit`] ends it, so no test depends on how fast the machine is (review M4 of NB-3).
+    /// `Clients::fire_hello_limit` ends it, so no test depends on how fast the machine is (review M4 of NB-3).
     async fn hello_limit(&self, mark: u64) {
         #[cfg(feature = "test-support")]
         {
@@ -433,7 +433,7 @@ impl Clients {
     ///   request waits for its limit, then gets 404. The exception: when another request of the id still waits, the
     ///   id keeps its refusal, and the new request ends `Refused` at once. Both give 404.
     /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`] (in a test build: until
-    ///   [`Clients::fire_lazy_hold_limit`]).
+    ///   `Clients::fire_lazy_hold_limit`).
     /// - [`PageWait::Full`]: [`MAX_HELD_LAZY_PER_PAGE`] requests of the id, or [`MAX_HELD_LAZY`] in all, wait already.
     /// - [`PageWait::Closed`]: the session ended.
     pub async fn wait_for_page(&self, client: &str) -> PageWait {
@@ -481,7 +481,7 @@ impl Clients {
     }
 
     /// The end of the wait of a lazy request that began with the mark `mark`. In a test build only
-    /// [`Clients::fire_lazy_hold_limit`] ends it, so no test depends on how fast the machine is (review I1 of NB-3).
+    /// `Clients::fire_lazy_hold_limit` ends it, so no test depends on how fast the machine is (review I1 of NB-3).
     async fn lazy_hold_limit(&self, mark: u64) {
         #[cfg(feature = "test-support")]
         {

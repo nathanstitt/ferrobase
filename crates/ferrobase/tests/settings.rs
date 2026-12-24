@@ -21,12 +21,13 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 35] = [
+const FLAGS: [&str; 37] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
     "--shared-call-memory-mb",
     "--shared-thread-memory-mb",
+    "--call-memory-max-mb",
     "--shared-turn-limit-ms",
     "--shared-idle-runtimes",
     "--server-sessions",
@@ -40,6 +41,7 @@ const FLAGS: [&str; 35] = [
     "--call-limit-ms",
     "--transaction-limit-ms",
     "--migration-step-limit-ms",
+    "--read-hold-max-ms",
     "--hook-depth",
     "--runtime-queue-limit",
     "--runtime-queue-wait-ms",
@@ -96,6 +98,7 @@ fn the_defaults_are_those_of_the_spec() {
         runtime_memory_mb,
         shared_call_memory_mb,
         shared_thread_memory_mb,
+        call_memory_max_mb,
         shared_turn_limit,
         shared_idle_runtimes,
         shared_idle_runtimes_given,
@@ -110,6 +113,7 @@ fn the_defaults_are_those_of_the_spec() {
         call_limit,
         transaction_limit,
         migration_step_limit,
+        read_hold_max,
         hook_depth,
         runtime_queue_limit,
         runtime_queue_wait,
@@ -136,6 +140,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(runtime_memory_mb, 128);
     assert_eq!(shared_call_memory_mb, 16);
     assert_eq!(shared_thread_memory_mb, 2048);
+    assert_eq!(call_memory_max_mb, 256);
     assert_eq!(shared_turn_limit, ms(1000));
     assert_eq!(shared_idle_runtimes, 0);
     assert!(!shared_idle_runtimes_given);
@@ -150,6 +155,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(call_limit, ms(10_000));
     assert_eq!(transaction_limit, ms(1000));
     assert_eq!(migration_step_limit, ms(600_000));
+    assert_eq!(read_hold_max, ms(600_000));
     assert_eq!(hook_depth, 8);
     assert_eq!(runtime_queue_limit, 1000);
     assert_eq!(runtime_queue_wait, ms(5000));
@@ -240,6 +246,71 @@ fn the_config_key_sets_the_wall_limit_for_hooks() {
     let error = format!("{:#}", code_of_file("[serverCode]\ntransactionHookLimitMs = 6000\nhookWallLimitMs = 5999\n").unwrap_err());
     assert!(
         error.contains("--hook-wall-limit-ms") && error.contains("--transaction-hook-limit-ms") && error.contains("ferrobase.toml"),
+        "{error}"
+    );
+}
+
+/// `--read-hold-max-ms` / `serverCode.readHoldMaxMs` (plan user-sql-read, design 2a): the longest hold of a read as a
+/// user, 600,000 ms by default. It reaches the limits of the writer (`HookLimits::read_hold_max`), beside the default
+/// work budget of a statement (30 s). The flag and the key set it; 0 is refused with the name of the flag.
+#[test]
+fn read_hold_max_defaults_to_600000() {
+    let default = settings_of(&[]);
+    assert_eq!(default.read_hold_max, ms(600_000));
+    assert_eq!((default.hooks().read_hold_max, default.hooks().read_statement), (ms(600_000), ms(30_000)));
+    let flag = settings_of(&["--read-hold-max-ms", "1234"]);
+    assert_eq!((flag.read_hold_max, flag.hooks().read_hold_max), (ms(1234), ms(1234)));
+    let key = code_of_file("[serverCode]\nreadHoldMaxMs = 4321\n").unwrap();
+    assert_eq!(key.hooks().read_hold_max, ms(4321));
+    let error = parse(&["--read-hold-max-ms", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--read-hold-max-ms"), "{error}");
+}
+
+/// `--call-memory-max-mb` / `serverCode.callMemoryMaxMb` (plan user-sql-read, ruling 16): the most memory that a package
+/// can give the call of one of its routes (`routeMemoryMb`), 256 MiB by default. It reaches the pool in bytes. A value
+/// below `--shared-call-memory-mb`, or above the whole places of a thread (`floor(--shared-thread-memory-mb /
+/// --shared-call-memory-mb) * --shared-call-memory-mb`), refuses the start with the names; the equal values pass.
+#[test]
+fn call_memory_max_defaults_to_256_and_is_checked() {
+    let default = settings_of(&[]);
+    assert_eq!(default.call_memory_max_mb, 256);
+    assert_eq!(default.pool_of(&[]).call_memory_max_bytes, 256 * MIB);
+    let flag = settings_of(&["--call-memory-max-mb", "64"]);
+    assert_eq!((flag.call_memory_max_mb, flag.pool_of(&[]).call_memory_max_bytes), (64, 64 * MIB));
+    let key = code_of_file("[serverCode]\ncallMemoryMaxMb = 48\n").unwrap();
+    assert_eq!(key.call_memory_max_mb, 48);
+    let below = parse(&["--call-memory-max-mb", "15"]).unwrap();
+    let error = format!("{:#}", below.settings().unwrap_err());
+    assert!(error.contains("--call-memory-max-mb (15)") && error.contains("--shared-call-memory-mb (16)"), "{error}");
+    let above = parse(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "129"]).unwrap();
+    let error = format!("{:#}", above.settings().unwrap_err());
+    assert!(error.contains("--call-memory-max-mb (129)") && error.contains("--shared-thread-memory-mb (128)"), "{error}");
+    let from_file = format!("{:#}", code_of_file("[serverCode]\ncallMemoryMaxMb = 4096\n").unwrap_err());
+    assert!(from_file.contains("--call-memory-max-mb") && from_file.contains("ferrobase.toml"), "{from_file}");
+    let low_end = settings_of(&["--call-memory-max-mb", "16"]);
+    assert_eq!(low_end.call_memory_max_mb, 16);
+    let high_end = settings_of(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "128"]);
+    assert_eq!(high_end.call_memory_max_mb, 128);
+    let error = parse(&["--call-memory-max-mb", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--call-memory-max-mb"), "{error}");
+    // The default follows the sizes that are given: it stays between the memory of a call and of the whole places of a
+    // thread.
+    assert_eq!(settings_of(&["--shared-thread-memory-mb", "128"]).call_memory_max_mb, 128);
+    assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
+}
+
+/// A thread memory that is not a whole number of places: the most memory of a call is the memory of the whole places
+/// of a thread, `floor(thread / call) * call`. A thread of 100 MiB has 6 places of 16 MiB, so 96 MiB at most.
+#[test]
+fn call_memory_max_is_a_whole_number_of_places() {
+    let sizes = ["--shared-thread-memory-mb", "100", "--shared-call-memory-mb", "16"];
+    assert_eq!(settings_of(&sizes).call_memory_max_mb, 96, "the default is clamped to the whole places of a thread");
+    let whole = settings_of(&[&sizes[..], &["--call-memory-max-mb", "96"]].concat());
+    assert_eq!(whole.call_memory_max_mb, 96);
+    let above = parse(&[&sizes[..], &["--call-memory-max-mb", "100"]].concat()).unwrap();
+    let error = format!("{:#}", above.settings().unwrap_err());
+    assert!(
+        error.contains("--call-memory-max-mb (100)") && error.contains("--shared-thread-memory-mb (100)") && error.contains("96"),
         "{error}"
     );
 }
@@ -392,6 +463,7 @@ fn each_flag_sets_its_field() {
         "7",
         "9",
         "99",
+        "67",
         "11",
         "2",
         "13",
@@ -405,6 +477,7 @@ fn each_flag_sets_its_field() {
         "27",
         "29",
         "61",
+        "65",
         "4",
         "31",
         "33",
@@ -432,6 +505,7 @@ fn each_flag_sets_its_field() {
         runtime_memory_mb: 7,
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 99,
+        call_memory_max_mb: 67,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 2,
         shared_idle_runtimes_given: true,
@@ -446,6 +520,7 @@ fn each_flag_sets_its_field() {
         call_limit: ms(27),
         transaction_limit: ms(29),
         migration_step_limit: ms(61),
+        read_hold_max: ms(65),
         hook_depth: 4,
         runtime_queue_limit: 31,
         runtime_queue_wait: ms(33),
@@ -493,6 +568,7 @@ fn each_flag_sets_its_field() {
         "--before-commit",
         "--transaction",
         "--migration-step",
+        "--read-hold",
         "--guard",
         "--call",
         "--after-hook",
@@ -531,6 +607,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         runtime_memory_mb: 5,
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 63,
+        call_memory_max_mb: 45,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 4,
         server_sessions: 1,
@@ -561,6 +638,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         runtime,
         shared_call_memory_bytes,
         shared_thread_memory_bytes,
+        call_memory_max_bytes,
         turn_limit,
         idle_runtimes,
         call_limit,
@@ -605,6 +683,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });
     assert_eq!(shared_call_memory_bytes, 9 * MIB);
     assert_eq!(shared_thread_memory_bytes, 63 * MIB);
+    assert_eq!(call_memory_max_bytes, 45 * MIB);
     assert_eq!(turn_limit, ms(11));
     assert_eq!(idle_runtimes, 4);
     assert_eq!(call_limit, ms(23));

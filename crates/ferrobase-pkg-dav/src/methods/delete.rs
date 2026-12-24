@@ -11,7 +11,7 @@
 //! A stale row is read and checked again one time, with the hook, then 409 (the rule of a PUT with no `If-Match`).
 //!
 //! A COPY or a MOVE with `Overwrite: T` onto a row that exists removes that row with the same checks and the same writes
-//! ([`removal`]), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
+//! (`removal`), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
@@ -20,10 +20,11 @@ use ferrobase_data::{Row, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp};
 use serde_json::json;
 
+use crate::caldav::home::CalendarRef;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, KIND_FILES, call_hook};
+use crate::hooks::{HookEvent, KIND_CALENDARS, KIND_FILES, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::{Target, lock};
 use crate::resolve::{Resource, blocking, read_error};
@@ -83,6 +84,12 @@ impl Removal {
 /// 403 for a resource that is no row or a refusal of a rule; the status of a refusing hook; 500 for a failed hook; 409
 /// for a second stale row; 503 and 500 for the reads and the writes.
 pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response, DavError> {
+    if let Resource::Calendar(calendar) = target.resource {
+        return delete_calendar(target, headers, calendar).await;
+    }
+    if let Resource::CalObject(..) = target.resource {
+        return crate::object::delete::delete(target, headers).await;
+    }
     let (entry, row, folder) = match target.resource {
         Resource::File(entry, row, _) => (entry, row.clone(), false),
         Resource::Folder(entry, row) => (entry, row.clone(), true),
@@ -92,7 +99,7 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     let removed = lock::written(target.path, target.resource);
     let mut writes = vec![if folder { removed.deep() } else { removed }];
     writes.extend(lock::written_parent(target.path, target.resource));
-    let etags: Vec<_> = lock::etag_pair(target.path, target.resource).into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, headers, target.path, target.resource).await?.into_iter().collect();
     let checked = lock::check(target, headers, writes, &etags).await?;
     // The first target is the row; its rows below hold the locks of other users that the DELETE drops too.
     let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
@@ -116,6 +123,69 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::NO_CONTENT;
         return Ok(response);
+    }
+    Err(refusal(409, "conflict"))
+}
+
+/// The `DELETE` of a calendar (spec 13.2; S26): the lock check of its row, the rule of the write as the user (the mark of
+/// `deletedAt`, else the delete; 403 `need-privileges`), the `beforeDelete` hook, then one transaction as the user with the
+/// row version: the write of the parent row and the delete of its `_dav_props` rows (each user's properties and private
+/// segments). The objects of a deleted row go by the cascade of the schema; the trim removes their properties. A stale
+/// row is resolved again one time, and the conditions, the locks, the rule and the hook run again (final review B,
+/// minor 4); a calendar that is gone then is 409.
+async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &CalendarRef) -> Result<Response, DavError> {
+    let Target { state, user, mapping, .. } = *target;
+    let entry = &calendar.entry;
+    let (collection, id, key) = (entry.parent.collection.clone(), calendar.parent_id.clone(), calendar.props_key());
+    let mut resource = target.resource.clone();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            resource = crate::resolve::resolve(state, user, mapping, target.path).await?;
+        }
+        let row = match &resource {
+            Resource::Calendar(again) if again.parent_id == id => again.row.clone(),
+            _ => return Err(refusal(409, "conflict")),
+        };
+        let etags: Vec<_> = lock::etag_pair(target, headers, target.path, &resource).await?.into_iter().collect();
+        // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
+        let checked = lock::check(target, headers, vec![lock::written(target.path, &resource).deep()], &etags).await?;
+        let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
+        let data = user_data(state, user)?;
+        let op = match &entry.parent.deleted_at {
+            Some(column) => DataOp::Update {
+                collection: collection.clone(),
+                id: id.clone(),
+                set: Row::from([(column.clone(), Value::Int(state.clock.now_ms()))]),
+                version: version_of(&row),
+            },
+            None => DataOp::Delete { collection: collection.clone(), id: id.clone(), version: version_of(&row) },
+        };
+        let (check, check_op) = (data.clone(), op.clone());
+        let permitted = blocking(move || match &check_op {
+            DataOp::Update { collection, id, set, .. } => allowed(check.can_update(collection, id, set)),
+            DataOp::Delete { collection, id, .. } => allowed(check.can_delete(collection, id)),
+            DataOp::Insert { .. } => Ok(false),
+        })
+        .await?;
+        if !permitted {
+            return Err(need_privileges());
+        }
+        let input = json!({ "kind": KIND_CALENDARS, "entry": entry.name, "user": user.id.as_str(), "resource": id });
+        call_hook(state, mapping, &entry.package, HookEvent::BeforeDelete, input, &user.user()).await?;
+        let also_key = key.clone();
+        let written =
+            blocking(move || Ok(data.batch_also(vec![op], move |tx| DeadProps::delete_resource_in(tx, &also_key).map(Ok::<(), ()>))))
+                .await?;
+        match written {
+            Ok(_) => {
+                state.locks.moved(&removed, None);
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::NO_CONTENT;
+                return Ok(response);
+            }
+            Err(DataError::Stale) => {}
+            Err(error) => return Err(write_refusal(&error)),
+        }
     }
     Err(refusal(409, "conflict"))
 }

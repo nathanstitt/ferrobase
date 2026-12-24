@@ -430,9 +430,22 @@ fn a_rust_decl_compiles_its_client() {
     let modules = compile_rust(&with_client(ClientDecl { native_modules: &["react-native-keychain", "@scope/native"], ..CLIENT }))
         .expect("native modules compile");
     assert_eq!(modules.native_modules, ["react-native-keychain", "@scope/native"]);
-    let bare = compile_rust(&with_client(ClientDecl { routes: None, help: None, nav: None, settings: &[], help_tokens: &[], ..CLIENT }))
-        .expect("a client part with only the npm name compiles");
+    let bare = compile_rust(&with_client(ClientDecl {
+        routes: None,
+        public_routes: None,
+        help: None,
+        nav: None,
+        settings: &[],
+        help_tokens: &[],
+        ..CLIENT
+    }))
+    .expect("a client part with only the npm name compiles");
     assert_eq!(bare.client, ClientParts::default());
+
+    // Ruling 2 of plan package-mounts: the public routes directory of the companion.
+    let public = compile_rust(&with_client(ClientDecl { public_routes: Some("public"), ..CLIENT })).expect("public routes compile");
+    assert_eq!((public.client.routes.as_deref(), public.client.public_routes.as_deref()), (Some("routes"), Some("public")));
+    assert_eq!(manifest.client.public_routes, None);
 }
 
 /// RC0, the refusals: each row has the code and the field. The twin is the first test of RC0.
@@ -468,6 +481,36 @@ fn a_rust_client_part_is_checked() {
             "client.routes",
         ),
         ("routes that climb out", with_client(ClientDecl { routes: Some("../x"), ..CLIENT }), "manifest_client", "client.routes"),
+        (
+            "public routes that climb out",
+            with_client(ClientDecl { public_routes: Some("../x"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "hidden public routes",
+            with_client(ClientDecl { public_routes: Some("a/.x"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "public routes inside the routes",
+            with_client(ClientDecl { public_routes: Some("routes/public"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "routes inside the public routes",
+            with_client(ClientDecl { routes: Some("routes/x"), public_routes: Some("routes"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "public routes that are the routes",
+            with_client(ClientDecl { public_routes: Some("routes"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
         ("hidden help", with_client(ClientDecl { help: Some("docs/.help"), ..CLIENT }), "manifest_client", "client.help"),
         ("absolute help", with_client(ClientDecl { help: Some("/help"), ..CLIENT }), "manifest_client", "client.help"),
         ("npm name with a space", with_client(ClientDecl { npm: "Bad Name", ..CLIENT }), "manifest_client", "client.npm"),

@@ -1,15 +1,18 @@
 //! The user, session, key, settings and event operations of spec 26.2 (decision P5): one function for each op, which
 //! the control socket and the CLI call with the actor `cli` (and the admin routes of later tasks with a user). Each
 //! write of `users` is a system write on the writer, with its event in the same transaction; an abort of the
-//! last-superuser trigger is the code `last_superuser` ([`map_guard`]).
+//! last-superuser trigger is the code `last_superuser` (`map_guard`).
 use std::{
+    collections::BTreeMap,
     fmt,
     net::Ipv4Addr,
     path::Path,
-    sync::{Arc, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
-use ferrobase_data::{Clock, CollectionName, Database, Op, Row, SeatActor, SeatCause, SeatKind, Value as DataValue, WriteError};
+use ferrobase_data::{
+    Clock, CollectionName, Database, Op, Row, SeatActor, SeatCause, SeatKind, User, UserId, Value as DataValue, WriteError,
+};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -27,7 +30,7 @@ use crate::{
     password::{UserNames, Verified},
     random,
     secrets::{MasterKey, PackageWrapped},
-    service::{Actor, Auth, Request, SessionAnswer, UserView},
+    service::{Actor, Auth, Caller, Request, SessionAnswer, UserView},
     sessions::{Ended, Grant, NewSession, Which, storage, user_row},
     settings::OrgSettings,
 };
@@ -143,13 +146,32 @@ pub(crate) fn last_owner() -> AuthError {
 
 /// The error of a system write of `users` (spec 6): the abort `last_superuser` of the trigger becomes the code
 /// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`. The aborts of spec
-/// 6a become `user_deleted` (409) and `user_delete_refused` (403).
+/// 6a become `user_deleted` (409) and `user_delete_refused` (403). The offboard of a user delete (plan offboard, D3, C3):
+/// a refusal of a package is `offboard_refused` (409) with the detail `{package, reason, message}`, a failure is
+/// `offboard_failed` (500) with the detail `{package}` and no cause, and a unique clash of the reassign is `conflict` with
+/// the detail `{field, index, package}`.
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
     // First: the app's message of a seat refusal is free text, which the text matches below must not read.
     if let Some(seat) = seat_error(&error) {
         return seat;
     }
     match &error {
+        // Before the matches on the text: the message of a package is its own text.
+        WriteError::Offboard { package, refusal: Some((reason, message)) } => AuthError::new("offboard_refused", 409, error.to_string())
+            .with_detail(json!({
+                "package": package.as_str(),
+                "reason": reason,
+                "message": message,
+            })),
+        WriteError::Offboard { package, refusal: None } => {
+            AuthError::new("offboard_failed", 500, error.to_string()).with_detail(json!({"package": package.as_str()}))
+        }
+        WriteError::ReassignConflict { field, index, package } => conflict("a reassign of the user delete clashes with a unique index")
+            .with_detail(json!({
+                "field": field,
+                "index": index,
+                "package": package,
+            })),
         WriteError::NotFound { .. } => not_found(),
         WriteError::Conflict { .. } => conflict("a user with this id exists"),
         _ if error.to_string().contains("last_superuser") => {
@@ -456,15 +478,25 @@ impl Auth {
     }
 
     /// The change of `patch` to the user `id` (R43 and the CLI ops), in one system write of `users`: the check of the
-    /// actor for each field ([`allow`](crate::manage::allow)), then each field that changes, with its event (`old` and
+    /// actor for each field ([`allow`]), then each field that changes, with its event (`old` and
     /// `new` in the detail; none for `disabled`), and the end of the sessions when `disabled` becomes true. A field that
     /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
     ///
     /// A disable of the last enabled user of the owner role `auth.firstRole` is `last_owner` (plan mail-1b, ruling 8),
     /// checked inside the write. An enable, a role change or a superuser grant runs the app's seat check in the write,
     /// with `actor` as the actor: a refusal is `seat_refused` (402), a failed check `seat_check_failed` (503).
-    pub(crate) fn update_user(&self, actor: &Actor, id: &str, patch: &UserPatch, source: &Source) -> AuthResult<(UserView, usize)> {
-        self.update_user_with(actor, id, patch, source, None).map(|(view, ended, _)| (view, ended))
+    ///
+    /// `by` is the signed-in user who causes the write (R43, [`Auth::admin_writer`]): its `after` hooks and its audit
+    /// rows name that user. `None` for the CLI and each other path.
+    pub(crate) fn update_user(
+        &self,
+        actor: &Actor,
+        by: Option<User>,
+        id: &str,
+        patch: &UserPatch,
+        source: &Source,
+    ) -> AuthResult<(UserView, usize)> {
+        self.update_user_with(actor, by, id, patch, source, None).map(|(view, ended, _)| (view, ended))
     }
 
     /// [`Auth::update_user`] with the reason of a disable in the detail of its event (`{"reason"}`), and true when the
@@ -472,6 +504,7 @@ impl Auth {
     fn update_user_with(
         &self,
         actor: &Actor,
+        by: Option<User>,
         id: &str,
         patch: &UserPatch,
         source: &Source,
@@ -560,9 +593,10 @@ impl Auth {
         };
         // The seated write records the audit kind of the actor of its cause (`cli` for the control socket).
         let cause = update_cause(&actor);
+        let op = Op::Update { collection: users()?, id: target.clone().into(), set };
         let ended = self
             .db
-            .system_write_seated(cause, first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
+            .system_write_seated_by(cause, by, first, vec![op], move |tx| {
                 let target_id = ferrobase_data::UserId::from(target.clone());
                 let mut ended = match disable {
                     Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
@@ -598,7 +632,7 @@ impl Auth {
     /// The CLI form of [`Auth::update_user`]: `user` is an id or an email.
     fn change_user(&self, actor: &Actor, user: &str, patch: &UserPatch) -> AuthResult<(UserView, usize)> {
         let id = self.resolve_user(user)?;
-        self.update_user(actor, &id, patch, &cli_source())
+        self.update_user(actor, None, &id, patch, &cli_source())
     }
 }
 
@@ -1032,7 +1066,7 @@ impl Auth {
         let (actor, id, reason) = (actor.clone(), id.to_string(), reason.to_string());
         self.blocking(move |auth| {
             let patch = UserPatch { disabled: Some(true), ..UserPatch::default() };
-            auth.update_user_with(&actor, &id, &patch, &cli_source(), Some(&reason)).map(|(_, _, changed)| changed)
+            auth.update_user_with(&actor, None, &id, &patch, &cli_source(), Some(&reason)).map(|(_, _, changed)| changed)
         })
         .await
     }
@@ -1065,10 +1099,436 @@ impl Auth {
 ///
 /// # Errors
 ///
-/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `last_owner`, `storage`.
+/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `last_owner`, `offboard_unavailable`,
+/// `server_busy`, `offboard_refused`, `offboard_failed`, `storage`.
 pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
+    user_delete_to(auth, actor, user, &DeleteRequest::default()).map(drop)
+}
+
+/// The most bytes of the options of a user delete, as JSON text (plan offboard, ruling C1).
+pub const DELETE_OPTIONS_BYTES: usize = 4096;
+
+/// What a user delete does besides the delete (plan offboard, D1, D4 and rulings C1, C5).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeleteRequest {
+    /// The new owner of the declared rows of the leaver: a user id (R44, server code), or an id or an email (the
+    /// control socket and the CLI). `None` keeps the rows (Keep mode).
+    pub transfer_to: Option<String>,
+    /// The options for the offboard steps of the packages. Core does not read them.
+    pub options: serde_json::Map<String, Value>,
+    /// True for a dry run: all of the delete runs, then it rolls back.
+    pub dry_run: bool,
+}
+
+impl DeleteRequest {
+    /// The options of a request: no value and `null` are none; else one JSON object of at most
+    /// [`DELETE_OPTIONS_BYTES`] bytes as JSON text.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a value that is not an object, or a longer one.
+    pub fn options_of(value: Option<Value>) -> AuthResult<serde_json::Map<String, Value>> {
+        let options = match value {
+            None | Some(Value::Null) => return Ok(serde_json::Map::new()),
+            Some(Value::Object(options)) => options,
+            Some(_) => return Err(invalid_request("options must be a JSON object")),
+        };
+        let bytes = serde_json::to_vec(&options).map_err(|error| AuthError::storage(error.to_string()))?.len();
+        if bytes > DELETE_OPTIONS_BYTES {
+            return Err(invalid_request(format!("options must be at most {DELETE_OPTIONS_BYTES} bytes of JSON")));
+        }
+        Ok(options)
+    }
+}
+
+/// The answer of a user delete (plan offboard, ruling C2): the count of the rewritten rows of each declared field, keyed
+/// by its collection address and field (`<package>/<collection>.<field>`), and the counts of each package. A dry run
+/// gives the counts of the write that it rolled back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAnswer {
+    /// The counts of the core reassign; a field with no rewritten row has no key.
+    pub reassigned: BTreeMap<String, u64>,
+    /// The counts of each package; a package with no counts has no key.
+    pub packages: BTreeMap<String, ferrobase_data::OffboardCounts>,
+    /// True for a dry run.
+    pub dry_run: bool,
+}
+
+/// `transfer_target_invalid` (400): the new owner is not a live user who is not the leaver (D4).
+fn transfer_target_invalid(message: &str) -> AuthError {
+    AuthError::new("transfer_target_invalid", 400, message.to_string())
+}
+
+/// `not_allowed` (403) of a delete that server code asks for (ruling C4) or of a self-delete (ruling C6).
+fn delete_not_allowed(message: &str) -> AuthError {
+    AuthError::new("not_allowed", 403, message.to_string())
+}
+
+/// [`user_delete`] with a request: `user` and the new owner are each an id or an email.
+///
+/// # Errors
+///
+/// As [`user_delete`]; `transfer_target_invalid` for a new owner that is unknown, deleted, disabled or the leaver;
+/// `conflict` (with the detail `{field, index, package}`) for a unique clash of the reassign.
+pub fn user_delete_to(auth: &Auth, actor: &Actor, user: &str, request: &DeleteRequest) -> AuthResult<DeleteAnswer> {
     let id = auth.resolve_user(user)?;
-    user_delete_from(auth, actor, &id, &cli_source())
+    let transfer_to = match &request.transfer_to {
+        // The write checks the found row again: here it is only the id of an address.
+        Some(to) => Some(auth.resolve_user(to).map_err(|error| match error.code {
+            "not_found" => transfer_target_invalid("the transfer target is not a live user"),
+            _ => error,
+        })?),
+        None => None,
+    };
+    let request = DeleteRequest { transfer_to, ..request.clone() };
+    user_delete_from(auth, actor, None, &id, &request, &cli_source())
+}
+
+/// `auth.admin.remove` of server code (plan offboard, ruling C4): the delete of the user `id` as `caller`, the user of
+/// the calling route. The caller must be a manager or a superuser with the right of spec 6 on the target (a manager:
+/// a target that is no superuser and whose role is strictly below its own; never the own row). No step-up: the route
+/// owns the confirmation. The event names the caller as the actor and the package in `via`.
+///
+/// # Errors
+///
+/// `not_allowed` with no caller, a caller that is not of a live sign-in session (an API token, an impersonation
+/// session), or a caller with no right; else as [`user_delete_to`].
+pub fn user_delete_as_server(
+    auth: &Auth,
+    caller: Option<&Caller>,
+    package: &str,
+    id: &str,
+    request: &DeleteRequest,
+) -> AuthResult<DeleteAnswer> {
+    let caller = caller.ok_or_else(|| delete_not_allowed("a user delete of server code needs the user of the calling route"))?;
+    sign_in_only(caller)?;
+    server_rights(auth, &caller.user, id)?;
+    let deleter = Deleter::Server { user: caller.user.clone(), session: caller.session.clone(), package: package.to_string() };
+    delete_with(auth, &deleter, id, request, &cli_source())
+}
+
+/// The read-only check of the rights of the route user before the write, as R44 runs [`Auth::permit`] first: a member
+/// or a guest gets `not_allowed` before the plan leases a runtime of the server code and the writer. The check in the
+/// write ([`deleter_in`]) stays the authority, because the role can change between the two.
+fn server_rights(auth: &Auth, user: &UserId, id: &str) -> AuthResult<()> {
+    let refused = || delete_not_allowed("the user of the route cannot delete users");
+    let caller = user.as_str().to_string();
+    let found: Option<(String, bool)> = auth
+        .db
+        .auth_read(move |conn| {
+            conn.query_row("SELECT role, superuser FROM users WHERE id = ?1 AND deleted = 0 AND disabled = 0", [caller], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+        })
+        .map_err(storage)?;
+    let (role, superuser) = found.ok_or_else(refused)?;
+    let actor = Actor::User { id: user.clone(), session: String::new(), superuser, role, api_token: false };
+    allow(&auth.settings, &actor, None, Act::Read).map_err(|_| refused())?;
+    let row = auth.target_row(id)?;
+    allow(&auth.settings, &actor, Some(&row), Act::Delete).map_err(|_| delete_not_allowed("the user of the route cannot delete this user"))
+}
+
+/// Refuses a caller that is not of a sign-in session: an API token and an impersonation session cannot delete a user,
+/// as R44 and R57 refuse them (rulings C4, C6).
+fn sign_in_only(caller: &Caller) -> AuthResult<()> {
+    if caller.kind != SessionKind::User || caller.scopes.is_some() {
+        return Err(delete_not_allowed("an impersonation session or an API token cannot delete a user"));
+    }
+    Ok(())
+}
+
+/// R57 `DELETE /api/auth/me`: the user deletes the own account (plan offboard, ruling C6). Keep mode only. The session
+/// needs a fresh proof (step-up); an impersonation session and an API token are refused. The last-owner and the
+/// last-superuser triggers hold. The event has `self: true`.
+///
+/// # Errors
+///
+/// `not_allowed` (impersonation, an API token), `invalid_request` (a new owner), `reauth_required`, `session_ended`,
+/// `last_owner`, `last_superuser`, and the errors of the offboard as [`user_delete`].
+pub fn account_delete(auth: &Auth, caller: &Caller, request: &DeleteRequest, source: &Source) -> AuthResult<DeleteAnswer> {
+    own_delete(auth, caller, None, request, source)
+}
+
+/// `auth.removeSelf` of server code (ruling C6): the self-delete of the user of the calling route, which needs the fresh
+/// step-up proof of the calling session. The event names the package in `via`.
+///
+/// # Errors
+///
+/// `not_allowed` with no caller; else as [`account_delete`].
+pub fn account_delete_as_server(auth: &Auth, caller: Option<&Caller>, package: &str, request: &DeleteRequest) -> AuthResult<DeleteAnswer> {
+    let caller = caller.ok_or_else(|| delete_not_allowed("a self-delete of server code needs the user of the calling route"))?;
+    own_delete(auth, caller, Some(package), request, &cli_source())
+}
+
+fn own_delete(auth: &Auth, caller: &Caller, via: Option<&str>, request: &DeleteRequest, source: &Source) -> AuthResult<DeleteAnswer> {
+    sign_in_only(caller)?;
+    if request.transfer_to.is_some() {
+        return Err(invalid_request("a self-delete keeps the rows: it takes no transferTo"));
+    }
+    auth.require_step_up(caller)?;
+    // The check in the write reads the role and the flag again from the session row.
+    let actor =
+        Actor::User { id: caller.user.clone(), session: caller.session.clone(), superuser: false, role: String::new(), api_token: false };
+    let deleter = Deleter::Own { actor, via: via.map(ToString::to_string) };
+    delete_with(auth, &deleter, caller.user.as_str(), request, source)
+}
+
+/// Who deletes a user, and so which check the write runs.
+#[derive(Clone)]
+enum Deleter {
+    /// An admin op (R44, the control socket, the CLI, the seeds): [`check_in`] with [`Act::Delete`]. The second value
+    /// is the signed-in user of R44 ([`Auth::admin_writer`]); `None` for each other path.
+    Admin(Actor, Option<User>),
+    /// Server code of `package`, as the user of its route (ruling C4).
+    Server {
+        /// The user of the route.
+        user: UserId,
+        /// The session of the route caller: the write checks that it is a live sign-in session of `user`.
+        session: String,
+        /// The package of the server code.
+        package: String,
+    },
+    /// The user deletes the own account (ruling C6); `via` names the package of server code that asked.
+    Own {
+        /// The user, with the session of the request.
+        actor: Actor,
+        /// The package of server code, if one asked.
+        via: Option<String>,
+    },
+}
+
+/// The user value of `actor` for the offboard steps: the kind and the second factor of its session. `None` for the CLI,
+/// the system and a package.
+fn actor_user(tx: &Transaction<'_>, actor: &Actor) -> AuthResult<Option<ferrobase_data::User>> {
+    let Actor::User { id, session, role, api_token, .. } = actor else { return Ok(None) };
+    if *api_token {
+        return Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), SessionKind::ApiToken, false)));
+    }
+    let found: Option<(String, bool)> = tx
+        .query_row("SELECT kind, mfa_at IS NOT NULL FROM _sessions WHERE id = ?1", [session], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(storage)?;
+    let (kind, mfa) = found.ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?;
+    let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+    Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), kind, mfa)))
+}
+
+/// The check of the deleter in the write, in the auth scope, before any write of the delete: the deleter is read again
+/// there (review 20, item 1). Gives the user value of the actor for the offboard steps.
+fn deleter_in(
+    settings: &crate::settings::AuthSettings,
+    tx: &Transaction<'_>,
+    deleter: &Deleter,
+    target: &str,
+    now: i64,
+) -> AuthResult<Option<ferrobase_data::User>> {
+    match deleter {
+        Deleter::Admin(actor, _) => {
+            check_in(settings, tx, actor, Some(target), &[Act::Delete], now)?;
+            actor_user(tx, &crate::manage::actor_in(tx, actor, now)?)
+        }
+        Deleter::Server { user, session, .. } => {
+            if !sign_in_session_in(tx, session, user.as_str())? {
+                return Err(delete_not_allowed("only a sign-in session of the route user can delete users"));
+            }
+            let found: Option<(String, bool)> = tx
+                .query_row("SELECT role, superuser FROM users WHERE id = ?1 AND deleted = 0 AND disabled = 0", [user.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .map_err(storage)?;
+            let (role, superuser) = found.ok_or_else(|| delete_not_allowed("the user of the route cannot delete users"))?;
+            let actor = Actor::User { id: user.clone(), session: String::new(), superuser, role: role.clone(), api_token: false };
+            // The right comes first: a caller with none learns nothing of the target.
+            allow(settings, &actor, None, Act::Read).map_err(|_| delete_not_allowed("the user of the route cannot delete users"))?;
+            let row = crate::manage::target_in(tx, target)?;
+            if row.id == user.as_str() {
+                return Err(delete_not_allowed("server code cannot delete the user of its route; use the self-delete"));
+            }
+            allow(settings, &actor, Some(&row), Act::Delete)
+                .map_err(|_| delete_not_allowed("the user of the route cannot delete this user"))?;
+            Ok(Some(ferrobase_data::User::server(user.clone(), role)))
+        }
+        Deleter::Own { actor, .. } => {
+            let fresh = crate::manage::actor_in(tx, actor, now)?;
+            let Actor::User { id, session, api_token: false, .. } = &fresh else {
+                return Err(delete_not_allowed("only a sign-in session can delete the own account"));
+            };
+            if !sign_in_session_in(tx, session, id.as_str())? {
+                return Err(delete_not_allowed("an impersonation session cannot delete the own account"));
+            }
+            crate::manage::target_in(tx, target)?;
+            actor_user(tx, &fresh)
+        }
+    }
+}
+
+/// True when `session` is a live sign-in session of `user`. The kind comes from the session row, not from the caller
+/// value, so an impersonation session that claims the kind user cannot delete.
+fn sign_in_session_in(tx: &Transaction<'_>, session: &str, user: &str) -> AuthResult<bool> {
+    let kind: Option<String> = tx
+        .query_row("SELECT kind FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL", [session, user], |row| row.get(0))
+        .optional()
+        .map_err(storage)?;
+    Ok(kind.as_deref() == Some(SessionKind::User.as_str()))
+}
+
+/// The leaver as its live row is in `tx`.
+fn leaver_in(tx: &Transaction<'_>, id: &str) -> AuthResult<ferrobase_data::OffboardUser> {
+    tx.query_row("SELECT name, email, username, role FROM users WHERE id = ?1 AND deleted = 0", [id], |row| {
+        Ok(ferrobase_data::OffboardUser {
+            id: UserId::from(id.to_string()),
+            name: row.get(0)?,
+            email: row.get(1)?,
+            username: row.get(2)?,
+            role: row.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(storage)?
+    .ok_or_else(not_found)
+}
+
+/// The new owner `to` as its row is in `tx` (D4): it must exist, not be deleted or disabled, and not be the leaver. In
+/// the write, so a delete or a disable of the target that commits first is seen.
+fn transfer_target_in(tx: &Transaction<'_>, to: &str, leaver: &str) -> AuthResult<ferrobase_data::OffboardTarget> {
+    if to == leaver {
+        return Err(transfer_target_invalid("the transfer target is the user who is deleted"));
+    }
+    let found: Option<(String, String, bool, bool)> = tx
+        .query_row("SELECT name, role, deleted, disabled FROM users WHERE id = ?1", [to], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()
+        .map_err(storage)?;
+    match found {
+        None => Err(transfer_target_invalid("the transfer target is not a user")),
+        Some((_, _, true, _)) => Err(transfer_target_invalid("the transfer target is deleted")),
+        Some((_, _, false, true)) => Err(transfer_target_invalid("the transfer target is disabled")),
+        Some((name, role, false, false)) => Ok(ferrobase_data::OffboardTarget { id: UserId::from(to.to_string()), name, role }),
+    }
+}
+
+/// The event `user.deleted` (D5, rulings C1, C2, C4, C6) in the write: it commits with the delete or not at all.
+fn deleted_event(
+    tx: &Transaction<'_>,
+    deleter: &Deleter,
+    parties: &ferrobase_data::OffboardParties,
+    answer: &DeleteAnswer,
+    now: i64,
+    source: &Source,
+) -> Result<(), WriteError> {
+    let target = parties.leaver.id.as_str();
+    let mut detail = json!({
+        "email": parties.leaver.email,
+        "transfer_to": parties.to.as_ref().map(|to| to.id.as_str()),
+        "options": parties.options,
+        "reassigned": answer.reassigned,
+        "packages": answer.packages,
+    });
+    match deleter {
+        Deleter::Admin(actor, _) => note_from(tx, "user.deleted", Some(target), actor, now, detail, source),
+        Deleter::Own { actor, via } => {
+            detail["self"] = Value::Bool(true);
+            if let Some(via) = via {
+                detail["via"] = Value::from(via.as_str());
+            }
+            note_from(tx, "user.deleted", Some(target), actor, now, detail, source)
+        }
+        Deleter::Server { user, package, .. } => {
+            detail["via"] = Value::from(package.as_str());
+            // The actor is the user of the route; server code has no session of its own to name.
+            let actor = Actor::User { id: user.clone(), session: String::new(), superuser: false, role: String::new(), api_token: false };
+            let fields = EventFields { at: now, user: Some(target), actor: Some(&actor), session: None, api_token: None, source, detail };
+            record_in(tx, "user.deleted", fields)
+        }
+    }
+}
+
+/// The delete of the user `id` by `deleter`, with its offboard (plan offboard, D2-D5): one writer transaction runs the
+/// check of the deleter and of the new owner (in the auth scope), then the offboard steps and the core reassign (outside
+/// it), then the state "deleted", the clean-up, the end of the sessions and the event (in it again). A refusal or a
+/// failure of any part rolls all of it back. A dry run runs all of it, rolls it back and ends no session.
+fn delete_with(auth: &Auth, deleter: &Deleter, id: &str, request: &DeleteRequest, source: &Source) -> AuthResult<DeleteAnswer> {
+    let service = auth.arc()?;
+    auth.admin_write_step();
+    // After the reads and the hold: a plan can hold a runtime of the server code until the write ends.
+    let plan = auth.offboard_plan()?;
+    let now = auth.timer.now_ms();
+    let refusal = Refusal::default();
+    let slot: Arc<Mutex<Option<ferrobase_data::OffboardParties>>> = Arc::default();
+    let first = {
+        let (settings, deleter, target, kept, slot) =
+            (auth.settings.clone(), deleter.clone(), id.to_string(), refusal.clone(), slot.clone());
+        let (transfer_to, options, dry_run, timer) =
+            (request.transfer_to.clone(), request.options.clone(), request.dry_run, auth.timer.clone());
+        move |tx: &Transaction<'_>| {
+            let found = (|| -> AuthResult<ferrobase_data::OffboardParties> {
+                let actor = deleter_in(&settings, tx, &deleter, &target, timer.now_ms())?;
+                let leaver = leaver_in(tx, &target)?;
+                let to = transfer_to.as_deref().map(|to| transfer_target_in(tx, to, &target)).transpose()?;
+                let self_delete = matches!(deleter, Deleter::Own { .. });
+                Ok(ferrobase_data::OffboardParties { leaver, to, actor, options, dry_run, self_delete })
+            })();
+            let parties = found.map_err(|error| kept.refuse(error))?;
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(parties.clone());
+            Ok(parties)
+        }
+    };
+    let op = Op::Update { collection: users()?, id: id.to_string().into(), set: deleted_state() };
+    let also = {
+        let (deleter, target, source, dry_run) = (deleter.clone(), id.to_string(), source.clone(), request.dry_run);
+        move |tx: &Transaction<'_>, report: &ferrobase_data::OffboardReport| {
+            let parties = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| WriteError::Storage("the check of the user delete gave no parties".into()))?;
+            // In the write, so a membership or an app password that came after the first read goes too. The change
+            // capture takes both deletes, so subscribers get them; `app_passwords_revoke` revokes each secret.
+            tx.execute("DELETE FROM group_members WHERE user = ?1", [&target])?;
+            tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?;
+            let ended = service.end_all_in(tx, &UserId::from(target.clone()), "deleted", now)?;
+            let packages = report.packages.iter().map(|(package, counts)| (package.to_string(), counts.clone())).collect();
+            let answer = DeleteAnswer { reassigned: report.reassigned.clone(), packages, dry_run };
+            deleted_event(tx, &deleter, &parties, &answer, now, &source)?;
+            Ok((ended, answer))
+        }
+    };
+    // The caller of the commit: the `after` hooks of R44 see its signed-in user (plan small-fixes-6, Task 3).
+    let by = match deleter {
+        Deleter::Admin(_, by) => by.clone(),
+        Deleter::Server { .. } | Deleter::Own { .. } => None,
+    };
+    let (seq, (ended, answer)) = auth
+        .db
+        .offboard_write_by(audit_actor(deleter, id), by, first, plan, vec![op], also)
+        .map_err(|error| refusal.or(error, map_guard))?;
+    // A dry run rolled the end of the sessions back: no socket closes.
+    if seq.is_some() {
+        auth.after_end(ended);
+    }
+    Ok(answer)
+}
+
+/// The actor of the audit rows of the delete of `leaver` by `deleter`. An admin op records its kind (`cli` for the control
+/// socket), as the other admin writes do; R44 records its signed-in user. A delete that a user started names that user:
+/// - Server code: the user of the route, named, so the commit checks that it is an enabled, not-deleted user.
+/// - A self-delete: the leaver, not named. The commit makes the leaver deleted before its audit rows, so the check of a
+///   named actor would refuse it. The check of the deleter in the write (`deleter_in`) has read the session of the
+///   leaver in this transaction, as a client write has its caller, which the commit also records with no check.
+fn audit_actor(deleter: &Deleter, leaver: &str) -> ferrobase_data::AuditActor {
+    use ferrobase_data::{ActorKind, AuditActor};
+    match deleter {
+        // R44 of a signed-in user (plan small-fixes-6, Task 3): that user, not named, as the other admin routes record it
+        // through the caller of their origin.
+        Deleter::Admin(_, Some(by)) => AuditActor { kind: ActorKind::User, user: Some(by.id.as_str().to_string()), named: false },
+        Deleter::Admin(actor, None) => AuditActor { kind: actor.audit_kind(), user: None, named: false },
+        Deleter::Server { user, .. } => AuditActor { kind: ActorKind::User, user: Some(user.as_str().to_string()), named: true },
+        Deleter::Own { .. } => AuditActor { kind: ActorKind::User, user: Some(leaver.to_string()), named: false },
+    }
 }
 
 /// The fields of the state "deleted" (spec 6a): `deleted` and `disabled` true, no power (`superuser` false, `role` the
@@ -1088,30 +1548,18 @@ fn deleted_state() -> Row {
     .collect()
 }
 
-/// [`user_delete`] of the user `id`, with the source of the request in the event (R44).
-pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<()> {
+/// [`user_delete_to`] of the user `id` (the new owner an id), with the source of the request in the event (R44). `by` is
+/// the signed-in user who causes the write ([`Auth::admin_writer`]); `None` for the CLI and each other path.
+pub(crate) fn user_delete_from(
+    auth: &Auth,
+    actor: &Actor,
+    by: Option<User>,
+    id: &str,
+    request: &DeleteRequest,
+    source: &Source,
+) -> AuthResult<DeleteAnswer> {
     auth.permit(actor, id, Act::Delete)?;
-    let service = auth.arc()?;
-    let email = auth.user_view(id)?.email;
-    auth.admin_write_step();
-    let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
-    let (refusal, first) = checked(auth, &actor, &target, Act::Delete);
-    let kind = actor.audit_kind();
-    let op = Op::Update { collection: users()?, id: id.to_string().into(), set: deleted_state() };
-    let (_, ended) = auth
-        .db
-        .system_write_checked_as(kind, first, vec![op], move |tx| {
-            // In the write, so a membership or an app password that came after the first read goes too. The change
-            // capture takes both deletes, so subscribers get them; `app_passwords_revoke` revokes each secret.
-            tx.execute("DELETE FROM group_members WHERE user = ?1", [&target])?;
-            tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?;
-            let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
-            note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
-            Ok(ended)
-        })
-        .map_err(|error| refusal.or(error, map_guard))?;
-    auth.after_end(ended);
-    Ok(())
+    delete_with(auth, &Deleter::Admin(actor.clone(), by), id, request, source)
 }
 
 /// `not_deleted` (409): the purge of a row that is not deleted.
@@ -1149,11 +1597,12 @@ pub fn user_purge(auth: &Auth, id: &str) -> AuthResult<()> {
 /// `not_found`, `forbidden` (a user actor, spec 6), `storage`.
 pub fn user_end_sessions(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
     let id = auth.resolve_user(user)?;
-    user_end_sessions_from(auth, actor, &id, &cli_source())
+    user_end_sessions_from(auth, actor, None, &id, &cli_source())
 }
 
-/// [`user_end_sessions`] of the user `id`, with the source of the request in the event (R47).
-pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+/// [`user_end_sessions`] of the user `id`, with the source of the request in the event (R47). `by` is the signed-in
+/// user who causes the write ([`Auth::admin_writer`]).
+pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, by: Option<User>, id: &str, source: &Source) -> AuthResult<usize> {
     auth.permit(actor, id, Act::EndSessions)?;
     let service = auth.arc()?;
     auth.admin_write_step();
@@ -1161,7 +1610,7 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
     let (refusal, first) = checked(auth, &actor, &id, Act::EndSessions);
     let (_, ended) = auth
         .db
-        .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
+        .system_write_checked_by(actor.audit_kind(), by, first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
             // Each open mail token goes, as in R5 (review 23, item 1).
             crate::mail_tokens::revoke_all(tx, &id)?;
@@ -1324,7 +1773,7 @@ pub fn api_token_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&str>
 /// `not_found`, `forbidden` (a user actor, spec 6), `conflict` (the user is invited), `user_disabled`, `storage`.
 pub fn user_password_reset_link(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<InviteAnswer> {
     let id = auth.resolve_user(user)?;
-    let issued = auth.password_reset_link_from(actor, &id, SendMail::default(), &cli_source())?;
+    let issued = auth.password_reset_link_from(actor, None, &id, SendMail::default(), &cli_source())?;
     Ok(InviteAnswer::from(issued))
 }
 
@@ -1338,11 +1787,12 @@ pub fn user_password_reset_link(auth: &Auth, actor: &Actor, user: &str) -> AuthR
 /// `not_found`, `forbidden` (a user actor, spec 6 and 19.4), `storage`.
 pub fn user_reset_mfa(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
     let id = auth.resolve_user(user)?;
-    user_reset_mfa_from(auth, actor, &id, &cli_source())
+    user_reset_mfa_from(auth, actor, None, &id, &cli_source())
 }
 
 /// [`user_reset_mfa`] of the user `id`, with the source of the request in the event (R46). The route checks step-up.
-pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+/// `by` is the signed-in user who causes the write ([`Auth::admin_writer`]).
+pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, by: Option<User>, id: &str, source: &Source) -> AuthResult<usize> {
     auth.permit(actor, id, Act::ResetMfa)?;
     let service = auth.arc()?;
     auth.admin_write_step();
@@ -1350,7 +1800,7 @@ pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: 
     let (refusal, first) = checked(auth, &actor, &target, Act::ResetMfa);
     let (_, ended) = auth
         .db
-        .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
+        .system_write_checked_by(actor.audit_kind(), by, first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "mfa_reset", now)?;
             // As in R14: the account is taken back, so the push devices go with the sessions.
             tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&target])?;

@@ -62,7 +62,16 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 export type CompiledField =
     | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
-    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    | {
+          type: 'relation'
+          target: string
+          onDelete: OnDelete
+          required: boolean
+          offboard?: 'reassign'
+          default?: unknown
+          read?: Condition
+          write?: Condition
+      }
     // A file field has no default: `default?: undefined` lets code that reads `field.default` of any field type compile.
     | {
           type: 'file'
@@ -442,8 +451,18 @@ export interface RelationSpec<T extends string> {
     readonly [relationTarget]: T
 }
 
+/** The targets that name the core collection `users`: the short name, and the explicit core address. */
+type CoreUsers = 'users' | 'ferrobase/users'
+
+/** The options of a relation field. `offboard: 'reassign'` is only for a relation to `users`. */
+type RelationOptions<T extends string> = FieldOptions<string> & {
+    onDelete?: OnDelete
+    /** A user delete with a transfer writes the new user into the field of each row that names the deleted user. */
+    offboard?: T extends CoreUsers ? 'reassign' : never
+}
+
 /** A link to a row of `target`: a collection of this schema by its name, else a core collection (`'users'`). */
-export function relation<const T extends string, O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
+export function relation<const T extends string, O extends RelationOptions<T> = {}>(
     target: T,
     options?: O
 ): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T> {
@@ -452,6 +471,9 @@ export function relation<const T extends string, O extends FieldOptions<string> 
         target,
         onDelete: options?.onDelete ?? 'restrict',
         required: options?.required === true,
+    }
+    if (options?.offboard !== undefined) {
+        compiled.offboard = options.offboard
     }
     // `spec` gives the same plain object as for every field: the target is a phantom type, as the value type is.
     return spec(withDefault(compiled, options), options?.unique) as FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
@@ -905,6 +927,52 @@ function refuseUniqueOnHiddenFields(collectionName: string, fields: Readonly<Rec
     }
 }
 
+const OFFBOARD_ONLY = 'offboard "reassign" is only for a relation to the core collection users'
+const CORE_USERS_ADDRESS = 'ferrobase/users'
+
+function offboardRefusal(collectionName: string, fieldName: string, problem: string): Error {
+    return new Error(`offboard_field_invalid: collection "${collectionName}", field "${fieldName}": ${problem}`)
+}
+
+/**
+ * Refuses, as the server does, an `offboard` value other than `reassign`, and the option on a field that is not a
+ * relation to the core `users` (`users` or `ferrobase/users`): a transfer writes a user id into the field. The types
+ * refuse it too, but a JS schema skips them.
+ */
+function refuseBadOffboard(collectionName: string, fieldName: string, field: CompiledField): void {
+    const option: unknown = (field as { offboard?: unknown }).offboard
+    if (option === undefined) {
+        return
+    }
+    if (option !== 'reassign') {
+        const shown = typeof option === 'string' ? JSON.stringify(option) : describeValue(option)
+        throw offboardRefusal(collectionName, fieldName, `unknown offboard ${shown}; use reassign`)
+    }
+    if (field.type !== 'relation') {
+        throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is not a relation`)
+    }
+    if (field.target !== 'users' && field.target !== CORE_USERS_ADDRESS) {
+        throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is a relation to "${field.target}"`)
+    }
+}
+
+/**
+ * Refuses the option on a relation to `users` when the schema has its own collection `users`: the target then names
+ * that collection, not the core one (as on the server). The address `ferrobase/users` still names the core one.
+ */
+function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
+    if (!Object.hasOwn(compiled.collections, 'users')) {
+        return
+    }
+    for (const [collectionName, collectionCompiled] of Object.entries(compiled.collections)) {
+        for (const [fieldName, field] of Object.entries(collectionCompiled.fields)) {
+            if (field.type === 'relation' && field.offboard !== undefined && field.target === 'users') {
+                throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this schema has its own collection users, which the relation names`)
+            }
+        }
+    }
+}
+
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
@@ -972,6 +1040,7 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
         for (const [fieldName, field] of Object.entries(options.fields)) {
             refuseUncarriable(`collection "${name}": the field name`, fieldName)
             fields[fieldName] = { ...field.compiled }
+            refuseBadOffboard(name, fieldName, fields[fieldName])
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })
             }
@@ -1383,6 +1452,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         compiled.collections[name] = collectionCompiled
         handles[name] = { name, compiled: collectionCompiled } as CollectionHandle
     }
+    refuseOffboardOnLocalUsers(compiled)
     const schema = Object.assign({ compiled, collections: handles }, handles)
     madeSchemas.add(schema)
     return schema as unknown as Schema<S>

@@ -354,7 +354,7 @@ pub struct TrimStep {
 /// 6): it deletes at most `limit` rows of `cut`. The cap reads at most `limit` rows of its page and counts each record
 /// of them once, so the work of a step is bounded by `limit`, not by the table. The deletes are captured, so each
 /// subscriber drops the rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove
-/// audit rows: fixed statements, the deletes under an [`AuditPass`], with their values bound.
+/// audit rows: fixed statements, the deletes under an `AuditPass`, with their values bound.
 ///
 /// # Errors
 ///

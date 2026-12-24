@@ -77,7 +77,7 @@ pub async fn put_file(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     if !exists {
         writes.extend(written_parent(path, resource));
     }
-    lock::check(target, headers, writes, &etag_pair(path, resource).into_iter().collect::<Vec<_>>()).await?;
+    lock::check(target, headers, writes, &etag_pair(target, headers, path, resource).await?.into_iter().collect::<Vec<_>>()).await?;
     let put = Put { target, entry, name, headers };
     put.check_rule(&place).await?;
     let hooked = put.hook(&place).await?;

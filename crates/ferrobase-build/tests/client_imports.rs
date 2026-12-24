@@ -117,6 +117,7 @@ fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPacka
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,

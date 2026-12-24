@@ -17,7 +17,8 @@ use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     AuditLogError, AuditPage, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op,
-    OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue, UserId, Value,
+    WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -565,6 +566,22 @@ impl PackageData {
     pub fn find(&self, collection: &str, filter: Option<&Expr>, order: &[OrderTerm], limit: Option<usize>) -> Result<Vec<Row>, DataError> {
         let collection = self.reach.address(collection)?;
         self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
+    }
+
+    /// `find` with a byte bound (`Database::find_records_within`), with the address check of `find`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (also a bad filter, order or limit), `Busy` (a stopped read), `Storage`.
+    pub fn find_within(
+        &self,
+        collection: &str,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: usize,
+        max_bytes: std::num::NonZeroU64,
+    ) -> Result<RowsWithin, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().find_records_within(&self.authority, &collection, filter, order, limit, max_bytes).map_err(query_error)
     }
 
     /// Inserts `row`, which holds its `id`; gives the stored row.
