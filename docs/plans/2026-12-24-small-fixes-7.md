@@ -787,6 +787,14 @@ Controller ruling (name and rule): re-measure after each call. After a runtime l
 - [ ] Step 2: if the cause is outside this lane's code or the fix is large (> ~1 day), STOP and report to the controller before you build.
 - [ ] Step 3: red test or benchmark gate that shows the cause (a deterministic test of the mechanism where one is possible, e.g. a count of writer round trips or fsyncs per hook write); fix at the cause; before/after numbers of the harness in the report and the commit message body.
 
+### Task 30: an entry file with no export builds when a lazy chunk shares code with it (owner add)
+
+Cause: the package entry is `export * from <entry file>` (crates/ferrobase-build server_module.rs ~1545); BundlerOptions (~2260) leave `preserve_entry_signatures` at Rolldown's `exports-only`, which for an entry with no export is `AllowExtension` (rolldown code_splitting.rs ~844-856), so shared code goes into the entry chunk and the lazy chunk imports `./core.js`; `output_imports` refuses it with `chain: Vec::new()` (~2598). Controller ruling (design): set `preserve_entry_signatures: Strict` (shared code goes to a `<package>_<hash>` chunk; only entries with no export change); the output scan always gives a chain (the source file from the map, else `server/<module>`); an import of an entry module is the internal error `server_bundle_failed`. Red tests: `a_lazy_import_from_an_entry_with_no_export_builds`, `an_import_of_an_entry_module_is_a_fault_of_the_build`; the existing `chain.is_empty()` test changes. Full task text (files, lines, assertions): `.superpowers/sdd/2026-12-24-small-fixes-7/fc-cd.md`, "Task C".
+
+### Task 31: the seed module loads only in the runtimes of a seed run (G125 add; after Task 28)
+
+Controller ruling (design): the generated entry becomes `__registerSeed(() => import(seed))`, so the seed and its imports are a lazy chunk; only a seed pool calls the loader during the package load (new internal native `P.seeded`); top-level seed code still reads no seed value and "default export is not a function" still fails the load. The resolver's `ImportTable::of` shares chunk text as `Arc<str>` instead of a copy per runtime (no deferral). Test: the loaded size of a runtime (`runtime_memory_loaded` of Task 28) does not include the seed's imports. Full task text: `.superpowers/sdd/2026-12-24-small-fixes-7/fc-cd.md`, "Task D".
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
