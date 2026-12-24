@@ -62,7 +62,7 @@ fn schema() -> Schema {
 }
 
 fn user(kind: SessionKindValue) -> User {
-    User { session: SessionValues { kind, mfa: false }, ..ferrobase_data::test_user(test_id("manager"), "admin") }
+    User { session: SessionValues::of(kind, false), ..ferrobase_data::test_user(test_id("manager"), "admin") }
 }
 
 /// The manager, signed in with a session, with no recheck.
@@ -120,6 +120,7 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
         let answer = self

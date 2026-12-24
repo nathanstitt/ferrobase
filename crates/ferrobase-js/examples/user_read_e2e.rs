@@ -570,6 +570,7 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         // The call limit of a route by default (`PoolSettings::call_limit`).
         let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };

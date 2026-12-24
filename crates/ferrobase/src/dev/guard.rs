@@ -81,8 +81,9 @@ impl Lists {
     }
 
     /// Whether `origin` is an origin of this listener: `http` or `https` (in lower case, as a browser writes it), then a
-    /// host of the list with the listener's port.
-    fn origin(&self, origin: &str) -> bool {
+    /// host of the list with the listener's port. The route router of the listener uses it too, for a browser start of a
+    /// session (checklist 7).
+    pub(crate) fn origin(&self, origin: &str) -> bool {
         if let Some(authority) = origin.strip_prefix("http://") {
             self.names(authority, 80)
         } else if let Some(authority) = origin.strip_prefix("https://") {

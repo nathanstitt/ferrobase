@@ -150,12 +150,20 @@ export const user: { readonly id: UserRef; readonly role: UserRef } = Object.fre
 
 /**
  * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
- * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
- * `impersonation` or `server`. A rule can read them; a filter cannot.
+ * factor (false for an API token, impersonation, a package session and server code), and `session.kind` is `user`,
+ * `api_token`, `impersonation`, `package` or `server`. `session.package` is the package that started a package session
+ * and `session.reason` is its reason; both are null for another kind. A rule can read them; a filter cannot.
  */
-export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+export const session: {
+    readonly mfa: SessionRef<boolean>
+    readonly kind: SessionRef<SessionKindName>
+    readonly package: SessionRef<string | null>
+    readonly reason: SessionRef<string | null>
+} = Object.freeze({
     mfa: madeOperand({ session: 'mfa' as const }),
     kind: madeOperand({ session: 'kind' as const }),
+    package: madeOperand({ session: 'package' as const }),
+    reason: madeOperand({ session: 'reason' as const }),
 })
 
 function containsExists(expr: RuleExpr): boolean {
@@ -1494,6 +1502,10 @@ function managersOnly(): RuleExpr {
  * ("Alice (deleted)"); a member picker leaves such a row out. A deleted user is also disabled and has no credential,
  * and the state is final.
  *
+ * `demo_package` is the demo marker: the name of the one package whose route can start a session of the user with no
+ * proof, or null. Only auth writes it (`ferrobase auth set-demo`, the admin route, a seed with `demo: true`). A
+ * superuser, a manager and a user of `auth.firstRole` never have it. It is private, as `role` is.
+ *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
  *
@@ -1526,8 +1538,9 @@ export const ferrobaseTables: {
             disabled: FieldSpec<boolean, true, true, 'equality'>
             superuser: FieldSpec<boolean, true, true, 'equality'>
             deleted: FieldSpec<boolean, true, true, 'equality'>
+            demo_package: TextSpec<false, false>
         },
-        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
+        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser' | 'demo_package',
         never,
         never
     >
@@ -1582,6 +1595,7 @@ export const ferrobaseTables: {
             disabled: bool({ required: true, default: false }),
             superuser: bool({ required: true, default: false }),
             deleted: bool({ required: true, default: false }),
+            demo_package: text(),
         },
         rules: {
             // Each signed-in user: an `and` of no parts is true.
@@ -1594,6 +1608,7 @@ export const ferrobaseTables: {
             email_verified: { read: userOrManager },
             disabled: { read: userOrManager },
             superuser: { read: userOrManager },
+            demo_package: { read: userOrManager },
         },
     }),
     user_groups: collection({

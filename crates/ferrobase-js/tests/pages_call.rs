@@ -169,6 +169,7 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-2".to_string(),
+            session_slot: None,
         };
         let pool = self.pool.clone();
         let answer = self.runtime.block_on(async move {

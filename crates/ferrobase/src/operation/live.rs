@@ -1185,6 +1185,8 @@ impl Operations {
                 Ok(())
             }
         };
+        // R19: after the commit, only the JS packages of the new set keep their package sessions.
+        let installed = planned.new_app.js_package_names();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -1305,6 +1307,22 @@ impl Operations {
                 }
                 // The change is in the database and the swap ran: the operation is done with errors (ruling 28).
                 Some(step_error("writer", "migrate", &error.to_string()))
+            }
+        };
+        // R19: the commit stands, so the JS packages of the new set become the set of the auth service, and an
+        // uninstalled package ends its live sessions. The hold has no `Auth`, so this comes as soon as the hold ends; a
+        // start of the old pool between the swap and here is ended by it, and one after it is refused in its write. A
+        // failure leaves the sessions for the sweep of the next start, and the operation is done with errors.
+        let committed = {
+            let auth = context.auth.clone();
+            match blocking(move || auth.set_installed_packages(&installed)).await {
+                Ok(Ok(_)) => committed,
+                Ok(Err(error)) | Err(error) => {
+                    tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");
+                    let message =
+                        format!("the change is in force, and the sessions of its removed packages did not end: {}", error.message);
+                    committed.or_else(|| Some(step_error("sessions_not_ended", "swap", &message)))
+                }
             }
         };
         loaded.site.own_dir(ops_dir.to_path_buf());

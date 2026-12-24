@@ -34,6 +34,7 @@ pub mod names;
 pub mod oidc;
 pub mod ops;
 pub mod otp;
+pub mod package_sessions;
 pub mod password;
 pub mod push_devices;
 pub mod random;

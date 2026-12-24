@@ -133,11 +133,12 @@ function launch(
     dataDir: string,
     release: boolean,
     set: readonly string[],
-    testProvider: boolean
+    testProvider: boolean,
+    app: string
 ): Promise<{ child: ChildProcess; url: string; issuer: string | null; log: StderrLog }> {
     const settings = set.flatMap((pair) => ['--set', pair])
     const provider = testProvider ? ['--test-provider'] : []
-    const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings, ...provider]
+    const args = ['serve', '--app', app, '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings, ...provider]
     const child = spawn(release ? BINARY : TEST_BINARY, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     running.add(child)
     child.once('exit', () => running.delete(child))
@@ -194,11 +195,20 @@ export function run(binary: string, args: readonly string[], stdin?: string): Pr
 /**
  * Starts `ferrobase-test serve`; with `release`, the binary of the product (`ferrobase serve`), which has no test route.
  * `set` gives start-time settings (`KEY=VALUE`, as `--set`). With `testProvider`, the server also starts the test OIDC
- * provider (`--test-provider`; plan Task 35), whose issuer is `issuer`.
+ * provider (`--test-provider`; plan Task 35), whose issuer is `issuer`. `app` is the app to serve; left out, the copy of
+ * the example app.
  */
-export async function startAuthServer(options: { release?: boolean; set?: readonly string[]; testProvider?: boolean } = {}): Promise<AuthServer> {
+export async function startAuthServer(
+    options: { release?: boolean; set?: readonly string[]; testProvider?: boolean; app?: string } = {}
+): Promise<AuthServer> {
     const data = mkdtempSync(join(tmpdir(), 'ferrobase-auth-test-'))
-    const { child, url, issuer, log } = await launch(data, options.release === true, options.set ?? [], options.testProvider === true)
+    const { child, url, issuer, log } = await launch(
+        data,
+        options.release === true,
+        options.set ?? [],
+        options.testProvider === true,
+        options.app ?? exampleApp()
+    )
     const port = new URL(url).port
     const advanceClock = async (ms: number): Promise<number> => {
         const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {

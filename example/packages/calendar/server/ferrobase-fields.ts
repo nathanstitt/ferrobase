@@ -10,5 +10,5 @@ export const fields = {
     'calendar/members': fieldRefs('calendar/members', ['id', 'calendar', 'user', 'role', 'color']),
     group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
     user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted', 'demo_package']),
 } as unknown as { readonly [A in Address]: Fields<A> }

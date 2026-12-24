@@ -61,6 +61,8 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
     ("impersonation.start", &["actor", "target"]),
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
+    ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// Who reads the auth event log, read again from the caller's session at the call. Outside this module only

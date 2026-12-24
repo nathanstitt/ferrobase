@@ -303,7 +303,7 @@ impl User {
     /// `server` and `mfa` is false. No connection and no token has this kind.
     #[must_use]
     pub fn server(id: UserId, role: String) -> User {
-        User { id, role, session: SessionValues { kind: SessionKindValue::Server, mfa: false } }
+        User { id, role, session: SessionValues::of(SessionKindValue::Server, false) }
     }
 }
 
@@ -316,18 +316,21 @@ pub enum SessionKindValue {
     ApiToken,
     /// A session of impersonation.
     Impersonation,
+    /// A session that a package started for a user.
+    Package,
     /// Server code that acts as a user (ruling R-b); never a connection.
     Server,
 }
 
 impl SessionKindValue {
-    /// The text of the kind in a rule: `user`, `api_token`, `impersonation` or `server`.
+    /// The text of the kind in a rule: `user`, `api_token`, `impersonation`, `package` or `server`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             SessionKindValue::User => "user",
             SessionKindValue::ApiToken => "api_token",
             SessionKindValue::Impersonation => "impersonation",
+            SessionKindValue::Package => "package",
             SessionKindValue::Server => "server",
         }
     }
@@ -347,19 +350,32 @@ impl SessionKindValue {
 }
 
 /// The values of a session that a rule can read (1c spec section 22a). They are fixed for the life of a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionValues {
     /// The kind of the session.
     pub kind: SessionKindValue,
-    /// True when the session proved a second factor. False for an API token, impersonation and server code.
+    /// True when the session proved a second factor. False for an API token, impersonation, a package session and
+    /// server code.
     pub mfa: bool,
+    /// The package that started the session: `Some` only for the kind `package`.
+    pub package: Option<String>,
+    /// The reason that the package gave when it started the session: `Some` only for the kind `package`.
+    pub reason: Option<String>,
+}
+
+impl SessionValues {
+    /// The values of a session of `kind` with `mfa`, and no package and no reason.
+    #[must_use]
+    pub fn of(kind: SessionKindValue, mfa: bool) -> SessionValues {
+        SessionValues { kind, mfa, package: None, reason: None }
+    }
 }
 
 /// A user of a test: the session of a sign-in with no second factor.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn test_user(id: impl Into<UserId>, role: &str) -> User {
-    User { id: id.into(), role: role.to_string(), session: SessionValues { kind: SessionKindValue::User, mfa: false } }
+    User { id: id.into(), role: role.to_string(), session: SessionValues::of(SessionKindValue::User, false) }
 }
 
 impl rusqlite::ToSql for Scalar {

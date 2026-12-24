@@ -702,7 +702,7 @@ async fn the_server_takes_a_token_in_hello() {
     let access = token["accessToken"].as_str().expect("accessToken");
     let (_client, ready) = ferrobase_sync::test_support::Client::connect_with_token(server.port(), access).await;
     assert_eq!(ready["user"], json!({"id": id, "role": "member"}), "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     let (mut client, refused) = ferrobase_sync::test_support::Client::hello_with_token(server.port(), "not-a-token").await;
     assert_eq!(refused["code"], "invalid_token", "{refused}");
     assert_eq!(client.close_code().await, Some(4002));
@@ -773,6 +773,49 @@ fn cli_json_errors() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{:?}", String::from_utf8_lossy(&output.stdout));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not_found"));
+}
+
+/// The package-sessions design, R10: `ferrobase auth set-demo --user <email> --package demo` sets the demo marker,
+/// `--clear` clears it, each with its event of the actor `cli`. `--package` with `--clear`, and neither, is a usage error
+/// that writes nothing.
+#[test]
+fn set_demo_sets_and_clears() {
+    let data = ferrobase_testlog::private_tempdir();
+    // The default first role is the first of `auth.roles`, and a demo user cannot have it.
+    common::seed::write_private(&data.path().join("ferrobase.toml"), "[auth]\nroles = [\"owner\", \"member\"]\n");
+    let id = create(data.path(), "ann@example.test", "member")["user"]["id"].as_str().expect("an id").to_string();
+    let marker = |data: &Path| -> Option<String> {
+        read_db(data).query_row("SELECT demo_package FROM users WHERE id = ?1", [&id], |row| row.get(0)).expect("the row")
+    };
+    let set = ok(&auth(data.path(), &["set-demo", "--user", "ann@example.test", "--package", "demo", "--json"], ""));
+    assert_eq!(set["user"]["id"].as_str(), Some(id.as_str()), "{set}");
+    assert_eq!(marker(data.path()).as_deref(), Some("demo"));
+    for args in
+        [&["set-demo", "--user", "ann@example.test", "--package", "demo", "--clear"][..], &["set-demo", "--user", "ann@example.test"][..]]
+    {
+        let output = auth(data.path(), args, "");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: a usage error: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert_eq!(marker(data.path()).as_deref(), Some("demo"), "a usage error writes nothing");
+    ok(&auth(data.path(), &["set-demo", "--user", "ann@example.test", "--clear", "--json"], ""));
+    assert_eq!(marker(data.path()), None);
+    let events = ok(&auth(data.path(), &["events", "--user", "ann@example.test", "--json"], ""));
+    let demo: Vec<(&str, &str, &str)> = events["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["event"].as_str().is_some_and(|name| name.starts_with("user.demo_")))
+        .map(|event| {
+            (
+                event["event"].as_str().unwrap_or_default(),
+                event["actor"].as_str().unwrap_or_default(),
+                event["detail"]["package"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut sorted = demo.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [("user.demo_cleared", "cli", "demo"), ("user.demo_set", "cli", "demo")], "{events}");
 }
 
 /// Spec 26.3: `auth events` reads `_auth_events` with its filters.

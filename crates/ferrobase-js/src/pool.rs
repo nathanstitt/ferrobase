@@ -25,6 +25,7 @@ use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::package_config::{PackageConfig, PackageSecrets};
+use crate::package_sessions::AppSessions;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
@@ -783,6 +784,8 @@ pub struct Pool {
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
     /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
+    /// The sessions service of `codes.issue` with a proof and of `ctx.auth` (`attach_sessions`).
+    sessions: Mutex<Option<Arc<dyn AppSessions>>>,
     /// The user delete of `auth.admin.remove` and `auth.removeSelf` (`attach_auth_delete`).
     auth_delete: Mutex<Option<Arc<dyn crate::auth_delete::AppAuthDelete>>>,
     /// What the seed calls need from the binary (`attach_seed`).
@@ -897,6 +900,7 @@ impl Pool {
             push: Mutex::new(None),
             convert: Mutex::new(None),
             auth_events: Mutex::new(None),
+            sessions: Mutex::new(None),
             auth_delete: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
@@ -1536,6 +1540,19 @@ impl Pool {
     /// The attached read of the auth event log.
     pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the sessions service (the package-sessions design): the checks and the mail of an email-proof code,
+    /// class T of a redeem in a route call, and `ctx.auth`. With none attached, `codes.issue` with a proof throws
+    /// `unavailable_here`.
+    pub fn attach_sessions(&self, sessions: Arc<dyn AppSessions>) {
+        *self.sessions.lock().unwrap_or_else(PoisonError::into_inner) = Some(sessions);
+    }
+
+    /// The attached sessions service. The HTTP side ends with it the session of a route call that no answer carries.
+    #[must_use]
+    pub fn sessions(&self) -> Option<Arc<dyn AppSessions>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the user delete of `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6). With

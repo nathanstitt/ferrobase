@@ -90,9 +90,10 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
+- **Sessions from a package route:** the route of a package can sign a visitor in, after the visitor proves an email with a code that the server mails, or as the demo user of the package. Such a session has the kind `package` and can do almost nothing in `/api/auth`. See "Sessions from a package route" below.
 - **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
 - **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
-- **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
+- **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column, whose `_sessions` has no `package` column, whose `_credentials` has no `package_made_at` column, or whose `_route_codes` has no `proof` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
 
@@ -198,6 +199,52 @@ seat rule not checked: server not running
 
 The CLI knows this from a mark (the `_meta` key `seat_rule`) that the server writes at each backend start, and under `serve` at each change of the server code and at an orderly stop. So the mark can be old: after a crash right after a code change, it can tell the rule of the code before. For a build that was never started, it is missing, so the command prints no line. A mark that cannot be read gives the line. With a running server, the CLI goes through the control socket, and the rule is checked.
 
+### Sessions from a package route
+
+The spec is section 22b of `docs/specs/2026-12-10-auth-1c-design.md`. A route of a package can start a session for a visitor. The server code is in "Server code", "Sessions from a route".
+
+**The flow.**
+
+1. The visitor types an email. A route calls `codes.issue({ ..., proof: 'email', mail })`. The server makes the code and mails it. Server code gets only `{ id }`, never the code.
+2. The visitor types the code. A second route calls `codes.redeem(...)`. This proves the email, for this route call only.
+3. In the same call, `ctx.auth.users.ensure({ email, role })` finds the user of that email, or makes one with the role `role`.
+4. In the same call, `ctx.auth.sessions.start(user.id, { reason })` starts the session. The route puts the answer in its body.
+5. The app calls `auth.adoptSession(answer)` of `@ferrobase/client/auth`, and is signed in.
+
+A demo user skips steps 1 to 3: `ctx.auth.sessions.start(user.id, { reason, demo: true })` needs no proof when the user has the demo marker of this package.
+
+**No capability.** Any package may call `ensure` and `start`. The manifest has no field for it, and no grant is necessary. The bound is fixed: a package never starts a session of a superuser, of a user whose role is in `auth.managerRoles`, of a user of `auth.firstRole`, of a user whose role is `owner` or `admin`, or of a user whose role is not in `auth.roles` (`invalid_target`). `ensure` refuses the same roles. Give `ensure` a constant role, never a value from the request. With the default settings (`auth.roles` is `["member"]`, so `member` is the first role), no user can get a package session. Set the roles first, for example in `package.json`:
+
+```json
+{ "ferrobase": { "auth": { "roles": ["owner", "member", "guest"], "firstRole": "owner" } } }
+```
+
+**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
+
+**The limits.**
+
+- **`ttlMs`** of `start` is 300000 (5 minutes) to `auth.sessionMaxDays`. Without it, the normal limits hold. Give a short `ttlMs` for a demo.
+- **The idle end:** a package session ends after `auth.sessionIdleDays` (30) with no use, as each session does.
+- **The cap:** `auth.packageSessions.maxPerUser` (default 1000) live sessions for one user and one package. A start at the cap ends the oldest (reason `replaced`). One demo user can take many visitors.
+- **Throttles (class K):** 30 starts, ensures and code mails in 15 minutes for one client address (`auth.throttle.packageSessions`); 5 code mails for one email in `auth.throttle.windowMinutes` (15) (`auth.throttle.packageCodesPerEmail`); 10 email-proof starts in 15 minutes for one user; 600 demo starts in 60 minutes for one user and one package. A wrong code of an email-proof code counts in class T (30 in 15 minutes for one address). Over a limit: `rate_limited`.
+
+**The browser and the cookie.** A request with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header is a browser. A browser start needs the app's own `Origin`, else `origin_refused` (403): a page of another site cannot sign a visitor in. The refresh token of a browser goes only into the cookie `__Host-fb_refresh`, which Rust adds to the answer of the route; JS cannot set that cookie. A browser has one such cookie, so a start in a browser replaces the cookie of the session that the browser had. That old session does not end: it stays live with no cookie until its idle limit ends it. To end it, sign out first. A native request gets `refreshToken` in the answer. Note: the `fetch` of Node sends `Sec-Fetch-Mode: cors`, so a Node script needs an allowed `Origin`. A session starts only in a `POST`, `PUT`, `PATCH` or `DELETE` request: a link or an image of another site sends a `GET`.
+
+**When the session ends.** A route that throws, answers 500 or more, or answers before its start ends (a start that it did not await) ends the session (reason `route_failed`), and sends no cookie. An uninstall of the package ends its sessions (reason `package_revoked`): a live uninstall at once, an uninstall with no server at the next start. A clear of the demo marker of a user ends the demo sessions of that user (reason `demo_cleared`). A disable, a delete and a sign-out everywhere end them as each session.
+
+**The demo marker.** `users.demo_package` names the one package whose route can start a session of the user with no proof. The user and a manager read it. Only these set it:
+
+- a seed: `ctx.users.create({ email, role: 'guest', demo: true })` (always the package of the seed; such a user may have no password, and signs in only through the route; a rerun without `demo` clears the marker);
+- the CLI: `ferrobase auth set-demo --user <id or email> --package <name>`, or `--clear`;
+- R43 `{ "demoPackage": "<name>" }` or `{ "demoPackage": null }`, by a superuser with step-up.
+
+A superuser, a manager, a user of the first role or a user whose role is `owner` or `admin` cannot get the marker (`invalid_target`). A marked user cannot become one (`demo_user_role`, 409). No one but its seed sets the password of a marked user: R45, a reset token in R14 and `set-password` give `demo_user_password` (409). Clear the marker first. A set writes the event `user.demo_set`, a clear `user.demo_cleared`; only a superuser reads them. `ensure` writes `user.created`, and `start` writes `session.package_start`; a manager reads both.
+
+```bash
+cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --package demo
+cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --clear
+```
+
 ### User delete and offboard
 
 The spec is section 6c of `docs/specs/2026-12-10-auth-1c-design.md`. A user delete keeps the `users` row in the state "deleted" (section 6a). In the same writer transaction, it runs the offboard: the packages hand over or clean up what the leaver owns.
@@ -227,6 +274,8 @@ The calls:
 - **Seeds:** `ctx.users.delete` and the seed clean-up run the offboard in Keep mode before the purge. A refusal fails the seed step. A seed run starts no Rust package, so a seed delete runs no Rust step.
 
 The new owner must be a user that is not deleted, not disabled, and not the leaver. The delete checks this in its transaction. Core allows a guest; a package can refuse one (mail does).
+
+The delete ends each session of the leaver, also each package session (see "Sessions from a package route"), with the reason `deleted`. The demo marker `users.demo_package` stays on the deleted row. `ensure` and `start` refuse a deleted user (`not_found`), so the marker gives no session.
 
 The event `user.deleted` (R48, superuser) has the detail `{ email, transfer_to, options, reassigned, packages }`, also `self: true` for a self-delete and `via: <package>` for a delete of server code. It commits with the delete or not at all. The record audit log records the reassign and the writes of the hooks: the actor is the signed-in user (the manager or the superuser) for R44, `system` for a seed, `cli` for the CLI, the user of the call for `auth.admin.remove`, and the leaver for R57 and `auth.removeSelf`.
 
@@ -2007,7 +2056,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It and the clean-up run the offboard of the packages in Keep mode before the purge (see "User delete and offboard"); a refusal of a package fails the seed step, and the user stays. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id?, demo? })` makes an account. With `demo: true` the user gets the demo marker of the package of the seed (see "Sessions from a package route"), and `password` may be absent: such a user has no password and signs in only through the route of the package. A demo user cannot be a superuser, a manager or a user of `auth.firstRole` (`invalid_target`). A rerun without `demo` clears the marker of this package. A rerun with `demo: true` and no `password` does not remove a password: a password that an earlier run set stays. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It and the clean-up run the offboard of the packages in Keep mode before the purge (see "User delete and offboard"); a refusal of a package fails the seed step, and the user stays. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -4860,6 +4909,7 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
 - A user has at most 20 devices. The 21st registration deletes the device with the oldest `lastSeenAt`.
 - `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
 - An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
+- A package session (see "Sessions from a package route") gets 403 `not_allowed` on each route, `GET` too: many visitors can share one demo user.
 - A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
 - A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset and a forced provider change that ends a user's only sign-in method delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
@@ -5712,7 +5762,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, session, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `session` is `{ kind, package, reason }` (see "Sessions from a route"). `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
@@ -5744,6 +5794,44 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 | `server_error` | A fault of the server; the log has the cause |
 
 `pages.frameAncestors(pattern, fn)` lets other sites frame the page documents whose path matches `pattern`. Like `routes`, it works only while the entry module loads. At each load of a matched page, `serve` calls `fn({ params, path }, { params, admin })` with no user, and the answer (`'any'`, `'none'` or a list of origins) becomes the `frame-ancestors` part of the policy of that page. Each failure gives `'none'`. The full rules are in "A page in a frame of another site".
+
+#### Sessions from a route
+
+A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). Any package may do it: no capability and no grant. Two routes do it: one mails a code, one takes the code back and starts the session.
+
+```ts
+import { codes, routes } from 'ferrobase:server'
+
+// The server mails the code: the answer is `{ id }` only.
+routes.post('/sign-in/code', async (request) => {
+    const { email } = (await request.json()) as { email: string }
+    const { id } = await codes.issue({
+        purpose: 'sign-in',
+        subject: email,
+        ttl: 600_000,
+        proof: 'email',
+        mail: { subject: 'Your sign-in code', text: 'Your code is {code}' },
+    })
+    return Response.json({ id })
+}, { public: true })
+
+// The redeem proves the email for this call only. Then the route finds or makes the user and starts its session.
+routes.post('/sign-in/verify', async (request, ctx) => {
+    const { id, code, email } = (await request.json()) as { id: string; code: string; email: string }
+    await codes.redeem({ id, code, purpose: 'sign-in' })
+    const { user } = await ctx.auth.users.ensure({ email, role: 'guest' })
+    const answer = await ctx.auth.sessions.start(user.id, { reason: 'sign-in with a mailed code', ttlMs: 86_400_000 })
+    return Response.json(answer)
+}, { public: true })
+```
+
+- **`codes.issue({ purpose, subject, ttl, digits?, proof: 'email', mail: { subject, text } })`.** `subject` is an email (`invalid_email`). `ttl` is at most 15 minutes. The mail is plain text only: an `html` is a `TypeError`. `mail.text` holds `{code}` one time, as a word of its own: the character before it and the character after it are each a space, a tab, a line end, or the start or end of the text. So `Code: {code}` is correct, and `https://example.com/?c={code}` or `x{code}.` is a `TypeError`. An HTML part or a link could send the code to a remote image load or a link scanner. The server puts the code there. A wrong option is a `TypeError`. It works only in a route call (`unavailable_here`). The limits of class K apply; over a limit, no mail goes (`rate_limited`).
+- **The proof** is for the route call of the redeem only. Another request, an `after` hook, a job and a retry of the call do not see it.
+- **`ctx.auth.users.ensure({ email, role, name? })`** gives `{ user: { id, role, name, email }, created }`. It needs a proof of exactly that email (`proof_required`). `role` must be in `auth.roles`, and must not be a manager role, `owner`, `admin` or `auth.firstRole` (`invalid_target`, also for a user that exists). Give a constant role, never a value from the request. A user that it finds comes back with no change. A new user gets `role`, a verified email and no password; `hooks.beforeSeat` sees the actor `{ kind: 'package', name }`.
+- **`ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })`** gives the session answer. `reason` is 1 to 200 bytes on one line. Without `demo`, it needs a proof of the user's email now. With `demo: true`, it needs no proof, but the demo marker of the user must be this package (`proof_required` for each). It refuses a superuser, a manager, a user of the first role and a role that is not in `auth.roles` (`invalid_target`), a user with a second factor (`mfa_enrolled`), and any user while `requireMfa` is on (`mfa_required`). One start for each call (`conflict`), only in a `POST`, `PUT`, `PATCH` or `DELETE` route (`invalid_request`), before the route answers.
+- **Await the start, and answer with a status below 500.** A throw, a status of 500 or more, or an answer before the start ends, ends the session (reason `route_failed`). The promise of a start that the route did not await never settles.
+- Both work only in a route call, outside `db.transaction`, a hook, a guard and `after` (`unavailable_here`). An RPC function, a job, cron, a listener and a seed cannot call them.
+- **`ctx.session`** of a route and of a function is `{ kind, package, reason }`, frozen. `kind` is `user`, `api_token`, `impersonation` or `package`. `package` and `reason` are null for each kind but `package`. In a public route with no caller, `ctx.session` is `null`. The caller of a hook has the same values in `ctx.user.session`, with `mfa`.
 
 `channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
 

@@ -431,8 +431,7 @@ async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() 
                CREATE TABLE _changes (n INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, kind TEXT NOT NULL) STRICT;";
     server.db.with_writer(move |conn| conn.execute_batch(ddl)).unwrap().unwrap();
     server.db.guard_auth(GUARD).unwrap();
-    let acting =
-        User { session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false }, ..alice() };
+    let acting = User { session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false), ..alice() };
     let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
     let ops = vec![insert_note("n1", "first", "alice")];
     let session = server.pool.session(&ops).unwrap_or_else(|_| panic!("no session"));

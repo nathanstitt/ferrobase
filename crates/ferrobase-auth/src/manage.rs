@@ -261,7 +261,8 @@ pub struct AdminUserView {
     /// True when the email is verified.
     pub email_verified: bool,
     /// `deleted` (spec 6a); `disabled`; `invited` (no password, no provider identity and no mark of a forced provider
-    /// remove: the user did not accept the invite, spec 16.1); else `active`.
+    /// remove: the user did not accept the invite, spec 16.1); `package` (such a user that a seed made as a demo user:
+    /// it signs in only through the route of its package); else `active`.
     pub state: &'static str,
     /// True when the user has a confirmed TOTP enrolment.
     pub mfa_enrolled: bool,
@@ -335,20 +336,25 @@ impl Auth {
                        OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id), \
                      EXISTS (SELECT 1 FROM _totp WHERE user = u.id AND confirmed_at IS NOT NULL), \
                      (SELECT max(created_at) FROM _sessions WHERE user = u.id AND kind = 'user' AND method <> 'cli'), \
-                     u.deleted \
+                     u.deleted, \
+                     coalesce((SELECT package_made_at IS NOT NULL FROM _credentials WHERE user = u.id), 0) \
                      FROM users u WHERE (?1 IS NULL OR u.id > ?1) AND u.deleted = ?3 ORDER BY u.id LIMIT ?2",
                 )?
                 .query_map(params![after, limit + 1, deleted], |row| {
                     let disabled: bool = row.get(6)?;
                     let can_sign_in: bool = row.get(8)?;
                     let row_deleted: bool = row.get(11)?;
-                    // A deleted row is disabled too: its state comes first (ruling 1).
+                    let package_made: bool = row.get(12)?;
+                    // A deleted row is disabled too: its state comes first (ruling 1). A demo user that a seed made with
+                    // no password signs in only through the route of its package: it is `package`, not a pending invite.
                     let state = if row_deleted {
                         "deleted"
                     } else if disabled {
                         "disabled"
                     } else if can_sign_in {
                         "active"
+                    } else if package_made {
+                        "package"
                     } else {
                         "invited"
                     };

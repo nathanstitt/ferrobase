@@ -1179,6 +1179,13 @@ impl App {
         Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
     }
 
+    /// The names of the JS packages of the app: only these can start a package session, and only their package sessions
+    /// stay live (R19). A Rust package has no route call that starts one.
+    #[must_use]
+    pub fn js_package_names(&self) -> BTreeSet<String> {
+        self.packages.iter().filter(|package| package.rust().is_none()).map(|package| package.name.as_str().to_string()).collect()
+    }
+
     /// The grants in force of each JS package (ruling 10 of plan 4f; operator packages: ruling 4).
     #[must_use]
     pub fn grants(&self) -> PackageGrants {

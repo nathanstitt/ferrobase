@@ -54,6 +54,8 @@ fn caller_of(caller: &RouteIdentity) -> Caller {
         SessionKindValue::User => SessionKind::User,
         SessionKindValue::ApiToken | SessionKindValue::Server => SessionKind::ApiToken,
         SessionKindValue::Impersonation => SessionKind::Impersonation,
+        // A package session cannot call R44 or R57, and the pool refuses it here first; the ops refuse its kind again.
+        SessionKindValue::Package => SessionKind::Package,
     };
     Caller {
         user: caller.user.id.clone(),

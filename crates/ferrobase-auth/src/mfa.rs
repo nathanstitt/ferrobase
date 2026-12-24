@@ -226,7 +226,7 @@ enum Decided {
 ///
 /// `invalid_credentials` when the user is gone, `user_disabled`, `storage`.
 pub(crate) fn after_first_factor(auth: &Auth, user: &UserId, method: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
-    let new = NewSession { user, kind: SessionKind::User, method, mfa: false, request, actor: None };
+    let new = NewSession { user, kind: SessionKind::User, method, mfa: false, request, actor: None, package: None };
     let prepared = auth.prepare_session(Grant::FirstFactorDone, new)?;
     let token = random::token(PENDING_PREFIX)?;
     let hash = random::sha256(&token);
@@ -256,7 +256,7 @@ pub(crate) fn after_first_factor(auth: &Auth, user: &UserId, method: &str, reque
         })
         .map_err(storage)?;
     match decided {
-        Decided::Session(started) => prepared.finish(started).map(SignedIn::Session),
+        Decided::Session(started) => prepared.finish(started).map(|answer| SignedIn::Session(Box::new(answer))),
         Decided::Pending(purpose, expires_at) => Ok(SignedIn::Pending(PendingAnswer { token: token.to_string(), purpose, expires_at })),
     }
 }
@@ -416,7 +416,7 @@ impl Auth {
         let user = UserId::from(row.user.clone());
         let proved = Proved::of(self, &user, proof).await?;
         let method = proved.method();
-        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
+        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None, package: None };
         let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
         let source = source_of(request);
         let limit = self.second_factor_limit();
@@ -614,7 +614,7 @@ impl Auth {
         };
         let (codes, rows) = recovery::hash_set(self).await?;
         let user = UserId::from(row.user.clone());
-        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
+        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None, package: None };
         let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
         let (code, source) = (Zeroizing::new(code.to_string()), source_of(request));
         let (checked, prepared) = self

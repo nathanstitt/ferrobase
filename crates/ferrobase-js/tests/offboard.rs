@@ -422,7 +422,7 @@ fn the_context_has_user_to_actor_and_db() {
         json!({
             "user": want_user,
             "to": { "id": test_id("heir"), "name": "Hal", "role": "admin" },
-            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false } },
+            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false, "package": null, "reason": null } },
             "options": { "case": "shape", "k": [1] },
             "dryRun": false,
             "self": false,
