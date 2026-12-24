@@ -9,9 +9,6 @@ use std::{
 
 use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 
-#[allow(dead_code, reason = "no test calls the real-clock burst; the example of the G105 measurements runs it")]
-pub mod after_burst;
-
 #[allow(dead_code, reason = "only a part of the test binaries run a serve in their own process")]
 pub mod in_process;
 

@@ -4,13 +4,14 @@
 //! Also the real-clock burst of transactions of G107 (`run_tx_burst`): route calls at one time on one shared thread,
 //! each with one small `db.transaction`.
 //!
-//! No `#[test]` calls `run_burst` or `run_tx_burst`: their numbers depend on the speed of the machine, so they run only
-//! as the example of the measurements (ruling 5 of the plan of G105). The cargo forms of the bars are the deterministic
-//! tests `a_route_starts_before_queued_after_loads_and_no_run_is_lost` and
-//! `twenty_transactions_behind_gated_loads_get_no_refusal` of `ferrobase-js`. The example compiles this file with
-//! `#[path]`, so it uses only crates that the example reaches: no `crate::common`.
+//! No test compiles this file: the numbers of `run_burst` and `run_tx_burst` depend on the speed of the machine, so they
+//! run only as the example `after_burst` of the measurements (ruling 5 of the plan of G105), which compiles this file
+//! with `#[path]`. The cargo forms of the bars are the deterministic tests
+//! `a_route_starts_before_queued_after_loads_and_no_run_is_lost` and
+//! `twenty_transactions_behind_gated_loads_get_no_refusal` of `ferrobase-js`.
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,9 +24,9 @@ use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Option
 use ferrobase_js::{Bundle, Pool, RouteLimits, RouteLookup, RouteRequest, RouteResponse};
 use ferrobase_sync::test_support::HANG_GUARD;
 
-/// The size of the text of the bundle, at least: the functions that pad it are never called, as in `tinyBig` of the
-/// report of the slow hooks.
-pub const PAD_BYTES: usize = 450_000;
+/// The size of the built bundle of the burst, at least: TinyCld's server code (578 KB, of which zod is 190 KB). The
+/// functions that pad it are never called, as in `tinyBig` of the report of the slow hooks.
+pub const BUNDLE_BYTES: usize = 578_000;
 
 /// The probes of the route, at least, also when the burst ends before them.
 pub const MIN_PROBES: usize = 20;
@@ -42,16 +43,26 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-/// One burst: `users` creates of one row each, from `writers` threads, on a pool with the settings of `flags`.
+/// One burst: `users` creates of one row each, from `writers` threads, on a pool of `bundle` (see [`zod_bundle`]) with
+/// the settings of `flags`.
 pub struct Burst {
     pub users: usize,
     pub writers: usize,
     pub flags: ServerCodeFlags,
+    pub bundle: Bundle,
+}
+
+/// The bundle of the burst, as the server build of an app makes it: the bundle, its bytes, and the bytes of the build
+/// with no pad (zod and the code of the burst).
+pub struct BuiltBundle {
+    pub bundle: Bundle,
+    pub bytes: usize,
+    pub unpadded_bytes: usize,
 }
 
 /// What a burst did. `probes` counts the statuses of the route probes; `probe_ms` is the median and the largest time
 /// of one probe; `settle_ms` is the time from the first write to the settle of the pool; `cpu_s` is the user and
-/// system time of the process in the burst. A test asserts only the counts.
+/// system time of the process in the burst.
 #[derive(Debug)]
 pub struct BurstOutcome {
     pub failed: usize,
@@ -59,7 +70,7 @@ pub struct BurstOutcome {
     pub dropped: usize,
     pub abandoned: usize,
     pub probes: BTreeMap<u16, usize>,
-    pub probe_ms: (u128, u128),
+    pub probe_ms: (f64, f64),
     pub settle_ms: u128,
     pub cpu_s: f64,
 }
@@ -69,23 +80,84 @@ fn package() -> PackageName {
     PackageName::parse("burst").unwrap_or_else(|error| panic!("the package name: {error}"))
 }
 
-/// The code of the burst: two empty `after` hooks of a create of `burst/users`, the public route `GET /ping`, and
-/// functions that no one calls until the text has `PAD_BYTES`.
-fn code() -> String {
+/// The server code of the burst: two empty `after` hooks of a create of `burst/users`, the public route `GET /ping`,
+/// which checks a row with a zod schema, and `pad_bytes` of functions that no one calls. The route reads the pad, so
+/// the build keeps it.
+fn code(pad_bytes: usize) -> String {
     let mut code = String::from(
         "import { hooks, routes } from 'ferrobase:server'
+import { z } from 'zod'
+
+const User = z.object({
+    id: z.string().min(1),
+    name: z.string().min(1).max(200),
+    email: z.email().optional(),
+    tags: z.array(z.string()).default([]),
+    created: z.iso.datetime().optional(),
+})
+const parts: Record<string, () => string> = {}
 hooks.after('burst/users', 'create', async () => {})
 hooks.after('burst/users', 'create', async () => {})
-routes.get('/ping', () => Response.json({ ok: true }), { public: true })
+routes.get('/ping', () => Response.json({ ok: User.safeParse({ id: 'a', name: 'b' }).success, parts: Object.keys(parts).length }), {
+    public: true,
+})
 ",
     );
     let pad = "x".repeat(96);
+    let start = code.len();
     let mut index = 0;
-    while code.len() < PAD_BYTES {
-        code.push_str(&format!("function pad{index}() {{ return '{pad}' }}\n"));
+    while code.len() - start < pad_bytes {
+        code.push_str(&format!("parts.p{index} = () => '{pad}'\n"));
         index += 1;
     }
     code
+}
+
+/// The bytes of the modules of a bundle.
+fn bytes_of(bundle: &Bundle) -> usize {
+    bundle.modules.iter().map(|module| module.code.len()).sum()
+}
+
+/// The server build of `ferrobase build` of the package `burst` with `code`, in an app whose `node_modules/zod` links
+/// to `zod`.
+fn build(zod: &Path, code: &str) -> Bundle {
+    let app = ferrobase_testlog::private_tempdir();
+    let modules = app.path().join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap_or_else(|error| panic!("the node_modules of the app: {error}"));
+    std::os::unix::fs::symlink(zod, modules.join("zod")).unwrap_or_else(|error| panic!("the link to zod: {error}"));
+    let dir = app.path().join("packages/burst");
+    std::fs::create_dir_all(dir.join("server")).unwrap_or_else(|error| panic!("the package dir: {error}"));
+    std::fs::write(dir.join("server/index.ts"), code).unwrap_or_else(|error| panic!("the server code: {error}"));
+    let inputs = [ferrobase_build::ServerPackageInput {
+        name: "burst",
+        dir: &dir,
+        entry: Some("server/index.ts"),
+        version: "1.0.0",
+        fields_module: None,
+        seed: None,
+    }];
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|error| panic!("the runtime: {error}"));
+    let (built, _) = runtime.block_on(ferrobase_build::build_server_bundle_with_files(app.path(), &inputs, "app"));
+    let built = built.unwrap_or_else(|error| panic!("the build of the burst: {error}"));
+    let mut bundle = Bundle::single(package(), String::new(), None, "after-burst");
+    bundle.modules = built
+        .modules
+        .into_iter()
+        .map(|module| ferrobase_js::BundleModule { name: module.file, code: module.code, map: Some(module.map) })
+        .collect();
+    bundle
+}
+
+/// The bundle of the burst with the zod package at `zod`: the build with no pad, then the build with the pad that
+/// brings it to `BUNDLE_BYTES`.
+///
+/// # Panics
+///
+/// A build fails.
+pub fn zod_bundle(zod: &Path) -> BuiltBundle {
+    let unpadded_bytes = bytes_of(&build(zod, &code(0)));
+    let bundle = build(zod, &code(BUNDLE_BYTES.saturating_sub(unpadded_bytes)));
+    BuiltBundle { bytes: bytes_of(&bundle), bundle, unpadded_bytes }
 }
 
 /// The user and system time of this process so far, in seconds.
@@ -144,11 +216,10 @@ struct Server {
 }
 
 impl Server {
-    /// The server of the bundle `code` of the package `burst` with the settings of `flags`; `label` names the bundle.
-    fn start(flags: &ServerCodeFlags, code: String, label: &str) -> Server {
+    /// The server of `bundle` of the package `burst` with the settings of `flags`.
+    fn start(flags: &ServerCodeFlags, bundle: Bundle) -> Server {
         let settings = flags.settings().unwrap_or_else(|error| panic!("the server code settings: {error}"));
         let schema = Schema::from_compiled(&package(), SCHEMA).unwrap_or_else(|error| panic!("the schema: {error}"));
-        let bundle = Bundle::single(package(), code, None, label);
         let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool()).unwrap_or_else(|error| panic!("the pool: {error}"));
         let dir = ferrobase_testlog::private_tempdir();
         let options = Options {
@@ -181,7 +252,7 @@ impl Server {
 /// A step of the set-up fails, a write fails, or the pool does not settle in `HANG_GUARD` (with its counts).
 pub fn run_burst(burst: &Burst) -> BurstOutcome {
     let events = ferrobase_testlog::Capturing::start();
-    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, code(), "after-burst");
+    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, burst.bundle.clone());
     let dispatch = events.dispatch().clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -239,9 +310,10 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
     for (status, _) in &taken {
         *statuses.entry(*status).or_insert(0) += 1;
     }
-    let mut times: Vec<u128> = taken.iter().map(|(_, time)| time.as_millis()).collect();
+    let mut times: Vec<Duration> = taken.iter().map(|(_, time)| *time).collect();
     times.sort_unstable();
-    let probe_ms = (times.get(times.len() / 2).copied().unwrap_or(0), times.last().copied().unwrap_or(0));
+    let ms = |time: Option<&Duration>| time.map_or(0.0, |time| time.as_secs_f64() * 1000.0);
+    let probe_ms = (ms(times.get(times.len() / 2)), ms(times.last()));
     let runs = |event: &ferrobase_testlog::Event| match event.field("runs").map(str::parse::<usize>) {
         Some(Ok(runs)) => runs,
         _ => panic!("an after_hook_dropped event with no count of runs: {event:?}"),
@@ -330,7 +402,7 @@ async fn tx_call(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> u16 {
 ///
 /// A step of the set-up fails, the calls do not end in `HANG_GUARD`, or the KV counter cannot be read.
 pub fn run_tx_burst(burst: &TxBurst) -> TxOutcome {
-    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, tx_code(), "tx-burst");
+    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, Bundle::single(package(), tx_code(), None, "tx-burst"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
