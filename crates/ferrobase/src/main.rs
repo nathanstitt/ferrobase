@@ -2,7 +2,8 @@
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
 //! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
 //! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
-//! prints a compiled schema; `types` writes the generated type files of the server code.
+//! prints a compiled schema; `types` writes the generated type files of the server code; `test e2e` builds the web app
+//! one time and runs the Playwright of the app project on that build.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
 //! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
@@ -341,8 +342,11 @@ enum Command {
     ///
     /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
     /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
-    /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
-    /// `{"event":"ready","url":...,"buildId":...}`. It stops at the end of its stdin, at SIGTERM and at SIGINT.
+    /// answer only a loopback peer that sends JSON to this server's own host, with the control token in the header
+    /// x-ferrobase-control. Stdout has one ready line, `{"event":"ready","url":...,"buildId":...,"controlToken":...}`,
+    /// with "listeners" (the port of each JS listener) for an app with JS listeners, "seed" ("day", "startMs",
+    /// "utcOffsetMinutes", "env", "key") for an app with a seed, and "setupToken" while no superuser exists. The two
+    /// tokens are on stdout only, not on stderr. It stops at the end of its stdin, at SIGTERM and at SIGINT.
     TestServer {
         /// The app directory.
         #[arg(long)]
@@ -370,6 +374,18 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// A setting, such as --set seed.clock=2026-03-15. Any number of times. A flag wins over the environment and
+        /// package.json. In auth.urls.reset, verify, emailChange, invite, setup and oauthReturn a leading {origin} is
+        /// http://127.0.0.1:<port> of this server, such as --set 'auth.urls.invite={origin}/invite#token={token}'.
+        /// test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself: --set of one is refused.
+        /// The auth throttles (spec 14.2) are held by default; --set test.throttles=on counts them as serve does.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+    },
+    /// Run the tests of the app.
+    Test {
+        #[command(subcommand)]
+        command: TestCommand,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -990,6 +1006,32 @@ struct DevRunArgs {
 }
 
 #[derive(Subcommand)]
+enum TestCommand {
+    /// Build the web app one time, then run the Playwright of the app project with that build.
+    ///
+    /// It runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`, in the current directory, with
+    /// FERROBASE_BIN (this binary), FERROBASE_APP (the app directory), FERROBASE_PREBUILT (the build) and
+    /// FERROBASE_PREBUILT_APP (the realpath of the app of the build) in env, and
+    /// with the stdin, stdout and stderr of this command, and with the TZ of the caller (the engine runs on UTC; with no
+    /// TZ at the caller, Playwright gets none). It starts no server: the fixture of `@ferrobase/playwright`
+    /// starts one test server for each worker, from the build. The build is in a private temporary directory, which the
+    /// command removes after Playwright ended, also after a signal. A SIGTERM goes on to Playwright. A SIGINT does not:
+    /// a Ctrl-C of a terminal reaches Playwright too, so a SIGINT to the pid of ferrobase alone does not stop
+    /// Playwright. After each signal the command waits for Playwright. Exit: the code of Playwright, or 128 + the signal
+    /// number when a signal ended Playwright; 1 when the build fails; 128 + the signal number after a signal during the
+    /// build; 2 when the app project has no Playwright (install @playwright/test, or flashwright-test), or a usage
+    /// error.
+    E2e {
+        /// The app directory: the app project, with the `node_modules` of Playwright.
+        #[arg(long, default_value = ".")]
+        app: PathBuf,
+        /// The arguments of `playwright test`, after `--`, such as `-- -c e2e/playwright.config.ts --workers 2`.
+        #[arg(last = true, value_name = "PLAYWRIGHT ARGS")]
+        playwright: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DevCommand {
     /// Set up each running device for the dev server, and end.
     ///
@@ -1447,7 +1489,10 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Dev { command: Some(_), .. } => "warn",
-            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
+            // `test e2e`: the start-up of its build, and the line of each signal that it takes.
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } | Command::Test { .. } => {
+                "info,rolldown=warn"
+            }
             // `shard` never reads it: its subscriber is its log routes (`ferrobase_log::LogRoutes`).
             Command::Shard { .. }
             | Command::Migrate { .. }
@@ -1782,7 +1827,9 @@ fn main() -> ExitCode {
         // `serve` tries again at its start, and fails there when it cannot catch the signal.
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
-    if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
+    // `test-server` ignores SIGHUP too (plan test-e2e, ruling 1b): it serves a prebuilt directory, and a reload would
+    // build nothing that a test wants.
+    if !matches!(cli.command, Command::Serve { .. }) {
         // A task of the whole process: a detached task, with no span of its caller (the rule of `ferrobase_log::spawn`).
         ferrobase_log::spawn_detached_on(runtime.handle(), ferrobase::ignore_hangups());
     }
@@ -2073,7 +2120,7 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners } => {
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners, set } => {
             let server_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
@@ -2082,10 +2129,21 @@ async fn run(
                 trusted_proxy,
                 server_code,
                 listeners,
+                set,
             })
             .await
             .map(done)
         }
+        #[cfg(unix)]
+        Command::Test { command: TestCommand::E2e { app, playwright } } => {
+            ferrobase::test_e2e_command::run(ferrobase::test_e2e_command::TestE2eArgs { app, playwright }).await
+        }
+        #[cfg(not(unix))]
+        Command::Test { command: TestCommand::E2e { .. } } => Ok(Outcome {
+            code: 1,
+            stdout: String::new(),
+            stderr: "error: ferrobase test e2e is not supported on this platform\n".to_string(),
+        }),
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
             let results = ferrobase::dev::device::device(&args, &ferrobase::dev::device::SystemRunner)?;

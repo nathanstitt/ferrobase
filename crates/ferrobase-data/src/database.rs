@@ -1384,6 +1384,17 @@ pub enum WriterEnd {
     Died,
 }
 
+/// The answer of `Database::install_audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditInstall {
+    /// The writer serves the new set: each later batch reads it.
+    Installed,
+    /// The writer has the set of a newer generation; that set stays.
+    Stale,
+    /// The writer had stopped in order (the stop of the server): no batch reads a set any more, so nothing is lost.
+    Stopped,
+}
+
 /// The end of the writer thread, for `Database::wait_for_writer_end`.
 #[derive(Default)]
 struct WriterLife {
@@ -8776,7 +8787,9 @@ impl Database {
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_connections(&self) -> usize {
         let writer = lock_or_inner(&self.writer_thread).as_ref().map_or(0, |thread| usize::from(!thread.is_finished()));
-        writer + lock_or_inner(&self.readers).len() + self.lock_use().in_use
+        // One lock at a time: `idle_readers_when_free_for_tests` takes the use count and then the pool.
+        let in_use = self.lock_use().in_use;
+        writer + lock_or_inner(&self.readers).len() + in_use
     }
 
     /// Waits until no read holds a reader, at most `guard` (the hang guard of a test); true when none does. A reader that
@@ -8787,6 +8800,19 @@ impl Database {
         let (state, _) =
             self.use_changed.wait_timeout_while(state, guard, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner);
         state.in_use == 0
+    }
+
+    /// The readers that the pool holds idle at a moment when no read holds a reader: waits for that moment at most
+    /// `guard` (the hang guard of a test), and `None` when a read still holds one then. The count is read while the lock
+    /// of the use count is held, so no read takes a reader between the wait and the count (a read counts itself in before
+    /// it takes a reader, and gives the reader back before it counts itself out). An instant count
+    /// (`idle_readers_for_tests`) also sees the readers that background reads hold at that instant.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idle_readers_when_free_for_tests(&self, guard: Duration) -> Option<usize> {
+        let state = self.lock_use();
+        let (state, _) =
+            self.use_changed.wait_timeout_while(state, guard, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.in_use == 0).then(|| lock_or_inner(&self.readers).len())
     }
 
     /// Begins a read with SQL as `user`, for code of the package of `scope` (design section 7 of plan user-sql-read). A
@@ -10216,23 +10242,34 @@ impl Database {
     ///
     /// `stamp` is the number of the live generation whose server code gave `provided`. Installs can arrive out of order
     /// (an install of a follower that read an old pool, queued behind the hold of an operation that installed a newer
-    /// set), so the writer ignores a `stamp` older than the stamp of its set and answers `false`; else `true`.
+    /// set), so the writer ignores a `stamp` older than the stamp of its set and answers [`AuditInstall::Stale`].
+    ///
+    /// An install that reaches the writer after its orderly stop (the stop of the server, which can come at once after a
+    /// swap) answers [`AuditInstall::Stopped`]: no batch reads a set any more, so nothing is lost.
     ///
     /// # Errors
     ///
     /// `audit_registration` for an entry that the checks refuse: the set does not change. `server_busy` when the writer
-    /// has stopped.
-    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>, stamp: u64) -> Result<bool, DbError> {
-        let stopped = || DbError::from(&writer_gone());
+    /// died ([`WriterEnd::Died`]).
+    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>, stamp: u64) -> Result<AuditInstall, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Audit { provided, stamp, span: crate::TraceContext::capture(), reply };
-        self.writer.send(command).map_err(|_| stopped())?;
-        answer.recv().map_err(|_| stopped())?.map_err(|error| DbError {
-            code: error.code(),
-            message: error.to_string(),
-            field: None,
-            reason: None,
-        })
+        let answer = self.writer.send(command).ok().and_then(|()| answer.recv().ok());
+        let Some(answer) = answer else { return self.audit_install_without_writer() };
+        match answer {
+            Ok(true) => Ok(AuditInstall::Installed),
+            Ok(false) => Ok(AuditInstall::Stale),
+            Err(error) => Err(DbError { code: error.code(), message: error.to_string(), field: None, reason: None }),
+        }
+    }
+
+    /// The answer of an install whose command the writer did not answer: its receiver is gone, so its thread is ending,
+    /// and the wait for its end is short. An orderly stop loses nothing; a writer that died refuses with `server_busy`.
+    fn audit_install_without_writer(&self) -> Result<AuditInstall, DbError> {
+        match self.life.wait() {
+            WriterEnd::Closed => Ok(AuditInstall::Stopped),
+            WriterEnd::Died => Err(DbError::from(&writer_gone())),
+        }
     }
 
     /// The schema that the database serves now: the schema of the open, or of the last operation
@@ -10604,6 +10641,41 @@ mod tests {
             }
         });
         assert_eq!(db.readers.lock().unwrap().len(), 5, "the pool keeps `max_idle` readers after the burst");
+    }
+
+    /// CI fix 4 of plan test-e2e: an instant count of the idle readers sees the readers that reads hold at that instant
+    /// (0 while `open` reads run, as background reads of an org after its open can), and
+    /// `idle_readers_when_free_for_tests` waits until the reads gave their readers back, and counts them all.
+    #[test]
+    fn the_idle_count_when_free_waits_for_the_reads_that_hold_readers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// A failure path only: the reads end when the test lets them go.
+        const HANG_GUARD: Duration = Duration::from_secs(60);
+        const OPEN: usize = 3;
+        let dir = ferrobase_testlog::private_tempdir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let readers = Readers { open: OPEN, max_idle: OPEN };
+        let db = Database::open(dir.path(), schema, Options { readers, ..Options::default() }).unwrap();
+        // The reads and the test thread: each read holds its reader from the first wait to the second.
+        let (all_in, let_go) = (std::sync::Barrier::new(OPEN + 1), std::sync::Barrier::new(OPEN + 1));
+        std::thread::scope(|scope| {
+            for _ in 0..OPEN {
+                ferrobase_spawn::spawn_scoped(scope, || {
+                    db.with_reader(|conn| {
+                        all_in.wait();
+                        let_go.wait();
+                        read_seq(conn)
+                    })
+                    .unwrap()
+                });
+            }
+            all_in.wait();
+            assert_eq!(db.idle_readers_for_tests(), 0, "each reader of the pool is in a read");
+            let counted = ferrobase_spawn::spawn_scoped(scope, || db.idle_readers_when_free_for_tests(HANG_GUARD));
+            let_go.wait();
+            assert_eq!(counted.join().unwrap(), Some(OPEN), "the count waits until each read gave its reader back");
+        });
     }
 
     /// Review of Task 21, item 3: a writer thread that panicked makes `shutdown` fail with `WriterPanicked`, so a

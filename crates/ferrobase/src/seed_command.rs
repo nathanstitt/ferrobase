@@ -275,7 +275,13 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         let mut opened = backend::open_backend(&inputs, &args.data, &settings, pool, timer)?;
         // The run is one task of an operator: the schedules of the cron wait for the next `serve`.
         opened.seeded = true;
-        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        let with = backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: &settings.push,
+            convert: &convert,
+            keep_mail: None,
+        };
         backend::finish_backend(opened, &inputs, &auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
@@ -285,7 +291,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         env: plan.env,
         start_ms: plan.start_ms,
         utc_offset_minutes: plan.utc_offset_minutes,
-        limit: SeedLimit::all(plan.limit),
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         counts,
     };
@@ -321,6 +327,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         files: settings.files.clone(),
         mail: settings.mail.clone(),
         push: settings.push.clone(),
+        timer: crate::hook_timer(&settings),
     }));
     let run = SeedRun {
         inputs: &inputs,
@@ -328,7 +335,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         env: plan.env,
         start_ms: plan.start_ms,
         utc_offset_minutes: plan.utc_offset_minutes,
-        limit: SeedLimit::all(plan.limit),
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         // A fresh run with no server: its seed pool has counts of its own.
         counts: ferrobase_js::EngineCounts::new(),

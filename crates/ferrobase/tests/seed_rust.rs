@@ -1,8 +1,8 @@
 //! The seed of a Rust package (plan 4d, Task 11): `fbtest` puts one row and one private-table row at its place of the
 //! order, a re-run sets them back, and a Rust seed never writes a row that a user made and never reaches the private table of
 //! another package. The fixture of the seed tests has `fbtest` installed with no token, so `fbtest` is inactive: a Rust seed
-//! runs for each state of a package. No test sleeps or bounds a time; a process that does not end fails at the hang guard of
-//! `exit_output`.
+//! runs for each state of a package. No test sleeps; a process that does not end fails at the hang guard of
+//! `common::seed::run`. The one time bound is the 300 ms `seed.limitMs` of the timer test, whose seed never ends.
 use crate::common;
 
 use std::path::Path;
@@ -261,24 +261,47 @@ fn line_with<'a>(text: &'a str, part: &str) -> Option<(usize, &'a str)> {
     text.lines().enumerate().find(|(_, line)| line.contains(part))
 }
 
+/// Removes the JS seeds of the fixture (`demo` and `extra`), so that the Rust packages of the app give its only seeds.
+fn without_js_seeds(app: &Path) {
+    for name in ["demo", "extra"] {
+        let dir = app.join("packages").join(name);
+        std::fs::remove_file(dir.join("seed.ts")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.ts")).unwrap();
+        let kept = manifest.replace("    seed: 'seed.ts',\n", "");
+        assert_ne!(kept, manifest, "the manifest of {name} names its seed");
+        std::fs::write(dir.join("manifest.ts"), kept).unwrap();
+    }
+}
+
+/// The timer of `seed.limitMs` ends a Rust seed that never returns: `--seed-limit-ms` reaches the limit of a Rust seed. The
+/// probe is the only seed of the app, so no other seed meets the limit before it.
+#[test]
+fn the_timer_of_seed_limit_ms_ends_a_rust_seed() {
+    let app = app_with(&["fbhangprobe"]);
+    without_js_seeds(app.path());
+    let dir = ferrobase_testlog::private_tempdir();
+    let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--seed-limit-ms", "300"]));
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("the seed of the Rust package fbhangprobe did not end within 300 ms (seed.limitMs)"), "{stderr}");
+}
+
 /// `seed.limitMs` ends a Rust seed whose blocking work goes on: the run stops that work (each later put fails with
 /// `seed_ended`) and waits for it before it records the run `failed`. No row comes after the stop.
 ///
-/// The limit is short, so it holds for the probe alone (`--test-seed-limit-package`): the other seeds of the app have the
-/// default limit. Only the probe, which never ends by itself, can reach the limit, and no other seed depends on the
-/// time that the machine takes (review Important 2 of fix round 1: the seed of `demo` makes a user with a password, a
-/// slow hash, which on a loaded machine used all of a limit of each seed call).
+/// The limit is the test seam `--test-seed-limit-on-signal`: the probe meets it after its first put, and no seed has a
+/// timer of its own (the default limit is longer than the hang guard). A timer of 300 ms raced the other seeds of the run
+/// and the puts of the probe on a loaded host.
 #[test]
 fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     let app = app_with(&["fbtest"]);
     let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     install(app.path(), &["fbtest", "fbstopprobe"]);
-    let flags = ["--in-place", "--seed-limit-ms", "300", "--test-seed-limit-package", "fbstopprobe"];
-    let output = run(&mut seed_command(app.path(), dir.path(), "test", &flags));
+    let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--in-place", "--test-seed-limit-on-signal"]));
     let stderr = stderr_of(&output);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("fbstopprobe") && stderr.contains("seed.limitMs"), "{stderr}");
+    assert!(stderr.contains("the seed of the Rust package fbstopprobe did not end within") && stderr.contains("seed.limitMs"), "{stderr}");
 
     let stopped = line_with(&stderr, "fbstopprobe_stopped:");
     assert!(stopped.is_some_and(|(_, line)| line.contains("seed_ended")), "the work stops at a put that fails with seed_ended: {stderr}");
@@ -289,6 +312,7 @@ fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     );
     let line = stopped.map_or_default(|(_, line)| line);
     let puts: usize = line.split("fbstopprobe_stopped: ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap();
+    assert!(puts >= 1, "the probe meets its limit after its first put: {stderr}");
     let db = db_of(dir.path());
     let rows = dump(&db, "items").iter().filter(|row| row[0].as_str().is_some_and(|id| id.starts_with("stop-"))).count();
     assert_eq!(rows, puts, "no row is written after the stop");

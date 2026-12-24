@@ -18,7 +18,7 @@ use crate::backend::BackendInputs;
 use crate::backup_service::{BackupOps, BackupService};
 use crate::push_service::PushService;
 use crate::rust_runtime::PackageState;
-use crate::seed_run::{LiveHandles, LiveWeak, RunKind, SeedLimit, SeedRun, run_seeds};
+use crate::seed_run::{LiveHandles, LiveWeak, RunKind, SeedRun, run_seeds};
 use crate::server_code_settings::ServerCodeSettings;
 
 /// The title of `push.test` when the caller gives none.
@@ -297,7 +297,7 @@ impl LiveSeed {
             env: plan.env,
             start_ms: plan.start_ms,
             utc_offset_minutes: plan.utc_offset_minutes,
-            limit: SeedLimit::all(plan.limit),
+            limit: crate::seed_run::SeedLimit::timer(plan.limit),
             server_code: self.server_code.clone(),
             counts: self.counts.clone(),
         };

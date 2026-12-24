@@ -310,6 +310,14 @@ impl ServerCode for LiveCode {
     }
 }
 
+/// The code source of the data handles over `live`: at each call, the pool of the current generation and its writer
+/// generation, read one time ([`LiveCode::pinned`]). The handles of the Rust packages and the record route of
+/// `test-server` both take it. It holds `live` weakly, as [`LiveCode`].
+pub(crate) fn pinned_code_of(live: &Arc<Live>) -> ferrobase_packages::package_data::CodeSource {
+    let code = LiveCode(Arc::downgrade(live));
+    crate::rust_runtime::pinned_code(move || code.pinned())
+}
+
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the
 /// current generation, the generation and the idle runtimes of its pool, and the counts of each pool that an operation
 /// retired.

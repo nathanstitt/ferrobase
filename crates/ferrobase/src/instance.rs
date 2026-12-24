@@ -1,7 +1,8 @@
 //! One app as a value (plan 9-1, Task 1): [`Instance::open`] is the start of one app (its database, hub, pool,
 //! services and router), and [`Instance::close`] is its stop in order. `serve` is an instance with a port
 //! ([`Embedding::Standalone`]). A shard holds many instances that bind no socket ([`Embedding::Supervised`]): it gives
-//! each request to the router of its instance.
+//! each request to the router of its instance. `test-server` binds its port itself and opens each instance under it
+//! ([`Embedding::Bound`]).
 
 use std::{future::Future, path::Path, sync::Arc};
 
@@ -23,6 +24,14 @@ pub enum Embedding {
     /// listeners of `listeners.bind`, the reload on SIGHUP, the setup token on stderr.
     Standalone {
         /// The port on 127.0.0.1.
+        port: u16,
+    },
+    /// `test-server` (plan test-e2e, ruling 1a): `Standalone` in all but the HTTP listener. The caller has bound
+    /// 127.0.0.1 and this port, and serves it with [`Instance::router`]: the open binds no HTTP socket and gives no
+    /// listeners to serve, so a new instance can open under the same listener. TLS is refused: its listeners would have
+    /// no server.
+    Bound {
+        /// The port on 127.0.0.1 that the caller has bound.
         port: u16,
     },
     /// One org of a shard: no TCP socket, no TLS service, no SIGHUP, no ready line and no setup token. The control socket
@@ -232,17 +241,25 @@ impl Instance {
                 let span = org_log.span.clone();
                 Instance::open_in(spec, Some(org_log)).instrument(span).await
             }
-            Embedding::Standalone { .. } => Instance::open_in(spec, None).await,
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => Instance::open_in(spec, None).await,
         }
     }
 
     /// The open of `spec`; `org_log` is the log of a supervised instance, whose span the caller has entered.
     async fn open_in(spec: InstanceSpec<'_>, org_log: Option<ferrobase_log::OrgDispatch>) -> anyhow::Result<Opened> {
         let InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding } = spec;
-        let port = match &embedding {
-            Embedding::Standalone { port } => Some(*port),
-            Embedding::Supervised { .. } => None,
+        let listen = match &embedding {
+            Embedding::Standalone { port } => crate::Listen::Bind(*port),
+            Embedding::Bound { port } => {
+                if settings.tls.on() {
+                    let message = "a bound instance serves plain HTTP on the listener of its caller, and starts no TLS service";
+                    return Err(StartRefusal::new("invalid_config", message).into());
+                }
+                crate::Listen::Bound(*port)
+            }
+            Embedding::Supervised { .. } => crate::Listen::None,
         };
+        let port = listen.port();
         if port.is_none() && settings.harness.is_some() {
             return Err(StartRefusal::new("invalid_config", "the test server listens on a port; a supervised instance has none").into());
         }
@@ -261,7 +278,7 @@ impl Instance {
         }
         // An org of a shard reads its own layers, before the lock and before the database opens (plan 9-1, ruling 7).
         let (settings, held) = match &embedding {
-            Embedding::Standalone { .. } => (settings, None),
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => (settings, None),
             Embedding::Supervised { layers, .. } => {
                 let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
                 let mut settings = org.settings;
@@ -282,7 +299,7 @@ impl Instance {
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
         let (supervisor, shard_convert) = match &embedding {
-            Embedding::Standalone { .. } => (None, None),
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
         };
         // The audit trim waits on the timer of auth, as the trim of auth does; it reads the time of the database.
@@ -305,7 +322,7 @@ impl Instance {
             reloader,
             ota,
             updates,
-            seed_start,
+            seed,
             auth,
             files,
             mailer,
@@ -319,19 +336,32 @@ impl Instance {
             listeners,
             js_listeners,
             calls,
-        } = crate::start(app_dir, data, port, source_maps, prebuilt, settings, parts).await?;
-        let listener_port = listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port());
-        // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
-        // address of the listener, so that a client of the test server can fetch them.
+        } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
+        let listener_port = match &embedding {
+            Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
+                listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port())
+            }
+            Embedding::Bound { port } => Some(*port),
+        };
+        // `ferrobase test-server` listens on a free port: the URLs of its files name the address of the listener (which is
+        // also its public URL, plan test-e2e ruling 6a), so that a client of the test server can fetch them.
         if let (Some(_), Some(port)) = (&harness, listener_port) {
             files.bind_origin(format!("http://127.0.0.1:{port}"));
         }
         opened(&auth);
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through
         // the logger, so it is not in Sentry or in the log database. A supervised instance has none (`Auth::supervise`).
-        if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
-            eprintln!("{line}");
-        }
+        // `ferrobase test-server` takes the bare token in place of the line, for its ready line on stdout and its reset
+        // answer (plan test-e2e, ruling 5): the token of a database that it made and removes.
+        let setup_token = match &harness {
+            Some(_) => auth.take_setup_token(),
+            None => {
+                if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
+                    eprintln!("{line}");
+                }
+                None
+            }
+        };
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
         // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
         let plain_http = http::serve_plain_http(&auth);
@@ -341,7 +371,7 @@ impl Instance {
         match (&url, &embedding) {
             (Some(url), _) => tracing::info!(%url, "listening"),
             (None, Embedding::Supervised { org, .. }) => tracing::info!(%org, "the instance is open; it listens on no port"),
-            (None, Embedding::Standalone { .. }) => {}
+            (None, Embedding::Standalone { .. } | Embedding::Bound { .. }) => {}
         }
         // Each line of the start is in the log database when the ready line comes.
         if let Some(log) = &log {
@@ -364,9 +394,11 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
-        if let Some((start_ms, utc_offset_minutes)) = seed_start {
-            let day = ferrobase_data::seed::day_text(start_ms);
-            ready["seed"] = serde_json::json!({"day": day, "startMs": start_ms, "utcOffsetMinutes": utc_offset_minutes});
+        if let Some(seed) = &seed {
+            ready["seed"] = seed.to_json();
+        }
+        if let Some(token) = setup_token {
+            ready["setupToken"] = serde_json::json!(token);
         }
         // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
         // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly
@@ -414,8 +446,14 @@ impl Instance {
                 cron: cron.as_ref().map(Arc::downgrade),
                 clock: harness.clock,
                 auth: mail.clone(),
+                mail: Arc::downgrade(&mailer),
+                push: Arc::downgrade(&push),
+                hub: Arc::downgrade(&hub),
+                database: Arc::downgrade(&database),
+                // As the data handles of the packages: the pool and its writer generation, read one time for each write.
+                code: crate::live::pinned_code_of(&live),
             };
-            test_server::control_router(Arc::new(running), port)
+            test_server::control_router(Arc::new(running), port, harness.control)
         });
         // The routes of the Rust packages: those of the live generation, which an operation replaces (a package that it
         // installs is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
@@ -681,13 +719,22 @@ impl Instance {
         self.database.hold_next_write_for_tests(kind)
     }
 
-    /// The settings of the pool of the live generation, the sizes of the pool of database readers, and the readers that
-    /// it holds idle now: a test reads the sizes that an open gave (plan 9-1, Task 3).
+    /// The settings of the pool of the live generation and the sizes of the pool of database readers: a test reads the
+    /// sizes that an open gave (plan 9-1, Task 3).
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn sizes_for_tests(&self) -> (ferrobase_js::PoolSettings, ferrobase_data::Readers, usize) {
+    pub fn sizes_for_tests(&self) -> (ferrobase_js::PoolSettings, ferrobase_data::Readers) {
         let pool = self.live.current().pool.settings().clone();
-        (pool, self.database.readers(), self.database.idle_readers_for_tests())
+        (pool, self.database.readers())
+    }
+
+    /// The readers that the pool of database readers holds idle at a moment when no read holds one, waited for at most
+    /// `guard` (`Database::idle_readers_when_free_for_tests`). The reads of an org after its open (jobs, hooks) hold
+    /// readers at times, so an instant count can be any number from 0 up.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn idle_readers_when_free_for_tests(&self, guard: std::time::Duration) -> Option<usize> {
+        self.database.idle_readers_when_free_for_tests(guard)
     }
 
     /// The job runner of the app, for the waits of a test (`Jobs::read_only_waits_for_tests`).

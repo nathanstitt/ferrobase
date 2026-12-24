@@ -327,6 +327,8 @@ describe('write order under rate_limited refusals', () => {
             const random = generator(seed)
             const { connection, socket } = openReady({ ...LIMITS, ratePerSecond: 1 + Math.floor(random() * 20), rateBurst: 3 + Math.floor(random() * 6) })
             const made: Promise<string>[] = []
+            // The writes that settled (an `outcome` never rejects): the end below runs until each one did.
+            let settled = 0
             // The fake server: it answers the frames in arrival order, applies a key once, and keeps the order.
             const applied: string[] = []
             const stored = new Map<string, number>()
@@ -354,7 +356,11 @@ describe('write order under rate_limited refusals', () => {
             for (let step = 0; step < 40; step += 1) {
                 const choice = random()
                 if (choice < 0.3 && made.length < 12) {
-                    made.push(outcome(connection.write(setTitle(`t${made.length}`))))
+                    const result = outcome(connection.write(setTitle(`t${made.length}`)))
+                    void result.then(() => {
+                        settled += 1
+                    })
+                    made.push(result)
                 } else if (choice < 0.55) {
                     serve(true)
                 } else if (choice < 0.8) {
@@ -363,10 +369,13 @@ describe('write order under rate_limited refusals', () => {
                     vi.advanceTimersByTime(Math.floor(random() * 1500))
                 }
             }
-            // The end: the server accepts everything, and time passes until every write settled.
-            for (let round = 0; round < 200 && answered < writeFrames(socket).length + 1; round += 1) {
+            // The end: the server accepts everything, and time passes until every write settled and the server answered every
+            // write frame that the client sent. A write can settle (reject) while a frame of it is still on the wire: that
+            // frame must reach the server too, else a rejected write that the server applies would pass. The async advance
+            // runs the callbacks of the settled writes, so that the loop ends after a few rounds, not all 200.
+            for (let round = 0; round < 200 && (settled < made.length || answered < writeFrames(socket).length); round += 1) {
                 serve(false)
-                vi.advanceTimersByTime(1500)
+                await vi.advanceTimersByTimeAsync(1500)
             }
             vi.advanceTimersByTime(120_000)
             const results = await Promise.all(made)
