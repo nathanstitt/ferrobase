@@ -340,12 +340,6 @@ impl Jobs {
         Inner::idle(self.inner.clone())
     }
 
-    /// The kind of the rows that the runner claims.
-    #[must_use]
-    pub fn kind(&self) -> RunnerKind {
-        self.inner.settings.kind
-    }
-
     /// The rows of an after runner that ended `failed`, and the failed attempts of its rows (the last one of a `failed`
     /// row too), since the start of the runner (ruling 18 of g88). Both are 0 for a job runner.
     #[must_use]
