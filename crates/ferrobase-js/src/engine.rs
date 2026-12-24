@@ -891,7 +891,8 @@ enum Flow {
 pub(crate) enum Next {
     /// One waiting call left the queue: it started, or it ended at its start (its deadline was past).
     Started,
-    /// No waiting call can start now: none waits, or the one that goes next has no room.
+    /// No waiting call can start now: none waits, the one that goes next has no room, or a hold of the writer holds the
+    /// starts back (G107).
     Idle,
     /// The thread must end.
     Stop,
@@ -1447,10 +1448,17 @@ impl Engine {
         // A call past its end before its turn runs no JS. On a shared thread that is its deadline (an answer that waited
         // in the mailbox): the interrupt handler would let a short turn run to its end, as QuickJS polls it only now and
         // then. On a write runtime it is the CPU budget or the deadline (`past_end`).
-        let early = if counted { past_end(rest, deadline, turn_wall) } else { (deadline <= timer.now()).then_some(TimeoutOf::Call) };
+        let early = if counted {
+            past_end(rest, deadline, turn_wall)
+        } else if deadline <= timer.now() {
+            Some(TimeoutOf::Call)
+        } else {
+            None
+        };
         if let Some(of) = early {
-            // The JS value of the action (the resolve function of an answer) goes before the end: a value that is left
-            // at the release of the runtime keeps the runtime aside for good, with its places.
+            // The JS value of the action (the resolve function of an answer) goes before the end. A JS value that Rust
+            // still holds at the drop of a runtime aborts the process (the abort case of the drop order), so the release
+            // of the runtime does not drop such a runtime: it keeps it aside for good, with its places.
             drop(action);
             return self.finish(id, CallEnd::Timeout(of)).await;
         }

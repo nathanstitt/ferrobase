@@ -61,9 +61,9 @@ pub struct BuiltBundle {
 }
 
 /// What a burst did. `ok_runs` is the KV counter `n` after the settle: each `after` run that ended well added 1 to it in
-/// its own `db.transaction`, so a run that never started or never ended is not in it. `probes` counts the statuses of the route probes; `probe_ms` is the median and the largest time
-/// of one probe; `settle_ms` is the time from the first write to the settle of the pool; `cpu_s` is the user and
-/// system time of the process in the burst.
+/// its own `db.transaction`, so a run that never started or never ended is not in it. `probes` counts the statuses of
+/// the route probes; `probe_ms` is the median and the largest time of one probe; `settle_ms` is the time from the first
+/// write to the settle of the pool; `cpu_s` is the user and system time of the process in the burst.
 #[derive(Debug)]
 pub struct BurstOutcome {
     pub ok_runs: i64,
@@ -179,8 +179,9 @@ fn cpu_seconds() -> f64 {
     span(usage.user_time()).saturating_add(span(usage.system_time())).as_secs_f64()
 }
 
-/// One probe of `GET /ping`: its status and its time.
-async fn probe(pool: &Arc<Pool>, limits: RouteLimits) -> (u16, Duration) {
+/// The probe `index` of `GET /ping`: its status and its time. Each probe has its own request id, as each call of `POST
+/// /tx` has.
+async fn probe(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> (u16, Duration) {
     let matched = match pool.find_route("burst", "GET", "/ping") {
         RouteLookup::Found(found) => found,
         other => panic!("GET /ping of burst finds no route: {other:?}"),
@@ -193,7 +194,7 @@ async fn probe(pool: &Arc<Pool>, limits: RouteLimits) -> (u16, Duration) {
         caller: None,
         client: None,
         body: None,
-        request_id: "burst-probe".to_string(),
+        request_id: format!("burst-probe-{index}"),
     };
     let began = Instant::now();
     let status = match pool.route(request, limits).await {
@@ -276,7 +277,8 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
     let probes = ferrobase_log::spawn_on(runtime.handle(), async move {
         let mut taken = Vec::new();
         while !probe_done.load(Ordering::SeqCst) || taken.len() < MIN_PROBES {
-            taken.push(probe(&probe_pool, limits).await);
+            let index = taken.len();
+            taken.push(probe(&probe_pool, limits, index).await);
         }
         taken
     });
