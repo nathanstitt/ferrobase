@@ -158,22 +158,45 @@ declare module 'ferrobase:server' {
         readonly _version: number
         readonly expand?: Record<string, unknown>
     }
+    /**
+     * A record of a read whose list is an array of names, not a tuple: the list can hold only some of the names of its
+     * type, so each named field is optional. `id` and `_version` are always there.
+     */
+    type LoosePicked<A extends Address, F extends string> = Pick<InferRow<Handle<A>>, Extract<'id', keyof InferRow<Handle<A>>>> &
+        Partial<Pick<InferRow<Handle<A>>, Extract<F, keyof InferRow<Handle<A>>>>> & {
+            readonly _version: number
+            readonly expand?: Record<string, unknown>
+        }
     /** An expand path: the full related records, or `{ path, fields }` for only those fields of the related records. */
     export type ExpandPath = string | { readonly path: string; readonly fields: readonly string[] }
     type FindQuery<A extends Address> = {
         readonly where?: Where<A>
         readonly orderBy?: OrderBy<A>
         readonly limit?: number
-        /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
-        readonly expand?: readonly ExpandPath[]
-        /** The largest size of the answer, in bytes. Not with `expand`: that is a `TypeError`. */
-        readonly maxBytes?: number
-    }
+    } & (
+        | {
+              /**
+               * 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. An
+               * item is a path (the full related records) or `{ path, fields }` (only those fields of the related records).
+               */
+              readonly expand?: readonly ExpandPath[]
+              readonly maxBytes?: undefined
+          }
+        | {
+              readonly expand?: undefined
+              /** The largest size of the answer, in bytes. Not with `expand` (at run time a `TypeError`). */
+              readonly maxBytes?: number
+          }
+    )
 
     // One signature, not two overloads: a wrong `where` keeps its own error (TS2322), not "No overload matches this call".
     type FieldList<A extends Address> = readonly ReadField<A>[] | undefined
-    /** The record of a read: `Rec<A>` with no `fields`, else `Picked<A, ...>`. */
-    type ReadRecord<A extends Address, F> = F extends readonly string[] ? Picked<A, F[number]> : Rec<A>
+    /** The record of a read: `Rec<A>` with no `fields`; with a tuple `Picked<A, ...>`; with an array `LoosePicked<A, ...>`. */
+    type ReadRecord<A extends Address, F> = F extends readonly string[]
+        ? number extends F['length']
+            ? LoosePicked<A, F[number]>
+            : Picked<A, F[number]>
+        : Rec<A>
 
     export interface ReadDb {
         /** With `fields`, the record has only `id`, `_version` and the named fields. */

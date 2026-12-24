@@ -120,6 +120,12 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     const linked = await db.find('notes/notes', { fields: ['title'], expand: ['owner', { path: 'author', fields: ['name'] }] })
     const linkedExpand: Record<string, unknown> | undefined = linked[0]?.expand
     const small: Rec<'notes/notes'>[] = await db.find('notes/notes', { maxBytes: 1_000_000 })
+    // A list typed as an array of names (not a tuple): each named field is optional, `id` and `_version` are not.
+    const narrow: ('title' | 'count')[] = ['title']
+    const loose = await db.find('notes/notes', { fields: narrow })
+    const looseCount: number | undefined = loose[0]!.count
+    const looseId: string = loose[0]!.id
+    const looseVersion: number = loose[0]!._version
 
     // 6.4
     const number: number = await db.transaction(async (tx) => {
