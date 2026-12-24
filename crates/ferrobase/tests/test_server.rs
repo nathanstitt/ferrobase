@@ -684,8 +684,8 @@ fn the_mail_route_is_not_on_serve() {
 
 /// `/_test/mail` gives the captured mails of the test server in the form of the capture file: the bcc only under
 /// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the SHA-256 of each attachment. It gives
-/// the last 100, the oldest first. Each send takes one slot and `mail.sendsPerMinute` is 60, so the test moves the clock by
-/// a minute after each 20 sends (the mail service counts on the shifted clock).
+/// the last 100, the oldest first. Each send takes one slot and `mail.sendsPerMinute` is 60: the 101 sends are more than one
+/// window holds, so the test moves the clock by a minute after each 20 sends (the mail service counts on the shifted clock).
 #[test]
 fn the_mail_route_gives_the_captured_mails() {
     use sha2::Digest as _;

@@ -673,6 +673,55 @@ async fn auto_submitted_and_header_reach_the_request() {
     assert_eq!(header, Some(MailHeader { name: "X-TinyCld-Loop".to_string(), value: "h.example".to_string() }));
 }
 
+/// Rulings R7 and C18: the JS half and the Rust read agree on the name and the value of the app header. Each text of a
+/// table goes through `mail.send`; it is sent exactly when the Rust rule accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_header_rules_of_the_js_half_match_the_read() {
+    use ferrobase_js::mail::{BUILT_HEADERS, header_name_is_valid, header_value_is_valid};
+    let mut names: Vec<String> = (0_u8..=0x7f).map(|byte| format!("X-{}", char::from(byte))).collect();
+    names.extend(["X-Ferrobase", "X-Ferrobase-", "X-é", "X-TinyCld-Loop"].map(str::to_owned));
+    names.push(format!("X-{}", "a".repeat(62)));
+    names.push(format!("X-{}", "a".repeat(63)));
+    // Each built name in mixed case: the even characters in upper case, the odd ones in lower case.
+    let mixed = |name: &str| -> String {
+        name.chars().enumerate().map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect()
+    };
+    names.extend(BUILT_HEADERS.iter().map(|name| mixed(name)));
+    let mut values: Vec<String> =
+        (0_u32..=0x1f).chain([0x7f, 0x85, 0x2028, 0x200b, 0xfeff]).map(|code| format!("a{}b", char::from_u32(code).unwrap())).collect();
+    values.extend(["v".repeat(256), "v".repeat(257), "é".repeat(128), format!("{}a", "é".repeat(128)), "é".to_owned(), String::new()]);
+    let server = server(
+        r"
+        jobs.define('names', async ({ payload }) => {
+            const out = []
+            for (const name of payload) {
+                try { await mail.send({ to: 'a@b.example', subject: 's', text: 't', header: { name, value: 'v' } }); out.push(true) }
+                catch (error) { out.push(`${error.name}:${error.code}`) }
+            }
+            return out
+        })
+        jobs.define('values', async ({ payload }) => {
+            const out = []
+            for (const value of payload) {
+                try { await mail.send({ to: 'a@b.example', subject: 's', text: 't', header: { name: 'X-A', value } }); out.push(true) }
+                catch (error) { out.push(`${error.name}:${error.code}`) }
+            }
+            return out
+        })
+        ",
+    );
+    let expected = |valid: bool| if valid { json!(true) } else { json!("FerrobaseError:invalid_request") };
+    let sent_names = server.json("names", &json!(names).to_string()).await;
+    let want: Vec<Value> = names.iter().map(|name| expected(header_name_is_valid(name))).collect();
+    assert_eq!(sent_names, json!(want), "{names:?}");
+    let sent_values = server.json("values", &json!(values).to_string()).await;
+    let want: Vec<Value> = values.iter().map(|value| expected(header_value_is_valid(value))).collect();
+    assert_eq!(sent_values, json!(want), "{values:?}");
+    // The twins: each table has texts of both kinds.
+    assert!(names.iter().any(|name| header_name_is_valid(name)) && names.iter().any(|name| !header_name_is_valid(name)));
+    assert!(values.iter().any(|value| header_value_is_valid(value)) && values.iter().any(|value| !header_value_is_valid(value)));
+}
+
 /// Finding 7e (R3): one attachment of 10 MiB, given as a view, fits a job call of the default memory (16 MiB): the JS
 /// makes no second copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
