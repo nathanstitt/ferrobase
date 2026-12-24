@@ -1257,7 +1257,7 @@ The result has `path`, `size` and, when the server gives a valid `Content-Type`,
 
 The bytes go to a part file `.<fileName>.<random 128-bit hex>.ferrobase-part` in the same directory. When the body is complete, a rename gives the file its name. A cancel or an error deletes the part file. A download holds a lock on its part file. The next start in that directory deletes each part file that no download holds. So a stopped app leaves no file that looks complete.
 
-On Android and iOS, `onProgress` comes at most once for each 256 KiB or for each whole percent (when the total is known), and once at the end. On the web, it comes once for each chunk of the body.
+On Android and iOS, `onProgress` comes at most once for each 256 KiB, or for each whole percent when the total is known. It also comes once at the end. On the web, it comes once for each chunk of the body.
 
 Before the first byte, the native code compares `Content-Length` with `maxBytes` (`TooLarge`) and with the free disk space (`NoSpace`). While it writes, it compares the count of bytes with `maxBytes` (`TooLarge`).
 
@@ -1281,7 +1281,7 @@ if (result.saved) {
 A cancel gives `{ saved: false }`. One dialog at a time: a second call while a dialog is open gives `Busy`.
 
 - Android: the system "create document" dialog (`ACTION_CREATE_DOCUMENT`). `uri` is the URI of the new document. A copy error deletes the new document.
-- iOS: the document picker for export. The module first copies the file to a private temporary directory (mode 0700) with the suggested name, because the picker shows the name of the file that it gets. `uri` is the URL of the saved file.
+- iOS: the document picker for export. The picker shows the name of the file that it gets. So the module first copies the file to a private temporary directory (mode 0700), with the suggested name. `uri` is the URL of the saved file.
 - Web: see "On the web".
 
 ### Error codes of files
@@ -1294,13 +1294,13 @@ Each error is a `FilesError` with a `code`. `HttpStatus` also has `status`.
 | `InvalidPath` | The `path` of `saveFile` is not a regular file below the cache or the documents directory (on the web: not `opfs:cache/<name>` or `opfs:documents/<name>`), or it is a part file. |
 | `InvalidRequest` | A bad URL, header or `maxBytes`, a bad `dir` (on the web), or a bad `suggestedName` or `mimeType`. |
 | `Exists` | The file exists and `overwrite` is false. A directory with that name also gives `Exists`. |
-| `Busy` | A save dialog is open. |
+| `Busy` | A save dialog is open. (The native download module also gives `Busy` for a download id that is in use. The client gives each download its own id, so it never causes this.) |
 | `TooLarge` | The body is more than `maxBytes`. |
-| `NoSpace` | The body is larger than the free disk space (on the web: the free quota). |
+| `NoSpace` | Before the first byte: `Content-Length` is larger than the free disk space (on the web: the free quota). Also when the disk (or the quota) becomes full while the file is written. |
 | `HttpStatus` | The answer is not 2xx. `status` has the code. The body is not kept. |
 | `TooManyRedirects` | More than 10 redirects. |
 | `InsecureRedirect` | A redirect from https to http, or to a URL that is not http or https. |
-| `Network` | The connection failed, a timeout, a redirect with no valid `Location`, an unsupported `Content-Encoding`, or (on the web) a redirect of a call with caller headers. |
+| `Network` | The connection failed, or a timeout. A redirect with no valid `Location`. An unsupported `Content-Encoding`. On the web, a redirect of a call with caller headers. |
 | `Io` | A local read or write failed. A native error text with no known code also gives `Io`, with the full text. |
 | `Aborted` | The `signal` aborted, or (on iOS) the module was released during the download. |
 | `Unsupported` | The platform cannot do it. Examples: a browser with no OPFS or no `createWritable`; a browser that refuses OPFS (a private window) or the picker (no user activation); on Android, no activity, no app that saves a document, or the activity stopped while the dialog was open. |
@@ -1315,7 +1315,7 @@ The platform does not follow redirects. The native code follows 301, 302, 303, 3
 - A redirect from https to http gives `InsecureRedirect`.
 - A same-origin redirect keeps the headers of the caller on Android and iOS.
 - On the web, the page cannot see a redirect, and a browser sends caller headers other than `Authorization` again to the new origin. So a call with caller headers follows no redirect: each redirect, also a same-origin redirect, gives `Network`. A call with no header follows redirects with the rules of the browser. To download through a redirect on the web, give a signed URL and no header.
-- A redirect to a `file:` URL fails on each platform, with a different code. Android gives `InsecureRedirect` (the redirect rule refuses each scheme that is not http or https). iOS gives `Network`: URLSession refuses the redirect itself before our rule sees it. On the web, `fetch` fails, which gives `Network`.
+- A redirect to a `file:` URL fails on each platform, but the codes are different. Android gives `InsecureRedirect`: the redirect rule refuses each scheme that is not http or https. iOS and the web give `Network`. On iOS, URLSession refuses the redirect before our rule sees it. On the web, `fetch` fails.
 
 ### Cookies and auth (S2)
 
@@ -1327,7 +1327,7 @@ On the web, a cross-origin request with a header that is not CORS-safelisted nee
 
 ### Where the files go (S3)
 
-The native code writes only below the cache and the documents directory of the app, plus the URI that the user selects in the save dialog. Android uses `cacheDir` and `filesDir`. iOS uses the caches and the documents directory. JS gives a file name and a directory kind, never a path. `saveFile` resolves its `path` (with symbolic links) and accepts only a regular file strictly below one of the two directories.
+The native code writes only below the cache and the documents directory of the app. It also writes to the URI that the user selects in the save dialog. Android uses `cacheDir` and `filesDir`. iOS uses the caches and the documents directory. JS gives a file name and a directory kind, never a path. `saveFile` resolves its `path`, with the symbolic links. It accepts only a regular file strictly below one of the two directories.
 
 ### Content coding
 
@@ -1356,7 +1356,7 @@ When the activity stops while the save dialog is open, `saveFile` rejects with `
 ### On the web
 
 - `downloadToFile` streams the body of `fetch` into OPFS, in the directory `cache` or `documents`. It needs `FileSystemFileHandle.prototype.createWritable`. A browser without it gives `Unsupported`. There is no copy into memory, because a large file in memory is the failure that this module removes.
-- `saveFile` with `showSaveFilePicker` (Chromium) streams the file to the place that the user selects. A cancel gives `{ saved: false }`, and `uri` is the name of the new file. When the copy fails, the selected file stays as the picker left it.
+- `saveFile` with `showSaveFilePicker` (Chromium) streams the file to the place that the user selects. A save gives `{ saved: true, uri }`, and `uri` is the name of the new file. A cancel gives `{ saved: false }`, with no `uri`. When the copy fails, the selected file stays as the picker left it.
 - Without `showSaveFilePicker` (Firefox, Safari), `saveFile` clicks an `<a download>` of the OPFS file. The file stays on disk; it is not read into memory. The browser saves the file in its downloads. The page cannot see a cancel, so the result is always `{ saved: true }`, and `uri` is the suggested name.
 - With Web Locks, a part file of a stopped page is deleted by the next start. Without Web Locks, no part file is deleted, because a part file of a download in another tab looks the same.
 
