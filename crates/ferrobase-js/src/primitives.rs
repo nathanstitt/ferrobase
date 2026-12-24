@@ -1515,27 +1515,29 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
                 }
                 reply_text(&reply)
             }
-            // The stored result of a callback is the text of the app's value: in ASCII only, as a write reply.
-            Answer::Replayed(result) => ascii_json(&json!({ "replayed": result }))
-                .unwrap_or_else(|cause| error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}")))),
+            Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
             Answer::Text(text) => text,
             // A write reply says `diverged` itself, in its one serialization.
             Answer::Written(written) => return written_text(&written, diverged(), outside.memory_bytes),
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
-    if !diverged() {
-        return text;
-    }
-    // Each other answer gets the key here; it is written again in ASCII only, so that no answer of a diverged run
-    // brings back raw UTF-8 (ruling R43).
-    match serde_json::from_str::<Map<String, Value>>(&text) {
-        Ok(mut answer) => {
-            answer.insert("diverged".to_string(), Value::Bool(true));
-            ascii_json(&answer).unwrap_or(text)
-        }
-        Err(_) => text,
-    }
+    if diverged() { diverged_text(text) } else { text }
+}
+
+/// `text`, an answer of a diverged job run that is not a write reply, with `"diverged":true`. It keeps the default
+/// form: only a write reply is read by `parseWritten` and measured by the guard, so only it is ASCII (ruling R44).
+/// A text that is not a JSON object fails closed: an answer with no `diverged` would keep the ids of the run fixed.
+fn diverged_text(text: String) -> String {
+    let marked = serde_json::from_str::<Map<String, Value>>(&text).and_then(|mut answer| {
+        answer.insert("diverged".to_string(), Value::Bool(true));
+        serde_json::to_string(&answer)
+    });
+    marked.unwrap_or_else(|cause| {
+        let mut answer = error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}")));
+        answer["diverged"] = Value::Bool(true);
+        answer.to_string()
+    })
 }
 
 /// The answer to the request `{"op":"test.memory"}` of the tests (feature `test-support`): the memory limit of the
@@ -2298,8 +2300,8 @@ fn written_text(written: &Written, diverged: bool, memory_bytes: usize) -> Strin
     }
 }
 
-/// The JSON text of `value` in ASCII only (`AsciiOnly`): the form of each answer text of `serve_outside` that can hold
-/// the text of a row (ruling R43).
+/// The JSON text of `value` in ASCII only (`AsciiOnly`): the form of a write reply (`written_text`). Other answers
+/// keep the default form (ruling R44).
 ///
 /// # Errors
 ///
@@ -2449,6 +2451,18 @@ mod tests {
             (&guarded["error"]["code"], &guarded["error"]["seq"], &guarded["diverged"]),
             (&json!(WRITTEN_NOT_SENT), &json!(7), &json!(true))
         );
+    }
+
+    /// Ruling R44: an answer of a diverged run that is not a write keeps the default form (raw UTF-8) and gets
+    /// `diverged`. A text that is not a JSON object fails closed: an error answer that still says `diverged`.
+    #[test]
+    fn a_diverged_answer_keeps_its_form_and_fails_closed() {
+        let marked = diverged_text(r#"{"records":[{"title":"é"}]}"#.to_string());
+        assert!(marked.contains('é'), "{marked}");
+        let parsed: Value = serde_json::from_str(&marked).unwrap();
+        assert_eq!(parsed, json!({ "records": [{ "title": "é" }], "diverged": true }));
+        let failed: Value = serde_json::from_str(&diverged_text("not json".to_string())).unwrap();
+        assert_eq!((&failed["error"]["code"], &failed["diverged"]), (&json!("server_error"), &json!(true)));
     }
 
     /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
