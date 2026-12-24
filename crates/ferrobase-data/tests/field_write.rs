@@ -465,3 +465,53 @@ fn a_json_value_written_back_with_other_number_text_is_unchanged() {
     let fewer: serde_json::Value = serde_json::from_str(r#"{"a": 1.5}"#).unwrap();
     assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(fewer))])]).unwrap_err(), denied("meta"));
 }
+
+/// The stored text of `meta` of the row `id`, as SQLite holds it.
+fn raw_meta(db: &Database, id: &str) -> String {
+    let id = test_id(id);
+    db.with_writer(move |conn| conn.query_row("SELECT meta FROM demo_pay WHERE id = ?1", [id], |r| r.get(0))).unwrap().unwrap()
+}
+
+/// Raw SQL writes `text` as the stored `meta` of the row `id`, with no check of the write path.
+fn write_raw_meta(db: &Database, id: &str, text: &str) {
+    let values = [text.to_string(), test_id(id)];
+    db.with_writer(move |conn| conn.execute("UPDATE demo_pay SET meta = ?1 WHERE id = ?2", values)).unwrap().unwrap();
+}
+
+/// G118 (ruling R1): a stored json value is not checked again, so an update of another field passes on a row whose json a
+/// raw write left deeper than `MAX_JSON_DEPTH`, and the stored text stays as it was.
+#[test]
+fn an_update_of_another_field_keeps_a_deep_stored_json() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    sample(&db);
+    let deep = format!("{}{}", "[".repeat(70), "]".repeat(70));
+    write_raw_meta(&db, "p1", &deep);
+    db.write(&alice(), vec![update(&test_id("p1"), &[("title", text("b"))])]).unwrap();
+    assert_eq!(stored(&db, &test_id("p1")).unwrap()["title"], text("b"));
+    assert_eq!(raw_meta(&db, "p1"), deep);
+}
+
+/// G118: an update that sends `meta` equal by value to the stored text passes the write rule, as before the text was kept:
+/// key spacing does not count, and numbers compare by value (`1.50` and `1.5`), not by their text.
+#[test]
+fn an_update_that_sets_the_same_json_is_unchanged_for_a_write_rule() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    sample(&db);
+    let spaced = r#"{ "a" : 1 , "b" : [1, 2] }"#;
+    write_raw_meta(&db, "p1", spaced);
+    let same = update(&test_id("p1"), &[("title", text("b")), ("meta", Value::Json(json!({"a": 1, "b": [1, 2]})))]);
+    db.write(&alice(), vec![same]).unwrap();
+    // Equal values: the column is not assigned, so the stored text keeps its spaces.
+    assert_eq!(raw_meta(&db, "p1"), spaced);
+
+    write_raw_meta(&db, "p1", r#"{"n":1.50}"#);
+    let sent: serde_json::Value = serde_json::from_str(r#"{"n":1.5}"#).unwrap();
+    db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(sent))])]).unwrap();
+    // The number texts differ, so the column is assigned, as before.
+    assert_eq!(raw_meta(&db, "p1"), r#"{"n":1.5}"#);
+
+    let changed = update(&test_id("p1"), &[("meta", Value::Json(json!({"n": 2})))]);
+    assert_eq!(db.write(&alice(), vec![changed]).unwrap_err(), denied("meta"));
+}

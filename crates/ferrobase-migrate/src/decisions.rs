@@ -135,6 +135,8 @@ pub(crate) fn value_text(value: &Value) -> String {
         Value::Real(real) => serde_json::Number::from_f64(*real).map_or_else(|| real.to_string(), |n| n.to_string()),
         Value::Text(text) => serde_json::Value::String(text.clone()).to_string(),
         Value::Json(json) => json.to_string(),
+        // A backfill value comes from a flag, never from a stored row; the text is the JSON as is.
+        Value::StoredJson(json) => json.text().to_string(),
     }
 }
 

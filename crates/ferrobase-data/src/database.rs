@@ -1552,11 +1552,26 @@ pub(crate) fn update_changes<'a>(spec: &Collection, set: &'a Row, old: &Row, use
 
 /// Whether two normalized values are the same for a field write rule: `Value` equality (an integer sent
 /// for a real field is normalized to the same real), except that two `json` values compare by value
-/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged.
+/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged. A stored json value is
+/// parsed for the compare; `Value`'s `==` would compare its numbers by their text. A text that does not parse is the same
+/// as nothing.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Json(a), Value::Json(b)) => same_json(a, b),
+        (Value::StoredJson(a), Value::StoredJson(b)) if a.text() == b.text() => true,
+        (Value::StoredJson(_) | Value::Json(_), Value::StoredJson(_) | Value::Json(_)) => {
+            json_of(a).zip(json_of(b)).is_some_and(|(a, b)| same_json(&a, &b))
+        }
         _ => a == b,
+    }
+}
+
+/// The JSON value of a `json` field's value, parsed when it is stored text.
+fn json_of(value: &Value) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    match value {
+        Value::Json(json) => Some(std::borrow::Cow::Borrowed(json)),
+        Value::StoredJson(stored) => stored.value().ok().map(std::borrow::Cow::Owned),
+        _ => None,
     }
 }
 
@@ -1663,6 +1678,8 @@ pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
     match (field_type, value) {
         (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),
         (FieldType::Json, Value::Json(J::Null)) => Value::Null,
+        // Only raw SQL stores the text `null`; it is null, as its parsed value was. The text has no outer white space.
+        (FieldType::Json, Value::StoredJson(stored)) if stored.text() == "null" => Value::Null,
         (FieldType::Json, Value::Bool(flag)) => Value::Json(J::Bool(flag)),
         (FieldType::Json, Value::Int(int)) => Value::Json(J::from(int)),
         (FieldType::Json, Value::Real(real)) => serde_json::Number::from_f64(real).map_or(Value::Real(real), |n| Value::Json(J::Number(n))),

@@ -2273,6 +2273,7 @@ dependencies = [
  "getrandom 0.3.4",
  "infer",
  "nix 0.30.1",
+ "peak_alloc",
  "percent-encoding",
  "proptest",
  "rand_chacha 0.9.0",
@@ -6093,6 +6094,12 @@ name = "pathdiff"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
+
+[[package]]
+name = "peak_alloc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc90935a8dd139fdf341762773687a1e361d3f54b396a55d9dd1f7001e484bb"
 
 [[package]]
 name = "pem"

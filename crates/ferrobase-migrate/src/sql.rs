@@ -55,6 +55,8 @@ pub fn literal(value: &Value) -> Result<String, LiteralError> {
         Value::Real(real) => real_literal(*real)?,
         Value::Text(text) => quoted(text)?,
         Value::Json(json) => quoted(&json.to_string())?,
+        // A literal comes from a schema default or a backfill, never from a stored row; the text is the JSON as is.
+        Value::StoredJson(json) => quoted(json.text())?,
     })
 }
 

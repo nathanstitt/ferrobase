@@ -118,7 +118,7 @@ pub use rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleT
 #[cfg(any(test, feature = "test-support"))]
 pub use scalar::test_user;
 pub use scalar::{
-    MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredValueError, User, Value,
+    MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredJson, StoredValueError, User, Value,
 };
 pub use schema::{Collection, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError, index_name};
 pub use search::{
