@@ -367,6 +367,21 @@ impl TopLevel {
         self.claimed(&(self.routes)(), request).await
     }
 
+    /// Whether [`TopLevel::dispatch`] gives `path` to a package: a declared top-level path, or a claim that admits the
+    /// request. `dev` reads it before it answers a request of another site with a file of `public/` (G117): a path of a
+    /// package answers as the package's, as in `serve`.
+    #[must_use]
+    pub fn owns(&self, method: &axum::http::Method, headers: &axum::http::HeaderMap, path: &str) -> bool {
+        let routes = (self.routes)();
+        let Some(path) = normalize_dot_segments(path) else { return false };
+        if routes.top_level(&path).is_some() {
+            return true;
+        }
+        let Some(claims) = &self.claims else { return false };
+        let Some(table) = claims.cache.current(&routes, &claims.pool) else { return false };
+        table.claim_of(&path).is_some_and(|claim| claim.admits(method, headers))
+    }
+
     /// Step 1 of ruling 10: a declared top-level path that the normalized request path belongs to (ruling R-P7 b).
     async fn declared(&self, routes: &RustRoutes, request: Request) -> Result<Response, Box<Request>> {
         let Some(path) = normalize_dot_segments(request.uri().path()) else { return Err(Box::new(request)) };

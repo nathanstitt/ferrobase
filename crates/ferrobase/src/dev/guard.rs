@@ -173,17 +173,26 @@ pub fn protect(headers: &mut HeaderMap) {
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 }
 
-/// The mark of a file of `public/` (G117). On a request: the layer let it pass with [`check_open`], so a handler other
-/// than the site's must apply [`check`] itself. On a response: the site answered with a file of `public/`, so the layer
-/// gives it the headers of [`protect_open`].
+/// The mark of a response of the site with a file of `public/` (G117): the layer gives it the headers of
+/// [`protect_open`].
 #[derive(Debug, Clone, Copy)]
 pub struct PublicFile;
 
-/// The headers of an answer of [`check_open`] (G117): `X-Content-Type-Options: nosniff` and no
-/// `Cross-Origin-Resource-Policy` (the site's `respond` inserts one), as `serve` answers.
+/// The headers of an answer that another site may load (G117), as `serve` answers: `X-Content-Type-Options: nosniff`
+/// and no `Cross-Origin-Resource-Policy` (the site's `respond` inserts one). An HTML answer also gets the frame headers
+/// of `serve` (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`), so that a page of another
+/// site cannot frame it.
 pub fn protect_open(headers: &mut HeaderMap) {
     headers.remove("cross-origin-resource-policy");
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    let html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    if html {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    }
 }
 
 /// True for GET or HEAD of a download, `/api/files/{id}`, or of a thumbnail, `/api/files/{id}/thumb/{size}` (the
@@ -511,6 +520,12 @@ mod tests {
         assert!(map.get("cross-origin-resource-policy").is_none(), "{map:?}");
         assert_eq!(map.get_all(header::X_CONTENT_TYPE_OPTIONS).iter().collect::<Vec<_>>(), ["nosniff"]);
         assert_eq!(map.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]));
+        assert!(map.get(header::X_FRAME_OPTIONS).is_none(), "no frame headers on a file that is not HTML");
+        let mut html = headers(&[(header::CONTENT_TYPE, "Text/HTML; charset=utf-8")]);
+        protect(&mut html);
+        protect_open(&mut html);
+        assert_eq!(html.get(header::X_FRAME_OPTIONS).map(HeaderValue::as_bytes), Some(&b"DENY"[..]));
+        assert_eq!(html.get(header::CONTENT_SECURITY_POLICY).map(HeaderValue::as_bytes), Some(&b"frame-ancestors 'none'"[..]));
     }
 
     /// G117: only GET or HEAD of a download or a thumbnail is a file route. `/api/files/limits` has the shape of a

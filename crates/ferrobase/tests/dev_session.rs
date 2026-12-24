@@ -947,7 +947,55 @@ async fn a_cross_site_request_for_a_public_file_or_a_file_download_passes() {
     }
     let (status, headers) = h.raw(&format!("GET /hello.txt HTTP/1.1\r\n{host}\r\nOrigin: http://evil.com")).await;
     assert_eq!(status, 403, "/hello.txt with a foreign Origin: {headers:?}");
-    assert!(!corp(&headers) && nosniff(&headers), "{headers:?}");
+    assert!(protected(&headers), "{headers:?}");
+}
+
+/// G117, fix round 1: an HTML file of `public/` that another site loads has the frame headers of `serve`, so a page of
+/// another site cannot frame it. A file of `public/` at a path of a route of the dev router (`/message`) gives the file
+/// to another site, as `serve` (which has no such route) does: the route never gets a request of another site.
+#[tokio::test]
+async fn a_public_file_of_another_site_has_the_frame_headers_and_never_reaches_a_route() {
+    let added: Vec<(&str, &str)> =
+        ADDED.iter().copied().chain([("public/frame.html", "<p>FRAME</p>\n"), ("public/message", "MESSAGE_FILE\n")]).collect();
+    let h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let has = |headers: &[(String, String)], name: &str, value: &str| headers.iter().any(|(n, v)| n == name && v == value);
+    let frame = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe";
+    let (status, headers) = h.raw(&format!("GET /frame.html HTTP/1.1\r\n{host}\r\n{frame}")).await;
+    assert_eq!(status, 200, "{headers:?}");
+    assert!(has(&headers, "x-frame-options", "DENY"), "{headers:?}");
+    assert!(has(&headers, "content-security-policy", "frame-ancestors 'none'"), "{headers:?}");
+    assert!(!headers.iter().any(|(name, _)| name == "cross-origin-resource-policy"), "{headers:?}");
+    // A text file has no frame headers, as from `serve`.
+    let (_, headers) = h.raw(&format!("GET /hello.txt HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site")).await;
+    assert!(!headers.iter().any(|(name, _)| name == "x-frame-options"), "{headers:?}");
+    let head = format!("GET /message HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site\r\n{UPGRADE}");
+    let (status, headers) = h.raw(&head).await;
+    assert_eq!(status, 200, "the route of /message got a request of another site: {headers:?}");
+    let (_, text) = h.raw_text(&head).await;
+    assert!(text.ends_with("\r\n\r\nMESSAGE_FILE\n"), "{text:?}");
+    h.stop().await;
+}
+
+/// G117, fix round 1: a file of `public/` at a top-level path of a package answers as `serve` answers it: the package
+/// answers, also for another site. Its path is a path of the package, so it keeps both checks: another site gets 403.
+#[tokio::test]
+async fn a_public_file_at_a_package_path_answers_as_serve() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = ferrobase_testlog::private_tempdir();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env_file = dir.path().join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let added = [("package.json", FBTEST_PACKAGE_JSON), ("public/.well-known/fbtest", "PUBLIC_FBTEST\n")];
+    let h = Harness::start(&fixture(), &added, |options| options.settings.auth.env_file = Some(env_file.clone())).await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    assert_eq!(h.get("/.well-known/fbtest").await, (200, "fbtest".to_string()), "the package answers first, as in serve");
+    let (status, headers) = h.raw(&format!("GET /.well-known/fbtest HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site")).await;
+    assert_eq!(status, 403, "{headers:?}");
+    assert!(protected(&headers), "{headers:?}");
+    h.stop().await;
 }
 
 /// The review of Task 20: the router's layer gives each answer the headers of spec 17 rule 5, also the answers that are

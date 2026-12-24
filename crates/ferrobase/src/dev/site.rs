@@ -322,23 +322,14 @@ impl DevSite {
     }
 
     /// True when [`DevSite::respond`] answers `path` with a file of `public/`: the lookup of `answer`, where the page
-    /// and a built file of the same key come first. The layer of the router then answers it as `serve` does (G117). A
-    /// path of a route of the dev router (`/api/`, `/ws`, the dev paths) is never a file of the site: the router sends
-    /// it to its route before the site.
+    /// and a built file of the same key come first. The layer of the router then answers it as `serve` does (G117).
     #[must_use]
     pub fn is_public_file(&self, path: &str) -> bool {
         if path.starts_with(PAYLOAD_PATH) || path == REFRESH_PATH {
             return false;
         }
         lookup_key(path).is_some_and(|key| {
-            let first = key.split('/').next().unwrap_or_default();
-            first != "api"
-                && key != "ws"
-                && first != DEV_PATHS
-                && key != "index.html"
-                && !self.files.contains_key(&key)
-                && !self.style.contains_key(&key)
-                && self.public.contains_key(&key)
+            key != "index.html" && !self.files.contains_key(&key) && !self.style.contains_key(&key) && self.public.contains_key(&key)
         })
     }
 
@@ -798,15 +789,12 @@ mod tests {
         assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
     }
 
-    /// G117: only a file of `public/` that the site serves is a public file, and its answer has the mark. A path of a
-    /// route of the dev router is never one, also when `public/` has a file of that path.
+    /// G117: only a file of `public/` that the site serves is a public file, and its answer has the mark.
     #[test]
     fn only_a_served_file_of_public_is_a_public_file() {
         let app = ferrobase_testlog::private_tempdir();
-        for dir in ["public/.well-known", "public/api", "public/__ferrobase"] {
-            std::fs::create_dir_all(app.path().join(dir)).unwrap();
-        }
-        for file in ["public/logo.png", "public/.well-known/x", "public/api/x.txt", "public/__ferrobase/x", "public/ws"] {
+        std::fs::create_dir_all(app.path().join("public/.well-known")).unwrap();
+        for file in ["public/logo.png", "public/.well-known/x"] {
             std::fs::write(app.path().join(file), "one").unwrap();
         }
         let mut site = DevSite::new("s1");
@@ -816,7 +804,7 @@ mod tests {
             assert!(site.is_public_file(path), "{path}");
             assert!(get(&site, path).extensions().get::<PublicFile>().is_some(), "{path}");
         }
-        for path in ["/api/x.txt", "/%61pi/x.txt", "/__ferrobase/x", "/ws", "/", "/index.html", "/assets/entry.js", "/missing", "/about"] {
+        for path in ["/", "/index.html", "/assets/entry.js", "/missing", "/about"] {
             assert!(!site.is_public_file(path), "{path}");
             assert!(get(&site, path).extensions().get::<PublicFile>().is_none(), "{path}");
         }

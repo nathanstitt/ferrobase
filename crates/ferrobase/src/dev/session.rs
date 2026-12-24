@@ -1304,6 +1304,39 @@ fn read_site(site: &RwLock<DevSite>) -> std::sync::RwLockReadGuard<'_, DevSite> 
     site.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What the layer of the dev router needs to answer a request of another site with a file of `public/` (G117).
+struct OpenFiles {
+    site: Arc<RwLock<DevSite>>,
+    secret: Arc<SessionSecret>,
+    top_level: TopLevel,
+}
+
+impl OpenFiles {
+    /// The answer for a request that [`guard::check`] refused: a file of `public/` from the site, as `serve` answers
+    /// it, when the request is a GET or a HEAD, passes [`guard::check_open`] and has no path of a package (`serve` gives
+    /// a package path to the package first, and a package path keeps both checks). `None`: the refusal stands. The
+    /// router never runs, so no route gets the request. An answer of the site with no mark of a file of `public/` is
+    /// 403 (fail closed; the one read lock makes it a case that does not occur).
+    fn public_file(&self, request: &Request, lists: &Lists, peer: std::net::IpAddr) -> Option<Response> {
+        let (method, uri, headers) = (request.method(), request.uri(), request.headers());
+        if method != Method::GET && method != Method::HEAD {
+            return None;
+        }
+        if guard::check_open(headers, lists, peer).is_err() || self.top_level.owns(method, headers, uri.path()) {
+            return None;
+        }
+        let site = read_site(&self.site);
+        if !site.is_public_file(uri.path()) {
+            return None;
+        }
+        let response = site.respond(method, uri, headers, &self.secret);
+        if response.extensions().get::<guard::PublicFile>().is_none() {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+        Some(response)
+    }
+}
+
 /// What `--seed` seeds (plan 4d, ruling 21): the environment from `--env`, else `seed.env`, else `dev`. An app that no
 /// package seeds gets one `warn` line and no seeding.
 fn seed_on_start(
@@ -2012,7 +2045,7 @@ impl DevSession {
             .with_files(file_service),
         ));
         let lists = Arc::new(lists);
-        let layer_site = shared.site.clone();
+        let open = Arc::new(OpenFiles { site: shared.site.clone(), secret: shared.secret.clone(), top_level: top_level.clone() });
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
@@ -2114,26 +2147,12 @@ impl DevSession {
                 let secret = shared.secret.clone();
                 let native = shared.native.clone();
                 let phones_only = lists.phones_only;
-                let lists = lists.clone();
                 move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request| {
                     let site = site.clone();
                     let secret = secret.clone();
                     let native = native.clone();
                     let top_level = top_level.clone();
-                    let lists = lists.clone();
                     async move {
-                        // The layer let a request for a file of `public/` pass with no `Sec-Fetch-Site` check (G117).
-                        // Only the site may answer it so: a package or a native path keeps the whole check.
-                        if request.extensions().get::<guard::PublicFile>().is_some()
-                            && guard::check(request.headers(), &lists, peer.ip()).is_err()
-                        {
-                            let response = read_site(&site).respond(request.method(), request.uri(), request.headers(), &secret);
-                            // A build between the layer and here can take the file away: then the request is refused.
-                            if response.extensions().get::<guard::PublicFile>().is_none() {
-                                return StatusCode::FORBIDDEN.into_response();
-                            }
-                            return response;
-                        }
                         // A declared top-level path of a Rust package is not a path of the web app or of a native engine.
                         let request = match top_level.dispatch_declared(request).await {
                             Ok(response) => return response,
@@ -2157,37 +2176,28 @@ impl DevSession {
                     }
                 }
             })
-            .layer(middleware::from_fn(move |mut request: Request, next: Next| {
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
                 let lists = lists.clone();
-                let site = layer_site.clone();
+                let open = open.clone();
                 async move {
                     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(peer)| peer.ip());
-                    // A file of `public/` and a file download answer as `serve` does (G117): another site may load them.
-                    let (method, path) = (request.method(), request.uri().path());
-                    let file_route = guard::is_file_route(method, path);
-                    let public = !file_route && (method == Method::GET || method == Method::HEAD) && read_site(&site).is_public_file(path);
-                    if public {
-                        request.extensions_mut().insert(guard::PublicFile);
-                    }
-                    let check = if file_route || public { guard::check_open } else { guard::check };
-                    let mut refused = false;
+                    // A file download answers as `serve` does (G117): another site may load it.
+                    let file_route = guard::is_file_route(request.method(), request.uri().path());
+                    let check = if file_route { guard::check_open } else { guard::check };
                     let mut response = match peer {
                         Some(peer) => match check(request.headers(), &lists, peer) {
                             Ok(()) => next.run(request).await,
-                            Err(status) => {
-                                refused = true;
-                                status.into_response()
-                            }
+                            // The router never gets a request of another site that is not a file route: a file of
+                            // `public/` answers it from the site, or it is refused.
+                            Err(status) => open.public_file(&request, &lists, peer).unwrap_or_else(|| status.into_response()),
                         },
                         None => {
                             tracing::error!("a request of the dev server has no peer address: it is refused");
                             StatusCode::INTERNAL_SERVER_ERROR.into_response()
                         }
                     };
-                    // The answer of a public path has no resource policy only when the site gave the file: the answer of
-                    // a package or a native path keeps it. A refusal of the guard has no bytes.
-                    let site_file = response.extensions().get::<guard::PublicFile>().is_some();
-                    if file_route || (public && (refused || site_file)) {
+                    // A package or a native answer keeps the resource policy; only the site marks a file of `public/`.
+                    if file_route || response.extensions().get::<guard::PublicFile>().is_some() {
                         guard::protect_open(response.headers_mut());
                     } else {
                         guard::protect(response.headers_mut());
