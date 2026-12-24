@@ -223,7 +223,8 @@ app_launch() {
     local out code=0
     out=$(adb_device shell am start -n "$APP_ID/.MainActivity" 2>&1) || code=$?
     out=$(tr -d '\r' <<< "$out")
-    if [ "$code" != 0 ] || grep -qE '(^|[^A-Za-z])(Error|Exception)' <<< "$out"; then
+    # `[Ee]xception` with no left boundary: also `java.lang.SecurityException` and older am's `Security exception:`.
+    if [ "$code" != 0 ] || grep -qE '(^|[^A-Za-z])Error|[Ee]xception' <<< "$out"; then
         echo "app_launch: am start -n $APP_ID/.MainActivity failed (exit $code): $(tr '\n' ' ' <<< "$out" | head -c 400)" >&2
         return 1
     fi

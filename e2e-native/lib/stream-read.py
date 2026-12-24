@@ -1,5 +1,5 @@
-"""stream-read.py <file> <after> [--guard=<seconds>]: prints each whole line of <file> after its first <after> lines
-(lib/wait.sh).
+"""stream-read.py <file> <after> [--guard=<seconds>] [--hang-guard=<seconds>]: prints each whole line of <file> after
+its first <after> lines (lib/wait.sh). --hang-guard only names the runner's whole guard in the message.
 
 When the file has no whole line after them, it waits for the file to grow: a kernel event (kqueue, EVFILT_VNODE with
 NOTE_WRITE and NOTE_EXTEND), no poll. A line is whole when it ends with a line feed. macOS (and BSD) only.
@@ -24,15 +24,20 @@ def new_lines(path, after):
 
 
 def main() -> int:
-    args = sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    options = dict(a[2:].split('=', 1) for a in sys.argv[1:] if a.startswith('--') and '=' in a)
     guard = None
-    if len(args) == 3 and args[2].startswith('--guard='):
+    if 'guard' in options:
         try:
-            guard = float(args.pop()[len('--guard='):])
+            guard = float(options['guard'])
         except ValueError:
             guard = -1.0
-    if len(args) != 2 or not args[1].isdigit() or (guard is not None and not guard > 0):
-        print('usage: stream-read.py <file> <after> [--guard=<seconds, more than 0>]', file=sys.stderr)
+    # The guard that the runner set (HANG_GUARD), for the message: wait_event gives each call only what is left of it.
+    named = options.get('hang-guard', f'{guard:g}' if guard is not None else '')
+    known = len(options) == len([a for a in sys.argv[1:] if a.startswith('--')]) and set(options) <= {'guard', 'hang-guard'}
+    if not known or len(args) != 2 or not args[1].isdigit() or (guard is not None and not guard > 0):
+        print('usage: stream-read.py <file> <after> [--guard=<seconds, more than 0>] [--hang-guard=<seconds, for the '
+              'message>]', file=sys.stderr)
         return 2
     path, after = args[0], int(args[1])
     deadline = None if guard is None else time.monotonic() + guard
@@ -52,7 +57,7 @@ def main() -> int:
                 continue
             left = deadline - time.monotonic()
             if (left <= 0 or not queue.control(None, 1, left)) and not new_lines(path, after):
-                print(f'hang guard: no new line in {path} in {guard:g} s', file=sys.stderr)
+                print(f'hang guard: no line ended the read of {path} in HANG_GUARD={named} s', file=sys.stderr)
                 return GUARD_EXIT
     finally:
         os.close(fd)

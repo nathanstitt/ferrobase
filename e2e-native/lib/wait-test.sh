@@ -171,7 +171,7 @@ check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: 
     code=0
     HANG_GUARD=1 wait_event '.served == "never"' || code=$?
     printf 'code=%s\t%s\n' "$code" "$WAIT_FAILURE" >> "$WORK/guard.out"
-) &
+) 2> "$WORK/guard.err" &
 reader=$!
 outer=0
 python3 -I "$HERE/assert-log.py" wait "$WORK/guard.out" 0 '^code=' "$reader" --guard=30 > /dev/null 2>&1 || outer=$?
@@ -186,6 +186,51 @@ failure=${result#*$'\t'}
 check "an open stream with no line ends the read in its hang guard (outer guard exit $outer; got: ${result:-nothing})" \
     "$([ "${result%%$'\t'*}" = code=1 ] && [ "$(jq -r .runner <<< "$failure" 2> /dev/null)" = hang-guard ] \
         && [ "$(jq -r .seconds <<< "$failure" 2> /dev/null)" = 1 ] && echo 0)"
+check "the guard's message on stderr gives the HANG_GUARD of the runner (got: $(tr '\n' ' ' < "$WORK/guard.err"))" \
+    "$(grep -q 'hang guard: .*HANG_GUARD=1 s' "$WORK/guard.err" && echo 0)"
+
+# 3g. Lines that do not match do not make the read longer: a writer appends such lines to a stream of their own as
+# fast as it can, until the read has written its result (no sleep). The read must still end with hang-guard. The
+# outer guard of 3f (30 s) ends a read that the hang guard did not end.
+: > "$WORK/noise"
+: > "$WORK/noise.out"
+(
+    code=0
+    WAIT_FILE="$WORK/noise" WAIT_LINE=0 HANG_GUARD=2 wait_event '.served == "never"' || code=$?
+    printf 'code=%s\t%s\n' "$code" "$WAIT_FAILURE" >> "$WORK/noise.out"
+) 2> /dev/null &
+reader=$!
+(
+    while [ ! -s "$WORK/noise.out" ]; do printf '%s\n' '{"noise":1}' >> "$WORK/noise"; done
+) &
+writer=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/noise.out" 0 '^code=' "$reader" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    pkill -P "$reader" 2> /dev/null
+    kill "$reader" "$writer" 2> /dev/null
+fi
+wait "$reader" "$writer" 2> /dev/null
+result=$(head -1 "$WORK/noise.out")
+failure=${result#*$'\t'}
+noise=$(wc -l < "$WORK/noise" | tr -d ' ')
+check "lines that do not match ($noise of them) do not make the read longer: it ends in its hang guard (outer guard exit $outer; got: ${result:-nothing})" \
+    "$([ "$noise" -gt 1 ] && [ "${result%%$'\t'*}" = code=1 ] && [ "$(jq -r .runner <<< "$failure" 2> /dev/null)" = hang-guard ] \
+        && [ "$(jq -r .seconds <<< "$failure" 2> /dev/null)" = 2 ] && echo 0)"
+
+# 3h. HANG_GUARD must be a positive integer of seconds: else the source of wait.sh fails, with a message, and a runner
+# under set -e ends there.
+for value in abc 1.5 0 -3 08 '3 4'; do
+    # shellcheck disable=SC2016 # $1 is for the inner bash
+    out=$(env HANG_GUARD="$value" "$BASH" -c 'set -euo pipefail; source "$1"; echo after' bad-guard "$HERE/wait.sh" 2>&1)
+    status=$?
+    check "HANG_GUARD='$value': the runner ends at the source of wait.sh with a message (exit $status: $out)" \
+        "$([ "$status" != 0 ] && [[ "$out" != *after* ]] && [[ "$out" == *"HANG_GUARD must be a positive integer"*"'$value'"* ]] && echo 0)"
+done
+# shellcheck disable=SC2016 # $1 is for the inner bash
+out=$(env HANG_GUARD=7 "$BASH" -c 'set -euo pipefail; source "$1"; echo "after $HANG_GUARD"' good-guard "$HERE/wait.sh" 2>&1)
+check "HANG_GUARD=7 is kept (got: $out)" "$([ "$out" = 'after 7' ] && echo 0)"
+
 # The guard of the reads is the guard of the other waits (lib/ota.sh), also when the runner sets none.
 # shellcheck disable=SC2016 # $1 and $HANG_GUARD are for the inner bash
 default=$(env -u HANG_GUARD "$BASH" -c 'source "$1" && echo "${HANG_GUARD:-}"' wait-default "$HERE/wait.sh")

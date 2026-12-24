@@ -72,6 +72,16 @@ status=$(launch 'Exception occurred while executing '"'"'start-activity'"'"':' 0
 check "app_launch fails (got $status)" "$([ "$status" != 0 ] && echo 0)"
 check "stderr has am's output (got: $(cat "$WORK/err"))" "$(grep -q 'am start.*Exception occurred' "$WORK/err" && echo 0)"
 
+echo "== am prints a Java exception by its class name and exits 0"
+status=$(launch 'java.lang.SecurityException: Permission Denial: starting Intent { cmp=org.ferrobase.e2e.fixture/.MainActivity }' 0)
+check "app_launch fails (got $status)" "$([ "$status" != 0 ] && echo 0)"
+check "stderr has am's output (got: $(cat "$WORK/err"))" "$(grep -q 'am start.*java.lang.SecurityException' "$WORK/err" && echo 0)"
+
+echo "== am prints a lower-case exception line and exits 0"
+status=$(launch 'Security exception: Permission Denial: starting Intent { cmp=org.ferrobase.e2e.fixture/.MainActivity }' 0)
+check "app_launch fails (got $status)" "$([ "$status" != 0 ] && echo 0)"
+check "stderr has am's output (got: $(cat "$WORK/err"))" "$(grep -q 'am start.*Security exception' "$WORK/err" && echo 0)"
+
 echo "== adb fails"
 status=$(launch 'error: device '"'"'emulator-5556'"'"' not found' 1)
 check "app_launch fails (got $status)" "$([ "$status" != 0 ] && echo 0)"

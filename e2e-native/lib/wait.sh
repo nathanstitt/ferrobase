@@ -28,6 +28,14 @@ WAIT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The hang guard of wait_event: the guard of the log waits (lib/ota.sh, the same value and the same meaning: it only
 # fails a run that hangs; it is not an assertion on time). A runner can set its own. Exported, as in lib/ota.sh.
 export HANG_GUARD="${HANG_GUARD:-120}"
+# A positive integer only: in $(( )) a word counts as 0 (a guard of 1 s with no error), a fraction is an error, and a
+# leading 0 is octal. The source fails, so a runner under set -e ends here.
+case "$HANG_GUARD" in
+    '' | *[!0-9]* | 0*)
+        echo "lib/wait.sh: HANG_GUARD must be a positive integer of seconds (got '$HANG_GUARD')" >&2
+        return 2
+        ;;
+esac
 # The failure line of the last wait_event. Exported: only the callers read it, and a check of this file alone
 # (shellcheck) then sees that it is used outside it.
 export WAIT_FAILURE=
@@ -137,6 +145,12 @@ app_unwatch() {
     WATCH_PID=
 }
 
+# wait_guard_failure <seconds>: the end of a read by the hang guard (the same message as stream-read.py's).
+wait_guard_failure() {
+    echo "hang guard: no line ended the read of $WAIT_FILE in HANG_GUARD=$1 s" >&2
+    WAIT_FAILURE="{\"runner\":\"hang-guard\",\"seconds\":$1}"
+}
+
 wait_event() {
     local want="$1" fail="${2:-false}" lines line verdict left code=0
     local test="if ($want) then \"match\" elif (.runner == \"app-ended\" or .runner == \"server-ended\" or .runner == \"watcher-ended\") or ($fail) then \"fail\" else \"\" end"
@@ -148,9 +162,11 @@ wait_event() {
     [ -n "${WAIT_FILE:-}" ] || { WAIT_FAILURE='{"runner":"stream-closed"}'; return 1; }
     while :; do
         left=$((end - SECONDS))
-        [ "$left" -gt 0 ] || { WAIT_FAILURE="{\"runner\":\"hang-guard\",\"seconds\":$guard}"; return 1; }
+        [ "$left" -gt 0 ] || { wait_guard_failure "$guard"; return 1; }
         code=0
-        lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE" "--guard=$left") || code=$?
+        lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE" "--guard=$left" "--hang-guard=$guard") \
+            || code=$?
+        # stream-read.py has said it on stderr.
         [ "$code" != 4 ] || { WAIT_FAILURE="{\"runner\":\"hang-guard\",\"seconds\":$guard}"; return 1; }
         [ "$code" = 0 ] || break
         while IFS= read -r line; do
@@ -166,6 +182,8 @@ wait_event() {
                     return 1
                     ;;
             esac
+            # Also within a batch: a writer that adds lines faster than jq reads them makes each batch longer.
+            [ "$SECONDS" -lt "$end" ] || { wait_guard_failure "$guard"; return 1; }
         done <<< "$lines"
     done
     WAIT_FAILURE='{"runner":"stream-closed"}'
