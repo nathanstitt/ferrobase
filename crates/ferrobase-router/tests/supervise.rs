@@ -972,6 +972,35 @@ async fn u7b_no_cgroup_root_warns_once() {
     assert!(capture.named("cgroups_off").is_empty());
 }
 
+/// Fix round 1 of g105: with no `shards.cap`, the cap is the largest that fits, and the start logs it once at `info`
+/// (90% of a `shards.memoryMb` of 8192 MiB holds 46 orgs of 160 MiB). The twin: a cap that is given logs no such line.
+#[tokio::test]
+async fn a_derived_cap_is_logged_once_at_the_start() {
+    let start = |shards: &str| {
+        let parent = private_dir();
+        let text = format!(
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/bin/f\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\n{shards}"
+        );
+        let parsed = RouterSettings::parse(parent.path().to_path_buf(), &text);
+        assert!(parsed.is_ok(), "the router starts with [shards] {shards:?}: {parsed:?}");
+        let settings = parsed.unwrap();
+        let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
+        let direct = Arc::new(Privileged::Direct(Direct::with(parent.path(), Path::new("/bin/f"), None, Arc::clone(&timer)).unwrap()));
+        let shards = Shards::new(&settings, direct, timer).unwrap();
+        (parent, settings, shards)
+    };
+    let capture = ferrobase_testlog::Capturing::start();
+    let (_parent, settings, _shards) = start("memoryMb = 8192\n");
+    assert_eq!(settings.shards.cap, 46);
+    let derived = capture.named("shards_cap_derived");
+    assert_eq!(derived.len(), 1, "one line at the start: {:?}", capture.all());
+    assert_eq!(derived[0].level, tracing::Level::INFO);
+    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("46"), "{:?}", derived[0]);
+    let capture = ferrobase_testlog::Capturing::start();
+    let (_parent, _settings, _shards) = start("cap = 3\nmemoryMb = 8192\n");
+    assert!(capture.named("shards_cap_derived").is_empty(), "a given cap is not derived");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // U10 slots, U11 the uid of the form.
 

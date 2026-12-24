@@ -27,11 +27,12 @@ pub const SETTINGS_FILE: &str = "router.toml";
 /// The default of `idleMinutes` of a plan: the minutes with no activity before the router closes (parks) an org.
 pub const DEFAULT_IDLE_MINUTES: u64 = 30;
 
-/// The default of `shards.cap`: the most orgs of one shared shard. It fits the default `shard.memoryMb` of the core:
-/// 8192 MiB holds 51 orgs of 160 MiB (`ShardsSettings::org_memory_mb` with the default sizes and idle runtimes; the
-/// numbers follow those defaults). It does not fit 90% of an 8 GiB `shards.memoryMb` (7372 MiB: 46 orgs): with that
-/// limit, give `shards.cap` 46 or less.
-pub const DEFAULT_SHARD_CAP: usize = 50;
+/// The largest `shard.maxOrgs` of the core (`MAX_ORGS` of `crates/ferrobase/src/shard_settings.rs`): a derived
+/// `shards.cap` is never above it. With no `shards.cap` in the file, the cap is the largest that fits: the orgs that
+/// `shard.memoryMb` holds (`ShardsSettings::most_orgs`; 51 orgs of 160 MiB in the default 8192 MiB, 46 in 90% of an
+/// 8 GiB `shards.memoryMb`; the numbers follow the default sizes and idle runtimes), the orgs that `shards.pids` holds,
+/// and this bound.
+const CORE_MOST_ORGS: u64 = 100_000;
 
 /// The default of `shards.max`: the most shard processes at one time.
 pub const DEFAULT_MAX_SHARDS: usize = 16;
@@ -153,8 +154,11 @@ pub struct PlanSettings {
 /// The settings of the shard processes (rulings 16, 17 and 26).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardsSettings {
-    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard.
+    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard. With no value in the file,
+    /// the largest cap that fits (`cap_derived`).
     pub cap: usize,
+    /// True when the file gives no `shards.cap`, so `cap` is the largest that fits the memory and the pids of a shard.
+    pub cap_derived: bool,
     /// `shards.max`: the most shard processes at one time.
     pub max: usize,
     /// `shards.memoryMb`: `memory.max` of the cgroup of a shard, in MiB.
@@ -338,6 +342,16 @@ pub enum SettingsError {
         cap: usize,
         /// The most orgs.
         most: u64,
+        /// The `shard.memoryMb` in force.
+        shard_memory_mb: u64,
+        /// The memory of one org.
+        org_memory_mb: u64,
+    },
+    /// No `shards.cap` is given, and not one org fits a shard: its memory or its pids are too small.
+    #[error(
+        "shards.cap is not set, and no org fits a shard: shard.memoryMb {shard_memory_mb} MiB at {org_memory_mb} MiB for each org, or shards.pids below 64 + 12 for one org"
+    )]
+    NoOrgFits {
         /// The `shard.memoryMb` in force.
         shard_memory_mb: u64,
         /// The memory of one org.
@@ -729,8 +743,10 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
             Ok((key, value))
         })
         .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
-    let shards = ShardsSettings {
-        cap: positive("shards.cap", file.cap.unwrap_or(DEFAULT_SHARD_CAP))?,
+    let mut shards = ShardsSettings {
+        // Set below when the file gives no value: the largest cap that fits.
+        cap: file.cap.map(|cap| positive("shards.cap", cap)).transpose()?.unwrap_or(1),
+        cap_derived: file.cap.is_none(),
         max: positive("shards.max", file.max.unwrap_or(DEFAULT_MAX_SHARDS))?,
         memory_mb: file.memory_mb.map(|value| positive("shards.memoryMb", value)).transpose()?,
         pids: file.pids.map(|value| positive("shards.pids", value)).transpose()?,
@@ -756,6 +772,14 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
         }
     }
     let most = shards.most_orgs();
+    if shards.cap_derived {
+        let by_pids = shards.pids.map_or(u64::MAX, |pids| pids.saturating_sub(BASE_PIDS) / PIDS_PER_ORG);
+        let fits = most.min(by_pids).min(CORE_MOST_ORGS);
+        if fits == 0 {
+            return Err(SettingsError::NoOrgFits { shard_memory_mb: shards.shard_memory_mb(), org_memory_mb: shards.org_memory_mb() });
+        }
+        shards.cap = usize::try_from(fits).unwrap_or(usize::MAX);
+    }
     if u64::try_from(shards.cap).unwrap_or(u64::MAX) > most {
         return Err(SettingsError::CapAboveMemory {
             cap: shards.cap,

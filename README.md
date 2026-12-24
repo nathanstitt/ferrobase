@@ -6532,7 +6532,7 @@ A key that the file does not know is a start error. A parse error names the line
 
 | Key | Default | Meaning |
 |---|---|---|
-| `cap` | 50 | The most orgs of one shared shard. It is also `shard.maxOrgs` of each shard. |
+| `cap` | the largest that fits | The most orgs of one shared shard. It is also `shard.maxOrgs` of each shard. |
 | `max` | 16 | The most shard processes at one time. |
 | `memoryMb` | none | `memory.max` of the cgroup of a shard. The router sets `shard.memoryMb` to 90% of it. |
 | `pids` | none | `pids.max` of the cgroup of a shard. At least 64 + 12 × `cap`. |
@@ -6544,7 +6544,7 @@ A key that the file does not know is a start error. A parse error names the line
 | `uidBase`, `uidRange` | none | The uid range of the shards and the jobs (see "Per-shard uids"). |
 | `set` | none | The keys `shard.*`, `convert.*`, `log.sentry.environment` and `log.sentry.sampleRate`, on the command line of each shard. Not `shard.maxOrgs` (the router sets it from `cap`), and not `shard.memoryMb` when `memoryMb` is set. A `shard.*` value is a whole number. |
 
-At the start the router computes the most orgs that `shard.memoryMb` holds with the `shard.org.*` sizes in force. It counts an org as the shard does: its write runtimes, and on each shared thread one call place for each idle runtime of the default (2, at least one place, at most the places of a thread). With the default sizes an org counts 160 MiB, so the default `shard.memoryMb` (8192 MiB) fits 51 orgs. These numbers follow the default of the idle runtimes. A `cap` above that number is a start error that names the cap, the MiB of one org and the largest cap that fits. 90% of an 8 GiB `shards.memoryMb` (7372 MiB) fits 46 orgs, so with that limit the default `cap` of 50 does not fit: give `cap` 46 or less.
+At the start the router computes the most orgs that `shard.memoryMb` holds with the `shard.org.*` sizes in force. It counts an org as the shard does: its write runtimes, and on each shared thread one call place for each idle runtime of the default (2, at least one place, at most the places of a thread). With the default sizes an org counts 160 MiB, so the default `shard.memoryMb` (8192 MiB) fits 51 orgs. These numbers follow the default of the idle runtimes. 90% of an 8 GiB `shards.memoryMb` (7372 MiB) fits 46 orgs. When you do not set `cap`, the router uses the largest cap that fits: the orgs that `shard.memoryMb` holds, and, when `pids` is set, the orgs that `pids` holds (64 + 12 for each org). It writes that cap once to the log at the start, at `info` (`shards_cap_derived`, with `cap`). When no org fits, the start stops with an error. When you set `cap`, the router checks it at the start: a `cap` above the orgs that `shard.memoryMb` holds is a start error that names the cap, the MiB of one org and the largest cap that fits.
 
 `[builds]`:
 

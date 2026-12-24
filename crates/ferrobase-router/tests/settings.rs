@@ -106,6 +106,16 @@ fn the_settings_parse_and_check() {
         refused(&format!("[shards]\ncap = {cap}\n"), cap, "160", "51");
     }
     assert_eq!(parse("[shards]\ncap = 51\n").unwrap().shards.cap, 51);
+    // With no `shards.cap`, the cap is the largest that fits (fix round 1 of g105): 51 orgs of 160 MiB in the default
+    // 8192 MiB, 46 in 90% of a `shards.memoryMb` of 8192, 85 with smaller write runtimes. A cap that is given is checked.
+    assert_eq!(parse("").unwrap().shards.cap, 51);
+    assert_eq!(parse("[shards]\nmemoryMb = 8192\n").unwrap().shards.cap, 46);
+    assert_eq!(parse("[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").unwrap().shards.cap, 85);
+    // The pids of the cgroup bound it too: 64 + 12 × 16 = 256.
+    assert_eq!(parse("[shards]\nmemoryMb = 8192\npids = 256\ncpu = 50\n").unwrap().shards.cap, 16);
+    // No org fits: a start error that names the MiB of one org.
+    let none = error_text("[shards]\nmemoryMb = 100\n");
+    assert!(none.contains("shards.cap") && none.contains("160"), "{none}");
     // 90% of a `shards.memoryMb` of 8192 is 7372 MiB: 46 orgs.
     refused("[shards]\ncap = 47\nmemoryMb = 8192\n", "47", "160", "46");
     assert!(parse("[shards]\ncap = 46\nmemoryMb = 8192\n").is_ok());
