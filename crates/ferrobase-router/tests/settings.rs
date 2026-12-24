@@ -190,6 +190,33 @@ impl SystemView for FakeSystem {
     }
 }
 
+/// The numbers of the memory count parse as the core parses a setting: the text with no space at its ends (g105 fix
+/// wave, item 2). The default sizes: an org counts 2 × 64 + 1 × 2 × 16 = 160 MiB.
+#[test]
+fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
+    let settings = parse("[plans.p.set]\n\"serverCode.sharedIdleRuntimes\" = \" 4\"\n").unwrap();
+    assert_eq!(settings.shards.plan_org_memory_mb(&settings.plans["p"]), 2 * 64 + 4 * 16, "the plan's 4 idle runtimes count");
+    let settings = with_shards("set = { \"shard.org.sharedThreads\" = \" 2\" }");
+    assert_eq!(settings.shards.org_memory_mb(), 2 * 64 + 2 * 2 * 16, "the 2 shared threads count");
+}
+
+/// A plan whose org needs more than `shard.memoryMb` is a start error that names the plan, its org MiB and the
+/// `shard.memoryMb` (g105 fix wave, item 3). An org of the default sizes has 4 places on its one shared thread (64 MiB
+/// of 16 MiB places). With `shard.memoryMb` 180, 4 idle runtimes count 2 × 64 + 4 × 16 = 192 MiB; the twin with 1 idle
+/// runtime (144 MiB) starts, and the default org (160 MiB) fits too.
+#[test]
+fn a_plan_whose_org_does_not_fit_a_shard_is_a_start_error() {
+    let shards = "[shards]\nset = { \"shard.memoryMb\" = \"180\" }\n";
+    let plan = |idle: u64| format!("[plans.big.set]\n\"serverCode.sharedIdleRuntimes\" = \"{idle}\"\n{shards}");
+    assert!(parse(&plan(1)).is_ok(), "an org of 144 MiB fits a shard of 180 MiB");
+    let error = parse(&plan(4)).unwrap_err();
+    assert!(matches!(error, SettingsError::PlanAboveShardMemory { .. }), "{error:?}");
+    let text = error.to_string();
+    for part in ["plans.big", "192 MiB", "shard.memoryMb 180 MiB"] {
+        assert!(text.contains(part), "the error names {part}: {text}");
+    }
+}
+
 /// The settings with `[shards]` lines `shards`.
 fn with_shards(shards: &str) -> RouterSettings {
     parse(&format!("[shards]\n{shards}\n")).unwrap()

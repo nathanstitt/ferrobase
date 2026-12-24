@@ -171,12 +171,12 @@ pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
 
-/// The core's `DEFAULT_IDLE_RUNTIMES` (`crates/ferrobase/src/server_code_settings.rs`): the default of
+/// The core's `DEFAULT_IDLE_RUNTIMES` (`crates/ferrobase-js/src/pool.rs`): the default of
 /// `serverCode.sharedIdleRuntimes`. The pin of the ceiling and the memory of an org (`ShardsSettings::org_memory_mb`)
 /// both read it, so the two follow one value; the test O2 compares it with the core's default.
 pub(crate) const CORE_IDLE_RUNTIMES: u64 = 2;
 
-/// The core's `AFTER_RUNS_PER_THREAD` (`crates/ferrobase/src/server_code_settings.rs`): the `after` runs at one time for
+/// The core's `AFTER_RUNS_PER_THREAD` (`crates/ferrobase-js/src/pool.rs`): the `after` runs at one time for
 /// each shared thread in the default of `serverCode.afterHookConcurrency`.
 const CORE_AFTER_RUNS_PER_THREAD: u64 = 2;
 

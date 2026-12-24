@@ -138,7 +138,9 @@ pub struct ShardView {
     pub cap: usize,
     /// The orgs that it holds or opens now.
     pub orgs: BTreeSet<String>,
-    /// True when it holds `cap` orgs, or after a `shard_full` or `memory_full` answer until an org leaves it.
+    /// True when it holds `cap` orgs, or after a `shard_full` or `memory_full` answer until an org leaves it: the view sets
+    /// it to `full || orgs >= cap`, and it does not count the memory room of the shard (an org of a larger plan can still
+    /// find no room in a shard that is not `full`).
     pub full: bool,
     /// True when it ended or ends: no org goes there.
     pub ending: bool,
