@@ -56,6 +56,7 @@ impl Default for RecordingMail {
 
 impl AppMail for RecordingMail {
     fn send(&self, request: AppMailRequest) -> AppMailFuture {
+        let recipients = u32::try_from(request.recipients()).unwrap();
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request);
         self.arrivals.send_modify(|count| *count += 1);
         let mut gate = self.gate.subscribe();
@@ -63,13 +64,13 @@ impl AppMail for RecordingMail {
             return Box::pin(async move {
                 // The sender lives as long as the service, which outlives each call.
                 let _ = gate.wait_for(|open| *open).await;
-                Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 1 })
+                Ok(AppMailSent { transport: "smtp", code: Some(250), recipients })
             });
         }
         let answer = self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or(Ok(AppMailSent {
             transport: "smtp",
             code: Some(250),
-            recipients: 1,
+            recipients,
         }));
         Box::pin(async move { answer })
     }
@@ -78,7 +79,8 @@ impl AppMail for RecordingMail {
         AppMailLimits {
             max_recipients: 50,
             max_attachments: 10,
-            max_attachment_bytes: 5_242_880,
+            // The ceiling: no setting refuses before the memory of the call does (`attachments_over_the_call_memory_...`).
+            max_attachment_bytes: 26_214_400,
             max_message_bytes: 15_728_640,
             sends_per_minute: 60,
         }
@@ -178,7 +180,7 @@ async fn send_given() {
         }))
         ",
     );
-    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
     // The origin is the package of the natives that sent the request (ruling C14).
@@ -207,7 +209,7 @@ async fn send_a_template() {
         jobs.define('j', async () => mail.send({ to: 'ann@b.example', template: 'welcome', data: { name: 'Ann', n: [1, 2] } }))
         ",
     );
-    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].to, vec![recipient("ann@b.example")]);
@@ -249,7 +251,7 @@ async fn the_checks() {
     assert!(server.mail.recorded().is_empty(), "a refused send recorded nothing");
     assert_eq!(
         server.json("rust", "{}").await,
-        json!(["FerrobaseError:invalid_request", "FerrobaseError:invalid_request", "FerrobaseError:invalid_request"])
+        json!(["FerrobaseError:invalid_request", "FerrobaseError:invalid_request", "FerrobaseError:invalid_email"])
     );
     assert!(server.mail.recorded().is_empty(), "Rust refused each one");
     assert_eq!(server.json("twin", "{}").await, json!(["sent", "sent"]));
@@ -318,7 +320,8 @@ async fn the_request_has_no_prototype() {
         r"
         jobs.define('j', async ({ payload }) => {
             if (payload.tamper) {
-                Object.prototype.toJSON = () => ({ op: 'mail.send', h: 1, to: 'evil@x.example' })
+                const evil = JSON.stringify([{ email: 'evil@x.example', name: null }])
+                Object.prototype.toJSON = () => ({ op: 'mail.send', h: 1, to: evil })
                 Array.prototype.toJSON = () => 'x'
                 Object.prototype.replyTo = 'inherited@x.example'
                 Object.prototype.subject = 'inherited'
@@ -338,12 +341,13 @@ async fn the_request_has_no_prototype() {
     );
     let tampered = server.json("j", &json!({ "tamper": true }).to_string()).await;
     assert!(tampered[0].as_str().unwrap().contains("\"op\":\"mail.send\""), "the tamper is in effect: {tampered}");
-    assert_eq!(tampered[1], json!({ "transport": "smtp", "code": 250 }));
+    assert_eq!(tampered[1], json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
     let twin = server.json("j", &json!({ "tamper": false }).to_string()).await;
     assert_eq!(twin[1], tampered[1]);
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 2);
     for request in &recorded {
+        assert_eq!((request.to.len(), request.to[0].email.as_str()), (1, "ann@b.example"));
         assert_eq!(request.to, vec![recipient("ann@b.example")]);
         assert_eq!(request.reply_to, None);
         assert_eq!(request.content, AppMailContent::Template { name: "welcome".to_string(), data: json!({"list": [1]}) });
@@ -404,10 +408,11 @@ async fn data_and_options_that_are_refused() {
     let refused = "FerrobaseError:invalid_request";
     assert_eq!(server.json("data", "{}").await, json!([vec![refused; 9], 0]));
     assert!(server.mail.recorded().is_empty(), "a refused send recorded nothing");
-    assert_eq!(server.json("options", "{}").await, json!(vec![refused; 4]));
-    assert!(server.mail.recorded().is_empty());
-    assert_eq!(server.json("twin", "{}").await, json!(["sent", "sent"]));
+    // `cc` and `bcc` are options now; `from` and `headers` stay refused (the app cannot set a header).
+    assert_eq!(server.json("options", "{}").await, json!(["sent", "sent", refused, refused]));
     assert_eq!(server.mail.recorded().len(), 2);
+    assert_eq!(server.json("twin", "{}").await, json!(["sent", "sent"]));
+    assert_eq!(server.mail.recorded().len(), 4);
 }
 
 /// R2: a call has as many sends in flight as it has fetches (8); the one past is `limit_exceeded`.
@@ -439,4 +444,222 @@ async fn sends_in_flight_are_capped_in_one_call() {
     assert_eq!(server.mail.recorded().len(), 8, "the ninth never reached the service");
     // The twin: with nothing held, the permits of the ended call are free and a send works.
     assert_eq!(server.json("twin", "{}").await, json!("sent"));
+}
+
+fn named(email: &str, name: &str) -> MailRecipient {
+    MailRecipient { email: email.to_string(), name: Some(name.to_string()) }
+}
+
+/// G14: several recipients in `to`, a `cc` and a `bcc`, names, a `replyTo` with a name and a `fromName`. The origin is
+/// the package of the natives that sent the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_many_and_names() {
+    let server = server(
+        r"
+        jobs.define('j', async () => mail.send({
+            to: ['a@b.example', { email: 'c@b.example', name: 'Cat' }],
+            cc: 'd@b.example',
+            bcc: [{ email: 'e@b.example' }],
+            replyTo: { email: 'r@b.example', name: 'Rae' },
+            fromName: 'Shop',
+            subject: 's',
+            text: 't',
+        }))
+        ",
+    );
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 4 }));
+    let expected = AppMailRequest {
+        origin: MailOrigin::Package(PackageName::parse("notes").unwrap()),
+        to: vec![recipient("a@b.example"), named("c@b.example", "Cat")],
+        cc: vec![recipient("d@b.example")],
+        bcc: vec![recipient("e@b.example")],
+        reply_to: Some(named("r@b.example", "Rae")),
+        from_name: Some("Shop".to_string()),
+        content: AppMailContent::Given { subject: "s".to_string(), text: "t".to_string(), html: None },
+        attachments: Vec::new(),
+    };
+    assert_eq!(server.mail.recorded(), vec![expected]);
+}
+
+/// G14: attachments of bytes (a `Uint8Array`, an `ArrayBuffer`, a UTF-8 string), a view into a larger buffer (only its
+/// bytes go), and the answer with the count of recipients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_with_attachments() {
+    let server = server(
+        r"
+        const base = { to: 'a@b.example', subject: 's', text: 't' }
+        jobs.define('bytes', async () => mail.send({ ...base, attachments: [
+            { filename: 'a.bin', contentType: 'application/x-a', content: new Uint8Array([1, 2, 3]) },
+            { filename: 'b.bin', content: new Uint8Array([4, 5]).buffer },
+            { filename: 'c.txt', contentType: 'text/plain', content: 'é' },
+        ] }))
+        jobs.define('views', async () => {
+            const buffer = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]).buffer
+            return mail.send({ ...base, attachments: [
+                { filename: 'v', content: new Uint8Array(buffer, 2, 3) },
+                { filename: 'd', content: new DataView(buffer, 5, 2) },
+            ] })
+        })
+        jobs.define('answer', async () => mail.send({
+            to: ['a@b.example', 'b@b.example'], bcc: 'c@b.example', subject: 's', text: 't',
+            attachments: [{ filename: 'x', content: 'x' }],
+        }))
+        ",
+    );
+    let parts = |request: &AppMailRequest| -> Vec<(String, String, Vec<u8>)> {
+        let part = |attachment: &ferrobase_js::mail::AppMailAttachment| {
+            (attachment.filename.clone(), attachment.content_type.clone(), attachment.bytes.to_vec())
+        };
+        request.attachments.iter().map(part).collect()
+    };
+    let part = |filename: &str, content_type: &str, bytes: &[u8]| (filename.to_string(), content_type.to_string(), bytes.to_vec());
+    assert_eq!(server.json("bytes", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
+    assert_eq!(
+        parts(&server.mail.recorded()[0]),
+        vec![
+            part("a.bin", "application/x-a", &[1, 2, 3]),
+            part("b.bin", "application/octet-stream", &[4, 5]),
+            part("c.txt", "text/plain", &[0xc3, 0xa9]),
+        ]
+    );
+    server.json("views", "{}").await;
+    assert_eq!(
+        parts(&server.mail.recorded()[1]),
+        vec![part("v", "application/octet-stream", &[2, 3, 4]), part("d", "application/octet-stream", &[5, 6])]
+    );
+    assert_eq!(server.json("answer", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 3 }));
+    assert_eq!(server.mail.recorded().len(), 3);
+}
+
+/// G14: the new checks of the JS half. A wrong type is a `TypeError`; a count or a size over a hard ceiling is
+/// `limit_exceeded` and a hidden character in a header text is `invalid_request`, before any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_new_checks() {
+    let server = server(
+        r"
+        const attempt = async (options) => {
+            try { await mail.send(options); return 'sent' } catch (error) { return `${error.name}:${error.code}` }
+        }
+        const base = { to: 'a@b.example', subject: 's', text: 't' }
+        const many = (count) => Array.from({ length: count }, (_, i) => `r${i}@b.example`)
+        jobs.define('types', async () => [
+            await attempt({ ...base, to: ['a@b.example', 5] }),
+            await attempt({ ...base, cc: { email: 5 } }),
+            await attempt({ ...base, to: { email: 'a@b.example', extra: 1 } }),
+            await attempt({ ...base, attachments: 'x' }),
+            await attempt({ ...base, attachments: [{ content: 'x' }] }),
+            await attempt({ ...base, attachments: [{ filename: 'f', content: 5 }] }),
+            await attempt({ ...base, attachments: [{ filename: 'f', content: '\ud800' }] }),
+        ])
+        jobs.define('limits', async () => {
+            // 25 views of one buffer of 1 MiB are the ceiling (26214400 bytes) with 1 MiB of heap; one more byte is over.
+            const shared = new Uint8Array(1024 * 1024)
+            const views = Array.from({ length: 25 }, (_, i) => ({ filename: `f${i}`, content: shared }))
+            return [
+                await attempt({ ...base, to: many(501) }),
+                await attempt({ ...base, attachments: Array.from({ length: 51 }, () => ({ filename: 'f', content: '' })) }),
+                await attempt({ ...base, attachments: [...views, { filename: 'x', content: 'x' }] }),
+            ]
+        })
+        jobs.define('headers', async () => [
+            await attempt({ ...base, subject: 'a\u2028b' }),
+            await attempt({ ...base, to: { email: 'a@b.example', name: 'A\rB' } }),
+        ])
+        jobs.define('twin', async () => [
+            await attempt({ ...base, to: many(500) }),
+            await attempt({ ...base, attachments: Array.from({ length: 50 }, () => ({ filename: 'f', content: '' })) }),
+        ])
+        ",
+    );
+    assert_eq!(server.json("types", "{}").await, json!(vec!["TypeError:undefined"; 7]));
+    assert_eq!(server.json("limits", "{}").await, json!(vec!["FerrobaseError:limit_exceeded"; 3]));
+    assert_eq!(server.json("headers", "{}").await, json!(vec!["FerrobaseError:invalid_request"; 2]));
+    assert!(server.mail.recorded().is_empty(), "a refused send recorded nothing");
+    assert_eq!(server.json("twin", "{}").await, json!(["sent", "sent"]));
+    assert_eq!(server.mail.recorded().len(), 2);
+}
+
+/// The ranges of the set of `hidden_in_header` (the Global Constraints of g14), as the security checklist lists them.
+const HIDDEN_RANGES: [(u32, u32); 11] = [
+    (0x00, 0x1f),
+    (0x7f, 0x9f),
+    (0x2028, 0x2029),
+    (0x200b, 0x200d),
+    (0xfeff, 0xfeff),
+    (0x202a, 0x202e),
+    (0x2066, 0x2069),
+    (0x061c, 0x061c),
+    (0x200e, 0x200f),
+    (0x2060, 0x2064),
+    (0x206a, 0x206f),
+];
+
+/// The characters just outside each range of the set (the ranges that touch are one range here).
+const JUST_OUTSIDE: [u32; 14] = [0x20, 0x7e, 0xa0, 0x061b, 0x061d, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2065, 0x2070, 0xfefe, 0xff00];
+
+/// G14: the JS half has the set of the Rust read and of the builder: the first and the last character of each range in
+/// a `fromName` are `invalid_request`; the characters just outside each range are sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hidden_set_of_the_js_half() {
+    let inside: Vec<u32> = HIDDEN_RANGES.iter().flat_map(|&(first, last)| [first, last]).collect();
+    let is_hidden = |code: u32| ferrobase_js::mail::hidden_in_header(char::from_u32(code).unwrap());
+    assert!(inside.iter().all(|&code| is_hidden(code)) && !JUST_OUTSIDE.iter().any(|&code| is_hidden(code)), "the lists are the set");
+    let server = server(
+        r"
+        jobs.define('j', async ({ payload }) => {
+            const out = []
+            for (const code of payload) {
+                try {
+                    await mail.send({ to: 'a@b.example', subject: 's', text: 't', fromName: `a${String.fromCharCode(code)}b` })
+                    out.push('sent')
+                } catch (error) {
+                    out.push(`${error.name}:${error.code}`)
+                }
+            }
+            return out
+        })
+        ",
+    );
+    let refused = server.json("j", &json!(inside).to_string()).await;
+    assert_eq!(refused, json!(vec!["FerrobaseError:invalid_request"; inside.len()]), "{inside:x?}");
+    assert!(server.mail.recorded().is_empty(), "no hidden character reached Rust");
+    let sent = server.json("j", &json!(JUST_OUTSIDE).to_string()).await;
+    assert_eq!(sent, json!(vec!["sent"; JUST_OUTSIDE.len()]));
+    assert_eq!(server.mail.recorded().len(), JUST_OUTSIDE.len());
+}
+
+/// C16 (owner ruling O2): attachments that do not fit the free Rust-held budget of the call (16 MiB here) are the
+/// catchable `attachment_too_large`, never an end of the call `OutOfMemory`; the call goes on and sends a small mail.
+/// Two sends in flight: the first fits and is sent, the second does not and is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachments_over_the_call_memory_are_attachment_too_large() {
+    let server = server(
+        r"
+        const attempt = async (shared, count) => {
+            const attachments = Array.from({ length: count }, (_, i) => ({ filename: `f${i}`, content: shared }))
+            try { await mail.send({ to: 'a@b.example', subject: 's', text: 't', attachments }); return 'sent' } catch (error) {
+                return { name: error.name, code: error.code, message: error.message }
+            }
+        }
+        jobs.define('one', async () => {
+            const shared = new Uint8Array(1024 * 1024).fill(0x6b)
+            const refused = await attempt(shared, 20)
+            const small = await mail.send({ to: 'a@b.example', subject: 's', text: 't', attachments: [{ filename: 'one', content: 'k' }] })
+            return [refused, small.transport]
+        })
+        jobs.define('two', async () => {
+            const shared = new Uint8Array(1024 * 1024)
+            return Promise.all([attempt(shared, 9), attempt(shared, 9)])
+        })
+        ",
+    );
+    let message = "the attachments of mail.send do not fit the memory of this call (16 MiB); send less, or raise routeMemoryMb \
+                   for a route or rpc function";
+    let too_large = json!({ "name": "FerrobaseError", "code": "attachment_too_large", "message": message });
+    assert_eq!(server.json("one", "{}").await, json!([too_large, "smtp"]));
+    let recorded = server.mail.recorded();
+    assert_eq!(recorded.len(), 1, "only the small mail reached the service");
+    assert_eq!(recorded[0].attachments[0].bytes.as_ref(), b"k");
+    assert_eq!(server.json("two", "{}").await, json!(["sent", too_large]));
+    assert_eq!(server.mail.recorded().len(), 2);
 }

@@ -508,3 +508,15 @@ async fn smtp_gets_the_rcpt_set_and_no_bcc_header() {
         assert!(data.contains(header), "{header}: {data}");
     }
 }
+
+/// The Rust read of `ferrobase-js` has its own copy of the set of characters that no header text holds (it does not
+/// depend on `ferrobase-mail`): the two copies agree on every `char`.
+#[test]
+fn the_header_rules_of_the_read_and_the_builder_agree() {
+    let differ: Vec<u32> = ('\0'..=char::MAX)
+        .filter(|&c| ferrobase_js::mail::hidden_in_header(c) != ferrobase_mail::message::hidden_in_header(c))
+        .map(u32::from)
+        .take(8)
+        .collect();
+    assert!(differ.is_empty(), "the sets differ at {differ:x?}");
+}

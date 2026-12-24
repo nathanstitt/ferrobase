@@ -102,6 +102,35 @@ pub fn js_bytes_to_vec<'js>(value: &Value<'js>, views: &DataViewGetters<'js>) ->
     copied
 }
 
+/// The number of bytes that [`js_bytes_to_vec`] would copy from `value`, with no copy and no `unsafe`: the length of the
+/// engine's own memory of an `ArrayBuffer` or a typed array (`as_raw`), or the window of a `DataView` from the original
+/// getters (`views`). Gives `None` where [`js_bytes_to_vec`] gives `None`. No code of the app runs, and it leaves no
+/// exception pending in the context.
+pub(crate) fn js_bytes_len<'js>(value: &Value<'js>, views: &DataViewGetters<'js>) -> Option<usize> {
+    let ctx = value.ctx();
+    let object = value.as_object()?;
+    macro_rules! typed_array {
+        ($($item:ty),*) => {$(
+            if let Ok(array) = TypedArray::<$item>::from_object(object.clone()) {
+                clear_exception(ctx);
+                return array.as_raw().map(std::ptr::NonNull::len);
+            }
+        )*};
+    }
+    typed_array!(u8, i8, U8Clamped, u16, i16, u32, i32, u64, i64, f32, f64);
+    let length = if let Some(buffer) = ArrayBuffer::from_value(value.clone()) {
+        buffer.as_raw().map(std::ptr::NonNull::len)
+    } else {
+        clear_exception(ctx);
+        data_view_window(value, views).and_then(|(buffer, offset, length)| {
+            let all = buffer.as_raw()?.len();
+            offset.checked_add(length).filter(|end| *end <= all).map(|_| length)
+        })
+    };
+    clear_exception(ctx);
+    length
+}
+
 /// Drops the exception that a failed call of the engine left pending; no JS caller is there to see it.
 fn clear_exception(ctx: &Ctx<'_>) {
     if ctx.has_exception() {
