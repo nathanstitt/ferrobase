@@ -37,6 +37,8 @@ pub fn from_slice<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, s
 
 /// Reads all of `reader`, then `from_slice` (owned result).
 ///
+/// It reads the whole input into memory before the parse, so a caller keeps its size cap upstream of this call.
+///
 /// # Errors
 /// A read error of `reader` (as `serde_json::Error::io`), the refusal of [`check_text`], or the error of
 /// `serde_json::from_slice`.

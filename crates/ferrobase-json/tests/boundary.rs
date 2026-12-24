@@ -91,6 +91,12 @@ fn a_token_key_after_another_key_is_refused() {
 }
 
 #[test]
+fn a_token_key_after_a_string_that_ends_in_an_escaped_backslash_is_refused() {
+    assert_refused(r#"{"a":"x\\","$serde_json::private::RawValue":"1"}"#, RAW);
+    assert_refused(r#"["\\",{"$serde_json::private::Number":"1"}]"#, NUMBER);
+}
+
+#[test]
 fn a_token_key_nested_three_deep_is_refused() {
     assert_refused(r#"[{"a":[{"$serde_json::private::Number":"1"}]}]"#, NUMBER);
     assert_refused(r#"{"a":[{"b":{"$serde_json::private::RawValue":"1"}}]}"#, RAW);
