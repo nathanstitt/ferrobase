@@ -6,9 +6,13 @@
 //! keeps it.
 //!
 //! The text that the step hashes (fix round 2 of Task 3):
-//! - an inline function or arrow function: its own text;
-//! - a name of a function declaration, or of a `const` with a function or an arrow function, of this module: the text of
-//!   that function. The binding is found with its scope (oxc semantic), so a name that hides another finds its own;
+//! - an inline function or arrow function: `module:<name of the module>\n` and its own text (item m5 of the branch
+//!   review). The name of the module is the name of the file in a reason: `packages/<package>/<path>` for a file of a
+//!   package, so it is the same on each machine. Two modules of one package can thus register the same wrapper text,
+//!   and a move of the file ends the waiting runs of its hooks as gone;
+//! - a name of a function declaration, or of a `const` with a function or an arrow function, of this module: the name
+//!   of the module and the text of that function, as for an inline function. The binding is found with its scope (oxc
+//!   semantic), so a name that hides another finds its own;
 //! - a name of an import that resolves to a file of the app or of a package: the text of the declaration of the export
 //!   in that file, through re-exports (`export { x } from`, `export { x as y }`, `export *`). The import resolves as
 //!   the bundle resolves it, so an entry of a peer by its npm name is its file on the server (fix round 3). Each star
@@ -58,6 +62,12 @@ const SERVER_MODULE: &str = "ferrobase:server";
 #[must_use]
 pub fn after_hook_fingerprint(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The text that the step hashes for the function text `text` of an inline function, or of a function of the module
+/// `label` (the name of the file, `packages/<package>/<path>` for a file of a package): the label and the text.
+fn module_hook_text(label: &str, text: &str) -> String {
+    format!("module:{label}\n{text}")
 }
 
 /// The step on the module text `code` of the file `file`, read with `source_type`: the text with the hash of each
@@ -176,6 +186,13 @@ impl Module<'_, '_> {
             .get(span.start as usize..span.end as usize)
             .map(str::to_string)
             .ok_or_else(|| format!("the build cannot read the text of a function of {}", self.label))
+    }
+
+    /// True when `expression` is a name of an import of this module.
+    fn is_import(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(name) = expression.get_inner_expression() else { return false };
+        let Some(symbol) = self.symbol_of(name) else { return false };
+        matches!(self.semantic.symbol_declaration(symbol).kind(), AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_))
     }
 
     /// The symbol of the binding that the identifier `reference` of this module names, when it names one.
@@ -414,7 +431,11 @@ impl Scan<'_, '_, '_> {
             return Err((argument.span(), "the function is not an expression".to_string()));
         };
         let text = self.module.expression_text(expression, self.files).map_err(|reason| (argument.span(), reason))?;
-        Ok((argument.span().end as usize, after_hook_fingerprint(&text)))
+        // An inline function and a function of this module hold the name of the module (item m5 of the branch review):
+        // two modules of one package can register the same wrapper text, each on its own import. An import keeps the
+        // hash of the declaration that it resolves to, so a handler that two modules import is one hook.
+        let input = if self.module.is_import(expression) { text } else { module_hook_text(&self.module.label, &text) };
+        Ok((argument.span().end as usize, after_hook_fingerprint(&input)))
     }
 }
 
@@ -448,6 +469,12 @@ mod tests {
     /// The words that each refusal of the step gives.
     const NEEDS: &str = "hooks.after needs an inline function, or the name of a function of this module or of an import; write \
                          hooks.after(collection, operation, (ctx) => handler(ctx))";
+
+    /// The hash of the inline function or the function of the module `server/index.ts` (the file of `step`) with the
+    /// text `text`.
+    fn local(text: &str) -> String {
+        after_hook_fingerprint(&super::module_hook_text("server/index.ts", text))
+    }
 
     fn module(above: &str, hook: &str) -> String {
         format!("import {{ hooks, db }} from 'ferrobase:server'\n{above}hooks.after('notes/notes', 'create', {hook})\n")
@@ -646,7 +673,7 @@ mod tests {
     fn a_shadowed_name_finds_its_own_binding() {
         let code = "import { hooks } from 'ferrobase:server'\nconst handle = () => 1\nfunction setup() {\n    \
                     const handle = () => 2\n    hooks.after('notes/notes', 'create', handle)\n}\n";
-        assert_eq!(hashes(code), [after_hook_fingerprint("() => 2")]);
+        assert_eq!(hashes(code), [local("() => 2")]);
     }
 
     /// Controller ruling (fix round 2): a helper that registers its parameter stops the build, with the file, the line
@@ -681,7 +708,7 @@ mod tests {
     #[test]
     fn an_export_default_function_by_its_name_has_its_text() {
         let code = "import { hooks } from 'ferrobase:server'\nexport default function onCreate() {}\nhooks.after('notes/notes', 'create', onCreate)\n";
-        assert_eq!(hashes(code), [after_hook_fingerprint("function onCreate() {}")]);
+        assert_eq!(hashes(code), [local("function onCreate() {}")]);
     }
 
     /// The TinyCld form: one inline arrow in a loop of a function, with the operation a value of run time. The arrow has
@@ -693,7 +720,7 @@ mod tests {
             "import {{ hooks }} from 'ferrobase:server'\nconst onChange = () => {{}}\nexport function register(collection, entries) {{\n    \
              for (const on of entries) hooks.after(collection, on as 'update', {arrow})\n}}\n"
         );
-        assert_eq!(hashes(&code), [after_hook_fingerprint(arrow)]);
+        assert_eq!(hashes(&code), [local(arrow)]);
     }
 
     /// Ruling B of g88: one function's source text gives one hash, and a change outside the function (whitespace, a
@@ -702,7 +729,7 @@ mod tests {
     #[test]
     fn one_function_text_gives_one_hash_and_a_change_outside_it_keeps_it() {
         let plain = hashes(&module("", HOOK));
-        assert_eq!(plain, [after_hook_fingerprint(HOOK)]);
+        assert_eq!(plain, [local(HOOK)]);
         let above = hashes(&module("// a comment\nimport { other } from './other'\n\n   \n", HOOK));
         assert_eq!(above, plain, "a change outside the function keeps the hash");
         let spaced =
@@ -712,6 +739,23 @@ mod tests {
         assert_ne!(edited, plain, "an edit of the body gives another hash");
     }
 
+    /// Item m5 of the branch review: the hash of an inline function holds the name of its module. The same text in two
+    /// files gives two hashes, and the same text in one file gives one. Mutation: no name of the module in the hashed
+    /// text → one hash for the two files.
+    #[test]
+    fn the_same_inline_text_in_two_modules_has_two_hashes() {
+        let code = module("", HOOK);
+        let in_file = |file: &str| {
+            let name = |path: &Path| path.display().to_string();
+            let text = fingerprint_after_hooks(SourceType::ts(), &code, Path::new(file), &|_, _| None, &|_| None, &name);
+            hashes_of(&text.unwrap_or_else(|refusal| panic!("{refusal:?}")).unwrap_or_default())
+        };
+        let (first, second) = (in_file("packages/notes/server/a.ts"), in_file("packages/notes/server/b.ts"));
+        assert_eq!(first, [after_hook_fingerprint(&super::module_hook_text("packages/notes/server/a.ts", HOOK))]);
+        assert_ne!(first, second);
+        assert_eq!(in_file("packages/notes/server/a.ts"), first, "the same file gives the same hash");
+    }
+
     /// The function of a declaration that the argument names has its own text; a module with no import of `hooks` is not
     /// changed.
     #[test]
@@ -719,7 +763,7 @@ mod tests {
         let named = format!(
             "import {{ hooks, db }} from 'ferrobase:server'\nconst onCreate = {HOOK}\nhooks.after('notes/notes', 'create', onCreate)\n"
         );
-        assert_eq!(hashes(&named), [after_hook_fingerprint(HOOK)]);
+        assert_eq!(hashes(&named), [local(HOOK)]);
         let no_import = format!("const hooks = {{ after() {{}} }}\nhooks.after('notes/notes', 'create', {HOOK})\n// ferrobase:server\n");
         assert_eq!(step(&no_import), Ok(None));
     }
@@ -734,7 +778,7 @@ mod tests {
         );
         let text = step(&namespace).unwrap().unwrap_or_default();
         assert_eq!(text.lines().count(), namespace.lines().count());
-        assert!(text.contains(&format!("{HOOK}, \"{}\",)", after_hook_fingerprint(HOOK))), "{text}");
+        assert!(text.contains(&format!("{HOOK}, \"{}\",)", local(HOOK))), "{text}");
         let allocator = oxc::allocator::Allocator::default();
         assert!(oxc::parser::Parser::new(&allocator, &text, SourceType::ts()).parse().diagnostics.is_empty(), "{text}");
     }

@@ -299,3 +299,65 @@ fn an_edit_of_a_peer_handler_ends_its_pending_row_as_gone() {
         });
     }
 }
+
+/// A module of `notes` that registers `(ctx) => handler(ctx)` on the create of a note, with `handler` the export
+/// `export` of `./handlers`.
+fn wrapper_module(export: &str) -> String {
+    format!(
+        "import {{ hooks }} from 'ferrobase:server'\nimport {{ {export} as handler }} from './handlers'\n\
+         hooks.after('notes/notes', 'create', (ctx) => handler(ctx))\n"
+    )
+}
+
+/// Builds a copy of the fixture `faults` whose `notes` server files are `files` (each `(path, text)`, relative to
+/// `packages/notes/server`), and loads the bundle in a pool: `Err` with the text of the refusal of the load.
+async fn load(files: &[(&str, &str)]) -> Result<(), String> {
+    use ferrobase_data::{PackageName, Schema};
+    let app = server_code::fixture_copy("faults");
+    let server = app.path().join("packages/notes/server");
+    for (path, text) in files {
+        std::fs::write(server.join(path), text).unwrap();
+    }
+    let bundle = server_code::built_bundle(app.path()).await;
+    let schema_json = server_code::compiled_schema(app.path()).await;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), ferrobase_sync::test_support::CORE_SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), &schema_json).unwrap()).unwrap();
+    let pool = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+    let timer = Arc::new(ferrobase_data::FrozenTimer::new());
+    // The pool ends on the blocking thread too: its drop waits for its threads.
+    ferrobase_log::spawn_blocking(move || {
+        ferrobase_js::Pool::start_with_timer(bundle, Arc::new(schema), pool, timer).map(drop).map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap()
+}
+
+/// Item m5 of the branch review (controller ruling): the fingerprint of an inline function holds the path of its module.
+/// So two modules of one package that register the same wrapper text, each on its own imported handler, load. Red
+/// before the fix: `after_hook_duplicate`, as the two have one hash.
+#[test]
+fn the_same_wrapper_text_in_two_modules_loads() {
+    run(|_log| async move {
+        let entry = "import { hooks } from 'ferrobase:server'\nimport './a'\nimport './b'\nvoid hooks\n";
+        let (first, second, code) = (wrapper_module("first"), wrapper_module("second"), handlers("first"));
+        let files = [("index.ts", entry), ("a.ts", first.as_str()), ("b.ts", second.as_str()), ("handlers.ts", code.as_str())];
+        if let Err(error) = load(&files).await {
+            panic!("the load refused two modules with one wrapper text: {error}");
+        }
+    });
+}
+
+/// The twin of `the_same_wrapper_text_in_two_modules_loads`: the same wrapper text two times in one module, on one
+/// collection and operation, is a duplicate, and the load stops with `after_hook_duplicate`.
+#[test]
+fn the_same_wrapper_text_two_times_in_one_module_stops_the_load() {
+    run(|_log| async move {
+        let entry = "import { hooks } from 'ferrobase:server'\nimport { first, second } from './handlers'\n\
+                     hooks.after('notes/notes', 'create', (ctx) => first(ctx))\n\
+                     hooks.after('notes/notes', 'create', (ctx) => first(ctx))\nvoid second\n";
+        let code = handlers("first");
+        let files = [("index.ts", entry), ("handlers.ts", code.as_str())];
+        let error = load(&files).await.expect_err("the load took a duplicate");
+        assert!(error.contains("after_hook_duplicate"), "{error}");
+    });
+}
