@@ -73,6 +73,9 @@ pub struct PushBatch {
     /// The pause point of each drain after its take (feature `test-support`).
     #[cfg(feature = "test-support")]
     pause: Mutex<Option<Arc<DrainPause>>>,
+    /// The push calls of all drains that the push service answered (feature `test-support`): a test waits on it.
+    #[cfg(feature = "test-support")]
+    pushed: watch::Sender<u64>,
 }
 
 /// A pause point of the drains of a batch (feature `test-support`): each drain counts itself in `entered` after its
@@ -250,7 +253,17 @@ impl PushBatch {
         for row in &rows {
             held.rows.remove(row);
         }
+        drop(held);
+        #[cfg(feature = "test-support")]
+        self.pushed.send_modify(|pushed| *pushed = pushed.saturating_add(u64::try_from(sent).unwrap_or(u64::MAX)));
         sent
+    }
+
+    /// The push calls of all drains that the push service answered, as a watch (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn pushed(&self) -> watch::Receiver<u64> {
+        self.pushed.subscribe()
     }
 
     /// Puts `taken` back into the batch, before the entries that came after the take (a drain that did not end). Its

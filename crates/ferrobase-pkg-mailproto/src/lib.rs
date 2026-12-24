@@ -1,6 +1,7 @@
 //! The mail package of Ferrobase (`mailproto`): SMTP in and out, submission, IMAP and the mail data of an app. This crate
 //! holds the declaration of the package, its four registries, its settings and the text values of its collections. The
-//! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
+//! listener `smtp` (port 25) serves the SMTP session of inbound mail (mail-3, Task 13). The other three listeners are
+//! placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
 pub mod after_commit;
@@ -57,6 +58,7 @@ pub use instance::MailInstance;
 pub use offboard::{TARGET_GUEST, TARGET_NO_MAILBOX};
 pub use registries::{BEFORE_SEND, DELIVERED, EXTRACT, FILTERS};
 pub use settings::{MailSettings, SettingError};
+use smtp::InboundHandler;
 
 /// A setting key of the declaration.
 const fn key(key: &'static str, key_type: ConfigType, default: Option<&'static str>, description: &'static str) -> KeyDecl {
@@ -329,18 +331,35 @@ fn limits_of(settings: &MailSettings) -> ListenLimits {
     }
 }
 
-/// Serves each bound listener of `cx` with the placeholder handler. Each listener is taken, so an org of a shard can open.
+/// The listener of inbound mail (port 25): the SMTP session of [`InboundHandler`] serves it.
+const INBOUND_LISTENER: &str = "smtp";
+
+/// The error of a listener `name` that cannot be served.
+fn listener_failed(name: &str, error: &ferrobase_listen::ListenError) -> PackageError {
+    PackageError { code: "mail_listener_failed", message: format!("the listener mailproto.{name} cannot be served: {error}") }
+}
+
+/// Serves the bound listener `smtp` of `instance` with [`InboundHandler`] and `limits` (spec 7.1, 12.1); `None` when it is
+/// not bound. The value of `inbound` does not change it: a package with `inbound = webhook` still serves a bound `smtp`
+/// (spec 13.1).
+fn serve_inbound(instance: &Arc<MailInstance>, limits: ListenLimits) -> Result<Option<Listener>, PackageError> {
+    let Some(bound): Option<BoundListener> = instance.context().take_bound(INBOUND_LISTENER) else { return Ok(None) };
+    // The handle of the package stops the listener with `Listener::stop`; this watch never turns true.
+    let (_never, stop) = tokio::sync::watch::channel(false);
+    let handler = Arc::new(InboundHandler::new(Arc::clone(instance)));
+    bound.serve(limits, handler, stop).map(Some).map_err(|error| listener_failed(INBOUND_LISTENER, &error))
+}
+
+/// Serves each other bound listener of `cx` with the placeholder handler. Each listener is taken, so an org of a shard can
+/// open.
 fn serve_placeholders(cx: &PackageContext, limits: ListenLimits) -> Result<Vec<Listener>, PackageError> {
     let mut listeners = Vec::new();
-    for declared in DECL.listeners {
+    for declared in DECL.listeners.iter().filter(|declared| declared.name != INBOUND_LISTENER) {
         let Some(bound): Option<BoundListener> = cx.take_bound(declared.name) else { continue };
         // The handle of the package stops each listener with `Listener::stop`; this watch never turns true.
         let (_never, stop) = tokio::sync::watch::channel(false);
         let handler = Arc::new(Placeholder { text: closing_text(declared.name) });
-        let listener = bound.serve(limits, handler, stop).map_err(|error| PackageError {
-            code: "mail_listener_failed",
-            message: format!("the listener mailproto.{} cannot be served: {error}", declared.name),
-        })?;
+        let listener = bound.serve(limits, handler, stop).map_err(|error| listener_failed(declared.name, &error))?;
         listeners.push(listener);
     }
     Ok(listeners)
@@ -363,9 +382,10 @@ impl RustPackage for Mail {
         routes
     }
 
-    /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves each bound listener with the
-    /// placeholder handler and starts the tasks of the instance and the extraction task. The handle stops each task and
-    /// waits for it, then stops each listener.
+    /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves the bound listener `smtp` with
+    /// the SMTP session of inbound mail and each other bound listener with the placeholder handler, each with the caps of
+    /// `listen.maxConnections` and `listen.maxPerAddress`, and starts the tasks of the instance and the extraction task.
+    /// The handle stops each task and waits for it, then stops each listener.
     ///
     /// A context with no convert service stops the start (`mail_no_convert`): the text of an attachment comes only from
     /// the convert worker (ruling 21), and the server process never parses an attachment.
@@ -417,7 +437,9 @@ fn start_instance(instance: &Arc<MailInstance>, made: &Arc<Mutex<Made>>) -> Resu
             message: "the context has no convert service: the text of attachments needs the convert worker".to_string(),
         });
     };
-    let listeners = serve_placeholders(instance.context(), limits_of(&instance.settings))?;
+    let limits = limits_of(&instance.settings);
+    let mut listeners: Vec<Listener> = serve_inbound(instance, limits)?.into_iter().collect();
+    listeners.extend(serve_placeholders(instance.context(), limits)?);
     let mut tasks = instance.start_tasks();
     let extractor = Arc::new(ExtractAdapter::new(convert, &instance.settings));
     tasks.push(start_extract_task(instance, extractor));

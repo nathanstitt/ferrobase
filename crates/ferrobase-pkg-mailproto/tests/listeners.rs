@@ -73,15 +73,27 @@ async fn read_all(port: u16) -> String {
     String::from_utf8(bytes).expect("UTF-8")
 }
 
-/// L1 (security T2): each listener writes its close text (`421` for SMTP, `* BYE` for IMAP), reads no command and
-/// closes. After the stop of the package, each port refuses a new connection. The twin of the refusal is the read before
-/// the stop on the same port.
+/// The first line that a connection to `port` reads (with its CRLF); the client then closes.
+async fn first_line(port: u16) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n") {
+        let byte = tokio::time::timeout(HANG_GUARD, stream.read_u8()).await.expect("the server writes a line").expect("read");
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).expect("UTF-8")
+}
+
+/// L1 (security T2; mail-3 Task 13): `smtp` serves the SMTP session of inbound mail (its greeting `220`); each other
+/// listener writes its close text (`421` for submission, `* BYE` for IMAP), reads no command and closes. After the stop of
+/// the package, each port refuses a new connection. The twin of the refusal is the read before the stop on the same
+/// port.
 #[test]
 fn each_placeholder_closes_and_the_stop_ends_it() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
     runtime.block_on(async {
         let expected = BTreeMap::from([
-            ("smtp", "421 4.3.2 not yet served\r\n"),
+            ("smtp", "220 mx.example.test ESMTP\r\n"),
             ("submission", "421 4.3.2 not yet served\r\n"),
             ("submissions", "421 4.3.2 not yet served\r\n"),
             ("imaps", "* BYE not yet served\r\n"),
@@ -104,7 +116,8 @@ fn each_placeholder_closes_and_the_stop_ends_it() {
         }
         assert!(!ports.is_empty());
         for (name, port) in &ports {
-            assert_eq!(read_all(*port).await, expected[name], "{name}");
+            let read = if *name == "smtp" { first_line(*port).await } else { read_all(*port).await };
+            assert_eq!(read, expected[name], "{name}");
         }
         handle.stop().await;
         for (name, port) in &ports {
