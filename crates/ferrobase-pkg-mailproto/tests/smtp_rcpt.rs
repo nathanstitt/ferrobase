@@ -137,7 +137,7 @@ async fn fixture_on(settings: &[(&str, &str)], managers: &[&str], ann_box: bool,
     );
     let inst = match dns {
         Some(dns) => MailInstance::new(Arc::clone(h.cx()), MailSettings::from_context(h.cx()).expect("the settings"), dns),
-        None => MailInstance::of_context(h.cx()).expect("an instance"),
+        None => h.offline_instance(),
     };
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("the address");

@@ -103,6 +103,8 @@ pub struct MailHarness {
     roles: Mutex<BTreeMap<String, String>>,
     /// The JS pool of [`MailHarness::with_registry`].
     js_pool: Option<Arc<Pool>>,
+    /// The files service of the context ([`MailHarness::trim_files`]).
+    files: Arc<Files>,
 }
 
 impl std::fmt::Debug for MailHarness {
@@ -233,8 +235,10 @@ impl MailHarness {
         let limits =
             FileLimits { max_upload_bytes: MAX_UPLOAD_BYTES, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
         // The path of `MailHarness::files_root`.
-        let files = Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
-            .expect("the files service");
+        let files = Arc::new(
+            Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
+                .expect("the files service"),
+        );
         let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
         let scope = PackageScope {
             package: package.clone(),
@@ -263,13 +267,34 @@ impl MailHarness {
             access,
             code: Arc::new(|| Some(Arc::new(NoServerCode) as Arc<dyn ServerCode>)),
             entries: Arc::new(|| None),
-            files: Some(Arc::new(files)),
+            files: Some(Arc::clone(&files)),
         });
         let cx = match convert {
             Some(convert) => cx.with_convert(convert),
             None => cx,
         };
-        MailHarness { auth, files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
+        MailHarness { auth, files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool, files }
+    }
+
+    /// An instance of the context whose resolver is an empty `FakeDns`: each lookup is `NXDOMAIN`, so a test that ends
+    /// the data of a message (the auth checks of Task 11) does no real network lookup.
+    ///
+    /// # Panics
+    /// When the settings do not parse: this is a test helper.
+    #[must_use]
+    pub fn offline_instance(&self) -> Arc<crate::MailInstance> {
+        let dns = crate::dns::FakeDns::from_json(&serde_json::json!({})).expect("the empty DNS table");
+        let settings = crate::MailSettings::from_context(&self.cx).expect("the settings");
+        crate::MailInstance::new(Arc::clone(&self.cx), settings, Arc::new(dns))
+    }
+
+    /// Runs the trim of the files service (`Files::trim`): each unattached file older than the `unattached` limit of
+    /// the harness (one day of the test clock) goes. Gives the number of rows that went.
+    ///
+    /// # Panics
+    /// When the trim fails: this is a test helper.
+    pub async fn trim_files(&self) -> usize {
+        self.files.trim().await.expect("the files trim").rows
     }
 
     /// The context of the package.

@@ -1180,11 +1180,35 @@ impl AuthResults {
     /// check, and DMARC has the cause [`DmarcCause::Internal`] and the policy of the From domain of the index (step 1
     /// then does the DMARC lookups of that domain only).
     pub async fn check_with(dns: Arc<dyn Dns>, envelope: &Envelope, raw: &Bytes, parsed: &ParsedMessage, budget: Duration) -> AuthResults {
+        AuthResults::check_signed_with(dns, envelope, raw, parsed, budget).await.0
+    }
+
+    /// [`AuthResults::check`], and the signature key of the dedupe of the inbound path (Task 11 carry 2, R-MAIL-2): the
+    /// `b=` value, in base64, of the first checked DKIM signature that passes and whose `d=` is the From domain of the
+    /// index or a subdomain of it. `None` when no signature is so: such a message is never a duplicate.
+    pub async fn check_signed(
+        inst: &MailInstance,
+        envelope: &Envelope,
+        raw: &Bytes,
+        parsed: &ParsedMessage,
+    ) -> (AuthResults, Option<String>) {
+        AuthResults::check_signed_with(Arc::clone(&inst.dns), envelope, raw, parsed, AUTH_DEADLINE).await
+    }
+
+    /// [`AuthResults::check_signed`] with the resolver `dns` and the time budget `budget` (see
+    /// [`AuthResults::check_with`]). A check that does not end has no signature key.
+    pub async fn check_signed_with(
+        dns: Arc<dyn Dns>,
+        envelope: &Envelope,
+        raw: &Bytes,
+        parsed: &ParsedMessage,
+        budget: Duration,
+    ) -> (AuthResults, Option<String>) {
         let deadline = tokio::time::Instant::now().checked_add(budget);
         let from_domain = index_from_domain(parsed);
         let failed = |code: &str, policy: DmarcPolicy| {
             tracing::warn!(event = "mail_auth_failed", code, "the auth checks of a message did not run");
-            AuthResults::unchecked(envelope, &from_domain, policy)
+            (AuthResults::unchecked(envelope, &from_domain, policy), None)
         };
         let Ok(mut bridge) = DnsBridge::new(dns) else {
             return failed("resolver", DmarcPolicy::None);
@@ -1323,8 +1347,24 @@ fn header_section_len(raw: &[u8]) -> usize {
     AuthenticatedMessage::parse(raw).map_or(0, |message| message.body_offset())
 }
 
-/// The checks of `mail-auth` from the filled caches of `bridge`, and their results (spec 12.4).
-async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
+/// The signature key of [`AuthResults::check_signed`]: the `b=` of the first checked signature of `checked` that passes
+/// and whose `d=` is `from_domain` or below it, in base64.
+fn signature_key(checked: &[DkimOutput<'_>], from_domain: &str) -> Option<String> {
+    let from = a_label(from_domain);
+    if from.is_empty() {
+        return None;
+    }
+    checked
+        .iter()
+        .filter(|output| *output.result() == mail_auth::DkimResult::Pass)
+        .filter_map(DkimOutput::signature)
+        .find(|signature| is_same_or_below(&signature.d, &from) && !signature.b.is_empty())
+        .map(|signature| data_encoding::BASE64.encode(&signature.b))
+}
+
+/// The checks of `mail-auth` from the filled caches of `bridge`, their results (spec 12.4) and the signature key of
+/// [`AuthResults::check_signed`].
+async fn verify(bridge: &DnsBridge, input: &CheckInput) -> (AuthResults, Option<String>) {
     let resolver = bridge.resolver();
     let spf = resolver.verify_spf(bridge.spf_parameters(input.client, &input.helo, &input.mail_from)).await;
     let mail_from_domain = spf_domain(&input.mail_from, &input.helo);
@@ -1350,8 +1390,9 @@ async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
         None => DmarcOutput::default(),
     };
     let iprev = resolver.verify_iprev(bridge.parameters(AuthCheck::Iprev, input.client)).await;
+    let key = signature_key(&checked, &input.from_domain);
 
-    AuthResults {
+    let results = AuthResults {
         spf: SpfResult { result: spf_result(spf.result()), domain: spf.domain().to_string() },
         dkim: dkim_results(&outputs),
         dmarc: if input.two_domains {
@@ -1364,7 +1405,8 @@ async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
             result: iprev_result(iprev.result()),
             name: (*iprev.result() == mail_auth::IprevResult::Pass).then(|| bridge.confirmed_name(input.client)).flatten(),
         },
-    }
+    };
+    (results, key)
 }
 
 fn spf_result(result: mail_auth::SpfResult) -> AuthResult {

@@ -232,6 +232,24 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
     }
 }
 
+impl ParsedMessage {
+    /// The parse of the same bytes after a prefix of `len` bytes (plan mail-3, ruling 28: the trace block above the
+    /// received bytes). Each part range moves by `len`; the top-level header block (a range that starts at 0) stays at 0
+    /// and grows by `len`, so it holds the prefix.
+    #[must_use]
+    pub fn with_prefix(mut self, len: u64) -> ParsedMessage {
+        for part in &mut self.parts {
+            if part.header[0] == 0 {
+                part.header[1] = part.header[1].saturating_add(len);
+            } else {
+                part.header[0] = part.header[0].saturating_add(len);
+            }
+            part.body[0] = part.body[0].saturating_add(len);
+        }
+        self
+    }
+}
+
 /// The thread key of a subject (ruling 15): each reply or forward prefix (`Re:`, `Re[2]:`, `Fwd:`, `Fw:`, `AW:`, `WG:`,
 /// `SV:`, `Antw:`) and each `[list]` tag is removed from the front again and again, white space is folded, and the text
 /// is lower case. A subject that is only prefixes gives an empty key.
@@ -638,4 +656,40 @@ fn calendar_part(part: MessagePart<'_>, max_bytes: usize) -> Option<CalendarPart
     };
     let method = cut_bytes(from_type.or_else(from_text)?.trim(), 64).to_ascii_uppercase();
     (!method.is_empty()).then_some(CalendarPart { method, ical })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+
+    /// The id, the header range and the body range of each entry.
+    fn ranges(parsed: &ParsedMessage) -> Vec<(String, [u64; 2], [u64; 2])> {
+        parsed.parts.iter().map(|part| (part.id.clone(), part.header, part.body)).collect()
+    }
+
+    /// Ruling 28: the ranges of `with_prefix` are the ranges of a parse of the prefix and the bytes, for a message of one
+    /// part (its header block starts at 0 and holds the prefix), a multipart message and a message that does not parse.
+    #[test]
+    fn with_prefix_gives_the_ranges_of_the_stored_bytes() {
+        let prefix = b"Return-Path: <x@b.test>\r\nReceived: from c.test by mx.a.test; 1 Jan 2027 00:00:00 +0000\r\n";
+        let len = u64::try_from(prefix.len()).unwrap_or(u64::MAX);
+        let single = b"From: a@b.test\r\nSubject: one\r\n\r\nhello\r\n".as_slice();
+        let multi = b"From: a@b.test\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+                      one\r\n--b\r\nContent-Type: application/pdf\r\n\r\nPDF\r\n--b--\r\n"
+            .as_slice();
+        for raw in [single, multi] {
+            let moved = parse_message(raw, &LIMITS).with_prefix(len);
+            let stored = parse_message(&[prefix.as_slice(), raw].concat(), &LIMITS);
+            assert!(!moved.parts.is_empty());
+            assert_eq!(ranges(&moved), ranges(&stored), "{}", String::from_utf8_lossy(raw));
+        }
+        let moved = parse_message(single, &LIMITS).with_prefix(len);
+        assert_eq!(moved.parts[0].header[0], 0, "the top-level header block starts at 0");
+        assert_eq!(moved.parts[0].header[1], len + 32, "and holds the prefix");
+
+        let unparsed = parse_message(b"no header line\n", &LIMITS).with_prefix(len);
+        assert_eq!((unparsed.parts[0].header, unparsed.parts[0].body), ([0, len], [len, 15]));
+    }
 }

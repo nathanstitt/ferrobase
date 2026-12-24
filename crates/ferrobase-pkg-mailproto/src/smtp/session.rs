@@ -53,13 +53,14 @@ use crate::instance::MailInstance;
 use ferrobase_packages::package_data::DataError;
 
 use crate::dnsbl::{DnsblLookup, DnsblResult};
+use crate::filters::InboundPath;
 use crate::model::Verdict;
 use crate::quota::{QuotaRoom, room};
 use crate::route::{Recipient, RouteError, is_role_address, resolve, targets};
 use crate::settings::DnsblAction;
 use crate::store::blob::RawError;
 use crate::store::parse::MAX_HEADER_BLOCK_BYTES;
-use crate::store::trace::{Prepared, prepare};
+use crate::store::trace::prepare;
 
 /// The most messages of one instance whose bytes are in memory at the end of their data, for the auth checks, the parse,
 /// the filters and the store (ruling 7). Another end of data waits for a place, in [`DATA_PLACE_WAIT`].
@@ -278,7 +279,7 @@ impl RcptRefusal {
     }
 
     /// The reply in the form of the codec.
-    fn as_reply(&self) -> Reply {
+    pub(crate) fn as_reply(&self) -> Reply {
         let (code, status, _, text) = self.parts();
         Reply { code, status, text }
     }
@@ -1123,7 +1124,13 @@ impl SmtpSession {
         if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
             return refuse(codec::HEADER_TOO_BIG, "header_too_large", total);
         }
-        Ended::Reply(accept(transaction, &prepared))
+        let outcome = crate::inbound::deliver(&self.inst, id, transaction.envelope.clone(), prepared, InboundPath::Smtp).await;
+        let reply = outcome.reply(id);
+        if reply.code >= 400 {
+            return refuse(reply, "delivery", total);
+        }
+        tracing::debug!(event = "mail_smtp_data_accepted", id = session, transaction = id, bytes = total, "a message was accepted");
+        Ended::Reply(reply)
     }
 
     /// `STARTTLS` (RFC 3207): the replies that wait are written, the listen layer drops each byte that the client sent
@@ -1163,19 +1170,6 @@ impl SmtpSession {
             }
         }
     }
-}
-
-/// The last step of the end of the data: a message that passed the checks of the session. Task 11 replaces it with
-/// `inbound::receive` (the auth checks, the filters and the store); until then it stores nothing and answers
-/// `250 2.0.0 Ok <id>`, so that the transaction can be tested.
-fn accept(transaction: &Transaction, prepared: &Prepared) -> Reply {
-    tracing::debug!(
-        event = "mail_smtp_data_accepted",
-        id = transaction.id.as_str(),
-        bytes = prepared.stripped.len(),
-        "a message passed the checks of the session"
-    );
-    codec::accepted(&transaction.id)
 }
 
 /// Writes the end line of the session `id` of `inst`.

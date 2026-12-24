@@ -12,6 +12,7 @@ pub mod folders;
 pub mod follower;
 pub mod http;
 pub mod ids;
+pub mod inbound;
 pub mod instance;
 pub mod members;
 pub mod model;

@@ -70,6 +70,14 @@ pub struct MailInstance {
     /// (see [`QuotaFault`]).
     #[cfg(feature = "test-support")]
     quota_fault: Mutex<Option<QuotaFault>>,
+    /// A test seam (feature `test-support`): the delivery write fails for each mailbox for which it gives `true` (see
+    /// [`StoreFault`]).
+    #[cfg(feature = "test-support")]
+    store_fault: Mutex<Option<StoreFault>>,
+    /// A test seam (feature `test-support`): it changes the result of the filter chain of a delivery (see
+    /// [`FilterOverride`]).
+    #[cfg(feature = "test-support")]
+    filter_override: Mutex<Option<FilterOverride>>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
     /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
@@ -168,6 +176,22 @@ pub type ThreadsFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[cfg(feature = "test-support")]
 pub type QuotaFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// The test seam of the delivery write (plan mail-3, Task 11, D4): it gets the id of a mailbox, and `true` adds to the
+/// copy of that mailbox one private statement that the database refuses (a NULL key), so the one transaction of the
+/// delivery fails with `StoreError::Data(Storage)` at that copy and rolls back each copy.
+#[cfg(feature = "test-support")]
+pub type StoreFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The test seam of the filter chain of a delivery (plan mail-3, Task 11, D5): it gets the result of the chain and gives
+/// the result that the delivery uses.
+#[cfg(feature = "test-support")]
+pub type FilterOverride = Arc<dyn Fn(crate::filters::FilterResult) -> crate::filters::FilterResult + Send + Sync>;
+
+/// The statement of [`StoreFault`]: the key of `_mailproto_after_commit` is `NOT NULL`, so the insert always fails.
+#[cfg(feature = "test-support")]
+const STORE_FAULT_SQL: &str = "INSERT INTO \"_mailproto_after_commit\" (\"id\", \"kind\", \"message\", \"mailbox\", \"user\", \"created_at\", \"attempts\", \
+     \"next_at\") VALUES (NULL, 'fault', '', '', '', 0, 0, 0)";
+
 /// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
 /// when no other read holds the gate.
 pub(crate) struct HtmlGate<'a> {
@@ -233,6 +257,10 @@ impl MailInstance {
             threads_fault: Mutex::default(),
             #[cfg(feature = "test-support")]
             quota_fault: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            store_fault: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            filter_override: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
             hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
@@ -639,6 +667,59 @@ impl MailInstance {
             let _ = mailbox;
             false
         }
+    }
+
+    /// Sets the test seam of the delivery write (feature `test-support`): see [`StoreFault`].
+    #[cfg(feature = "test-support")]
+    pub fn set_store_fault(&self, fault: StoreFault) {
+        *self.store_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Removes the test seam of the delivery write (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub fn clear_store_fault(&self) {
+        *self.store_fault.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The private statement that the test seam adds to the copy of `mailbox` (feature `test-support`); `None` with no
+    /// fault, and always `None` without the feature.
+    pub(crate) fn store_fault_write(&self, mailbox: &str) -> Option<crate::store::pending::PrivateWrite> {
+        #[cfg(feature = "test-support")]
+        {
+            let fault = self.store_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            fault
+                .is_some_and(|fault| fault(mailbox))
+                .then(|| crate::store::pending::PrivateWrite { sql: STORE_FAULT_SQL, values: Vec::new() })
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mailbox;
+            None
+        }
+    }
+
+    /// Sets the test seam of the filter chain of a delivery (feature `test-support`): see [`FilterOverride`].
+    #[cfg(feature = "test-support")]
+    pub fn set_filter_override(&self, change: FilterOverride) {
+        *self.filter_override.lock().unwrap_or_else(PoisonError::into_inner) = Some(change);
+    }
+
+    /// The result of the filter chain after the test seam (feature `test-support`); without the feature, `result`.
+    pub(crate) fn filter_override(&self, result: crate::filters::FilterResult) -> crate::filters::FilterResult {
+        #[cfg(feature = "test-support")]
+        {
+            let change = self.filter_override.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(change) = change {
+                return change(result);
+            }
+        }
+        result
+    }
+
+    /// Removes the test seam of the quota step (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub fn clear_quota_fault(&self) {
+        *self.quota_fault.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Whether the test seam makes the summaries of `mailbox` fail (feature `test-support`; else `false`).

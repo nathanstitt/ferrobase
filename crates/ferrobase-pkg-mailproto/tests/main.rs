@@ -13,6 +13,7 @@ mod filters_external;
 mod filters_registry;
 mod follow;
 mod http;
+mod inbound_deliver;
 mod instance;
 mod listeners;
 mod parse;

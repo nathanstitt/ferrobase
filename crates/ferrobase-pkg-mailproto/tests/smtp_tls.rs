@@ -114,7 +114,7 @@ async fn fixture(settings: &[(&str, &str)], mode: TlsMode, with_tls: bool) -> Fx
     .collect();
     h.system().insert("mailproto/domains", row).expect("the domain row");
     catch_all(&h);
-    let inst = MailInstance::of_context(h.cx()).expect("an instance");
+    let inst = h.offline_instance();
     let (tls, ca) = pki();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("the address");

@@ -376,6 +376,9 @@ const messages = collection({
         // The reason codes of the filters (spec 14): at most 16 codes of [a-z0-9_] (1 to 64 characters), one space between.
         reasons: text(),
         envelope_from: text(),
+        // The `b=` value (base64) of the verified DKIM signature, aligned with the From domain, of an inbound copy: the
+        // dedupe key of the inbound path with `message_id` (R-MAIL-2). Null when the copy has no such signature.
+        dkim_b: text(),
         delivered_to: relation('addresses', { onDelete: 'setNull' }),
         sent_by: relation('users', { onDelete: 'setNull' }),
         html: file(),

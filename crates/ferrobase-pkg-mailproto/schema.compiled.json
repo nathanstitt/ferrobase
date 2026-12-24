@@ -2452,6 +2452,10 @@
           "type": "text",
           "required": false
         },
+        "dkim_b": {
+          "type": "text",
+          "required": false
+        },
         "delivered_to": {
           "type": "relation",
           "target": "addresses",
