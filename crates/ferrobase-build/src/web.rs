@@ -293,9 +293,16 @@ pub(crate) fn import_chain(resolved: &Resolutions, entry: &str, importer: &str) 
     chain
 }
 
-/// A refused import of server code: the importer as an error names it, the import as written, and the import chain
-/// (`BuildError::ServerCodeImported`).
-pub(crate) type Refused = (String, String, Vec<String>);
+/// A refused import of server code: the importer as an error names it, the import as written, the import chain and the
+/// hint (`BuildError::ServerCodeImported`).
+pub(crate) type Refused = (String, String, Vec<String>, Option<Box<str>>);
+
+/// The hint of a refused import whose target is the module `target` (`None`: `ferrobase:server`), from the guard.
+pub(crate) fn refused_hint(server_code: &crate::server_module::ServerCode, target: Option<&str>) -> Option<Box<str>> {
+    let file = split_query(target?).0;
+    let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
+    server_code.inline_type_hint(&canonical).map(Box::from)
+}
 
 /// The virtual module that the server build gives to the hook files.
 pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
@@ -358,8 +365,14 @@ impl OneEntryPlugin {
     /// `importer_id` `None`, no chain), a virtual module, or a file whose name the map gives.
     fn refuse_as(&self, importer: String, importer_id: Option<&str>, specifier: &str, target: Option<&str>) -> anyhow::Error {
         let chain = importer_id.map_or_else(Vec::new, |id| self.chain_to(id, specifier, target));
-        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string(), chain: chain.clone() };
-        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string(), chain));
+        let hint = refused_hint(&self.server_code, target);
+        let error = BuildError::ServerCodeImported {
+            importer: importer.clone(),
+            import: specifier.to_string(),
+            chain: chain.clone(),
+            hint: hint.clone(),
+        };
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string(), chain, hint));
         anyhow::anyhow!(error)
     }
 
@@ -1728,8 +1741,8 @@ impl PluginState {
     pub(crate) fn take_error(&self) -> Option<BuildError> {
         let mut refused = std::mem::take(&mut *self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         refused.sort();
-        if let Some((importer, import, chain)) = refused.into_iter().next() {
-            return Some(BuildError::ServerCodeImported { importer, import, chain });
+        if let Some((importer, import, chain, hint)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import, chain, hint });
         }
         let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         unsupported.sort_by(|a, b| a.0.cmp(&b.0));

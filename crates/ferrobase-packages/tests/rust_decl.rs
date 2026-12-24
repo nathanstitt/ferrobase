@@ -415,6 +415,8 @@ fn a_rust_decl_compiles_its_client() {
     assert_eq!((screen.id.as_str(), screen.label.as_str(), screen.component.as_str()), ("main", "Main", "settings/main"));
     assert_eq!(manifest.client.routes.as_deref(), Some("routes"));
     assert_eq!(manifest.client.help.as_deref(), Some("help"));
+    // Ruling 15 of plan wrong-side-imports: a decl has no `client.only`; the whole companion is client code.
+    assert_eq!(manifest.client.only, Vec::<String>::new());
     assert_eq!(
         manifest.client.help_tokens.iter().map(|(token, source)| (token.as_str(), source.setting.as_str())).collect::<Vec<_>>(),
         [("fbclient-greeting", "greeting")]
