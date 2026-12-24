@@ -334,6 +334,19 @@ impl SessionKindValue {
             SessionKindValue::Server => "server",
         }
     }
+
+    /// The kinds that may read the audit log as a manager or as a superuser (design of the audit log, sections 10 and
+    /// 12.6): a sign-in session, an impersonation session, and server code that acts as a user (`db.as(user)`, which names
+    /// no session, so only the users row of the user counts). An API token never does, also when its user is a superuser
+    /// or a manager. The read API (`PackageData::audit_log`) and the manager and superuser branches of `_auditTarget` (the
+    /// read rule of `audit`, on the sync, find and read paths) use this one list.
+    pub const AUDIT_READERS: [SessionKindValue; 3] = [SessionKindValue::User, SessionKindValue::Impersonation, SessionKindValue::Server];
+
+    /// True when the kind is in [`SessionKindValue::AUDIT_READERS`].
+    #[must_use]
+    pub fn reads_audit(self) -> bool {
+        SessionKindValue::AUDIT_READERS.contains(&self)
+    }
 }
 
 /// The values of a session that a rule can read (1c spec section 22a). They are fixed for the life of a connection.

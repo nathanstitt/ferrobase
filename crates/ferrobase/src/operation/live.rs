@@ -806,9 +806,15 @@ impl Operations {
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let operator = context.live.current().operator.clone();
-        let app = crate::app::App::load_in(&app_dir, &data, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
-            .await
-            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+        let app = crate::app::App::load_in(
+            &app_dir,
+            &data,
+            &crate::core_package::ManagerRoles::of(&dir.auth),
+            self.parts.rust_packages.clone(),
+            &operator,
+        )
+        .await
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
         let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;

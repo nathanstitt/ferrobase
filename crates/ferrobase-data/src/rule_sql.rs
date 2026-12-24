@@ -25,11 +25,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    audit::is_audit,
+    audit::{AUDIT_EVENT_OP, AuditReaders, is_audit},
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, PackageName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
-    scalar::{Row, Scalar, User},
+    scalar::{Row, Scalar, SessionKindValue, User},
     schema::{Collection, Field, FieldType, Schema},
 };
 
@@ -435,24 +435,50 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// The SQL of `_auditTarget` (design of the audit log, section 5.1): the `OR` of these branches, from the audit set of the
 /// schema, in address order.
 ///
-/// - The superuser: `(EXISTS (SELECT 1 FROM "users" AS o<N> WHERE o<N>."id" IS ? AND o<N>."superuser" IS ?))`, the
-///   `exists` node of `users` with `id = _user.id` and `superuser = true`.
+/// - The superuser: `((? IN (?, ?, ?)) AND (EXISTS (SELECT 1 FROM "users" AS o<N> WHERE o<N>."id" IS ? AND
+///   o<N>."superuser" IS ?)))`: the session kind may read the audit log ([`audit_session_sql`]), and the `exists` node of
+///   `users` with `id = _user.id` and `superuser = true`.
 /// - For each registered collection `c` with the read rule `R`:
 ///   `(<collection> IS ? AND EXISTS (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record> AND <R on t>))`.
 /// - For each registered `c` with a parent field into `p`, whose read rule is `P`: `(<collection> IS ? AND NOT EXISTS
 ///   (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record>) AND EXISTS (SELECT 1 FROM "<p>" AS t WHERE t."id" IS <parent>
 ///   AND <P on t>))`.
+/// - For each registered `c` with `readers: managers`, when the set has manager roles ([`crate::AuditSet::managers`], the roles
+///   that `is_manager` of auth accepts): `(<collection> IS ? AND (? IN (SELECT value FROM json_each(?))))`, with the role
+///   of the user and the JSON list of the roles bound. It reads no record, so it covers a deleted record with no parent.
+///   An empty list gives no such branch.
+/// - When the set has manager roles: `((<op> COLLATE BINARY IS ?) AND (<collection> IS NULL) AND (? IN (SELECT value FROM
+///   json_each(?))))`, with `event`, the role and the list bound: each manager reads each event of a package that names no
+///   collection. An empty list gives no such branch.
+/// - Each manager branch also has the session term `(? IN (?, ?, ?))` ([`audit_session_sql`]): an API token of a manager
+///   or of a superuser reads no row through these branches, as the read API refuses it. It still reads the rows that a
+///   record branch or a parent branch gives it.
+///
+/// The record branch and the parent branch also have `(<op> COLLATE BINARY IS NOT ?)` with `event` bound
+/// ([`not_event`]): the readers of a record do not read an event that names it. The superuser branch and the manager
+/// branch read events too.
 ///
 /// The address of `c` is a bound value. Each table name comes from a validated collection name, as in `exists_sql`, and
 /// takes the schema prefix of the context (`main.` in a read as a user, `read_fragment`). The rules on `t` take their `exists` aliases from the same counter as the rest of the rule, so no alias appears twice. The
 /// branches fail closed: a collection that the schema lacks, or whose rule does not compile (its record branch and its
 /// parent branch both go: only a superuser reads its rows), and a parent whose collection or rule does not compile, give
 /// no branch. A collection with no read rule has none either. The rule of a collection other than `audit` never
-/// compiles here (`compiles`), so no rule reads itself.
+/// compiles here (`compiles`), so no rule reads itself. These exits remove only the record and parent branches: for a
+/// `managers` collection, each manager also reads its rows when its record rule does not compile, or when it has no
+/// read rule, because the manager branch reads no rule of the collection.
 pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
     let mut branches = Vec::new();
     if let Some(superuser) = superuser_sql(context, next) {
-        branches.push(superuser);
+        branches.push(joined(vec![audit_session_sql(context.user), superuser], " AND ").wrapped());
+    }
+    let managers = manager_list(context.schema.audit().managers());
+    // An event of a package with no collection: each manager reads it. An event of a `managers` collection is read through
+    // the manager branch of its collection below; an event of a `rule` collection passes no record or parent branch
+    // (`not_event`), so only a superuser reads it.
+    if let Some(list) = &managers {
+        branches.push(
+            joined(vec![only_event(context.columns), no_collection(context.columns), manager_sql(context.user, list)], " AND ").wrapped(),
+        );
     }
     for (collection, entry) in context.schema.audit().iter() {
         // A package registers only its own collections, so `audit` is never in the set; if it were, its branch would
@@ -460,10 +486,17 @@ pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
         if is_audit(collection) {
             continue;
         }
-        let Some(own) = target_sql(context, collection, "record", next) else { continue };
         // The address is a bound value, never text of the statement.
         let same = || plain(&context.columns.field("collection"), &Sql::new("?", vec![Scalar::Text(collection.to_string())]));
-        branches.push(joined(vec![same(), own], " AND ").wrapped());
+        // The manager branch needs no record and no parent: it covers the rows of a deleted record too. A collection that
+        // the schema lacks gives none.
+        if let (AuditReaders::Managers, Some(list)) = (entry.readers, &managers)
+            && context.schema.collections.contains_key(collection)
+        {
+            branches.push(joined(vec![same(), manager_sql(context.user, list)], " AND ").wrapped());
+        }
+        let Some(own) = target_sql(context, collection, "record", next) else { continue };
+        branches.push(joined(vec![same(), not_event(context.columns), own], " AND ").wrapped());
         let Some(parent) = &entry.parent else { continue };
         let target =
             context.schema.collections.get(collection).and_then(|c| c.fields.get(parent)).and_then(|field| match &field.field_type {
@@ -486,12 +519,58 @@ pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
             ),
             record.params,
         );
-        branches.push(joined(vec![same(), gone, parent_rule], " AND ").wrapped());
+        branches.push(joined(vec![same(), not_event(context.columns), gone, parent_rule], " AND ").wrapped());
     }
     if branches.is_empty() {
         return Sql::new("(0)", vec![]);
     }
     joined(branches, " OR ").wrapped()
+}
+
+/// `(<op> COLLATE BINARY IS NOT ?)` with `event` bound: the row is a record row, not an event. An event of a package
+/// can name a record, but the record's readers do not read it; only a superuser and a manager branch do.
+fn not_event(columns: &Columns<'_>) -> Sql {
+    let op = columns.field("op");
+    Sql::new(format!("({} COLLATE BINARY IS NOT ?)", op.text), [op.params, vec![Scalar::Text(AUDIT_EVENT_OP.to_string())]].concat())
+}
+
+/// `(<op> COLLATE BINARY IS ?)` with `event` bound: the row is an event of a package.
+fn only_event(columns: &Columns<'_>) -> Sql {
+    let op = columns.field("op");
+    Sql::new(format!("({} COLLATE BINARY IS ?)", op.text), [op.params, vec![Scalar::Text(AUDIT_EVENT_OP.to_string())]].concat())
+}
+
+/// `(<collection> IS NULL)`: the event names no collection.
+fn no_collection(columns: &Columns<'_>) -> Sql {
+    let collection = columns.field("collection");
+    Sql::new(format!("({} IS NULL)", collection.text), collection.params)
+}
+
+/// The roles of a manager as one JSON list for a bound `json_each`; `None` for no role (no manager branch).
+fn manager_list(managers: &[String]) -> Option<String> {
+    if managers.is_empty() {
+        return None;
+    }
+    serde_json::to_string(managers).ok()
+}
+
+/// `(? IN (SELECT value FROM json_each(?))) AND (? IN (?, ?, ?))`: the role of the user (`_user.role`, bound as in each
+/// rule) is in `list`, the bound JSON list of the roles of a manager, and the session may read the audit log
+/// ([`audit_session_sql`]).
+fn manager_sql(user: &User, list: &str) -> Sql {
+    let role = Sql::new("(? IN (SELECT value FROM json_each(?)))", vec![Scalar::Text(user.role.clone()), Scalar::Text(list.to_string())]);
+    joined(vec![role, audit_session_sql(user)], " AND ")
+}
+
+// The text of `audit_session_sql` has one `?` for each kind of the list.
+const _: () = assert!(SessionKindValue::AUDIT_READERS.len() == 3);
+
+/// `(? IN (?, ?, ?))`: the session kind of the user (`_session.kind`, bound as a `_session` rule binds it) is one of
+/// [`SessionKindValue::AUDIT_READERS`], each bound. The read API refuses each other kind (an API token) with the same
+/// list, so the manager and superuser branches give a token no row that `auditLog` refuses it.
+fn audit_session_sql(user: &User) -> Sql {
+    let kinds = SessionKindValue::AUDIT_READERS.iter().map(|kind| Scalar::Text(kind.as_str().to_string()));
+    Sql::new("(? IN (?, ?, ?))", std::iter::once(Scalar::Text(user.session.kind.as_str().to_string())).chain(kinds).collect())
 }
 
 /// The branch of a superuser: the `exists` node on `users` with `id = _user.id` and `superuser = true`; `None` when the

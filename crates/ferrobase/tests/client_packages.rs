@@ -59,7 +59,7 @@ const WITH_TOKENS: &str = "export default {
 ";
 
 async fn load(app: &Path) -> App {
-    App::load(app, &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap()
+    App::load(app, &ferrobase::core_package::ManagerRoles::NONE, ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap()
 }
 
 #[tokio::test]

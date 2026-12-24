@@ -121,6 +121,13 @@ pub(crate) fn is_manager(settings: &AuthSettings, role: &str) -> bool {
     settings.role_rank(role) < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role)
 }
 
+/// Each role that `is_manager` accepts, in the order of `auth.managerRoles`: the roles of a manager in a read rule
+/// (the audit log binds them), so that the rule and the checks of auth have one definition of a manager.
+#[must_use]
+pub fn manager_roles(settings: &AuthSettings) -> Vec<String> {
+    settings.manager_roles.iter().filter(|role| is_manager(settings, role)).cloned().collect()
+}
+
 /// The refusal of a check inside a write transaction: the check gives the writer an error, so that the batch rolls
 /// back, and keeps its auth error here for the caller.
 #[derive(Clone, Default)]

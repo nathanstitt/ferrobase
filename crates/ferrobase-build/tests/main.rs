@@ -48,6 +48,7 @@ mod resolve;
 mod routes;
 mod schema;
 mod seed_entry;
+mod server_client_code;
 mod server_module;
 mod server_packages;
 mod sources;

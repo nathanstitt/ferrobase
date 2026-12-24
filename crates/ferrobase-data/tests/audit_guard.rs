@@ -43,7 +43,10 @@ fn demo() -> PackageName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
     schema.merge(Schema::from_compiled(&demo(), DEMO).unwrap()).unwrap();
-    schema.set_audit(AuditSet::new([(items(), AuditEntry { fields: vec!["title".into()], parent: None })]));
+    schema.set_audit(AuditSet::new([(
+        items(),
+        AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers: ferrobase_data::AuditReaders::Rule },
+    )]));
     schema.validate().unwrap();
     schema
 }

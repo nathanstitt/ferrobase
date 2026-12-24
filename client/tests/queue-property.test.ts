@@ -449,6 +449,19 @@ describe('the property of the offline queue against the real server', () => {
         await server.stop()
     })
 
+    // The runs of each id prefix so far. The server of the file keeps the rows of each run, and the models start with no
+    // row, so no two runs share an id: a run with a planted defect has a letter of its own (it would read the rows of the
+    // seed's own run), and a second run of a prefix gets its count. The first run of a prefix has the same ids in each
+    // run of the file, so a replay (`-t`) has the ids of the log.
+    const prefixes = new Map<string, number>()
+
+    function idPrefix(seed: number, options: RunOptions): string {
+        const letter = options.newKeys === true ? 'n' : options.design === 'wait' ? 'w' : options.heldMark === true ? 'h' : 'q'
+        const count = (prefixes.get(`${letter}${seed}`) ?? 0) + 1
+        prefixes.set(`${letter}${seed}`, count)
+        return count === 1 ? `${letter}${seed}` : `${letter}${count}-${seed}`
+    }
+
     async function run(seed: number, options: RunOptions = {}): Promise<Counts> {
         const pick = random(seed)
         // A second stream, for a choice that a later change added (the choices of `pick` stay those of the seed).
@@ -456,7 +469,8 @@ describe('the property of the offline queue against the real server', () => {
         const design = options.design ?? 'queue'
         const counts = noCounts()
         const steps: string[] = []
-        const ids =(user: string) => Array.from({ length: POOL }, (_, index) => testId(`q${seed}${user[0]}${index}`))
+        const prefix = idPrefix(seed, options)
+        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${prefix}${user[0]}${index}`))
         const allIds = [...ids('alice'), ...ids('bob')]
         let titles = 0
         let violation: string | null = null
@@ -593,6 +607,12 @@ describe('the property of the offline queue against the real server', () => {
                 settling = incarnation.notes.delete(id)
                 steps.push(`${client.user}: delete ${id}`)
             } else {
+                // An update that changes nothing makes no transaction with a mutation, so no add: the run would count an
+                // add that never comes and wait for it at a later step. Titles are unique in a run, so a row with this
+                // title is one that the run did not write.
+                if (incarnation.notes.get(id)?.title === title) {
+                    throw new Error(`${client.user}: an update of ${id} to ${title} changes nothing: the row has that title already (a row of another run?)`)
+                }
                 settling = incarnation.notes.update(id, (draft) => {
                     draft.title = title
                 })
@@ -968,6 +988,14 @@ describe('the property of the offline queue against the real server', () => {
     // Seed 7004 of CI: a held mark with a later add behind it, while the commits of the other user came.
     it(HELD_MARK, async () => {
         await run(7100, { heldMark: true })
+    })
+
+    // The server of the file keeps the rows of each run, and the models start with no row. A run that read the rows of
+    // an earlier run would fail the property with no defect (or hang: an update to the title that the row has already
+    // makes no write, and the run waits for its add), and a planted defect would then seem to be found.
+    it('a second run of a seed on the same server holds the property: no run reads the rows of an earlier run', async () => {
+        await run(7005)
+        await run(7005)
     })
 
     it('the runs made refusals, lost answers, client restarts, server restarts with a new id, and checks of the hold while entries waited', () => {

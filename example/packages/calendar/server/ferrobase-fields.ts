@@ -4,7 +4,7 @@ import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
     app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
-    audit: fieldRefs('audit', ['id', 'at', 'op', 'collection', 'record', 'parent', 'actor_kind', 'actor']),
+    audit: fieldRefs('audit', ['id', 'at', 'op', 'collection', 'record', 'parent', 'actor_kind', 'actor', 'kind', 'package']),
     'calendar/calendars': fieldRefs('calendar/calendars', ['id', 'owner', 'name', 'description', 'color', 'timezone', 'sort', 'deleted_at']),
     'calendar/events': fieldRefs('calendar/events', ['id', 'calendar', 'ics', 'ics_mark', 'dav_name', 'ical_uid', 'kind', 'title', 'description', 'location', 'start', 'ends', 'all_day', 'timezone', 'recurrence', 'recurrence_end', 'status', 'due', 'busy_status', 'organizer_email', 'updated', 'deleted_at']),
     'calendar/members': fieldRefs('calendar/members', ['id', 'calendar', 'user', 'role', 'color']),

@@ -836,7 +836,7 @@ impl PackageContext {
     #[must_use]
     pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
         let may_write = caller.scopes().is_none_or(|scopes| scopes.write);
-        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write)
+        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write, caller.scopes().is_some())
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the
