@@ -5,29 +5,43 @@
 //! connection is reused after a cut in the middle of a command. The cost is one TCP and TLS handshake and one `AUTH`
 //! for each mail. `lettre` 0.11.26 has no timeout for a read or a write on the async transport (its `timeout` bounds
 //! only the TCP connect), so the bound of `SmtpConfig::timeout` on the permits and the send together is the only one.
-//! A mail that times out after `DATA` can still be taken by the server (it may answer late): `Timeout` does not mean
-//! "not sent".
+//! Where the send stood when it failed decides the error (ruling R12): each send has one flag "the dot is sent", set the
+//! moment before the end-of-data dot is written. A failure with no 4xx or 5xx reply after that moment (a close, a fault,
+//! the deadline) is `Unconfirmed`: the server may have taken the mail. Before it, the mail was certainly not sent.
+//!
+//! The send drives `lettre`'s `AsyncSmtpConnection` itself (ruling C20), so a refused recipient does not stop the send:
+//! the mail goes to the recipients that the server took, and `Delivered::refused` names the others by their index.
 //!
 //! No line of this module holds the host, an address, a subject or the password. The `Display` and `Debug` of a
 //! `lettre` error are never used: their text can hold an address or the reply of the server (fact F8). Only the kind
-//! of the error and the SMTP code are used.
+//! of the error and the SMTP code are used. The one exception is the reply text of a refused recipient (ruling C21):
+//! it is logged in one `warn` line, with each word that holds `@` replaced by `<address>` (see `logged_reply`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
-use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters, TlsVersion};
-use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+use lettre::address::Envelope;
+use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, DEFAULT_MECHANISMS};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, CertificateStore, TlsParameters, TlsVersion};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter, ServerInfo};
+use lettre::transport::smtp::response::{Response, Severity};
 use rustls_pki_types::CertificateDer;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
 
-type Transport = AsyncSmtpTransport<Tokio1Executor>;
-
 const MAX_POOL: usize = 64;
+
+/// The version of `lettre` that the steps of `Connector::open` and `send_on` were copied from. A test compares it with
+/// `Cargo.lock`; only that test reads it.
+#[cfg(test)]
+const COPIED_FROM_LETTRE: &str = "0.11.26";
+
+/// The longest reply text of a refused recipient in the log, in bytes.
+const MAX_LOGGED_REPLY: usize = 512;
 
 /// How the connection is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,11 +174,14 @@ pub enum Lane {
     App,
 }
 
-/// A mail that the server took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A mail that the server took, for at least one recipient.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     /// The reply code.
     pub code: u16,
+    /// The indexes into `message.envelope().to()` of the recipients that the server refused (4xx or 5xx), ascending.
+    /// The mail went to the others. An index holds no address, so `Debug` holds none.
+    pub refused: Vec<usize>,
 }
 
 /// Why a mail was not sent. The text holds no address, no subject and no reply text.
@@ -192,11 +209,15 @@ pub enum SendError {
     #[error("the SMTP server did not answer in time")]
     Timeout,
     /// No password, or the server refused it.
-    #[error("the SMTP credentials are not set or were refused")]
+    #[error("the SMTP credentials are not set or were refused: check mail.smtp.username and mail.smtp.password")]
     Credentials,
-    /// The sender is stopped.
+    /// The sender is stopped, or its task was lost. Where the send stood is in the dot flag of the caller.
     #[error("the mail sender is stopped")]
     Closed,
+    /// The whole mail and the end-of-data dot were sent, and no 4xx or 5xx reply came: the connection closed or failed,
+    /// the reply was of the wrong class, or the deadline fired. The server may have taken the mail.
+    #[error("the SMTP server got the whole mail but gave no answer: the mail may be sent")]
+    Unconfirmed,
 }
 
 impl SendError {
@@ -210,6 +231,7 @@ impl SendError {
             SendError::Timeout => "timeout",
             SendError::Credentials => "credentials",
             SendError::Closed => "closed",
+            SendError::Unconfirmed => "unconfirmed",
         }
     }
 
@@ -255,8 +277,8 @@ struct Inner {
     connections: Arc<Semaphore>,
     /// `max(1, pool - 1)` permits: the mail of server code, so that one connection is left for auth.
     app: Arc<Semaphore>,
-    /// The transport and the generation of the password that it was built with.
-    cache: tokio::sync::Mutex<Option<(u64, Arc<Transport>)>>,
+    /// The connector (the config and the password) and the generation of the password that it was made with.
+    cache: tokio::sync::Mutex<Option<(u64, Arc<Connector>)>>,
     waiting: watch::Sender<usize>,
     /// A test fires this to end the waiting send with `Timeout` (see `start_with_cut`).
     #[cfg(feature = "test-support")]
@@ -329,12 +351,29 @@ impl SmtpSender {
     /// # Errors
     /// See `SendError`.
     pub async fn send(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
-        let work = run(self.inner.clone(), lane, message);
+        self.send_watched(lane, message, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// As `send`, with the flag "the dot is sent" of this send (one new flag for each send). The caller keeps a clone,
+    /// so it can tell where a send that ended `Closed` stood (ruling C28): with the flag unset the mail was certainly not
+    /// sent.
+    ///
+    /// # Errors
+    /// See `SendError`.
+    pub async fn send_watched(&self, lane: Lane, message: lettre::Message, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
+        let work = run(self.inner.clone(), lane, message, dot);
         // A caller that is dropped (a cancelled call) ends its send: the task and its connection go with it, so the
         // permit of the caller is never free while its send still runs. The task keeps the span and the dispatch of
         // the caller.
         let mut task = AbortOnDrop(ferrobase_spawn::spawn_on(&self.handle, work));
         (&mut task.0).await.map_err(|_| SendError::Closed)?
+    }
+
+    /// Stops the sender for a test: each send after this ends `Closed` before it connects, as when the sender is stopped.
+    #[cfg(feature = "test-support")]
+    pub fn close(&self) {
+        self.inner.app.close();
+        self.inner.connections.close();
     }
 
     /// As `send`, for a thread that is not an async worker (a worker of the mail queue). It never calls `block_on`.
@@ -345,7 +384,7 @@ impl SmtpSender {
         let (answer, receive) = std::sync::mpsc::channel();
         let inner = self.inner.clone();
         let work = async move {
-            let _ = answer.send(run(inner, lane, message).await);
+            let _ = answer.send(run(inner, lane, message, Arc::new(AtomicBool::new(false))).await);
         };
         ferrobase_spawn::spawn_on(&self.handle, work);
         // A task that the runtime dropped drops the sender too: the channel closes.
@@ -373,26 +412,28 @@ impl Drop for SmtpSender {
     }
 }
 
-async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
+async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
+    // The deadline and the cut read the flag when they fire: after the dot the server may have the mail.
+    let expired = || if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { SendError::Timeout };
     let deadline =
-        async { tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message)).await.unwrap_or(Err(SendError::Timeout)) };
+        async { tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message, &dot)).await.unwrap_or_else(|_| Err(expired())) };
     #[cfg(feature = "test-support")]
     let outcome = match &inner.cut {
         Some(cut) => tokio::select! {
             outcome = deadline => outcome,
-            () = cut.notified() => Err(SendError::Timeout),
+            () = cut.notified() => Err(expired()),
         },
         None => deadline.await,
     };
     #[cfg(not(feature = "test-support"))]
     let outcome = deadline.await;
     let delivered = outcome?;
-    tracing::debug!(lane = ?lane, code = delivered.code, "a mail was sent");
+    tracing::debug!(lane = ?lane, code = delivered.code, refused = delivered.refused.len(), "a mail was sent");
     Ok(delivered)
 }
 
 impl Inner {
-    async fn deliver(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
+    async fn deliver(&self, lane: Lane, message: lettre::Message, dot: &AtomicBool) -> Result<Delivered, SendError> {
         let waiting = Waiting::enter(&self.waiting);
         let _app = match lane {
             Lane::App => Some(self.app.clone().acquire_owned().await.map_err(|_| SendError::Closed)?),
@@ -400,23 +441,21 @@ impl Inner {
         };
         let _connection = self.connections.clone().acquire_owned().await.map_err(|_| SendError::Closed)?;
         drop(waiting);
-        let transport = self.transport().await?;
-        // Without a pool, `send` closes its connection (QUIT) before it returns, and a cut send drops it: the socket is
-        // gone before the permit is.
-        let reply = transport.send(message).await.map_err(|error| map_error(&error, self.config.security))?;
-        // The three digits of a reply always parse; if they do not, nothing is invented.
-        let code = reply.code().to_string().parse().map_err(|_| SendError::Network)?;
-        Ok(Delivered { code })
+        let connector = self.connector().await?;
+        // The connection lives in this future: a send that ends, or is cut or dropped, drops it, so the socket is gone
+        // before the permit is, and no connection is reused.
+        let mut connection = connector.open().await?;
+        send_on(&mut connection, lane, &message, dot, self.config.security).await
     }
 
-    /// The transport of the current password: read once for each generation.
-    async fn transport(&self) -> Result<Arc<Transport>, SendError> {
+    /// The connector of the current password: read once for each generation.
+    async fn connector(&self) -> Result<Arc<Connector>, SendError> {
         let generation = self.credentials.generation();
         let mut cache = self.cache.lock().await;
-        if let Some((cached, transport)) = cache.as_ref()
+        if let Some((cached, connector)) = cache.as_ref()
             && *cached == generation
         {
-            return Ok(transport.clone());
+            return Ok(connector.clone());
         }
         let password = match &self.config.username {
             Some(_) => {
@@ -426,9 +465,229 @@ impl Inner {
             }
             None => None,
         };
-        let transport = Arc::new(build_transport(&self.config, password.as_deref().map(String::as_str))?);
-        *cache = Some((generation, transport.clone()));
-        Ok(transport)
+        let connector = Arc::new(Connector::new(&self.config, password.as_deref().map(String::as_str))?);
+        *cache = Some((generation, connector.clone()));
+        Ok(connector)
+    }
+}
+
+// The steps of `Connector::open` and `send_on` are copied from lettre 0.11.26 (ruling C20; the version is
+// `COPIED_FROM_LETTRE`): `Tokio1Executor::connect` (src/executor.rs) and `AsyncSmtpClient::connection`
+// (src/transport/smtp/async_transport.rs) for the connect, and `AsyncSmtpConnection::send`
+// (src/transport/smtp/client/async_connection.rs) for MAIL, RCPT, DATA and the message. They are changed so that a
+// refused RCPT does not stop the send. lettre is under the MIT license:
+//
+//     Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
+//     Copyright (c) 2019-2025 Paolo Barbolini <paolo@paolo565.org>
+//     Copyright (c) 2018 K. <kayo@illumium.org>
+//
+//     Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+//     documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+//     the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+//     to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+//     The above copyright notice and this permission notice shall be included in all copies or substantial portions
+//     of the Software.
+//
+//     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+//     THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+//     CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+//     IN THE SOFTWARE.
+//
+// When lettre changes version, re-check these steps against those files, then change `COPIED_FROM_LETTRE`.
+
+/// What a connection needs: the config, the TLS parameters and the password of one generation.
+struct Connector {
+    host: String,
+    port: u16,
+    security: Security,
+    timeout: Duration,
+    hello: ClientId,
+    /// `None` for `Security::None`.
+    tls: Option<TlsParameters>,
+    /// `None`: no `AUTH`.
+    credentials: Option<SmtpCredentials>,
+}
+
+impl Connector {
+    fn new(config: &SmtpConfig, password: Option<&str>) -> Result<Connector, SendError> {
+        let tls = match config.security {
+            Security::StartTls | Security::Tls => Some(tls_parameters(config)?),
+            Security::None => None,
+        };
+        let credentials = match (&config.username, password) {
+            (Some(username), Some(password)) => Some(SmtpCredentials::new(username.clone(), password.to_owned())),
+            _ => None,
+        };
+        Ok(Connector {
+            host: config.host.clone(),
+            port: config.port,
+            security: config.security,
+            timeout: config.timeout,
+            hello: client_id(&config.hello),
+            tls,
+            credentials,
+        })
+    }
+
+    /// Connects (TLS from the first byte for `Security::Tls`), sends `EHLO`, then `STARTTLS` and `EHLO` again for
+    /// `Security::StartTls` (required: a server that does not offer it is a `Tls` error), then `AUTH` when a password is
+    /// set. The `timeout` of `lettre` bounds only the TCP connect.
+    async fn open(&self) -> Result<AsyncSmtpConnection, SendError> {
+        let fault = |error: lettre::transport::smtp::Error| map_error(&error, self.security);
+        let wrapper = match self.security {
+            Security::Tls => self.tls.clone(),
+            Security::StartTls | Security::None => None,
+        };
+        let mut connection =
+            AsyncSmtpConnection::connect_tokio1((self.host.as_str(), self.port), Some(self.timeout), &self.hello, wrapper, None)
+                .await
+                .map_err(fault)?;
+        if let (Security::StartTls, Some(tls)) = (self.security, &self.tls) {
+            connection.starttls(tls.clone(), &self.hello).await.map_err(fault)?;
+        }
+        if let Some(credentials) = &self.credentials {
+            connection.auth(DEFAULT_MECHANISMS, credentials).await.map_err(fault)?;
+        }
+        Ok(connection)
+    }
+}
+
+/// The body of the message, given to `message_iter` once. When the iterator ends, `lettre` writes the end-of-data dot
+/// next: the flag is set at that moment. A failed write of the body ends the loop of `message_iter` before the end, so
+/// the flag stays unset.
+struct DotWatch<'a> {
+    body: Option<&'a [u8]>,
+    sent: &'a AtomicBool,
+}
+
+impl<'a> Iterator for DotWatch<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let body = self.body.take();
+        if body.is_none() {
+            self.sent.store(true, Ordering::SeqCst);
+        }
+        body
+    }
+}
+
+/// The SMTP code of a 4xx or 5xx reply, or `None` for an error with no reply (a fault of the network, a cut).
+fn reply_code(error: &lettre::transport::smtp::Error) -> Option<u16> {
+    if !(error.is_permanent() || error.is_transient()) {
+        return None;
+    }
+    error.status().and_then(|code| code.to_string().parse().ok())
+}
+
+/// The three digits of a positive reply.
+fn positive_code(response: &Response) -> Option<u16> {
+    response.code().to_string().parse().ok()
+}
+
+/// The parameters of `MAIL FROM`, as `lettre` sets them: `SMTPUTF8` for an address that is not ASCII, and
+/// `BODY=8BITMIME` for a body that is not ASCII. A server that lacks the one that the mail needs refuses the send
+/// before `MAIL` (as `lettre`'s client error, `Network`).
+fn mail_parameters(info: &ServerInfo, envelope: &Envelope, body: &[u8]) -> Result<Vec<MailParameter>, SendError> {
+    let mut parameters = Vec::new();
+    let non_ascii = envelope.from().into_iter().chain(envelope.to()).any(|address| !AsRef::<str>::as_ref(address).is_ascii());
+    if non_ascii {
+        if !info.supports_feature(Extension::SmtpUtfEight) {
+            return Err(SendError::Network);
+        }
+        parameters.push(MailParameter::SmtpUtfEight);
+    }
+    if !body.is_ascii() {
+        if !info.supports_feature(Extension::EightBitMime) {
+            return Err(SendError::Network);
+        }
+        parameters.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+    Ok(parameters)
+}
+
+/// Ends a send that failed on `error`: after a 4xx or 5xx reply the connection is in step, so it ends with `QUIT` (as
+/// `lettre`'s `abort`); after an error with no reply it is dropped by the caller with no `QUIT`.
+async fn failed(connection: &mut AsyncSmtpConnection, error: &lettre::transport::smtp::Error, security: Security) -> SendError {
+    if reply_code(error).is_some() {
+        connection.abort().await;
+    }
+    map_error(error, security)
+}
+
+/// Sends `message` on an open connection: `MAIL`, one `RCPT` for each envelope address, and `DATA` and the message when
+/// at least one `RCPT` was taken. A refused `RCPT` (4xx or 5xx) is kept in `Delivered::refused` and logged (ruling C21);
+/// every `RCPT` refused is `Refused` when one of them is 5xx, else `Deferred` (ruling C19). `dot` is set the moment
+/// before the end-of-data dot is written; after it, a failure with no 4xx or 5xx reply is `Unconfirmed`.
+async fn send_on(
+    connection: &mut AsyncSmtpConnection,
+    lane: Lane,
+    message: &lettre::Message,
+    dot: &AtomicBool,
+    security: Security,
+) -> Result<Delivered, SendError> {
+    let envelope = message.envelope();
+    // The same copy of the message that `lettre`'s `send` makes.
+    let body = message.formatted();
+    let parameters = mail_parameters(connection.server_info(), envelope, &body)?;
+    if let Err(error) = connection.command(Mail::new(envelope.from().cloned(), parameters)).await {
+        return Err(failed(connection, &error, security).await);
+    }
+
+    let mut refused = Vec::new();
+    let mut last_permanent = None;
+    let mut last_transient = None;
+    for (index, address) in envelope.to().iter().enumerate() {
+        let Err(error) = connection.command(Rcpt::new(address.clone(), vec![])).await else { continue };
+        let Some(code) = reply_code(&error) else {
+            return Err(failed(connection, &error, security).await);
+        };
+        refused.push(index);
+        if error.is_permanent() {
+            last_permanent = Some(code);
+        } else {
+            last_transient = Some(code);
+        }
+        // The source of a reply error is the text of the reply; only its cleaned form is logged, never the error itself.
+        let reply = std::error::Error::source(&error).map_or_default(|text| logged_reply(&text.to_string()));
+        tracing::warn!(kind = lane_kind(lane), index, smtp_code = code, reply, "the SMTP server refused a recipient");
+    }
+    if refused.len() == envelope.to().len() {
+        connection.abort().await;
+        return Err(match (last_permanent, last_transient) {
+            (Some(code), _) => SendError::Refused { code },
+            (None, Some(code)) => SendError::Deferred { code },
+            // An envelope always has a recipient, so this is never reached; nothing was sent.
+            (None, None) => SendError::Network,
+        });
+    }
+
+    match connection.command(Data).await {
+        Ok(response) if response.code().severity == Severity::PositiveIntermediate => {}
+        // A positive reply of another class is the reply to another command: the connection is out of step, so it is
+        // dropped with no `QUIT`. No byte of the message was sent.
+        Ok(_) => return Err(SendError::Network),
+        Err(error) => return Err(failed(connection, &error, security).await),
+    }
+    let unconfirmed = |fallback: SendError| if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { fallback };
+    match connection.message_iter(DotWatch { body: Some(&body), sent: dot }).await {
+        Ok(response) if response.code().severity == Severity::PositiveCompletion => {
+            let code = positive_code(&response).ok_or(SendError::Unconfirmed)?;
+            connection.abort().await;
+            Ok(Delivered { code, refused })
+        }
+        Ok(_) => Err(unconfirmed(SendError::Network)),
+        Err(error) if reply_code(&error).is_some() => Err(failed(connection, &error, security).await),
+        Err(error) => Err(unconfirmed(map_error(&error, security))),
+    }
+}
+
+fn lane_kind(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Auth => "auth",
+        Lane::App => "app",
     }
 }
 
@@ -454,22 +713,6 @@ fn tls_parameters(config: &SmtpConfig) -> Result<TlsParameters, SendError> {
     }
     // No `dangerous_*` call: the certificate and the host name are always checked.
     builder.build_rustls().map_err(|_| SendError::Tls)
-}
-
-fn build_transport(config: &SmtpConfig, password: Option<&str>) -> Result<Transport, SendError> {
-    let mut builder = Transport::builder_dangerous(config.host.clone())
-        .port(config.port)
-        .timeout(Some(config.timeout))
-        .hello_name(client_id(&config.hello));
-    builder = match config.security {
-        Security::StartTls => builder.tls(Tls::Required(tls_parameters(config)?)),
-        Security::Tls => builder.tls(Tls::Wrapper(tls_parameters(config)?)),
-        Security::None => builder.tls(Tls::None),
-    };
-    if let (Some(username), Some(password)) = (&config.username, password) {
-        builder = builder.credentials(SmtpCredentials::new(username.clone(), password.to_owned()));
-    }
-    Ok(builder.build())
 }
 
 /// The kind and the SMTP code of a `lettre` error, and nothing of its text.
@@ -538,4 +781,56 @@ fn is_handshake_failure(error: &lettre::transport::smtp::Error) -> bool {
         current = source.source();
     }
     false
+}
+
+/// The reply text of a refused recipient as the log holds it (ruling C21): each control character becomes a space,
+/// each word that holds `@` becomes `<address>`, and the text is cut to `MAX_LOGGED_REPLY` bytes at a character edge.
+/// The words are replaced before the cut, so no part of an address is left. A server text that names an address with
+/// no `@` keeps it.
+pub(crate) fn logged_reply(text: &str) -> String {
+    let plain: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let words: Vec<&str> = plain.split_whitespace().map(|word| if word.contains('@') { "<address>" } else { word }).collect();
+    let mut logged = words.join(" ");
+    if logged.len() > MAX_LOGGED_REPLY {
+        let mut end = MAX_LOGGED_REPLY;
+        while !logged.is_char_boundary(end) {
+            end -= 1;
+        }
+        logged.truncate(end);
+    }
+    logged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COPIED_FROM_LETTRE, logged_reply};
+
+    /// Ruling C20: the steps of `send_on` are a copy of the steps of one lettre version; a lettre bump fails here until
+    /// someone checks them again.
+    #[test]
+    fn the_copied_lettre_steps_match_the_locked_lettre_version() {
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&lock).unwrap();
+        let versions: Vec<&str> = text
+            .split("[[package]]")
+            .filter(|entry| entry.lines().any(|line| line.trim() == "name = \"lettre\""))
+            .filter_map(|entry| entry.lines().find_map(|line| line.trim().strip_prefix("version = \"")?.strip_suffix('"')))
+            .collect();
+        assert_eq!(
+            versions,
+            [COPIED_FROM_LETTRE],
+            "Cargo.lock has another lettre: re-check the copied steps of send_on (and Connector::open) against the new lettre, then change COPIED_FROM_LETTRE"
+        );
+    }
+
+    /// C21: control characters become spaces, each token with `@` becomes `<address>` (before the cut, so no part of an
+    /// address is left), and the text is cut to 512 bytes at a character edge.
+    #[test]
+    fn the_logged_reply_is_cut_after_the_address_rule() {
+        assert_eq!(logged_reply("a\rb x@y c"), "a b <address> c");
+        let long = logged_reply(&"é".repeat(300));
+        assert!(long.len() <= 512 && long.len() > 500, "{}", long.len());
+        assert!(long.chars().all(|c| c == 'é'));
+        assert_eq!(logged_reply(&format!("{}@", "a".repeat(599))), "<address>");
+    }
 }

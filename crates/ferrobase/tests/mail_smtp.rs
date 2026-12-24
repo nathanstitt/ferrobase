@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use ferrobase::dev::ca::{DevCa, ServerName};
 use ferrobase::dev::tls::server_config;
-use ferrobase_mail::message::{OutgoingMail, Sender, build, parse_address, random_id};
-use ferrobase_mail::sink::{SinkEvent, SinkOptions, SmtpSink};
+use ferrobase_mail::message::{OutgoingMail, Recipient, Sender, build, parse_address, random_id};
+use ferrobase_mail::sink::{RcptRefusal, SinkEvent, SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::{Credentials, Delivered, Lane, Roots, Security, SendError, SmtpConfig, SmtpSender, is_loopback_host};
 use ferrobase_sync::test_support::HANG_GUARD;
+use ferrobase_testlog::Capturing;
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -73,9 +74,43 @@ fn config(port: u16, security: Security, roots: Roots) -> SmtpConfig {
 }
 
 fn message(subject: &str) -> ferrobase_mail::Message {
+    message_to(subject, &["ann@b.example"])
+}
+
+/// A message to each address of `to`, in order: the envelope holds them in that order.
+fn message_to(subject: &str, to: &[&str]) -> ferrobase_mail::Message {
     let sender = Sender::new("noreply@a.example", None).unwrap();
-    let mail = OutgoingMail::single(parse_address("ann@b.example").unwrap(), None, subject.to_owned(), "Hello".to_owned(), None);
+    let mut mail = OutgoingMail::single(parse_address(to[0]).unwrap(), None, subject.to_owned(), "Hello".to_owned(), None);
+    mail.to = to.iter().map(|address| Recipient { address: parse_address(address).unwrap(), name: None }).collect();
     build(&sender, &mail, random_id().unwrap()).unwrap()
+}
+
+/// A sender config for a plain sink on loopback, with no user name.
+fn plain(port: u16) -> SmtpConfig {
+    SmtpConfig { host: "127.0.0.1".to_owned(), username: None, ..config(port, Security::None, Roots::Webpki) }
+}
+
+fn refusal(address: &str, code: u16, text: &str) -> RcptRefusal {
+    RcptRefusal { address: address.to_owned(), code, text: text.to_owned() }
+}
+
+/// The refusals of the sink of the partial tests: each text repeats the address, as real servers do.
+fn partial_refusals() -> Vec<RcptRefusal> {
+    vec![
+        refusal("r550@b.example", 550, "5.1.1 <r550@b.example> marker-reply-550"),
+        refusal("R450@b.example", 450, "4.2.0 r450@b.example: marker-reply-450"),
+    ]
+}
+
+/// The warn lines of the refused recipients, and no text of any event holds an address.
+fn refused_recipient_lines(log: &Capturing) -> Vec<ferrobase_testlog::Event> {
+    for event in log.all() {
+        let text = format!("{} {:?}", event.message, event.fields);
+        for marker in ["@", "r550", "r450"] {
+            assert!(!text.contains(marker), "{marker} is in a log record: {text}");
+        }
+    }
+    log.named("the SMTP server refused a recipient")
 }
 
 struct Ca {
@@ -128,7 +163,7 @@ async fn starttls_with_the_dev_ca() {
     let sink = SmtpSink::start(ca.localhost(Some(("u", "pw-marker-e1")))).await.unwrap();
     let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw-marker-e1")));
     let sent = guarded("send", sender.send(Lane::Auth, message("Hi"))).await;
-    assert_eq!(sent, Ok(Delivered { code: 250 }));
+    assert_eq!(sent, Ok(Delivered { code: 250, refused: Vec::new() }));
     let messages = sink.messages();
     assert_eq!(messages.len(), 1);
     assert!(messages[0].tls);
@@ -177,7 +212,7 @@ async fn implicit_tls() {
     options.implicit_tls = true;
     let sink = SmtpSink::start(options).await.unwrap();
     let sender = start(config(sink.port(), Security::Tls, ca.roots()), &TestCredentials::new(Some("pw")));
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     assert!(sink.messages()[0].tls);
 }
 
@@ -202,7 +237,7 @@ async fn none_only_for_a_loopback_host() {
     local.port = sink.port();
     local.username = None;
     let sender = start(local, &TestCredentials::new(None));
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     let messages = sink.messages();
     assert!(!messages[0].tls);
     assert_eq!(messages[0].auth, None);
@@ -273,7 +308,7 @@ async fn a_new_password_is_read_once() {
     let credentials = TestCredentials::new(Some("pw-a"));
     let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &credentials);
     for _ in 0..2 {
-        assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+        assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     }
     let seen: Vec<_> = sink.messages().into_iter().map(|message| message.auth.unwrap().1).collect();
     assert_eq!(seen, ["pw-a", "pw-a"]);
@@ -282,7 +317,7 @@ async fn a_new_password_is_read_once() {
     sink.set_auth("u", "pw-b");
     credentials.change(2, "pw-b");
     for _ in 0..2 {
-        assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+        assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     }
     let seen: Vec<_> = sink.messages().into_iter().map(|message| message.auth.unwrap().1).collect();
     assert_eq!(seen[2..], ["pw-b", "pw-b"]);
@@ -308,7 +343,7 @@ async fn connections_are_bounded() {
     assert_eq!(sink.max_sessions(), 2, "{:?}", sink.events());
     sink.open();
     for task in tasks {
-        assert_eq!(guarded("send", task).await.unwrap(), Ok(Delivered { code: 250 }));
+        assert_eq!(guarded("send", task).await.unwrap(), Ok(Delivered { code: 250, refused: Vec::new() }));
     }
     assert_eq!(sink.max_sessions(), 2);
 }
@@ -337,7 +372,7 @@ async fn app_mail_leaves_a_connection_for_auth() {
     guarded("two sessions", sink.sessions_reach(2)).await;
     sink.open();
     for task in tasks {
-        assert_eq!(guarded("send", task).await.unwrap(), Ok(Delivered { code: 250 }));
+        assert_eq!(guarded("send", task).await.unwrap(), Ok(Delivered { code: 250, refused: Vec::new() }));
     }
     assert_eq!(sink.max_sessions(), 2);
     guarded("the sockets close", sink.sessions_end(3)).await;
@@ -349,7 +384,7 @@ async fn a_send_closes_its_connection_on_success_and_on_error() {
     let ca = make_ca();
     let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
     let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw")));
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     guarded("the socket closes", sink.sessions_end(1)).await;
 
     let mut options = ca.localhost(Some(("u", "pw")));
@@ -368,11 +403,11 @@ async fn a_password_change_leaves_no_socket_open() {
     let sink = SmtpSink::start(ca.localhost(Some(("u", "pw-a")))).await.unwrap();
     let credentials = TestCredentials::new(Some("pw-a"));
     let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &credentials);
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     guarded("the first socket closes", sink.sessions_end(1)).await;
     sink.set_auth("u", "pw-b");
     credentials.change(2, "pw-b");
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250, refused: Vec::new() }));
     guarded("the second socket closes", sink.sessions_end(2)).await;
     assert_eq!(sink.max_sessions(), 1);
 }
@@ -399,8 +434,9 @@ async fn a_cancelled_send_closes_its_connection() {
 
 /// A send that times out is dropped with its connection; the next send on the same sender gets a new one and is
 /// delivered once. The test fires the deadline itself (`start_with_cut`), after the sink holds the whole first mail at
-/// its gate, so the cut always lands at the same step and no clock is involved. A mail that times out is still taken
-/// by the server when it answers late: `Timeout` does not mean "not sent".
+/// its gate, so the cut always lands at the same step and no clock is involved. The cut comes after the dot, so the
+/// answer is `Unconfirmed`, not `Timeout`: the server can still take the mail when it answers late, and `Unconfirmed`
+/// does not mean "not sent". The twin before the dot is `a_cut_before_the_dot_is_a_timeout`.
 #[tokio::test]
 async fn a_timed_out_send_is_not_reused() {
     let ca = make_ca();
@@ -417,12 +453,15 @@ async fn a_timed_out_send_is_not_reused() {
     };
     guarded("the first mail at the gate", sink.held_reach(1)).await;
     cut.notify_one();
-    assert_eq!(guarded("first send", first).await.unwrap(), Err(SendError::Timeout));
+    assert_eq!(guarded("first send", first).await.unwrap(), Err(SendError::Unconfirmed));
     sink.open();
     guarded("the first socket closes", sink.sessions_end(1)).await;
     guarded("the late mail", sink.messages_reach(1)).await;
 
-    assert_eq!(guarded("second send", sender.send(Lane::Auth, message("second-marker"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(
+        guarded("second send", sender.send(Lane::Auth, message("second-marker"))).await,
+        Ok(Delivered { code: 250, refused: Vec::new() })
+    );
     guarded("the second socket closes", sink.sessions_end(2)).await;
     assert_eq!(sink.max_sessions(), 1);
     let messages = sink.messages();
@@ -443,7 +482,7 @@ async fn the_sender_drops_on_a_plain_thread() {
         sent
     });
     let joined = guarded("thread", ferrobase_log::spawn_blocking(move || thread.join())).await.unwrap();
-    assert_eq!(joined.expect("the thread did not panic"), Ok(Delivered { code: 250 }));
+    assert_eq!(joined.expect("the thread did not panic"), Ok(Delivered { code: 250, refused: Vec::new() }));
 }
 
 /// A server with no AUTH, when a user name is set, is a credentials fault and not a TLS fault.
@@ -482,11 +521,11 @@ async fn send_blocking_off_and_on_a_blocking_thread() {
     ferrobase_log::spawn_thread(move || {
         let _ = done.send(thread_sender.send_blocking(Lane::Auth, message("Hi")));
     });
-    assert_eq!(guarded("thread", answer).await.unwrap(), Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("thread", answer).await.unwrap(), Ok(Delivered { code: 250, refused: Vec::new() }));
 
     let blocking_sender = sender.clone();
     let blocking = ferrobase_log::spawn_blocking(move || blocking_sender.send_blocking(Lane::App, message("Hi")));
-    assert_eq!(guarded("blocking", blocking).await.unwrap(), Ok(Delivered { code: 250 }));
+    assert_eq!(guarded("blocking", blocking).await.unwrap(), Ok(Delivered { code: 250, refused: Vec::new() }));
 }
 
 /// E12: no record of the logs holds the password, an address, the subject or the host; the `Debug` text holds no user
@@ -501,7 +540,10 @@ async fn no_secret_or_address_in_the_logs() {
     with_user.username = Some("user-marker-e12".to_owned());
     let credentials = TestCredentials::new(Some("pw-marker-e1"));
     let sender = start(with_user.clone(), &credentials);
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("subj-marker-e12"))).await, Ok(Delivered { code: 250 }));
+    assert_eq!(
+        guarded("send", sender.send(Lane::Auth, message("subj-marker-e12"))).await,
+        Ok(Delivered { code: 250, refused: Vec::new() })
+    );
 
     let mut options = ca.localhost(Some(("user-marker-e12", "pw-marker-e1")));
     options.refuse_rcpt = Some(550);
@@ -547,4 +589,149 @@ async fn a_username_with_no_password() {
     assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Err(SendError::Credentials));
     assert!(credentials.reads() >= 1);
     assert!(!sink.events().contains(&SinkEvent::Connected), "{:?}", sink.events());
+}
+
+/// One app send to `to` on a plain sink of `options`; the answer and the sink.
+async fn send_to_sink(options: SinkOptions, to: &[&str]) -> (Result<Delivered, SendError>, SmtpSink) {
+    let sink = SmtpSink::start(options).await.unwrap();
+    let sender = start(plain(sink.port()), &TestCredentials::new(None));
+    let sent = guarded("send", sender.send(Lane::App, message_to("Hi", to))).await;
+    (sent, sink)
+}
+
+fn count(events: &[SinkEvent], wanted: &SinkEvent) -> usize {
+    events.iter().filter(|event| *event == wanted).count()
+}
+
+/// R8: the send goes on to the accepted recipients and answers the indexes of the refused ones; a 4xx counts as refused.
+/// Each refusal is one warn line with the cleaned reply of the server and no address (C21).
+#[tokio::test]
+async fn a_partial_refusal_sends_to_the_accepted_ones() {
+    let log = Capturing::start();
+    let options = SinkOptions { refuse_rcpt_to: partial_refusals(), ..SinkOptions::default() };
+    let (sent, sink) = send_to_sink(options, &["r550@b.example", "ok@b.example", "r450@b.example"]).await;
+    assert_eq!(sent, Ok(Delivered { code: 250, refused: vec![0, 2] }));
+    let expected = [("r550@b.example", 550), ("ok@b.example", 250), ("r450@b.example", 450)].map(|(a, c)| (a.to_owned(), c));
+    assert_eq!(sink.rcpt_replies(), expected);
+    let events = sink.events();
+    assert_eq!(count(&events, &SinkEvent::Data), 1, "{events:?}");
+    let third_rcpt = events.iter().enumerate().filter(|(_, event)| **event == SinkEvent::RcptTo).nth(2).map(|(at, _)| at);
+    let data = events.iter().position(|event| *event == SinkEvent::Data);
+    assert!(third_rcpt.is_some() && data > third_rcpt, "{events:?}");
+    let messages = sink.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].to, vec!["ok@b.example".to_owned()]);
+
+    let lines = refused_recipient_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let fields = |line: &ferrobase_testlog::Event| {
+        let field = |name: &str| line.field(name).unwrap_or_default().to_owned();
+        (line.level, field("kind"), field("index"), field("smtp_code"), field("reply"))
+    };
+    let warn = tracing::Level::WARN;
+    let expected = |index: &str, code: &str, reply: &str| (warn, "app".to_owned(), index.to_owned(), code.to_owned(), reply.to_owned());
+    assert_eq!(fields(&lines[0]), expected("0", "550", "5.1.1 <address> marker-reply-550"));
+    assert_eq!(fields(&lines[1]), expected("2", "450", "4.2.0 <address> marker-reply-450"));
+}
+
+/// C19: every recipient refused, at least one with 5xx: `Refused` with the last 5xx code; no DATA.
+#[tokio::test]
+async fn every_refused_recipient_is_mail_refused() {
+    let log = Capturing::start();
+    let refusals = vec![
+        refusal("a@b.example", 550, "5.1.1 <a@b.example> unknown"),
+        refusal("c@b.example", 450, "4.2.0 <c@b.example> busy"),
+        refusal("d@b.example", 553, "5.1.3 <d@b.example> bad"),
+    ];
+    let (sent, sink) =
+        send_to_sink(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }, &["a@b.example", "c@b.example", "d@b.example"])
+            .await;
+    assert_eq!(sent, Err(SendError::Refused { code: 553 }));
+    assert_eq!(count(&sink.events(), &SinkEvent::Data), 0, "{:?}", sink.events());
+    assert!(sink.messages().is_empty());
+    let lines: Vec<_> = log.named("the SMTP server refused a recipient");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for line in &lines {
+        assert!(!format!("{:?}", line.fields).contains('@'), "{:?}", line.fields);
+    }
+}
+
+/// C19, R12: every recipient refused with 4xx (greylisting) is `Deferred`, which a job can retry; no DATA.
+#[tokio::test]
+async fn every_refused_with_4xx_is_deferred() {
+    let refusals = vec![refusal("a@b.example", 450, "greylisted"), refusal("c@b.example", 451, "greylisted")];
+    let (sent, sink) =
+        send_to_sink(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }, &["a@b.example", "c@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 451 }));
+    assert_eq!(count(&sink.events(), &SinkEvent::Data), 0, "{:?}", sink.events());
+}
+
+/// The mail of auth takes the same path: its one recipient refused is the whole send refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auth_lane_with_one_refused_rcpt_is_refused() {
+    let options = SinkOptions { refuse_rcpt_to: vec![refusal("ann@b.example", 550, "unknown")], ..SinkOptions::default() };
+    let sink = SmtpSink::start(options).await.unwrap();
+    let sender = start(plain(sink.port()), &TestCredentials::new(None));
+    let blocking = ferrobase_log::spawn_blocking(move || sender.send_blocking(Lane::Auth, message("Hi")));
+    assert_eq!(guarded("blocking", blocking).await.unwrap(), Err(SendError::Refused { code: 550 }));
+    assert!(sink.messages().is_empty());
+}
+
+/// R12: the error follows the step where the send stood when it failed; only a failure after the dot with no reply is
+/// `Unconfirmed`.
+#[tokio::test]
+async fn the_code_follows_where_the_send_stood() {
+    // Connect: the port of a sink that is gone.
+    let gone = SmtpSink::start(SinkOptions::default()).await.unwrap();
+    let port = gone.port();
+    drop(gone);
+    let sender = start(plain(port), &TestCredentials::new(None));
+    assert_eq!(guarded("send", sender.send(Lane::App, message("Hi"))).await, Err(SendError::Network));
+
+    // AUTH: a wrong password gets 535.
+    let sink = SmtpSink::start(SinkOptions { auth: Some(("u".to_owned(), "right".to_owned())), ..SinkOptions::default() }).await.unwrap();
+    let with_user = SmtpConfig { username: Some("u".to_owned()), ..plain(sink.port()) };
+    let sender = start(with_user, &TestCredentials::new(Some("wrong")));
+    let error = guarded("send", sender.send(Lane::App, message("Hi"))).await.unwrap_err();
+    assert_eq!(error, SendError::Credentials);
+    let text = error.to_string();
+    assert!(text.contains("mail.smtp.username") && text.contains("mail.smtp.password"), "{text}");
+
+    // MAIL.
+    let (sent, sink) = send_to_sink(SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 451 }));
+    assert_eq!(count(&sink.events(), &SinkEvent::RcptTo), 0, "{:?}", sink.events());
+    let (sent, _sink) = send_to_sink(SinkOptions { refuse_mail: Some(550), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Refused { code: 550 }));
+
+    // RCPT: every one 4xx.
+    let (sent, _sink) = send_to_sink(SinkOptions { refuse_rcpt: Some(450), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 450 }));
+
+    // The reply to the dot.
+    let (sent, _sink) = send_to_sink(SinkOptions { refuse_data: Some(451), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 451 }));
+    let (sent, _sink) = send_to_sink(SinkOptions { refuse_data: Some(554), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Refused { code: 554 }));
+
+    // No reply after the dot.
+    let (sent, sink) = send_to_sink(SinkOptions { close_after_dot: true, ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Unconfirmed));
+    assert_eq!(count(&sink.events(), &SinkEvent::Data), 1, "{:?}", sink.events());
+}
+
+/// R12: a cut before the dot (the server sent nothing, not even its greeting) is `Timeout`: the mail was certainly not
+/// sent. The twin after the dot is `a_timed_out_send_is_not_reused` (`Unconfirmed`).
+#[tokio::test]
+async fn a_cut_before_the_dot_is_a_timeout() {
+    let sink = SmtpSink::start(SinkOptions { silent: true, ..SinkOptions::default() }).await.unwrap();
+    let cut = Arc::new(tokio::sync::Notify::new());
+    let sender = Arc::new(SmtpSender::start_with_cut(plain(sink.port()), TestCredentials::new(None), cut.clone()).unwrap());
+    let send = {
+        let sender = sender.clone();
+        ferrobase_log::spawn(async move { sender.send(Lane::App, message("Hi")).await })
+    };
+    guarded("the silent session", sink.sessions_reach(1)).await;
+    cut.notify_one();
+    assert_eq!(guarded("send", send).await.unwrap(), Err(SendError::Timeout));
 }
