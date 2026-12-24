@@ -38,7 +38,7 @@
 - Modify: `client/README.md:66,80`, `README.md` (~4074, ~4111, and any other line that says the client sends a write again after `hook_timeout`; ~6020 "the client write gets `hook_timeout`" stays)
 - Test: `client/tests/write-retry.test.ts` (~399), `client/tests/queue-transient.test.ts` (~109), `client/tests/queue-core.test.ts` (~141-146)
 
-Decision (controller ruling): `hook_timeout` is a refusal everywhere in the client, as `server_error` is. A direct write rejects with `FerrobaseError('hook_timeout', <server message>)` on the first answer, with no wait. A queued write is refused (the refused list and `onRefused`, code `hook_timeout`). `server_busy` and `storage` keep their current resend rules.
+Decision (controller ruling, owner-approved 2026-12-24): `hook_timeout` is a refusal everywhere in the client, as `server_error` is. The refused entry and the rejected direct write carry code `hook_timeout` and the limit name in `reason` (server: `WriteError::reason()` gives `limit.as_str()` for `HookTimeout`; test it in Rust and in the client). A direct write rejects with `FerrobaseError('hook_timeout', <server message>)` on the first answer, with no wait. A queued write is refused (the refused list and `onRefused`, code `hook_timeout`). `server_busy` and `storage` keep their current resend rules.
 
 - [ ] **Step 1: Change the tests first.** In `write-retry.test.ts`, the loop at ~399 keeps only `server_busy`; add test `hook_timeout rejects a direct write at once, with no second send`: the fake server answers the first `write` frame with `{ok:false, error:{code:'hook_timeout', message:'the server could not do this write in time'}}`; assert the promise rejects with `code === 'hook_timeout'`, the server got exactly 1 write frame, and a later write sent after it is sent and settles. In `queue-transient.test.ts` the `it.each` keeps `storage` and `server_busy`; add test `hook_timeout refuses a queued write`: assert the entry leaves the queue, `refused()` holds one entry with code `hook_timeout`, `onRefused` was called once, and only 1 write frame was sent. In `queue-core.test.ts` the sets become `['server_busy', 'storage']` and `answerKind('hook_timeout') === 'refusal'`.
 - [ ] **Step 2: Run them; show red** (assertion failures: a second write frame / `transient`).
@@ -738,7 +738,24 @@ Needs G105 merged. Depends on G105 code (g105 branch names):
 
 ---
 
+### Task 26: `ota patch` keeps the app's own hunks; `--check` covers every file it owns
+
+(Owner add 2026-12-24. Run it after Task 7; it is independent.)
+
+**Files:**
+- Modify: `crates/ferrobase/src/ota/patch.rs` (`write_patch` ~221-280, `check_installed` ~283-320, `Written`), `crates/ferrobase/src/ota_command.rs` (the output of `ota patch`)
+- Modify: README.md (the `ota patch` section; grep `ota patch`)
+- Test: `crates/ferrobase/tests/ota_patch.rs` (existing fixtures and helpers there), unit tests in `patch.rs`
+
+Controller ruling (keep, not refuse): `ota patch` keeps the app's own file sections. A file section (`diff --git a/<p> b/<p>` to the next one) of the existing `patches/one@<ver>.patch` whose path is NOT a file of the embedded patch is kept byte for byte; the sections of the paths that the embedded patch owns are replaced by the embedded text (an older ferrobase wrote them; they cannot be told apart from an app edit). The output is the embedded sections, then the kept sections in path order. `ota patch` prints one line for each kept path (`kept <path> (not a file of the ferrobase patch)`). A file that cannot be split into sections (not UTF-8, or text before the first `diff --git` that is not a pnpm/git header) is refused with the new code `patch_unreadable` (`PatchError::Unreadable { path, reason }`), and nothing is written. --check: the set of files that `check_installed` checks is the set of `diff --git` paths of the embedded patch (derived from PATCH, not a hand list), and each must be in the lock; a unit test asserts lock paths == patch paths as sets. First find what "router files" in the queue line means (HANDOFF line: "its --check ignores router files"): a file of One that the embedded patch changes but the lock or the check misses, at this main or at a recent tag. If the check at this main already covers all eleven files, say so in the report; the set-equality test still goes in.
+
+- [ ] Step 1: red tests in `ota_patch.rs`: `ota_patch_keeps_the_apps_own_hunks` (an existing patch file = an old text of an owned file + one section for `dist/esm/router/foo.mjs`; after `ota patch` the file = embedded PATCH + that section byte for byte; the output names the kept path); `ota_patch_refuses_an_unreadable_patch_file` (code `patch_unreadable`, file unchanged); unit `the_lock_lists_every_file_of_the_patch` (sets equal). Run; show red.
+- [ ] Step 2: implement; green. The combined file is a valid git patch (each section ends with a newline), so pnpm applies it.
+- [ ] Step 3: README: `ota patch` keeps the sections of files that it does not own; a hunk of the app in a file that the ferrobase patch owns is replaced at the next `ota patch`. Commit `ota: patch keeps the app's own hunks; check covers every patched file`.
+
 ## Order notes
+
+- Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
 
 - Tasks 22-25 start only after G105 merges into main and main is merged into this branch (owner rule).
 - Task 21 (OpKind in WriteError) overlaps g118 heavily: merge main before it.
