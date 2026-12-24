@@ -82,6 +82,41 @@ pub struct FakeState {
     pub listen_conns: Vec<ListenConn>,
     /// The answers of the small SMTP server of a listener whose name ends with `.smtp` (plan 9-3, Task 8).
     pub smtp: SmtpScript,
+    /// Each `POST /org/read-only` that came: the org and the mode (plan 9-3, Task 9).
+    pub read_only: Vec<(String, bool)>,
+    /// When set, each `POST /org/read-only` that turns the mode on waits for one permit of this gate after it was
+    /// recorded in `read_only`, before its answer.
+    pub read_only_gate: Option<Arc<Semaphore>>,
+    /// Each `POST /org/snapshot` that came: the org and the directory.
+    pub snapshots: Vec<(String, PathBuf)>,
+    /// The name of this fake in the shared journal.
+    pub label: String,
+    /// A journal that more fakes share: each fake writes `<label> <step> <org>` for each read-only (`read_only_on`,
+    /// `read_only_off`), snapshot, close (`close` when it came, `closed` after its answer) and open, in the order of the
+    /// steps of all the fakes.
+    pub journal: Option<Arc<Mutex<Vec<String>>>>,
+    /// When set, each open that comes calls it with its body, before the open is recorded (a test checks there that no
+    /// other shard holds the org).
+    pub open_check: Option<OpenCheck>,
+}
+
+/// A check of each open that comes to a [`FakeShard`] (see [`FakeState::open_check`]).
+#[derive(Clone)]
+pub struct OpenCheck(pub Arc<dyn Fn(&OpenBody) + Send + Sync>);
+
+impl std::fmt::Debug for OpenCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenCheck")
+    }
+}
+
+impl FakeState {
+    /// Writes `<label> <step> <org>` into the journal, when one is set.
+    fn note(&self, step: &str, org: &str) {
+        if let Some(journal) = &self.journal {
+            journal.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{} {step} {org}", self.label));
+        }
+    }
 }
 
 /// The answers of the small SMTP server of the listener socket of a [`FakeShard`] (plan 9-3, Task 8). A connection
@@ -153,6 +188,10 @@ struct Came {
     sockets_ended: usize,
     /// Requests of `GET /org/events` that came (counted before the wait of the long poll).
     event_polls: usize,
+    /// Requests of `POST /org/read-only` that came (counted before the read-only gate).
+    read_onlys: usize,
+    /// Requests of `POST /org/snapshot` that came.
+    snapshots: usize,
 }
 
 /// The size of each chunk of `/download`.
@@ -347,6 +386,16 @@ impl FakeShard {
         let mut came = self.shared.came.subscribe();
         // The sender lives as long as `self`.
         let _ = came.wait_for(|came| came.closes >= n).await;
+    }
+
+    /// Ends when at least `n` requests of `POST /org/read-only` came (each is in `read_only` then).
+    pub async fn read_only_came(&self, n: usize) {
+        self.came(n, |came| came.read_onlys).await;
+    }
+
+    /// Ends when at least `n` requests of `POST /org/snapshot` came (each is in `snapshots` then).
+    pub async fn snapshots_came(&self, n: usize) {
+        self.came(n, |came| came.snapshots).await;
     }
 
     /// Adds `events` to the queue of the org `org`: a long poll of the org that waits answers now.
@@ -645,8 +694,13 @@ async fn pass(gate: Option<Arc<Semaphore>>) {
 async fn open(body: &[u8], shared: &Shared, now: u64) -> Result<Response<Full<Bytes>>, Infallible> {
     let bytes = lock(shared).answer_bytes;
     let Ok(open) = serde_json::from_slice::<OpenBody>(body) else { return refused(400, "invalid_request", bytes) };
+    let check = lock(shared).open_check.clone();
+    if let Some(check) = check {
+        (check.0)(&open);
+    }
     let gate = {
         let mut state = lock(shared);
+        state.note("open", &open.org);
         state.opens.push(open.clone());
         state.open_gate.clone()
     };
@@ -677,13 +731,35 @@ async fn close(body: &[u8], shared: &Shared) -> Result<Response<Full<Bytes>>, In
     let Ok(close) = serde_json::from_slice::<CloseBody>(body) else { return refused(400, "invalid_request", bytes) };
     let gate = {
         let mut state = lock(shared);
+        state.note("close", &close.org);
         state.closes.push(close.clone());
         state.close_gate.clone()
     };
     shared.came.send_modify(|came| came.closes += 1);
     pass(gate).await;
-    let known = lock(shared).orgs.remove(&close.org).is_some();
+    let known = {
+        let mut state = lock(shared);
+        state.note("closed", &close.org);
+        state.orgs.remove(&close.org).is_some()
+    };
     if known { Ok(json(StatusCode::OK, &CloseAnswer { closed: true }, bytes)) } else { refused(404, "not_open", bytes) }
+}
+
+/// `POST /org/read-only`: it is recorded, a mode that goes on waits at the read-only gate, and then the answer.
+async fn read_only(org: Option<String>, body: &[u8], shared: &Shared) -> Result<Response<Full<Bytes>>, Infallible> {
+    let bytes = lock(shared).answer_bytes;
+    let (Some(org), Ok(set)) = (org, serde_json::from_slice::<ReadOnlyBody>(body)) else {
+        return refused(400, "invalid_request", bytes);
+    };
+    let gate = {
+        let mut state = lock(shared);
+        state.note(if set.on { "read_only_on" } else { "read_only_off" }, &org);
+        state.read_only.push((org, set.on));
+        state.read_only_gate.clone().filter(|_| set.on)
+    };
+    shared.came.send_modify(|came| came.read_onlys += 1);
+    pass(gate).await;
+    Ok(json(StatusCode::OK, &ReadOnlyAnswer { read_only: set.on, seq: set.on.then_some(42) }, bytes))
 }
 
 /// The answer of one request to the config socket.
@@ -703,6 +779,7 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
         (&Method::POST, OPEN_PATH) => return open(&body, &shared, now).await,
         (&Method::POST, CLOSE_PATH) => return close(&body, &shared).await,
         (&Method::GET, EVENTS_PATH) => return events(org, &shared).await,
+        (&Method::POST, READ_ONLY_PATH) => return read_only(org, &body, &shared).await,
         _ => {}
     }
     let mut state = lock(&shared);
@@ -729,16 +806,13 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
             };
             Ok(json(StatusCode::OK, &report, bytes))
         }
-        (Method::POST, READ_ONLY_PATH) => {
-            let (Some(_), Ok(set)) = (org, serde_json::from_slice::<ReadOnlyBody>(&body)) else {
-                return refused(400, "invalid_request", bytes);
-            };
-            Ok(json(StatusCode::OK, &ReadOnlyAnswer { read_only: set.on, seq: set.on.then_some(42) }, bytes))
-        }
         (Method::POST, SNAPSHOT_PATH) => {
-            let (Some(_), Ok(_)) = (org, serde_json::from_slice::<SnapshotBody>(&body)) else {
+            let (Some(org), Ok(snapshot)) = (org, serde_json::from_slice::<SnapshotBody>(&body)) else {
                 return refused(400, "invalid_request", bytes);
             };
+            state.note("snapshot", &org);
+            state.snapshots.push((org, snapshot.dir));
+            shared.came.send_modify(|came| came.snapshots += 1);
             Ok(json(StatusCode::OK, &SnapshotAnswer { seq: 42, files: vec!["data.sqlite".to_string()] }, bytes))
         }
         (Method::POST, CONTROL_PATH) => {

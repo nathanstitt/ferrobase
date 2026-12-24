@@ -207,6 +207,21 @@ pub enum AdminOp {
     /// The shards of the placement (R-11-2).
     #[serde(rename = "shard.list")]
     ShardList,
+    /// Moves an open org to another shard of its key (plan 9-3, ruling 24).
+    #[serde(rename = "org.move")]
+    OrgMove {
+        /// The slug.
+        slug: String,
+        /// The name of the target shard; `None`: a shard that the placement picks.
+        #[serde(default)]
+        shard: Option<String>,
+    },
+    /// Moves each org of a shard to other shards of its key, one at a time, then stops it (plan 9-3, ruling 26).
+    #[serde(rename = "shard.drain")]
+    ShardDrain {
+        /// The name of the shard.
+        name: String,
+    },
     /// Adds a `pending` custom host name (plan 9-3, rulings 9 and 14).
     #[serde(rename = "org.hostname.add")]
     OrgHostnameAdd {
@@ -419,6 +434,17 @@ pub trait AdminHooks: Send + Sync {
     /// `shard list` (R-11-2): `{"shards":[…]}`, one entry for each shard of the placement. By default `not_ready`.
     fn on_shard_list(&self) -> OpFuture<'_> {
         Box::pin(std::future::ready(Err(AdminError::not_ready("shard list"))))
+    }
+    /// `org move` of `org` to the shard `shard`, or to a shard that the placement picks (plan 9-3, ruling 24):
+    /// `{"outcome": …}`. By default `not_ready`.
+    fn on_org_move<'a>(&'a self, org: &'a OrgRow, shard: Option<&'a str>) -> OpFuture<'a> {
+        let _ = (org, shard);
+        Box::pin(std::future::ready(Err(AdminError::not_ready("org move"))))
+    }
+    /// `shard drain` of the shard `name` (plan 9-3, ruling 26): what the drain did. By default `not_ready`.
+    fn on_shard_drain<'a>(&'a self, name: &'a str) -> OpFuture<'a> {
+        let _ = name;
+        Box::pin(std::future::ready(Err(AdminError::not_ready("shard drain"))))
     }
     /// The next try of the restore of `operation` of `org` (B2): an earlier restore failed and left it
     /// [`OPERATION_RESTORING`], and no op holds the slug now. By default nothing.
@@ -693,6 +719,10 @@ impl Admin {
                 self.package(&slug, &op).await
             }
             AdminOp::ShardList => self.hooks.on_shard_list().await,
+            AdminOp::OrgMove { slug, shard } => self.move_org(&slug, shard.as_deref()).await,
+            // The drain takes no slug lock: each move takes the org lock only, which an admin op takes inside its slug
+            // lock, so the order of the locks stays one (checklist 1).
+            AdminOp::ShardDrain { name } => self.hooks.on_shard_drain(&name).await,
             AdminOp::OrgList => {
                 let orgs: Vec<Value> = self.store.orgs().await?.iter().map(org_view).collect();
                 Ok(json!({ "orgs": orgs }))
@@ -800,6 +830,24 @@ impl Admin {
             }
             let operation = hooks.on_package(&org, &op).await?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "operation": operation }))
+        });
+        task.await.map_err(|error| op_stopped(&error))?
+    }
+
+    /// `org move` (plan 9-3, ruling 24) under the lock of the slug, on its own task: a client that goes away does not
+    /// free the slug while the move runs. Any status (not purged): a hidden or a suspended org keeps its state, and the
+    /// lifecycle refuses an org that is not open.
+    async fn move_org(&self, slug: &str, shard: Option<&str>) -> Result<Value, AdminError> {
+        let lock = self.lock_slug(slug).await;
+        let (store, hooks, slug, shard) = (self.store.clone(), Arc::clone(&self.hooks), slug.to_owned(), shard.map(str::to_owned));
+        let task = ferrobase_spawn::spawn(async move {
+            let _lock = lock;
+            let org = org_of(&store, &slug).await?;
+            if org.purged {
+                return Err(AdminError::bad_status(&org, "org move", "an org that is not purged"));
+            }
+            let moved = hooks.on_org_move(&org, shard.as_deref()).await?;
+            Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "move": moved }))
         });
         task.await.map_err(|error| op_stopped(&error))?
     }

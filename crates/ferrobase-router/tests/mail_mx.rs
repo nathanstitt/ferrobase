@@ -24,7 +24,7 @@ use std::{
 use ferrobase_router::{
     dns::FakeDns,
     hostnames::Hostnames,
-    lifecycle::RouteState,
+    lifecycle::{MoveOutcome, RouteState, Target},
     mail::{MailFront, Spool},
     mail_domains::MailDomains,
     settings::RouterSettings,
@@ -619,6 +619,50 @@ async fn x6_times() {
     assert_eq!(client.answer().await, LATER, "the open did not end in 60 s");
     mx.assert_spool_empty("after the open wait");
     gate.add_permits(1);
+}
+
+/// X6 (rulings 22 and 25; plan 9-3, Task 9a): the relay to an org that moves (the route `Moving`) waits up to 60 s on the
+/// clock of the front, then the message gets `451 4.3.0`; a relay that waits while the move ends reaches the target.
+#[tokio::test]
+async fn x6_a_moving_org_waits() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    drop(guarded(mx.world.lifecycle.get("a")).await.unwrap());
+    let source = mx.world.shard(0).await;
+    let gate = Arc::new(Semaphore::new(0));
+    *mx.world.open_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut moving = {
+        let lifecycle = mx.world.lifecycle.clone();
+        ferrobase_spawn::spawn(async move { lifecycle.move_org("a", Target::Placement).await })
+    };
+    let target = tokio::select! {
+        biased;
+        shard = mx.world.shard(1) => shard,
+        done = &mut moving => panic!("the move ended before its target started: {done:?}"),
+    };
+    guarded(target.fake.opens_came(1)).await;
+    assert!(matches!(mx.world.lifecycle.route_state("a"), RouteState::Moving));
+    let mut client = mx.ready_client().await;
+    client.send("s@sender.example", &["u@a.example"], b"during the move\r\n").await;
+    guarded(mx.world.lifecycle.waiting("a", 1)).await;
+    guarded(mx.clock.sleeping(1)).await;
+    assert_eq!(mx.waits(), 1, "the relay waits for the move");
+    mx.clock.advance(OPEN_WAIT - MS);
+    assert_eq!(mx.waits(), 1, "not before 60 s");
+    mx.clock.advance(MS);
+    assert_eq!(mx.waits(), 0, "at 60 s");
+    assert_eq!(client.answer().await, LATER, "the move did not end in 60 s");
+    mx.assert_spool_empty("after the open wait of a move");
+
+    let mut client = mx.ready_client().await;
+    client.send("s@sender.example", &["u@a.example"], b"after the move\r\n").await;
+    guarded(mx.world.lifecycle.waiting("a", 1)).await;
+    gate.add_permits(1);
+    assert_eq!(guarded(moving).await.unwrap(), Ok(MoveOutcome::Done));
+    assert_eq!(client.answer().await, OK, "the relay reaches the target");
+    let conns = target.fake.listen_connections();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(org_of(&conns[0]), "a");
+    assert_eq!(source.fake.listen_connections(), Vec::new(), "no relay reached the source");
 }
 
 /// X7 (ruling 22, checklist 28): a spool file is a regular file of mode 0600 with a name of 16 lower hex digits, in

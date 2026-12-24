@@ -23,6 +23,7 @@ use std::{
 use ferrobase_router::{
     dns::FakeDns,
     hostnames::{HostTable, Hostnames},
+    lifecycle::{MoveOutcome, RouteState, Target},
     mail::{MailFront, Route, refuse_line},
     mail_domains::{DomainTable, MailDomains},
     settings::{MailPort, RouterSettings},
@@ -676,6 +677,48 @@ async fn m6_moving_waits() {
     let conns = shard.fake.listen_connections();
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0].preamble, preamble("a", "mail.imaps", client, Some(A)));
+}
+
+/// M6 (rulings 20 and 25; plan 9-3, Task 9a): a connection to an org that moves (the route `Moving`) waits up to 30 s on
+/// the clock of the front, then gets the refusal; a connection that waits while the move ends reaches the target shard.
+#[tokio::test]
+async fn m6_a_moving_org_waits() {
+    let mail = Mail::files("").await;
+    mail.world.ready("a", 1).await;
+    drop(guarded(mail.world.lifecycle.get("a")).await.unwrap());
+    let source = mail.world.shard(0).await;
+    let gate = Arc::new(Semaphore::new(0));
+    *mail.world.open_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut moving = {
+        let lifecycle = mail.world.lifecycle.clone();
+        ferrobase_spawn::spawn(async move { lifecycle.move_org("a", Target::Placement).await })
+    };
+    let target = tokio::select! {
+        biased;
+        shard = mail.world.shard(1) => shard,
+        done = &mut moving => panic!("the move ended before its target started: {done:?}"),
+    };
+    guarded(target.fake.opens_came(1)).await;
+    assert!(matches!(mail.world.lifecycle.route_state("a"), RouteState::Moving));
+    let (mut first, _) = mail.implicit("mail.imaps", Some(A)).await.expect("a handshake");
+    guarded(mail.world.lifecycle.waiting("a", 1)).await;
+    assert_eq!(mail.waits(), 1, "the connection waits for the move");
+    mail.clock.advance(ORG_WAIT - MS);
+    assert_eq!(mail.waits(), 1, "not before 30 s");
+    mail.clock.advance(MS);
+    assert_eq!(mail.waits(), 0, "at 30 s");
+    assert_eq!(read_n(&mut first, IMAP_REFUSAL.len()).await, IMAP_REFUSAL);
+    assert_eq!(rest(&mut first).await, b"");
+
+    let (mut second, client) = mail.implicit("mail.imaps", Some(A)).await.expect("a handshake");
+    guarded(mail.world.lifecycle.waiting("a", 1)).await;
+    gate.add_permits(1);
+    assert_eq!(guarded(moving).await.unwrap(), Ok(MoveOutcome::Done));
+    assert_eq!(read_n(&mut second, LISTEN_GREETING.len()).await, LISTEN_GREETING, "the connection reaches the target");
+    let conns = target.fake.listen_connections();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].preamble, preamble("a", "mail.imaps", client, Some(A)));
+    assert_eq!(source.fake.listen_connections(), Vec::new(), "no connection reached the source");
 }
 
 /// M7 (checklist 30): the end of the client ends the shard side, and the end of the shard side ends the client.

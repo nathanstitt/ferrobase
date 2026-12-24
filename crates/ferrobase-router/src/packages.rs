@@ -371,6 +371,14 @@ impl AdminHooks for OrgOps {
         Box::pin(async move { task.await.map_err(|error| stopped(&error))? })
     }
 
+    fn on_org_move<'a>(&'a self, org: &'a OrgRow, shard: Option<&'a str>) -> OpFuture<'a> {
+        self.inner.lifecycle.on_org_move(org, shard)
+    }
+
+    fn on_shard_drain<'a>(&'a self, name: &'a str) -> OpFuture<'a> {
+        self.inner.lifecycle.on_shard_drain(name)
+    }
+
     fn on_shard_list(&self) -> OpFuture<'_> {
         let shards = serde_json::to_value(self.inner.lifecycle.shard_list())
             .map(|shards| json!({ "shards": shards }))

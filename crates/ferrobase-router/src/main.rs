@@ -141,6 +141,14 @@ enum OrgCommand {
         /// The slug.
         slug: String,
     },
+    /// Moves an open org to another shard of its key: it is read-only, then offline for the close and the open.
+    Move {
+        /// The slug.
+        slug: String,
+        /// The name of the target shard (see `shard list`); with no name, the router picks a shard.
+        #[arg(long)]
+        shard: Option<String>,
+    },
     /// The custom host names of an org (for example `shop.example`): a name routes only after its DNS proof.
     Hostname {
         #[command(subcommand)]
@@ -229,6 +237,11 @@ enum HostnameCommand {
 enum ShardCommand {
     /// Each shard.
     List,
+    /// Moves each org of a shard to other shards of its key, one at a time, then stops it; meanwhile it gets no new org.
+    Drain {
+        /// The name of the shard (see `shard list`).
+        name: String,
+    },
 }
 
 /// The admin op of an `org` command.
@@ -248,6 +261,7 @@ fn org_op(command: OrgCommand) -> AdminOp {
             AdminOp::OrgPackage { slug, command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone }
         }
         OrgCommand::Events { slug } => AdminOp::OrgEvents { slug },
+        OrgCommand::Move { slug, shard } => AdminOp::OrgMove { slug, shard },
         OrgCommand::Hostname { op } => match op {
             HostnameCommand::Add { slug, name } => AdminOp::OrgHostnameAdd { slug, name },
             HostnameCommand::Verify { slug, name } => AdminOp::OrgHostnameVerify { slug, name },
@@ -302,6 +316,7 @@ async fn run(root: &Path, command: Command) -> ExitCode {
         }
         Command::Org { op } => send(root, org_op(op)).await,
         Command::Shard { op: ShardCommand::List } => send(root, AdminOp::ShardList).await,
+        Command::Shard { op: ShardCommand::Drain { name } } => send(root, AdminOp::ShardDrain { name }).await,
         Command::Helper(args) => {
             init_helper_log();
             match helper::serve(HelperConfig::from_args(root.to_path_buf(), args), std::sync::Arc::new(SystemTimer)).await {

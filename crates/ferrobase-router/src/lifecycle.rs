@@ -50,18 +50,23 @@ use ferrobase_sync::time::Timer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
-    admin::{AdminHooks, HookError, HookFuture},
+    admin::{AdminError, AdminHooks, HookError, HookFuture, OpFuture},
     build_key::BuildKey,
     builds::{BuildError, BuildInUse, Builds},
     org_events::{EventPoll, OrgEvents},
     org_files::{ENV_FILE, OrgFiles, OrgFilesContents, runtime_dir},
-    place::{PlaceError, Placement},
+    place::{PlaceError, Placement, ShardChoice},
     privileged::{PrivError, Privileged},
     settings::RouterSettings,
     store::{OrgRow, OrgStatus, Store},
     supervise::{ShardExit, ShardHandle, ShardRefusal, Shards},
     uids::{GiveTarget, Owner, Slot},
 };
+
+#[path = "moves.rs"]
+mod moves;
+
+pub use moves::{DrainOutcome, END_WAIT, MoveError, MoveOutcome, Target};
 
 /// The drain of a close (ruling 15): the time that the shard gives the requests of the org to end.
 pub const DRAIN: Duration = Duration::from_secs(10);
@@ -165,7 +170,7 @@ pub enum RouteState {
     Open(Box<ShardHandle>),
     /// The close runs.
     Closing,
-    /// The org moves to another host (part 9-3).
+    /// The org moves to another shard (9-3 ruling 24): each request waits for the end of the move.
     Moving,
     /// An operation changes the org (a plan change with `--now`).
     Busy,
@@ -239,8 +244,14 @@ impl std::ops::Deref for OrgRequest {
 
 impl Drop for OrgRequest {
     fn drop(&mut self) {
-        let mut state = self.entry.state();
-        state.requests = state.requests.saturating_sub(1);
+        let drained = {
+            let mut state = self.entry.state();
+            state.requests = state.requests.saturating_sub(1);
+            state.requests == 0
+        };
+        if drained {
+            self.entry.drained.notify_waiters();
+        }
     }
 }
 
@@ -285,6 +296,16 @@ pub enum LifeEvent {
     },
     /// The router connected to the root helper again, gave the directories back, and opens orgs again.
     Recovered,
+    /// A move of the org waits for a place of `router.moves.concurrency` (9-3 ruling 27).
+    MoveWaits {
+        /// The org.
+        slug: String,
+    },
+    /// A move of the org got a place of `router.moves.concurrency` with no wait.
+    MoveRuns {
+        /// The org.
+        slug: String,
+    },
 }
 
 /// The first wait before a connect to a lost root helper (ruling 40).
@@ -325,6 +346,8 @@ enum Route {
     Opening(u64),
     Open(Arc<OpenOrg>),
     Closing,
+    /// A move runs (9-3 ruling 24): each request waits, as for an open.
+    Moving,
     Busy,
 }
 
@@ -371,6 +394,8 @@ struct Entry {
     changed: watch::Sender<u64>,
     /// The requests that wait for this org.
     waiting: watch::Sender<usize>,
+    /// Woken when the count of the requests in flight goes to 0 (the wait of a move before its close).
+    drained: tokio::sync::Notify,
 }
 
 impl Entry {
@@ -437,6 +462,8 @@ struct Inner {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     /// The places of the opens (`shards.maxOpens`).
     opens: Arc<Semaphore>,
+    /// The places of the moves (`router.moves.concurrency`, 9-3 ruling 27).
+    moves: Arc<Semaphore>,
     /// The requests that wait for an open, in all.
     waiting: AtomicUsize,
     /// The orgs whose directory can still have a uid of the range (a lost shard held it, or a give back failed), with
@@ -500,6 +527,7 @@ impl Lifecycle {
         timer: Arc<dyn Timer>,
     ) -> Lifecycle {
         let opens = Arc::new(Semaphore::new(settings.shards.max_opens));
+        let moves = Arc::new(Semaphore::new(settings.moves.concurrency));
         let inner = Inner {
             settings,
             store,
@@ -510,6 +538,7 @@ impl Lifecycle {
             timer,
             entries: Mutex::new(HashMap::new()),
             opens,
+            moves,
             waiting: AtomicUsize::new(0),
             pending: Mutex::new(std::collections::BTreeMap::new()),
             recovering: std::sync::atomic::AtomicBool::new(false),
@@ -605,6 +634,7 @@ impl Lifecycle {
             Route::Open(open) if open.handle.has_ended() => RouteState::Closing,
             Route::Open(open) => RouteState::Open(Box::new(open.handle.clone())),
             Route::Closing => RouteState::Closing,
+            Route::Moving => RouteState::Moving,
             Route::Busy => RouteState::Busy,
         }
     }
@@ -674,7 +704,8 @@ impl Lifecycle {
                         }
                         None
                     }
-                    Route::Closing => {
+                    // A move runs (9-3 ruling 25): the request waits for its end, as for an open.
+                    Route::Closing | Route::Moving => {
                         if place.is_none() {
                             place.replace(self.inner.wait_place(&entry)?);
                         }
@@ -823,6 +854,23 @@ impl AdminHooks for Lifecycle {
     fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
         Box::pin(self.plan_now(org))
     }
+
+    fn on_org_move<'a>(&'a self, org: &'a OrgRow, shard: Option<&'a str>) -> OpFuture<'a> {
+        Box::pin(async move {
+            let target = shard.map_or(Target::Placement, |name| Target::Shard(name.to_string()));
+            match self.move_org(&org.slug, target).await {
+                Ok(outcome) => Ok(serde_json::json!({ "outcome": outcome.code() })),
+                Err(error) => Err(AdminError::new(error.code(), error.status(), error.to_string())),
+            }
+        })
+    }
+
+    fn on_shard_drain<'a>(&'a self, name: &'a str) -> OpFuture<'a> {
+        Box::pin(async move {
+            let drained = self.drain_shard(name).await.map_err(|error| AdminError::new(error.code(), error.status(), error.to_string()))?;
+            serde_json::to_value(drained).map_err(|error| AdminError::new("internal", 500, format!("the drain cannot be written: {error}")))
+        })
+    }
 }
 
 /// The hold of one org for an operation of the router (rulings 20, 21 and 43): it holds the org lock until its drop,
@@ -863,8 +911,20 @@ impl OrgHold {
             return Err(CloseError::Stopped("the root helper is lost or recovers; try the operation again later".to_string()));
         }
         self.inner.close_locked(&self.entry, Only::Any).await?;
-        self.entry.set(Route::Busy);
+        // A move keeps its route: its requests wait for its end, not get `Unavailable`.
+        if !matches!(self.entry.state().route, Route::Moving) {
+            self.entry.set(Route::Busy);
+        }
         Ok(())
+    }
+
+    /// Begins a move of the org (9-3 ruling 24): an open route becomes `Moving`, so that each new request waits for the
+    /// end of the move, and the open org is given (its shard still serves the requests in flight). `None`, and no
+    /// change, when the org is not open or its shard ended. The drop of the hold makes a route that is still `Moving`
+    /// `Closed`.
+    #[must_use]
+    pub fn begin_move(&self) -> Option<Arc<OpenOrg>> {
+        self.inner.begin_move(&self.entry)
     }
 
     /// Opens the org (also a `provisioning` one) and gives the handle of its shard: the operation sends its control
@@ -889,7 +949,7 @@ impl OrgHold {
 
     /// The open of the org by `opener`.
     async fn open_as(&self, opener: Opener) -> Result<ShardHandle, GetError> {
-        let open = self.inner.open_locked(&self.entry, opener).await?;
+        let open = self.inner.open_locked(&self.entry, opener, &ShardChoice::Any).await?;
         let handle = open.handle.clone();
         self.inner.set_open(&self.entry, open);
         Ok(handle)
@@ -909,7 +969,7 @@ enum Opener {
 
 impl Drop for OrgHold {
     fn drop(&mut self) {
-        if matches!(self.entry.state().route, Route::Busy) {
+        if matches!(self.entry.state().route, Route::Busy | Route::Moving) {
             self.entry.set(Route::Closed);
         }
     }
@@ -969,20 +1029,31 @@ async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
     if !matches!(entry.state().route, Route::Opening(current) if current == attempt) {
         return;
     }
-    match inner.open_locked(&entry, Opener::Request).await {
+    match inner.open_locked(&entry, Opener::Request, &ShardChoice::Any).await {
         Ok(open) => inner.set_open(&entry, open),
         Err(error) => entry.fail(attempt, error),
     }
 }
 
 impl Inner {
-    /// The plan change of `slug` (see [`Lifecycle`]'s hook `on_plan_now`).
+    /// The plan change of `slug` (see [`Lifecycle`]'s hook `on_plan_now`). An open org moves (9-3 ruling 26): the order
+    /// of a move, with the build of the new plan before the open; the target may be the same shard. A closed org builds
+    /// and opens.
     async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
+        // The place of a move comes before the org lock, as for each move (ruling 27).
+        let _place = self.move_place(slug).await;
         let entry = self.entry(slug);
         let _org = entry.lock.lock().await;
         // The close would leave the directory with the slot, and the open could not run (M3).
         if self.halted() {
             return Err(HookError("the root helper is lost or recovers; try the plan change again later".to_string()));
+        }
+        if self.open_now(&entry).is_some() {
+            return match self.move_locked(&entry, moves::Dest::Any).await {
+                Ok(MoveOutcome::Done) => Ok(()),
+                Ok(outcome) => Err(HookError(format!("the new plan did not apply now: the move ended {}", outcome.code()))),
+                Err(error) => Err(HookError(format!("the new plan did not apply now: {error}"))),
+            };
         }
         self.close_locked(&entry, Only::Any).await.map_err(|error| HookError(error.to_string()))?;
         entry.set(Route::Busy);
@@ -998,7 +1069,10 @@ impl Inner {
         }
         .await;
         let opened = match built {
-            Ok(_) => self.open_locked(&entry, Opener::Request).await.map_err(|error| HookError(format!("the open failed: {error}"))),
+            Ok(_) => self
+                .open_locked(&entry, Opener::Request, &ShardChoice::Any)
+                .await
+                .map_err(|error| HookError(format!("the open failed: {error}"))),
             Err(error) => Err(error),
         };
         match opened {
@@ -1136,6 +1210,7 @@ impl Inner {
                 }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
+                drained: tokio::sync::Notify::new(),
             })
         });
         Arc::clone(entry)
@@ -1198,10 +1273,10 @@ impl Inner {
         self.event(id, REFUSED_EVENT, Some(reason)).await;
     }
 
-    /// The open of the org of `entry` by `opener`; the caller holds the org lock. For an operation of the router
-    /// (rulings 20 and 21) a `provisioning` org and a hidden org open too. An org with an operation with no end opens
-    /// only for that operation (I1): its restore did not end.
-    async fn open_locked(&self, entry: &Entry, opener: Opener) -> Result<OpenParts, GetError> {
+    /// The open of the org of `entry` by `opener` in a shard of `choice`; the caller holds the org lock. For an operation
+    /// of the router (rulings 20 and 21) a `provisioning` org and a hidden org open too. An org with an operation with no
+    /// end opens only for that operation (I1): its restore did not end.
+    async fn open_locked(&self, entry: &Entry, opener: Opener, choice: &ShardChoice) -> Result<OpenParts, GetError> {
         let for_op = opener != Opener::Request;
         let slug = entry.slug.as_str();
         if self.halted() {
@@ -1221,7 +1296,7 @@ impl Inner {
                 return Err(unavailable());
             }
         };
-        match self.open_row(entry, opener, &row).await {
+        match self.open_row(entry, opener, &row, choice).await {
             Ok(open) => Ok(open),
             Err(Refusal { reason, error }) => {
                 self.refused(entry, &row.id, &reason).await;
@@ -1231,7 +1306,7 @@ impl Inner {
     }
 
     /// The open of the org `row` after its row was read: [`Inner::open_locked`] records each refusal as an event.
-    async fn open_row(&self, entry: &Entry, opener: Opener, row: &OrgRow) -> Result<OpenParts, Refusal> {
+    async fn open_row(&self, entry: &Entry, opener: Opener, row: &OrgRow, choice: &ShardChoice) -> Result<OpenParts, Refusal> {
         let slug = entry.slug.as_str();
         if opener != Opener::OwnOperation {
             match self.store.has_open_operation(&row.id).await {
@@ -1309,7 +1384,7 @@ impl Inner {
                 set: contents.set.clone(),
                 env_file: runtime_dir(&self.settings.root, slug).join(ENV_FILE),
             };
-            let handle = self.placement.shard_for(&row, plan).await.map_err(|error| self.place_error(slug, &error))?;
+            let handle = self.placement.shard_for_in(&row, plan, choice).await.map_err(|error| self.place_error(slug, &error))?;
             match self.try_open(&handle, &body).await {
                 Tried::Opened => {
                     self.placement.opened(slug);

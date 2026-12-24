@@ -558,6 +558,14 @@ impl AdminHooks for TlsHooks {
         self.inner.on_shard_list()
     }
 
+    fn on_org_move<'a>(&'a self, org: &'a OrgRow, shard: Option<&'a str>) -> OpFuture<'a> {
+        self.inner.on_org_move(org, shard)
+    }
+
+    fn on_shard_drain<'a>(&'a self, name: &'a str) -> OpFuture<'a> {
+        self.inner.on_shard_drain(name)
+    }
+
     fn on_retry_restore<'a>(&'a self, org: &'a OrgRow, operation: &'a OperationRow) -> HookFuture<'a> {
         self.inner.on_retry_restore(org, operation)
     }

@@ -1094,10 +1094,11 @@ async fn m3_no_plan_change_while_the_router_is_halted() {
     let refused = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
     assert!(refused.is_err());
     assert!(world.is_open("a"), "the org stays open");
+    assert_eq!(world.shard(0).await.fake.state().closes.len(), 0, "no close while the router is halted");
     world.lifecycle.set_halted(false);
-    // The fake builds nothing: the plan change closes the org and then fails.
+    // The plan change of an open org is a move (plan 9-3, ruling 26): it closes the org in its shard and opens it again.
     let _ = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
-    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the twin: the plan change ran");
+    assert_eq!(world.shard(0).await.fake.state().closes.len(), 1, "the twin: the plan change ran");
 }
 
 /// B5: a close that the shard refused leaves the org closed in the router but held by the shard. The idle sweep closes

@@ -63,6 +63,31 @@ pub enum PlaceError {
     /// A shard holds the org already: the caller must close it there first.
     #[error("the shard {0} holds the org")]
     Held(String),
+    /// The named shard of a move does not run, drains, or has no room for the org (9-3 ruling 24 (d)).
+    #[error("the shard {0} does not run, drains, or has no room for the org")]
+    NamedShard(String),
+}
+
+/// Which shards an open may use (9-3 ruling 24 (d)). A shard that drains is never used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardChoice {
+    /// Each shard of the key of the org.
+    Any,
+    /// Each shard of the key of the org but the shard of this generation (the source of a move); a new shard can start.
+    Except(u64),
+    /// Only the running shard with this name; no new shard starts.
+    Named(String),
+}
+
+impl ShardChoice {
+    /// True when the shard `placed` of `generation` is one of this choice.
+    fn takes(&self, generation: u64, placed: &Placed) -> bool {
+        match self {
+            ShardChoice::Any => true,
+            ShardChoice::Except(source) => generation != *source,
+            ShardChoice::Named(name) => placed.handle.name == *name,
+        }
+    }
 }
 
 /// The 32 bytes of the lower hex SHA-256 `hex` (as `privileged::sha256_file` gives it), or `None` for another text.
@@ -96,6 +121,8 @@ struct Placed {
     full: bool,
     /// True when the shard ended or ends: no org goes there, and the entry goes when it holds no org.
     ending: bool,
+    /// True while `shard drain` moves its orgs away (9-3 ruling 26): no new org goes there.
+    draining: bool,
 }
 
 /// One shard of the table as `shard list` shows it (R-11-2).
@@ -124,6 +151,8 @@ pub struct ShardView {
     pub full: bool,
     /// True when it ended or ends: no org goes there.
     pub ending: bool,
+    /// True while `shard drain` moves its orgs away: no new org goes there.
+    pub draining: bool,
 }
 
 /// The table of the placement.
@@ -254,8 +283,28 @@ impl Placement {
                 orgs: placed.orgs.clone(),
                 full: placed.full || placed.orgs.len() >= placed.handle.cap,
                 ending: placed.ending || placed.handle.has_ended(),
+                draining: placed.draining,
             })
             .collect()
+    }
+
+    /// Marks the running shard `name` as draining (9-3 ruling 26): from now on no org goes there. Gives its handle and
+    /// the orgs that it holds now; `None` when no running shard has the name.
+    #[must_use]
+    pub fn drain(&self, name: &str) -> Option<(ShardHandle, BTreeSet<String>)> {
+        let mut state = lock(&self.inner.state);
+        let placed = state.live.values_mut().find(|placed| placed.handle.name == name && !placed.ending && !placed.handle.has_ended())?;
+        placed.draining = true;
+        Some((placed.handle.clone(), placed.orgs.clone()))
+    }
+
+    /// True when a shard named `name` runs and does not drain: the named target of a move.
+    #[must_use]
+    pub fn runs(&self, name: &str) -> bool {
+        lock(&self.inner.state)
+            .live
+            .values()
+            .any(|placed| placed.handle.name == name && !placed.ending && !placed.draining && !placed.handle.has_ended())
     }
 
     /// The shard `generation` when it runs and holds no org: it leaves the table, so no org goes there again, and the
@@ -330,6 +379,17 @@ impl Placement {
     ///
     /// A [`PlaceError`]; then the table does not hold the org.
     pub async fn shard_for(&self, row: &OrgRow, plan: &PlanSettings) -> Result<ShardHandle, PlaceError> {
+        self.shard_for_in(row, plan, &ShardChoice::Any).await
+    }
+
+    /// [`Placement::shard_for`] with only the shards of `choice` (9-3 ruling 24 (d)): a move excludes its source, or
+    /// names its target. A [`ShardChoice::Named`] shard that has no room is [`PlaceError::NamedShard`]; no shard starts
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// A [`PlaceError`]; then the table does not hold the org.
+    pub async fn shard_for_in(&self, row: &OrgRow, plan: &PlanSettings, choice: &ShardChoice) -> Result<ShardHandle, PlaceError> {
         let slug = row.slug.as_str();
         if let Some(retry_after) = self.backing_off(slug) {
             return Err(PlaceError::BackOff { retry_after });
@@ -338,8 +398,11 @@ impl Placement {
             return Err(PlaceError::Held(holder.name));
         }
         let key = self.key_of(row)?;
-        if let Some(handle) = self.pick(&key, slug, plan.shared) {
+        if let Some(handle) = self.pick(&key, slug, plan.shared, choice) {
             return Ok(handle);
+        }
+        if let ShardChoice::Named(name) = choice {
+            return Err(PlaceError::NamedShard(name.clone()));
         }
         let start = {
             let mut starts = lock(&self.inner.starts);
@@ -347,7 +410,7 @@ impl Placement {
         };
         let _start = start.lock().await;
         // A start of the same key that ended while this one waited can have made room.
-        if let Some(handle) = self.pick(&key, slug, plan.shared) {
+        if let Some(handle) = self.pick(&key, slug, plan.shared, choice) {
             return Ok(handle);
         }
         let cap = if plan.shared { self.inner.cap } else { 1 };
@@ -364,6 +427,7 @@ impl Placement {
                 orgs: BTreeSet::from([slug.to_string()]),
                 full: false,
                 ending: false,
+                draining: false,
             };
             state.live.insert(handle.generation, placed);
         }
@@ -378,8 +442,8 @@ impl Placement {
 
     /// The live shard of `key` for `slug` with room and the fewest orgs, which then holds `slug`: for a plan that
     /// shares (`shared`), a shared shard; else the empty shard of its own that `slug` had before (M1). A shard whose end
-    /// began is never picked (checklist 8).
-    fn pick(&self, key: &ShardKey, slug: &str, shared: bool) -> Option<ShardHandle> {
+    /// began is never picked (checklist 8), nor a shard that drains or that `choice` does not take.
+    fn pick(&self, key: &ShardKey, slug: &str, shared: bool, choice: &ShardChoice) -> Option<ShardHandle> {
         let mut state = lock(&self.inner.state);
         let excluded = state.excluded.get(slug).cloned().unwrap_or_default();
         let generation = state
@@ -390,6 +454,8 @@ impl Placement {
                     && (shared || placed.solo_for.as_deref() == Some(slug))
                     && placed.handle.key == *key
                     && !placed.ending
+                    && !placed.draining
+                    && choice.takes(**generation, placed)
                     && !placed.handle.has_ended()
                     && !placed.full
                     && placed.orgs.len() < placed.handle.cap
