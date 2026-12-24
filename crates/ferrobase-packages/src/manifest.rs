@@ -502,7 +502,8 @@ impl Ctx<'_> {
     }
 
     fn check_path(&self, root: &Path, field: &str, text: &str, want_dir: bool) -> Checked<String> {
-        let fail = |message: &str| self.err("manifest_path", field, format!("{message}: \"{}\"", clip(text)));
+        // Escaped: a control, line separator or bidi character of the manifest never reaches a terminal or a log raw.
+        let fail = |message: &str| self.err("manifest_path", field, format!("{message}: \"{}\"", clip(&text.escape_debug().to_string())));
         if !is_plain_relative(text) {
             return Err(fail("the path is not a relative path of normal parts with / (at most 255 bytes)"));
         }

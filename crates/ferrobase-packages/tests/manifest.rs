@@ -280,7 +280,8 @@ fn client_only_refusals() {
         let mut extra = row.extra.clone();
         extra.push(("client", json!({ "only": row.only })));
         let result = run(&dir, &with(&extra));
-        let Err(error) = result else { panic!("{}: expected Err({}), got Ok", row.name, row.code) };
+        assert!(result.is_err(), "{}: expected Err({}), got Ok", row.name, row.code);
+        let Err(error) = result else { continue };
         assert_eq!((error.code, error.field.as_str()), (row.code, row.field), "{}: {error}", row.name);
         assert!(error.message.contains(row.message), "{}: {error}", row.name);
         assert!(error.message.len() < 300, "{}: an unbounded text is not echoed", row.name);
@@ -290,6 +291,26 @@ fn client_only_refusals() {
     symlink(dir.join("ui"), dir.join("view")).expect("link");
     let twin = run(&dir, &with(&[("client", json!({"only": ["client", "client-b", "view"]}))])).expect("apart");
     assert_eq!(twin.client.only, ["client", "client-b", "view"]);
+}
+
+/// Fix round 1 of Task 1 of plan wrong-side-imports: a path that a message repeats is escaped, so a control, line
+/// separator or bidi character of a manifest never reaches a terminal or a log raw. One rule for each path field.
+#[test]
+fn a_path_in_a_message_is_escaped() {
+    let (_tmp, dir) = package(&["client/"]);
+    for (raw, escaped) in [('\u{1b}', r"\u{1b}"), ('\u{2028}', r"\u{2028}"), ('\u{202e}', r"\u{202e}")] {
+        let text = format!("client{raw}x");
+        for (value, field) in
+            [(with(&[("client", json!({"only": [text.clone()]}))]), "client.only[0]"), (with(&[("schema", json!(text.clone()))]), "schema")]
+        {
+            let result = run(&dir, &value);
+            assert!(result.is_err(), "{field} {escaped}: expected Err(manifest_path), got Ok");
+            let Err(error) = result else { continue };
+            assert_eq!((error.code, error.field.as_str()), ("manifest_path", field), "{error}");
+            assert!(error.message.contains(&format!("client{escaped}x")), "{field}: the escaped form is in {:?}", error.message);
+            assert!(!error.message.contains(raw), "{field}: no raw {escaped} in {:?}", error.message);
+        }
+    }
 }
 
 #[test]
