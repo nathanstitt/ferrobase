@@ -102,6 +102,7 @@ fn the_defaults_are_those_of_the_spec() {
         shared_turn_limit,
         shared_idle_runtimes,
         shared_idle_runtimes_given,
+        always_reuse_runtimes,
         server_sessions,
         after_hook_concurrency,
         runtime_load_limit,
@@ -144,6 +145,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(shared_turn_limit, ms(1000));
     assert_eq!(shared_idle_runtimes, 0);
     assert!(!shared_idle_runtimes_given);
+    assert!(!always_reuse_runtimes, "only dev and test-server set it, never a default");
     assert_eq!(server_sessions, (write_runtimes / 2).max(1));
     assert_eq!(after_hook_concurrency, (shared_threads * 128 / 2).max(1));
     assert_eq!(runtime_load_limit, ms(5000));
@@ -509,6 +511,8 @@ fn each_flag_sets_its_field() {
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 2,
         shared_idle_runtimes_given: true,
+        // No key and no flag of `serve` sets it.
+        always_reuse_runtimes: false,
         server_sessions: 13,
         after_hook_concurrency: 15,
         runtime_load_limit: ms(17),
@@ -610,6 +614,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         call_memory_max_mb: 45,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 4,
+        always_reuse_runtimes: true,
         server_sessions: 1,
         after_hook_concurrency: 6,
         runtime_load_limit: ms(13),
@@ -641,6 +646,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         call_memory_max_bytes,
         turn_limit,
         idle_runtimes,
+        always_reuse_runtimes,
         call_limit,
         queue_limit,
         queue_wait,
@@ -686,6 +692,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(call_memory_max_bytes, 45 * MIB);
     assert_eq!(turn_limit, ms(11));
     assert_eq!(idle_runtimes, 4);
+    assert!(always_reuse_runtimes);
     assert_eq!(call_limit, ms(23));
     assert_eq!(queue_limit, 27);
     assert_eq!(queue_wait, ms(29));

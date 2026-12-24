@@ -73,6 +73,12 @@ pub struct PoolSettings {
     pub turn_limit: Duration,
     /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
     pub idle_runtimes: usize,
+    /// A dev and test setting (`--always-reuse-runtimes` of `dev` and `test-server`; `serve` has no such flag and no key
+    /// sets it): each shared thread keeps every runtime of a call that ended clean, up to `places_of_a_thread()`, in
+    /// place of `idle_runtimes`. Each shared call then gets a kept runtime when one exists, so a fault that depends on
+    /// module state shows at once. A kept runtime still holds its place, and the thread drops it when a call needs room.
+    /// `false` by default.
+    pub always_reuse_runtimes: bool,
     /// The limit of an `after` hook and of a job step: 10 s.
     pub call_limit: Duration,
     /// The client sessions that can wait for a write runtime: 1,000.
@@ -150,6 +156,7 @@ impl Default for PoolSettings {
             call_memory_max_bytes: 256 * MIB,
             turn_limit: Duration::from_secs(1),
             idle_runtimes: 0,
+            always_reuse_runtimes: false,
             call_limit: Duration::from_secs(10),
             queue_limit: 1000,
             queue_wait: Duration::from_secs(5),
@@ -599,7 +606,7 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
             calls: settings.places_of_a_thread(),
             call_memory_bytes: settings.shared_call_memory_bytes,
             turn_limit: settings.turn_limit,
-            idle_runtimes: settings.idle_runtimes,
+            idle_runtimes: if settings.always_reuse_runtimes { settings.places_of_a_thread() } else { settings.idle_runtimes },
         },
     }
 }
@@ -834,6 +841,11 @@ impl Pool {
     ) -> Result<Arc<Pool>, PoolError> {
         if let Some(refusal) = settings.refusal() {
             return Err(PoolError::Settings(refusal));
+        }
+        if settings.always_reuse_runtimes {
+            tracing::info!(
+                "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting)"
+            );
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let names = Arc::new(SchemaNames::new(schema.clone(), Arc::new(bundle.access.clone()), &settings.guard_limits));

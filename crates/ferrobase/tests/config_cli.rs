@@ -379,3 +379,18 @@ fn x13_the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
     config(&data, "[serverCode]\ntransactionHookLimitMs = 6000\n");
     assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 6000>  # the default"));
 }
+
+/// Review Focus 5 of g105: `--always-reuse-runtimes` is a flag of `dev` and `test-server` only. `serve` refuses it as an
+/// unknown flag (exit 2), so no deployment can turn it on.
+#[test]
+fn serve_has_no_always_reuse_runtimes_flag() {
+    let serve = crate::common::ferrobase(&["serve", "--always-reuse-runtimes"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert_eq!(serve.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unexpected argument '--always-reuse-runtimes'"), "{stderr}");
+    for command in ["dev", "test-server"] {
+        let help = crate::common::ferrobase(&[command, "--help"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(stdout.contains("--always-reuse-runtimes"), "ferrobase {command} --help: {stdout}");
+    }
+}

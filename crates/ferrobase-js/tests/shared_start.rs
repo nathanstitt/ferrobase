@@ -469,3 +469,43 @@ fn twenty_transactions_behind_gated_loads_get_no_refusal() {
         "each transaction commits: no transaction_closed or other refusal, the counter is 20, no thread is abandoned"
     );
 }
+
+/// The bundle of the reuse tests: the job `count-<gate>` adds one to the module counter `n` of its runtime, waits at
+/// its gate, and gives `n`. A gate stays open after the test opens it, so each round has its own gate: the two calls of
+/// a round then run at one time on two runtimes.
+const COUNT: &str = "for (const gate of ['r1', 'r2']) {
+    jobs.define(`count-${gate}`, async () => { globalThis.n = (globalThis.n ?? 0) + 1; await __test.wait(gate); return globalThis.n })
+}
+";
+
+/// Two rounds of two calls at one time on one shared thread of 4 places that keeps 1 idle runtime; gives the sorted
+/// results of round 2.
+fn second_round_with(always_reuse_runtimes: bool) -> Vec<String> {
+    let runtime = tokio_runtime();
+    let settings = PoolSettings { idle_runtimes: 1, always_reuse_runtimes, ..shared_settings(1, 4) };
+    let (pool, _timer) = support::pool_timed(COUNT, settings);
+    let mut rounds = Vec::new();
+    for gate in ["r1", "r2"] {
+        let calls: Vec<_> = (0..2).map(|_| spawn_job(&runtime, &pool, &format!("count-{gate}"), HOUR)).collect();
+        pool.wait_for_requests_for_tests(&format!("wait:{gate}"), 2);
+        pool.open_for_tests(gate);
+        let mut results: Vec<String> = calls.iter().map(|call| job_result(call, gate).unwrap()).collect();
+        results.sort();
+        rounds.push(results);
+    }
+    assert_eq!(pool.counts().abandoned, 0);
+    rounds.pop().unwrap_or_default()
+}
+
+/// G105 (e). With `always_reuse_runtimes`, the thread keeps both runtimes of round 1 (not only `idle_runtimes`, 1), so
+/// each call of round 2 gets a kept runtime and sees the counter of an earlier call.
+#[test]
+fn with_always_reuse_every_clean_runtime_is_kept() {
+    assert_eq!(second_round_with(true), ["2", "2"], "each call of round 2 runs in a kept runtime of round 1");
+}
+
+/// The twin: with no flag, the thread keeps 1 runtime of round 1, so one call of round 2 gets a new runtime.
+#[test]
+fn without_always_reuse_only_the_idle_runtimes_are_kept() {
+    assert_eq!(second_round_with(false), ["1", "2"], "one kept runtime, and one new runtime");
+}

@@ -366,6 +366,10 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+        /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+        #[arg(long)]
+        always_reuse_runtimes: bool,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -970,6 +974,10 @@ struct DevRunArgs {
     /// 127.0.0.1 with a free port, which the line listener_bound of the log gives; a restart keeps the port.
     #[command(flatten)]
     listeners: ferrobase::listener_settings::ListenerFlags,
+    /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+    /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+    #[arg(long)]
+    always_reuse_runtimes: bool,
     /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
     /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
     /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
@@ -2063,7 +2071,7 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners } => {
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners, always_reuse_runtimes } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
@@ -2072,6 +2080,7 @@ async fn run(
                 trusted_proxy,
                 server_code,
                 listeners,
+                always_reuse_runtimes,
             })
             .await
             .map(done)
@@ -2116,6 +2125,7 @@ async fn run(
                 tls_port,
                 routes,
                 listeners,
+                always_reuse_runtimes,
                 seed,
                 env,
                 ..
@@ -2127,13 +2137,10 @@ async fn run(
             // layers, with the env and the `.env` file.
             flags.extend(listeners.flags());
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings {
-                auth,
-                allow_acl,
-                server_code: routes.settings()?,
-                js_listener_defaults: true,
-                ..ferrobase::Settings::default()
-            };
+            // A flag of `dev` alone: no key of the layers gives it.
+            let server_code = ferrobase::ServerCodeSettings { always_reuse_runtimes, ..routes.settings()? };
+            let settings =
+                ferrobase::Settings { auth, allow_acl, server_code, js_listener_defaults: true, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,

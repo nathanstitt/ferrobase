@@ -80,6 +80,9 @@ pub struct ServerCodeSettings {
     /// True when a flag, the env, the `.env` file or the configuration file gave `shared_idle_runtimes`. A given value
     /// always wins over `IDLE_RUNTIMES_WITH_LISTENERS` (plan 3c-2, ruling 20).
     pub shared_idle_runtimes_given: bool,
+    /// `--always-reuse-runtimes` of `dev` and `test-server`: each shared thread keeps every runtime of a call that ended
+    /// clean (`PoolSettings::always_reuse_runtimes`). No key and no flag of `serve` sets it: always `false` from `resolve`.
+    pub always_reuse_runtimes: bool,
     /// `--server-sessions`: the write runtimes that server sessions hold at one time, half of the write runtimes, at
     /// least 1.
     pub server_sessions: usize,
@@ -284,6 +287,7 @@ impl ServerCodeSettings {
             } else {
                 self.shared_idle_runtimes
             },
+            always_reuse_runtimes: self.always_reuse_runtimes,
             call_limit: self.call_limit,
             queue_limit: self.runtime_queue_limit,
             queue_wait: self.runtime_queue_wait,
@@ -957,6 +961,8 @@ impl ServerCodeFlags {
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
             shared_idle_runtimes_given: self.shared_idle_runtimes.is_some(),
+            // Only `dev` and `test-server` set it, after the resolve.
+            always_reuse_runtimes: false,
             server_sessions: self.server_sessions.unwrap_or_else(|| ferrobase_js::default_server_sessions(write_runtimes)),
             after_hook_concurrency: self
                 .after_hook_concurrency

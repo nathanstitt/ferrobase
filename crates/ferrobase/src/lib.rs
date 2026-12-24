@@ -2251,6 +2251,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         shared_thread_memory_mb = settings.shared_thread_memory_mb,
         shared_turn_limit_ms = ms(settings.shared_turn_limit),
         shared_idle_runtimes = settings.shared_idle_runtimes,
+        always_reuse_runtimes = settings.always_reuse_runtimes,
         server_sessions = settings.server_sessions,
         after_hook_concurrency = settings.after_hook_concurrency,
         runtime_load_limit_ms = ms(settings.runtime_load_limit),

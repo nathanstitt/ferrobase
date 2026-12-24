@@ -286,6 +286,23 @@ fn test_server_reads_the_call_limit_of_its_environment() {
     }
 }
 
+/// G105 (e): `test-server --always-reuse-runtimes` gives the pool the setting, and the start event of the settings of
+/// server code has it. The twin: with no flag it is false.
+#[test]
+fn test_server_takes_always_reuse_runtimes() {
+    let harness = harness();
+    for (more, expected) in [(&[][..], false), (&["--always-reuse-runtimes"][..], true)] {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[("RUST_LOG", "info")], more, stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        assert!(line.contains(&format!("always_reuse_runtimes={expected}")), "{more:?}: {line}");
+    }
+}
+
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
