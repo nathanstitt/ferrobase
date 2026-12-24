@@ -1678,8 +1678,8 @@ pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
     match (field_type, value) {
         (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),
         (FieldType::Json, Value::Json(J::Null)) => Value::Null,
-        // Only raw SQL stores the text `null`; it is null, as its parsed value was. The text has no outer white space.
-        (FieldType::Json, Value::StoredJson(stored)) if stored.text() == "null" => Value::Null,
+        // Only raw SQL stores the text `null`; it is null, as its parsed value was. JSON white space may be around it.
+        (FieldType::Json, Value::StoredJson(stored)) if stored.text().trim_matches([' ', '\t', '\n', '\r']) == "null" => Value::Null,
         (FieldType::Json, Value::Bool(flag)) => Value::Json(J::Bool(flag)),
         (FieldType::Json, Value::Int(int)) => Value::Json(J::from(int)),
         (FieldType::Json, Value::Real(real)) => serde_json::Number::from_f64(real).map_or(Value::Real(real), |n| Value::Json(J::Number(n))),

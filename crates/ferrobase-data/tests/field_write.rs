@@ -515,3 +515,18 @@ fn an_update_that_sets_the_same_json_is_unchanged_for_a_write_rule() {
     let changed = update(&test_id("p1"), &[("meta", Value::Json(json!({"n": 2})))]);
     assert_eq!(db.write(&alice(), vec![changed]).unwrap_err(), denied("meta"));
 }
+
+/// G118: a stored json text `null` (only raw SQL writes it) is null to the write path, as its parsed value was: an update
+/// of another field stores SQL NULL for it.
+#[test]
+fn a_stored_json_text_null_is_null_on_an_update() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    sample(&db);
+    write_raw_meta(&db, "p1", " null\n");
+    db.write(&alice(), vec![update(&test_id("p1"), &[("title", text("b"))])]).unwrap();
+    let id = test_id("p1");
+    let meta: Option<String> =
+        db.with_writer(move |conn| conn.query_row("SELECT meta FROM demo_pay WHERE id = ?1", [id], |r| r.get(0))).unwrap().unwrap();
+    assert_eq!(meta, None);
+}
