@@ -21,6 +21,7 @@
 //! 3. No job has more runs than its attempt limit (5).
 //! 4. The attempts of a job grow with no repeat (a gap is allowed: a stop can cut a run before its first line, and its claim
 //!    counted it).
+//! 5. No `after` row (g88) stays `waiting` or `running` at the end: each after run of a note write ended done or `failed`.
 //!
 //! The test counts, over all cases, the jobs that ended done and the jobs that ended `failed`, and asserts that each count
 //! is above 0.
@@ -102,6 +103,8 @@ struct Observed {
     done: BTreeSet<String>,
     /// The rows of `_jobs` of the kind `job` that are left: (id, state).
     rows: Vec<(String, String)>,
+    /// The rows of `_jobs` of the kind `after` that are left `waiting` or `running`: (id, state).
+    after_open: Vec<(String, String)>,
 }
 
 /// The runs that the pool marked so far.
@@ -197,6 +200,7 @@ async fn one_case(schema: &str, bundle: &Bundle, script: &[Step]) -> Observed {
     for _ in 0..6 {
         built.clock.advance(Duration::from_secs(2 * 3600));
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
+        tokio::time::timeout(HANG_GUARD, built.after.idle()).await.expect("the after runs did not become idle");
     }
     seen.runs.extend(runs_of(&built));
     seen.named = rows_of(&built, "notes/notes").iter().filter_map(|row| text(row, "job")).collect();
@@ -212,6 +216,15 @@ async fn one_case(schema: &str, bundle: &Bundle, script: &[Step]) -> Observed {
             // Only the jobs: each note write also stores an `after` row (g88), and a stop can cut its run and count the
             // attempt, so a case with many stops can end an after row `failed`. The after runs are not the subject here.
             let mut statement = conn.prepare("SELECT id, state FROM _jobs WHERE kind = 'job' ORDER BY id")?;
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        })
+        .unwrap();
+    seen.after_open = built
+        .server
+        .database
+        .read_for_tests(|conn| {
+            let mut statement =
+                conn.prepare("SELECT id, state FROM _jobs WHERE kind = 'after' AND state IN ('waiting', 'running') ORDER BY id")?;
             statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
         })
         .unwrap();
@@ -261,6 +274,9 @@ fn check(seen: &Observed, tally: &mut Tally) -> Result<(), TestCaseError> {
             "an attempt of the job {job} is out of 1..=5: {runs:?}"
         );
     }
+    // 5. No `after` run is lost under the stops: after the end of the script each after row is done (gone) or `failed`.
+    // The clock moves past each retry delay, and the after runner is idle, so no row stays `waiting` or `running`.
+    prop_assert!(seen.after_open.is_empty(), "after rows that did not end: {:?}", seen.after_open);
     Ok(())
 }
 
