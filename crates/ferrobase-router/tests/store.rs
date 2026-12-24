@@ -448,9 +448,9 @@ async fn t22_hostname_rows() {
     assert_eq!(names_in(&store.hostnames_of(&beta.id).await.unwrap()), ["c.example", "old.example"].into());
 
     // Only a verified row can be the primary (plan 9-3, ruling 13): a pending row is `NotVerified`, and nothing changes.
-    let error = store.set_primary(&acme.id, Some("a.example")).await.unwrap_err();
-    assert!(matches!(error, StoreError::NotVerified), "{error:?}");
-    assert_eq!(error.code(), "not_verified");
+    let refused = store.set_primary(&acme.id, Some("a.example")).await;
+    assert!(matches!(refused, Err(StoreError::NotVerified)), "{refused:?}");
+    assert_eq!(StoreError::NotVerified.code(), "not_verified");
     assert!(store.hostnames_of(&acme.id).await.unwrap().iter().all(|row| !row.primary));
     let verify = NameCheck { state: NameState::Verified, at: 800, fails: 0 };
     for (name, org) in [("a.example", &acme.id), ("b.example", &acme.id), ("old.example", &beta.id)] {
@@ -474,8 +474,8 @@ async fn t22_hostname_rows() {
     // A demoted row (verified, then pending again) is `NotVerified` too, and the primary of the org stays.
     store.set_primary(&acme.id, Some("a.example")).await.unwrap();
     store.set_hostname_state("shop.example", &acme.id, NameCheck { state: NameState::Pending, at: 900, fails: 0 }).await.unwrap();
-    let error = store.set_primary(&acme.id, Some("shop.example")).await.unwrap_err();
-    assert!(matches!(error, StoreError::NotVerified), "{error:?}");
+    let refused = store.set_primary(&acme.id, Some("shop.example")).await;
+    assert!(matches!(refused, Err(StoreError::NotVerified)), "{refused:?}");
     assert_eq!(primaries(store.hostnames_of(&acme.id).await.unwrap()), ["a.example"]);
     store.set_primary(&acme.id, Some("b.example")).await.unwrap();
 

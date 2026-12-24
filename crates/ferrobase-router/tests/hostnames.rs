@@ -754,13 +754,18 @@ struct AcmeNames {
 
 impl AcmeNames {
     async fn start() -> AcmeNames {
-        let world = World::start().await;
+        AcmeNames::start_with(World::start().await, "").await
+    }
+
+    /// The same over `world`, with the more lines `more` of `[router]` after the TLS table (for example `[router.mail]`).
+    async fn start_with(world: World, more: &str) -> AcmeNames {
         let tls_clock = TestClock::at(NOW_MS);
         let server = AcmeServer::start(Arc::new(tls_clock.clone())).await;
         let roots = Roots::Only(vec![server.directory_root()]);
-        let settings = world.settings_with(&acme_lines(&server), "").unwrap();
+        let lines = format!("{}{more}", acme_lines(&server));
+        let settings = world.settings_with(&lines, "").unwrap();
         let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap());
-        let names = Names::start_with(world, &acme_lines(&server), "", Some(Arc::clone(&tls))).await;
+        let names = Names::start_with(world, &lines, "", Some(Arc::clone(&tls))).await;
         AcmeNames { names, tls, tls_clock, roots, _server: server }
     }
 
@@ -793,6 +798,17 @@ async fn h15_http01_redirects_verified_names() {
     names.world.ready("a", 1).await;
     verified(&names, "a", SHOP).await;
     names.add("a", "pending.example").await.unwrap();
+    // A verified name of a hidden, an archived and a purging org (fix round 2 F1): hidden means no name.
+    for (slug, n, name) in [("h", 2, "hidden.example"), ("r", 3, "archived.example"), ("p", 4, "purging.example")] {
+        names.world.ready(slug, n).await;
+        verified(&names, slug, name).await;
+    }
+    names.run(AdminOp::OrgHide { slug: "h".into() }).await.unwrap();
+    names.run(AdminOp::OrgDelete { slug: "r".into() }).await.unwrap();
+    names.run(AdminOp::OrgDelete { slug: "p".into() }).await.unwrap();
+    // A purge that a stop cut before the rows went; the run of the checks reads the table again.
+    names.world.store.change_org("p", OrgChange::Status(OrgStatus::Purging), "purging", NOW_MS, None).await.unwrap();
+    names.hostnames.check_due().await;
     let challenges = Challenges::default();
     challenges.put("tok-1", "tok-1.thumb");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -802,11 +818,11 @@ async fn h15_http01_redirects_verified_names() {
     let answer = plain(address, "Shop.Example.", "/x?y=1").await;
     assert_eq!(answer.status, 308, "a verified name");
     assert_eq!(answer.header("location"), ["https://shop.example:8080/x?y=1"]);
-    for host in ["pending.example", "evil.example"] {
+    for host in ["pending.example", "evil.example", "hidden.example", "archived.example", "purging.example"] {
         let answer = plain(address, host, "/").await;
         assert_eq!((answer.status, answer.code()), (421, "unknown_host".to_owned()), "{host}");
     }
-    for host in [SHOP, "pending.example", "evil.example"] {
+    for host in [SHOP, "pending.example", "evil.example", "hidden.example"] {
         let answer = plain(address, host, "/.well-known/acme-challenge/tok-1").await;
         assert_eq!((answer.status, answer.body.as_slice()), (200, &b"tok-1.thumb"[..]), "{host}");
     }
@@ -964,4 +980,38 @@ async fn h24_add_on_an_archived_org() {
     assert_eq!(refusal(names.verify("a", SHOP).await), ("bad_status", 409));
     assert_eq!(names.row(SHOP).await, None);
     names.add("b", SHOP).await.unwrap();
+}
+
+/// H25 (fix round 2 F4): a change of a custom name keeps a name that the router still wants for another reason: the
+/// MX host of the router, which an org also holds as a verified custom name (it was added before the MX host was
+/// set). A hide of the org, a demote and a remove of the row keep the MX certificate; the twin: another name of the
+/// org is released at the hide.
+#[tokio::test]
+async fn h25_refresh_keeps_the_mx_name() {
+    const MX: &str = "mail.example";
+    let world = World::start().await;
+    world.ready("a", 1).await;
+    let org = world.store.org_by_slug("a").await.unwrap().unwrap();
+    world.store.add_hostname(&org.id, MX, NOW_MS, 5).await.unwrap();
+    world.store.record_hostname_check(MX, &org.id, true, NOW_MS, DEMOTE_AFTER).await.unwrap();
+    let acme = AcmeNames::start_with(world, &format!("[router.mail]\nmxHostname = \"{MX}\"\n")).await;
+    let names = &acme.names;
+    verified(names, "a", SHOP).await;
+    assert!(stored_names(names).contains(MX) && stored_names(names).contains(SHOP));
+
+    names.run(AdminOp::OrgHide { slug: "a".into() }).await.unwrap();
+    assert!(!stored_names(names).contains(SHOP), "the twin: the hide releases another name of the org");
+    assert!(stored_names(names).contains(MX), "the hide keeps the MX name");
+    names.run(AdminOp::OrgUnhide { slug: "a".into() }).await.unwrap();
+
+    names.dns.set_cname(MX, Lookup::NoRecords);
+    for _ in 0..DEMOTE_AFTER {
+        names.advance(VERIFIED_EVERY);
+        names.hostnames.check_due().await;
+    }
+    assert_eq!(names.row(MX).await.map(|row| row.1), Some(NameState::Pending), "the row is demoted");
+    assert!(stored_names(names).contains(MX), "the demote keeps the MX name");
+    names.remove("a", MX).await.unwrap();
+    assert!(stored_names(names).contains(MX), "the remove keeps the MX name");
+    acme.tls.end().await;
 }

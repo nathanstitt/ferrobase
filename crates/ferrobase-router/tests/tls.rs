@@ -820,3 +820,85 @@ async fn t14_old_mx_name_is_released() {
     assert_eq!(stored_names(&world.store), names(&["mx.mail-b.test"]), "the old MX name is released, the new one stored");
     second.end().await;
 }
+
+/// Gives the org `slug` the verified custom host name `name`, by the store only (as a check of its DNS proof does).
+async fn verified_row(store: &Store, slug: &str, name: &str) {
+    let org = store.org_by_slug(slug).await.unwrap().unwrap();
+    store.add_hostname(&org.id, name, NOW_MS, 5).await.unwrap();
+    store.record_hostname_check(name, &org.id, true, NOW_MS, 3).await.unwrap();
+}
+
+/// Starts the TLS service of `world` with the MX name `mx`, makes the orgs `a` and `b`, gives each `(slug, name)` of
+/// `rows` a verified custom name, and ends the service.
+async fn mx_setup(world: &World, acme: &Acme, clock: &TestClock, mx: &str, rows: &[(&str, &str)]) {
+    let settings = mx_settings(world, acme, mx);
+    let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap());
+    let admin = admin(world, &settings, &tls).await;
+    for slug in ["a", "b"] {
+        create(&admin, slug).await;
+    }
+    for (slug, name) in rows {
+        verified_row(&world.store, slug, name).await;
+    }
+    tls.end().await;
+}
+
+/// The settings of the ACME mode of `acme` with the MX name `mx`.
+fn mx_settings(world: &World, acme: &Acme, mx: &str) -> RouterSettings {
+    settings(world, &format!("{}[router.mail]\nmxHostname = \"{mx}\"\n", acme.lines("")), "")
+}
+
+/// T15 (fix round 2 F3a; R-T4b with no mark): an old MX name that is also a verified custom host name of the org `a`
+/// stays at a restart with a new MX name. The twin: an old MX name that no org holds is released at the next one.
+#[tokio::test]
+async fn t15_old_mx_name_of_an_org_stays() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    mx_setup(&world, &acme, &clock, "mx-a.example", &[("a", "mx-a.example")]).await;
+    let second = RouterTls::start(&mx_settings(&world, &acme, "mx-b.example"), &world.store, Arc::new(clock.clone()), &acme.roots).await;
+    let want = names(&["a.example.test", "b.example.test", "mx-a.example", "mx-b.example"]);
+    assert_eq!(stored_names(&world.store), want, "the name of a stays");
+    second.unwrap().unwrap().end().await;
+    let third = RouterTls::start(&mx_settings(&world, &acme, "mx-c.example"), &world.store, Arc::new(clock.clone()), &acme.roots).await;
+    let want = names(&["a.example.test", "b.example.test", "mx-a.example", "mx-c.example"]);
+    assert_eq!(stored_names(&world.store), want, "the twin: the old mx-b.example, which no org holds, goes");
+    third.unwrap().unwrap().end().await;
+}
+
+/// T15b (fix round 2 F3b): an old MX name that is a verified custom host name of ANOTHER org (`b`, while `a` holds a
+/// name of its own) stays at a restart with a new MX name: it is not released from `b`.
+#[tokio::test]
+async fn t15b_old_mx_name_of_another_org_stays() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    mx_setup(&world, &acme, &clock, "mx-a.example", &[("b", "mx-a.example"), ("a", "shop-a.example")]).await;
+    let second = RouterTls::start(&mx_settings(&world, &acme, "mx-b.example"), &world.store, Arc::new(clock.clone()), &acme.roots).await;
+    let want = names(&["a.example.test", "b.example.test", "mx-a.example", "mx-b.example", "shop-a.example"]);
+    assert_eq!(stored_names(&world.store), want, "the name of b stays");
+    second.unwrap().unwrap().end().await;
+}
+
+/// T16 (fix round 2 F3c): a start that a stop cut after it asked for the new MX name and before it released the old
+/// one: the next start releases the old name once and logs no error; one more start changes nothing.
+#[tokio::test]
+async fn t16_cut_start_releases_the_old_mx_name_once() {
+    let log = Capturing::start();
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    let with_mx = |mx: &str| settings(&world, &format!("{}[router.mail]\nmxHostname = \"{mx}\"\n", acme.lines("")), "");
+    let first = RouterTls::start(&with_mx("mx-a.example"), &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+    // The cut start: the new name is stored, the old one is still there.
+    first.request("mx-b.example").await.unwrap();
+    first.end().await;
+    assert_eq!(stored_names(&world.store), names(&["mx-a.example", "mx-b.example"]));
+    for run in ["the resumed start", "one more start"] {
+        let again = RouterTls::start(&with_mx("mx-b.example"), &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+        assert_eq!(stored_names(&world.store), names(&["mx-b.example"]), "{run}");
+        again.end().await;
+    }
+    let errors: Vec<_> = log.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).collect();
+    assert_eq!(errors.len(), 0, "no error line: {errors:?}");
+}

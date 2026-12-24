@@ -38,7 +38,7 @@ use crate::{
     lifecycle::Lifecycle,
     settings::{RouterSettings, TlsMode},
     store::{HostCheck, NameAdd, NameRow, NameState, OrgRow, OrgStatus, Store, StoreError},
-    tls::{RouterTls, has_name},
+    tls::{RouterTls, has_name, router_names},
 };
 
 /// The most DNS lookups at once (9-3 ruling 11, checklist 19).
@@ -111,25 +111,43 @@ pub fn check_name(raw: &str, base: &str, mx: Option<&str>) -> Result<String, Nam
     Ok(name)
 }
 
+/// One verified name of the [`HostTable`].
+#[derive(Debug, Clone)]
+struct HostEntry {
+    /// The slug of its org.
+    slug: String,
+    /// True when its org has a TLS name ([`has_name`]: `active` or `suspended`, not hidden, not purged).
+    named: bool,
+}
+
 /// The live map of the front (checklist 7): each `verified` custom name to the slug of its org. A `pending` name is not
 /// in it. A clone shares it.
 #[derive(Debug, Clone, Default)]
-pub struct HostTable(Arc<RwLock<HashMap<String, String>>>);
+pub struct HostTable(Arc<RwLock<HashMap<String, HostEntry>>>);
 
 impl HostTable {
-    /// The slug of the org of the verified name `host` (a normal host), or `None`.
+    /// The slug of the org of the verified name `host` (a normal host), or `None`. The front then asks the lifecycle,
+    /// which gives the one 404 to an org that is not routable (hidden, archived, purging).
     #[must_use]
     pub fn slug_of(&self, host: &str) -> Option<String> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).get(host).cloned()
+        self.0.read().unwrap_or_else(PoisonError::into_inner).get(host).map(|entry| entry.slug.clone())
+    }
+
+    /// True when `host` (a normal host) is a verified name of an org with a TLS name: the port-80 router redirects it
+    /// (fix round 2 F1). A name of a hidden, archived or purging org gets the 421 of an unknown name.
+    #[must_use]
+    pub fn redirects(&self, host: &str) -> bool {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).get(host).is_some_and(|entry| entry.named)
     }
 
     /// Each name of the table, with its slug.
     #[must_use]
     pub fn entries(&self) -> BTreeMap<String, String> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, slug)| (name.clone(), slug.clone())).collect()
+        let map = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        map.iter().map(|(name, entry)| (name.clone(), entry.slug.clone())).collect()
     }
 
-    fn replace(&self, map: HashMap<String, String>) {
+    fn replace(&self, map: HashMap<String, HostEntry>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = map;
     }
 }
@@ -614,25 +632,26 @@ impl Hostnames {
             tracing::error!(error = %error, "the store cannot read the host names; the table of the front did not change");
         }
         let Some(tls) = self.inner.tls.as_ref().filter(|tls| tls.is_acme()) else { return };
-        let wanted = match self.inner.store.hostname(name).await {
-            Ok(Some(row)) if row.state == NameState::Verified => {
-                matches!(self.org_by_id(&row.org).await, Some(org) if has_name(&org))
-            }
-            Ok(_) => false,
+        // The rule of the start (fix round 2 F4): a name that the router still wants for another reason (for example the
+        // MX host) is not released.
+        let names = match router_names(&self.inner.settings, &self.inner.store).await {
+            Ok(names) => names,
             Err(error) => {
-                tracing::error!(error = %error, "the store cannot read a host name; its TLS name did not change");
+                tracing::error!(error = %error, "the store cannot read the names of the router; the TLS name did not change");
                 return;
             }
         };
-        let done = if wanted { tls.request(name).await } else { tls.release(name).await };
+        let wanted = names.wanted.contains(name);
+        let done = if wanted {
+            tls.request(name).await
+        } else if names.releases(name) {
+            tls.release(name).await
+        } else {
+            Ok(())
+        };
         if let Err(error) = done {
             tracing::error!(name, wanted, code = error.code(), "the TLS name of a host name did not change");
         }
-    }
-
-    /// The org with the id `id`.
-    async fn org_by_id(&self, id: &str) -> Option<OrgRow> {
-        self.inner.store.orgs().await.ok()?.into_iter().find(|org| org.id == id)
     }
 
     async fn reload_table(&self) -> Result<(), StoreError> {
@@ -642,7 +661,7 @@ impl Hostnames {
 
     /// Reads the table of the front from the store; the caller holds the lock of the refresh.
     async fn reload_table_locked(&self) -> Result<(), StoreError> {
-        let slugs: HashMap<String, String> = self.inner.store.orgs().await?.into_iter().map(|org| (org.id, org.slug)).collect();
+        let orgs: HashMap<String, OrgRow> = self.inner.store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
         let map = self
             .inner
             .store
@@ -650,7 +669,10 @@ impl Hostnames {
             .await?
             .into_iter()
             .filter(|row| row.state == NameState::Verified)
-            .filter_map(|row| slugs.get(&row.org).map(|slug| (row.name, slug.clone())))
+            .filter_map(|row| {
+                let org = orgs.get(&row.org)?;
+                Some((row.name, HostEntry { slug: org.slug.clone(), named: has_name(org) }))
+            })
             .collect();
         self.inner.table.replace(map);
         Ok(())

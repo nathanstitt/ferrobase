@@ -117,6 +117,42 @@ impl std::fmt::Debug for RouterTls {
     }
 }
 
+/// The TLS names of the router (9-3 ruling 4) now, from the settings and the store: the one rule of the start and of
+/// each change of a custom host name (fix round 2 F4).
+pub(crate) struct RouterNames {
+    /// The names that the router asks for: `<slug>.<base>` of each org with a TLS name ([`has_name`]),
+    /// `router.mail.mxHostname`, and each verified custom host name of an org with a TLS name.
+    pub(crate) wanted: BTreeSet<String>,
+    /// The names that the router keeps but does not ask for: `<slug>.<base>` of a deleted org that is not hidden, until
+    /// its purge (the purge path releases it). A hidden org has no name in each status (Task 4 ruling R-T4a).
+    pub(crate) waiting: BTreeSet<String>,
+}
+
+impl RouterNames {
+    /// True when the router releases `name`: it is neither wanted nor waiting.
+    pub(crate) fn releases(&self, name: &str) -> bool {
+        !self.wanted.contains(name) && !self.waiting.contains(name)
+    }
+}
+
+/// The [`RouterNames`] of `settings` and `store` now.
+///
+/// # Errors
+/// A failure of the store.
+pub(crate) async fn router_names(settings: &RouterSettings, store: &Store) -> Result<RouterNames, StoreError> {
+    let orgs = store.orgs().await?;
+    let slug_name = |org: &OrgRow| format!("{}.{}", org.slug, settings.base_domain);
+    let mut wanted: BTreeSet<String> = orgs.iter().filter(|org| has_name(org)).map(slug_name).collect();
+    let waiting = orgs
+        .iter()
+        .filter(|org| !org.purged && !org.hidden && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
+        .map(slug_name)
+        .collect();
+    wanted.extend(settings.mail.mx_hostname.iter().cloned());
+    wanted.extend(crate::hostnames::Hostnames::wanted_tls_names(store).await?);
+    Ok(RouterNames { wanted, waiting })
+}
+
 /// True when the org `org` has a TLS name (9-3 ruling 4): `active` or `suspended`, not hidden and not purged. The
 /// verified custom host names of the org follow the same rule (ruling 11).
 pub(crate) fn has_name(org: &OrgRow) -> bool {
@@ -169,19 +205,8 @@ impl RouterTls {
 
     /// The names of ruling 4 at the start (ACME mode).
     async fn start_names(&self, settings: &RouterSettings, store: &Store) -> Result<(), RouterTlsError> {
-        let orgs = store.orgs().await?;
-        let mut wanted: BTreeSet<String> = orgs.iter().filter(|org| has_name(org)).map(|org| self.org_name(&org.slug)).collect();
-        // The name of a deleted org stays until its purge (the purge path releases it), so a start keeps it; a hidden
-        // org has no name in each status (Task 4 ruling R-T4a), also after a hide that a stop cut.
-        let waiting: BTreeSet<String> = orgs
-            .iter()
-            .filter(|org| !org.purged && !org.hidden && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
-            .map(|org| self.org_name(&org.slug))
-            .collect();
-        wanted.extend(settings.mail.mx_hostname.iter().cloned());
-        // Each verified custom host name of an org with a TLS name keeps its certificate over a restart (Task 5).
-        wanted.extend(crate::hostnames::Hostnames::wanted_tls_names(store).await?);
-        for name in &wanted {
+        let names = router_names(settings, store).await?;
+        for name in &names.wanted {
             self.request_logged(name).await;
         }
         let rows = Arc::clone(&self.store);
@@ -189,7 +214,7 @@ impl RouterTls {
         // Each other name of the router goes: an org without a name, a custom host name that is not verified or whose org
         // has no name, an old MX host. The name of a deleted org stays until its purge.
         let stale = stored.iter().filter(|row| row.package == OWNER);
-        for row in stale.filter(|row| !wanted.contains(&row.name) && !waiting.contains(&row.name)) {
+        for row in stale.filter(|row| names.releases(&row.name)) {
             if let Err(error) = self.release(&row.name).await {
                 tracing::error!(name = row.name.as_str(), code = error.code(), "the TLS name of an org without a name cannot be released");
             }
@@ -411,8 +436,9 @@ async fn http01(State(state): State<Arc<Http01>>, request: Request) -> Response 
         return challenge_answer(&state.challenges, token);
     }
     let Ok(host) = request_host(request.headers(), request.uri()) else { return pages::bad_request() };
-    // A verified custom host name redirects as a host of the base does; a pending or unknown name is foreign.
-    if route(&host, &state.settings.base_domain) == HostRoute::Foreign && state.hosts.slug_of(&host).is_none() {
+    // A verified custom host name of an org with a TLS name redirects as a host of the base does; a pending or unknown
+    // name, and a name of a hidden, archived or purging org, is foreign (hidden means no name).
+    if route(&host, &state.settings.base_domain) == HostRoute::Foreign && !state.hosts.redirects(&host) {
         return pages::unknown_host();
     }
     let port = state.settings.public_port.map_or_default(|port| format!(":{port}"));
