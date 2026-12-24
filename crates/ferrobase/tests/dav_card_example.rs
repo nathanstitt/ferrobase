@@ -267,28 +267,35 @@ fn a_membership_cannot_move_to_another_book() {
     assert_owner_only(&write_error(&dav, &seeded.ann, moved));
 }
 
-/// An insert and an update of one membership in one write give the guard no stored row. The guard fails closed: each
-/// value of `role` or `book` is refused, also for the owner and also the value that the insert wrote (contacts members
-/// have no field that a guard lets through without a stored row). The twin: the insert alone passes.
+/// An insert and an update of one membership in one write: the guard of the update gets the row of the insert as `old`
+/// (plan dav-4, Task 3c, fix round 1, item 8). A change of `book` is refused, also for the owner. The owner of the book
+/// may change the `role`, and the value that the insert wrote passes, as in two writes. Bob, who does not own `Shared`,
+/// cannot set a role with the same batch.
 #[test]
-fn an_update_of_a_new_membership_in_the_same_write_fails_closed() {
+fn an_update_of_a_new_membership_in_the_same_write_sees_the_insert() {
     let dav = DavApp::start();
     let seeded = &dav.seeded;
-    let write = |key: &str, set: Value| {
-        let row = json!({ "id": test_id(key), "book": seeded.shared_book, "user": seeded.carl, "role": "reader" });
+    let write = |key: &str, book: &str, set: Value| {
+        let row = json!({ "id": test_id(key), "book": book, "user": seeded.carl, "role": "reader" });
         json!([
             { "op": "insert", "collection": "contacts/members", "row": row },
             { "op": "update", "collection": "contacts/members", "id": test_id(key), "set": set },
         ])
     };
-    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-role", json!({ "role": "writer" }))));
-    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-book", json!({ "book": seeded.ann_book }))));
-    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-same", json!({ "role": "reader" }))));
-    let alone = json!({ "id": test_id("carl-alone"), "book": seeded.shared_book, "user": seeded.carl, "role": "reader" });
-    assert_eq!(write_error(&dav, &seeded.ann, json!([{ "op": "insert", "collection": "contacts/members", "row": alone }])), Value::Null);
+    let (shared, own) = (&seeded.shared_book, &seeded.ann_book);
+    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-book", shared, json!({ "book": own }))));
+    assert_owner_only(&write_error(&dav, &seeded.bob, write("carl-bob", shared, json!({ "role": "writer" }))));
+    let role = write_error(&dav, &seeded.ann, write("carl-role", shared, json!({ "role": "writer" })));
+    assert_eq!(role, Value::Null, "the owner sets the role");
+    let same = write_error(&dav, &seeded.ann, write("carl-same", own, json!({ "role": "reader" })));
+    assert_eq!(same, Value::Null, "the role of the insert");
     let rows = dav.sync_rows(&seeded.ann, "contacts/members");
-    assert!(!ids(&rows).contains(&test_id("carl-role")), "the refused write left a row: {rows:?}");
-    assert!(ids(&rows).contains(&test_id("carl-alone")), "{rows:?}");
+    for key in ["carl-book", "carl-bob"] {
+        assert!(!ids(&rows).contains(&test_id(key)), "{key}: the refused write left a row: {rows:?}");
+    }
+    let role = rows.iter().find(|row| row["id"] == test_id("carl-role")).unwrap_or_else(|| panic!("no row: {rows:?}"));
+    assert_eq!(role["role"], "writer", "{role}");
+    assert!(ids(&rows).contains(&test_id("carl-same")), "{rows:?}");
 }
 
 /// A member cannot change the membership of another member. Bob, a `reader` of `Shared`, updates the row of Carl, a

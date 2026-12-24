@@ -18,6 +18,7 @@ use ferrobase_packages::rust_package::PackageContext;
 
 use crate::carddav::home::{GROUP_MEMBER_INVALID, members_readable, row_is_group};
 use crate::carddav::index::{checked_members, parse_card};
+use crate::carddav::scan::VCARD_INVALID;
 use crate::mapping::GuardBooks;
 use crate::object::{ObjectEntry, ObjectMapAny};
 use crate::resolve::text_of;
@@ -29,21 +30,25 @@ pub(crate) struct CardGuard {
 }
 
 impl CardGuard {
-    /// The guard of the start of `cx`.
+    /// The guard of the start of `cx`. It builds the entries one time now (the pool of the start runs), so that
+    /// [`RustGuard::covers`] knows the card collections also after the pool stops.
     pub(crate) fn new(cx: Arc<PackageContext>) -> CardGuard {
-        CardGuard { cx, books: GuardBooks::default() }
+        let books = GuardBooks::default();
+        drop(books.current(&cx));
+        CardGuard { cx, books }
     }
 }
 
 impl RustGuard for CardGuard {
-    /// A create or an update of the card collection of an entry. A delete has no member to check.
+    /// A create or an update of the card collection of an entry. A delete has no member to check. With no pool (the
+    /// package stops), the entries of the last build decide, so the write is still covered and its check fails closed.
     fn covers(&self, collection: &str, operation: Operation) -> bool {
         operation != Operation::Delete
-            && self.books.current(&self.cx).is_some_and(|books| books.iter().any(|book| book.objects.collection == collection))
+            && self.books.current_or_last(&self.cx).is_some_and(|books| books.iter().any(|book| book.objects.collection == collection))
     }
 
-    /// The check of each entry whose card collection is the collection of the write. With no entries (no pool runs) the
-    /// write fails closed.
+    /// The check of each entry whose card collection is the collection of the write. With no entries of the current
+    /// generation (no pool runs) the write fails closed.
     fn check(&self, data: &PackageData, input: &GuardInput<'_>) -> Result<(), GuardRefusal> {
         let Some(books) = self.books.current(&self.cx) else {
             return Err(GuardRefusal::Failed("the address book entries of the generation cannot be read".to_string()));
@@ -61,7 +66,13 @@ impl RustGuard for CardGuard {
 /// delete) is not checked: it does not change the group. An update of such a column with no stored row (a row that the
 /// batch makes, or that the user cannot read) is refused: the guard cannot see the text or the book of the row (fail
 /// closed; a hidden row and a missing row get the same answer). A soft-deleted card is no live card and is not checked.
-/// A text that does not parse has no members, as for a MOVE (fix round 2 of dav-3): the write is not refused for it.
+/// `input.old` is the row after the earlier ops of the batch on the same row (`Database::guard_olds`), so two ops of one
+/// batch cannot each pass with half of a bad group.
+///
+/// A text that does not parse is refused ([`VCARD_INVALID`], fail closed: a lenient client can read members from it)
+/// when the write sets the text, or when the row is a group by its `kind` column. A write that sets only the book, or
+/// the soft delete, of a card that is no group by its column keeps a stored text that does not parse (as a DAV MOVE
+/// does, fix round 2 of dav-3).
 fn check_entry(data: &PackageData, entry: &ObjectEntry, input: &GuardInput<'_>) -> Result<(), GuardRefusal> {
     let Some(values) = input.values else { return Ok(()) };
     let map = &entry.map;
@@ -83,8 +94,10 @@ fn check_entry(data: &PackageData, entry: &ObjectEntry, input: &GuardInput<'_>) 
     if raw.is_empty() {
         return Ok(());
     }
+    let group = row_is_group(entry, &row);
     let members = match parse_card(raw) {
-        Ok(card) => checked_members(&card, row_is_group(entry, &row)).map_err(|_| refusal(map))?,
+        Ok(card) => checked_members(&card, group).map_err(|_| refusal(map))?,
+        Err(_) if group || values.contains_key(&map.raw) => return Err(invalid_text(map)),
         Err(_) => return Ok(()),
     };
     if members.is_empty() {
@@ -104,6 +117,16 @@ fn refusal(map: &ObjectMapAny) -> GuardRefusal {
     GuardRefusal::Rejected {
         reason: GROUP_MEMBER_INVALID.to_string(),
         message: "Each member of a group must be a card of the same address book that you can read".to_string(),
+        field: Some(map.raw.clone()),
+    }
+}
+
+/// The refusal of a card text that does not parse: the reason [`VCARD_INVALID`] (the code of the DAV answer 400
+/// `valid-address-data`) on the text column.
+fn invalid_text(map: &ObjectMapAny) -> GuardRefusal {
+    GuardRefusal::Rejected {
+        reason: VCARD_INVALID.to_string(),
+        message: "The text of the card is not a valid vCard".to_string(),
         field: Some(map.raw.clone()),
     }
 }

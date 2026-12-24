@@ -80,8 +80,8 @@ pub fn write_batch(
     // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c), before the transaction.
     let guards = database.write_guards();
     if session.is_some() || guards.covers(&ops) {
-        // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
-        // read, gets `None`.
+        // An insert has no `old` record; an update or a delete gets the row after the earlier ops of the batch on it
+        // (`None` for a row that the user cannot read, or that an earlier op deleted).
         let old = database.guard_olds(user, &ops).map_err(read_failure)?;
         let checked = match session.as_mut() {
             Some(held) => code.guard(held.as_mut(), user, &origin, &ops, &old),

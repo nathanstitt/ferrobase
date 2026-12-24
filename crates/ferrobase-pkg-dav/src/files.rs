@@ -106,8 +106,10 @@ pub(crate) fn refusal(status: u16, code: &'static str) -> DavError {
 pub(crate) fn write_refusal(error: &DataError) -> DavError {
     match error {
         // The write guard of cards (plan dav-4, Task 3c) refused a group member that the check of the DAV write passed
-        // (a member changed between the two): the answer of that check, with the same code.
+        // (a member changed between the two), or a card text that does not parse (a COPY or MOVE of such a stored text
+        // of a group): the answer of the DAV check, with the same code.
         DataError::Hook { code, .. } if code == crate::carddav::home::GROUP_MEMBER_INVALID => crate::carddav::home::group_member_invalid(),
+        DataError::Hook { code, .. } if code == crate::carddav::scan::VCARD_INVALID => crate::carddav::scan::invalid_card(),
         DataError::Rule | DataError::Hook { .. } => need_privileges(),
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),

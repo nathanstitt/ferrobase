@@ -53,8 +53,8 @@ hooks.before('contacts/cards', 'update', ({ record }) => {
 // - `book` and `user` never change on an update, also for the owner. Else a user could add a membership to an own book
 //   and then move it to a book of another user, where the update rule passes on both rows (`user` is the writer).
 // - Only the owner of the book changes `role`. Else a `reader` could make itself a `writer`.
-// - With no stored row (an insert and an update of the row in one write) the guard cannot find the book: it refuses
-//   each of the three values.
+// - With no `old` row (a row that the user cannot read) the guard cannot find the book: it refuses each of the three
+//   values. An update after an insert of the row in one write gets the row of the insert as `old`.
 const refuseMemberChange = (field: string) =>
     reject('contacts_member_owner_only', 'Only the owner of the book changes the role of a membership; its book and user stay', { field })
 

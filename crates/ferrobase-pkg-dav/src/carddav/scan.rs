@@ -10,11 +10,15 @@ use crate::{DavError, Precondition};
 /// The most properties of one card (R-C2). The BEGIN and END lines are not properties.
 pub const MAX_PROPERTIES: usize = 10_000;
 
-/// 400 `valid-address-data` (`dav_vcard_invalid`).
+/// 400 `valid-address-data` ([`VCARD_INVALID`]).
 #[must_use]
 pub fn invalid_card() -> DavError {
-    DavError::Status { status: 400, precondition: Some(Precondition::carddav("valid-address-data")), code: "dav_vcard_invalid" }
+    DavError::Status { status: 400, precondition: Some(Precondition::carddav("valid-address-data")), code: VCARD_INVALID }
 }
+
+/// The code of [`invalid_card`]: also the reason of the refusal of the write guard of cards for a text that does not
+/// parse (plan dav-4, Task 3c) on each other write path.
+pub const VCARD_INVALID: &str = "dav_vcard_invalid";
 
 /// [`scan_with`] with at most [`MAX_PROPERTIES`] properties.
 ///

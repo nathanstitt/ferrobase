@@ -79,10 +79,14 @@ impl PackageGuard {
 }
 
 impl WriteGuard for PackageGuard {
-    /// The guard's own answer, and only for a collection that the package may address now. The address check reads no
-    /// row (ruling 9 (b) reads the values of the registries of the current pool, one time for each generation).
+    /// The guard's own answer, and only for a collection of a package (never a core collection) that the package may
+    /// address now. The address check reads no row (ruling 9 (b) reads the values of the registries of the current pool,
+    /// one time for each generation). With no pool (the package stops) the address cannot be checked: the guard's own
+    /// answer then decides, and [`PackageGuard::check`] fails the write closed.
     fn covers(&self, collection: &CollectionName, operation: Operation) -> bool {
-        self.guard.covers(&collection.to_string(), operation) && self.cx.system().is_some_and(|reach| reach.may_address(collection))
+        collection.package().is_some()
+            && self.guard.covers(&collection.to_string(), operation)
+            && self.cx.system().is_none_or(|reach| reach.may_address(collection))
     }
 
     fn check(&self, op: &GuardedOp<'_>) -> Result<(), WriteError> {

@@ -428,7 +428,8 @@ fn sync_reason(answer: &Value) -> &Value {
 /// K8 (plan dav-4, Task 3c, condition 3): the JS guard of `crm` and the Rust guard of `fbtest` both run on `crm/deals`
 /// (which a `fbtest.labels` value of `crm` maps to `fbtest`), on a write of the user handle of a Rust package and on a
 /// sync write: the refusal of each is seen, and the twin passes both. No refused row is stored. The guard of `fbtest`
-/// does not run on `other/stuff`, which `fbtest` may not address, and no guard runs for a system write.
+/// does not run on `other/stuff`, which `fbtest` may not address, nor on the core `users`, and no guard runs for a
+/// system write. The JS guards of a batch run before its Rust guards.
 #[test]
 fn a_js_guard_and_a_rust_guard_both_run() {
     use ferrobase_pkg_fbtest::{GUARD_REASON, GUARD_TITLE};
@@ -464,6 +465,22 @@ fn a_js_guard_and_a_rust_guard_both_run() {
     assert!(stuff["error"].is_null(), "fbtest may not address other/stuff, so its guard does not run: {stuff}");
     let (status, body) = insert(&running, None, "crm/deals", deal("bob", "k8-system", GUARD_TITLE));
     assert_eq!(status, 200, "no guard runs for a system write: {body}");
+
+    // Fix round 1, item 7: the JS guards of a batch run before the Rust guards. The first op is refused only by the
+    // Rust guard and the second only by the JS guard: the answer is the JS refusal.
+    let both = json!([
+        { "op": "insert", "collection": "crm/deals", "row": deal("alice", "k8-both-rust", GUARD_TITLE) },
+        { "op": "insert", "collection": "crm/deals", "row": deal("alice", "k8-both-js", "no") },
+    ]);
+    assert_eq!(sync_reason(&sync_write(&running, "alice", both)), "crm_no", "the JS guards run first");
+
+    // Fix round 1, item 3: a guard never covers a core collection. The guard of `fbtest` refuses the name `fbtest-no`
+    // on each collection that it covers, and the core collection `users` has a `name`: Alice sets it on her own row.
+    // The guards run before the rules (a refusal of a guard comes first), so the answer is the update rule of `users`,
+    // not the guard.
+    let name = json!([{ "op": "update", "collection": "users", "id": test_id("alice"), "set": { "name": GUARD_TITLE } }]);
+    let name = sync_write(&running, "alice", name);
+    assert_eq!(name["error"]["code"], "rule_denied", "no guard of a Rust package runs on a core collection: {name}");
 }
 
 /// K7 (fix round 1): an empty user id is a bad request in each route; it never reaches `as_user`. The twin: the id of a

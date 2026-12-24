@@ -709,6 +709,13 @@ impl GuardBooks {
         }
         Some(books)
     }
+
+    /// The entries of the current generation, else the entries of the last build (no pool runs: the package stops).
+    /// The guard asks it for the collections that it covers, so that a write of a card collection is still covered while
+    /// the pool is gone, and its check then fails closed. `None` only before the first build.
+    pub(crate) fn current_or_last(&self, cx: &PackageContext) -> Option<Arc<Vec<Arc<BookEntryTyped>>>> {
+        self.current(cx).or_else(|| self.cached.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(_, _, books)| books.clone()))
+    }
 }
 
 /// Runs `work` in `spawn_blocking` behind `gate`. The owned guard moves into the blocking task, so the gate is released

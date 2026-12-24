@@ -1309,38 +1309,67 @@ jobs.define('out', async ({ payload }) => {
 /// `rust-no`.
 struct TitleGuard;
 
+/// A test guard on `notes/notes`: it refuses a create or an update with the title `rust-no`, and a delete of a note whose
+/// title is `rust-keep`.
 impl ferrobase_data::WriteGuard for TitleGuard {
-    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
-        *collection == notes() && operation == ferrobase_data::Operation::Create
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        *collection == notes()
     }
 
     fn check(&self, op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
-        match op.values.and_then(|values| values.get("title")) {
-            Some(Value::Text(title)) if title == "rust-no" => {
-                Err(WriteError::Rejected { reason: "rust_no".into(), message: "no".into(), field: Some("title".into()) })
-            }
-            _ => Ok(()),
+        let title = |row: Option<&Row>| match row.and_then(|row| row.get("title")) {
+            Some(Value::Text(title)) => title.clone(),
+            _ => String::new(),
+        };
+        if op.operation == ferrobase_data::Operation::Delete && title(op.old) == "rust-keep" {
+            return Err(WriteError::Rejected { reason: "rust_keep".into(), message: "kept".into(), field: None });
         }
+        if title(op.values) == "rust-no" {
+            return Err(WriteError::Rejected { reason: "rust_no".into(), message: "no".into(), field: Some("title".into()) });
+        }
+        Ok(())
     }
 }
+
+/// A test guard whose `covers` panics for `notes/notes` (fix round 1, item 4).
+struct PanicGuard;
+
+impl ferrobase_data::WriteGuard for PanicGuard {
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        assert!(*collection != notes(), "the test guard panics in covers");
+        false
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+/// The jobs of the guard tests: a write of `db.as(user)` (`out`), of `tx.as(user)` (`tx`, `txupdate`, `txdelete`) and
+/// with full authority (`system`). Each gives `ran`, or the code and the reason of its error.
+const GUARD_JOBS: &str = "jobs.define('out', async ({ payload }) => {
+    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('tx', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txupdate', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).update('notes/notes', payload.id, { title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txdelete', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).delete('notes/notes', payload.id)); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('system', async ({ payload }) => {
+    try { await db.create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+";
 
 /// Plan dav-4, Task 3c: the guard of a Rust package runs for a write of `db.as(user)` (before the transaction) and of
 /// `tx.as(user)` (inside it), also in a bundle with no hook (no session). Its refusal is the refusal of the write, and
 /// no row is stored. The twins: another title passes, and a system write (`db` with full authority) runs no guard.
 #[test]
 fn a_rust_guard_runs_for_db_as_user_and_tx_as_user() {
-    let server = server(
-        "jobs.define('out', async ({ payload }) => {
-    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
-})
-jobs.define('tx', async ({ payload }) => {
-    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
-})
-jobs.define('system', async ({ payload }) => {
-    try { await db.create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
-})
-",
-    );
+    let server = server(GUARD_JOBS);
     server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
     let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
     let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
@@ -1351,6 +1380,46 @@ jobs.define('system', async ({ payload }) => {
     assert_eq!(run("tx", "ok"), Ok("\"ran\"".to_string()), "the twin of tx.as(user)");
     assert_eq!(run("system", "rust-no"), Ok("\"ran\"".to_string()), "no guard runs for a system write");
     assert_eq!(count(), 3);
+}
+
+/// Fix round 1, item 7: the guard of a Rust package runs for an update and a delete of `tx.as(user)` (the update and
+/// delete branches of the write inside the transaction). The update with the title `rust-no` and the delete of the note
+/// `rust-keep` are refused and change nothing; the twins (another title, the delete of another note) pass.
+#[test]
+fn a_rust_guard_runs_for_an_update_and_a_delete_of_tx_as_user() {
+    let server = server(GUARD_JOBS);
+    server.seed(vec![insert(note("rk", "alice", false, "rust-keep")), insert(note("ru", "alice", false, "u"))]);
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, id: &str, title: &str| {
+        let payload = format!("{{\"user\":{},\"id\":\"{}\",\"title\":\"{title}\"}}", user_json(&alice()), test_id(id));
+        server.run(job, &payload)
+    };
+    assert_eq!(run("txupdate", "ru", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(server.title("ru"), Some(text("u")), "the refused update changed nothing");
+    assert_eq!(run("txdelete", "rk", ""), Ok("\"rejected rust_keep\"".to_string()));
+    assert_eq!(server.title("rk"), Some(text("rust-keep")), "the refused delete changed nothing");
+    assert_eq!(run("txupdate", "ru", "fine"), Ok("\"ran\"".to_string()), "the twin of the update");
+    assert_eq!(run("txdelete", "ru", ""), Ok("\"ran\"".to_string()), "the twin of the delete");
+    assert_eq!(server.title("ru"), None, "the twin deleted the note");
+}
+
+/// Fix round 1, item 4: a guard whose `covers` panics fails the write closed (`server_error`), on the path before the
+/// transaction (`db.as(user)`) and on the writer thread (`tx.as(user)`), and stores no row. The writer is not stopped:
+/// it takes the next write (a system write, which runs no guard), and a user's write after the guard is gone.
+#[test]
+fn a_guard_whose_covers_panics_fails_the_write_and_the_writer_runs_on() {
+    let server = server(GUARD_JOBS);
+    let name = PackageName::parse("panics").unwrap();
+    server.db.write_guards().add(&name, Arc::new(PanicGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "a"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(run("tx", "b"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(count(), 0, "a failed write stored a row");
+    assert_eq!(run("system", "c"), Ok("\"ran\"".to_string()), "the writer takes the next write");
+    server.db.write_guards().remove(&name);
+    assert_eq!(run("tx", "d"), Ok("\"ran\"".to_string()), "a user's write runs when the guard is gone");
+    assert_eq!(count(), 2);
 }
 
 /// F2: a record write of a job whose call ended (its limit) while the write waited for the writer is not stored, and

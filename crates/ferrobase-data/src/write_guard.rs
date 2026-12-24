@@ -72,14 +72,15 @@ impl WriteGuards {
         self.table.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()
     }
 
-    /// True when a guard covers an op of `ops`: the writer of the batch then reads the stored rows for the guards.
+    /// True when a guard covers an op of `ops`: the writer of the batch then reads the stored rows for the guards. A
+    /// guard whose `covers` panics covers the op, and [`WriteGuards::check_batch`] then fails the write.
     #[must_use]
     pub fn covers(&self, ops: &[Op]) -> bool {
         let guards = self.snapshot();
         !guards.is_empty()
             && ops.iter().any(|op| {
                 let (collection, operation) = (collection_of(op), Operation::of(op));
-                guards.iter().any(|guard| guard.covers(collection, operation))
+                guards.iter().any(|guard| covers_or_panics(guard.as_ref(), collection, operation) != Ok(false))
             })
     }
 
@@ -118,22 +119,45 @@ impl WriteGuards {
     }
 }
 
-/// Runs each guard of `guards` that covers `guarded`. A panic of a guard fails the write (fail closed).
+/// Runs each guard of `guards` that covers `guarded`. A panic of a guard, in `covers` or in `check`, fails the write
+/// (fail closed). The panic is caught here, so it never reaches the writer thread, which takes the next write.
 fn check_with(guards: &[Arc<dyn WriteGuard>], guarded: &GuardedOp<'_>) -> Result<(), WriteError> {
     let (collection, operation) = (guarded.collection, guarded.operation);
-    for guard in guards.iter().filter(|guard| guard.covers(collection, operation)) {
+    for guard in guards {
+        match covers_or_panics(guard.as_ref(), collection, operation) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(Panicked) => return Err(panicked(collection, operation)),
+        }
         match std::panic::catch_unwind(AssertUnwindSafe(|| guard.check(guarded))) {
             Ok(result) => result?,
-            Err(_) => {
-                tracing::error!(event = "rust_guard_failed", collection = %collection, operation = operation.as_str(), "a guard of a Rust package panicked; the write fails");
-                return Err(WriteError::ServerError(format!(
-                    "collection \"{collection}\", {}: a guard of a Rust package failed",
-                    operation.as_str()
-                )));
-            }
+            Err(_) => return Err(panicked(collection, operation)),
         }
     }
     Ok(())
+}
+
+/// A guard that panicked.
+#[derive(Debug, PartialEq, Eq)]
+struct Panicked;
+
+/// The answer of `guard.covers`, with its panic caught.
+fn covers_or_panics(guard: &dyn WriteGuard, collection: &CollectionName, operation: Operation) -> Result<bool, Panicked> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| guard.covers(collection, operation))).map_err(|_| Panicked)
+}
+
+/// The failure of a write whose guard panicked, with its log line (no row value).
+fn panicked(collection: &CollectionName, operation: Operation) -> WriteError {
+    tracing::error!(event = "rust_guard_failed", collection = %collection, operation = operation.as_str(), "a guard of a Rust package panicked; the write fails");
+    WriteError::ServerError(format!("collection \"{collection}\", {}: a guard of a Rust package failed", operation.as_str()))
+}
+
+/// The id of the row of an insert (empty when the row has no text id: the write refuses it later).
+fn inserted_id(row: &Row) -> RowId {
+    match row.get("id") {
+        Some(Value::Text(id)) => RowId::from(id.clone()),
+        _ => RowId::from(String::new()),
+    }
 }
 
 fn collection_of(op: &Op) -> &CollectionName {
@@ -150,23 +174,47 @@ impl Database {
         &self.write_guards
     }
 
-    /// The `old` record of each op of a user's batch for its guards (spec 9.1): `None` for an insert, and the stored row
-    /// as `user` reads it for an update and a delete (`None` for no row and for a row that `user` cannot read).
+    /// The `old` record of each op of a user's batch for its guards, the JS guards and the write guards (spec 9.1):
+    /// `None` for an insert; for an update and a delete, the row as `user` reads it after the earlier ops of the batch on
+    /// the same row (`None` for no row and for a row that `user` cannot read). An earlier insert gives its row, an
+    /// earlier update merges its fields, an earlier delete gives `None`. So a guard sees the state that the op changes,
+    /// as a guard inside the transaction does, and two ops of one batch cannot each pass with half of a refused state.
     ///
     /// # Errors
     ///
     /// The error of the read.
     pub fn guard_olds(&self, user: &User, ops: &[Op]) -> Result<Vec<Option<Row>>, QueryError> {
+        let stored = self.stored_olds(user, ops)?;
+        let mut state: BTreeMap<(&CollectionName, RowId), Option<Row>> = BTreeMap::new();
+        let mut olds = Vec::with_capacity(ops.len());
+        for (op, stored) in ops.iter().zip(stored) {
+            match op {
+                Op::Insert { collection, row } => {
+                    olds.push(None);
+                    state.insert((collection, inserted_id(row)), Some(row.clone()));
+                }
+                Op::Update { collection, id, set } => {
+                    let now = state.entry((collection, id.clone())).or_insert(stored);
+                    olds.push(now.clone());
+                    if let Some(now) = now.as_mut() {
+                        now.extend(set.iter().map(|(key, value)| (key.clone(), value.clone())));
+                    }
+                }
+                Op::Delete { collection, id } => {
+                    let now = state.entry((collection, id.clone())).or_insert(stored);
+                    olds.push(now.take());
+                }
+            }
+        }
+        Ok(olds)
+    }
+
+    /// The stored row of each op as `user` reads it, before the batch (`None` for an insert).
+    fn stored_olds(&self, user: &User, ops: &[Op]) -> Result<Vec<Option<Row>>, QueryError> {
         let ids: Vec<(CollectionName, RowId)> = ops
             .iter()
             .map(|op| match op {
-                Op::Insert { collection, row } => {
-                    let id = match row.get("id") {
-                        Some(Value::Text(id)) => id.clone(),
-                        _ => String::new(),
-                    };
-                    (collection.clone(), RowId::from(id))
-                }
+                Op::Insert { collection, row } => (collection.clone(), inserted_id(row)),
                 Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
             })
             .collect();

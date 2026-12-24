@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:group-10@example.test
+KIND:group
+FN:Group With A Tail
+MEMBER:urn:uuid:ffffffff-0000-4000-8000-000000000000
+END:VCARD
+X-TAIL:a line after the end
