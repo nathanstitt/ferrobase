@@ -5,7 +5,15 @@
 //! rule. The key `api.tokenStepUp` says if an API token needs a step-up grant to make a change.
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::service::{Actor, Auth};
+use ferrobase_data::WriteError;
+use rusqlite::{OptionalExtension as _, Transaction, params};
+use serde_json::Value;
+
+use crate::{
+    events::{EventFields, Source, record_in},
+    service::{Actor, Auth},
+    sessions::FailureBound,
+};
 
 /// The section of a `settings:` or `secrets:` group: each section (`*`), or one section by name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,4 +224,140 @@ impl Auth {
             Actor::Cli { .. } | Actor::System | Actor::Package { .. } => GroupSet::default(),
         }
     }
+}
+
+/// The detail keys that the writer always puts in an operator event.
+const BASE_KEYS: [&str; 3] = ["group", "fn", "outcome"];
+
+/// Each operator event kind and the keys of its detail (plan G16 PR 2, rulings 11 and 13). The list is an allowlist:
+/// the writer refuses a kind or a key that is not here, so no secret gets into a row by a typo. A reader of the events
+/// of a group shows only these keys.
+pub const OPERATOR_EVENTS: &[(&str, &[&str])] = &[
+    ("operator.grant.created", &["group", "fn", "outcome", "grantId", "singleUse", "expiresAt", "count"]),
+    ("operator.grant.used", &["group", "fn", "outcome", "reason", "grantId", "count"]),
+    ("operator.grant.revoked", &["group", "fn", "outcome", "grantId", "count"]),
+];
+
+/// One operator event (plan G16 PR 2, ruling 11). It never holds a grant text, a secret value or a request body.
+#[derive(Debug, Clone)]
+pub struct OperatorEvent<'a> {
+    /// The time, in milliseconds.
+    pub at: i64,
+    /// Who did it. For a user, the row names the user, and its session or its API token.
+    pub actor: &'a Actor,
+    /// The address and the user agent.
+    pub source: &'a Source,
+    /// The name of the group of the call, such as `settings:backup`.
+    pub group: &'a str,
+    /// The function, when the call names one.
+    pub function: Option<&'a str>,
+    /// `ok`, `forbidden` or `reauth_required`.
+    pub outcome: &'a str,
+    /// The other keys of the detail: a JSON object (or `null`) whose keys are in [`OPERATOR_EVENTS`] for the kind.
+    pub extra: Value,
+}
+
+/// The user of an operator event: the user of a user actor, else none.
+fn event_user(actor: &Actor) -> Option<&str> {
+    match actor {
+        Actor::User { id, .. } => Some(id.as_str()),
+        Actor::Cli { .. } | Actor::System | Actor::Package { .. } => None,
+    }
+}
+
+/// The detail of `event` for `kind`, checked against [`OPERATOR_EVENTS`].
+fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::Map<String, Value>, WriteError> {
+    let Some((_, keys)) = OPERATOR_EVENTS.iter().find(|(name, _)| *name == kind) else {
+        return Err(WriteError::Storage(format!("{kind:?} is not an operator event")));
+    };
+    let extra = match &event.extra {
+        Value::Object(map) => map.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => return Err(WriteError::Storage("the extra detail of an operator event must be a JSON object".into())),
+    };
+    let mut detail = serde_json::Map::new();
+    detail.insert("group".into(), Value::from(event.group));
+    detail.insert("fn".into(), event.function.map_or(Value::Null, Value::from));
+    detail.insert("outcome".into(), Value::from(event.outcome));
+    for (key, value) in extra {
+        if BASE_KEYS.contains(&key.as_str()) || !keys.contains(&key.as_str()) {
+            return Err(WriteError::Storage(format!("the key {key:?} is not a detail key of the event {kind}")));
+        }
+        detail.insert(key, value);
+    }
+    Ok(detail)
+}
+
+/// Writes the operator event `kind` in `tx` (plan G16 PR 2, ruling 11). The row's user is the user of the actor; its
+/// session or its API token comes from the actor.
+///
+/// # Errors
+///
+/// `Storage` for a kind or a detail key that is not in [`OPERATOR_EVENTS`], or a database error.
+pub fn record_operator_in(tx: &Transaction<'_>, kind: &str, event: OperatorEvent<'_>) -> Result<(), WriteError> {
+    let detail = operator_detail(kind, &event)?;
+    let (session, api_token) = match event.actor {
+        Actor::User { session, api_token: false, .. } => (Some(session.as_str()), None),
+        Actor::User { session, api_token: true, .. } => (None, Some(session.as_str())),
+        Actor::Cli { .. } | Actor::System | Actor::Package { .. } => (None, None),
+    };
+    let fields = EventFields {
+        at: event.at,
+        user: event_user(event.actor),
+        actor: Some(event.actor),
+        session,
+        api_token,
+        source: event.source,
+        detail: Value::Object(detail),
+    };
+    record_in(tx, kind, fields)
+}
+
+/// [`record_operator_in`] for a refused attempt, bounded as failed sign-ins are (plan G16 PR 2, ruling 12): at most
+/// `bound.limit` rows of the user with an outcome other than `ok`, of each operator kind, in `bound.window_ms`. Past
+/// it, the newest such row of the window counts one more in `detail.count`, so a script that loops cannot fill the log.
+///
+/// # Errors
+///
+/// The errors of [`record_operator_in`].
+pub(crate) fn record_operator_refusal_in(
+    tx: &Transaction<'_>,
+    kind: &str,
+    mut event: OperatorEvent<'_>,
+    bound: FailureBound,
+) -> Result<(), WriteError> {
+    let Some(user) = event_user(event.actor) else { return record_operator_in(tx, kind, event) };
+    // Check the kind and the keys before the count, so a wrong event is an error also past the bound.
+    operator_detail(kind, &event)?;
+    let since = event.at.saturating_sub(bound.window_ms);
+    let recent: i64 = tx.query_row(
+        "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event LIKE 'operator.%' AND at > ?2 \
+         AND coalesce(detail ->> '$.outcome', '') <> 'ok'",
+        params![user, since],
+        |row| row.get(0),
+    )?;
+    if recent >= bound.limit {
+        let newest: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM _auth_events WHERE user = ?1 AND event LIKE 'operator.%' AND at > ?2 \
+                 AND coalesce(detail ->> '$.outcome', '') <> 'ok' ORDER BY id DESC LIMIT 1",
+                params![user, since],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = newest {
+            tx.execute(
+                "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) WHERE id = ?1",
+                [id],
+            )?;
+            return Ok(());
+        }
+        // A bound of 0 has no row to count on: the first row starts the count.
+        if let Value::Object(map) = &mut event.extra {
+            map.insert("count".into(), Value::from(1));
+        } else {
+            event.extra = serde_json::json!({"count": 1});
+        }
+    }
+    record_operator_in(tx, kind, event)
 }

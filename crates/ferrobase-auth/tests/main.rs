@@ -37,6 +37,7 @@ mod oauth_flow;
 mod oauth_kinds;
 mod offboard;
 mod oidc;
+mod operator_grants;
 mod operator_settings;
 mod otp;
 mod owner_role_start;

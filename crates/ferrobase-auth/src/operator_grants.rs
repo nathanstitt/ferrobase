@@ -1,0 +1,319 @@
+//! The step-up grants of API tokens (plan G16 PR 2, rulings 7 to 9). A person in a signed-in session with a fresh
+//! step-up proof makes a grant of one group (and one function, when it names one). An API token of the same user then
+//! presents the grant to make an operator change. The text is `fb_grant_<id>_<secret>`: the id has 12 characters of
+//! `[a-z0-9]` and is public, and the secret is 32 random bytes in base64url (43 characters). Only the SHA-256 of the
+//! text is stored, as for API tokens.
+//!
+//! A grant is live while it is not revoked, not ended, not expired, not used when it is of one use, and the session
+//! that made it is live. So each path that ends the sessions of a user ends the grants made in them too. The delete
+//! triggers delete the rows, the disable trigger ends them, and a master key rotation ends each grant.
+use data_encoding::BASE64URL_NOPAD;
+use ferrobase_data::WriteError;
+use ferrobase_sync::auth::SessionKind;
+use rusqlite::{OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+use crate::{
+    AuthError, AuthResult,
+    api_tokens::new_id,
+    events::Source,
+    operator::{OperatorEvent, OperatorGroup, record_operator_in, record_operator_refusal_in},
+    random,
+    service::{Actor, Auth, Caller},
+};
+
+/// The fixed prefix of a grant text (owner item O5): secret scanners and scripts depend on it, so no setting changes it.
+pub const GRANT_PREFIX: &str = "fb_grant";
+
+/// The most live grants of one user, as the default limit of API tokens.
+pub const MAX_LIVE_GRANTS: i64 = 50;
+
+/// The request header that carries a grant, in the lower case of HTTP/2.
+pub const STEP_UP_HEADER: &str = "x-ferrobase-step-up";
+
+/// The most bytes of a function name.
+const FUNCTION_BYTES: usize = 64;
+
+const MINUTE_MS: i64 = 60 * 1000;
+
+/// The terms of a live grant `g` at the time `?2`. Each statement that reads live grants uses this one text, so the
+/// list, the count of the limit and the revoke agree.
+macro_rules! live_grant {
+    () => {
+        "g.revoked_at IS NULL AND g.ended_at IS NULL AND g.expires_at > ?2 AND (g.single_use = 0 OR g.used_at IS NULL) \
+         AND EXISTS (SELECT 1 FROM _sessions s WHERE s.id = g.session AND s.ended_at IS NULL AND s.expires_at > ?2)"
+    };
+}
+
+/// The body of `POST operator/grants`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NewGrant {
+    /// The group of the grant, such as `backups` or `settings:api`.
+    pub group: String,
+    /// The one function that the grant allows; `None` for each function of the group. It matches
+    /// `[a-z][a-z0-9_]{0,63}`.
+    #[serde(rename = "fn", default)]
+    pub function: Option<String>,
+    /// True for a grant of one use; the default is false.
+    #[serde(default)]
+    pub single_use: Option<bool>,
+    /// The life in minutes, 1 to `auth.stepUpMinutes`; the default is `auth.stepUpMinutes`.
+    #[serde(default)]
+    pub minutes: Option<u32>,
+}
+
+/// The answer of `POST operator/grants`. `grant` is shown this one time.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedGrant {
+    /// The whole text of the grant.
+    pub grant: String,
+    /// The id.
+    pub id: String,
+    /// The end, in milliseconds.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for CreatedGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedGrant").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// One live grant in `GET operator/grants`. It never holds the secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantView {
+    /// The id.
+    pub id: String,
+    /// The group.
+    pub group: String,
+    /// The one function that the grant allows; `None` for each function of the group.
+    #[serde(rename = "fn")]
+    pub function: Option<String>,
+    /// True for a grant of one use.
+    pub single_use: bool,
+    /// When it was made, in milliseconds.
+    pub created_at: i64,
+    /// The end, in milliseconds.
+    pub expires_at: i64,
+}
+
+fn invalid_request(message: impl Into<String>) -> AuthError {
+    AuthError::new("invalid_request", 400, message)
+}
+
+fn not_allowed() -> AuthError {
+    AuthError::new("not_allowed", 403, "only a signed-in session of the user makes or ends a step-up grant")
+}
+
+fn storage(error: impl std::fmt::Display) -> AuthError {
+    AuthError::storage(format!("the step-up grants cannot be read or written: {error}"))
+}
+
+/// True when `name` has the form of a function name: `[a-z][a-z0-9_]{0,63}`.
+fn is_function_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= FUNCTION_BYTES
+        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// True when `actor` is the user of `caller`. A route reads the actor from the row of the caller's credential; a
+/// mismatch is a fault of the route, and it must not let one user act for another.
+fn actor_is_caller(actor: &Actor, caller: &Caller) -> bool {
+    matches!(actor, Actor::User { id, .. } if *id == caller.user)
+}
+
+/// What the write of a new grant found.
+enum Created {
+    Done,
+    TooMany,
+}
+
+impl Auth {
+    /// `POST operator/grants` (plan G16 PR 2, ruling 8): a new grant of the caller's user, with the event
+    /// `operator.grant.created`. Only the session of a user makes one, and only with a valid step-up proof; the user
+    /// must hold the group. A grant ends at `now + minutes` or at the end of the proof, whichever comes first. The text
+    /// is shown in the answer only.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` (an API token, an impersonation session, an actor of another user), `invalid_request` (an
+    /// unknown group, a wrong function name, minutes out of range), `reauth_required`, `session_ended`, `forbidden`
+    /// (the user does not hold the group; written as a bounded event), `too_many_grants`, `storage`.
+    pub fn operator_grant_create(&self, caller: &Caller, actor: &Actor, args: NewGrant, source: &Source) -> AuthResult<CreatedGrant> {
+        let own_session = matches!(actor, Actor::User { session, api_token: false, .. } if *session == caller.session);
+        if caller.kind != SessionKind::User || !actor_is_caller(actor, caller) || !own_session {
+            return Err(not_allowed());
+        }
+        let group = OperatorGroup::parse(&args.group).ok_or_else(|| invalid_request("the group is not an operator group"))?;
+        let function = match args.function {
+            Some(name) if is_function_name(&name) => Some(name),
+            Some(_) => return Err(invalid_request("fn has the form [a-z][a-z0-9_]{0,63}")),
+            None => None,
+        };
+        let most = self.settings.step_up_minutes;
+        let minutes = args.minutes.unwrap_or(most);
+        if !(1..=most).contains(&minutes) {
+            return Err(invalid_request(format!("minutes is 1 to {most}")));
+        }
+        let reauth = || AuthError::new("reauth_required", 403, "a step-up grant needs a proof of the last minutes; call /reauth");
+        let proof_until = self.step_up_until(caller)?.ok_or_else(reauth)?;
+        let now = self.timer.now_ms();
+        let group_name = group.name();
+        if !self.operator_groups(actor).holds(&group) {
+            self.grant_refused(actor, &group_name, function.as_deref(), source, now);
+            return Err(AuthError::new("forbidden", 403, "the user does not hold the operator group"));
+        }
+        let expires_at = now.saturating_add(i64::from(minutes) * MINUTE_MS).min(proof_until);
+        // A proof that ends in this millisecond gives a grant that is never live.
+        if expires_at <= now {
+            return Err(reauth());
+        }
+        let single_use = args.single_use.unwrap_or(false);
+        let id = new_id()?;
+        let secret = Zeroizing::new(random::bytes::<32>()?);
+        let grant = Zeroizing::new(format!("{GRANT_PREFIX}_{id}_{}", BASE64URL_NOPAD.encode(secret.as_slice())));
+        let hash = random::sha256(&grant);
+        let (user, session, actor, source) = (caller.user.to_string(), caller.session.clone(), actor.clone(), source.clone());
+        let (row_id, row_group, row_function) = (id.clone(), group_name.clone(), function.clone());
+        let (_, created) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<Created, WriteError> {
+                // The count is in the write that inserts, so two creates at the same time cannot both pass the limit.
+                let live: i64 = tx.query_row(
+                    concat!("SELECT count(*) FROM _operator_grants g WHERE g.user = ?1 AND ", live_grant!()),
+                    params![user, now],
+                    |row| row.get(0),
+                )?;
+                if live >= MAX_LIVE_GRANTS {
+                    return Ok(Created::TooMany);
+                }
+                tx.execute(
+                    "INSERT INTO _operator_grants (id, user, hash, group_name, function, single_use, session, created_at, expires_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![row_id, user, hash.as_slice(), row_group, row_function, single_use, session, now, expires_at],
+                )?;
+                let event = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &source,
+                    group: &row_group,
+                    function: row_function.as_deref(),
+                    outcome: "ok",
+                    extra: json!({"grantId": row_id, "singleUse": single_use, "expiresAt": expires_at}),
+                };
+                record_operator_in(tx, "operator.grant.created", event)?;
+                Ok(Created::Done)
+            })
+            .map_err(storage)?;
+        match created {
+            Created::Done => Ok(CreatedGrant { grant: grant.to_string(), id, expires_at }),
+            Created::TooMany => {
+                Err(AuthError::new("too_many_grants", 422, format!("a user has at most {MAX_LIVE_GRANTS} live step-up grants")))
+            }
+        }
+    }
+
+    /// The bounded event of a refused create (plan G16 PR 2, ruling 12), in its own write. A failure is a log line: the
+    /// refusal stands.
+    fn grant_refused(&self, actor: &Actor, group: &str, function: Option<&str>, source: &Source, now: i64) {
+        let (actor, group, function, source, bound) =
+            (actor.clone(), group.to_string(), function.map(str::to_string), source.clone(), self.failure_bound());
+        let written = self.db.system_write(Vec::new(), move |tx| {
+            let event = OperatorEvent {
+                at: now,
+                actor: &actor,
+                source: &source,
+                group: &group,
+                function: function.as_deref(),
+                outcome: "forbidden",
+                extra: serde_json::Value::Null,
+            };
+            record_operator_refusal_in(tx, "operator.grant.created", event, bound)
+        });
+        if let Err(error) = written {
+            tracing::warn!(error = %error, "the event of a refused step-up grant was not written");
+        }
+    }
+
+    /// `GET operator/grants` (plan G16 PR 2): the live grants of the caller's user, in the order of their start. No
+    /// secret.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` (an impersonation session), `storage`.
+    pub fn operator_grants(&self, caller: &Caller) -> AuthResult<Vec<GrantView>> {
+        if caller.kind == SessionKind::Impersonation {
+            return Err(not_allowed());
+        }
+        let (user, now) = (caller.user.to_string(), self.timer.now_ms());
+        self.db
+            .auth_read(move |conn| {
+                conn.prepare(concat!(
+                    "SELECT g.id, g.group_name, g.function, g.single_use, g.created_at, g.expires_at FROM _operator_grants g \
+                     WHERE g.user = ?1 AND ",
+                    live_grant!(),
+                    " ORDER BY g.created_at, g.id"
+                ))?
+                .query_map(params![user, now], |row| {
+                    Ok(GrantView {
+                        id: row.get(0)?,
+                        group: row.get(1)?,
+                        function: row.get(2)?,
+                        single_use: row.get(3)?,
+                        created_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(storage)
+    }
+
+    /// `DELETE operator/grants/<id>` (plan G16 PR 2): revokes the live grant `id` of the caller's user, with the event
+    /// `operator.grant.revoked`. Returns false for a grant that is unknown, of another user, or not live.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` (an impersonation session, an actor of another user), `storage`.
+    pub fn operator_grant_revoke(&self, caller: &Caller, actor: &Actor, id: &str, source: &Source) -> AuthResult<bool> {
+        if caller.kind == SessionKind::Impersonation || !actor_is_caller(actor, caller) {
+            return Err(not_allowed());
+        }
+        let (user, id, now, actor, source) = (caller.user.to_string(), id.to_string(), self.timer.now_ms(), actor.clone(), source.clone());
+        let (_, revoked) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<bool, WriteError> {
+                let found: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        concat!(
+                            "SELECT g.group_name, g.function FROM _operator_grants g WHERE g.user = ?1 AND g.id = ?3 AND ",
+                            live_grant!()
+                        ),
+                        params![user, now, id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((group, function)) = found else { return Ok(false) };
+                tx.execute("UPDATE _operator_grants SET revoked_at = ?1 WHERE id = ?2", params![now, id])?;
+                let event = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &source,
+                    group: &group,
+                    function: function.as_deref(),
+                    outcome: "ok",
+                    extra: json!({"grantId": id}),
+                };
+                record_operator_in(tx, "operator.grant.revoked", event)?;
+                Ok(true)
+            })
+            .map_err(storage)?;
+        Ok(revoked)
+    }
+}

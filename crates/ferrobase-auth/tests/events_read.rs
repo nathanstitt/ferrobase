@@ -14,6 +14,7 @@ use ferrobase_auth::{
     app_passwords::BasicProtocol,
     events::{EVENTS, EventFields, Source, record},
     events_read::{EventFilter, EventQuery, EventReader, MANAGER_EVENTS, USER_BYTES},
+    operator::OPERATOR_EVENTS,
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
@@ -499,7 +500,7 @@ const DESIGN_TABLE: &[(&str, &[&str])] = &[
 fn superuser_only_prefixes_are_not_listed() {
     let names: Vec<&str> = MANAGER_EVENTS.iter().map(|(name, _)| *name).collect();
     for name in &names {
-        for prefix in ["key.", "secret.", "secrets.", "provider.", "setup.", "mail."] {
+        for prefix in ["key.", "secret.", "secrets.", "provider.", "setup.", "mail.", "operator."] {
             assert!(!name.starts_with(prefix), "{name} is listed");
         }
         assert!(EVENTS.contains(name), "{name} is not an event");
@@ -507,7 +508,10 @@ fn superuser_only_prefixes_are_not_listed() {
     assert!(!names.contains(&"user.superuser_changed"));
     let unique: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(unique.len(), names.len(), "a kind is listed two times");
-    let expected: BTreeSet<&str> = EVENTS.iter().copied().filter(|name| !SUPERUSER_ONLY.contains(name)).collect();
+    // The operator kinds have their own list (`OPERATOR_EVENTS`): a reader sees them by its groups, not as a manager.
+    let operator: BTreeSet<&str> = OPERATOR_EVENTS.iter().map(|(name, _)| *name).collect();
+    let expected: BTreeSet<&str> =
+        EVENTS.iter().copied().filter(|name| !SUPERUSER_ONLY.contains(name) && !operator.contains(name)).collect();
     assert_eq!(unique, expected, "the listed kinds");
     let table: BTreeMap<&str, BTreeSet<&str>> = MANAGER_EVENTS.iter().map(|(name, keys)| (*name, keys.iter().copied().collect())).collect();
     let design: BTreeMap<&str, BTreeSet<&str>> = DESIGN_TABLE.iter().map(|(name, keys)| (*name, keys.iter().copied().collect())).collect();

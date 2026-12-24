@@ -1331,8 +1331,10 @@ pub(crate) struct SignInLookup {
 /// The bound of the events of failed sign-ins of one user in a window (see [`Auth::failed_first_factor`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FailureBound {
-    limit: i64,
-    window_ms: i64,
+    /// The most rows in a window; past it one row counts the rest.
+    pub(crate) limit: i64,
+    /// The length of the window, in milliseconds.
+    pub(crate) window_ms: i64,
 }
 
 /// Whose failure an event of [`FailureBound`] records.

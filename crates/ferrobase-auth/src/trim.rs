@@ -49,6 +49,8 @@ pub struct TrimReport {
     pub events_deleted: usize,
     /// The impersonation marks that it deleted.
     pub marks_deleted: usize,
+    /// The step-up grants that it deleted: each grant whose end is more than a day old.
+    pub grants_deleted: usize,
 }
 
 /// One run of a timer of [`Auth::open`].
@@ -222,6 +224,9 @@ impl Auth {
                      AND ((expires_at IS NOT NULL AND expires_at <= ?1) OR (revoked_at IS NOT NULL AND revoked_at <= ?1))",
                     params![api_cut, crate::schema::DISABLE_REVOKED],
                 )?;
+                // A grant lives at most `auth.stepUpMinutes`; a day after its expiry no read needs it. A revoked or
+                // ended grant goes by its expiry too, which is never later than its proof.
+                report.grants_deleted = tx.execute("DELETE FROM _operator_grants WHERE expires_at <= ?1", [now.saturating_sub(DAY_MS)])?;
                 report.events_deleted = tx.execute("DELETE FROM _auth_events WHERE at <= ?1", [event_cut])?;
                 report.marks_deleted = tx.execute("DELETE FROM _impersonation_commits WHERE at <= ?1", [event_cut])?;
                 Ok((report, ended))

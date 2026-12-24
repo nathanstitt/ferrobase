@@ -59,6 +59,11 @@ pub const EVENTS: &[&str] = &[
     "token.cli",
     "mail.failed",
     "mail.dropped",
+    // The step-up grants of the operator functions (plan G16 PR 2, ruling 11). `operator::OPERATOR_EVENTS` lists the
+    // detail keys of each.
+    "operator.grant.created",
+    "operator.grant.used",
+    "operator.grant.revoked",
 ];
 
 /// Where a request came from, as a row keeps it: the cut address (spec 4, D8) and the user agent (at most 256

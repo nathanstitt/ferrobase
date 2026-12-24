@@ -1922,6 +1922,9 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         // would look like a wrong password.
         tx.execute("DELETE FROM app_passwords", [])?;
         crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
+        // A rotation is a response to a key that may be known: each step-up grant ends with it (plan G16 PR 2, owner
+        // item O6), in this transaction, so no grant is used after the commit.
+        tx.execute("UPDATE _operator_grants SET ended_at = ?1, ended_reason = 'key_rotated' WHERE ended_at IS NULL", [now])?;
         note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
         // The last step on the writer: a write after the commit seals with the new key.
         service.replace_master(sealed_by);
