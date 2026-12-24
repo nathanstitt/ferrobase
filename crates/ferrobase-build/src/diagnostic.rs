@@ -49,7 +49,8 @@ impl Diagnostic {
 
     /// The diagnostic of Rolldown, with its place relative to `app`. The code is `syntax_error`,
     /// `unresolved_import` or `missing_export` for those three kinds, and the lower case of Rolldown's kind
-    /// for any other.
+    /// for any other. An unresolved import of a package that the app can lack also tells how to add it
+    /// ([`crate::resolve::missing_package_hint`]).
     pub(crate) fn from_rolldown(diagnostic: &BuildDiagnostic, app: &Path) -> Self {
         let options = DiagnosticOptions { cwd: app.to_path_buf() };
         let kind = diagnostic.kind().to_string();
@@ -57,7 +58,12 @@ impl Diagnostic {
             "PARSE_ERROR" => "syntax_error".to_string(),
             other => other.to_ascii_lowercase(),
         };
-        let message = diagnostic.to_message_with(&options).replace('\n', " ");
+        let mut message = diagnostic.to_message_with(&options).replace('\n', " ");
+        if kind == "UNRESOLVED_IMPORT"
+            && let Some(hint) = diagnostic.exporter().as_deref().and_then(crate::resolve::missing_package_hint)
+        {
+            message.push_str(&format!("; {hint}"));
+        }
         let mut found = Self::new(code, message);
         match diagnostic.to_diagnostic_with(&options).get_primary_location() {
             Some((file, line, column, _)) => {

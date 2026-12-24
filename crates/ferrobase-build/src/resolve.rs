@@ -484,7 +484,24 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
             native.join(", ")
         ));
     }
+    if let Some(hint) = missing_package_hint(specifier) {
+        line.push_str(&format!("; {hint}"));
+    }
     line
+}
+
+/// Ferrobase's own packages that another Ferrobase package imports on one platform only, so that an app can lack them
+/// until it builds for that platform, with the step that adds each. Names of apps or of their packages are not here.
+const PACKAGE_HINTS: [(&str, &str); 1] = [(
+    "@ferrobase/native",
+    "`@ferrobase/client/files` needs it on native: add `@ferrobase/native` to the app's dependencies and build the binary again",
+)];
+
+/// The step that adds the package of the bare import `specifier` that did not resolve, when [`PACKAGE_HINTS`] has the
+/// package (a subpath import included).
+pub(crate) fn missing_package_hint(specifier: &str) -> Option<&'static str> {
+    let name = crate::sources::package_name(specifier)?;
+    PACKAGE_HINTS.iter().find(|(package, _)| *package == name).map(|(_, hint)| *hint)
 }
 
 /// For a specifier that is not relative: the tsconfig alias that matches it with the paths that it tried (relative to
@@ -839,6 +856,17 @@ impl MissingImports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling N2 of the native-modules plan: the hint is for `@ferrobase/native` and its subpaths only.
+    #[test]
+    fn only_a_listed_package_gets_a_hint() {
+        let hint = missing_package_hint("@ferrobase/native").unwrap();
+        assert!(hint.contains("add `@ferrobase/native` to the app's dependencies and build the binary again"), "{hint}");
+        assert_eq!(missing_package_hint("@ferrobase/native/sub"), Some(hint));
+        for other in ["@ferrobase/nativex", "@ferrobase/client", "native", "./@ferrobase/native", "@other/native"] {
+            assert_eq!(missing_package_hint(other), None, "{other}");
+        }
+    }
 
     /// Spec 14.4.6: the app's own `paths` with absolute targets, from the file that sets them or its `baseUrl`, through
     /// `extends`; none with no `tsconfig.json`.

@@ -1494,6 +1494,49 @@ fn native_inputs_of_each_kind_are_inputs_of_their_platforms() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A linked package with Nitro modules, as `native/` (`@ferrobase/native`) is: no `codegenConfig`, specs and getters
+/// in TypeScript, nitrogen's output committed. Nitrogen's shared output is an input of both platforms. The TypeScript
+/// below `src/` (the specs and the getters) is not: the bundle has it, and its native output is the input.
+#[test]
+fn a_nitro_package_hashes_its_generated_code_and_not_its_typescript() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = app(&work.path().join("app"));
+    package(
+        &app,
+        "@ferrobase/native",
+        "0.0.0",
+        &[
+            ("FerrobaseNative.podspec", "Pod::Spec.new\n"),
+            ("nitro.json", "{\"cxxNamespace\": [\"ferrobase\"]}\n"),
+            ("android/build.gradle", "// gradle\n"),
+            ("android/CMakeLists.txt", "add_library(FerrobaseNative)\n"),
+            ("ios/download/HybridFerrobaseDownload.swift", "// swift\n"),
+            ("nitrogen/generated/shared/c++/HybridFerrobaseDownloadSpec.hpp", "// hpp\n"),
+            ("nitrogen/generated/shared/c++/HybridFerrobaseDownloadSpec.cpp", "// cpp\n"),
+            ("src/index.ts", "export const ferrobaseDownloadApiVersion = 1\n"),
+            ("src/specs/FerrobaseDownload.nitro.ts", "export interface FerrobaseDownload {}\n"),
+        ],
+    );
+    let text = std::fs::read_to_string(app.join("package.json")).unwrap();
+    let listed = text.replace("\"js-only\": \"1.0.0\"", "\"js-only\": \"1.0.0\", \"@ferrobase/native\": \"0.0.0\"");
+    std::fs::write(app.join("package.json"), listed).unwrap();
+    let (ios, android) = both(&app);
+    for found in [&ios, &android] {
+        assert!(found.packages.iter().any(|p| p.name == "@ferrobase/native"), "{:?}", found.packages);
+    }
+
+    write(&app, "node_modules/@ferrobase/native/nitrogen/generated/shared/c++/HybridFerrobaseDownloadSpec.hpp", "// hpp, changed\n");
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios.value, ios2.value, "a change of nitrogen's shared output changes the iOS value");
+    assert_ne!(android.value, android2.value, "a change of nitrogen's shared output changes the Android value");
+
+    write(&app, "node_modules/@ferrobase/native/src/index.ts", "export const ferrobaseDownloadApiVersion = 2\n");
+    write(&app, "node_modules/@ferrobase/native/src/specs/FerrobaseDownload.nitro.ts", "export interface FerrobaseDownload { a: 1 }\n");
+    let (ios3, android3) = both(&app);
+    assert_eq!(ios2.value, ios3.value, "a change of the TypeScript below src/ keeps the iOS value");
+    assert_eq!(android2.value, android3.value, "a change of the TypeScript below src/ keeps the Android value");
+}
+
 /// `Libraries/`, `React/` and `ReactApple/` are iOS directories in React Native itself only: in another package such
 /// a directory holds code of both platforms.
 #[test]

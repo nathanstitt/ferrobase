@@ -314,3 +314,37 @@ async fn the_dev_native_engine_checks_the_modules() {
     first.build.unwrap_or_else(|errors| panic!("{errors:#?}"));
     dev.close().await.unwrap();
 }
+
+/// Makes `node_modules/@ferrobase` of `app` a directory with a link to each of `packages` of the repository (as
+/// pnpm's `link:` makes it), in place of the link to the fixture's scope directory.
+fn ferrobase_scope(app: &Path, packages: &[&str]) {
+    let scope = app.join("node_modules/@ferrobase");
+    std::fs::remove_file(&scope).unwrap();
+    std::fs::create_dir(&scope).unwrap();
+    for name in packages {
+        std::os::unix::fs::symlink(native_app::repo().join(name), scope.join(name)).unwrap();
+    }
+}
+
+/// A route that imports `@ferrobase/client/files`.
+const FILES_PROBE: &str =
+    "import { saveFile } from '@ferrobase/client/files'\nexport default function Probe() { return String(saveFile) }\n";
+
+/// Ruling N2 of the native-modules plan: on native, `@ferrobase/client/files` imports `@ferrobase/native`. An app with
+/// no `@ferrobase/native` gets an error that names the package to add.
+#[tokio::test]
+async fn client_files_without_ferrobase_native_names_the_package_to_add() {
+    let app = App::new();
+    ferrobase_scope(&app.root, &["client"]);
+    app.write("app/files-probe.tsx", FILES_PROBE);
+    let Err(error) = native_json(&app.root, Vec::new()).await else { panic!("the build passed with no @ferrobase/native") };
+    let text = format!("{error:#}");
+    assert!(text.contains("@ferrobase/native"), "{text}");
+    assert!(text.contains("add `@ferrobase/native` to the app's dependencies and build the binary again"), "{text}");
+
+    // Twin: with @ferrobase/native linked, the build passes.
+    let app = App::new();
+    ferrobase_scope(&app.root, &["client", "native"]);
+    app.write("app/files-probe.tsx", FILES_PROBE);
+    native_json(&app.root, Vec::new()).await.unwrap_or_else(|error| panic!("{error:#}"));
+}
