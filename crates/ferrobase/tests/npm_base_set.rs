@@ -353,7 +353,9 @@ async fn types_imports_follow_the_lexical_paths() {
         installed_at: 0,
         updated_at: 0,
     };
-    let loaded = ferrobase::app::App::load_in(&linked, &linked, &[], Default::default(), &[row]).await.unwrap();
+    let loaded = ferrobase::app::App::load_in(&linked, &linked, &ferrobase::core_package::ManagerRoles::NONE, Default::default(), &[row])
+        .await
+        .unwrap();
     let name = |text: &str| ferrobase_data::PackageName::parse(text).unwrap();
     let env = ferrobase::types_command::generated_types(&loaded, &name("demo")).unwrap().env;
     let imports: Vec<&str> = env.lines().filter(|line| line.starts_with("import type ")).collect();
@@ -422,7 +424,7 @@ async fn the_client_part_of_an_npm_package_of_the_base_set_goes_through_its_link
     std::fs::write(app.path().join("app/index.tsx"), "export default function Home() { return 'MARKER_SHELL_HOME' }\n").unwrap();
 
     let rust = ferrobase::rust_packages::compiled_in().unwrap();
-    let loaded = ferrobase::app::App::load(app.path(), &[], rust).await.unwrap();
+    let loaded = ferrobase::app::App::load(app.path(), &ferrobase::core_package::ManagerRoles::NONE, rust).await.unwrap();
     let packages = loaded.client_packages();
     let notes2 = packages.iter().find(|package| package.name == "notes2").unwrap_or_else(|| panic!("no notes2"));
     assert_eq!(notes2.dir, link, "the directory is the link path, not the place in the store");

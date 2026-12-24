@@ -537,7 +537,7 @@ async fn steps(
             // A build with no data directory writes no schema version; the manager roles are a setting of `serve`.
             let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
             // No data directory, so no operator rows: an operator package is built at the start that loads it.
-            (App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?, None)
+            (App::load(&args.app, &crate::core_package::ManagerRoles::NONE, rust).await.map_err(|e| failure_of(&e, "app_invalid"))?, None)
         }
     };
     // The app argument of the bundles: `serve` gives the directory of the loaded app, so a build of `--data` does too.
@@ -651,7 +651,9 @@ async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: 
     let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(dir))
         .map_err(|e| failure_of(&e, "data_dir_invalid"))?;
     let rust = crate::rust_packages::available().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
-    let app = App::load_in(app_dir, dir, &auth.manager_roles, rust, &operator).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    let app = App::load_in(app_dir, dir, &crate::core_package::ManagerRoles::of(&auth), rust, &operator)
+        .await
+        .map_err(|e| failure_of(&e, "app_invalid"))?;
     let public_env = crate::public_env(&layers);
     Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone() }))
 }

@@ -476,6 +476,19 @@ describe('the property of the offline queue against the real server', () => {
         await server.stop()
     })
 
+    // The runs of each id prefix so far. The server of the file keeps the rows of each run, and the models start with no
+    // row, so no two runs share an id: each combination of the options has letters of its own (a run with a planted defect
+    // would read the rows of the seed's own run), and a second run of a prefix gets its count. The first run of a prefix
+    // has the same ids in each run of the file, so a replay (`-t`) has the ids of the log.
+    const prefixes = new Map<string, number>()
+
+    function idPrefix(seed: number, options: RunOptions): string {
+        const letter = runLetters(options)
+        const count = (prefixes.get(`${letter}${seed}`) ?? 0) + 1
+        prefixes.set(`${letter}${seed}`, count)
+        return count === 1 ? `${letter}${seed}` : `${letter}${count}-${seed}`
+    }
+
     async function run(seed: number, options: RunOptions = {}): Promise<Counts> {
         const pick = random(seed)
         // A second stream, for a choice that a later change added (the choices of `pick` stay those of the seed).
@@ -483,11 +496,8 @@ describe('the property of the offline queue against the real server', () => {
         const design = options.design ?? 'queue'
         const counts = noCounts()
         const steps: string[] = []
-        // The ids of a run are its own: a meta-test runs a seed that the file ran before against the same server. With the
-        // rows of that run in place, an update can set the title that the row has already: no change, so no add, and a later
-        // wait for an add never ends (the time-out of CI at "the stop of alice"). The model also starts with no row while
-        // the server has some, so a run with no defect failed check 1 or 2, and the meta-test passed with or without its defect.
-        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${runLetters(options)}${seed}${user[0]}${index}`))
+        const prefix = idPrefix(seed, options)
+        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${prefix}${user[0]}${index}`))
         const allIds = [...ids('alice'), ...ids('bob')]
         let titles = 0
         let violation: string | null = null
@@ -624,6 +634,12 @@ describe('the property of the offline queue against the real server', () => {
                 settling = incarnation.notes.delete(id)
                 steps.push(`${client.user}: delete ${id}`)
             } else {
+                // An update that changes nothing makes no transaction with a mutation, so no add: the run would count an
+                // add that never comes and wait for it at a later step. Titles are unique in a run, so a row with this
+                // title is one that the run did not write.
+                if (incarnation.notes.get(id)?.title === title) {
+                    throw new Error(`${client.user}: an update of ${id} to ${title} changes nothing: the row has that title already (a row of another run?)`)
+                }
                 settling = incarnation.notes.update(id, (draft) => {
                     draft.title = title
                 })
@@ -963,15 +979,19 @@ describe('the property of the offline queue against the real server', () => {
         })
     }
 
-    // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
-    // and has a file of its own (else it writes over the log of the seed's own run).
     it('each combination of the options gives other id letters, and the ids of a run fit a test id', () => {
         const letters = allRunLetters()
         expect(letters).toHaveLength(8)
         expect(new Set(letters).size).toBe(letters.length)
-        for (const each of letters) expect(() => testId(`${each}7100b5`)).not.toThrow()
+        for (const each of letters) {
+            expect(() => testId(`${each}7100b5`)).not.toThrow()
+            // The prefix of a second run of a seed (`idPrefix`).
+            expect(() => testId(`${each}2-7100b5`)).not.toThrow()
+        }
     })
 
+    // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
+    // and has a file of its own (else it writes over the log of the seed's own run).
     it('the log of a run with a planted defect has a replay line and a file of that run', () => {
         expect(logOf(7005, {})).toEqual({
             file: 'queue-property-7005.txt',
@@ -1006,6 +1026,14 @@ describe('the property of the offline queue against the real server', () => {
     // Seed 7004 of CI: a held mark with a later add behind it, while the commits of the other user came.
     it(HELD_MARK, async () => {
         await run(7100, { heldMark: true })
+    })
+
+    // The server of the file keeps the rows of each run, and the models start with no row. A run that read the rows of
+    // an earlier run would fail the property with no defect (or hang: an update to the title that the row has already
+    // makes no write, and the run waits for its add), and a planted defect would then seem to be found.
+    it('a second run of a seed on the same server holds the property: no run reads the rows of an earlier run', async () => {
+        await run(7005)
+        await run(7005)
     })
 
     it('the runs made refusals, lost answers, client restarts, server restarts with a new id, and checks of the hold while entries waited', () => {

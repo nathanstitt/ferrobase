@@ -102,6 +102,7 @@ fn prepare(
         decided,
         expect: Vec::new(),
         also: Some(also),
+        events: Vec::new(),
         seat: crate::seat::SeatSlot::Absent,
         span: crate::TraceContext::capture(),
         reply,

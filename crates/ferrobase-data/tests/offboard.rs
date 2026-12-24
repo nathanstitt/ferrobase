@@ -12,11 +12,11 @@ use std::{
 };
 
 use ferrobase_data::{
-    ActorKind, AuditActor, AuditEntry, AuditSet, AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError,
-    HookInput, HookKind, HookReply, HookSession, HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput,
-    OffboardParties, OffboardPhase, OffboardPlan, OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess,
-    PackageName, Peers, Row, RustStep, Schema, TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied,
-    package_scope::PackageScope, test_id,
+    ActorKind, AuditActor, AuditEntry, AuditReaders, AuditSet, AuthGuard, Authority, CollectionName, Commit, Database, HookCall,
+    HookDeadline, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts,
+    OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan, OffboardReport, OffboardTarget, OffboardTx, OffboardUser,
+    Op, Options, PackageAccess, PackageName, Peers, Row, RustStep, Schema, TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError,
+    explain_denied, package_scope::PackageScope, test_id,
 };
 
 /// The private tables of auth and the guarded `users` columns: `role` and `deleted` are guarded, as in the auth crate.
@@ -129,7 +129,7 @@ fn open_audited() -> Fx {
     core["collections"]["audit"] = audit["collections"]["audit"].clone();
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core.to_string()).unwrap();
     schema.merge(Schema::from_compiled(&name("notes"), NOTES).unwrap()).unwrap();
-    let entry = |field: &str| AuditEntry { fields: vec![field.into()], parent: None };
+    let entry = |field: &str| AuditEntry { fields: vec![field.into()], redact: Vec::new(), parent: None, readers: AuditReaders::Rule };
     schema.set_audit(AuditSet::new([(notes("notes"), entry("owner")), (notes("members"), entry("user"))]));
     schema.validate().unwrap();
     open_with(schema)

@@ -1041,6 +1041,11 @@ pub enum WriteError {
     /// `audit_read_only`.
     #[error("{}", crate::audit::READ_ONLY_MESSAGE)]
     AuditReadOnly,
+    /// An event of a package (`db.audit.event`, `PackageData::audit_event`) was refused: a bad kind, detail, collection or
+    /// record, or more events than one commit holds. Nothing of it is written. Its code is `audit_event`; the text is the
+    /// reason.
+    #[error("audit_event: {0}")]
+    AuditEvent(String),
     /// A seat hook of the app refused the seat that the write gives a `users` row (`crate::seat`). Its code is
     /// `seat_refused`; the message is the app's, capped as a stored refusal. The app's code goes to the log only.
     #[error("{message}")]
@@ -1091,6 +1096,7 @@ impl WriteError {
             WriteError::Offboard { refusal: None, .. } => "offboard_failed",
             WriteError::UnknownActor(_) => "unknown_actor",
             WriteError::AuditReadOnly => crate::audit::AUDIT_READ_ONLY,
+            WriteError::AuditEvent(_) => crate::audit::AUDIT_EVENT,
             WriteError::SeatRefused { .. } => "seat_refused",
             WriteError::SeatCheckFailed => "seat_check_failed",
         }
@@ -2015,6 +2021,9 @@ pub(crate) struct Batch {
     /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
     /// KV write, because a put that changes no field still sets the run of its row.
     pub(crate) seeded_written: usize,
+    /// The events of packages that the commit writes as audit rows (`crate::audit::write_rows`): the transaction commits
+    /// when it has one, also with no other change. At most [`crate::audit::MAX_AUDIT_EVENTS`].
+    pub(crate) events: Vec<crate::audit::AuditEvent>,
 }
 
 impl Batch {
@@ -2028,7 +2037,23 @@ impl Batch {
             jobs_added: 0,
             kv_written: 0,
             seeded_written: 0,
+            events: Vec::new(),
         }
+    }
+
+    /// Adds `event` to the commit, after the check of its collection against `schema` (the schema of the writer).
+    ///
+    /// # Errors
+    ///
+    /// `audit_event` for a collection that the schema does not have, and for an event past the
+    /// [`crate::audit::MAX_AUDIT_EVENTS`] of one commit. Nothing is added.
+    pub(crate) fn add_event(&mut self, schema: &Schema, event: crate::audit::AuditEvent) -> Result<(), WriteError> {
+        event.check_in(schema)?;
+        if self.events.len() >= crate::audit::MAX_AUDIT_EVENTS {
+            return Err(WriteError::AuditEvent(format!("a commit has at most {} events", crate::audit::MAX_AUDIT_EVENTS)));
+        }
+        self.events.push(event);
+        Ok(())
     }
 }
 
@@ -2272,7 +2297,7 @@ impl Tools<'_> {
 
     /// What the audit rows of a commit of `actor` need: `schema`, and the id source of the jobs.
     pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> AuditCommit<'a> {
-        AuditCommit { schema, actor, seed: self.seed, next_id: self.next_job }
+        AuditCommit { schema, actor, seed: self.seed, next_id: self.next_job, events: &[] }
     }
 }
 
@@ -2806,6 +2831,8 @@ struct Run<'a> {
     mark: Option<MarkRow<'a>>,
     /// The statements that run after the ops and the `beforeCommit` hooks, in the same transaction.
     also: Option<AlsoJob>,
+    /// The events of the commit: each joins the batch after the ops (`Batch::add_event`).
+    events: Vec<crate::audit::AuditEvent>,
     /// The session of the seat check when the write has no session of its own (`crate::seat`).
     seat: crate::seat::SeatSlot,
 }
@@ -2840,6 +2867,16 @@ impl Keyed {
         let hash = match key {
             JobWriteKey::Own { .. } => own_key_hash(),
             JobWriteKey::Order { .. } => transaction_hash(),
+        };
+        Keyed::job(key, hash)
+    }
+
+    /// The key of the events of a job run outside a transaction: an own key is checked by the key only; an order number
+    /// by the events (`job_events_hash`), so that a record write or another event at its place is another write.
+    pub(crate) fn job_events(key: &JobWriteKey, events: &[crate::audit::AuditEvent]) -> Keyed {
+        let hash = match key {
+            JobWriteKey::Own { .. } => own_key_hash(),
+            JobWriteKey::Order { .. } => crate::write_key::job_events_hash(events),
         };
         Keyed::job(key, hash)
     }
@@ -2975,7 +3012,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also, seat } = run;
+    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also, events, seat } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -3026,6 +3063,9 @@ fn write_batch(
             }
         }
     }
+    if failure.is_none() {
+        failure = events.into_iter().find_map(|event| w.batch.add_event(schema, event).err());
+    }
     let mut failure = failure.or_else(|| w.batch.fatal.clone()).or_else(|| transaction_gone(&tx));
     // The `beforeCommit` hooks run when the ops left a net change (changes that cancel out are none).
     if failure.is_none() && has_net_change(feed) {
@@ -3072,7 +3112,8 @@ fn write_batch(
     let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
     write_mark(&tx, mark, batch.seq, at)?;
     let actor = AuditActor::of(origin);
-    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, tools.audit(schema, &actor))?;
+    let audit = AuditCommit { events: &batch.events, ..tools.audit(schema, &actor) };
+    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, audit)?;
     tools.wake_jobs(batch.jobs_added);
     Ok((Applied::Committed(seq), records))
 }
@@ -3641,11 +3682,21 @@ pub(crate) struct WriteCommand {
     /// Statements that run in the same transaction after the ops and the `beforeCommit` hooks
     /// (`Database::write_checked_also`): an error of them rolls the whole batch back.
     also: Option<AlsoJob>,
+    /// The events of the commit (`Database::write_events`), checked by the writer after the ops. A batch with events
+    /// commits, also with no op.
+    events: Vec<crate::audit::AuditEvent>,
     /// The session of the seat check of a write with no session of its own, taken before the send
     /// (`Database::enqueue`, `crate::seat`).
     seat: crate::seat::SeatSlot,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
+}
+
+impl WriteCommand {
+    /// True for a batch with no op, no key, no `also` step and no event: it only reads the sequence number.
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.key.is_none() && self.also.is_none() && self.events.is_empty()
+    }
 }
 
 /// Who comes first for a write of a call of server code (spec 8.9): the writer, or the end of the call. Each write path
@@ -3893,7 +3944,7 @@ impl WriterCommand {
     /// The guard is set once at the start, and the stop must run.
     fn writes(&self) -> bool {
         match self {
-            WriterCommand::Write(write) => !(write.ops.is_empty() && write.key.is_none() && write.also.is_none()),
+            WriterCommand::Write(write) => !write.is_empty(),
             WriterCommand::Transaction(_)
             | WriterCommand::Sql(_)
             | WriterCommand::Run { .. }
@@ -4292,6 +4343,9 @@ pub struct Database {
     readers_opened: AtomicU64,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
+    /// The check of the reader of a user of the audit log (`Database::attach_audit_reader`); `None` until the auth service
+    /// attaches one.
+    pub(crate) audit_reader: Mutex<Option<crate::audit_read::AuditReaderCheck>>,
 }
 
 /// See `Database::use_state`.
@@ -5037,7 +5091,7 @@ fn writer_loop(
                 let _ = reply.send(answer);
             }
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
-            WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
+            WriterCommand::Write(write) if write.is_empty() => {
                 let _ = write.reply.send(Ok(Written { seq: published, records: Vec::new() }));
             }
             WriterCommand::Write(write) => {
@@ -5053,6 +5107,7 @@ fn writer_loop(
                     decided,
                     expect,
                     also,
+                    events,
                     seat,
                     span,
                     reply,
@@ -5111,6 +5166,7 @@ fn writer_loop(
                     claim: claim.as_deref(),
                     mark,
                     also,
+                    events,
                     seat,
                 };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
@@ -7022,6 +7078,7 @@ impl Database {
             #[cfg(any(test, feature = "test-support"))]
             readers_opened: AtomicU64::new(0),
             seat_code: Mutex::new(None),
+            audit_reader: Mutex::new(None),
         })
     }
 
@@ -9444,6 +9501,7 @@ impl Database {
             decided,
             expect,
             also,
+            events: Vec::new(),
             seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
@@ -9562,11 +9620,87 @@ impl Database {
             decided: None,
             expect: Vec::new(),
             also: None,
+            events: Vec::new(),
             seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })?;
         answer.recv().map_err(|_| writer_gone())?
+    }
+
+    /// Writes `events` of a package as one commit of their own (design `docs/specs/2026-12-22-audit-core-design.md`,
+    /// section 12): one audit row with `op = 'event'` for each, with the number, the time and the actor of the commit.
+    /// The actor comes from `origin` as for a record write (`AuditActor::of`): the named actor of `Origin::actor`, which
+    /// the commit checks against `users`, else the caller, else the kind of the origin. A commit with only events is a
+    /// commit (no op, no `beforeCommit` hook). The writer checks the collection of each event against its schema, and
+    /// refuses more than [`crate::audit::MAX_AUDIT_EVENTS`]. With `claim`, a caller that ends before the writer reaches
+    /// the command writes nothing, as for [`Database::write_unless_gone`]. The mark of `origin` (an impersonation write
+    /// that caused this one) is written with the commit.
+    ///
+    /// # Errors
+    ///
+    /// `audit_event` for a refused event, `unknown_actor` for a named actor that is not an enabled, not-deleted user,
+    /// `read_only`, `server_busy` when the writer has stopped, `server_error` for a caller that had gone, `storage`.
+    pub fn write_events(
+        &self,
+        origin: Origin,
+        events: Vec<crate::audit::AuditEvent>,
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<u64, WriteError> {
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority: Authority::Full,
+            origin,
+            ops: Vec::new(),
+            key: None,
+            session: None,
+            records: false,
+            claim,
+            mark: None,
+            decided: None,
+            expect: Vec::new(),
+            also: None,
+            events,
+            seat: crate::seat::SeatSlot::Absent,
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?.map(|written| written.seq)
+    }
+
+    /// [`Database::write_events`] for a job run, with the key `key` of the run (plan 2, Task 2B; spec 11.4), as a record
+    /// write of the run has: a key that is stored gives its stored number and writes nothing, so that a run again of the
+    /// job does not write its events twice. Else the events commit and the key is stored with the commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_events`], `KeyReused` when the order number is stored with another write (the job run takes
+    /// it as a divergence), and a stored refusal as [`WriteError::Stored`].
+    pub fn write_job_events(
+        &self,
+        origin: Origin,
+        events: Vec<crate::audit::AuditEvent>,
+        key: &JobWriteKey,
+        claim: Arc<WriteClaim>,
+    ) -> Result<u64, WriteError> {
+        let keyed = Keyed::job_events(key, &events);
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority: Authority::Full,
+            origin,
+            ops: Vec::new(),
+            key: Some(keyed),
+            session: None,
+            records: false,
+            claim: Some(claim),
+            mark: None,
+            decided: None,
+            expect: Vec::new(),
+            also: None,
+            events,
+            seat: crate::seat::SeatSlot::Absent,
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?.map(|written| written.seq)
     }
 
     /// [`Database::write_unless_gone`] for the write of a user that a Rust function makes: the commit has the impersonation
@@ -9601,6 +9735,7 @@ impl Database {
             decided,
             expect: Vec::new(),
             also: None,
+            events: Vec::new(),
             seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
@@ -9641,6 +9776,7 @@ impl Database {
             decided: None,
             expect: Vec::new(),
             also: None,
+            events: Vec::new(),
             seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
@@ -9697,6 +9833,25 @@ impl Database {
         let keyed = Keyed::job_write(key, authority, ops);
         Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| match replay(stored, &keyed.hash) {
             Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(Written { seq, records: Vec::new() }),
+            Err(error) => Err(error),
+        }))
+    }
+
+    /// The stored answer of the job key `key` for the events `events` ([`Database::write_job_events`]), read on a reader
+    /// connection, as [`Database::stored_job_answer`]: the primitive of a job reads it first, so that a divergence sends
+    /// the events again with no key and a new claim is not needed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::stored_answer`].
+    pub fn stored_job_events(
+        &self,
+        key: &JobWriteKey,
+        events: &[crate::audit::AuditEvent],
+    ) -> Result<Option<Result<u64, WriteError>>, QueryError> {
+        let keyed = Keyed::job_events(key, events);
+        Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| match replay(stored, &keyed.hash) {
+            Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(seq),
             Err(error) => Err(error),
         }))
     }
@@ -9769,6 +9924,7 @@ impl Database {
             decided,
             expect: Vec::new(),
             also: None,
+            events: Vec::new(),
             seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,

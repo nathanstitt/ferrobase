@@ -1573,7 +1573,8 @@ async fn start(
         tracing::info!(count = refilled.fetched.len(), "npm_store_refilled: the store had no entry of {}", refilled.fetched.join(", "));
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_inputs.settings);
+    let app = App::load_in(app_dir, data, &roles, rust.clone(), &operator).await?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.
@@ -2461,7 +2462,7 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
-        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &crate::core_package::ManagerRoles::NONE, Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

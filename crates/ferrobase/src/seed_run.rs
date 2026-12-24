@@ -1318,10 +1318,11 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // (`tree_of_the_lock`): this test command takes no lock of the directory, and a repair deletes files that a server
     // or another command on the same directory can use. Its directory is a new one, or one that its test owns.
     let operator = crate::operation::record::operator_rows(&dir)?;
-    let loaded = App::load_in(&app, &dir, &auth_settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_settings);
+    let loaded = App::load_in(&app, &dir, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
     let limit =
         SeedLimit { on_signal: limit_on_signal, ..SeedLimit::timer(crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?) };
@@ -1408,9 +1409,8 @@ mod tests {
             crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
         let layers = crate::serve_settings::layers(dir.path(), Some(app.path()), None, &start).unwrap();
         let (auth, env_values) = crate::load_auth_settings(layers, &registry).unwrap();
-        let inputs = BackendInputs::load(app.path(), &auth.manager_roles, RustPackages::default(), Arc::default(), &[], Some(dir.path()))
-            .await
-            .unwrap();
+        let roles = crate::core_package::ManagerRoles::of(&auth);
+        let inputs = BackendInputs::load(app.path(), &roles, RustPackages::default(), Arc::default(), &[], Some(dir.path())).await.unwrap();
         let defaults = Settings::default();
         let kind = RunKind::Fresh(Box::new(FreshRun {
             dir: dir.path(),

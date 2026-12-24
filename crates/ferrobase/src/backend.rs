@@ -280,7 +280,7 @@ impl BackendInputs {
     /// build or load, migrations that cannot be read.
     pub(crate) async fn load(
         app_dir: &Path,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -290,7 +290,8 @@ impl BackendInputs {
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
-    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
+    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c) and
+    /// the audit set.
     /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
     ///
     /// # Errors
@@ -299,7 +300,7 @@ impl BackendInputs {
     pub(crate) async fn load_reading(
         app_dir: &Path,
         read: &mut BTreeSet<PathBuf>,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -1898,7 +1899,7 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], compiled_in()).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in()).await.unwrap()).unwrap();
     }
 
     /// The Rust packages of this binary, as a start of the product gives them: the example has peers on them (`drive`
@@ -1910,7 +1911,7 @@ mod tests {
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], compiled_in(), Arc::default(), &[], None).await
+        BackendInputs::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in(), Arc::default(), &[], None).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that

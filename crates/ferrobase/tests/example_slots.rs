@@ -79,7 +79,9 @@ fn tsc_accepts_the_example_with_its_slot_files() {
 /// `Object.prototype` gives an empty list, and `notes.cards` gives the one entry of drive.
 #[tokio::test]
 async fn slot_of_the_example_runs() {
-    let app = App::load(Path::new(EXAMPLE), &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap();
+    let app = App::load(Path::new(EXAMPLE), &ferrobase::core_package::ManagerRoles::NONE, ferrobase::rust_packages::compiled_in().unwrap())
+        .await
+        .unwrap();
     let mounts = ferrobase_build::package_mounts(Path::new(EXAMPLE)).unwrap();
     let code = ferrobase_build::packages_module_for_tests(
         &app.client_packages(),

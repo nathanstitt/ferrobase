@@ -10,8 +10,8 @@ use crate::support;
 use std::sync::Arc;
 
 use ferrobase_data::{
-    AuditEntry, AuditInstall, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value,
-    test_id,
+    AuditEntry, AuditInstall, AuditReaders, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row,
+    Schema, Value, test_id,
 };
 use ferrobase_js::audit::{AUDIT_DECL, CurrentPool, follow, install, provided};
 use ferrobase_js::{Catalogue, LoadError, Pool, PoolError, PoolSettings};
@@ -20,7 +20,7 @@ use support::{HANG_GUARD, TestTimer, bundle};
 /// The core collections `users` (each signed-in user reads it) and `audit`.
 const CORE: &str = r#"{"formatVersion":6,"collections":{
     "users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
-    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `notes/results` and `notes/extras` (each user reads them), `notes/locked` (declared for the audit log, as by a Rust
 /// package), and `notes/private` (its owner reads it; `secret` has a read rule).
@@ -31,7 +31,8 @@ const NOTES: &str = r#"{"formatVersion":6,"collections":{
     "private":{"fields":{
         "name":{"type":"text","required":true},
         "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},
-        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"}
+        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
+        "guard":{"type":"relation","target":"users","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 const PRELUDE: &str = "import { registries } from 'ferrobase:server'\n";
@@ -46,7 +47,10 @@ fn collection(address: &str) -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), NOTES).unwrap()).unwrap();
-    schema.set_audit(AuditSet::new([(collection("notes/locked"), AuditEntry { fields: vec!["name".into()], parent: None })]));
+    schema.set_audit(AuditSet::new([(
+        collection("notes/locked"),
+        AuditEntry { fields: vec!["name".into()], redact: Vec::new(), parent: None, readers: AuditReaders::Rule },
+    )]));
     schema.validate().unwrap();
     schema
 }
@@ -74,14 +78,25 @@ fn refusal(code: &str) -> (&'static str, String, String) {
 #[test]
 fn a_value_of_another_shape_refuses_the_bundle() {
     let cases = [
-        ("'results'", "$", "is not an object with collection, fields and parent"),
+        ("'results'", "$", "is not an object with collection, fields, redact, parent and readers"),
         ("{ fields: ['name'] }", "$.collection", "is missing"),
         ("{ collection: 7, fields: ['name'] }", "$.collection", "is not a text"),
         ("{ collection: 'results' }", "$.fields", "is missing"),
         ("{ collection: 'results', fields: 'name' }", "$.fields", "is not a list"),
         ("{ collection: 'results', fields: ['name', 3] }", "$.fields[1]", "is not a text"),
         ("{ collection: 'results', fields: ['name'], parent: null }", "$.parent", "is not a text"),
-        ("{ collection: 'results', fields: ['name'], extra: 1 }", "$.extra", "is not a member: an entry has collection, fields and parent"),
+        (
+            "{ collection: 'results', fields: ['name'], extra: 1 }",
+            "$.extra",
+            "is not a member: an entry has collection, fields, redact, parent and readers",
+        ),
+        ("{ collection: 'results', fields: ['name'], redact: 'secret' }", "$.redact", "is not a list"),
+        ("{ collection: 'results', fields: ['name'], redact: null }", "$.redact", "is not a list"),
+        ("{ collection: 'results', fields: ['name'], redact: ['name', 3] }", "$.redact[1]", "is not a text"),
+        ("{ collection: 'results', fields: ['name'], readers: 'bad' }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: 'Managers' }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: 1 }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: null }", "$.readers", "is not 'rule' or 'managers'"),
     ];
     for (value, path, why) in cases {
         let (code, message, _) = refusal(&format!("registries.provide('ferrobase.audit', {value})\n"));
@@ -110,6 +125,22 @@ fn an_entry_that_the_schema_checks_refuse_refuses_the_bundle() {
         (
             provide("{ collection: 'private', fields: ['secret'] }"),
             "the field \"secret\" of notes/private has a read rule: an audit row has one read rule for all its values",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['name'] }"),
+            "the field \"name\" of notes/private is both recorded and redacted",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['_doc'] }"),
+            "the field \"_doc\" of notes/private is a system column",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], redact: ['owner'], parent: 'owner' }"),
+            "the parent \"owner\" of notes/private is redacted: each reader of a row reads its parent",
+        ),
+        (
+            provide("{ collection: 'private', fields: ['name'], parent: 'guard' }"),
+            "the parent \"guard\" of notes/private has a read rule: each reader of a row reads its parent",
         ),
         (
             provide("{ collection: 'results', fields: ['name'], parent: 'name' }"),
@@ -171,6 +202,30 @@ fn an_entry_registers_its_collection_and_a_write_writes_its_row() {
     assert_eq!(server.create("notes/results", "r1"), 1);
     assert_eq!(server.create("notes/locked", "l1"), 1);
     assert_eq!(server.create("notes/extras", "o1"), 0);
+}
+
+/// JR3b (audit-read Task 1): `readers` is `rule` when the entry does not give it, and `'managers'` gives
+/// `AuditReaders::Managers` to the installed entry.
+#[test]
+fn the_readers_of_an_entry_reach_the_installed_set() {
+    let code = "registries.provide('ferrobase.audit', { collection: 'results', fields: ['name'], readers: 'managers' })\n\
+                registries.provide('ferrobase.audit', { collection: 'extras', fields: ['name'], readers: 'rule' })\n";
+    let server = server(&format!("{code}registries.provide('ferrobase.audit', {{ collection: 'private', fields: ['name'] }})\n"));
+    let readers = |address: &str| server.db.schema().audit().get(&collection(address)).map(|entry| entry.readers);
+    assert_eq!(readers("notes/results"), Some(AuditReaders::Managers));
+    assert_eq!(readers("notes/extras"), Some(AuditReaders::Rule));
+    assert_eq!(readers("notes/private"), Some(AuditReaders::Rule), "no readers: rule");
+}
+
+/// JR3c (audit-read Task 4): `redact` is empty when the entry does not give it, and its fields reach the installed
+/// entry; a redacted field may have a field read rule, and `fields` may then be empty.
+#[test]
+fn the_redacted_fields_of_an_entry_reach_the_installed_set() {
+    let code = "registries.provide('ferrobase.audit', { collection: 'private', fields: [], redact: ['secret', 'name'] })\n";
+    let server = server(&format!("{code}{RESULTS}"));
+    let redact = |address: &str| server.db.schema().audit().get(&collection(address)).map(|entry| entry.redact.clone());
+    assert_eq!(redact("notes/private"), Some(vec!["secret".to_string(), "name".to_string()]));
+    assert_eq!(redact("notes/results"), Some(Vec::new()), "no redact: none");
 }
 
 /// JR4 (plan risk R3): a refused bundle does not swap and its entries are not installed; after a swap that drops the
