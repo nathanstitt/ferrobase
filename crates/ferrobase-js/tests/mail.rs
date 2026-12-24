@@ -78,7 +78,18 @@ impl AppMail for RecordingMail {
     fn limits(&self) -> AppMailLimits {
         // Values that are not the defaults, so that `limits_gives_the_settings` sees that each one comes from here. The
         // service applies the limits, not the JS half or the Rust read, so no other test of this file depends on them.
-        AppMailLimits { max_recipients: 7, max_attachments: 3, max_attachment_bytes: 1000, max_message_bytes: 2000, sends_per_minute: 9 }
+        AppMailLimits {
+            // mail.maxRecipients
+            max_recipients: 7,
+            // mail.maxAttachments
+            max_attachments: 3,
+            // mail.maxAttachmentBytes
+            max_attachment_bytes: 1000,
+            // mail.maxMessageBytes
+            max_message_bytes: 2000,
+            // mail.sendsPerMinute
+            sends_per_minute: 9,
+        }
     }
 }
 

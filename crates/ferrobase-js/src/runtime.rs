@@ -1345,8 +1345,9 @@ type Requests = BTreeMap<(u64, u64), Open>;
 /// What the native functions of `ferrobase:server` of one runtime share with the engine.
 ///
 /// The native closures of the runtime hold this state, and it holds JS values of the runtime: the resolve and reject
-/// functions of open requests and the entry function of the calls. These are a cycle that the GC of QuickJS cannot
-/// see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
+/// functions of open requests (`requests`), the entry function of the calls (`entry`), the original getters of
+/// `DataView.prototype` (`views`) and the original `Object.getOwnPropertyDescriptor` (`descriptor`). These are a cycle
+/// that the GC of QuickJS cannot see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
 /// finds none.
 pub(crate) struct State {
     /// True while the entry module loads: only then does a registration count.
