@@ -1242,7 +1242,8 @@ declare module 'ferrobase:server' {
         /**
          * The addresses that the SMTP server refused while it took the mail for the others, in the order of the request
          * (`to`, then `cc`, then `bcc`). Empty when it refused none, and always empty for `capture`. Each of them got no
-         * mail: send to it again later.
+         * mail. A 4xx refusal is temporary: send to that address again later. A 5xx refusal is permanent: a new send to
+         * that address fails again.
          */
         readonly refused: readonly string[]
     }

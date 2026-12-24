@@ -4664,7 +4664,7 @@ A new password has effect at the next send, with no restart. A user name with no
 
 **Connections.** The server holds no pool of idle connections. It opens one connection for each mail and closes it when the mail is sent. `mail.smtp.pool` is the most connections open at one time. Server code can use at most the larger of 1 and `pool - 1` of them, so with a `pool` of 2 or more one connection is always free for the mail of auth. The wait for a connection counts in `mail.smtp.timeoutSeconds`.
 
-**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out after the whole mail was sent can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. The log line of a refused recipient also holds the reply text of the SMTP server, with each word that holds `@` replaced by `<address>`. No log line holds an address, a subject, a text or a password.
+**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out after the whole mail was sent can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. No log line holds an address of the mail, a subject, a text or a password. One exception: the reply text of a refused recipient. The server replaces each word that holds `@` in that text with `<address>`, so a reply that names an address with no `@` keeps that text.
 
 ### Templates
 
@@ -4746,7 +4746,9 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 - A `bcc` address is only in the envelope of the mail. No header of the mail holds it, so the other recipients cannot see it.
 - The recipients of one mail (`to`, `cc` and `bcc` together) are at most `mail.maxRecipients` (default 50, at most 500). More recipients is `too_many_recipients`.
 
-**Content.** The content is either `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON), or `subject` and `text` with an optional `html`. The subject is one line of at most 512 bytes. A text or an HTML part is at most 1 MiB. An unknown option (`from`, `headers`) is `invalid_request`.
+**Content.** The content is one of two forms. The first form is `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON). The second form is `subject` and `text`, with an optional `html`. The subject is one line of at most 512 bytes. A text or an HTML part is at most 1 MiB. An unknown option (`from`, `headers`) is `invalid_request`.
+
+**Wrong types.** A value of a wrong type is a `TypeError` with no code. Examples: no `to` option, and a value that is not a string where a string is necessary. An unknown or old key in an address, an attachment or a header object is also a `TypeError` (`email`, `filename`, `contentType`, `content`). An empty list `to: []` is not a type error: it is `invalid_request`.
 
 **Attachments.**
 
@@ -4769,46 +4771,53 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 
 - Each mail of server code has the header `X-Ferrobase-Origin: package/<name>`. `<name>` is the package of the code that sends the mail. The app's own code is a package too. The server writes this header, and server code cannot change it.
 - Each mail of server code has the header `Auto-Submitted` (RFC 3834). The option `autoSubmitted` sets its value: `auto-generated` (the default), `auto-replied`, `auto-forwarded` or `no`. Use `no` only for a mail that a person writes and sends through server code, for example a message from one user to another user. Another value is `invalid_request`.
-- The option `header` adds one header of the app: `{ name, value }`. The name is `X-` and then letters, digits or `-`, at most 64 bytes. The name must not start with `X-Ferrobase-` and must not be a header that the server writes (`From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `Reply-To`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `Content-Disposition`, `Auto-Submitted`). Case is ignored. The value is 1 to 256 bytes of UTF-8 with no line break or hidden character. A non-ASCII value is sent as encoded words. A bad name or value is `invalid_request`.
+- The option `header` adds one header of the app: `{ name, value }`. The name is `X-` and then letters, digits or `-`, at most 64 bytes. The name must not start with `X-Ferrobase-`. The name must not be a header that the server writes. These headers are `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `Reply-To`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `Content-Disposition` and `Auto-Submitted`. Case is ignored. The value is 1 to 256 bytes of UTF-8 with no line break or hidden character. A non-ASCII value is sent as encoded words. A bad name or value is `invalid_request`.
 - The mail of auth has none of these headers.
-- A line break or a hidden character in any text of a header (a subject, a name, a filename, a type, the header of the app) is `invalid_request`. The message of an error names the field (`cc[2].name`, `header.value`), never the value.
+- A line break or a hidden character in a text of a header is `invalid_request`. These texts are the subject, a name, a filename, a type and the header of the app. The message of an error names the field (`cc[2].name`, `header.value`), never the value.
 
 **The answer.** The answer is `{ transport, code, recipients, refused }`.
 
 - `transport` is `smtp` or `capture`.
 - `code` is the SMTP code of the answer, or null when the transport has none.
 - `recipients` is the number of recipients: `to`, `cc` and `bcc`.
-- `refused` is the list of the addresses that the SMTP server refused while it took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later.
+- `refused` is the list of the addresses that the SMTP server refused. The server took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later. A 5xx refusal is permanent: a new send to that address fails again.
 - When the SMTP server refuses each recipient, no recipient gets the mail, and the call throws (`mail_refused` or `mail_deferred`, see the table).
-- The reply text of the SMTP server for a refused address is only in the log of the server, never in the answer or in an error. In the log, each word of the reply that holds `@` is replaced by `<address>`.
+- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each word of the reply that holds `@` is replaced by `<address>`.
 
 **`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute }`. It throws `unavailable_here` in the places where `mail.send` throws it.
 
 **Other rules.**
 
-- Server code cannot use the name of a template of auth: `template: 'reset'` is refused, so a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
-- A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
-- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute: server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts, for example with `not_found`, with a mail larger than `mail.maxMessageBytes` or with an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
+- Server code cannot use the name of a template of auth: `template: 'reset'` is refused. Thus a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
+- A call waits on the network. Thus it throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`.
+- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute. Server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts. Examples: `invalid_email` when the server parses an address, `not_found`, a mail larger than `mail.maxMessageBytes` and an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
 
 | Code | When |
 |---|---|
-| `invalid_request` | A value that the checks refuse: an unknown option, no `to` address, an address two times, a bad name, filename, type, subject or header, a text that is too large |
+| `invalid_request` | A value that the checks refuse: an unknown option, an empty list `to: []`, an address two times, a bad name, filename, type, subject or header, a text that is too large |
 | `invalid_email` | An address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address |
 | `not_found` | No template of that name |
 | `rate_limited` | Over `mail.sendsPerMinute` |
 | `too_many_recipients` | More recipients than `mail.maxRecipients` (or 500) |
 | `attachment_too_large` | More attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do not fit the memory of the call |
 | `limit_exceeded` | More attachments than `mail.maxAttachments` (or 50), a mail larger than `mail.maxMessageBytes`, or too many mails and fetches of the call in flight |
-| `mail_refused` | The SMTP server refused the mail: a 5xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with at least one 5xx. Do not try again |
-| `mail_deferred` | The mail was certainly not sent, so a retry is safe: a fault before or during the connect, TLS or AUTH, a 4xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with a 4xx. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
+| `mail_refused` | The SMTP server refused the mail. It sent a 5xx reply to MAIL, to DATA or to the end of the data. Or it refused each recipient, with at least one 5xx. Do not try again |
+| `mail_deferred` | The mail was certainly not sent, so a retry is safe. One cause is a fault before or during the connect, TLS or AUTH. Another cause is a 4xx reply to MAIL, to DATA or to the end of the data. A third cause is a 4xx refusal of each recipient. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
 | `mail_failed` | The outcome is unknown: the connection closed, failed or timed out after the whole mail was sent. The mail can be delivered, so a retry can send the mail two times |
 | `unavailable_here` | Not allowed in this place, or the server has no mail service |
 
 In a job, a call that throws is tried again by the job rules. Only `mail_failed` can come after the SMTP server got the whole mail: the server may deliver that mail late. So a job that tries again after `mail_failed` can send the mail two times. A retry after `mail_deferred` is safe.
 
-**Captured mail in tests.** With `mail.transport` set to `capture`, each mail of server code is one line of `captured-mail.jsonl`. The line has the fields of auth mail (`to` is the first `to` address) and also `recipients` (`to`, `cc` and `bcc`, each a list of `{ address, name }`), `reply_to`, `reply_to_name`, `from_name`, `headers` (`Auto-Submitted`, `X-Ferrobase-Origin` and the header of the app) and `attachments` (`name`, `type`, `bytes` and the lower-hex `sha256` of each one, never the content). A `bcc` address is only in `recipients.bcc`. The capture transport builds the mail and makes the same checks as SMTP (also `mail.maxMessageBytes`), so a mail that these checks refuse is not captured.
+**Captured mail in tests.** With `mail.transport` set to `capture`, each mail of server code is one line of `captured-mail.jsonl`. The line has the fields of auth mail. Its `to` is the first `to` address. The line also has these fields:
 
-`ferrobase test-server` has the control route `POST /_test/mail` (body `{}`, `Content-Type: application/json`, from a loopback address only). It gives the last 100 captured mails, the oldest first, as `{ transport, mails }`, in the form of the capture file. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail.captured()` gives the same list with camelCase fields: `replyTo`, `replyToName` and `fromName`. `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
+- `recipients`: `to`, `cc` and `bcc`, each a list of `{ address, name }`. A `bcc` address is only in `recipients.bcc`.
+- `reply_to`, `reply_to_name` and `from_name`.
+- `headers`: `Auto-Submitted`, `X-Ferrobase-Origin` and the header of the app.
+- `attachments`: the `name`, `type`, `bytes` and lower-hex `sha256` of each attachment. The line never holds the content.
+
+The capture transport builds the mail and makes the same checks as SMTP, also `mail.maxMessageBytes`. A mail that these checks refuse is not captured.
+
+`ferrobase test-server` has the control route `POST /_test/mail`. Send the body `{}` with `Content-Type: application/json`, from a loopback address. The route gives the last 100 captured mails, the oldest first, as `{ transport, mails }`, in the form of the capture file. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail.captured()` gives the same list with camelCase fields: `replyTo`, `replyToName` and `fromName`. `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
 
 ```ts
 const [last] = (await server.mail.captured()).slice(-1)
