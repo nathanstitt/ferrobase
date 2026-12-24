@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import type { ClientPackageEntry, PackageHelpTopic } from 'ferrobase:packages'
+import type { BuildIdentity, ClientPackageEntry, PackageHelpTopic } from 'ferrobase:packages'
 import {
     EMPTY_IMAGE_URI,
     fetchHelpValues,
@@ -285,5 +285,18 @@ describe('types', () => {
         const bare = list[0]!.nav.label
         const checked = list[0]!.nav?.label
         expect(bare).toBe(checked)
+    })
+
+    test('the build identity has the shape of build.json and is read-only', () => {
+        const identity: BuildIdentity = {
+            app: { commit: 'a'.repeat(40), builtAt: 1_700_000_000_000 },
+            server: { version: '0.1.0' },
+            packages: { notes: { version: '1.0.0', commit: null } },
+        }
+        // @ts-expect-error a field of the identity is read-only
+        identity.app.commit = null
+        // @ts-expect-error the index signature of the packages is read-only
+        identity.packages.mail = { version: '2.0.0', commit: null }
+        expect(identity.packages.notes?.commit).toBe(null)
     })
 })

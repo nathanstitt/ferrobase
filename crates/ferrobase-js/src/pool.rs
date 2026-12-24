@@ -1724,6 +1724,8 @@ impl Pool {
         }
         // A data step needs no grant, and `single` would give an operator package each capability (plan 4f, ruling 35).
         bundle.grants = ferrobase_data::PackageGrants::default();
+        // The `build` of `ferrobase:server` in the step is the one of the server that runs it (plan G85).
+        bundle.build = self.shared.current().bundle.build.clone();
         bundle
     }
 

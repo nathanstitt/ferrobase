@@ -27,5 +27,6 @@ export const auth = api.auth
 export const reject = api.reject
 export const newId = api.newId
 export const log = api.log
+export const build = api.build
 export const __registerMigrationStep = api.__registerMigrationStep
 export const __registerSeed = api.__registerSeed
