@@ -679,7 +679,7 @@ fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
 fn json_of(raw: RawAnswer) -> Result<Answer, RemoteError> {
     let RawAnswer { status, headers, request_id, body } = raw;
     let bytes = body.unwrap_or_default();
-    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
+    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { ferrobase_json::from_slice::<Value>(&bytes) };
     match parsed {
         Ok(body) => Ok(Answer { status, headers, request_id, body }),
         Err(_) => {
@@ -706,7 +706,7 @@ fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, body: Opt
         return Ok(RawAnswer { status, headers, request_id, body });
     }
     let bytes = body.unwrap_or_default();
-    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    let body = ferrobase_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     let error = RemoteError::from_answer(status, &body, request_id);
     let detail =
         |key: &str| body.get("error").and_then(|error| error.get(key)).and_then(Value::as_str).map(|text| format!("{key}: {text}"));

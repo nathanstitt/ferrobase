@@ -2629,6 +2629,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "ferrobase-client-tls",
+ "ferrobase-json",
  "ferrobase-spawn",
  "ferrobase-testlog",
  "getrandom 0.4.3",
