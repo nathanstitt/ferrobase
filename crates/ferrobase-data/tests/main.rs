@@ -77,6 +77,7 @@ mod fts_measure;
 mod grants;
 mod hook_session;
 mod horizons;
+mod job_write_records;
 mod jobs_package;
 mod jobs_table;
 mod key_differential;

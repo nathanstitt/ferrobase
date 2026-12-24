@@ -162,8 +162,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 
     /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
     /// ops and the caller can go on. A failure that is not a decision about the ops is also put in
-    /// `Batch::fatal`, so the transaction rolls back. With `records` false the answer has no record.
-    fn write(&mut self, authority: &Authority, ops: Vec<Op>, records: bool, session: &mut dyn HookSession) -> TxReply {
+    /// `Batch::fatal`, so the transaction rolls back. With `wanted` false the answer has no record.
+    fn write(&mut self, authority: &Authority, ops: Vec<Op>, wanted: bool, session: &mut dyn HookSession) -> TxReply {
         let depth = self.origin.depth;
         if depth > self.w.limits.depth {
             let chain: Vec<String> = self.chain.iter().map(ToString::to_string).collect();
@@ -182,7 +182,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
-        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records };
+        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: wanted };
         let mut records = Vec::new();
         let mut failure = None;
         for op in ops {

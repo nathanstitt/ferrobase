@@ -1689,7 +1689,8 @@ function writeKeyOption(name, view, options, allowed) {
     if (options === undefined) return null
     if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
     checkWriteOptions(name, options, allowed)
-    const key = options.key
+    // An own data property only, as the other options: a key on the prototype or a getter is no key of this write.
+    const key = ownOption(name, options, 'key')
     if (key === undefined) return null
     if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
     if (view === 'tx') throw typeError(name, 'a write in a transaction has the key of its transaction: give key to db.transaction')

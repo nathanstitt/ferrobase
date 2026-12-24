@@ -170,6 +170,7 @@ jobs.define('options', async ({ payload }) => {
     await attempt('batch', () => db.batch([{ update: 'notes/notes', id, set: { title: 'q' } }], { record: false }))
     await attempt('delete', () => db.delete('notes/notes', id, { record: false }))
     await attempt('transaction', () => db.transaction(async () => 1, { record: false }))
+    await attempt('inherited', () => db.update('notes/notes', id, { title: 'inherited' }, Object.create({ key: 'not a key' })))
     return out
 })
 ";
@@ -537,7 +538,7 @@ fn a_run_again_of_a_key_with_no_record_gives_no_rows() {
 
 /// The write options are checked: `record` takes a boolean, an unknown key is a `TypeError` that names the key and the
 /// options, and `record` on `batch`, `delete` and `db.transaction` (which give no record) is a `TypeError`. Nothing of
-/// a refused call is written.
+/// a refused call is written. A `key` on the prototype of the options is not read.
 #[test]
 fn the_record_option_is_checked() {
     let server = server();
@@ -558,5 +559,7 @@ fn the_record_option_is_checked() {
         assert!(message(label).contains("the options are key"), "{label}: {out}");
     }
     assert_eq!(server.count_where("title", "q"), 0, "a refused call writes nothing");
+    assert_eq!(message("inherited"), "worked", "a key on the prototype is no key of the write: {out}");
+    assert_eq!(server.count_where("title", "inherited"), 1);
     assert!(server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().is_some(), "the refused delete left the row");
 }
