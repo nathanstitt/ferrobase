@@ -1,0 +1,166 @@
+//! The columns of a read (lane g123): a field list of server code (`fields` of get and find) narrows the columns that
+//! the statement selects. [`field_list`] checks the names of a request against the schema (ruling R1); [`ReadColumns`]
+//! holds the columns that the statement reads, in `Collection::fields` order, and the keys that the row keeps.
+use std::collections::BTreeSet;
+
+use super::QueryError;
+use crate::{
+    authority::Authority,
+    names::CollectionName,
+    scalar::Row,
+    schema::{Collection, Field},
+};
+
+/// Why an option of a read (a field list, an expand path with a field list, `maxBytes`) is refused. Its code is
+/// `invalid_request` (`QueryError::InvalidReadOption`). A message names the collection and the option, never a value
+/// of a row.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReadOptionError {
+    /// A name of `fields` is not a field of the collection.
+    #[error("fields: collection \"{collection}\" has no field \"{field}\"")]
+    UnknownField {
+        /// The collection of the read.
+        collection: CollectionName,
+        /// The name as the request gave it.
+        field: String,
+    },
+    /// A name of `fields` is given more than once.
+    #[error("fields: the field \"{field}\" is given more than once")]
+    DuplicateField {
+        /// The name given twice.
+        field: String,
+    },
+    /// An expand path with a field list is given more than once.
+    #[error("expand: the path \"{path}\" with a field list is given more than once")]
+    PathTwice {
+        /// The path given twice.
+        path: String,
+    },
+    /// `maxBytes` is not an integer from 1 to 2^53 - 1.
+    #[error("maxBytes must be an integer from 1 to {max}")]
+    MaxBytesRange {
+        /// The largest value that `maxBytes` can have.
+        max: u64,
+    },
+    /// `maxBytes` and `expand` are given together.
+    #[error("maxBytes cannot be given with expand")]
+    MaxBytesWithExpand,
+}
+
+/// The name of the version column, which a field list may give with no effect (owner answer O5): it is always returned.
+const VERSION: &str = "_version";
+
+/// A field list that [`field_list`] checked: each name is a key of `Collection::fields`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FieldList {
+    names: BTreeSet<String>,
+}
+
+/// Checks the names of a field list against the collection (ruling R1): each name must be a field of the collection,
+/// given once. `id` and `_version` are allowed and change nothing (they are always returned).
+///
+/// # Errors
+/// `QueryError::InvalidReadOption` with `UnknownField` or `DuplicateField`.
+#[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
+pub(crate) fn field_list(collection: &CollectionName, definition: &Collection, names: &[String]) -> Result<FieldList, QueryError> {
+    let mut seen = BTreeSet::new();
+    let mut list = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            return Err(QueryError::InvalidReadOption(ReadOptionError::DuplicateField { field: name.clone() }));
+        }
+        if name == VERSION {
+            continue;
+        }
+        // The kept name is the schema's key, never the request's string.
+        let Some((key, _)) = definition.fields.get_key_value(name) else {
+            return Err(QueryError::InvalidReadOption(ReadOptionError::UnknownField {
+                collection: collection.clone(),
+                field: name.clone(),
+            }));
+        };
+        list.insert(key.clone());
+    }
+    Ok(FieldList { names: list })
+}
+
+/// The columns that a read statement selects, in `Collection::fields` order (always with `id`; `_version` follows them),
+/// and the keys that a row of the read keeps. Every name is a key of `Collection::fields`, so it is safe as a quoted
+/// identifier.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadColumns<'a> {
+    /// The selected fields, in `Collection::fields` order.
+    columns: Vec<(&'a str, &'a Field)>,
+    /// The names of `columns`, in the same order.
+    names: Vec<&'a str>,
+    /// The fields that the row keeps; `None`: every key (a read with no list).
+    returned: Option<BTreeSet<&'a str>>,
+}
+
+impl<'a> ReadColumns<'a> {
+    /// Every field of the collection: a read with no list.
+    pub(crate) fn all(definition: &'a Collection) -> Self {
+        let columns: Vec<(&'a str, &'a Field)> = definition.fields.iter().map(|(name, field)| (name.as_str(), field)).collect();
+        let names = columns.iter().map(|(name, _)| *name).collect();
+        ReadColumns { columns, names, returned: None }
+    }
+
+    /// The fields of `list` and `id`, which the row keeps, and the columns that the read needs but does not return: for a
+    /// user, each field that the read rule of a listed field reads (ruling R4), so `Collection::project` judges the same
+    /// row as in a read with no list; and each field of `links` (ruling R6), the link columns of an expansion.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
+    pub(crate) fn of(definition: &'a Collection, list: &FieldList, authority: &Authority, links: &[&str]) -> Self {
+        let mut returned: BTreeSet<&'a str> = definition
+            .fields
+            .keys()
+            .filter(|name| name.as_str() == "id" || list.names.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        returned.insert("id");
+        let mut selected = returned.clone();
+        if authority.user().is_some() {
+            for name in &returned {
+                if let Some(rule) = definition.fields.get(*name).and_then(|field| field.read.as_ref()) {
+                    selected.extend(rule.row_fields());
+                }
+            }
+        }
+        selected.extend(links.iter().copied());
+        // Only a key of the schema is selected: a rule or a link name that is not a field of the collection is not a column.
+        let columns: Vec<(&'a str, &'a Field)> = definition
+            .fields
+            .iter()
+            .filter(|(name, _)| selected.contains(name.as_str()))
+            .map(|(name, field)| (name.as_str(), field))
+            .collect();
+        let names = columns.iter().map(|(name, _)| *name).collect();
+        ReadColumns { columns, names, returned: Some(returned) }
+    }
+
+    /// The names of the selected fields, in `Collection::fields` order.
+    pub(crate) fn names(&self) -> &[&'a str] {
+        &self.names
+    }
+
+    /// The selected fields with their definitions, in `Collection::fields` order.
+    pub(crate) fn columns(&self) -> &[(&'a str, &'a Field)] {
+        &self.columns
+    }
+
+    /// True when a row of the read keeps `key`: a listed field, `id`, `_version` and `expand`; every key for a read with
+    /// no list.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 strips the rows of a read with a field list"))]
+    pub(crate) fn keeps(&self, key: &str) -> bool {
+        match &self.returned {
+            None => true,
+            Some(returned) => returned.contains(key) || key == VERSION || key == "expand",
+        }
+    }
+
+    /// Removes from `row` each key that the read does not return (the rule and link columns of `of`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 strips the rows of a read with a field list"))]
+    pub(crate) fn strip(&self, row: &mut Row) {
+        row.retain(|key, _| self.keeps(key));
+    }
+}

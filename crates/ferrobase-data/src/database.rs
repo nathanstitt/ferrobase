@@ -1,9 +1,12 @@
 //! The SQLite database: one writer thread and a few reader connections.
 mod dry_run;
 mod page_read;
+mod read_columns;
 mod search_read;
 
 pub use page_read::{Page, PageAfter, page_after_range};
+pub(crate) use read_columns::ReadColumns;
+pub use read_columns::ReadOptionError;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -110,6 +113,16 @@ pub(crate) struct Condition<'a> {
     /// True when the source masks the fields with a read rule (a user's read), so that an order term on
     /// such a field reads its masked column (`Collection::order_column`).
     masked: bool,
+    /// The columns that the statement selects: every field ([`ReadColumns::all`]) unless a field list narrows them.
+    columns: ReadColumns<'a>,
+}
+
+impl<'a> Condition<'a> {
+    /// The condition with the columns of a field list (`ReadColumns::of`): the read rule, the filter and the order stay.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 2 of lane g123 reads a field list on get and find"))]
+    pub(crate) fn with_columns(self, columns: ReadColumns<'a>) -> Condition<'a> {
+        Condition { columns, ..self }
+    }
 }
 
 /// The row before a change.
@@ -765,6 +778,10 @@ pub enum QueryError {
     /// connection on it, as on a failure of SQLite.
     #[error("internal error: {0}")]
     Internal(String),
+    /// An option of the read (a field list, an expand path with a field list, `maxBytes`) is refused. Its code is
+    /// `invalid_request`.
+    #[error("invalid read option: {0}")]
+    InvalidReadOption(ReadOptionError),
     /// The writer stopped this read to free the WAL (spec section 8.10, "A stop round"). Its code is `server_busy`:
     /// the caller sends the read again.
     #[error("the server stopped this read; send it again")]
@@ -789,6 +806,7 @@ impl QueryError {
             QueryError::InvalidSearch(_) => "invalid_search",
             QueryError::SearchBudget { .. } => "too_many_rows",
             QueryError::PackageScope(_) => "package_scope",
+            QueryError::InvalidReadOption(_) => "invalid_request",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
@@ -1719,6 +1737,7 @@ pub(crate) fn read_row(conn: &Connection, name: &CollectionName, spec: &Collecti
         source_params: 0,
         order_by: format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"),
         masked: false,
+        columns: ReadColumns::all(spec),
     };
     let rows = select_rows(conn, name, &condition, None).map_err(write_storage)?;
     Ok(rows.into_iter().next())
@@ -5714,11 +5733,12 @@ pub(super) fn sql_limit(limit: usize) -> Scalar {
 
 /// The rows of the condition's source (the table of `name` or a derived table of it, aliased
 /// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
-/// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
-/// the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
+/// The statement of `select_rows` and its bound values: the columns of the condition (`ReadColumns::names`) and
+/// `_version`, the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
 fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
-    let Condition { definition: collection, source, sql, params, order_by, .. } = condition;
-    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let Condition { source, sql, params, order_by, columns, .. } = condition;
+    // Each name is a key of the validated schema (`ReadColumns`), so it is safe as a quoted identifier.
+    let columns: Vec<String> = columns.names().iter().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
     let mut params = params.clone();
     let limit = match limit {
         Some(limit) => {
@@ -5738,7 +5758,7 @@ pub(crate) fn select_rows(
 ) -> Result<Vec<Row>, QueryError> {
     let (text, params) = select_statement(condition, limit)?;
     let mut out = Vec::new();
-    each_row(conn, name, condition.definition, &text, &params, |row| {
+    each_row(conn, name, condition, &text, &params, |row| {
         out.push(row);
         Ok(())
     })?;
@@ -5756,18 +5776,19 @@ pub(crate) fn select_rows_within(
     max_bytes: std::num::NonZeroU64,
 ) -> Result<RowsWithin, QueryError> {
     let (text, params) = select_statement(condition, Some(limit))?;
-    let columns = condition.definition.fields.len() + 1;
+    // The selected fields, then `_version`: every column that the statement copies.
+    let columns = condition.columns.names().len() + 1;
     let id_column = condition
-        .definition
-        .fields
-        .keys()
-        .position(|field| field == "id")
+        .columns
+        .names()
+        .iter()
+        .position(|field| *field == "id")
         .ok_or_else(|| QueryError::Internal(format!("collection \"{name}\" has no id field")))?;
     let (mut rows, mut stop, mut sum) = (Vec::new(), None, 0_u64);
     each_row_measured(
         conn,
         name,
-        condition.definition,
+        condition,
         &text,
         &params,
         |raw| {
@@ -5817,17 +5838,17 @@ fn raw_row_id(raw: &rusqlite::Row<'_>, index: usize) -> Result<RowId, QueryError
     }
 }
 
-/// Runs a statement whose columns are the fields of `collection` (in field order), then `_version`, and
-/// gives each row to `each` in the statement's order. An error of `each` stops the read and is the result.
+/// Runs a statement whose columns are the columns of `condition` (`ReadColumns::names`, in that order), then
+/// `_version`, and gives each row to `each` in the statement's order. An error of `each` stops the read and is the result.
 fn each_row(
     conn: &Connection,
     name: &CollectionName,
-    collection: &Collection,
+    condition: &Condition<'_>,
     text: &str,
     params: &[Scalar],
     each: impl FnMut(Row) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    each_row_measured(conn, name, collection, text, params, |_| Ok(true), each)
+    each_row_measured(conn, name, condition, text, params, |_| Ok(true), each)
 }
 
 /// `each_row` with a measure step: `measure` reads the raw columns of each row before the row is copied. When it gives
@@ -5836,7 +5857,7 @@ fn each_row(
 fn each_row_measured(
     conn: &Connection,
     name: &CollectionName,
-    collection: &Collection,
+    condition: &Condition<'_>,
     text: &str,
     params: &[Scalar],
     mut measure: impl FnMut(&rusqlite::Row<'_>) -> Result<bool, QueryError>,
@@ -5849,12 +5870,13 @@ fn each_row_measured(
             break;
         }
         let mut row = Row::new();
-        for (index, (field, spec)) in collection.fields.iter().enumerate() {
+        let columns = condition.columns.columns();
+        for (index, (field, spec)) in columns.iter().enumerate() {
             let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
                 .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
-            row.insert(field.clone(), value);
+            row.insert((*field).to_string(), value);
         }
-        let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
+        let version: i64 = raw.get(columns.len()).map_err(storage)?;
         row.insert("_version".into(), Value::Int(version));
         each(row)?;
     }
@@ -5878,9 +5900,10 @@ fn ids_statement(condition: &Condition<'_>, ids: &[&RowId]) -> Result<(String, V
 /// numbered `cap + 1` only marks its parent capped. `field` is a relation field of the condition's
 /// collection, checked by the caller, so it is safe as a quoted identifier.
 fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId], cap: usize) -> Result<(String, Vec<Scalar>), QueryError> {
-    let Condition { definition, source, sql, params, .. } = condition;
-    let inner: Vec<String> = definition.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
-    let outer: Vec<String> = definition.fields.keys().map(|f| format!("\"{f}\"")).collect();
+    let Condition { source, sql, params, columns, .. } = condition;
+    // Each name is a key of the validated schema (`ReadColumns`), so it is safe as a quoted identifier.
+    let inner: Vec<String> = columns.names().iter().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let outer: Vec<String> = columns.names().iter().map(|f| format!("\"{f}\"")).collect();
     let marks = vec!["?"; parents.len()].join(", ");
     let mut params = params.clone();
     params.extend(parents.iter().map(|id| Scalar::Text(id.to_string())));
@@ -5916,7 +5939,7 @@ pub(crate) fn rows_by_ids(
     let mut rows = Vec::new();
     for chunk in ids.chunks(ID_CHUNK) {
         let (text, params) = ids_statement(condition, chunk)?;
-        each_row(conn, name, condition.definition, &text, &params, |row| {
+        each_row(conn, name, condition, &text, &params, |row| {
             let row = project_row(condition.definition, authority, row);
             keep(&row)?;
             rows.push(row);
@@ -5944,7 +5967,7 @@ fn read_children(
         let (text, params) = children_statement(condition, field, chunk, cap)?;
         // The rows come by parent, then id: count the rows of the current parent.
         let mut current: (Option<RowId>, usize) = (None, 0);
-        each_row(conn, name, condition.definition, &text, &params, |row| {
+        each_row(conn, name, condition, &text, &params, |row| {
             let parent = link_value(&row, field);
             if current.0 != parent {
                 current = (parent.clone(), 0);
@@ -6904,6 +6927,7 @@ pub(crate) fn condition_in<'a>(
         source_params,
         order_by: query_sql.order_by,
         masked: authority.user().is_some(),
+        columns: ReadColumns::all(definition),
     })
 }
 
@@ -10984,5 +11008,144 @@ mod tests {
             "{plan:?}"
         );
         assert!(!plan.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{plan:?}");
+    }
+
+    /// The collection `demo/objs` of the field-list tests (lane g123): fields body (with a read rule on `uid`), owner,
+    /// parent and uid.
+    const OBJS_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"objs":{
+        "fields":{
+            "owner":{"type":"text","required":true},
+            "parent":{"type":"text","required":true},
+            "uid":{"type":"text","required":true},
+            "body":{"type":"text","required":false,"read":{"uid":{"_eq":{"_user":"id"}}}}},
+        "indexes":[],
+        "rules":{"read":{"owner":{"_eq":{"_user":"id"}}}}}}}"#;
+    const OBJS_DDL: &str = r#"CREATE TABLE "demo_objs" ("id" TEXT PRIMARY KEY, "body" TEXT, "owner" TEXT NOT NULL, "parent" TEXT NOT NULL,
+            "uid" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#;
+
+    /// A database in `dir` with the collection `demo/objs` and its table.
+    fn objs_db(dir: &std::path::Path) -> Database {
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), OBJS_SCHEMA).unwrap();
+        let db = Database::open(dir, schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(OBJS_DDL)).unwrap().unwrap();
+        db
+    }
+
+    /// g123: the statement names only the listed columns, `id` and `_version`; a filter and an order on other fields stay
+    /// in WHERE and ORDER BY and are not selected.
+    #[test]
+    fn select_statement_names_only_the_listed_and_needed_columns() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let db = objs_db(dir.path());
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let schema = db.schema();
+        let definition = Database::definition(&schema, &name).unwrap();
+        let filter = crate::condition_from_str(&serde_json::json!({ "uid": { "_eq": "event-1" } }).to_string()).unwrap();
+        let terms = [asc_last("parent")];
+        let order = definition.checked_order(&terms, &Extent::All, &Authority::Full).unwrap();
+        let condition = condition_in(&schema, definition, &Authority::Full, &name, Some(&filter), order).unwrap();
+        let list = read_columns::field_list(&name, definition, &["owner".into()]).unwrap();
+        let condition = condition.with_columns(ReadColumns::of(definition, &list, &Authority::Full, &[]));
+        let (text, _) = select_statement(&condition, Some(10)).unwrap();
+        let select = text.split(" FROM ").next().unwrap();
+        assert_eq!(select, r#"SELECT r."id", r."owner", r."_version""#);
+        assert!(text.contains(r#"r."uid""#) && text.contains(r#"ORDER BY r."parent""#), "{text}");
+    }
+
+    /// g123 (ruling R1, owner answer O5): a field list refuses a name that is not a field and a name given twice;
+    /// `id` and `_version` are accepted and change nothing, and an empty list is accepted.
+    #[test]
+    fn a_field_list_refuses_an_unknown_name_and_a_duplicate() {
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), OBJS_SCHEMA).unwrap();
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let definition = &schema.collections[&name];
+        let list = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            read_columns::field_list(&name, definition, &names)
+        };
+        let unknown = list(&["nope"]).unwrap_err();
+        assert_eq!(
+            unknown,
+            QueryError::InvalidReadOption(ReadOptionError::UnknownField { collection: name.clone(), field: "nope".into() })
+        );
+        let twice = list(&["owner", "owner"]).unwrap_err();
+        assert_eq!(twice, QueryError::InvalidReadOption(ReadOptionError::DuplicateField { field: "owner".into() }));
+        let version_twice = list(&["_version", "_version"]).unwrap_err();
+        assert_eq!(version_twice, QueryError::InvalidReadOption(ReadOptionError::DuplicateField { field: "_version".into() }));
+        for refused in [unknown, twice, version_twice] {
+            assert_eq!(refused.code(), "invalid_request");
+        }
+        for accepted in [&["id"][..], &["_version"], &[], &["id", "_version", "owner"]] {
+            assert!(list(accepted).is_ok(), "{accepted:?}");
+        }
+        // `_version` changes nothing: the list of `_version` selects what the empty list selects.
+        let empty = ReadColumns::of(definition, &list(&[]).unwrap(), &Authority::Full, &[]);
+        let version = ReadColumns::of(definition, &list(&["_version"]).unwrap(), &Authority::Full, &[]);
+        assert_eq!(empty.names(), ["id"]);
+        assert_eq!(version.names(), empty.names());
+    }
+
+    /// g123 (ruling R7): `select_rows_within` measures only the columns that the statement selects. Two rows of 1000
+    /// bytes of body: with the list `["owner"]` each row is 26 (id) + 10 (owner) + 8 (`_version`) bytes and both fit;
+    /// with no list the first row alone passes the bound.
+    #[test]
+    fn select_rows_within_measures_only_the_selected_columns() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let db = objs_db(dir.path());
+        let ids = [crate::test_id("o1"), crate::test_id("o2")];
+        let written = ids.clone();
+        db.with_writer(move |conn| -> rusqlite::Result<()> {
+            for (index, id) in written.iter().enumerate() {
+                conn.execute(
+                    r#"INSERT INTO "demo_objs" ("id", "body", "owner", "parent", "uid") VALUES (?, ?, ?, 'p', ?)"#,
+                    rusqlite::params![id, "b".repeat(1000), format!("owner-000{index}"), format!("u{index}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let schema = db.schema();
+        let definition = Database::definition(&schema, &name).unwrap();
+        let condition = condition_in(&schema, definition, &Authority::Full, &name, None, CheckedOrder::ID).unwrap();
+        let list = read_columns::field_list(&name, definition, &["owner".into()]).unwrap();
+        let listed = condition.clone().with_columns(ReadColumns::of(definition, &list, &Authority::Full, &[]));
+        let max_bytes = std::num::NonZeroU64::new(2 * (26 + 10 + 8)).unwrap();
+        let read = |condition: &Condition<'_>| db.with_reader(|conn| select_rows_within(conn, &name, condition, 10, max_bytes)).unwrap();
+        let within = read(&listed);
+        assert_eq!(within.rows.len(), 2, "{:?}", within.rows);
+        assert_eq!(within.stop, None);
+        let full = read(&condition);
+        assert!(full.rows.is_empty(), "{:?}", full.rows);
+        assert_eq!(full.stop.map(|stop| stop.next), Some(RowId::from(ids[0].clone())));
+    }
+
+    /// g123 (rulings R4 and R6): for a user, the columns of a list also hold each field that the read rule of a listed
+    /// field reads, and the link fields; a row keeps only the listed fields, `id`, `_version` and `expand`. Full
+    /// authority selects no rule column, and a read with no list keeps every key.
+    #[test]
+    fn read_columns_select_the_rule_and_link_columns_and_strip_them() {
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), OBJS_SCHEMA).unwrap();
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let definition = &schema.collections[&name];
+        let list = read_columns::field_list(&name, definition, &["body".into()]).unwrap();
+        let for_user = ReadColumns::of(definition, &list, &as_member(), &["parent"]);
+        assert_eq!(for_user.names(), ["body", "id", "parent", "uid"]);
+        let full = ReadColumns::of(definition, &list, &Authority::Full, &[]);
+        assert_eq!(full.names(), ["body", "id"]);
+        let mut row: Row = ["body", "id", "owner", "parent", "uid", "_version", "expand"]
+            .into_iter()
+            .map(|key| (key.to_string(), Value::Text("v".into())))
+            .collect();
+        let mut whole = row.clone();
+        for_user.strip(&mut row);
+        let kept: BTreeSet<&str> = row.keys().map(String::as_str).collect();
+        assert_eq!(kept, BTreeSet::from(["body", "id", "_version", "expand"]));
+        let all = ReadColumns::all(definition);
+        assert_eq!(all.names(), ["body", "id", "owner", "parent", "uid"]);
+        let before = whole.clone();
+        all.strip(&mut whole);
+        assert_eq!(whole, before);
     }
 }
