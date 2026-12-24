@@ -17,6 +17,7 @@ use ferrobase_auth::{
     http::{ROUTES, StepUp},
     mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
     manage::ACTS_BY_ROUTE,
+    operator::OPERATOR_EVENTS,
     ops,
     secrets::WRAPPED,
     test_provider::{Browser, TEST_OAUTH_RETURN, TestEcKey, TestProvider, fragment, pkce},
@@ -756,17 +757,23 @@ async fn scripted_run() -> (TestAuth, Seen) {
 }
 
 /// Spec 23 and plan Task 36 `events_table_is_the_spec`: a scripted run of each flow writes each event of `EVENTS`, and
-/// no other; `EVENTS` equals the names of spec 23 and [`LATER_EVENTS`].
+/// no other; `EVENTS` equals the names of spec 23, [`LATER_EVENTS`] and the kinds of `OPERATOR_EVENTS`.
+///
+/// The run does not write the operator kinds. Their writer and its rules have their own tests
+/// (`tests/operator_grants.rs`). Plan G16 PR 3 adds the first writer of `operator.grant.used`.
 #[tokio::test]
 async fn events_table_is_the_spec() {
     let mut names = spec_events();
     assert!(names.len() > 40, "{names:?}");
     names.extend(LATER_EVENTS.iter().map(ToString::to_string));
+    let operator: BTreeSet<String> = OPERATOR_EVENTS.iter().map(|(kind, _)| (*kind).to_string()).collect();
+    names.extend(operator.iter().cloned());
     let code: BTreeSet<String> = EVENTS.iter().map(ToString::to_string).collect();
     assert_eq!(EVENTS.len(), code.len(), "no event two times");
-    assert_eq!(code, names, "EVENTS and spec 23");
+    assert_eq!(code, names, "EVENTS, spec 23 and the operator kinds");
     let (auth, _) = scripted_run().await;
     let written: BTreeSet<String> = auth.events().into_iter().map(|event| event.event).collect();
+    let code: BTreeSet<String> = code.difference(&operator).cloned().collect();
     let missing: Vec<&String> = code.difference(&written).collect();
     let extra: Vec<&String> = written.difference(&code).collect();
     assert!(missing.is_empty() && extra.is_empty(), "not written by the run: {missing:?}; not in EVENTS: {extra:?}");

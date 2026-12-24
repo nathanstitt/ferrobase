@@ -602,11 +602,6 @@ impl Auth {
                     Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
                     _ => Vec::new(),
                 };
-                // Each disable of auth comes through this write. So the step-up grants end here, at the time of the auth
-                // timer (plan G16 PR 2, ruling 9). The change worker ends them for a system write of the field.
-                if disable == Some(true) {
-                    crate::operator_grants::end_grants_in(tx, Some(target_id.as_str()), "disabled", now)?;
-                }
                 // A disable, or the loss of `superuser`, ends each impersonation session that the user started, in this
                 // transaction (spec 21, 29a); the change row of the trigger does the same for each other path.
                 if disable == Some(true) || superuser_removed {
@@ -2020,6 +2015,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[
         tx.execute("DELETE FROM app_passwords", [])?;
         let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
         let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
+        // This end does not go through `end_one_in`, so it ends the step-up grants itself (plan G16 PR 2, ruling 9).
+        crate::operator_grants::end_grants_in(tx, None, "secrets_reset", now)?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;

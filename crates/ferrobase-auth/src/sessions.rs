@@ -544,6 +544,8 @@ impl Auth {
         if changed == 0 {
             return Ok(false);
         }
+        // The step-up grants of the session end with it, at the same time (plan G16 PR 2, ruling 9).
+        crate::operator_grants::end_session_grants_in(tx, id, reason, now)?;
         let actor: Option<(Option<String>, Option<String>)> = tx
             .query_row("SELECT actor, actor_session FROM _sessions WHERE id = ?1 AND kind = 'impersonation'", [id], |row| {
                 Ok((row.get(0)?, row.get(1)?))

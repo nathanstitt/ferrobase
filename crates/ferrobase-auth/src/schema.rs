@@ -239,7 +239,7 @@ END"#,
         // the ruling after Task 27), and revokes each API token of the user (review 28, item 2), so a re-enable does not
         // bring them back. A trigger has no clock: `revoked_at` is `DISABLE_REVOKED` until the change worker writes the
         // time of its run. This trigger does not end the step-up grants of the user. A trigger has no clock, and the end
-        // of a grant needs a real time. The disable write of `ops.rs` ends them at the time of the auth timer.
+        // of a grant needs a real time. The end of each session ends its grants at the time of the auth timer.
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
 BEGIN

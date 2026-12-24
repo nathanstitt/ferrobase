@@ -5,9 +5,13 @@
 //! The text is `fb_grant_<id>_<secret>`. The id has 12 characters of `[a-z0-9]` and is public. The secret is 32
 //! random bytes in base64url (43 characters). Only the SHA-256 of the text is stored, as for API tokens.
 //!
-//! A live grant is not revoked, not ended and not expired. A grant of one use is not live after its use. The session
-//! that made the grant must also be live. So each path that ends the sessions of a user also ends their grants. The
-//! delete triggers delete the rows. The disable trigger ends them. A master key rotation ends each grant.
+//! A live grant is not revoked, not ended and not expired. A grant of one use is not live after its use. The rule for
+//! "ended" is `ended_at IS NOT NULL`. Each end of a session ends its grants, with the same time and reason
+//! (`end_session_grants_in`). So sign-out, a reset, a disable and the trim end them. A master key rotation and
+//! `reset-secrets` end each grant. The delete triggers delete the rows.
+//!
+//! The live test also joins `_sessions`: the session must be live. This join is only a second guard against a missed
+//! write of `ended_at`. The rule does not depend on it.
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::WriteError;
 use ferrobase_sync::auth::SessionKind;
@@ -40,7 +44,7 @@ const FUNCTION_BYTES: usize = 64;
 const MINUTE_MS: i64 = 60 * 1000;
 
 /// The terms of a live grant `g` at the time `?2`. Each statement that reads live grants uses this one text. Thus the
-/// list, the count of the limit and the revoke agree.
+/// list, the count of the limit and the revoke agree. The `EXISTS` clause is only a second guard (see the module doc).
 macro_rules! live_grant {
     () => {
         "g.revoked_at IS NULL AND g.ended_at IS NULL AND g.expires_at > ?2 AND (g.single_use = 0 OR g.used_at IS NULL) \
@@ -149,6 +153,19 @@ pub(crate) fn end_grants_in(tx: &Transaction<'_>, user: Option<&str>, reason: &s
         "UPDATE _operator_grants SET ended_at = ?1, ended_reason = ?2 WHERE ended_at IS NULL AND (?3 IS NULL OR user = ?3)",
         params![now, reason, user],
     )?)
+}
+
+/// Ends in `tx` each grant that the session `session` made and that has not ended. The end of a session calls it, so
+/// each path that ends a session ends its grants with the same time and reason.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) fn end_session_grants_in(tx: &Transaction<'_>, session: &str, reason: &str, now: i64) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE _operator_grants SET ended_at = ?1, ended_reason = ?2 WHERE session = ?3 AND ended_at IS NULL",
+        params![now, reason, session],
+    )
 }
 
 /// What the write of a new grant found.

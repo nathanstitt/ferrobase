@@ -279,35 +279,66 @@ async fn reset_token(auth: &TestAuth, to: &str) -> String {
     mail.text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
 }
 
-/// Ends the grants of `who` by the end path `path`. `grant` is the id of a live grant of `who`.
+/// Ends the grants of `who` by the end path `path`, and checks the end of the grant `grant` of `who`. Each end that
+/// keeps the row writes `ended_at` with the time of the clock and a reason. A session end gives the reason of the
+/// session.
 async fn end_by(auth: &TestAuth, path: &str, who: &Person, grant: &str) {
     let bearer = auth.http().with_bearer(&who.signed.access_token);
-    match path {
-        "sign_out" => assert_eq!(bearer.post("/api/auth/sign-out", &json!({})).await.status, 204),
-        "sign_out_all" => assert_eq!(bearer.post("/api/auth/sign-out-all", &json!({})).await.status, 204),
+    let now = auth.clock().now_ms();
+    let reason = match path {
+        "sign_out" => {
+            assert_eq!(bearer.post("/api/auth/sign-out", &json!({})).await.status, 204);
+            session_reason(auth, &who.signed.session)
+        }
+        "sign_out_all" => {
+            assert_eq!(bearer.post("/api/auth/sign-out-all", &json!({})).await.status, 204);
+            session_reason(auth, &who.signed.session)
+        }
         "reset" => {
             let requested = auth.http().post("/api/auth/password/reset/request", &json!({"email": who.user.email})).await;
             assert_eq!(requested.status, 202);
             let token = reset_token(auth, &who.user.email).await;
             let confirm = json!({"token": token, "password": "a reset long password of the user"});
             assert_eq!(auth.http().post("/api/auth/password/reset/confirm", &confirm).await.status, 204);
+            session_reason(auth, &who.signed.session)
+        }
+        "mfa_reset" => {
+            ferrobase_auth::ops::user_reset_mfa(auth.auth(), &CLI, &who.user.id).expect("the MFA reset");
+            "mfa_reset".to_string()
         }
         "disable" => {
+            // The change worker waits, so the end that this reads is the end of the disable write.
+            let (_reached, release) = auth.auth().hold_user_change_end();
             ferrobase_auth::ops::user_set_disabled(auth.auth(), &CLI, &who.user.id, true).expect("the disable");
-            // Before the change worker ends the sessions: the disable write ended the grant, at the time of the clock.
-            let now = auth.clock().now_ms();
-            assert_eq!(end_mark(auth, grant), (Some(now), Some("disabled".to_string())), "the end of the disable");
+            assert_eq!(end_mark(auth, grant), (Some(now), Some("disabled".to_string())), "the end of the disable write");
+            release.send(()).expect("the release of the worker");
+            "disabled".to_string()
         }
-        "delete" => ferrobase_auth::ops::user_delete(auth.auth(), &CLI, &who.user.id).expect("the delete"),
+        "delete" => {
+            ferrobase_auth::ops::user_delete(auth.auth(), &CLI, &who.user.id).expect("the delete");
+            auth.user_changes_settled().await;
+            assert_eq!(rows_of(auth, &who.user.id), 0, "the rows go with the user");
+            return;
+        }
         "rotate" => {
             let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
             assert!(rotated.get("result").is_some(), "{rotated}");
-            let now = auth.clock().now_ms();
-            assert_eq!(end_mark(auth, grant), (Some(now), Some("key_rotated".to_string())), "the end of the rotation");
+            "key_rotated".to_string()
         }
         other => panic!("no end path {other}"),
-    }
+    };
     auth.user_changes_settled().await;
+    assert_eq!(end_mark(auth, grant), (Some(now), Some(reason)), "{path}: the end of the grant");
+}
+
+/// The `ended_reason` of the ended session `id`.
+fn session_reason(auth: &TestAuth, id: &str) -> String {
+    let id = id.to_string();
+    let reason: Option<String> = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT ended_reason FROM _sessions WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the row of the session");
+    reason.unwrap_or_else(|| panic!("the session did not end"))
 }
 
 /// The `ended_at` and the `ended_reason` of the grant `id`.
@@ -324,15 +355,15 @@ fn end_mark(auth: &TestAuth, id: &str) -> (Option<i64>, Option<String>) {
 async fn each_end_path_ends_the_grants_of_the_user() {
     let auth = TestAuth::start(patch()).await;
     // The rotation ends each grant, so it is the last path.
-    for path in ["sign_out", "sign_out_all", "reset", "disable", "delete", "rotate"] {
+    for path in ["sign_out", "sign_out_all", "reset", "mfa_reset", "disable", "delete", "rotate"] {
         let (who, other) = (person(&auth, "owner").await, person(&auth, "owner").await);
         let mine = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
         let theirs = create(&auth, &other, json!({"group": "backups"})).expect("a grant");
         assert_eq!(live(&auth, &who.caller), BTreeSet::from([mine.id.clone()]), "{path}: the positive control");
         end_by(&auth, path, &who, &mine.id).await;
         assert_eq!(live(&auth, &who.caller), BTreeSet::new(), "{path}: the grant ended");
-        if path == "delete" {
-            assert_eq!(rows_of(&auth, &who.user.id), 0, "{path}: the rows go with the user");
+        if path != "rotate" {
+            assert_eq!(end_mark(&auth, &theirs.id), (None, None), "{path}: the grant of another user has no end");
         }
         let kept = if path == "rotate" { BTreeSet::new() } else { BTreeSet::from([theirs.id.clone()]) };
         assert_eq!(live(&auth, &other.caller), kept, "{path}: the grant of another user");
@@ -343,7 +374,7 @@ async fn each_end_path_ends_the_grants_of_the_user() {
 /// `disabled`. The CLI op is in `each_end_path_ends_the_grants_of_the_user`. This test has the admin route R43 and
 /// the disable of a package (`disable_with_reason`). It also has a system write of the field: the change worker ends
 /// those grants.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_disable_path_ends_the_grants_with_the_time() {
     let auth = TestAuth::start(patch()).await;
     let admin = auth.make_superuser().await;
@@ -353,20 +384,24 @@ async fn each_disable_path_ends_the_grants_with_the_time() {
         let mine = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
         let theirs = create(&auth, &other, json!({"group": "backups"})).expect("a grant");
         let now = auth.clock().now_ms();
+        // For the paths of `ops.rs`, the worker waits. For the system write, the worker is the path.
+        let (_reached, release) = auth.auth().hold_user_change_end();
         match path {
             "R43" => {
                 let bearer = auth.http().with_bearer(&admin_signed.access_token);
                 let url = format!("/api/auth/admin/users/{}", who.user.id);
                 let reply = bearer.send("PATCH", &url, Some("application/json"), br#"{"disabled": true}"#.to_vec()).await;
                 assert_eq!(reply.status, 200, "{reply:?}");
-                // The disable write ended the grant; the change worker has not run yet for this check to pass.
+                // The change worker waits, so the end that this reads is the end of the disable write.
                 assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("disabled".to_string())), "{path}");
+                release.send(()).expect("the release of the worker");
             }
             "package" => {
                 let package = Actor::Package { name: "mail".to_string() };
                 let changed = auth.auth().disable_with_reason(&package, &who.user.id, "bounces").await.expect("the disable");
                 assert!(changed);
                 assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("disabled".to_string())), "{path}");
+                release.send(()).expect("the release of the worker");
             }
             _ => {
                 // A system write of the field, as the server may make one: no Rust disable path runs.
@@ -374,6 +409,7 @@ async fn each_disable_path_ends_the_grants_with_the_time() {
                 let set = [("disabled".to_string(), ferrobase_data::Value::Bool(true))].into_iter().collect();
                 let op = ferrobase_data::Op::Update { collection: users, id: who.user.id.clone().into(), set };
                 auth.database().system_write(vec![op], |_| Ok(())).expect("the system write");
+                release.send(()).expect("the release of the worker");
             }
         }
         auth.user_changes_settled().await;
@@ -381,6 +417,86 @@ async fn each_disable_path_ends_the_grants_with_the_time() {
         assert_eq!(live(&auth, &who.caller), BTreeSet::new(), "{path}");
         assert_eq!(end_mark(&auth, &theirs.id), (None, None), "{path}: the grant of another user");
         assert_eq!(live(&auth, &other.caller), BTreeSet::from([theirs.id.clone()]), "{path}");
+    }
+}
+
+/// The trim ends a session at the idle limit. The grant of the session ends with it, at the time of the clock.
+#[tokio::test]
+async fn the_trim_end_of_a_session_ends_its_grants() {
+    let auth = TestAuth::start(patch()).await;
+    let (who, other) = (person(&auth, "owner").await, person(&auth, "owner").await);
+    let mine = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
+    let theirs = create(&auth, &other, json!({"group": "backups"})).expect("a grant");
+    auth.auth().flush_last_used().expect("a flush");
+    let now = auth.clock().now_ms();
+    let idle_ms = i64::from(auth.auth().settings().session_idle_days) * DAY_MS;
+    let id = who.signed.session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET last_used_at = ?1 WHERE id = ?2", rusqlite::params![now - idle_ms, id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the session at the idle limit");
+    auth.auth().trim().expect("the trim");
+    assert_eq!(end_mark(&auth, &mine.id), (Some(now), Some("idle".to_string())), "the end of the grant");
+    assert_eq!(end_mark(&auth, &theirs.id), (None, None), "the grant of another session");
+}
+
+/// A system write disables the user, and a second write enables the user before the change worker runs. The worker
+/// ends only the older sessions, and their grants with them. A grant of a newer session stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_end_of_older_sessions_ends_their_grants() {
+    let auth = TestAuth::start(patch()).await;
+    let who = person(&auth, "owner").await;
+    let old = create(&auth, &who, json!({"group": "backups"})).expect("a grant");
+    let (reached, release) = auth.auth().hold_user_change_end();
+    let set_disabled = |disabled: bool| {
+        let users = ferrobase_data::CollectionName::parse("users").expect("users");
+        let set = [("disabled".to_string(), ferrobase_data::Value::Bool(disabled))].into_iter().collect();
+        let op = ferrobase_data::Op::Update { collection: users, id: who.user.id.clone().into(), set };
+        auth.database().system_write(vec![op], |_| Ok(())).expect("the system write");
+    };
+    set_disabled(true);
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its step");
+    set_disabled(false);
+    let newer = signed_person(&auth, who.user.clone()).await;
+    let new = create(&auth, &newer, json!({"group": "backups"})).expect("a grant of the newer session");
+    let now = auth.clock().now_ms();
+    release.send(()).expect("the release of the worker");
+    auth.user_changes_settled().await;
+    assert_eq!(end_mark(&auth, &old.id), (Some(now), Some("disabled".to_string())), "the grant of the older session");
+    assert_eq!(end_mark(&auth, &new.id), (None, None), "the grant of the newer session");
+    assert_eq!(live(&auth, &newer.caller), BTreeSet::from([new.id.clone()]));
+}
+
+/// `reset-secrets` ends each session without `ended_in`. It ends each grant too, at the time of its clock.
+#[tokio::test]
+async fn the_secrets_reset_ends_each_grant() {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    let auth = TestAuth::start(patch()).await;
+    let (one, two) = (person(&auth, "owner").await, person(&auth, "owner").await);
+    let grants = [
+        create(&auth, &one, json!({"group": "backups"})).expect("a grant").id,
+        create(&auth, &two, json!({"group": "backups"})).expect("a grant").id,
+    ];
+    let stopped = auth.stop().await;
+    // The key is lost: the file holds another key.
+    let key = stopped.data_dir().join("secret.key");
+    std::fs::remove_file(&key).expect("the old key file");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key).expect("the key file");
+    file.write_all(&[3_u8; 32]).expect("the key");
+    let (db, clock) = stopped.open_database();
+    let now = clock.now_ms();
+    ferrobase_auth::ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
+    for id in grants {
+        let mark: (Option<i64>, Option<String>) = db
+            .auth_read(move |conn| {
+                conn.query_row("SELECT ended_at, ended_reason FROM _operator_grants WHERE id = ?1", [id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
+            .expect("the row of the grant");
+        assert_eq!(mark, (Some(now), Some("secrets_reset".to_string())));
     }
 }
 
