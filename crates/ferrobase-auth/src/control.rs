@@ -428,7 +428,7 @@ fn invalid(message: impl Into<String>) -> AuthError {
 /// The arguments of an op as `T`; a missing field, a wrong type or an unknown field is `invalid_request`.
 fn args<T: serde::de::DeserializeOwned>(op: &str, args: Value) -> AuthResult<T> {
     let args = if args.is_null() { json!({}) } else { args };
-    serde_json::from_value(args).map_err(|error| {
+    ferrobase_json::from_value(args).map_err(|error| {
         // The text of serde names a field or a type, never a value.
         invalid(format!("the arguments of {op}: {}", error.to_string().split(" at line").next().unwrap_or_default()))
     })
@@ -1127,7 +1127,8 @@ async fn read_request(auth: &Auth, stream: &mut UnixStream) -> AuthResult<Contro
     if !value.is_object() {
         return Err(invalid("the request must be a JSON object"));
     }
-    serde_json::from_value(value).map_err(|_| invalid("the request has v (a number), op (a text) and args (an object), and no other field"))
+    ferrobase_json::from_value(value)
+        .map_err(|_| invalid("the request has v (a number), op (a text) and args (an object), and no other field"))
 }
 
 /// The bytes of one line, without its line feed: at most [`MAX_LINE`] bytes, and nothing after the line feed.

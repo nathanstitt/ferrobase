@@ -2087,6 +2087,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-config",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-spawn",

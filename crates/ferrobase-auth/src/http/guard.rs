@@ -447,4 +447,21 @@ mod tests {
         }
         assert!(content_type_is_json(&HeaderMap::new()).is_err());
     }
+
+    /// The options of a delete body (R44) read through [`JsonBody`], or the code of its refusal.
+    async fn delete_options(body: &str) -> Result<serde_json::Value, &'static str> {
+        let request = Request::new(Body::from(body.to_owned()));
+        let read = JsonBody::<super::super::admin_routes::DeleteBody>::from_request(request, &()).await;
+        read.and_then(|JsonBody(body)| body.options()).map(serde_json::Value::Object).map_err(|error| error.code)
+    }
+
+    /// A body whose `options` (a JSON value) is the `RawValue` token object is `invalid_request`: the read must not put
+    /// the JSON of its string in its place. A key that only looks like the token is kept as it is.
+    #[tokio::test]
+    async fn a_json_body_with_the_raw_value_token_key_is_invalid_request() {
+        let token = delete_options(r#"{"options":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#).await;
+        assert_eq!(token, Err("invalid_request"), "the token key");
+        let similar = delete_options(r#"{"options":{"$serde_json::private::RawValue ":"{\"a\":1}"}}"#).await;
+        assert_eq!(similar, Ok(serde_json::json!({"$serde_json::private::RawValue ": "{\"a\":1}"})), "a similar key");
+    }
 }
