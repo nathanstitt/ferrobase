@@ -31,7 +31,10 @@ use ferrobase_yjs::{Awareness, DocError, YDoc};
 use tokio::sync::watch;
 
 use super::{OpenRefusal, RoomConn, batch::Work};
-use crate::yjs_wire::{FrameKind, YjsFrame, encode_frame, ulid_bytes};
+use crate::{
+    limits::MAX_FRAME_BYTES,
+    yjs_wire::{FrameKind, HEADER_BYTES, YjsFrame, decode_frame, encode_frame, ulid_bytes},
+};
 
 /// The state of a room (spec 11.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,10 +115,18 @@ struct Hold {
     /// The rechecks of joins of the room that have not ended. They count apart from the commit epochs: the shared epoch
     /// moves only with commits, so a join in one room never makes a join in another room recheck it.
     joins: usize,
+    /// The joins (the connection and the number of its join) whose awareness snapshot is due. The snapshot is built
+    /// when the frames go, so it is current and does not count against the bound of the held frames.
+    snapshots: Vec<(RoomConn, u64)>,
     /// The frames that wait, in order: the connection, the number of its join, the frame.
     frames: Vec<(RoomConn, u64, Vec<u8>)>,
     /// The count of the frames that wait for each connection, bounded by its queue.
     counts: HashMap<u64, usize>,
+}
+
+/// True for an `awareness` frame.
+fn is_awareness(frame: &[u8]) -> bool {
+    decode_frame(frame).is_ok_and(|decoded| decoded.kind == FrameKind::Awareness)
 }
 
 impl Hold {
@@ -204,34 +215,55 @@ impl Room {
     /// The recheck of the access epoch `epoch` has ended. When no later recheck is due, the held frames go, in order, to
     /// each connection that is still in the room with the same join; a connection that the recheck closed gets none.
     pub(crate) fn release(&self, epoch: u64) {
+        // The awareness lock first (the lock order): a due snapshot is built under it, and no relay passes it.
+        let awareness = self.awareness();
         let mut hold = self.hold();
         hold.checked = hold.checked.max(epoch);
-        self.send_held(hold);
+        self.send_held(&awareness, hold);
     }
 
     /// The recheck of a join ([`Room::mark_join`]) has ended; the held frames go as for [`Room::release`].
     pub(crate) fn release_join(&self) {
+        let awareness = self.awareness();
         let mut hold = self.hold();
         hold.joins = hold.joins.saturating_sub(1);
-        self.send_held(hold);
+        self.send_held(&awareness, hold);
     }
 
     /// When no recheck is due, sends the held frames, in order, to each connection that is still in the room with the
-    /// same join.
-    fn send_held(&self, mut hold: MutexGuard<'_, Hold>) {
+    /// same join. A join whose snapshot is due gets the current snapshot first, and not its held awareness frames: the
+    /// snapshot has their entries.
+    fn send_held(&self, awareness: &Awareness, mut hold: MutexGuard<'_, Hold>) {
         if hold.due() {
             return;
         }
         hold.counts.clear();
         let frames = std::mem::take(&mut hold.frames);
-        if frames.is_empty() {
+        let snapshots = std::mem::take(&mut hold.snapshots);
+        if frames.is_empty() && snapshots.is_empty() {
             return;
         }
         let joins: HashMap<u64, u64> = self.lock().conns.values().map(|member| (member.conn.id, member.joined)).collect();
-        for (conn, joined, frame) in frames {
-            if joins.get(&conn.id) == Some(&joined) {
-                conn.send(frame);
+        let current = |conn: &RoomConn, joined: u64| joins.get(&conn.id) == Some(&joined);
+        let snapshots: Vec<(RoomConn, u64)> = snapshots.into_iter().filter(|(conn, joined)| current(conn, *joined)).collect();
+        if !snapshots.is_empty() {
+            let parts: Vec<Vec<u8>> = awareness
+                .snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES)
+                .into_iter()
+                .filter_map(|part| self.awareness_frame(part))
+                .collect();
+            for (conn, _) in &snapshots {
+                for frame in &parts {
+                    conn.send(frame.clone());
+                }
             }
+        }
+        let has_snapshot = |conn: &RoomConn| snapshots.iter().any(|(held, _)| held.id == conn.id);
+        for (conn, joined, frame) in frames {
+            if !current(&conn, joined) || (has_snapshot(&conn) && is_awareness(&frame)) {
+                continue;
+            }
+            conn.send(frame);
         }
         drop(hold);
     }
@@ -248,13 +280,10 @@ impl Room {
         Some(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(update) }))
     }
 
-    /// Sends the awareness snapshot `parts` of a join to its connection `conn` of the join `joined` as room frames, so
-    /// that they wait in the hold while a recheck of the join is due (ruling 50), and go only to a connection that the
-    /// recheck keeps. The caller holds the awareness lock: a relay after the join comes after the snapshot.
-    pub(crate) fn deliver_snapshot(&self, conn: &RoomConn, joined: u64, parts: Vec<Vec<u8>>) {
-        for frame in parts.into_iter().filter_map(|part| self.awareness_frame(part)) {
-            self.deliver(conn, joined, frame);
-        }
+    /// The awareness snapshot of the join `joined` of `conn` is due when the held frames go (ruling 50): it goes only to
+    /// a connection that the recheck keeps, built then. The caller holds the awareness lock and has marked the room.
+    pub(crate) fn snapshot_due(&self, conn: &RoomConn, joined: u64) {
+        self.hold().snapshots.push((conn.clone(), joined));
     }
 
     /// The connections of the room other than `conn_id`, with the numbers of their joins.

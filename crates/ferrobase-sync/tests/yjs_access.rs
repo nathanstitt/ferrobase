@@ -1211,6 +1211,49 @@ async fn a_joiner_that_keeps_the_read_right_gets_the_snapshot_after_its_recheck(
     assert_eq!(kinds, [(FrameKind::Awareness, bits(&document))], "{frames:?}");
 }
 
+/// Round 5: the room holds only a mark for the snapshot of a join whose recheck is due, not its frames. The snapshot
+/// is built when the recheck ends, so it is current and does not count against the queue bound (`commit_buffer`, 1
+/// here): a joiner that keeps the read right is not closed with `fell_behind` by its snapshot and a relay during the
+/// hold, and gets one snapshot with the newest state (the held relay is in it).
+#[tokio::test]
+async fn the_snapshot_of_a_join_is_built_after_its_recheck() {
+    let (server, clock) = server_with(|limits| limits.commit_buffer = 1).await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut joiner = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut keeper, &document).await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    assert_eq!(next_yjs(&mut keeper).await.kind, FrameKind::Awareness, "the room has an awareness state");
+    let insert = rooms.hold_next_join_insert();
+    joiner.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    insert.reached().await;
+    other(&server, "o1").await;
+    let gate = rooms.hold_next_recheck();
+    insert.release();
+    let reply = next_yjs(&mut joiner).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    gate.reached().await;
+    // A new second of alice's awareness, so that the room relays her next frame at once.
+    clock.advance(Duration::from_secs(1));
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 2, r#"{"a":1}"#))).await;
+    // alice's task handles her frames in order: the answer of this frame comes after the relay of the awareness.
+    alice.send_yjs(&frame(FrameKind::Update, &document_of("none"), 1, vec![0])).await;
+    assert_eq!(next_json(&mut alice).await["code"], "invalid_message", "the relay ran");
+    gate.release();
+    // This commit affects d1, so once it is checked, the recheck of the join has ended. No role changes.
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut joiner).await;
+    let kinds: Vec<_> = frames.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, [FrameKind::Awareness], "one snapshot and no fell_behind: {frames:?}");
+    assert_eq!(frames[0].payload.to_vec(), awareness(11, 2, r#"{"a":1}"#), "the snapshot is current");
+}
+
 /// Inserts the row `name` of `other`, which no rule of a document reads, and waits for its recheck.
 async fn other(server: &TestServer, name: &str) -> u64 {
     write(server, json!([{"op": "insert", "collection": "notes/other", "row": {"id": test_id(name), "name": name}}])).await
