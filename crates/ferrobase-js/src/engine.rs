@@ -1727,7 +1727,7 @@ impl Engine {
 /// clock of the ends), at an edge of a turn: the deadline of the chain when it is past, else the CPU budget when its
 /// `rest` is used up. A call past the two ends names the deadline (`call`), as the interrupt handler does, so a zero
 /// limit has one reason (fix round 1 of Task 4 of g88).
-fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
+pub(crate) fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
     if deadline <= now {
         return Some(TimeoutOf::Call);
     }

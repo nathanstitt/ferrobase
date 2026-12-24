@@ -360,11 +360,8 @@ impl Lease {
     ) -> Drove {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
-        if cpu.is_some_and(|cpu| cpu.is_zero()) {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Cpu), None);
-        }
-        if now >= deadline {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Wall), None);
+        if let Some(kind) = past_at_start(cpu, deadline, now) {
+            return Drove::refused(HookError::Timeout(kind), None);
         }
         // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
         // global (the shared natives) has no package of its own, and is served for this one.
@@ -452,6 +449,15 @@ impl Drove {
     fn refused(error: HookError, outcome: Option<Outcome>) -> Drove {
         Drove { ended: Err(error), outcome, used: None }
     }
+}
+
+/// The end of a call that is past at its start, at `now`: a past wall end `deadline`, else a zero CPU budget `cpu`. A
+/// call past the two ends names the wall end, as at a turn edge (`engine::past_end`), so the two places give one reason.
+fn past_at_start(cpu: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutKind> {
+    if now >= deadline {
+        return Some(TimeoutKind::Wall);
+    }
+    cpu.is_some_and(|cpu| cpu.is_zero()).then_some(TimeoutKind::Cpu)
 }
 
 impl Lease {
@@ -748,4 +754,45 @@ fn seat_user(user: &SeatUser) -> Value {
         "username": user.username,
         "name": user.name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::TimeoutKind;
+
+    use super::past_at_start;
+    use crate::call::TimeoutOf;
+    use crate::engine::past_end;
+
+    /// The reason of an end at the start of a call on a write runtime is the reason at a turn edge (`past_end`): a call
+    /// past its CPU budget and its wall end names the wall end (the call limit), a call past one end names that end.
+    /// Mutation: the CPU check first → a call past both ends names the CPU limit at its start and the call limit at a
+    /// turn edge.
+    #[test]
+    fn a_call_past_both_ends_at_its_start_names_the_wall_end_as_at_a_turn_edge() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let later = now + hour;
+        let wall_of = |of: Option<TimeoutOf>| {
+            of.map(|of| match of {
+                TimeoutOf::Call => TimeoutKind::Wall,
+                TimeoutOf::Cpu => TimeoutKind::Cpu,
+                other => panic!("no end at a turn edge is {other:?}"),
+            })
+        };
+        let cases = [
+            (Some(Duration::ZERO), now, Some(TimeoutKind::Wall)),
+            (Some(Duration::ZERO), later, Some(TimeoutKind::Cpu)),
+            (Some(hour), now, Some(TimeoutKind::Wall)),
+            (None, now, Some(TimeoutKind::Wall)),
+            (Some(hour), later, None),
+            (None, later, None),
+        ];
+        for (cpu, deadline, want) in cases {
+            assert_eq!(past_at_start(cpu, deadline, now), want, "{cpu:?} {deadline:?}");
+            assert_eq!(wall_of(past_end(cpu, deadline, now)), want, "the turn edge: {cpu:?} {deadline:?}");
+        }
+    }
 }
