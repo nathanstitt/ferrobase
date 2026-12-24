@@ -1111,6 +1111,11 @@ impl Engine {
 
     async fn start_shared(&mut self, begun: Begun) -> Flow {
         let id = begun.id;
+        // A call whose deadline passed while it waited ends as a cut of a waiting call: no `Started`, no load, no JS.
+        if begun.deadline <= self.start.timer.now() {
+            self.control.end(id, CallEnd::Timeout(TimeoutOf::Call));
+            return Flow::Go;
+        }
         self.control.send(id, CallEvent::Started);
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
         // Only an idle runtime of the memory of the call serves it.
@@ -1171,8 +1176,8 @@ impl Engine {
         unit.state.budget.set(budget);
         // `running()` names the call from the start of its limits, with the earlier of the wall backstop of the load and
         // the deadline of the call.
-        let control = &self.control;
-        let armed = |meter: &LoadMeter| control.set_running(Some((id, meter.backstop_end().map_or(deadline, |load| load.min(deadline)))));
+        let (control, timer) = (&self.control, self.start.timer.as_ref());
+        let armed = |meter: &LoadMeter| control.set_running(Some((id, running_end(deadline, meter.backstop_end(), timer.now()))));
         let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
@@ -1359,6 +1364,11 @@ impl Engine {
         if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
             return self.finish(id, CallEnd::Timeout(of)).await;
         }
+        // A shared call whose deadline passed before its turn (an answer that waited in the mailbox) runs no JS. The
+        // interrupt handler would let a short turn run to its end: QuickJS polls it only now and then.
+        if !counted && deadline <= timer.now() {
+            return self.finish(id, CallEnd::Timeout(TimeoutOf::Call)).await;
+        }
         let Some(unit) = self.unit_of(id) else {
             return Flow::Go;
         };
@@ -1369,7 +1379,7 @@ impl Engine {
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
         *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
-        self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
+        self.control.set_running(Some((id, running_end(deadline, turn_end, timer.now()))));
         let ran = unit.run(action).await;
         let stopped = unit.fired();
         if let Some(call) = self.calls.get_mut(&id) {
@@ -1691,6 +1701,14 @@ fn past_end_of_turn(rest: Option<Duration>, deadline: Instant, now: Instant, end
     past_end(rest, deadline, now)
 }
 
+/// The end of the running turn or load that the watchdog reads (`Control::set_running`): the earlier of the end of the
+/// turn (or the wall backstop of the load) and the deadline of the call.
+/// It is never before `now`, the start of the turn: a deadline that was already past at the start is not a turn that
+/// is stuck, so the watchdog gives it its full grace.
+fn running_end(deadline: Instant, turn_end: Option<Instant>, now: Instant) -> Instant {
+    turn_end.map_or(deadline, |end| end.min(deadline)).max(now)
+}
+
 /// The name of a kind for the log.
 fn kind_name(kind: RuntimeKind) -> &'static str {
     match kind {
@@ -1768,8 +1786,19 @@ mod table_key_tests {
 mod turn_end_tests {
     use std::time::{Duration, Instant};
 
-    use super::past_end_of_turn;
+    use super::{past_end_of_turn, running_end};
     use crate::TimeoutOf;
+
+    /// G105 (a): the watchdog abandons a thread at the end of its turn plus the grace. A deadline that was past before
+    /// the turn started is not a turn that is stuck: the end that the watchdog reads is never before the start.
+    #[test]
+    fn the_end_that_the_watchdog_reads_is_never_before_the_start_of_the_turn() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(5);
+        assert_eq!(running_end(past, None, now), now);
+        assert_eq!(running_end(past, Some(now + Duration::from_secs(1)), now), now);
+        assert_eq!(running_end(now + Duration::from_secs(9), Some(now + Duration::from_secs(1)), now), now + Duration::from_secs(1));
+    }
 
     /// Final review item 4: a turn that ended its call by itself (a step that failed with an error that JS cannot catch,
     /// or an interrupt) keeps that end past the deadline; only a turn that did not end its call ends at the deadline.

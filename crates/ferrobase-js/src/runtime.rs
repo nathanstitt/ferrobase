@@ -1066,6 +1066,13 @@ impl RuntimeThread {
         self.control.clone()
     }
 
+    /// The loads of the bundle on the thread so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn loads_for_tests(&self) -> u64 {
+        self.control.loads.load(Ordering::SeqCst)
+    }
+
     /// How many times the thread made its runtime again (a write thread only; a shared thread gives 0).
     #[must_use]
     pub fn recreations(&self) -> u64 {

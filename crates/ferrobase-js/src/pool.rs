@@ -1463,6 +1463,15 @@ impl Pool {
         control.loads.load(Ordering::SeqCst)
     }
 
+    /// The loads of the bundle on the thread of the shared slot `slot` so far; `None` while the slot has no thread (a
+    /// test that asserts on it then fails on its assertion, also after an abandon).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_loads_for_tests(&self, slot: usize) -> Option<u64> {
+        let thread = self.shared.threads.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        thread.and_then(|thread| thread.runtime().as_ref().map(RuntimeThread::loads_for_tests))
+    }
+
     /// The write slots that no session holds and whose runtime is not settled: a call still runs on it, or its new
     /// load runs. Such a slot takes no new session.
     #[cfg(feature = "test-support")]

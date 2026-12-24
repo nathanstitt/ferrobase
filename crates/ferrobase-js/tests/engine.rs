@@ -209,6 +209,49 @@ fn a_deadline_that_passes_while_another_call_runs_does_not_stop_that_call() {
     assert_eq!(driver.ended(1), timeout(TimeoutOf::Call));
 }
 
+/// G105 (a): a shared call whose deadline passed before its begin reached the thread ends `timeout` with no `Started`
+/// and loads no runtime: no JS of it runs, and the watchdog never sees a turn of it.
+#[test]
+fn a_shared_call_whose_deadline_is_past_ends_timeout_with_no_start_and_no_load() {
+    let timer = TestTimer::held();
+    let thread = start(&code("jobs.define('a', () => { __test.mark('ran'); return 'a' })\n"), shared(), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    timer.advance(Duration::from_secs(2));
+    let loads = thread.loads_for_tests();
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    let first = driver.next(1);
+    assert_eq!(
+        (first, thread.loads_for_tests()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), loads),
+        "the first event of the call is its end, and no load ran; seen: {:?}",
+        driver.seen()
+    );
+}
+
+/// G105 (a): an answer that reaches a shared call after its deadline ends the call `timeout` with no turn: the JS after
+/// the `await` does not run, so its second request never comes.
+#[test]
+fn a_turn_whose_deadline_is_past_ends_with_no_js() {
+    let body = code("jobs.define('a', async () => { await __test.wait('a'); await __test.wait('late'); return 'a' })\n");
+    let timer = TestTimer::held();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    driver.started(1);
+    let (request, text) = driver.request(1);
+    assert_eq!(text, "wait:a");
+    timer.advance(Duration::from_secs(2));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(
+        driver.next(1),
+        Some(CallEvent::Ended(timeout(TimeoutOf::Call))),
+        "the call ends with no turn after its deadline; seen: {:?}",
+        driver.seen()
+    );
+}
+
 /// The memory limit of a call runtime ends only its call. A call that does not catch the error ends `OutOfMemory`,
 /// for the two forms of the thrown value. A call that catches it can end with its own result, when QuickJS threw the
 /// catchable `null` form (facts file, section 13.5; the owner, 2026-12-09): the test does not assert that result; it
