@@ -753,6 +753,7 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("test support only (feature `test-support`): prepares a statement under the read layer and runs nothing"),
     ),
     ("database::Database::wait_readers_free_for_tests", Bound::NoRows),
+    ("database::Database::idle_readers_when_free_for_tests", Bound::NoRows),
     ("database::Database::leave_read_only", Bound::NoRows),
     ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (

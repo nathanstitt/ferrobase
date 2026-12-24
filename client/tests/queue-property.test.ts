@@ -49,6 +49,11 @@ import { startServer, type TestServer } from './server.ts'
 const SEEDS = Array.from({ length: 40 }, (_, index) => 7000 + index)
 const STEPS = 30
 const POOL = 6
+// The back-off of a client of the run. The product's waits (250 ms, then 500 ms, 1 s, 2 s, ...) are real time against a
+// real server: each cut cost 250 ms, and a server restart (0.6 to 1 s under load) cost failed attempts and a wait of up
+// to 2 s after the server was up again. Over the file that was more than 70 s of a run of 170 s under load. The order of
+// the frames and the cases of a run do not depend on the length of a wait.
+const RUN_RECONNECT_DELAYS_MS = [20, 40, 80]
 const FAILURE_DIR = join(import.meta.dirname, '../.vitest')
 
 /** A small linear congruential generator: one seed gives one list of numbers in [0, 1). */
@@ -422,6 +427,28 @@ function logOf(seed: number, options: RunOptions): { file: string; replay: strin
     return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
 }
 
+/** The letters at the start of the ids of a run: one for each option, so that two runs of one seed share no row. */
+function runLetters(options: RunOptions): string {
+    return Object.values(OPTION_LETTERS)
+        .map((letter) => letter(options))
+        .join('')
+}
+
+// One letter for each option, at its own place, with a letter of its own for each value: two runs with other options have
+// other ids. `satisfies` makes a new option of `RunOptions` fail to compile until it has its letter.
+const OPTION_LETTERS = {
+    newKeys: (options: RunOptions) => (options.newKeys === true ? 'k' : 'n'),
+    design: (options: RunOptions) => ((options.design ?? 'queue') === 'wait' ? 'w' : 'q'),
+    heldMark: (options: RunOptions) => (options.heldMark === true ? 'h' : 's'),
+} satisfies Record<keyof Required<RunOptions>, (options: RunOptions) => string>
+
+/** The ids of the runs of every combination of the options are apart: no two combinations give the same letters. */
+function allRunLetters(): string[] {
+    const combinations: RunOptions[] = []
+    for (const newKeys of [false, true]) for (const design of ['queue', 'wait'] as const) for (const heldMark of [false, true]) combinations.push({ newKeys, design, heldMark })
+    return combinations.map(runLetters)
+}
+
 describe('the property of the offline queue against the real server', () => {
     let server: TestServer
     const connections: Connection[] = []
@@ -450,13 +477,13 @@ describe('the property of the offline queue against the real server', () => {
     })
 
     // The runs of each id prefix so far. The server of the file keeps the rows of each run, and the models start with no
-    // row, so no two runs share an id: a run with a planted defect has a letter of its own (it would read the rows of the
-    // seed's own run), and a second run of a prefix gets its count. The first run of a prefix has the same ids in each
-    // run of the file, so a replay (`-t`) has the ids of the log.
+    // row, so no two runs share an id: each combination of the options has letters of its own (a run with a planted defect
+    // would read the rows of the seed's own run), and a second run of a prefix gets its count. The first run of a prefix
+    // has the same ids in each run of the file, so a replay (`-t`) has the ids of the log.
     const prefixes = new Map<string, number>()
 
     function idPrefix(seed: number, options: RunOptions): string {
-        const letter = options.newKeys === true ? 'n' : options.design === 'wait' ? 'w' : options.heldMark === true ? 'h' : 'q'
+        const letter = runLetters(options)
         const count = (prefixes.get(`${letter}${seed}`) ?? 0) + 1
         prefixes.set(`${letter}${seed}`, count)
         return count === 1 ? `${letter}${seed}` : `${letter}${count}-${seed}`
@@ -491,7 +518,7 @@ describe('the property of the offline queue against the real server', () => {
             const watch = watchAbove(failing)
             const gateOptions = { pass: () => client.passing, holdWrites: false }
             const gate = new FrameGate(gateOptions)
-            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, reconnectDelaysMs: RUN_RECONNECT_DELAYS_MS, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
             let view: Changing
@@ -951,6 +978,17 @@ describe('the property of the offline queue against the real server', () => {
             totals.diedAtMark += counts.diedAtMark
         })
     }
+
+    it('each combination of the options gives other id letters, and the ids of a run fit a test id', () => {
+        const letters = allRunLetters()
+        expect(letters).toHaveLength(8)
+        expect(new Set(letters).size).toBe(letters.length)
+        for (const each of letters) {
+            expect(() => testId(`${each}7100b5`)).not.toThrow()
+            // The prefix of a second run of a seed (`idPrefix`).
+            expect(() => testId(`${each}2-7100b5`)).not.toThrow()
+        }
+    })
 
     // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
     // and has a file of its own (else it writes over the log of the seed's own run).

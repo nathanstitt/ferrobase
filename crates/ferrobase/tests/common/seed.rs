@@ -8,7 +8,7 @@ use std::{
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
 
-use super::{copy_dir, exit_output, ferrobase_test};
+use super::{copy_dir, ferrobase_test, guarded_output};
 
 pub const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seed");
 
@@ -21,16 +21,17 @@ pub fn fixture_app() -> tempfile::TempDir {
     app
 }
 
-/// `ferrobase-test seed-run --app <app> --dir <dir> --env <env> <more>`, with `info` lines on stderr.
+/// `ferrobase-test seed-run --app <app> --dir <dir> --env <env> <more>`, with `info` lines on stderr. The limits are the
+/// real ones: the hook limits count CPU time, so the load of the machine does not end a hook of a seed.
 pub fn seed_command(app: &Path, dir: &Path, env: &str, more: &[&str]) -> Command {
     let mut command = ferrobase_test(&["seed-run", "--app", app.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--env", env]);
     command.args(more).env("RUST_LOG", "info");
     command
 }
 
-/// Runs a seed command to its end.
+/// Runs a seed command to its end. A command that does not end is killed at `HANG_GUARD` and fails the test.
 pub fn run(command: &mut Command) -> Output {
-    exit_output(command)
+    guarded_output(command)
 }
 
 /// The report that a run printed: the JSON of the last line of stdout. Fails with the stderr of a run that failed.

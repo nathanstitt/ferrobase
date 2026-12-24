@@ -297,8 +297,10 @@ impl Auth {
                 Ok(issued)
             })
             .map_err(|error| refusal.or(error, storage))?;
-        if let Some(to) = to {
-            self.send_invite(&to, Some(&view.name), &issued);
+        match to {
+            Some(to) => self.send_invite(&to, Some(&view.name), &issued),
+            None if send.send_mail => self.drop_mail(None, MailKind::Invite, crate::mail::DropReason::UnknownTarget),
+            None => {}
         }
         Ok(issued)
     }
@@ -438,18 +440,29 @@ impl Auth {
     }
 
     /// Class M of a mail route (spec 14.2): each request counts by the client address `ip` and by the target address
-    /// `to` (its keyed hash); past a limit, 429.
+    /// `to` (its keyed hash); past a limit, 429. A refused request is noted to the mailer as a dropped mail of `kind`
+    /// ([`crate::mail::Mailer::dropped`]; only the mail service of `ferrobase test-server` keeps it, plan test-e2e Task 5c).
     ///
     /// # Errors
     ///
     /// `rate_limited`.
-    pub(crate) fn mail_limit(&self, ip: std::net::IpAddr, to: Option<&str>) -> AuthResult<()> {
-        self.throttle.check(LimitClass::M, &ThrottleKey::Address(crate::http::address::limit_key(ip)))?;
-        if let Some(to) = to {
+    pub(crate) fn mail_limit(&self, ip: std::net::IpAddr, to: Option<&str>, kind: crate::mail::MailKind) -> AuthResult<()> {
+        let limited = self.throttle.check(LimitClass::M, &ThrottleKey::Address(crate::http::address::limit_key(ip))).and_then(|()| {
+            let Some(to) = to else { return Ok(()) };
             let key = self.master().mac_key(MacLabel::Throttle).mac(&[b"mail", names::normal(to).as_bytes()]);
-            self.throttle.check(LimitClass::M, &ThrottleKey::Name(key))?;
+            self.throttle.check(LimitClass::M, &ThrottleKey::Name(key))
+        });
+        if limited.is_err() {
+            self.drop_mail(to.map(str::to_string), kind, crate::mail::DropReason::Throttled);
         }
-        Ok(())
+        limited
+    }
+
+    /// Notes to the mailer a mail of `kind` to `to` that is not sent for `reason` (plan test-e2e, Task 5c). The note
+    /// holds the normal form of `to`, whatever the caller gives.
+    pub(crate) fn drop_mail(&self, to: Option<String>, kind: crate::mail::MailKind, reason: crate::mail::DropReason) {
+        let to = to.as_deref().map(names::normal);
+        self.mailer.dropped(crate::mail::DroppedMail { to, kind, reason });
     }
 
     /// True when `user` can sign in (a password or a provider identity).

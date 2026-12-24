@@ -1619,7 +1619,10 @@ impl DevSession {
         // start (plan 4d, ruling 21).
         let counts = ferrobase_js::EngineCounts::new();
         let in_place_env = match &seed_on {
-            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
+            Some(on) => {
+                let timer = crate::hook_timer(&settings);
+                crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts, &timer).await?.in_place
+            }
             None => None,
         };
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
@@ -1648,7 +1651,7 @@ impl DevSession {
                 env,
                 start_ms: on.start_ms,
                 utc_offset_minutes: on.utc_offset_minutes,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::timer(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };

@@ -42,7 +42,7 @@ describe('keepalive and close codes', () => {
     })
 
     // A connection on fake sockets. `random` gives a jitter factor of exactly 1.
-    function openFake(options: { open?: boolean; ready?: boolean } = {}) {
+    function openFake(options: { open?: boolean; ready?: boolean; reconnectDelaysMs?: readonly number[] } = {}) {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
@@ -50,6 +50,7 @@ describe('keepalive and close codes', () => {
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: (error) => reports.push(error),
+            reconnectDelaysMs: options.reconnectDelaysMs,
         })
         connections.push(connection)
         const socket = (index: number) => {
@@ -65,6 +66,41 @@ describe('keepalive and close codes', () => {
         }
         return { connection, socket, count: () => fakes.sockets.length }
     }
+
+    it('reconnectDelaysMs gives the waits of the back-off, from a copy of the list, and the last one repeats', () => {
+        const delays = [40, 70]
+        const { socket, count } = openFake({ reconnectDelaysMs: delays })
+        // A change of the caller's list after connect does not reach the connection.
+        delays[0] = 5_000
+        delays[1] = 5_000
+        socket(0).fireClose()
+        vi.advanceTimersByTime(39)
+        expect(count()).toBe(1)
+        vi.advanceTimersByTime(1)
+        expect(count()).toBe(2)
+        socket(1).fireClose()
+        vi.advanceTimersByTime(70)
+        expect(count()).toBe(3)
+        socket(2).fireClose()
+        vi.advanceTimersByTime(69)
+        expect(count()).toBe(3)
+        vi.advanceTimersByTime(1)
+        expect(count()).toBe(4)
+    })
+
+    it('refuses at connect a reconnectDelaysMs that is empty or holds a wait that is not a finite number of 0 or more', () => {
+        const lists: unknown[][] = [[], [-1], [10, Number.NaN], [Number.POSITIVE_INFINITY], ['10'], [10, undefined]]
+        for (const list of lists) {
+            expect(() => openFake({ reconnectDelaysMs: list as number[] }), JSON.stringify(list)).toThrow(RangeError)
+        }
+        expect(() => openFake({ reconnectDelaysMs: [] })).toThrow('reconnectDelaysMs must be a list of at least one wait in ms')
+        expect(() => openFake({ reconnectDelaysMs: [-1] })).toThrow('each wait of reconnectDelaysMs must be a finite number of 0 or more ms, not -1')
+        // A wait of 0 is a wait.
+        const { count, socket } = openFake({ reconnectDelaysMs: [0] })
+        socket(0).fireClose()
+        vi.advanceTimersByTime(0)
+        expect(count()).toBe(2)
+    })
 
     it('the constants are 25 s and 10 s', () => {
         expect([PING_AFTER_MS, PONG_TIMEOUT_MS]).toEqual([25_000, 10_000])

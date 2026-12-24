@@ -10,8 +10,8 @@ use crate::support;
 use std::sync::Arc;
 
 use ferrobase_data::{
-    AuditEntry, AuditReaders, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value,
-    test_id,
+    AuditEntry, AuditInstall, AuditReaders, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row,
+    Schema, Value, test_id,
 };
 use ferrobase_js::audit::{AUDIT_DECL, CurrentPool, follow, install, provided};
 use ferrobase_js::{Catalogue, LoadError, Pool, PoolError, PoolSettings};
@@ -174,7 +174,7 @@ fn server(code: &str) -> Server {
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
-    assert!(install(&pool, &db, pool.generation().0).unwrap());
+    assert_eq!(install(&pool, &db, pool.generation().0).unwrap(), AuditInstall::Installed);
     Server { _dir: dir, db, pool }
 }
 
@@ -247,7 +247,7 @@ fn after_a_swap_that_drops_the_entry_the_install_stops_the_rows() {
         .unwrap();
     assert_eq!(server.create("notes/results", "r1"), 1, "between the swap and the install, the old set records results");
     assert_eq!(server.create("notes/extras", "o1"), 0, "between the swap and the install, extras is not recorded yet");
-    assert!(install(&server.pool, &server.db, server.pool.generation().0).unwrap());
+    assert_eq!(install(&server.pool, &server.db, server.pool.generation().0).unwrap(), AuditInstall::Installed);
     assert_eq!(server.registered(), ["notes/extras", "notes/locked"]);
     assert_eq!(server.create("notes/results", "r2"), 0, "after the install, the dropped entry writes no row");
     assert_eq!(server.create("notes/extras", "o2"), 1);
@@ -290,7 +290,7 @@ async fn the_follower_installs_the_entries_of_each_swap() {
 async fn the_follower_does_not_replace_a_newer_set() {
     let server = server(RESULTS);
     let newer = server.pool.generation().0 + 10;
-    assert!(install(&server.pool, &server.db, newer).unwrap());
+    assert_eq!(install(&server.pool, &server.db, newer).unwrap(), AuditInstall::Installed);
     let follower = follow(current(&server.pool), server.pool.swapped(), Arc::downgrade(&server.db)).unwrap();
     let mut installs = follower.installs();
     installs.borrow_and_update();
@@ -309,4 +309,33 @@ async fn the_follower_does_not_replace_a_newer_set() {
     );
     assert_eq!(server.create("notes/results", "r1"), 1, "the newer set stays");
     assert_eq!(server.create("notes/extras", "o1"), 0);
+}
+
+/// JR7 (CI fix 5): a swap whose install reaches the writer after the orderly stop of the database (a server that stops
+/// right after its start or a reload) loses nothing: no batch reads a set any more. The follower says so at the level
+/// info, with no error, and ends. The close of the writer is the seam: it ends before the swap, so the install always
+/// finds the writer stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_after_the_stop_of_the_writer_is_no_error() {
+    let server = server(RESULTS);
+    let (logs, ()) = ferrobase_testlog::capture_async(async {
+        let follower = follow(current(&server.pool), server.pool.swapped(), Arc::downgrade(&server.db)).unwrap();
+        let mut installs = follower.installs();
+        installs.borrow_and_update();
+        server.db.close().unwrap();
+
+        server
+            .pool
+            .swap(bundle(&format!("{PRELUDE}registries.provide('ferrobase.audit', {{ collection: 'extras', fields: ['name'] }})\n")))
+            .unwrap();
+        if tokio::time::timeout(HANG_GUARD, installs.changed()).await.is_err() {
+            panic!("the follower did not install in {HANG_GUARD:?}");
+        }
+    })
+    .await;
+
+    let errors: Vec<_> = logs.events.iter().filter(|event| event.level == tracing::Level::ERROR).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let stopped = logs.events_named("audit_install_after_stop");
+    assert_eq!(stopped.iter().map(|event| event.level).collect::<Vec<_>>(), [tracing::Level::INFO], "{:?}", logs.events);
 }
