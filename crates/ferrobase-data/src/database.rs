@@ -5,7 +5,7 @@ mod read_columns;
 mod search_read;
 
 pub use page_read::{Page, PageAfter, page_after_range};
-pub(crate) use read_columns::{ReadColumns, field_list};
+pub(crate) use read_columns::{EXPAND_KEY, FieldList, ReadColumns, field_list};
 pub use read_columns::{ReadOptionError, ReadShape};
 
 use std::{
@@ -6183,6 +6183,8 @@ fn check_plan_in(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> R
 
 /// The checked plan and the condition of each node for `authority`, for `Expander::read`. With a user, a node of a
 /// dependent collection gets no condition: it is left out. With full authority no rule applies, so no node is.
+/// `node_fields` holds the field list of each node, by index in the plan (`None`: every field); empty, every node reads
+/// every field. A node with a list also reads the link columns of `ReadColumns::of_node`.
 fn expander_in<'a>(
     schema: &'a Schema,
     authority: &Authority,
@@ -6190,17 +6192,27 @@ fn expander_in<'a>(
     plan: &'a ExpandPlan,
     only: Option<&'a BTreeSet<String>>,
     limits: ExpandLimits,
+    node_fields: &[Option<FieldList>],
 ) -> Result<Expander<'a>, QueryError> {
     check_plan_in(schema, root, plan)?;
+    if !node_fields.is_empty() && node_fields.len() != plan.nodes.len() {
+        return Err(QueryError::Internal(format!("an expansion has {} field lists for {} nodes", node_fields.len(), plan.nodes.len())));
+    }
     // The nodes have no filter and the id order: the condition is the read rule over the table.
     let conditions = plan
         .nodes
         .iter()
-        .map(|node| {
+        .enumerate()
+        .map(|(index, node)| {
             if matches!(authority, Authority::User(_)) && schema.is_dependent(&node.collection) {
                 return Ok(None);
             }
-            condition_in(schema, definition_in(schema, &node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
+            let definition = definition_in(schema, &node.collection)?;
+            let condition = condition_in(schema, definition, authority, &node.collection, None, CheckedOrder::ID)?;
+            Ok(Some(match node_fields.get(index).and_then(Option::as_ref) {
+                Some(list) => condition.with_columns(ReadColumns::of_node(definition, list, authority, plan, index)),
+                None => condition,
+            }))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Expander { plan, conditions, only, limits })
@@ -6209,7 +6221,9 @@ fn expander_in<'a>(
 /// The nodes of `plan` for `rows` of `root` as `authority` reads them, on `conn` (a reader's transaction, or the open
 /// transaction of the writer): `Database::expand_rows` for a connection and a schema. Each node's rows pass the read rule
 /// of the node's own collection and are projected with its field rules, so a row that the user cannot read is in no node
-/// and gives no link to a deeper one.
+/// and gives no link to a deeper one. `node_fields` is the field list of each node (see `expander_in`); the rows of a
+/// node with a list still hold its link columns, which the caller strips.
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the expansion; a struct would only rename them")]
 pub(crate) fn expand_on(
     conn: &Connection,
     schema: &Schema,
@@ -6218,8 +6232,9 @@ pub(crate) fn expand_on(
     rows: &[Row],
     plan: &ExpandPlan,
     limits: ExpandLimits,
+    node_fields: &[Option<FieldList>],
 ) -> Result<Vec<NodeRows>, QueryError> {
-    let nodes = expander_in(schema, authority, root, plan, None, limits)?.read(conn, authority, rows)?;
+    let nodes = expander_in(schema, authority, root, plan, None, limits, node_fields)?.read(conn, authority, rows)?;
     let (node_rows, capped) = node_counts(&nodes);
     tracing::debug!(collection = %root, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
     Ok(nodes)
@@ -9049,7 +9064,7 @@ impl Database {
             None => RootRead::Plain(Self::checked_condition(&schema, authority, collection, filter, None)?),
             Some((terms, extent)) => RootRead::Ordered(Self::ordered_read(&schema, authority, collection, filter, terms, extent)?),
         };
-        let expander = expander_in(&schema, authority, collection, plan, None, limits)?;
+        let expander = expander_in(&schema, authority, collection, plan, None, limits, &[])?;
         let answer = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
             let seq = read_seq(conn)?;
@@ -9110,7 +9125,7 @@ impl Database {
     ) -> Result<Vec<NodeRows>, QueryError> {
         let authority = &Authority::User(user.clone());
         let schema = self.schema();
-        let expander = expander_in(&schema, authority, collection, plan, only, limits)?;
+        let expander = expander_in(&schema, authority, collection, plan, only, limits, &[])?;
         let nodes = self.with_reader(|conn| expander.read(conn, authority, rows))?;
         let (node_rows, capped) = node_counts(&nodes);
         tracing::debug!(collection = %collection, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
@@ -9174,7 +9189,7 @@ impl Database {
         let authority = &Authority::User(user.clone());
         let schema = self.schema();
         let condition = Self::key_condition(&schema, authority, key, values)?;
-        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits)?;
+        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits, &[])?;
         let answer = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
             let rows = limited_rows(conn, key.collection(), &condition, authority, self.rows.snapshot_rows)?;
@@ -9258,7 +9273,7 @@ impl Database {
         let authority = &Authority::User(user.clone());
         let schema = self.schema();
         let condition = Self::checked_condition(&schema, authority, collection, filter, window)?;
-        let expander = expander_in(&schema, authority, collection, plan, None, limits)?;
+        let expander = expander_in(&schema, authority, collection, plan, None, limits, &[])?;
         self.delta(&schema, authority, collection, &condition, since, Some(&expander))
     }
 
@@ -9300,7 +9315,7 @@ impl Database {
         let authority = &Authority::User(user.clone());
         let schema = self.schema();
         let condition = Self::key_condition(&schema, authority, key, values)?;
-        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits)?;
+        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits, &[])?;
         self.delta(&schema, authority, key.collection(), &condition, since, Some(&expander))
     }
 

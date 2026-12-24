@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use super::QueryError;
 use crate::{
     authority::Authority,
+    expand::{ExpandPlan, Link},
     names::CollectionName,
     scalar::Row,
     schema::{Collection, Field},
@@ -49,8 +50,9 @@ pub enum ReadOptionError {
 }
 
 /// The shape options of a server read (`fields`, the field lists of expand paths, `maxBytes`), as the request gave them.
-/// The data core checks `fields` against the schema (`field_list`), so a bad name is refused, never ignored.
-/// `expand_fields` and `max_bytes` are not read yet (lane g123, Tasks 3 and 7).
+/// The data core checks `fields` and each list of `expand_fields` against the schema (`field_list`), so a bad name is
+/// refused, never ignored; a path of `expand_fields` must be a node of the read's expand plan. `max_bytes` is not read yet
+/// (lane g123, Task 7).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadShape {
     /// The field list of the root rows; `None`: every field.
@@ -64,8 +66,9 @@ pub struct ReadShape {
 /// The name of the version column, which a field list may give with no effect (owner answer O5): it is always returned.
 const VERSION: &str = "_version";
 
-/// The key of a row that holds its related records (`server_read::EXPAND_KEY`).
-const EXPAND: &str = "expand";
+/// The key of a row of a server read that holds its related records. A collection of an expand plan cannot have a field
+/// of this name (`server_read::check_reserved`).
+pub(crate) const EXPAND_KEY: &str = "expand";
 
 /// The most characters of a request's name that an error message repeats.
 const MAX_ECHOED_CHARS: usize = 64;
@@ -164,6 +167,17 @@ impl<'a> ReadColumns<'a> {
         ReadColumns { columns, names, returned: Some(returned) }
     }
 
+    /// The columns of the node `index` of `plan` with the field list `list`: as `of`, with the link columns that the
+    /// node's rows need (ruling R6): the forward link field of each child node, and the node's own link field when it is a
+    /// back node, by which its rows are grouped and ordered (`children_statement`).
+    pub(crate) fn of_node(definition: &'a Collection, list: &FieldList, authority: &Authority, plan: &ExpandPlan, index: usize) -> Self {
+        let mut links = plan.link_fields(Some(index));
+        if let Some(Link::Back { field }) = plan.nodes().get(index).map(|node| &node.link) {
+            links.push(field);
+        }
+        Self::of(definition, list, authority, &links)
+    }
+
     /// The names of the selected fields, in `Collection::fields` order.
     pub(crate) fn names(&self) -> &[&'a str] {
         &self.names
@@ -181,7 +195,7 @@ impl<'a> ReadColumns<'a> {
     pub(crate) fn keeps(&self, key: &str) -> bool {
         match &self.returned {
             None => true,
-            Some(returned) => returned.contains(key) || key == VERSION || (key == EXPAND && !self.names.contains(&EXPAND)),
+            Some(returned) => returned.contains(key) || key == VERSION || (key == EXPAND_KEY && !self.names.contains(&EXPAND_KEY)),
         }
     }
 

@@ -2,7 +2,7 @@
 //! authority or with the rules of a user. Each read gets its condition from `Database::condition`, the one
 //! code path of the read rule (spec section 10.2): the rule is in the SQL `WHERE` of the one statement, so
 //! a row that the rule refuses is never read, never counted toward a limit, and never matched by a filter.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use rusqlite::Connection;
@@ -11,8 +11,8 @@ use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
     database::{
-        Condition, Database, QueryError, ReadColumns, ReadShape, aggregate_on, condition_in, expand_on, field_list, projected, rows_by_ids,
-        select_rows, select_rows_within,
+        Condition, Database, EXPAND_KEY, FieldList, QueryError, ReadColumns, ReadOptionError, ReadShape, aggregate_on, condition_in,
+        expand_on, field_list, projected, rows_by_ids, select_rows, select_rows_within,
     },
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
@@ -21,9 +21,6 @@ use crate::{
     scalar::{Row, User, Value},
     schema::{Collection, Schema},
 };
-
-/// The key of a record of `db.find` that holds its related records.
-const EXPAND_KEY: &str = "expand";
 
 /// Refuses a plan whose root or node collections have a field that the key `expand` would hide.
 fn check_reserved(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
@@ -40,6 +37,8 @@ fn check_reserved(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> 
 struct Related<'a> {
     plan: &'a ExpandPlan,
     nodes: Vec<Option<Indexed<'a>>>,
+    /// The columns of each node with a field list, by index; `None` or no entry: the node returns every field.
+    columns: &'a [Option<ReadColumns<'a>>],
 }
 
 /// The rows of one node, indexed once, so that the object of each parent row costs no search of the node's rows.
@@ -75,14 +74,14 @@ impl<'a> Indexed<'a> {
 }
 
 impl Related<'_> {
-    fn new<'a>(plan: &'a ExpandPlan, nodes: &'a [NodeRows]) -> Related<'a> {
+    fn new<'a>(plan: &'a ExpandPlan, nodes: &'a [NodeRows], columns: &'a [Option<ReadColumns<'a>>]) -> Related<'a> {
         let mut by_index: Vec<Option<Indexed<'a>>> = plan.nodes().iter().map(|_| None).collect();
         for read in nodes {
             if let (Some(slot), Some(node)) = (by_index.get_mut(read.node), plan.nodes().get(read.node)) {
                 *slot = Some(Indexed::new(&node.link, read));
             }
         }
-        Related { plan, nodes: by_index }
+        Related { plan, nodes: by_index, columns }
     }
 
     /// The `expand` object of `parent_row`, a row of the node `parent` (`None`: the root): one key for each child node
@@ -120,9 +119,15 @@ impl Related<'_> {
         Ok(object)
     }
 
-    /// A related row as JSON, with its own `expand` when the plan goes deeper from its node.
+    /// A related row as JSON, with its own `expand` when the plan goes deeper from its node. A node with a field list gives
+    /// only the keys that its columns keep (the listed fields, `id`, `_version`); its link and rule columns stay in `row`,
+    /// because `of` reads the link fields of the children from it.
     fn record(&self, index: usize, row: &Row) -> Result<serde_json::Value, QueryError> {
-        let mut record = serde_json::to_value(row).map_err(|cause| QueryError::Internal(format!("a related row as JSON: {cause}")))?;
+        let record = match self.columns.get(index).and_then(Option::as_ref) {
+            Some(columns) => serde_json::to_value(row.iter().filter(|(key, _)| columns.keeps(key)).collect::<BTreeMap<_, _>>()),
+            None => serde_json::to_value(row),
+        };
+        let mut record = record.map_err(|cause| QueryError::Internal(format!("a related row as JSON: {cause}")))?;
         if self.plan.children(Some(index)).next().is_some()
             && let Some(fields) = record.as_object_mut()
         {
@@ -134,7 +139,13 @@ impl Related<'_> {
 
 /// The related records of `plan` for `rows`, which `find_on` read for `authority` on `conn`: each row gets the key `expand` (see
 /// `Related::of`). The related rows pass the read rule of their own collections and the field rules of the user, so a row
-/// that the user may not read is nowhere in the answer.
+/// that the user may not read is nowhere in the answer. A node with a list in `shape.expand_fields` gives only its listed
+/// fields, `id` and `_version` (ruling R5); its rows are projected before its link and rule columns are left out.
+///
+/// # Errors
+///
+/// As `expand_on`; an unknown or duplicate name in a node's list, or a path with two lists (`invalid_request`); a path of
+/// `shape.expand_fields` that `plan` does not hold (`Internal`: the plan is made from the same paths).
 pub(crate) fn expanded_on(
     conn: &Connection,
     schema: &Schema,
@@ -142,15 +153,44 @@ pub(crate) fn expanded_on(
     collection: &CollectionName,
     mut rows: Vec<Row>,
     plan: &ExpandPlan,
+    shape: &ReadShape,
 ) -> Result<Vec<Row>, QueryError> {
     check_reserved(schema, collection, plan)?;
-    let nodes = expand_on(conn, schema, authority, collection, &rows, plan, ExpandLimits::default())?;
-    let related = Related::new(plan, &nodes);
+    let lists = node_lists(schema, plan, &shape.expand_fields)?;
+    let columns = lists
+        .iter()
+        .zip(plan.nodes())
+        .enumerate()
+        .map(|(index, (list, node))| {
+            list.as_ref()
+                .map(|list| Ok(ReadColumns::of_node(definition(schema, &node.collection)?, list, authority, plan, index)))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, QueryError>>()?;
+    let nodes = expand_on(conn, schema, authority, collection, &rows, plan, ExpandLimits::default(), &lists)?;
+    let related = Related::new(plan, &nodes, &columns);
     for row in &mut rows {
         let object = related.of(None, row)?;
         row.insert(EXPAND_KEY.to_string(), Value::Json(serde_json::Value::Object(object)));
     }
     Ok(rows)
+}
+
+/// The field list of each node of `plan`, by index (`None`: every field), from the lists of `expand_fields` by path. Each
+/// list is checked against the node's collection (`field_list`).
+fn node_lists(schema: &Schema, plan: &ExpandPlan, expand_fields: &[(String, Vec<String>)]) -> Result<Vec<Option<FieldList>>, QueryError> {
+    let mut lists: Vec<Option<FieldList>> = plan.nodes().iter().map(|_| None).collect();
+    for (path, names) in expand_fields {
+        // The plan is made from the paths of the same request, so a path that it does not hold is a fault of the server;
+        // it is refused, never read as a full node.
+        let not_in_plan = || QueryError::Internal("a field list names an expand path that the plan does not hold".into());
+        let (index, node) = plan.nodes().iter().enumerate().find(|(_, node)| &node.path == path).ok_or_else(not_in_plan)?;
+        let list = field_list(&node.collection, definition(schema, &node.collection)?, names)?;
+        if lists.get_mut(index).ok_or_else(not_in_plan)?.replace(list).is_some() {
+            return Err(QueryError::InvalidReadOption(ReadOptionError::PathTwice { path: node.path.clone() }));
+        }
+    }
+    Ok(lists)
 }
 
 /// The definition of `collection`, or `UnknownCollection`.
@@ -302,8 +342,8 @@ pub(crate) fn find_on(
 ///
 /// # Errors
 ///
-/// As `find_on`; an unknown or duplicate name in `query.shape.fields` (`invalid_request`); and the errors of
-/// `expanded_on`.
+/// As `find_on`; an unknown or duplicate name in `query.shape.fields` (`invalid_request`); `query.shape.expand_fields`
+/// with no `query.expand` (`Internal`); and the errors of `expanded_on`.
 pub(crate) fn find_shaped_on(
     conn: &Connection,
     schema: &Schema,
@@ -312,6 +352,10 @@ pub(crate) fn find_shaped_on(
     query: &FindQuery<'_>,
 ) -> Result<Vec<Row>, QueryError> {
     let FindQuery { filter, order, limit, expand, shape } = *query;
+    if expand.is_none() && !shape.expand_fields.is_empty() {
+        // The dispatch makes the plan from the same paths, so this is a fault of the server; it is refused, never ignored.
+        return Err(QueryError::Internal("field lists of expand paths with no expand".into()));
+    }
     let definition = definition(schema, collection)?;
     let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     let links = expand.map_or_else(Vec::new, |plan| plan.link_fields(None));
@@ -324,7 +368,7 @@ pub(crate) fn find_shaped_on(
     }
     let rows = projected(definition, authority, rows);
     let mut rows = match expand {
-        Some(plan) => expanded_on(conn, schema, authority, collection, rows, plan)?,
+        Some(plan) => expanded_on(conn, schema, authority, collection, rows, plan, shape)?,
         None => rows,
     };
     strip_rows(&condition, &mut rows);
@@ -484,7 +528,7 @@ impl Database {
         plan: &ExpandPlan,
     ) -> Result<Vec<NodeRows>, QueryError> {
         let schema = self.schema();
-        self.with_reader(|conn| expand_on(conn, &schema, authority, collection, rows, plan, ExpandLimits::default()))
+        self.with_reader(|conn| expand_on(conn, &schema, authority, collection, rows, plan, ExpandLimits::default(), &[]))
     }
 
     /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for
@@ -551,7 +595,7 @@ mod tests {
             .collect();
         let capped = vec![RowId::from(id("n", 0))];
         let nodes = [authors, NodeRows { node: 1, rows: comments, capped }];
-        let related = Related::new(&plan, &nodes);
+        let related = Related::new(&plan, &nodes, &[]);
         for (n, root) in roots.iter().enumerate() {
             let object = related.of(None, root).unwrap();
             let author = object.get("author").and_then(|author| author.get("id")).and_then(serde_json::Value::as_str);

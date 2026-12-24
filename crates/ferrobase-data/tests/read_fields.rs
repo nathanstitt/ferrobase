@@ -277,3 +277,219 @@ fn get_with_fields_gives_the_listed_fields() {
     assert_eq!(keys(&row), set(&["id", "title", "_version"]));
     assert_eq!(row["title"], text("t"));
 }
+
+/// The schema of the expand tests (Task 3), as in `ferrobase-js/tests/reads_of_a_user.rs`: `notes.author` is a forward
+/// relation to `authors`, and `comments.note` (with an index) makes `comments_via_note` a back relation of `notes`.
+/// `authors.secret` is readable only by the author's owner.
+const EXPAND_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "authors": {
+            "fields": {
+                "name": { "type": "text", "required": true },
+                "owner": { "type": "text", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {} }
+        },
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false }
+            },
+            "indexes": [{ "fields": ["author"], "unique": false }],
+            "rules": { "read": {}, "create": {} }
+        },
+        "comments": {
+            "fields": {
+                "body": { "type": "text", "required": true },
+                "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": false }
+            },
+            "indexes": [{ "fields": ["note"], "unique": false }],
+            "rules": { "read": {}, "create": {} }
+        }
+    }
+}"#;
+
+fn expand_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap()
+}
+
+fn in_demo(short: &str) -> CollectionName {
+    CollectionName::parse(&format!("demo/{short}")).unwrap()
+}
+
+/// A database of `EXPAND_SCHEMA` with authors `A1` (alice's, secret "sa") and `A2` (bob's, secret "sb"), notes `n1` (by
+/// A1) and `n2` (by A2), and comments `c1`, `c2` on n1 and `c3` on n2.
+fn open_expand(dir: &Path) -> Database {
+    let schema = expand_schema();
+    let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.join("data"), schema.clone(), options).unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let insert = |short: &str, fields: &[(&str, Value)]| Op::Insert {
+        collection: in_demo(short),
+        row: fields.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect(),
+    };
+    let id = |name: &str| text(&test_id(name));
+    let (alice, bob) = (alice(), bob());
+    db.write_as(
+        &Authority::Full,
+        vec![
+            insert("authors", &[("id", id("A1")), ("name", text("A1")), ("owner", text(alice.id.as_str())), ("secret", text("sa"))]),
+            insert("authors", &[("id", id("A2")), ("name", text("A2")), ("owner", text(bob.id.as_str())), ("secret", text("sb"))]),
+            insert("notes", &[("id", id("n1")), ("title", text("t1")), ("author", id("A1"))]),
+            insert("notes", &[("id", id("n2")), ("title", text("t2")), ("author", id("A2"))]),
+            insert("comments", &[("id", id("c1")), ("body", text("b1")), ("note", id("n1"))]),
+            insert("comments", &[("id", id("c2")), ("body", text("b2")), ("note", id("n1"))]),
+            insert("comments", &[("id", id("c3")), ("body", text("b3")), ("note", id("n2"))]),
+        ],
+    )
+    .unwrap();
+    db
+}
+
+/// The node field lists of `find_expanded`: a path and its list.
+type NodeLists<'a> = &'a [(&'a str, &'a [&'a str])];
+
+/// A find on `demo/<root>` with the expand paths `paths`, the root list `fields` and the node lists `expand_fields`.
+fn find_expanded(
+    db: &Database,
+    authority: &Authority,
+    root: &str,
+    paths: &[&str],
+    fields: Option<&[&str]>,
+    expand_fields: NodeLists<'_>,
+) -> Result<Vec<Row>, QueryError> {
+    let plan = expand_schema().expand_plan(&in_demo(root), &names(paths)).unwrap();
+    let shape = ReadShape {
+        fields: fields.map(names),
+        expand_fields: expand_fields.iter().map(|(path, list)| ((*path).to_string(), names(list))).collect(),
+        ..ReadShape::default()
+    };
+    let query = FindQuery { filter: None, order: &[], limit: None, expand: Some(&plan), shape: &shape };
+    db.find_records_shaped(authority, &in_demo(root), &query)
+}
+
+/// The `expand` object of `row`.
+fn expand_of(row: &Row) -> &serde_json::Map<String, serde_json::Value> {
+    match row.get("expand") {
+        Some(Value::Json(serde_json::Value::Object(object))) => object,
+        other => panic!("no expand object: {other:?}"),
+    }
+}
+
+fn json_keys(value: &serde_json::Value) -> BTreeSet<&str> {
+    value.as_object().unwrap_or_else(|| panic!("an object: {value}")).keys().map(String::as_str).collect()
+}
+
+#[test]
+fn an_expand_node_with_fields_gives_only_its_fields() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let rows = find_expanded(&db, &Authority::Full, "notes", &["author"], None, &[("author", &["name"])]).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(json_keys(&expand_of(row)["author"]), set(&["id", "name", "_version"]), "{row:?}");
+    }
+    assert_eq!(expand_of(row_of(&rows, "n1"))["author"]["name"], json!("A1"));
+    // A back node: the comments keep no `note`, which the node selects to group its rows (ruling R6).
+    let lists: NodeLists<'_> = &[("comments_via_note", &["body"])];
+    let rows = find_expanded(&db, &Authority::Full, "notes", &["comments_via_note"], None, lists).unwrap();
+    let mut seen = 0;
+    for row in &rows {
+        for comment in expand_of(row)["comments_via_note"].as_array().unwrap() {
+            assert_eq!(json_keys(comment), set(&["id", "body", "_version"]), "{row:?}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 3);
+    let n1 = expand_of(row_of(&rows, "n1"))["comments_via_note"].as_array().unwrap();
+    assert_eq!(n1.iter().map(|comment| &comment["body"]).collect::<Vec<_>>(), vec![&json!("b1"), &json!("b2")]);
+}
+
+/// Ruling R6 at the root: the root selects the forward link field of the plan, which drives the expansion, and strips it
+/// when it is not listed.
+#[test]
+fn a_link_field_that_is_not_listed_drives_the_expand_and_is_not_returned() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let rows = find_expanded(&db, &Authority::Full, "notes", &["author"], Some(&["title"]), &[]).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(keys(row), set(&["id", "title", "_version", "expand"]), "{row:?}");
+    }
+    assert_eq!(expand_of(row_of(&rows, "n1"))["author"]["name"], json!("A1"));
+    assert_eq!(expand_of(row_of(&rows, "n2"))["author"]["name"], json!("A2"));
+}
+
+#[test]
+fn a_listed_node_still_reads_the_link_of_its_child() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let rows = find_expanded(&db, &Authority::Full, "comments", &["note.author"], None, &[("note", &["title"])]).unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(json_keys(&expand_of(row)["note"]), set(&["id", "title", "_version", "expand"]), "{row:?}");
+    }
+    assert_eq!(expand_of(row_of(&rows, "c1"))["note"]["expand"]["author"]["name"], json!("A1"));
+    assert_eq!(expand_of(row_of(&rows, "c3"))["note"]["expand"]["author"]["name"], json!("A2"));
+    // The author node has no list of its own: it comes in full.
+    let author = &expand_of(row_of(&rows, "c1"))["note"]["expand"]["author"];
+    assert_eq!(json_keys(author), set(&["id", "name", "owner", "secret", "_version"]));
+}
+
+/// A guard: it passes on the stub, which reads every node in full.
+#[test]
+fn a_node_with_no_list_comes_in_full() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let lists: NodeLists<'_> = &[("comments_via_note", &["body"])];
+    let rows = find_expanded(&db, &Authority::Full, "notes", &["author", "comments_via_note"], None, lists).unwrap();
+    let author = &expand_of(row_of(&rows, "n1"))["author"];
+    assert_eq!(json_keys(author), set(&["id", "name", "owner", "secret", "_version"]));
+    assert_eq!(author["secret"], json!("sa"));
+}
+
+#[test]
+fn an_unknown_field_of_a_node_is_invalid_request() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let error = find_expanded(&db, &Authority::Full, "notes", &["author"], None, &[("author", &["nope"])]).unwrap_err();
+    assert_eq!(error.code(), "invalid_request", "{error}");
+    assert!(error.to_string().contains("demo/authors"), "{error}");
+    let error = find_expanded(&db, &Authority::Full, "notes", &["author"], None, &[("author", &["name", "name"])]).unwrap_err();
+    assert_eq!(error.code(), "invalid_request", "{error}");
+}
+
+/// Fail closed: a list of a path that the plan does not hold, a path with two lists, and node lists with no expand are
+/// refused, never read as a full node.
+#[test]
+fn a_node_list_that_does_not_fit_the_plan_is_refused() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let error = find_expanded(&db, &Authority::Full, "notes", &["author"], None, &[("comments_via_note", &["body"])]).unwrap_err();
+    assert!(matches!(error, QueryError::Internal(_)), "{error:?}");
+    let twice: NodeLists<'_> = &[("author", &["name"]), ("author", &["owner"])];
+    let error = find_expanded(&db, &Authority::Full, "notes", &["author"], None, twice).unwrap_err();
+    assert_eq!(error.code(), "invalid_request", "{error}");
+    let shape = ReadShape { expand_fields: vec![("author".into(), names(&["name"]))], ..ReadShape::default() };
+    let query = FindQuery { filter: None, order: &[], limit: None, expand: None, shape: &shape };
+    let error = db.find_records_shaped(&Authority::Full, &in_demo("notes"), &query).unwrap_err();
+    assert!(matches!(error, QueryError::Internal(_)), "{error:?}");
+}
+
+/// A guard: it passes on the stub. A listed field that the user may not read is absent, as in a read with no list, and
+/// the rule column `owner` that judges it is not returned (ruling R4).
+#[test]
+fn a_hidden_field_of_a_node_is_absent_for_a_user() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let rows = find_expanded(&db, &Authority::User(bob()), "notes", &["author"], None, &[("author", &["secret"])]).unwrap();
+    let alices = &expand_of(row_of(&rows, "n1"))["author"];
+    assert_eq!(json_keys(alices), set(&["id", "_version"]), "{alices}");
+    let bobs = &expand_of(row_of(&rows, "n2"))["author"];
+    assert_eq!(json_keys(bobs), set(&["id", "secret", "_version"]), "{bobs}");
+    assert_eq!(bobs["secret"], json!("sb"));
+}

@@ -18,9 +18,9 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
-        aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key,
-        transaction_gone, write_storage,
+        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, ReadShape, Tools, WriteClaim, WriteError, WriterCommand,
+        Writing, aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged,
+        stored_key, transaction_gone, write_storage,
     },
     names::{CollectionName, PackageName, RowId},
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
@@ -128,7 +128,9 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Find { authority, collection, filter, order, limit, expand } => {
                 let found = find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit);
                 let found = match &expand {
-                    Some(plan) => found.and_then(|rows| expanded_on(conn, schema, &authority, &collection, rows, plan)),
+                    Some(plan) => {
+                        found.and_then(|rows| expanded_on(conn, schema, &authority, &collection, rows, plan, &ReadShape::default()))
+                    }
                     None => found,
                 };
                 match found {
