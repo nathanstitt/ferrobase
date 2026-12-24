@@ -1,9 +1,16 @@
 //! Server code that imports client code (G77, Task 2 of plan wrong-side-imports): the fixed client modules `react-native`,
 //! `one`, `react-dom` (but its `server` and `static` forms, Q13) and `ferrobase:packages` give `client_code_imported`
-//! with the import chain, before any other error of the build.
-use std::path::{Path, PathBuf};
+//! with the import chain, before any other error of the build. Task 3: each file of a `client.only` folder of the own
+//! package or of a peer gives the same error, by each path to it.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use ferrobase_build::{BuildError, ServerBundle, ServerPackageInput, build_server_bundle_with_files};
+use ferrobase_build::{
+    BuildError, ImportingPackage, PackageImports, ServerBundle, ServerPackageInput, build_server_bundle_with_files,
+    build_server_bundle_with_imports, parse_exports,
+};
 
 const INDEX: &str = "packages/notes/server/index.ts";
 const VIEW: &str = "packages/notes/server/lib/view.ts";
@@ -353,4 +360,194 @@ async fn two_refused_importers_give_one_error() {
             describe(&result)
         );
     }
+}
+
+const CLIENT_A: &str = "packages/notes/client/a.tsx";
+const SHARED_B: &str = "packages/notes/shared/b.ts";
+const NOTES_CLIENT_WHY: &str = "packages/notes/client is a client-only folder of the package notes (client.only)";
+
+/// The package `name` of the map at `packages/<name>`, with the npm name `@t/<name>`, the `exports` `exports`, its peers
+/// (each with the npm name `@t/<peer>`) and the folders `client_only`.
+fn map_package(app: &Path, name: &str, exports: &serde_json::Value, peers: (&[&str], &[&str]), client_only: &[&str]) -> ImportingPackage {
+    let dir = app.join("packages").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (required, optional) = peers;
+    ImportingPackage {
+        name: name.to_string(),
+        npm: Some(format!("@t/{name}")),
+        dir: dir.canonicalize().unwrap(),
+        schema: None,
+        exports: parse_exports(exports).unwrap(),
+        required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
+        peer_sources: required.iter().chain(optional).map(|peer| ((*peer).to_string(), format!("@t/{peer}"))).collect(),
+        client_only: client_only.iter().map(|folder| (*folder).to_string()).collect(),
+    }
+}
+
+/// The map of `notes` alone, with `client_only: ["client"]`.
+fn notes_map(app: &Path) -> PackageImports {
+    let notes = map_package(app, "notes", &serde_json::json!({}), (&[], &[]), &["client"]);
+    PackageImports::new(vec![notes], BTreeMap::new()).unwrap()
+}
+
+/// The server build of the package `notes` of `app` with the map `imports`: its entry `server/index.ts` and its
+/// `seed.ts`, when they exist.
+async fn build_notes(app: &Path, imports: &PackageImports) -> Result<ServerBundle, BuildError> {
+    let dir: PathBuf = app.join("packages/notes");
+    let inputs = [ServerPackageInput {
+        name: "notes",
+        dir: &dir,
+        entry: dir.join("server/index.ts").is_file().then_some("server/index.ts"),
+        version: "1.2.3",
+        fields_module: None,
+        seed: dir.join("seed.ts").is_file().then_some("seed.ts"),
+    }];
+    build_server_bundle_with_imports(app, &inputs, imports, "app").await.0
+}
+
+/// The importer, the import, the why and the chain of a `client_code_imported` error, owned, and whether the message
+/// has the chain.
+type Refusal = (String, String, String, Vec<String>, bool);
+
+fn refusal(result: &Result<ServerBundle, BuildError>) -> Option<Refusal> {
+    let (importer, import, why, chain) = client_code(result)?;
+    let message = result.as_ref().err().map_or_default(ToString::to_string);
+    let has_chain = message.contains(&format!("import chain: {}", chain.join(" > ")));
+    Some((importer.to_string(), import.to_string(), why.to_string(), chain.to_vec(), has_chain))
+}
+
+/// One row of `a_client_only_file_is_refused_by_each_path`: its label, its files and the refusal.
+type Row<'a> = (&'a str, Vec<(&'a str, &'a str)>, Option<Refusal>);
+
+fn expected(importer: &str, import: &str, why: &str, chain: &[&str]) -> Option<Refusal> {
+    Some((importer.to_string(), import.to_string(), why.to_string(), chain.iter().map(ToString::to_string).collect(), true))
+}
+
+/// Ruling 13 and G2: each server start (the entry, the seed, a data step) and each import form reaches the file of a
+/// client-only folder only to be refused, with the chain from the start.
+#[tokio::test]
+async fn a_client_only_file_is_refused_by_each_path() {
+    let client_a = "export const a = 'MARKER_CLIENT_A'\n";
+    let index_of = |line: &str| format!("import {{ hooks }} from 'ferrobase:server'\n{line}\nhooks.use(a)\n");
+    let relative = index_of("import { a } from '../client/a'");
+    let own_npm = index_of("import { a } from '@t/notes/client/a'");
+    let through_shared = index_of("import { b as a } from '../shared/b'");
+    let dynamic = "import { hooks } from 'ferrobase:server'\nhooks.use(async () => (await import('../client/a')).a)\n";
+    let seed = "import { a } from './client/a'\nexport default async function seed() { return a }\n";
+    let step = "import { a } from '../client/a'\nexport default { up: () => a }\n";
+    let step_file = "packages/notes/migrations/0002_x.data.ts";
+    let rows: Vec<Row<'_>> = vec![
+        ("relative", vec![(INDEX, &relative)], expected(INDEX, "../client/a", NOTES_CLIENT_WHY, &[INDEX, CLIENT_A])),
+        ("own npm name", vec![(INDEX, &own_npm)], expected(INDEX, "@t/notes/client/a", NOTES_CLIENT_WHY, &[INDEX, CLIENT_A])),
+        (
+            "through shared",
+            vec![(INDEX, &through_shared), (SHARED_B, "import { a } from '../client/a'\nexport const b = a\n")],
+            expected(SHARED_B, "../client/a", NOTES_CLIENT_WHY, &[INDEX, SHARED_B, CLIENT_A]),
+        ),
+        (
+            "export * in shared",
+            vec![(INDEX, &through_shared), (SHARED_B, "export * from '../client/a'\nexport const b = 1\n")],
+            expected(SHARED_B, "../client/a", NOTES_CLIENT_WHY, &[INDEX, SHARED_B, CLIENT_A]),
+        ),
+        (
+            "seed",
+            vec![("packages/notes/seed.ts", seed)],
+            expected("packages/notes/seed.ts", "./client/a", NOTES_CLIENT_WHY, &["packages/notes/seed.ts", CLIENT_A]),
+        ),
+        ("data step", vec![(step_file, step)], expected(step_file, "../client/a", NOTES_CLIENT_WHY, &[step_file, CLIENT_A])),
+        ("import()", vec![(INDEX, dynamic)], expected(INDEX, "../client/a", NOTES_CLIENT_WHY, &[INDEX, CLIENT_A])),
+    ];
+    let mut wrong = Vec::new();
+    for (label, mut files, want) in rows {
+        files.push((CLIENT_A, client_a));
+        let dir = app(&files);
+        let result = build_notes(dir.path(), &notes_map(dir.path())).await;
+        let found = refusal(&result);
+        if found != want {
+            wrong.push(format!("{label}: expected {want:?}, got {}", describe(&result)));
+        }
+    }
+    assert!(wrong.is_empty(), "expected ClientCodeImported, got:\n{}", wrong.join("\n"));
+}
+
+/// Ruling 5a: an entry of a peer by its npm name, whose file is in a client-only folder of the peer, is refused, also
+/// with `?optional`; the owner of the folder is the peer. A file of the peer's `shared/` builds.
+#[tokio::test]
+async fn a_peer_entry_in_a_client_only_folder_is_refused() {
+    let crm_exports = serde_json::json!({"./client/*": "./client/*", "./shared/*": "./shared/*"});
+    let files = [
+        ("packages/crm/client/picker.ts", "export const picker = 'MARKER_CRM_PICKER'\n"),
+        ("packages/crm/shared/fmt.ts", "export const fmt = (x: string): string => x\n"),
+    ];
+    let crm_why = "packages/crm/client is a client-only folder of the package crm (client.only)";
+    let required = "import { hooks } from 'ferrobase:server'\nimport { picker } from '@t/crm/client/picker'\nhooks.use(picker)\n";
+    let optional =
+        "import { hooks } from 'ferrobase:server'\nimport picker from '@t/crm/client/picker?optional'\nhooks.use(picker?.picker)\n";
+    let shared = "import { hooks } from 'ferrobase:server'\nimport { fmt } from '@t/crm/shared/fmt'\nhooks.use(fmt('x'))\n";
+    let rows: [(&str, &str, bool, Option<Refusal>); 3] = [
+        ("required", required, false, expected(INDEX, "@t/crm/client/picker", crm_why, &[INDEX, "packages/crm/client/picker.ts"])),
+        ("?optional", optional, true, expected(INDEX, "@t/crm/client/picker?optional", crm_why, &[INDEX, "packages/crm/client/picker.ts"])),
+        ("shared", shared, false, None),
+    ];
+    let mut wrong = Vec::new();
+    for (label, index, is_optional, want) in rows {
+        let mut all = files.to_vec();
+        all.push((INDEX, index));
+        let dir = app(&all);
+        let peers: (&[&str], &[&str]) = if is_optional { (&[], &["crm"]) } else { (&["crm"], &[]) };
+        let notes = map_package(dir.path(), "notes", &serde_json::json!({}), peers, &[]);
+        let crm = map_package(dir.path(), "crm", &crm_exports, (&[], &[]), &["client"]);
+        let imports = PackageImports::new(vec![notes, crm], BTreeMap::new()).unwrap();
+        let result = build_notes(dir.path(), &imports).await;
+        let found = refusal(&result);
+        if found != want || (want.is_none() && result.is_err()) {
+            wrong.push(format!("{label}: expected {want:?}, got {}", describe(&result)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Ruling 4: a link is judged by the file that it leads to, never by its name.
+#[tokio::test]
+async fn a_link_is_judged_where_it_leads() {
+    let index = |import: &str| format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ x }} from '{import}'\nhooks.use(x)\n");
+    let into_client = index("../shared/x");
+    let dir = app(&[(INDEX, &into_client), ("packages/notes/client/x.ts", "export const x = 'MARKER_CLIENT_X'\n")]);
+    std::fs::create_dir_all(dir.path().join("packages/notes/shared")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("packages/notes/client/x.ts"), dir.path().join("packages/notes/shared/x.ts")).unwrap();
+    let result = build_notes(dir.path(), &notes_map(dir.path())).await;
+    let into = refusal(&result);
+
+    let out_of_client = index("../client/y");
+    let dir = app(&[(INDEX, &out_of_client), ("packages/notes/shared/y.ts", "export const x = 'MARKER_SHARED_Y'\n")]);
+    std::fs::create_dir_all(dir.path().join("packages/notes/client")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("packages/notes/shared/y.ts"), dir.path().join("packages/notes/client/y.ts")).unwrap();
+    let out = build_notes(dir.path(), &notes_map(dir.path())).await;
+
+    assert_eq!(
+        (into, out.as_ref().map(|_| ()).map_err(ToString::to_string)),
+        (expected(INDEX, "../shared/x", NOTES_CLIENT_WHY, &[INDEX, "packages/notes/client/x.ts"]), Ok(())),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// G3, ruling 8: a type-only import of a file of a client-only folder is no import: the build passes, and the output
+/// holds nothing of the file.
+#[tokio::test]
+async fn a_type_only_import_of_a_client_file_is_no_import() {
+    let client_p = "export type P = { a: number }\nconsole.log('MARKER_CLIENT_P')\n";
+    let mut wrong = Vec::new();
+    for import in ["import { type P } from '../client/p'", "import type { P } from '../client/p'"] {
+        let index = format!("import {{ hooks }} from 'ferrobase:server'\n{import}\nconst p: P | null = null\nhooks.use(p)\n");
+        let dir = app(&[(INDEX, &index), ("packages/notes/client/p.ts", client_p)]);
+        let result = build_notes(dir.path(), &notes_map(dir.path())).await;
+        let named =
+            result.as_ref().map(|bundle| bundle.modules.iter().any(|m| m.code.contains("MARKER_CLIENT_P") || m.code.contains("client/p")));
+        if named.as_ref().ok() != Some(&false) {
+            wrong.push(format!("{import}: {}", describe(&result)));
+        }
+    }
+    assert!(wrong.is_empty(), "expected a build that names no client/p, got:\n{}", wrong.join("\n"));
 }

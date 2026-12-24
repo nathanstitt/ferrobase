@@ -155,7 +155,8 @@ pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
 /// the map and of the client packages, wherever it lives (`node_modules`, an operator store); and each file of the
 /// package that its server module graph
 /// reaches: the entry (the `server` of its manifest, any file of the package), the data steps, and what they import by a
-/// relative path. The path is the real file, wherever it is, so a file is server code by this path, not by where its
+/// relative path (a type-only import is none, and the walk does not enter a client-only folder: plan wrong-side-imports,
+/// ruling 10). The path is the real file, wherever it is, so a file is server code by this path, not by where its
 /// import points.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServerCode {
@@ -192,8 +193,9 @@ pub type ServerEntries = BTreeMap<String, ServerStart>;
 
 impl ServerCode {
     /// # Errors
-    /// `BuildError::Io` when `packages/`, a package directory or a file of the server graph cannot be read: a guard that
-    /// knows no server code would let it into the bundle.
+    /// `BuildError::Io` when `packages/`, a package directory, a client-only folder or a file of the server graph cannot
+    /// be read: a guard that knows no server code would let it into the bundle. `server_bundle_failed` for a client-only
+    /// folder whose real directory is outside its package.
     pub(crate) fn load(
         app: &Path,
         declared: &ServerEntries,
@@ -232,7 +234,10 @@ impl ServerCode {
             if server.is_dir() {
                 code.roots.push(server.canonicalize().map_err(io("read", &server))?);
             }
-            code.graph.extend(server_graph(package, declared.get(name).unwrap_or(&default))?);
+            // Ruling 10: the walk does not enter a client-only folder of the package (from the map only, ruling 16).
+            let relative = imports.packages().iter().find(|mapped| &mapped.name == name).map_or(&[][..], |mapped| &mapped.client_only);
+            let stops = client_folders(name, package, relative)?;
+            code.graph.extend(server_graph(package, declared.get(name).unwrap_or(&default), &stops)?);
         }
         Ok(code)
     }
@@ -286,11 +291,13 @@ fn server_entries(package: &Path, start: &ServerStart) -> Result<Vec<PathBuf>, B
 /// The canonical files of the server module graph of the package at `package` (canonical): each entry of
 /// [`server_entries`] and each file of the package that a file of the graph imports by a relative path. An import that a
 /// bare name or a tsconfig alias gives is not followed here: the server build refuses it when it leaves the package.
+/// A type-only import is not followed, and no file of the canonical client-only folders `stops` is entered (ruling
+/// 10): the server build refuses a value import of such a file.
 ///
 /// # Errors
 /// `BuildError::Io` for a file of the graph that cannot be read.
-fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>, BuildError> {
-    import_graph(package, server_entries(package, start)?)
+fn server_graph(package: &Path, start: &ServerStart, stops: &[PathBuf]) -> Result<BTreeSet<PathBuf>, BuildError> {
+    import_graph(package, server_entries(package, start)?, &Walk { stops, skip_type_only: true })
 }
 
 /// The canonical files of the schema graph of the package at `package` (canonical): its `schema` file (relative to the
@@ -307,11 +314,19 @@ pub(crate) fn schema_graph(package: &Path, schema: &str) -> Result<BTreeSet<Path
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(io("read", &path)(error)),
     };
-    import_graph(package, start)
+    import_graph(package, start, &Walk { stops: &[], skip_type_only: false })
+}
+
+/// How [`import_graph`] walks.
+struct Walk<'a> {
+    /// The canonical folders that the walk does not enter.
+    stops: &'a [PathBuf],
+    /// Whether a type-only import or re-export is no import.
+    skip_type_only: bool,
 }
 
 /// The files of the package at `package` that the files `pending` reach by relative imports, `pending` included.
-fn import_graph(package: &Path, mut pending: Vec<PathBuf>) -> Result<BTreeSet<PathBuf>, BuildError> {
+fn import_graph(package: &Path, mut pending: Vec<PathBuf>, walk: &Walk<'_>) -> Result<BTreeSet<PathBuf>, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
@@ -328,11 +343,13 @@ fn import_graph(package: &Path, mut pending: Vec<PathBuf>) -> Result<BTreeSet<Pa
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(&file).unwrap_or_else(|_| SourceType::ts());
         let parsed = Parser::new(&allocator, &text, source_type).parse();
-        let mut scan = ImportScan::default();
+        let mut scan = ImportScan { skip_type_only: walk.skip_type_only, ..ImportScan::default() };
         scan.visit_program(&parsed.program);
         for specifier in scan.specifiers.into_iter().flatten().filter(|text| text.starts_with("./") || text.starts_with("../")) {
             let target = resolver.resolve(dir, &specifier).ok().and_then(|resolution| resolution.full_path().canonicalize().ok());
-            pending.extend(target.filter(|target| in_package_source(package, target)));
+            pending.extend(
+                target.filter(|target| in_package_source(package, target) && !walk.stops.iter().any(|folder| target.starts_with(folder))),
+            );
         }
     }
     Ok(graph)
@@ -366,6 +383,9 @@ struct Owner {
     name: String,
     dir: PathBuf,
     input: bool,
+    /// The canonical client-only folders of the package (`client.only` of its map entry): server code may not import a
+    /// file in one (plan wrong-side-imports, ruling 4).
+    client_only: Vec<PathBuf>,
 }
 
 /// The packages of a build, by canonical directory, and the canonical app: the owner of a file, and the name of a file
@@ -397,7 +417,7 @@ impl Owners {
                 return Err(failed(format!("the package name {:?} is in the server build twice", input.name)));
             }
             let dir = input.dir.canonicalize().map_err(io("read", input.dir))?;
-            packages.push(Owner { name: input.name.to_string(), dir, input: true });
+            packages.push(Owner { name: input.name.to_string(), dir, input: true, client_only: Vec::new() });
         }
         for package in imports.packages() {
             if packages.iter().any(|owner| owner.name == package.name) {
@@ -408,9 +428,30 @@ impl Owners {
             if app.starts_with(&dir) || packages.iter().any(|owner| owner.dir.starts_with(&dir)) {
                 continue;
             }
-            packages.push(Owner { name: package.name.clone(), dir, input: false });
+            packages.push(Owner { name: package.name.clone(), dir, input: false, client_only: Vec::new() });
+        }
+        // Ruling 16: the folders come from the map only, once per build, so each judgement of the build uses one set.
+        for owner in &mut packages {
+            if let Some(package) = imports.packages().iter().find(|package| package.name == owner.name) {
+                owner.client_only = client_folders(&owner.name, &owner.dir, &package.client_only)?;
+            }
         }
         Ok(Owners { app: app.to_path_buf(), packages })
+    }
+
+    /// The package (by index) and the canonical client-only folder that hold the canonical file `canonical`.
+    fn client_folder_of(&self, canonical: &Path) -> Option<(usize, &Path)> {
+        self.packages.iter().enumerate().find_map(|(index, owner)| {
+            owner.client_only.iter().find(|folder| canonical.starts_with(folder)).map(|folder| (index, folder.as_path()))
+        })
+    }
+
+    /// The `why` of a refused import of a file in the client-only folder `folder` of the package `index`.
+    fn client_folder_why(&self, index: usize, folder: &Path) -> String {
+        let owner = &self.packages[index];
+        let relative = folder.strip_prefix(&owner.dir).map_or_default(|relative| relative.to_string_lossy().replace('\\', "/"));
+        let name = &owner.name;
+        format!("packages/{name}/{} is a client-only folder of the package {name} (client.only)", shown(&relative))
     }
 
     /// The inputs of the build, with their index.
@@ -467,6 +508,32 @@ impl Owners {
         let file = Path::new(split_query(id).0);
         self.owner_of(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
     }
+}
+
+/// The canonical client-only folders `relative` (the `client.only` texts of the manifest) of the package `name` at the
+/// canonical `dir`. A folder that does not exist holds no file (ruling 17).
+///
+/// # Errors
+/// `BuildError::Io` for a folder that cannot be made canonical for another reason (fail closed); `server_bundle_failed`
+/// for a folder whose real directory is outside the package (a link changed after the manifest load): a folder of one
+/// package never names a file of another package or of the app.
+fn client_folders(name: &str, dir: &Path, relative: &[String]) -> Result<Vec<PathBuf>, BuildError> {
+    let mut folders = Vec::new();
+    for text in relative {
+        let path = dir.join(text);
+        match path.canonicalize() {
+            Ok(folder) if folder.starts_with(dir) => folders.push(folder),
+            Ok(_) => {
+                return Err(failed(format!(
+                    "the client-only folder {} of the package {name} (client.only) leads outside the package",
+                    shown(text)
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("read", &path)(error)),
+        }
+    }
+    Ok(folders)
 }
 
 /// The inputs (by index) whose entry reaches each module of the import graph `edges`: a walk from each root.
@@ -611,6 +678,13 @@ fn names_fields_module(package_dir: &Path, importer: &Path, specifier: &str) -> 
         return false;
     }
     let Some(dir) = importer.parent() else { return false };
+    let path = joined(dir, specifier);
+    let server = package_dir.join("server");
+    path.parent() == Some(server.as_path()) && path.file_name().is_some_and(|name| FIELDS_IMPORT_NAMES.iter().any(|n| name == *n))
+}
+
+/// `dir` joined with the relative path `specifier` as text, with `.` and `..` removed: no file is read.
+fn joined(dir: &Path, specifier: &str) -> PathBuf {
     let mut path = PathBuf::new();
     for component in dir.join(specifier).components() {
         match component {
@@ -621,8 +695,7 @@ fn names_fields_module(package_dir: &Path, importer: &Path, specifier: &str) -> 
             other => path.push(other),
         }
     }
-    let server = package_dir.join("server");
-    path.parent() == Some(server.as_path()) && path.file_name().is_some_and(|name| FIELDS_IMPORT_NAMES.iter().any(|n| name == *n))
+    path
 }
 
 /// The npm modules that are client code (G77 of plan wrong-side-imports), with each of their submodules. Plain `react`
@@ -738,6 +811,28 @@ impl ServerModulePlugin {
         let target = target.map_or_else(|| import.clone(), |target| shown(&target));
         self.seen().client_import(ClientImport { key: (name, import), importer_id: importer.to_string(), target, why });
         anyhow::anyhow!(message)
+    }
+
+    /// The refusal of the import `specifier` of `importer` when the canonical file `canonical` that it resolved to is in a
+    /// client-only folder (ruling 4): the real file decides, so a link cannot hide a client file.
+    fn check_client_folder(&self, importer: &str, specifier: &str, canonical: &Path) -> Result<(), anyhow::Error> {
+        let Some((index, folder)) = self.owners.client_folder_of(canonical) else { return Ok(()) };
+        let why = self.owners.client_folder_why(index, folder);
+        Err(self.refuse_client(importer, specifier, Some(self.owners.name(canonical)), why))
+    }
+
+    /// Whether the import `specifier` of the file `importer` (a module id) is a relative path that, joined as text to the
+    /// importer's canonical directory, lands in a client-only folder: the `?optional` step blanks a type-only import of
+    /// it (ruling 8). A path that the text does not settle (a link, an importer that cannot be made canonical) is no
+    /// such path, so the import stays and the resolve hook judges its real file (fail closed).
+    fn names_client_file(&self, importer: &str, specifier: &str) -> bool {
+        let bare = split_query(specifier).0;
+        if !(bare.starts_with("./") || bare.starts_with("../")) {
+            return false;
+        }
+        let Ok(importer) = Path::new(split_query(importer).0).canonicalize() else { return false };
+        let Some(dir) = importer.parent() else { return false };
+        self.owners.client_folder_of(&joined(dir, bare)).is_some()
     }
 
     /// Whether the module `importer` is a file of the npm package `react-dom` itself, by its canonical path: its imports
@@ -898,6 +993,9 @@ impl ServerModulePlugin {
             return Err(self.refuse_with(label, specifier, missing()));
         }
         let canonical = check_package_file(&self.owners.app, &dir, &file).map_err(|refusal| self.refuse(importer, specifier, refusal))?;
+        // Ruling 5a: the file that the entry resolves to, so `exports` cannot publish a file of a client-only folder to
+        // server code; for an own file and for a peer's entry alike.
+        self.check_client_folder(importer, specifier, &canonical)?;
         if target_package != importer_package {
             self.members
                 .check(importer, specifier, label, &package, &canonical, &dir)
@@ -949,7 +1047,7 @@ impl OptionalJudge for ServerJudge<'_> {
     }
 
     fn is_client_code(&self, specifier: &str) -> bool {
-        client_module(specifier).is_some()
+        client_module(specifier).is_some() || self.plugin.names_client_file(self.importer, specifier)
     }
 }
 
@@ -1112,6 +1210,9 @@ impl Plugin for ServerModulePlugin {
             check_read(&self.owners.app, Path::new(importer_file), split_query(specifier).0, Path::new(file))
         };
         let canonical = checked.map_err(|refusal| self.refuse(importer, specifier, refusal))?;
+        // Ruling 5b: after the cross refusal, on the canonical file that the read rule gives (a target that cannot be
+        // made canonical is refused above), so the file that loads is the file that is judged.
+        self.check_client_folder(importer, specifier, &canonical)?;
         self.record(importer, specifier, &canonical, id);
         Ok(None)
     }
@@ -2192,6 +2293,9 @@ struct ImportScan {
     requires: Vec<RequireCall>,
     /// The number of `try` blocks of the current function around the visited node.
     tries: u32,
+    /// The walk of the source files of the guard (ruling 10): a type-only import or re-export is no import. The scan
+    /// of the output leaves it off (the output has no type imports).
+    skip_type_only: bool,
 }
 
 impl ImportScan {
@@ -2238,14 +2342,23 @@ impl<'a> Visit<'a> for ImportScan {
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if self.skip_type_only && crate::package_imports::optional::is_type_only(it) {
+            return;
+        }
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        if self.skip_type_only && it.export_kind.is_type() {
+            return;
+        }
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
+        if self.skip_type_only && crate::package_imports::optional::is_type_only_export(it) {
+            return;
+        }
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }
 
@@ -2534,6 +2647,51 @@ mod tests {
         }
     }
 
+    /// Plan wrong-side-imports, ruling 13: the build of a stored step module (`StepBuild::Step`) refuses a file of a
+    /// client-only folder too, with the chain from the step.
+    #[tokio::test]
+    async fn a_stored_step_module_refuses_a_client_only_file() {
+        let temp = ferrobase_testlog::private_tempdir();
+        let package = temp.path().join("packages/notes");
+        std::fs::create_dir_all(package.join("migrations")).unwrap();
+        std::fs::create_dir_all(package.join("client")).unwrap();
+        std::fs::write(
+            package.join("migrations/0002_x.data.ts"),
+            "import { a } from '../client/a'\nexport default { up: () => a, down: () => a }\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("client/a.ts"), "export const a = 1\n").unwrap();
+        let app = temp.path().canonicalize().unwrap();
+        let notes = crate::package_imports::ImportingPackage {
+            name: "notes".into(),
+            npm: Some("@t/notes".into()),
+            dir: package.canonicalize().unwrap(),
+            schema: None,
+            exports: crate::package_imports::PackageExports::default(),
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            client_only: vec!["client".into()],
+        };
+        let imports = PackageImports::new(vec![notes], BTreeMap::new()).unwrap();
+        let input = ServerPackageInput { name: "notes", dir: &package, entry: None, version: "1.0.0", fields_module: None, seed: None };
+        let reads = Arc::new(Reads::default());
+        let result = build_in_span(&app, &[input], &imports, "app", &reads, &mut Vec::new(), StepBuild::Step("notes/0002_x")).await;
+        let found = match &result {
+            Err(BuildError::ClientCodeImported { importer, import, chain, .. }) => {
+                Some((importer.as_str(), import.as_str(), chain.clone()))
+            }
+            _ => None,
+        };
+        let step = "packages/notes/migrations/0002_x.data.ts";
+        assert_eq!(
+            found,
+            Some((step, "../client/a", vec![step.to_string(), "packages/notes/client/a.ts".to_string()])),
+            "{:?}",
+            result.as_ref().err()
+        );
+    }
+
     /// A server file that cannot be read is an error, not a guard with no server code. The file here is a directory: the
     /// read fails for each user, also for the one that can read everything.
     #[test]
@@ -2611,6 +2769,38 @@ mod tests {
         assert!(!companion.contains(&x), "the server/ of a companion");
         let js = ServerCode::load(app.path(), &ServerEntries::new(), &PackageImports::default(), &[client(None)]).unwrap();
         assert!(js.contains(&x), "the server/ of a JS client package");
+    }
+
+    /// Plan wrong-side-imports, ruling 10: the walk of the guard does not enter a client-only folder of the map, so a
+    /// server file's import of a client file (which the server build refuses) does not make that file server code.
+    #[test]
+    fn the_guard_does_not_enter_a_client_only_folder() {
+        let app = ferrobase_testlog::private_tempdir();
+        let package = app.path().join("packages/notes");
+        std::fs::create_dir_all(package.join("client")).unwrap();
+        std::fs::create_dir_all(package.join("lib")).unwrap();
+        std::fs::write(package.join("seed.ts"), "import './client/x'\nimport './lib/y'\nexport default function seed() {}\n").unwrap();
+        std::fs::write(package.join("client/x.ts"), "export {}\n").unwrap();
+        std::fs::write(package.join("lib/y.ts"), "export {}\n").unwrap();
+        let dir = package.canonicalize().unwrap();
+        let notes = |client_only: Vec<String>| crate::package_imports::ImportingPackage {
+            name: "notes".into(),
+            npm: Some("@t/notes".into()),
+            dir: dir.clone(),
+            schema: None,
+            exports: crate::package_imports::PackageExports::default(),
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            client_only,
+        };
+        let (x, y) = (dir.join("client/x.ts"), dir.join("lib/y.ts"));
+        let plain = PackageImports::new(vec![notes(Vec::new())], BTreeMap::new()).unwrap();
+        let code = ServerCode::load(app.path(), &ServerEntries::new(), &plain, &[]).unwrap();
+        assert_eq!((code.contains(&x), code.contains(&y)), (true, true), "no client-only folder");
+        let only = PackageImports::new(vec![notes(vec!["client".into()])], BTreeMap::new()).unwrap();
+        let code = ServerCode::load(app.path(), &ServerEntries::new(), &only, &[]).unwrap();
+        assert_eq!((code.contains(&x), code.contains(&y)), (false, true), "client.only: ['client']");
     }
 
     /// The entry of a package is the `server` of its compiled manifest, which the caller declares: a file that only the

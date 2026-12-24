@@ -20,7 +20,10 @@ use oxc::{
     allocator::Allocator,
     ast::{
         AstKind,
-        ast::{Expression, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, JSXMemberExpressionObject, ModuleDeclaration},
+        ast::{
+            ExportFromDeclaration, Expression, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, JSXMemberExpressionObject,
+            ModuleDeclaration,
+        },
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -65,8 +68,9 @@ pub(crate) trait OptionalJudge {
     /// Whether `npm` names a package of the map: an installed package, a `peerSources` entry or an entry of the shell's
     /// `optionalPackages`.
     fn names_package(&self, npm: &str) -> bool;
-    /// Whether the import `specifier` names client code that this build refuses (plan wrong-side-imports, ruling 8):
-    /// a type-only import or re-export of it is blanked, as no import.
+    /// Whether the import `specifier` names client code that this build refuses (plan wrong-side-imports, ruling 8): a
+    /// fixed client module, or a relative path into a client-only folder. A type-only import or re-export of it is
+    /// blanked, as no import.
     fn is_client_code(&self, specifier: &str) -> bool;
 }
 
@@ -113,9 +117,7 @@ pub(crate) fn rewrite(
                 let specifier = export.source.value.as_str();
                 // Ruling 8: the step does not rely on the TypeScript step to remove a re-export whose names are all
                 // `type` (that step keeps `import { type X } from 's'` as `import 's'`).
-                let type_only = export.export_kind.is_type()
-                    || (!export.specifiers.is_empty() && export.specifiers.iter().all(|specifier| specifier.export_kind.is_type()));
-                if type_only && specifier.is_some_and(|specifier| step.judge.is_client_code(specifier)) {
+                if is_type_only_export(export) && specifier.is_some_and(|specifier| step.judge.is_client_code(specifier)) {
                     edits.push(step.blank(export.span, ""));
                 } else if !export.export_kind.is_type() {
                     step.no_form(specifier, export.source.span, "export { … } from")?;
@@ -328,8 +330,14 @@ impl Step<'_> {
     }
 }
 
+/// Whether the re-export gives types only: `export type { … } from`, or named re-exports that are all `type`.
+pub(crate) fn is_type_only_export(export: &ExportFromDeclaration<'_>) -> bool {
+    export.export_kind.is_type()
+        || (!export.specifiers.is_empty() && export.specifiers.iter().all(|specifier| specifier.export_kind.is_type()))
+}
+
 /// Whether the import declaration gives types only: `import type …`, or named imports that are all `type`.
-fn is_type_only(import: &ImportDeclaration<'_>) -> bool {
+pub(crate) fn is_type_only(import: &ImportDeclaration<'_>) -> bool {
     if import.import_kind.is_type() {
         return true;
     }

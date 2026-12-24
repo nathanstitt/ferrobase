@@ -186,10 +186,10 @@ impl PackageImports {
 
     /// Whether the module text `code` may need the `?optional` step (ruling 10): it has a `?optional` import, or it names
     /// a package of the map (a type-only import of it is dropped, ruling 18), or, for the server build, it may name a
-    /// fixed client module (a type-only import of it is dropped, ruling 8 of plan wrong-side-imports). A cheap test
-    /// before the parse.
+    /// fixed client module or the last part of a client-only folder (a type-only import of it is dropped, ruling 8 of
+    /// plan wrong-side-imports). A cheap test before the parse.
     pub(crate) fn wants_optional_step(&self, code: &str, side: Side) -> bool {
-        if code.contains(optional::QUERY) || (side == Side::Server && crate::server_module::names_client_module(code)) {
+        if code.contains(optional::QUERY) || (side == Side::Server && self.may_name_client_code(code)) {
             return true;
         }
         let named = |npm: &str| code.contains(npm);
@@ -197,6 +197,17 @@ impl PackageImports {
             .iter()
             .any(|package| package.npm.as_deref().is_some_and(named) || package.peer_sources.values().any(|source| named(source)))
             || self.shell_optional.values().any(|listed| named(listed))
+    }
+
+    /// Whether `code` may name client code of the server build: a fixed client module, or the last part of a client-only
+    /// folder of a package of the map.
+    fn may_name_client_code(&self, code: &str) -> bool {
+        crate::server_module::names_client_module(code)
+            || self
+                .packages
+                .iter()
+                .flat_map(|package| &package.client_only)
+                .any(|folder| folder.rsplit('/').next().is_some_and(|last| !last.is_empty() && code.contains(last)))
     }
 
     /// The judgement of the import `specifier` of `importer` (spec 14.4.3, rulings 6-8). `None`: the import names no
