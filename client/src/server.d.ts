@@ -151,18 +151,42 @@ declare module 'ferrobase:server' {
             | { readonly delete: A; readonly id: string }
     }[Address]
 
+    /** A name of a `fields` list: `id`, `_version` or a field of the collection. `id` and `_version` are always returned. */
+    type ReadField<A extends Address> = (keyof InferRow<Handle<A>> & string) | '_version'
+    /** A record of a read with `fields`: `id`, `_version` and the named fields. */
+    export type Picked<A extends Address, F extends string> = Pick<InferRow<Handle<A>>, Extract<F | 'id', keyof InferRow<Handle<A>>>> & {
+        readonly _version: number
+        readonly expand?: Record<string, unknown>
+    }
+    /** An expand path: the full related records, or `{ path, fields }` for only those fields of the related records. */
+    export type ExpandPath = string | { readonly path: string; readonly fields: readonly string[] }
+    type FindQuery<A extends Address> = {
+        readonly where?: Where<A>
+        readonly orderBy?: OrderBy<A>
+        readonly limit?: number
+        /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
+        readonly expand?: readonly ExpandPath[]
+        /** The largest size of the answer, in bytes. Not with `expand`: that is a `TypeError`. */
+        readonly maxBytes?: number
+    }
+
+    // One signature, not two overloads: a wrong `where` keeps its own error (TS2322), not "No overload matches this call".
+    type FieldList<A extends Address> = readonly ReadField<A>[] | undefined
+    /** The record of a read: `Rec<A>` with no `fields`, else `Picked<A, ...>`. */
+    type ReadRecord<A extends Address, F> = F extends readonly string[] ? Picked<A, F[number]> : Rec<A>
+
     export interface ReadDb {
-        get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
-        find<A extends Address>(
+        /** With `fields`, the record has only `id`, `_version` and the named fields. */
+        get<A extends Address, const F extends FieldList<NoInfer<A>> = undefined>(
             collection: A,
-            query?: {
-                readonly where?: Where<NoInfer<A>>
-                readonly orderBy?: OrderBy<NoInfer<A>>
-                readonly limit?: number
-                /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
-                readonly expand?: readonly string[]
-            }
-        ): Promise<Rec<A>[]>
+            id: string,
+            options?: { readonly fields?: F }
+        ): Promise<ReadRecord<A, F> | null>
+        /** With `fields`, each record has only `id`, `_version` and the named fields. */
+        find<A extends Address, const F extends FieldList<NoInfer<A>> = undefined>(
+            collection: A,
+            query?: FindQuery<NoInfer<A>> & { readonly fields?: F }
+        ): Promise<ReadRecord<A, F>[]>
     }
     /** The function of a measure of `db.aggregate`. */
     export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'

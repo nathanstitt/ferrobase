@@ -5724,6 +5724,22 @@ export async function mayDelete(user: User, id: string): Promise<boolean> {
 }
 ```
 
+`fields` makes a read return less data. `db.get(collection, id, { fields })` and `db.find(collection, { fields, ... })` give each record with only `id`, `_version` and the fields in the list. The TypeScript type of the record has only those keys. An empty list gives `id` and `_version`. `where` and `orderBy` can use fields that are not in the list. An item of `expand` is a path, which gives the full related records, or `{ path, fields }`, which gives only those fields of the related records. A field rule applies as in a read with no list: a field that the reader cannot see is not in the record. These lists are not correct and give `invalid_request`: a name that the collection does not have, a name two times, and a path with a field list that is two times in `expand`. `id` and `_version` are always in the record, so you can put them in the list, and they change nothing. An entry that is not a text throws `TypeError`.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function titles(): Promise<string[]> {
+    const notes = await db.find('notes/notes', {
+        fields: ['title'],
+        where: { private: { _eq: false } },
+        orderBy: [{ field: 'count', direction: 'desc' }],
+        expand: [{ path: 'author', fields: ['name'] }],
+    })
+    return notes.map((note) => note.title)
+}
+```
+
 `newId()` makes a ULID, as `newId` of `@ferrobase/client` does. `log` writes an event (see "The log").
 
 ```ts
