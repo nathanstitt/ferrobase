@@ -672,6 +672,82 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(server.names(), ["one"]);
 }
 
+/// The bundle of the burst test: two empty `after` hooks of a create of a note, each with a mark at its first turn, a
+/// public route with a mark at its first turn, and a top-level gate `load` that holds the one load that takes it. The
+/// first load of each thread runs before the test makes the gate, so it throws there; so does each load after the one
+/// that took the gate.
+const BURST: &str = "import { hooks, routes } from 'ferrobase:server'
+try { __test.block('load') } catch {}
+hooks.after('notes/notes', 'create', async () => { __test.mark('after') })
+hooks.after('notes/notes', 'create', async () => { __test.mark('after') })
+routes.get('/ping', () => { __test.mark('route'); return Response.json({ ok: true }) }, { public: true })
+";
+
+/// G105, ruling 5: the cargo form of the burst bar. The load of the first `after` run holds the one shared thread at
+/// the gate `load`. Then the other `after` runs fill the cap of the class and the backlog, and a public route takes its
+/// place: each begin waits in the mailbox of the thread. The test opens the gate. The route must start before the
+/// loads of the queued `after` runs (the route class goes first), and no run is lost, fails (a start past its deadline
+/// ends `timeout`) or abandons its thread. The timer is held: no limit comes, so the order and the counts alone decide.
+#[test]
+fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
+    // 4 notes, two hooks each: 8 runs. 4 fill the cap of `after` runs, 4 wait in the backlog.
+    const NOTES: usize = 4;
+    const AFTER_CAP: usize = 4;
+    let settings = PoolSettings { after_calls: AFTER_CAP, route_calls: 4, ..settings() };
+    let server = server_with(SCHEMA, BURST, settings, HookLimits::default());
+    let runtime = support::tokio_runtime_with(&server.events);
+    let load_gate = server.pool.shared_gate_for_tests(0, "load");
+    let ops = (0..NOTES).map(|index| insert_note(&format!("n{index}"), "burst", "alice")).collect();
+    server.write(&alice(), ops).unwrap();
+    seen(&server.pool, "block:load");
+    wait_for(&server.pool, |counts| counts.after_running == AFTER_CAP && counts.after_queued == 2 * NOTES - AFTER_CAP);
+    support::wait_for_shared(&server.pool, |counts| counts.begun_calls == 4);
+    let matched = match server.pool.find_route("notes", "GET", "/ping") {
+        ferrobase_js::RouteLookup::Found(found) => found,
+        other => panic!("GET /ping finds no route: {other:?}"),
+    };
+    let request = ferrobase_js::RouteRequest {
+        matched,
+        method: "GET".to_string(),
+        url: "https://app.test/ping".to_string(),
+        headers: Vec::new(),
+        caller: None,
+        client: None,
+        body: None,
+        request_id: "request-ping".to_string(),
+    };
+    let limits =
+        ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::from_secs(5) };
+    let pool = server.pool.clone();
+    let route = ferrobase_log::spawn_on(runtime.handle(), async move { pool.route(request, limits).await });
+    support::wait_for_shared(&server.pool, |counts| counts.begun_calls == 5);
+    load_gate.send(()).unwrap();
+    let answer = runtime.block_on(async {
+        match tokio::time::timeout(HANG_GUARD, route).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(error)) => panic!("the route task ended: {error}"),
+            Err(_) => panic!("the route did not answer in {HANG_GUARD:?}; counts {:?}", server.pool.counts()),
+        }
+    });
+    runtime.block_on(settle(&server.pool));
+    let marks: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|text| text.starts_with("mark:")).collect();
+    let before_route = marks.iter().take_while(|text| *text != "mark:route").count();
+    assert_eq!(
+        before_route, 1,
+        "the route starts right after the run whose load held the thread, before the loads of the queued after runs: {marks:?}"
+    );
+    let answer = match answer {
+        ferrobase_js::RouteResponse::Head { status, .. } => (status, String::new()),
+        ferrobase_js::RouteResponse::Error { status, code, .. } => (status, code),
+    };
+    assert_eq!(answer, (200, String::new()), "the route answers 200");
+    assert_eq!(server.pool.counts().abandoned, 0, "no thread is abandoned");
+    let (failed, lost, dropped) =
+        (server.events("after_hook_failed"), server.events("after_hook_lost"), server.events("after_hook_dropped"));
+    assert!(failed.is_empty() && lost.is_empty() && dropped.is_empty(), "no run fails or is lost: {failed:?} {lost:?} {dropped:?}");
+    assert_eq!(marks.iter().filter(|text| *text == "mark:after").count(), 2 * NOTES, "each run started: {marks:?}");
+}
+
 #[tokio::test]
 async fn a_hooked_write_of_an_after_hook_takes_a_server_session() {
     let server = server(
