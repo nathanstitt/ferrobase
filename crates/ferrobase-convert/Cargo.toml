@@ -25,6 +25,8 @@ serde.workspace = true
 # `unbounded_depth`: a docx model nests deeper than the recursion limit of serde_json (128). The parse of a model turns
 # that limit off on its own deserializer, after `model_depth::depth_within` has bounded the depth.
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+# The one JSON parse boundary: the headers and models of the worker parse through it (or after its `check_text`).
+ferrobase-json = { path = "../ferrobase-json" }
 # The path of the field of a model that does not deserialize, for the log line of the failure.
 serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }

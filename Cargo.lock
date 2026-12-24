@@ -2159,6 +2159,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-react-compiler",
  "ferrobase-spawn",
  "ferrobase-testlog",
@@ -2240,6 +2241,7 @@ name = "ferrobase-convert"
 version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
+ "ferrobase-json",
  "ferrobase-spawn",
  "ferrobase-testlog",
  "fontconfig-parser",

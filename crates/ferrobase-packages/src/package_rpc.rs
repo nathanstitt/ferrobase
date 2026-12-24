@@ -355,12 +355,11 @@ impl CallerDb {
             Value::Null => None,
             // A Rust package can build the filter from any data, not only from checked JSON: the check refuses a token
             // key before the text is parsed again.
-            other => Some(
-                ferrobase_json::check_value(&other)
-                    .map_err(|error| error.to_string())
-                    .and_then(|()| condition_from_str(&other.to_string()))
-                    .map_err(|_| RustRpcError::new("invalid_expression", "the filter is not a valid condition"))?,
-            ),
+            other => {
+                let invalid = || RustRpcError::new("invalid_expression", "the filter is not a valid condition");
+                ferrobase_json::check_value(&other).map_err(|_| invalid())?;
+                Some(condition_from_str(&other.to_string()).map_err(|_| invalid())?)
+            }
         };
         let (db, user) = (self.call.cx.db().clone(), self.call.identity.user.clone());
         let read = ferrobase_spawn::spawn_blocking(move || db.find_for_user(&user, &collection, filter.as_ref())).await;

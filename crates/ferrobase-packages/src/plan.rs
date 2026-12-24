@@ -287,7 +287,7 @@ fn change_json(change: &Change, installed: &[Installed]) -> serde_json::Value {
         Change::Install(manifest, source) | Change::Upgrade(manifest, source) | Change::Downgrade(manifest, source) => (
             kind_text(manifest.kind).to_owned(),
             serde_json::Value::String(manifest.version.clone()),
-            serde_json::from_str(source).unwrap_or_else(|_| serde_json::Value::String(source.clone())),
+            ferrobase_json::from_str(source).unwrap_or_else(|_| serde_json::Value::String(source.clone())),
         ),
         Change::Uninstall(_) => (from.map_or_else(String::new, |item| item.kind.clone()), serde_json::Value::Null, serde_json::Value::Null),
     };

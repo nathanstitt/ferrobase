@@ -266,7 +266,7 @@ fn read_entry(bytes: &[u8], key: &str) -> Option<Entry> {
     if check != hex(&Sha256::digest(body.as_bytes())) {
         return None;
     }
-    let entry: Entry = serde_json::from_str(body).ok()?;
+    let entry: Entry = ferrobase_json::from_str(body).ok()?;
     (entry.format == CACHE_FORMAT && entry.key == key).then_some(entry)
 }
 

@@ -1448,7 +1448,7 @@ fn schema_files(app: &Path) -> Result<BTreeSet<PathBuf>, BuildError> {
     if let Some(root) = client {
         let manifest = root.join("package.json");
         let text = std::fs::read_to_string(&manifest).map_err(io("read", &manifest))?;
-        let target = serde_json::from_str::<serde_json::Value>(&text)
+        let target = ferrobase_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|json| json.get("exports").and_then(|e| e.get("./schema")).and_then(serde_json::Value::as_str).map(String::from));
         files.extend(target.and_then(|target| root.join(target).canonicalize().ok()));

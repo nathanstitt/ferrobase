@@ -498,7 +498,7 @@ fn read_json(app: &Path, path: &Path) -> Result<serde_json::Value, BuildError> {
 }
 
 fn parse_json(app: &Path, path: &Path, bytes: Vec<u8>) -> Result<serde_json::Value, BuildError> {
-    serde_json::from_slice(&bytes).map_err(|error| fail(format!("{} is not valid JSON: {error}", sources::display(app, path))))
+    ferrobase_json::from_slice(&bytes).map_err(|error| fail(format!("{} is not valid JSON: {error}", sources::display(app, path))))
 }
 
 /// Whether each part of `rel` below `base` is an entry of its directory with exactly that name, as read from the

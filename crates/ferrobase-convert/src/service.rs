@@ -537,6 +537,8 @@ fn parse_value(text: &str) -> Result<serde_json::Value, Cause> {
     if !depth_within(text.as_bytes(), MAX_MODEL_DEPTH) {
         return Err(Cause::TooDeep);
     }
+    // The parse turns the recursion limit off, so it keeps its own deserializer; the token check runs first.
+    ferrobase_json::check_text(text.as_bytes()).map_err(|_| Cause::BadData)?;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
     let model = serde::Deserialize::deserialize(&mut deserializer).map_err(|_| Cause::BadData)?;
@@ -748,7 +750,7 @@ async fn exchange(
 /// the answer is checked: a good answer has data and no error; a failed one has an error and no data.
 async fn read_answer(stdout: &mut ChildStdout) -> Result<(Answer, Option<Vec<u8>>), Cause> {
     let header = read_frame_async(stdout, MAX_HEADER_BYTES).await.map_err(Cause::Frame)?;
-    let answer: Answer = serde_json::from_slice(&header).map_err(|_| Cause::BadHeader)?;
+    let answer: Answer = ferrobase_json::from_slice(&header).map_err(|_| Cause::BadHeader)?;
     let consistent = if answer.ok { answer.error.is_none() && answer.has_data } else { answer.error.is_some() && !answer.has_data };
     if !consistent {
         return Err(Cause::Inconsistent);
