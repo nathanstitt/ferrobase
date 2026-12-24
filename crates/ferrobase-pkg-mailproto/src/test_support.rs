@@ -127,6 +127,10 @@ pub const DEFAULT_CATALOGUE: [RegistryDecl; 3] = [crate::EXTRACT, crate::DELIVER
 pub struct RecordingPush {
     sent: watch::Sender<Vec<PushRequest>>,
     devices: Mutex<std::collections::BTreeSet<String>>,
+    /// When true, the future of each send panics ([`RecordingPush::set_panics`]).
+    panics: std::sync::atomic::AtomicBool,
+    /// Each send future that panics holds a clone until its drop ([`RecordingPush::live_sends`]).
+    live: Arc<()>,
 }
 
 impl std::fmt::Debug for RecordingPush {
@@ -152,6 +156,26 @@ impl RecordingPush {
     pub fn watch(&self) -> watch::Receiver<Vec<PushRequest>> {
         self.sent.subscribe()
     }
+
+    /// When `panics` is true, the future of each later send panics, and it records no request.
+    pub fn set_panics(&self, panics: bool) {
+        self.panics.store(panics, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The number of send futures that panic and are not dropped yet: 0 when no task of a send is left.
+    #[must_use]
+    pub fn live_sends(&self) -> usize {
+        Arc::strong_count(&self.live).saturating_sub(1)
+    }
+}
+
+/// A send of [`RecordingPush`] that panics; it holds `live` until its drop.
+///
+/// # Panics
+/// Always: this is the panic of the test.
+async fn failing_send(live: Arc<()>) -> Result<AppPushCounts, ferrobase_js::push::AppPushRefusal> {
+    let _live = live;
+    panic!("the test push service fails")
 }
 
 /// The handle of the context over a shared [`RecordingPush`].
@@ -159,6 +183,9 @@ struct PushHandle(Arc<RecordingPush>);
 
 impl AppPush for PushHandle {
     fn send(&self, request: PushRequest) -> AppPushFuture {
+        if self.0.panics.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(failing_send(Arc::clone(&self.0.live)));
+        }
         let devices = self.0.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let sent = match &request.target {
             AppPushTarget::Users(users) => users.iter().filter(|user| devices.contains(*user)).count(),

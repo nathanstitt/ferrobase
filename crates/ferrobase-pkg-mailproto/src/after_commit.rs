@@ -236,8 +236,8 @@ pub struct AfterCommitRunner {
     /// The crash seam of the tests: the task does not start and `wake` does nothing. Always false without the feature
     /// `test-support`.
     paused: AtomicBool,
-    /// The read seam of the tests: each read of the message of a row fails. Always false without the feature
-    /// `test-support`.
+    /// The read seam of the tests (feature `test-support`): each read of the message of a row fails.
+    #[cfg(feature = "test-support")]
     read_fault: AtomicBool,
     /// The rows whose last write failed, with the time (ms) before which no pass runs them. A hold whose time came goes
     /// at the next wait of the task, and a delete of its row ends it, so the map holds at most the rows whose hold runs.
@@ -254,6 +254,7 @@ impl Default for AfterCommitRunner {
             gate: tokio::sync::Mutex::new(()),
             counts: watch::Sender::new(RunnerCounts::default()),
             paused: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
             read_fault: AtomicBool::new(false),
             held: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -710,6 +711,7 @@ pub(crate) async fn delete_rows(inst: &Arc<MailInstance>, ids: Vec<String>) -> b
 
 /// The index row of `message` (a whole row, ruling 30); `None` when it is gone; `Err` with a code when the read failed.
 async fn read_message(inst: &Arc<MailInstance>, message: &str) -> Result<Option<ferrobase_data::Row>, String> {
+    #[cfg(feature = "test-support")]
     if inst.after_commit.read_fault.load(Ordering::Relaxed) {
         return Err("read_fault".to_string());
     }

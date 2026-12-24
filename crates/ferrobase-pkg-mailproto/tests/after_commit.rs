@@ -589,6 +589,29 @@ async fn no_device_is_no_error() {
     }
 }
 
+/// Task 12 re-review N2: a push service whose send panics. The drain catches the panic in the task of the send and writes
+/// one `warn` line `mail_push_failed` with the code `task_failed`; no task of the send is left, and the push row goes. The
+/// twin: the same send with no panic writes no such line and counts one push.
+#[tokio::test]
+async fn a_panicking_push_service_is_one_warn_line() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    for (id, panics) in [("n2-a", false), ("n2-b", true)] {
+        fx.h.push().set_panics(panics);
+        let m = one(&deliver(&inst, vec![ann()], id, "Panic").await);
+        inst.after_commit.run_due(&inst).await;
+        let (log, sent) = ferrobase_testlog::capture_async(inst.push_batch.drain(&inst)).await;
+        let failed: Vec<_> = lines(&log, "mail_push_failed", None)
+            .into_iter()
+            .filter(|line| line.field("code") == Some("task_failed") && line.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!((sent, failed.len()), (usize::from(!panics), usize::from(panics)), "{id}: {:?}", log.events);
+        assert_eq!(fx.h.push().live_sends(), 0, "{id}: no task of the send is left");
+        assert!(rows_of(&fx.h, &m).iter().all(|row| row.kind != "push"), "{id}: {:?}", rows_of(&fx.h, &m));
+    }
+}
+
 /// N7 (Review Focus 6) with N4c and N4d: the crash seam cuts between the commit and the run. The commit holds exactly one
 /// `delivered`, one `push` (ann) and one hook row, and nothing ran. A restart runs each one time: `mailproto.delivered`
 /// gets `{ message, mailbox, thread, users, verdict }`, the hook runs, and ann has one entry; the drain sends one push
@@ -941,18 +964,47 @@ async fn a_stale_hold_does_not_end_the_wait() {
     let fx = fixture(MailHarness::with_registry(&[("notifyBatch", "1h")], DELIVERED_CODE).await.with_after_commit_paused());
     let inst = fx.h.offline_instance();
     verdict(&inst, Verdict::Accept);
-    one(&deliver(&inst, vec![ann()], "r1-a", "First").await);
+    let first = one(&deliver(&inst, vec![ann()], "r1-a", "First").await);
     inst.after_commit.run_due(&inst).await;
     assert_eq!(inst.push_batch.pending(&fx.ann), 1, "the push row is batched and parked");
-    one(&deliver(&inst, vec![ann()], "r1-b", "Second").await);
+    let second = one(&deliver(&inst, vec![ann()], "r1-b", "Second").await);
+    let (first_push, second_delivered, second_push) =
+        (row_id(&fx.h, "push", &first), row_id(&fx.h, "delivered", &second), row_id(&fx.h, "push", &second));
     fx.h.database().enter_read_only().await.expect("the read-only mode");
     assert_eq!(inst.push_batch.drain(&inst).await, 1, "the push goes; its delete fails");
-    assert_eq!(inst.after_commit.held_rows().len(), 1, "the parked row is held");
+    assert_eq!(held(&inst), BTreeSet::from([first_push]), "the parked row is held");
 
     fx.h.clock().set(T0 + 2 * MINUTE);
     inst.after_commit.run_due(&inst).await;
     assert_eq!(inst.after_commit.next_wait(&inst).await, Duration::from_millis(60_000), "the rest of the live hold");
-    assert_eq!(inst.after_commit.held_rows().len(), 2, "the delivered and the push row of r1-b; no stale hold");
+    assert_eq!(
+        held(&inst),
+        BTreeSet::from([second_delivered.clone(), second_push.clone()]),
+        "the delivered and the push row of r1-b; no stale hold"
+    );
+
+    // Task 12 re-review N3: a delete that works ends the hold of its row before the time of the hold: the push row of
+    // r1-b, whose park failed, is in the batch, and the drain deletes it.
+    fx.h.database().leave_read_only();
+    assert_eq!(inst.push_batch.drain(&inst).await, 1, "the push of r1-b goes; its delete works");
+    assert!(rows_of(&fx.h, &second).iter().all(|row| row.kind != "push"), "{:?}", rows_of(&fx.h, &second));
+    assert_eq!(held(&inst), BTreeSet::from([second_delivered]), "the deleted row is no longer held");
+}
+
+/// The id of the one row of `kind` of `message` in `_mailproto_after_commit`.
+fn row_id(h: &MailHarness, kind: &str, message: &str) -> String {
+    let params = [kind.to_string(), message.to_string()];
+    h.cx()
+        .db()
+        .read(move |conn| {
+            conn.query_row("SELECT id FROM _mailproto_after_commit WHERE kind = ?1 AND message = ?2", params, |row| row.get::<_, String>(0))
+        })
+        .unwrap_or_else(|error| panic!("the {kind} row of {message}: {error}"))
+}
+
+/// The ids of the rows that the runner of `inst` holds.
+fn held(inst: &MailInstance) -> BTreeSet<String> {
+    inst.after_commit.held_rows().into_iter().collect()
 }
 
 /// Re-review R2 (security C27): a drain that fails gives its entries back, and then at most 100 entries of a user keep
