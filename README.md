@@ -1643,7 +1643,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
-| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
+| 503 | `server_busy`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2`. `hook_timeout` has no `Retry-After`: the hook limits count CPU time, so the same request passes the same limit again |
 | 504 | `timeout` (a call) |
 | 507 | `no_space` (`POST files`: the file store has no space left) |
 

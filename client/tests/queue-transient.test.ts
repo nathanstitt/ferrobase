@@ -92,7 +92,7 @@ afterEach(() => {
     vi.useRealTimers()
 })
 
-describe('a transient refusal of a queued write', () => {
+describe('a refusal of a queued write that a repeat does not cure', () => {
     it('server_error is a refusal: the write goes to the refused list with its code and is not sent again (a hook that throws throws again)', async () => {
         const { queue, socket, write, frame } = await oneOnTheWire()
         refuse(socket, frame, 'server_error')
@@ -129,7 +129,9 @@ describe('a transient refusal of a queued write', () => {
             frames: 1,
         })
     })
+})
 
+describe('a transient refusal of a queued write', () => {
     it.each(['storage', 'server_busy'])('%s keeps the entry and sends it again with the same key', async (code) => {
         const { queue, socket, write, frame, faults } = await oneOnTheWire()
         refuse(socket, frame, code)

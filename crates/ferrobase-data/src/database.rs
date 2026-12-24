@@ -9391,7 +9391,8 @@ impl Database {
     ///
     /// A refusal that is a decision about the ops is stored with the key, also `rejected` (with its `reason`
     /// and `field`) and `rule_denied` of a hook; a repeat gets it again and runs no hook. `server_error`,
-    /// `hook_timeout` and `server_busy` are not stored: the client may send the write again.
+    /// `hook_timeout` and `server_busy` are not stored: a later write with the same key runs again. The client sends
+    /// it again only after `server_busy`.
     ///
     /// # Errors
     ///

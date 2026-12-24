@@ -526,7 +526,9 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "conflict" => app(409),
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
-        "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
+        "server_busy" => with_retry_after(503, app(503)),
+        // No `Retry-After`: the hook limits count CPU time, so the same request passes the same limit again.
+        "hook_timeout" => app(503),
         "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
         _ => server_error(),
     }
@@ -778,11 +780,12 @@ mod tests {
         }
     }
 
-    /// Minor 6 and ruling 13: a 503 and a 429 carry `retryAfter`; the other answers do not.
+    /// Minor 6 and ruling 13: a 503 and a 429 carry `retryAfter`; the other answers do not. A 503 of `hook_timeout` does
+    /// not either: a repeat passes the same CPU limit again.
     #[test]
     fn a_503_and_a_429_have_retry_after_and_the_others_have_none() {
         assert_eq!(answer(&thrown("server_busy")), (503, "server_busy".to_string(), Some(1)));
-        assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), Some(1)));
+        assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), None));
         assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
         assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
         assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));
