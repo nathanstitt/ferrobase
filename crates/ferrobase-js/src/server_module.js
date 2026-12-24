@@ -215,11 +215,6 @@ class FerrobaseError extends ErrorConstructor {
     }
 }
 
-// The message of `written_not_sent` when the parse of the reply ran out of memory. Rust gives the same text when the
-// reply is too long to send (`written_text`).
-const WRITTEN_NOT_SENT =
-    'the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }'
-
 function unavailable(name, why) {
     return new FerrobaseError('unavailable_here', `${name} does not work here: ${why}`)
 }
@@ -1940,7 +1935,8 @@ async function askVia(send, message, parse = JSONParse) {
     const request = safeCopy(message, 0, null)
     const answer = parse(await send(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
-    if (answer.notSent === true) throw new FerrobaseError('written_not_sent', WRITTEN_NOT_SENT, { seq: answer.seq })
+    // The message comes from Rust, as the message of the guard of a reply too long to send does.
+    if (answer.notSent === true) throw new FerrobaseError('written_not_sent', answer.message, { seq: answer.seq })
     if (answer.error !== undefined) {
         const error = answer.error
         throw new FerrobaseError(error.code, error.message, {

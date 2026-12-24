@@ -2031,7 +2031,7 @@ struct WrittenHead {
 /// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
 /// error as uncatchable, so a parse that runs out of memory would end the call. Here Rust takes that error from the
 /// context; the mark goes with the error object, and the partial tree is freed. The answer is then
-/// `{ notSent: true, seq, diverged }`, with no prototype and read-only fields: the write is stored, its rows are not
+/// `{ notSent: true, seq, diverged, message }`, with no prototype and read-only fields: the write is stored, its rows are not
 /// sent. Each other exception is thrown again as it was (facts test
 /// `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust`; ruling R22).
 fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
@@ -2051,6 +2051,7 @@ fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>
             not_sent.prop("notSent", Property::from(true))?;
             not_sent.prop("seq", Property::from(seq))?;
             not_sent.prop("diverged", Property::from(head.diverged))?;
+            not_sent.prop("message", Property::from(crate::primitives::WRITTEN_NOT_SENT_MESSAGE))?;
             Ok(not_sent.into_value())
         }
         parsed => parsed,

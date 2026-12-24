@@ -189,13 +189,30 @@ jobs.define('catch-again', async ({ payload }) => {
     if (payload.fail) throw new Error('again')
     return title
 })
+// The update leaves the large title in the record. The job catches the error and goes on with a create.
 jobs.define('not-sent-data', async ({ payload }) => {
     try {
         await db.update('notes/notes', payload.id, { data: { a: 1 } })
-        return 'sent'
+        return ['sent']
     } catch (e) {
-        return e.code + ':' + typeof e.seq
+        await db.create('notes/notes', { title: 'after' })
+        return [e.code, e.seq, e.message]
     }
+})
+// The parse path: the reply of 1 MiB of `{}` fits the guard, and its parse runs out of memory.
+jobs.define('parse-message', async ({ payload }) => {
+    try {
+        await db.update('notes/notes', payload.id, { title: 'x' })
+        return ['sent']
+    } catch (e) {
+        return [e.code, e.seq, e.message]
+    }
+})
+// A record with text that is not ASCII reads back equal (the reply escapes it as \\uXXXX).
+jobs.define('non-ascii', async ({ payload }) => {
+    const made = await db.create('notes/notes', { title: payload.text, data: { text: payload.text } })
+    const changed = await db.update('notes/notes', made.id, { title: payload.text + payload.text })
+    return [made.title, made.data.text, changed.title]
 })
 jobs.define('in-tx', async ({ payload }) => {
     await db.transaction(async (tx) => {
@@ -673,9 +690,83 @@ fn a_reply_longer_than_half_the_call_memory_is_not_sent() {
     let id = test_id("text");
     server.seed(std::slice::from_ref(&id), None);
     server.set_title(&id, "t".repeat(9 * 1024 * 1024));
-    assert_eq!(server.run("not-sent-data", &json!({ "id": id })), Ok(format!("\"{NOT_SENT}\"")));
-    let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().expect("the row");
+    assert_not_sent(&server, &id);
+}
+
+/// The answer of the job `not-sent-data` on the row `id` is `written_not_sent` with the seq of the commit of its update;
+/// the update is stored, and the job goes on with a create. Gives the message of the error.
+fn assert_not_sent(server: &Server, id: &str) -> String {
+    let answer = json_of(server.run("not-sent-data", &json!({ "id": id })));
+    let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id.to_string())).unwrap().expect("the row");
     assert_eq!(record.get("_version"), Some(&Value::Int(2)), "the update is stored");
+    assert_eq!(answer[0], "written_not_sent", "{answer}");
+    assert_eq!(answer[1], json!(server.db.seq().unwrap() - 1), "the seq of the update, before the create: {answer}");
+    assert_eq!(server.count_where("title", "after"), 1, "the job goes on");
+    answer[2].as_str().expect("a message").to_string()
+}
+
+/// Ruling R31: the reply is ASCII only, so one character above U+00FF does not double the JS string of a reply just
+/// under the guard (about 7 MiB in a call of 16 MiB): the guard measures the real length and the error is caught.
+#[test]
+fn a_reply_just_under_the_guard_with_one_wide_char_is_not_sent() {
+    let server = server();
+    let id = test_id("wide");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, format!("{}€", "t".repeat(7 * 1024 * 1024)));
+    assert_not_sent(&server, &id);
+}
+
+/// Ruling R31: one Latin-1 character in a reply of about 7.5 MiB makes no copy of the text when the native reads it.
+#[test]
+fn a_reply_just_under_the_guard_with_one_latin1_char_is_not_sent() {
+    let server = server();
+    let id = test_id("latin");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, format!("{}é", "t".repeat(7 * 1024 * 1024 + 512 * 1024)));
+    assert_not_sent(&server, &id);
+}
+
+/// The ASCII escape of the reply loses nothing: text with é, € and an emoji reads back equal, in a text field and in a
+/// json field, from a create and an update.
+#[test]
+fn a_record_with_text_that_is_not_ascii_reads_back_equal() {
+    let server = server();
+    let text = "é € 😀 ü";
+    let answer = json_of(server.run("non-ascii", &json!({ "text": text })));
+    assert_eq!(answer, json!([text, text, format!("{text}{text}")]));
+}
+
+/// Ruling R20 for the guard path: a run again of the job gets the stored answer of the key, which is above the guard;
+/// it gets the same error with the same seq, and commits nothing.
+#[test]
+fn a_run_again_of_a_reply_above_the_guard_gets_the_same_error() {
+    let server = server();
+    let id = test_id("text");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, "t".repeat(9 * 1024 * 1024));
+    let first = json_of(server.run("not-sent-data", &json!({ "id": id })));
+    let seq = server.db.seq().unwrap();
+    let again = json_of(server.run("not-sent-data", &json!({ "id": id })));
+    assert_eq!(again, first, "the same error and the same seq");
+    assert_eq!(server.db.seq().unwrap(), seq, "a run again commits nothing");
+    assert_eq!(server.count_where("title", "after"), 1, "the create of the catch replays");
+}
+
+/// The guard path and the parse path give the same message.
+#[test]
+fn the_guard_and_the_parse_give_the_same_message() {
+    let server = server();
+    let id = test_id("text");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, "t".repeat(9 * 1024 * 1024));
+    let guarded = assert_not_sent(&server, &id);
+    // A new server: a second job with the same job id would diverge from the stored keys of the first.
+    let server = self::server();
+    let big = test_id("big");
+    server.seed(std::slice::from_ref(&big), Some(large_json("{}")));
+    let parsed = json_of(server.run("parse-message", &json!({ "id": big })));
+    assert_eq!(parsed[0], "written_not_sent", "{parsed}");
+    assert_eq!(parsed[2], json!(guarded));
 }
 
 /// Ruling R16: in a transaction, a write whose record does not fit still ends the call, and the transaction rolls back.

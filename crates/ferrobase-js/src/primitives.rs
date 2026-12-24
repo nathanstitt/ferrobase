@@ -2254,21 +2254,30 @@ fn with_session(
 /// The code of a committed write whose rows are not sent to the call (G121-(2)).
 const WRITTEN_NOT_SENT: &str = "written_not_sent";
 
+/// The message of `written_not_sent`. `parseWritten` gives the same text, so the two paths cannot drift.
+pub(crate) const WRITTEN_NOT_SENT_MESSAGE: &str =
+    "the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }";
+
 /// The answer to a committed record write outside a transaction: `{"seq":N,"written":[…]}`, written straight from the
-/// rows with no `Value` tree. The JS half parses it with `parseWritten`, which takes a parse that runs out of memory. A
-/// text longer than half the call memory cannot parse in the call (its JS string and its parse each take about its size
-/// or more), so it is not sent: the answer is the error `written_not_sent` with the seq and no rows (ruling R17).
+/// rows with no `Value` tree, in ASCII only (`AsciiOnly`, ruling R31). The JS half parses it with `parseWritten`,
+/// which takes a parse that runs out of memory. An ASCII text is an 8-bit JS string of its own length, and the native
+/// reads it with no copy; so a text longer than half the call memory cannot parse in the call (its JS string and its
+/// parse each take about its length or more). It is not sent: the answer is the error `written_not_sent` with the seq
+/// and no rows (ruling R17).
 fn written_text(written: &Written, memory_bytes: usize) -> String {
     #[derive(serde::Serialize)]
     struct Reply<'a> {
         seq: u64,
         written: &'a [Row],
     }
-    match serde_json::to_string(&Reply { seq: written.seq, written: &written.records }) {
+    let mut text = Vec::new();
+    let reply = Reply { seq: written.seq, written: &written.records };
+    let made = serde::Serialize::serialize(&reply, &mut serde_json::Serializer::with_formatter(&mut text, AsciiOnly));
+    match made.map_err(|cause| cause.to_string()).and_then(|()| String::from_utf8(text).map_err(|cause| cause.to_string())) {
         Ok(text) if text.len() <= memory_bytes / 2 => text,
         Ok(_) => json!({ "error": {
             "code": WRITTEN_NOT_SENT,
-            "message": "the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }",
+            "message": WRITTEN_NOT_SENT_MESSAGE,
             "field": null,
             "reason": null,
             "seq": written.seq,
@@ -2276,6 +2285,34 @@ fn written_text(written: &Written, memory_bytes: usize) -> String {
         .to_string(),
         Err(cause) => error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
     }
+}
+
+/// A compact JSON formatter that writes each character above U+007F as `\uXXXX` (a surrogate pair above U+FFFF).
+/// Outside a string JSON has only ASCII, so a raw fragment needs the same escape only inside its strings.
+struct AsciiOnly;
+
+impl serde_json::ser::Formatter for AsciiOnly {
+    fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
+        write_ascii(writer, fragment)
+    }
+
+    fn write_raw_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
+        write_ascii(writer, fragment)
+    }
+}
+
+/// Writes `fragment` with each character above U+007F as its UTF-16 escapes.
+fn write_ascii<W: ?Sized + std::io::Write>(writer: &mut W, fragment: &str) -> std::io::Result<()> {
+    let mut start = 0;
+    for (place, wide) in fragment.char_indices().filter(|(_, character)| !character.is_ascii()) {
+        writer.write_all(&fragment.as_bytes()[start..place])?;
+        let mut units = [0u16; 2];
+        for unit in wide.encode_utf16(&mut units).iter() {
+            write!(writer, "\\u{unit:04x}")?;
+        }
+        start = place + wide.len_utf8();
+    }
+    writer.write_all(&fragment.as_bytes()[start..])
 }
 
 /// The text of the answer to a request: a JSON object with one key that names the kind of the reply.
@@ -2361,6 +2398,21 @@ pub(crate) fn attached(pool: &Pool) -> Result<Arc<Database>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling R31: the write reply is ASCII only, each wide character as `\uXXXX` (a pair above U+FFFF), in a text
+    /// value, in a json value and in a key; a parse gives the same rows.
+    #[test]
+    fn the_write_reply_is_ascii_and_parses_to_the_same_rows() {
+        let text = "é € 😀 \" \\ \n";
+        let mut record = Row::new();
+        record.insert("title".to_string(), RowValue::Text(text.to_string()));
+        record.insert("data".to_string(), RowValue::Json(json!({ "ünï": text })));
+        let reply = written_text(&Written { seq: 7, records: vec![record] }, usize::MAX);
+        assert!(reply.is_ascii(), "{reply}");
+        assert!(reply.contains(r"\u00e9 \u20ac \ud83d\ude00"), "{reply}");
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed, json!({ "seq": 7, "written": [{ "title": text, "data": { "ünï": text } }] }));
+    }
 
     /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
     fn hook_code(view: &str) -> String {
