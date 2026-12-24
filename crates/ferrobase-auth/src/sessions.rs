@@ -1439,8 +1439,9 @@ impl Auth {
     }
 }
 
-/// The source of a request, as an event row keeps it.
-pub(crate) fn source_of(request: &Request<'_>) -> Source {
+/// The source of a request, as an event row keeps it: the cut address and at most 256 characters of the user agent.
+#[must_use]
+pub fn source_of(request: &Request<'_>) -> Source {
     Source { ip: stored(request.ip), user_agent: request.user_agent.chars().take(256).collect() }
 }
 

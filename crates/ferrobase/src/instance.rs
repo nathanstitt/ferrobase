@@ -486,9 +486,15 @@ impl Instance {
                 Some(data_http::ApiBackend { database, code, calls })
             })
         };
+        // The operator routes (plan G16 PR 2) hold the auth service weakly, as the other sources of the routes do.
+        let operator_auth: crate::operator_http::AuthSource = {
+            let auth = Arc::downgrade(&mail);
+            Arc::new(move || auth.upgrade())
+        };
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
-                .with_files(file_service),
+                .with_files(file_service)
+                .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]

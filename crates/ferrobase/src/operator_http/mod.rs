@@ -1,0 +1,299 @@
+//! The operator routes of the v1 API below `/api/ferrobase/v1/operator/` (plan G16 PR 2, rulings 2, 3, 21 to 23). An
+//! app screen calls them as a signed-in user, or a script with an API token.
+//!
+//! Each request runs in this order: the checks of `access::checked` (the throttle and the rule of plain HTTP, the
+//! bearer, the limit of the credential, the scopes of a token, the refusal of an impersonation session, the actor and
+//! the group need), then the body, then the work on a blocking thread, then one log line. No body byte is read before
+//! each check passes. A change also runs `Auth::operator_step_up` after its group check.
+//!
+//! The log line has the target `ferrobase::operator_api` and the event `operator_api`. It never holds a body, a header
+//! value, a grant or a key value.
+mod access;
+mod grants;
+#[cfg(feature = "test-support")]
+mod test_routes;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::ALLOW;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
+use axum::routing::{any, delete, get};
+use ferrobase_auth::operator_grants::{GrantReason, OperatorRefusal, STEP_UP_HEADER};
+use ferrobase_auth::{Auth, AuthError};
+use zeroize::Zeroizing;
+
+use crate::data_http::errors::ApiError;
+use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_unread};
+use crate::routes_http::refuse;
+
+pub(crate) use self::access::OperatorCaller;
+
+/// The target of the log line of an operator request.
+const TARGET: &str = "ferrobase::operator_api";
+
+/// Where a request reads the auth service of now: the service of the instance, or of the backend that runs in `dev`.
+/// `None` while no service runs (the answer is `503 server_busy`).
+pub type AuthSource = Arc<dyn Fn() -> Option<Arc<Auth>> + Send + Sync>;
+
+/// The operator functions of one server.
+pub struct OperatorService {
+    auth: AuthSource,
+}
+
+impl OperatorService {
+    /// The service on the auth source `auth`.
+    #[must_use]
+    pub fn new(auth: AuthSource) -> OperatorService {
+        OperatorService { auth }
+    }
+
+    /// The auth service of now.
+    fn auth(&self) -> Option<Arc<Auth>> {
+        (self.auth)()
+    }
+}
+
+/// The operator routes. The catch-all `operator/{*rest}` keeps an unknown operator path in the log of the operator API.
+pub(crate) fn routes() -> Router<Arc<DataApi>> {
+    let at = |path: &str| format!("{PREFIX}/operator/{path}");
+    let router = Router::new()
+        .route(&at("me"), get(me).fallback(other_method_get))
+        .route(&at("grants"), get(grants_list).post(grants_create).fallback(other_method_grants))
+        .route(&at("grants/{id}"), delete(grants_revoke).fallback(other_method_delete))
+        .route(&at("{*rest}"), any(unknown));
+    #[cfg(feature = "test-support")]
+    let router = router.merge(test_routes::routes());
+    router
+}
+
+/// The fixed name of each operator route, for the log line (ruling 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpRoute {
+    /// `GET me`.
+    Me,
+    /// `POST grants`.
+    GrantsCreate,
+    /// `GET grants`.
+    GrantsList,
+    /// `DELETE grants/{id}`.
+    GrantsRevoke,
+    /// `POST _test/change` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestChange,
+    /// A path that the operator API does not have.
+    Unknown,
+    /// A path of the operator API with another method; the value is the `Allow` header.
+    Method(&'static str),
+}
+
+/// What an operator route needs before its body is read (ruling 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Need {
+    /// The scope `read` of a token, beside `admin`: each answer that gives data needs it.
+    read: bool,
+    /// The groups that the caller must hold.
+    group: GroupNeed,
+}
+
+/// The group need of a route before its body is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupNeed {
+    /// No group: the route reads or changes only the caller's own rows.
+    None,
+    /// At least one group: the body names the group, and the route checks it after the body.
+    Any,
+}
+
+impl OpRoute {
+    /// The name of the route in the log line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            OpRoute::Me => "me",
+            OpRoute::GrantsCreate => "grants.create",
+            OpRoute::GrantsList => "grants.list",
+            OpRoute::GrantsRevoke => "grants.revoke",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestChange => "test.change",
+            OpRoute::Unknown => "unknown",
+            OpRoute::Method(_) => "method",
+        }
+    }
+
+    /// The need of the route; `None` for an unknown path or method, which gives no data and runs no work.
+    pub(crate) fn need(self) -> Option<Need> {
+        let need = |read, group| Some(Need { read, group });
+        match self {
+            OpRoute::Me | OpRoute::GrantsList => need(true, GroupNeed::None),
+            OpRoute::GrantsRevoke => need(false, GroupNeed::None),
+            OpRoute::GrantsCreate => need(false, GroupNeed::Any),
+            #[cfg(feature = "test-support")]
+            OpRoute::TestChange => need(false, GroupNeed::Any),
+            OpRoute::Unknown | OpRoute::Method(_) => None,
+        }
+    }
+}
+
+/// What the log line of a request holds. No body, header value, grant or key value (ruling 23).
+#[derive(Default)]
+pub(crate) struct Logged {
+    user: Option<String>,
+    credential: Option<String>,
+    /// The group that the route checked: a name that parses as a group, never other text of the client.
+    group: Option<String>,
+}
+
+async fn me(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Me, peer, request).await
+}
+
+async fn grants_create(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::GrantsCreate, peer, request).await
+}
+
+async fn grants_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::GrantsList, peer, request).await
+}
+
+async fn grants_revoke(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::GrantsRevoke, peer, request).await
+}
+
+async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Unknown, peer, request).await
+}
+
+async fn other_method_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("GET, HEAD"), peer, request).await
+}
+
+async fn other_method_grants(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("GET, HEAD, POST"), peer, request).await
+}
+
+async fn other_method_delete(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("DELETE"), peer, request).await
+}
+
+/// One request: the checks, the work, the request id and the log line.
+pub(crate) async fn serve(api: &Arc<DataApi>, route: OpRoute, peer: SocketAddr, request: Request) -> Response {
+    let started = Instant::now();
+    let request_id = api.request_id();
+    let mut logged = Logged::default();
+    let (parts, body) = request.into_parts();
+    let mut body = Some(body);
+    let response = match api.operator.clone() {
+        Some(service) => {
+            answer(api, &service, (route, &request_id), &parts, peer, &mut body, &mut logged).await.unwrap_or_else(|refusal| *refusal)
+        }
+        None => ApiError::not_found("no such path below /api/ferrobase/v1").response(),
+    };
+    let mut response = finish_unread(api, body, response);
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID, value);
+    }
+    log_line(&request_id, route, &logged, &response, started);
+    response
+}
+
+/// The checks, then the work of `route`.
+async fn answer(
+    api: &Arc<DataApi>,
+    service: &OperatorService,
+    (route, request_id): (OpRoute, &str),
+    parts: &axum::http::request::Parts,
+    peer: SocketAddr,
+    body: &mut Option<Body>,
+    logged: &mut Logged,
+) -> Result<Response, Refusal> {
+    let checked = access::checked(api, service, (route, request_id), parts, peer, logged).await?;
+    match route {
+        OpRoute::Me => grants::me(checked, &parts.headers, request_id).await,
+        OpRoute::GrantsCreate => grants::create(api, checked, parts, body, request_id, logged).await,
+        OpRoute::GrantsList => grants::list(checked, request_id).await,
+        OpRoute::GrantsRevoke => grants::revoke(checked, parts.uri.path(), request_id).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestChange => test_routes::change(api, checked, parts, body, request_id, logged).await,
+        // `access::checked` refuses each of these before it gives a caller.
+        OpRoute::Unknown | OpRoute::Method(_) => Err(no_route(route)),
+    }
+}
+
+/// The answer of a path with no work: 404 `not_found`, or the JSON 405 with `Allow`.
+fn no_route(route: OpRoute) -> Refusal {
+    match route {
+        OpRoute::Method(allow) => {
+            let mut response = refuse(405, "method_not_allowed", "this path has no route for this method");
+            response.headers_mut().insert(ALLOW, HeaderValue::from_static(allow));
+            Box::new(response)
+        }
+        _ => Box::new(ApiError::not_found("no such path below /api/ferrobase/v1/operator").response()),
+    }
+}
+
+/// The answer of an auth error. A fault of the server (status 500 and more) goes to the log with its cause, and its
+/// body has the request id.
+pub(crate) fn auth_refusal(error: &AuthError, request_id: &str) -> Refusal {
+    refused(error, None, request_id)
+}
+
+/// The answer of a refusal of the step-up check, with `reason` in the body for a grant (or no grant).
+pub(crate) fn refusal_of(refusal: &OperatorRefusal, request_id: &str) -> Response {
+    *refused(&refusal.error, refusal.reason.map(GrantReason::code), request_id)
+}
+
+fn refused(error: &AuthError, reason: Option<&str>, request_id: &str) -> Refusal {
+    if error.status >= 500 {
+        tracing::error!(target: TARGET, code = error.code, cause = error.cause.as_deref().unwrap_or(""), request_id, "an operator request failed");
+    }
+    let mut answer = ApiError::new(error.status, error.code, &error.message);
+    answer.reason = reason.map(str::to_owned);
+    answer.retry_after = error.retry_after;
+    Box::new(answer.response_of(request_id))
+}
+
+/// The `500 storage` of a blocking task that did not end.
+pub(crate) fn stopped(error: &tokio::task::JoinError, request_id: &str) -> Refusal {
+    tracing::error!(target: TARGET, %error, request_id, "the work of an operator request stopped");
+    Box::new(ApiError::storage().response_of(request_id))
+}
+
+/// The grant of the header `X-Ferrobase-Step-Up`, or none. A value that is not visible ASCII is kept as text that is no
+/// grant, so the step-up check refuses it as `grant_unknown`.
+///
+/// # Errors
+///
+/// `400 invalid_request` for two such headers.
+pub(crate) fn grant_header(headers: &HeaderMap) -> Result<Option<Zeroizing<String>>, Refusal> {
+    let mut values = headers.get_all(STEP_UP_HEADER).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Box::new(ApiError::invalid_request("the request has two X-Ferrobase-Step-Up headers").response()));
+    }
+    Ok(first.map(|value| Zeroizing::new(String::from_utf8_lossy(value.as_bytes()).into_owned())))
+}
+
+/// The one log line of a request (ruling 23).
+fn log_line(request_id: &str, route: OpRoute, logged: &Logged, response: &Response, started: Instant) {
+    let status = response.status().as_u16();
+    let code = if status >= 400 { error_code(response) } else { None };
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        target: TARGET,
+        event = "operator_api",
+        request_id,
+        user = logged.user.as_deref().unwrap_or(""),
+        credential = logged.credential.as_deref().unwrap_or(""),
+        route = route.name(),
+        group = logged.group.as_deref().unwrap_or(""),
+        status,
+        code = code.unwrap_or(""),
+        ms,
+        "operator_api"
+    );
+}

@@ -155,6 +155,9 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
 | v1 `POST files` (the receipt of the upload) | `write` |
 | v1 `GET files/<id>` | `read` |
+| v1 `operator/*` reads (`GET operator/me`, `GET operator/grants`; see "Operator functions for an app") | `read` and `admin` |
+| v1 `DELETE operator/grants/<id>` (`204`) | `admin` |
+| v1 `POST operator/grants` | a session only (an API token gets `not_allowed`) |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
 
 `ctx.admin.db` and `RustCall::admin()` have full authority and no scope check: the check at the entry point is what keeps a token from them. The `admin` scope works only while the user is a superuser. A write that needs no `read` still tells one bit: an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists, as a `writeResult` tells whether a rule passed.
@@ -1574,18 +1577,43 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 |---|---|
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session) |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
 | 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
 | 413 | `too_large` (for `POST files` with `limit`, the most bytes) |
-| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
+| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow`, `too_many_grants` (`POST operator/grants`) |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
 | 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
 | 504 | `timeout` (a call) |
 | 507 | `no_space` (`POST files`: the file store has no space left) |
+
+### Operator functions for an app
+
+An app screen can call operator functions as a signed-in user. A script can call them with an API token. All paths are below `/api/ferrobase/v1/operator/`. They have the rules of the v1 API: the bearer, the limit of each credential, `X-Request-Id`, the 1 MiB body limit and the error form.
+
+| Request | Group | Answer |
+|---|---|---|
+| `GET me` | none | `{user: {id, role, superuser}, groups, stepUp: {validUntil}, grant}` |
+| `POST grants` with `{group, fn?, singleUse?, minutes?}` | the group of the body; a session only | `201 {grant, id, expiresAt}` |
+| `GET grants` | none | The live grants of the user: `[{id, group, fn, singleUse, createdAt, expiresAt}]`, with no secret |
+| `DELETE grants/<id>` | none | `204`; `404 not_found` when the user has no live grant with this id |
+
+- **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
+- **The checks.** Each request runs these checks in this order. The server reads no body byte before all of them pass.
+  1. The bearer. With no bearer, the answer is 401 `unauthenticated`.
+  2. An API token needs the scope `admin`. A route that gives data also needs `read`. Else the answer is 403 `insufficient_scope`.
+  3. An impersonation session gets 403 `not_allowed` on each route, `GET me` too.
+  4. The scope `admin` works only while the user is a superuser. Else the answer is 403 `forbidden`.
+  5. The group of the route. Else the answer is 403 `forbidden`. When the body names the group, the user must hold at least one group before the body, and the named group after it.
+- **`GET me`.** `groups` has the names of the groups of the user. `stepUp.validUntil` is the end of the step-up proof of a session, in milliseconds. It is `null` when the proof is stale, and for an API token. `grant` is the scope of the grant header of an API token, `{id, group, fn, expiresAt}`, with no use of the grant. A grant that does not pass gives `reauth_required` with its `reason`, so a script can test its grant. With no header, `grant` is `null`.
+- **Step-up.** A change needs a step-up. A session needs a proof of the last `auth.stepUpMinutes` (call `/reauth`). An API token needs a step-up grant in the header `X-Ferrobase-Step-Up`, unless `api.tokenStepUp` is `off`. A bad grant is never ignored, also with `off`. Two such headers are 400 `invalid_request`. A grant header on a session is not read: the session proof applies.
+- **Grants.** A person in a signed-in session makes a grant with `POST grants`, after a step-up. The text is `fb_grant_<id>_<secret>`. The answer shows it one time; the server keeps only its hash. A grant is of the user, of one group, and optionally of one function (`fn`). It ends at `minutes` (1 to `auth.stepUpMinutes`, default `auth.stepUpMinutes`), at the end of the proof that made it, or at the end of its session, whichever is first. `singleUse: true` makes a grant of one use. A user has at most 50 live grants; more is 422 `too_many_grants`. An API token cannot make a grant (`not_allowed`), and an unknown body key is `invalid_request`. A revoke needs no step-up.
+- **Reasons.** A grant that does not pass is 403 `reauth_required` with `reason`: `grant_missing` (a token with no grant), `grant_unknown`, `grant_other_user`, `grant_other_scope` (another group or function), `grant_expired`, `grant_used`, `grant_revoked`, `grant_ended` (its session or its user ended), or `session_only` (the change needs a session). A stale session proof is `reauth_required` with no `reason`.
+- **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`, with no secret.
+- **The log line.** The server writes one line for each operator request, at `info`, with the target `ferrobase::operator_api` and the event `operator_api`. It has `request_id`, `user`, `credential` (`token:<public id>` or `session:<id>`), `route` (a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `unknown` for an unknown path, `method` for a method that the path does not take), `group` (the group that the route checked, or empty), `status`, `code` and `ms`. It has no body, header value, grant or key value.
 
 ### Text from the server is data
 

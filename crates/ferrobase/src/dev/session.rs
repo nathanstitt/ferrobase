@@ -1986,7 +1986,12 @@ impl DevSession {
             caller: shared.callers.clone(),
             plain_http: shared.plain_http.clone(),
         }));
-        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
+        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes. The
+        // operator routes read the auth service of the backend that runs, as the push routes do.
+        let operator_auth: crate::operator_http::AuthSource = {
+            let callers = shared.callers.clone();
+            Arc::new(move || callers.auth())
+        };
         let data_routes = crate::data_http::router(Arc::new(
             crate::data_http::DataApi::new(
                 shared.data_source(),
@@ -1994,7 +1999,8 @@ impl DevSession {
                 shared.plain_http.clone(),
                 Arc::new(ferrobase_data::SystemClock),
             )
-            .with_files(file_service),
+            .with_files(file_service)
+            .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
         ));
         let lists = Arc::new(lists);
         let router = Router::new()

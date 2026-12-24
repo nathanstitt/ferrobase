@@ -54,6 +54,7 @@ pub mod npm_settings;
 pub mod npm_source;
 mod offboard;
 pub mod operation;
+pub mod operator_http;
 pub mod ota;
 pub mod ota_command;
 mod outer_route;
