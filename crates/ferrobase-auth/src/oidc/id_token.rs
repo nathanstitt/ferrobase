@@ -86,7 +86,7 @@ impl IdTokenFault {
 /// A JSON object of one base64url part.
 fn object_of(part: &str) -> Option<serde_json::Map<String, Value>> {
     let bytes = BASE64URL_NOPAD.decode(part.as_bytes()).ok()?;
-    match serde_json::from_slice(&bytes).ok()? {
+    match ferrobase_json::from_slice(&bytes).ok()? {
         Value::Object(map) => Some(map),
         _ => None,
     }

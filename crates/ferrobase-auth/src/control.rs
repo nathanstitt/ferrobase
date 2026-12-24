@@ -1294,7 +1294,7 @@ pub async fn call_as(stream: std::os::unix::net::UnixStream, request: &Value, ow
     stream.write_all(&line).await.map_err(|_| unreachable("closed before the request was sent"))?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).await.map_err(|_| unreachable("closed before the answer"))?;
-    serde_json::from_slice(&answer).map_err(|_| unreachable("gave no answer"))
+    ferrobase_json::from_slice(&answer).map_err(|_| unreachable("gave no answer"))
 }
 
 /// A gate inside [`dispatch`] for the tests of the bound of connections: each request waits at the gate until the test
