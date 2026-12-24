@@ -89,6 +89,11 @@ pub const MAX_DKIM_CHECKED: usize = 10;
 /// could not parse. A sender cannot make the stored results or the header grow with more fields.
 const MAX_DKIM_LISTED: usize = 16;
 
+/// The most octets of one property value of [`AuthResults::header`] (a domain, a selector), as it is written (with its
+/// quotes and escapes). A longer value is cut (no DNS name is longer than 253 octets), so the longest line of the field
+/// (a DKIM result with `header.d` and `header.s`) is less than the 998 octets of RFC 5322 2.1.1.
+pub const MAX_PVALUE: usize = 255;
+
 /// The time budget of the auth checks of one message (one deadline from the start of [`AuthResults::check`]). It
 /// covers the lookups of [`DnsBridge::prepare`] and the checks, which read only the filled caches and send no lookup.
 /// At the deadline, a lookup that has not ended is a time-out, and the lookups after it are not sent: each such check
@@ -313,6 +318,8 @@ pub struct DnsBridge {
     count: PrepareCount,
     /// After this time no lookup is sent, and a lookup that has not ended is a time-out ([`DnsBridge::set_deadline`]).
     deadline: Option<tokio::time::Instant>,
+    /// [`DnsBridge::from_policy`].
+    from_policy: DmarcPolicy,
 }
 
 impl std::fmt::Debug for DnsBridge {
@@ -342,6 +349,7 @@ impl DnsBridge {
             failed: HashSet::new(),
             count: PrepareCount::default(),
             deadline: None,
+            from_policy: DmarcPolicy::None,
         })
     }
 
@@ -394,15 +402,12 @@ impl DnsBridge {
         let before = self.count;
         let message = AuthenticatedMessage::parse(raw);
         let from = a_label(from_domain);
-        let mail_from_domain = mail_from.rsplit_once('@').map_or(helo, |(_, domain)| domain);
+        let mail_from_domain = spf_domain(mail_from, helo);
         let spf_ip = spf_address(client);
 
         // First the lookups of the From domain and of the identities that can align with it. The sender does not
         // choose their records, so the limit cannot cut them to make the DMARC result `temperror`.
-        self.target = Target::Dmarc;
-        let author_org = self.walk_dmarc(&from).await.and_then(|walk| organizational_domain(&walk, &from));
-        // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
-        self.fill_a(&from).await;
+        let author_org = self.walk_from(&from).await;
         let aligns = |domain: &str| author_org.as_deref().is_some_and(|org| can_align(domain, &from, org));
         // The SPF identity of DMARC (MAIL FROM, or HELO for a null sender) comes before each signature: the sender
         // chooses the selectors and the count of the signatures, but not the SPF record of an aligned domain.
@@ -551,6 +556,32 @@ impl DnsBridge {
                 self.cache().txt.map.entry(key).or_insert_with(|| TxtRecord::Error(not_found(ResponseCode::Refused)));
             }
         }
+    }
+
+    /// The DMARC policy of the From domain of the last [`DnsBridge::prepare`], from its DMARC tree walk, as
+    /// `verify_dmarc` of `mail-auth` selects it (`p=`, `sp=` or `np=`, lowered by `t=y`). `none` when the walk found no
+    /// record or stopped at an error, and before `prepare`. No lookup.
+    ///
+    /// [`AuthResults::check`] gives this policy with a [`DmarcCause`]: when `mail-auth` reads another From domain than
+    /// the index, its own DMARC output has no policy of the index domain.
+    #[must_use]
+    pub fn from_policy(&self) -> DmarcPolicy {
+        self.from_policy
+    }
+
+    /// The DMARC tree walk of the From domain `from` (A-label form) and its A records, and the policy of
+    /// [`DnsBridge::from_policy`]. Gives the organizational domain of `from` (`None` when DMARC does not apply).
+    async fn walk_from(&mut self, from: &str) -> Option<String> {
+        let walk = self.walk_dmarc(from).await;
+        // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
+        self.fill_a(from).await;
+        let exists = match self.dmarc.ipv4.map.get(&fqdn(from)) {
+            Some(Ok(_)) => Some(true),
+            Some(Err(negative)) => Some(negative.code != ResponseCode::NXDomain),
+            None => None,
+        };
+        self.from_policy = walk.as_deref().map_or(DmarcPolicy::None, |walk| policy_of(walk, from, exists));
+        walk.and_then(|walk| organizational_domain(&walk, from))
     }
 
     /// The DMARC tree walk of `domain` as `mail-auth` does it (into the DMARC caches): the records found, from the
@@ -962,8 +993,8 @@ pub struct SpfResult {
 /// The result of one DKIM signature.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DkimResult {
-    /// The result: `neutral` for a signature after the first [`MAX_DKIM_CHECKED`], and for a field that `mail-auth`
-    /// could not parse.
+    /// The result: `neutral` for a signature after the first [`MAX_DKIM_CHECKED`], and `permerror` for a field that
+    /// `mail-auth` could not parse.
     pub result: AuthResult,
     /// The `d=` of the signature (empty for a field that `mail-auth` could not parse).
     pub domain: String,
@@ -1017,17 +1048,36 @@ pub enum DmarcOverride {
     Arc,
 }
 
+/// Why the DMARC check of `mail-auth` gave no result for the From domain of the index (ruling 28). The DMARC action
+/// (Task 8, B3) treats a result with a cause as a `fail` with its `policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DmarcCause {
+    /// `mail-auth` read another From domain than the index, or none: the From fields have two domains, a mailbox
+    /// that it refuses (a local part with a special, a domain with a last dot, a mailbox with no address), an IDN that
+    /// it maps in another way, or a From that the index does not see (after the header limit). The result is
+    /// `permerror`.
+    From,
+    /// A step of the checks did not end (a panic in `mail-auth`, a stop of the runtime). The result is `temperror`.
+    Internal,
+}
+
 /// The DMARC result of the From domain of the index (ruling 28).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DmarcResult {
     /// The result. `permerror` when the From domain of `mail-auth` differs from the From domain of the index.
     pub result: AuthResult,
-    /// The policy that applies.
+    /// The policy that applies. With a [`DmarcCause`], the policy of the DMARC record of the index domain (or of its
+    /// organizational domain), from the lookups of [`DnsBridge::prepare`]; `none` when it has no record or the
+    /// lookup failed.
     pub policy: DmarcPolicy,
     /// The From domain of the index (the domain of `ParsedMessage::from_address`; empty when the index has no From).
     pub domain: String,
     /// The identities with an aligned pass.
     pub aligned: Aligned,
+    /// Why `mail-auth` gave no result for the index domain; `None` when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<DmarcCause>,
     /// The ARC override; [`AuthResults::check`] never sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#override: Option<DmarcOverride>,
@@ -1036,7 +1086,7 @@ pub struct DmarcResult {
 /// The ARC result (read only: the package does not seal).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArcResult {
-    /// `pass`, `fail` or `none` (RFC 8617, section 4.4).
+    /// `pass`, `fail` or `none` (RFC 8617, section 4.4), or `temperror` when a key lookup failed.
     pub result: AuthResult,
     /// The `d=` of each ARC set of a chain that passed, newest first, in lower case; empty for another result.
     pub sealers: Vec<String>,
@@ -1076,33 +1126,40 @@ impl AuthResults {
         AuthResults::check_with(Arc::clone(&inst.dns), envelope, raw, parsed, AUTH_DEADLINE).await
     }
 
-    /// [`AuthResults::check`] with the resolver `dns` and the time budget `budget` (from the call).
+    /// [`AuthResults::check`] with the resolver `dns` and the time budget `budget`. For the tests, and for a caller
+    /// that sets its own budget; [`AuthResults::check`] is the call of the session. The budget starts at the call,
+    /// before step 1. A budget that does not fit in an [`tokio::time::Instant`] is no budget: only the limit of each
+    /// lookup applies.
     ///
     /// The steps: (1) on a blocking thread, the parse of `mail-auth` finds the end of the header section; (2) on this
     /// task, [`DnsBridge::prepare`] reads the header section only (no body hash) and does the lookups until the
     /// deadline; (3) on a blocking thread, the checks hash the body and verify the signatures from the filled caches,
     /// with no lookup. The header section of step 2 is the one that `mail-auth` parses in step 3, so each name that a
     /// check reads was filled. A step that does not end (a panic, a stop of the runtime) gives `temperror` for each
-    /// check.
+    /// check, and DMARC has the cause [`DmarcCause::Internal`] and the policy of the From domain of the index (step 1
+    /// then does the DMARC lookups of that domain only).
     pub async fn check_with(dns: Arc<dyn Dns>, envelope: &Envelope, raw: &Bytes, parsed: &ParsedMessage, budget: Duration) -> AuthResults {
-        let now = tokio::time::Instant::now();
-        let deadline = now.checked_add(budget).unwrap_or(now + AUTH_DEADLINE);
+        let deadline = tokio::time::Instant::now().checked_add(budget);
         let from_domain = index_from_domain(parsed);
-        let failed = |code: &str| {
+        let failed = |code: &str, policy: DmarcPolicy| {
             tracing::warn!(event = "mail_auth_failed", code, "the auth checks of a message did not run");
-            AuthResults::unchecked(envelope, &from_domain, AuthResult::TempError)
+            AuthResults::unchecked(envelope, &from_domain, policy)
         };
         let Ok(mut bridge) = DnsBridge::new(dns) else {
-            return failed("resolver");
+            return failed("resolver", DmarcPolicy::None);
         };
-        bridge.set_deadline(deadline);
+        if let Some(deadline) = deadline {
+            bridge.set_deadline(deadline);
+        }
 
         let bytes = raw.clone();
         let Ok(header_end) = ferrobase_spawn::spawn_blocking(move || header_section_len(&bytes)).await else {
-            return failed("header_scan");
+            bridge.walk_from(&from_domain).await;
+            return failed("header_scan", bridge.from_policy());
         };
         let header = raw.get(..header_end).unwrap_or(raw);
         bridge.prepare(envelope.client, &envelope.helo, &envelope.mail_from, &from_domain, header).await;
+        let from_policy = bridge.from_policy();
 
         let handle = tokio::runtime::Handle::current();
         let input = CheckInput {
@@ -1116,20 +1173,23 @@ impl AuthResults {
         // blocking thread does not wait on the network.
         match ferrobase_spawn::spawn_blocking(move || handle.block_on(verify(&bridge, &input))).await {
             Ok(results) => results,
-            Err(_) => failed("checks"),
+            Err(_) => failed("checks", from_policy),
         }
     }
 
-    /// The results of a message whose checks did not run: `result` for each check, and no ARC result.
-    fn unchecked(envelope: &Envelope, from_domain: &str, result: AuthResult) -> AuthResults {
+    /// The results of a message whose checks did not end: `temperror` for SPF, DMARC and iprev, no DKIM entry and no
+    /// ARC result. DMARC has the cause [`DmarcCause::Internal`] and `policy`, the policy of the index domain.
+    fn unchecked(envelope: &Envelope, from_domain: &str, policy: DmarcPolicy) -> AuthResults {
+        let result = AuthResult::TempError;
         AuthResults {
-            spf: SpfResult { result, domain: spf_domain(envelope).to_string() },
+            spf: SpfResult { result, domain: spf_domain(&envelope.mail_from, &envelope.helo).to_string() },
             dkim: Vec::new(),
             dmarc: DmarcResult {
                 result,
-                policy: DmarcPolicy::None,
+                policy,
                 domain: from_domain.to_string(),
                 aligned: Aligned::None,
+                cause: Some(DmarcCause::Internal),
                 r#override: None,
             },
             arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
@@ -1161,19 +1221,21 @@ impl AuthResults {
         items.push(dmarc);
         items.push(format!("arc={}", self.arc.result.as_str()));
         let mut iprev = format!("iprev={}", self.iprev.result.as_str());
-        if let Some(name) = self.iprev.name.as_deref().filter(|name| is_token(name)) {
+        if let Some(name) = self.iprev.name.as_deref().filter(|name| is_token(name) && name.len() <= MAX_PVALUE) {
             iprev.push_str(&format!(" ({name})"));
         }
         items.push(iprev);
         format!("{};\r\n\t{}", clean(authserv_id), items.join(";\r\n\t"))
     }
 
-    /// DMARC pass, or SPF or DKIM pass for a domain aligned (relaxed) with `from_domain` (spec 22.1).
+    /// DMARC pass, or, when the From domain has no DMARC record (`none`), an SPF or DKIM pass for a domain aligned
+    /// with `from_domain` (spec 22.1).
     ///
     /// `from_domain` must be the From domain of the index (the DMARC domain of these results). It is false when the
-    /// index has no From, for another domain, and for a DMARC `temperror` or `permerror` (a hidden or a second From,
-    /// ruling 28). Relaxed alignment is checked with no public suffix list: the same domain, a subdomain of
-    /// `from_domain`, or a parent of it with at least two labels.
+    /// index has no From, for another domain, for a DMARC `fail` (the record of the domain owner refused the
+    /// alignment, for example `adkim=s`), and for a DMARC `temperror` or `permerror` (a hidden or a second From,
+    /// ruling 28). With no record there is no organizational domain, so the alignment of a DMARC `none` is the same
+    /// domain or a subdomain of `from_domain`, never a parent (`co.uk` is not aligned with `victim.co.uk`).
     #[must_use]
     pub fn sender_verified(&self, from_domain: &str) -> bool {
         let from = a_label(from_domain);
@@ -1182,17 +1244,19 @@ impl AuthResults {
         }
         match self.dmarc.result {
             AuthResult::Pass => true,
-            AuthResult::TempError | AuthResult::PermError => false,
-            _ => {
-                (self.spf.result == AuthResult::Pass && relaxed_aligned(&self.spf.domain, &from))
-                    || self.dkim.iter().any(|entry| entry.result == AuthResult::Pass && relaxed_aligned(&entry.domain, &from))
+            AuthResult::None => {
+                (self.spf.result == AuthResult::Pass && is_same_or_below(&self.spf.domain, &from))
+                    || self.dkim.iter().any(|entry| entry.result == AuthResult::Pass && is_same_or_below(&entry.domain, &from))
             }
+            _ => false,
         }
     }
 
     /// The JSON of the `auth` field (spec 9.4).
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        // The serialize of these types cannot fail: each one is a struct of strings, lists and enums of unit variants,
+        // with no map and no serializer of its own. `Null` is only the type's answer to an error that cannot occur.
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
 }
@@ -1218,7 +1282,7 @@ fn header_section_len(raw: &[u8]) -> usize {
 async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
     let resolver = bridge.resolver();
     let spf = resolver.verify_spf(bridge.spf_parameters(input.client, &input.helo, &input.mail_from)).await;
-    let mail_from_domain = input.mail_from.rsplit_once('@').map_or(input.helo.as_str(), |(_, domain)| domain);
+    let mail_from_domain = spf_domain(&input.mail_from, &input.helo);
     let message = AuthenticatedMessage::parse(&input.raw);
     let outputs = match &message {
         Some(message) => resolver.verify_dkim(bridge.parameters(AuthCheck::Dkim, message)).await,
@@ -1245,7 +1309,7 @@ async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
     AuthResults {
         spf: SpfResult { result: spf_result(spf.result()), domain: spf.domain().to_string() },
         dkim: dkim_results(&outputs),
-        dmarc: dmarc_result(&dmarc, &input.from_domain),
+        dmarc: dmarc_result(&dmarc, &input.from_domain, bridge.from_policy()),
         arc: arc_result(&arc),
         iprev: IprevResult {
             result: iprev_result(iprev.result()),
@@ -1280,7 +1344,7 @@ fn dkim_result(result: &mail_auth::DkimResult) -> AuthResult {
 }
 
 /// The DKIM entries: the signatures in message order (the first [`MAX_DKIM_CHECKED`] checked, the rest `neutral`),
-/// then the fields that did not parse (`neutral`), at most [`MAX_DKIM_LISTED`] entries.
+/// then the fields that did not parse (`permerror`, RFC 6376 6.1), at most [`MAX_DKIM_LISTED`] entries.
 fn dkim_results(outputs: &[DkimOutput<'_>]) -> Vec<DkimResult> {
     let signed = outputs.iter().filter_map(|output| output.signature().map(|signature| (output, signature)));
     let entries = signed.enumerate().map(|(n, (output, signature))| DkimResult {
@@ -1289,7 +1353,7 @@ fn dkim_results(outputs: &[DkimOutput<'_>]) -> Vec<DkimResult> {
         selector: signature.s.clone(),
     });
     let unparsed = outputs.iter().filter(|output| output.signature().is_none()).map(|_| DkimResult {
-        result: AuthResult::Neutral,
+        result: AuthResult::PermError,
         domain: String::new(),
         selector: String::new(),
     });
@@ -1297,19 +1361,22 @@ fn dkim_results(outputs: &[DkimOutput<'_>]) -> Vec<DkimResult> {
 }
 
 /// The DMARC result of the From domain of the index `from_domain` (ruling 28). When the From domain that `mail-auth`
-/// read from its own parse differs (a From hidden after the header limit of the index, two From fields, no From in
-/// the index), the result is `permerror` with no alignment: the result of `mail-auth` is of another domain.
-fn dmarc_result(output: &DmarcOutput, from_domain: &str) -> DmarcResult {
+/// read from its own parse differs, or `mail-auth` read none ([`DmarcCause::From`]), the result is `permerror` with
+/// no alignment and the policy `from_policy` of the index domain ([`DnsBridge::from_policy`]): the result of
+/// `mail-auth` is of another domain, or of no domain.
+fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolicy) -> DmarcResult {
     let mut result = DmarcResult {
         result: AuthResult::PermError,
-        policy: DmarcPolicy::None,
+        policy: from_policy,
         domain: from_domain.to_string(),
         aligned: Aligned::None,
+        cause: Some(DmarcCause::From),
         r#override: None,
     };
     if !output.domain().eq_ignore_ascii_case(from_domain) {
         return result;
     }
+    result.cause = None;
     result.result = match output.result() {
         mail_auth::DmarcResult::Pass => AuthResult::Pass,
         mail_auth::DmarcResult::Fail(_) => AuthResult::Fail,
@@ -1317,11 +1384,7 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str) -> DmarcResult {
         mail_auth::DmarcResult::PermError(_) => AuthResult::PermError,
         mail_auth::DmarcResult::None => AuthResult::None,
     };
-    result.policy = match output.policy() {
-        Policy::Reject => DmarcPolicy::Reject,
-        Policy::Quarantine => DmarcPolicy::Quarantine,
-        Policy::None | Policy::Unspecified => DmarcPolicy::None,
-    };
+    result.policy = dmarc_policy(output.policy());
     let spf = *output.spf_result() == mail_auth::DmarcResult::Pass;
     let dkim = *output.dkim_result() == mail_auth::DmarcResult::Pass;
     result.aligned = match (spf, dkim) {
@@ -1333,8 +1396,44 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str) -> DmarcResult {
     result
 }
 
-/// The ARC result (RFC 8617 4.4: `pass`, `fail` or `none`; each error is `fail`), with the sealers of a chain that
-/// passed, newest first.
+/// The policy of `mail-auth` as a [`DmarcPolicy`]; no `p=` is `none`.
+fn dmarc_policy(policy: Policy) -> DmarcPolicy {
+    match policy {
+        Policy::Reject => DmarcPolicy::Reject,
+        Policy::Quarantine => DmarcPolicy::Quarantine,
+        Policy::None | Policy::Unspecified => DmarcPolicy::None,
+    }
+}
+
+/// The policy of the From domain `from` from its DMARC tree walk `walk`, as `verify_dmarc` of `mail-auth` selects it:
+/// the record of `from` (`p=`), else the record of the organizational domain (`np=` when `exists` is `Some(false)` and
+/// `np` differs from `sp`, else `sp=`); `t=y` lowers it by one step. A record with no `p=` is `none`.
+fn policy_of(walk: &[(String, Arc<DmarcRecord>)], from: &str, exists: Option<bool>) -> DmarcPolicy {
+    let org = organizational_domain(walk, from).unwrap_or_else(|| from.to_string());
+    let own = walk.iter().find(|(name, _)| name == from);
+    let Some((_, record)) = own.or_else(|| walk.iter().find(|(name, _)| *name == org)).or_else(|| walk.last()) else {
+        return DmarcPolicy::None;
+    };
+    let policy = if record.p == Policy::Unspecified {
+        Policy::None
+    } else if own.is_some() {
+        record.p
+    } else if record.np != record.sp && exists == Some(false) {
+        record.np
+    } else {
+        record.sp
+    };
+    let policy = match policy {
+        Policy::Reject if record.t => Policy::Quarantine,
+        Policy::Quarantine if record.t => Policy::None,
+        other => other,
+    };
+    dmarc_policy(policy)
+}
+
+/// The ARC result (RFC 8617 4.4: `pass`, `fail` or `none`), with the sealers of a chain that passed, newest first. A
+/// lookup that failed is `temperror` (so a failure of the DNS is not shown as a broken chain); each other error is
+/// `fail`.
 fn arc_result(output: &ArcOutput<'_>) -> ArcResult {
     match output.result() {
         mail_auth::DkimResult::Pass => ArcResult {
@@ -1342,6 +1441,7 @@ fn arc_result(output: &ArcOutput<'_>) -> ArcResult {
             sealers: output.chain().iter().rev().map(|link| link.seal.header.d.to_ascii_lowercase()).collect(),
         },
         mail_auth::DkimResult::None => ArcResult { result: AuthResult::None, sealers: Vec::new() },
+        mail_auth::DkimResult::TempError(_) => ArcResult { result: AuthResult::TempError, sealers: Vec::new() },
         _ => ArcResult { result: AuthResult::Fail, sealers: Vec::new() },
     }
 }
@@ -1366,15 +1466,20 @@ fn is_token(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
-/// A property value of the header: `text` as it is when it is a token, else a quoted string (RFC 5322 3.2.4) with
-/// each `"` and `\` escaped and each control character removed.
+/// A property value of the header: `text` as it is when it is a token of at most [`MAX_PVALUE`] octets, else a quoted
+/// string (RFC 5322 3.2.4) with each `"` and `\` escaped and each control character removed. A quoted string is cut
+/// after the last character (with its escape) that keeps it, with its quotes, at most [`MAX_PVALUE`] octets.
 fn pvalue(text: &str) -> String {
-    if is_token(text) {
+    if is_token(text) && text.len() <= MAX_PVALUE {
         return text.to_string();
     }
     let mut quoted = String::from("\"");
     for ch in text.chars().filter(|ch| !ch.is_control()) {
-        if matches!(ch, '"' | '\\') {
+        let escape = matches!(ch, '"' | '\\');
+        if quoted.len() + usize::from(escape) + ch.len_utf8() + 1 > MAX_PVALUE {
+            break;
+        }
+        if escape {
             quoted.push('\\');
         }
         quoted.push(ch);
@@ -1388,17 +1493,16 @@ fn clean(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control() && !ch.is_whitespace()).collect()
 }
 
-/// Relaxed alignment with no public suffix list: `domain` is `from`, a subdomain of `from`, or a parent of `from` with
-/// at least two labels (never a top-level domain). Both are in the A-label form.
-fn relaxed_aligned(domain: &str, from: &str) -> bool {
+/// The alignment of [`AuthResults::sender_verified`] with no DMARC record: `domain` is `from` or a subdomain of `from`
+/// (`from` in the A-label form).
+fn is_same_or_below(domain: &str, from: &str) -> bool {
     let domain = a_label(domain);
-    let below = |child: &str, parent: &str| child.strip_suffix(parent).is_some_and(|prefix| prefix.ends_with('.'));
-    !domain.is_empty() && (domain == from || below(&domain, from) || (domain.contains('.') && below(from, &domain)))
+    !domain.is_empty() && (domain == from || domain.strip_suffix(from).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
-/// The domain of the SPF identity of `envelope`: the domain of MAIL FROM, or the HELO name for a null sender.
-fn spf_domain(envelope: &Envelope) -> &str {
-    envelope.mail_from.rsplit_once('@').map_or(envelope.helo.as_str(), |(_, domain)| domain)
+/// The domain of the SPF identity: the domain of `mail_from`, or the HELO name `helo` for a null sender.
+fn spf_domain<'a>(mail_from: &'a str, helo: &'a str) -> &'a str {
+    mail_from.rsplit_once('@').map_or(helo, |(_, domain)| domain)
 }
 
 /// The From domain of the index (ruling 28): the domain of `from_address`, in its A-label form; empty when the parse
@@ -1602,6 +1706,45 @@ mod tests {
         assert!(can_align(start, start, "x.y.a.test"));
         assert!(!can_align("xa.test", start, "a.test"));
         assert!(!can_align("evil.test", start, "a.test"));
+    }
+
+    /// The policy of the index domain (ruling 28, I1) is the one that `verify_dmarc` selects: `p=` of its own record,
+    /// `sp=` of the organizational domain, `np=` for a domain that does not exist, one step lower for `t=y`, `none`
+    /// with no record or no `p=`.
+    #[test]
+    fn the_policy_of_the_from_domain_is_that_of_mail_auth() {
+        let own = vec![("a.test".to_string(), record("v=DMARC1; p=reject; sp=none"))];
+        assert_eq!(policy_of(&own, "a.test", Some(true)), DmarcPolicy::Reject);
+        let org = vec![("a.test".to_string(), record("v=DMARC1; p=none; sp=quarantine; np=reject"))];
+        assert_eq!(policy_of(&org, "x.a.test", Some(true)), DmarcPolicy::Quarantine, "sp");
+        assert_eq!(policy_of(&org, "x.a.test", None), DmarcPolicy::Quarantine, "sp when the A lookup failed");
+        assert_eq!(policy_of(&org, "x.a.test", Some(false)), DmarcPolicy::Reject, "np");
+        let test = vec![("a.test".to_string(), record("v=DMARC1; p=reject; t=y"))];
+        assert_eq!(policy_of(&test, "a.test", Some(true)), DmarcPolicy::Quarantine, "t=y");
+        assert_eq!(policy_of(&[], "a.test", Some(true)), DmarcPolicy::None, "no record");
+        let no_p = vec![("a.test".to_string(), record("v=DMARC1; rua=mailto:r@a.test"))];
+        assert_eq!(policy_of(&no_p, "a.test", Some(true)), DmarcPolicy::None, "no p=");
+    }
+
+    /// A step of the checks that did not end gives `temperror` with the cause `internal` and the policy of the index
+    /// domain (I1).
+    #[test]
+    fn checks_that_did_not_end_keep_the_policy() {
+        let envelope = Envelope {
+            mail_from: "ann@a.test".to_string(),
+            rcpts: Vec::new(),
+            helo: "mx.b.test".to_string(),
+            client: IpAddr::from([192, 0, 2, 1]),
+            tls: None,
+            size_hint: None,
+            dnsbl: crate::dnsbl::DnsblResult::default(),
+        };
+        let results = AuthResults::unchecked(&envelope, "a.test", DmarcPolicy::Reject);
+        assert_eq!(results.dmarc.result, AuthResult::TempError);
+        assert_eq!(results.dmarc.cause, Some(DmarcCause::Internal));
+        assert_eq!(results.dmarc.policy, DmarcPolicy::Reject);
+        assert_eq!(results.spf, SpfResult { result: AuthResult::TempError, domain: "a.test".to_string() });
+        assert_eq!(results.to_json()["dmarc"]["cause"], serde_json::json!("internal"));
     }
 
     /// A name that cannot exist (a label of 64 octets, a name over 255 octets) is not looked up; a valid name is.

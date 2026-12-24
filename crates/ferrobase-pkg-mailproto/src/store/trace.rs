@@ -57,7 +57,8 @@ pub struct TraceInput<'a> {
     pub id: &'a str,
     /// The time of the commit, in milliseconds.
     pub date_ms: i64,
-    /// The results of the auth checks, after `<hostname>; `. A line break in it is written as a fold.
+    /// The value of the `Authentication-Results` field, our `authserv-id` first: `AuthResults::header(hostname)`. It
+    /// is written as it is (with no second id); a line break in it is written as a fold. Empty is `<hostname>; none`.
     pub auth_results: &'a str,
 }
 
@@ -83,8 +84,8 @@ pub fn trace_block(input: &TraceInput<'_>) -> Vec<u8> {
     let date = mail_parser::DateTime::from_timestamp(input.date_ms.div_euclid(1_000)).to_rfc822();
     let results: Vec<String> =
         input.auth_results.split('\n').map(|line| clean(line).trim().to_string()).filter(|line| !line.is_empty()).collect();
-    let results = if results.is_empty() { "none".to_string() } else { results.join("\r\n\t") };
     let hostname = clean(input.hostname);
+    let results = if results.is_empty() { format!("{hostname}; none") } else { results.join("\r\n\t") };
     let mut out = String::new();
     // A write to a `String` does not fail.
     let _ = write!(out, "Return-Path: <{}>\r\n", clean(input.mail_from));
@@ -96,7 +97,7 @@ pub fn trace_block(input: &TraceInput<'_>) -> Vec<u8> {
         clean(input.protocol),
         clean(input.id),
     );
-    let _ = write!(out, "Authentication-Results: {hostname}; {results}\r\n");
+    let _ = write!(out, "Authentication-Results: {results}\r\n");
     out.into_bytes()
 }
 
@@ -401,7 +402,7 @@ mod tests {
             tls,
             id: ID,
             date_ms: 1_766_400_000_000,
-            auth_results: "spf=pass smtp.mailfrom=b.test",
+            auth_results: "mx.example.test; spf=pass smtp.mailfrom=b.test",
         }
     }
 
@@ -476,7 +477,7 @@ mod tests {
         bad.mail_from = "x@b.test>\r\nX-Evil: 1";
         bad.ptr = Some("bad name\r\nX-Evil: 2");
         bad.client = "2001:db8::1".parse().expect("an address");
-        bad.auth_results = "spf=pass\r\ndkim=none\nX";
+        bad.auth_results = "mx.example.test; spf=pass\r\ndkim=none\nX";
         let trace = String::from_utf8(trace_block(&bad)).expect("UTF-8");
         assert_eq!(names(trace.as_bytes()), ["Return-Path", "Received", "Authentication-Results"], "{trace}");
         assert!(trace.contains("(unknown [IPv6:2001:db8::1])"), "{trace}");
@@ -486,6 +487,26 @@ mod tests {
         none.auth_results = "";
         let trace = String::from_utf8(trace_block(&none)).expect("UTF-8");
         assert!(trace.contains("(unknown [192.0.2.9])") && trace.ends_with("; none\r\n"), "{trace}");
+    }
+
+    /// The value of `AuthResults::header` is the field value as it is: our `authserv-id` once, first, then each result
+    /// on its own folded line.
+    #[test]
+    fn the_auth_results_value_is_written_as_it_is() {
+        let results: crate::auth_results::AuthResults = serde_json::from_value(serde_json::json!({
+            "spf": { "result": "pass", "domain": "b.test" },
+            "dkim": [],
+            "dmarc": { "result": "none", "policy": "none", "domain": "b.test", "aligned": "spf" },
+            "arc": { "result": "none", "sealers": [] },
+            "iprev": { "result": "pass", "name": "mx.c.test" },
+        }))
+        .expect("the results");
+        let value = results.header(HOST);
+        let mut with = input(None);
+        with.auth_results = &value;
+        let trace = String::from_utf8(trace_block(&with)).expect("UTF-8");
+        assert!(trace.ends_with(&format!("Authentication-Results: {value}\r\n")), "{trace}");
+        assert_eq!(trace.matches(HOST).count(), 2, "the id once, and the by clause: {trace}");
     }
 
     /// Ruling 13: the count reads the top header block only (a folded field is one field, case is ignored, a `Received`

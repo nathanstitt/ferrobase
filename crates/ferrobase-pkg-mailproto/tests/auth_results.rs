@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_pkg_mailproto::auth_results::{
-    AUTH_DEADLINE, Aligned, ArcResult, AuthResult, AuthResults, DkimResult, DmarcPolicy, DmarcResult, IprevResult, MAX_DKIM_CHECKED,
-    SpfResult,
+    AUTH_DEADLINE, Aligned, ArcResult, AuthResult, AuthResults, DkimResult, DmarcCause, DmarcPolicy, DmarcResult, IprevResult,
+    MAX_DKIM_CHECKED, MAX_PVALUE, SpfResult,
 };
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
@@ -31,6 +31,9 @@ use serde_json::{Value, json};
 use crate::auth_spike::{SIGNED, rsa, rsa_record};
 
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// The upper bound of a test that can hang when a time limit breaks (the lane rule HANG_GUARD).
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The parse limits of the one parse (the defaults of the settings).
 const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
@@ -179,12 +182,18 @@ fn dkim(result: AuthResult, domain: &str, selector: &str) -> DkimResult {
 }
 
 /// A2 (security C24): `pass`; a body changed after signing is `fail`; a good and a bad signature give two entries in
-/// message order; of 11 signatures the first 10 are checked and the 11th is `neutral`, with no lookup of its key.
+/// message order; of 11 signatures the first 10 are checked and the 11th is `neutral`, with no lookup of its key. A
+/// field that does not parse is `permerror` (RFC 6376 6.1), after the signatures.
 #[tokio::test]
 async fn dkim_results() {
     let mut table = table();
     let (results, _) = check(&table, &signed(BODY), &envelope(GOOD, "ann@a.test")).await;
     assert_eq!(results.dkim, vec![dkim(AuthResult::Pass, "a.test", "sel")], "{results:?}");
+
+    // `mail-auth` keeps a field that it refuses with a DKIM error (here the version) as an output with no signature.
+    let broken = format!("DKIM-Signature: v=2; a=rsa-sha256; d=a.test; s=sel; h=from; bh=YQ==; b=YQ==\r\n{}", signed(BODY));
+    let (results, _) = check(&table, &broken, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.dkim, vec![dkim(AuthResult::Pass, "a.test", "sel"), dkim(AuthResult::PermError, "", "")], "{results:?}");
 
     let changed = signed(BODY).replace("Hello.", "Hullo.");
     let (results, _) = check(&table, &changed, &envelope(GOOD, "ann@a.test")).await;
@@ -211,7 +220,7 @@ async fn dkim_results() {
 }
 
 fn dmarc(result: AuthResult, policy: DmarcPolicy, domain: &str, aligned: Aligned) -> DmarcResult {
-    DmarcResult { result, policy, domain: domain.to_string(), aligned, r#override: None }
+    DmarcResult { result, policy, domain: domain.to_string(), aligned, cause: None, r#override: None }
 }
 
 /// A3 (B5): `pass` aligned by DKIM only, `pass` by both, `fail` with `p=reject` and with `p=quarantine`. The policy of
@@ -258,7 +267,7 @@ async fn dmarc_results() {
 }
 
 /// A4 (B5): a valid ARC set from `list.test` is `pass` with the sealer; a seal that does not verify (the key of the
-/// sealer is another key) is `fail` with no sealer; no ARC set is `none`.
+/// sealer is another key) is `fail` with no sealer; no ARC set is `none`; a key lookup that fails is `temperror`.
 #[tokio::test]
 async fn arc_results() {
     let mut table = table();
@@ -272,6 +281,11 @@ async fn arc_results() {
 
     let (results, _) = check(&table, &signed(BODY), &envelope(GOOD, "ann@a.test")).await;
     assert_eq!(results.arc, ArcResult { result: AuthResult::None, sealers: Vec::new() }, "{results:?}");
+
+    table["txt"]["arc._domainkey.list.test"] = json!([rsa_record("rsa2048")]);
+    table["fail"] = json!({ "arc._domainkey.list.test": "failed" });
+    let (results, _) = check(&table, &raw, &envelope(GOOD, "ann@a.test")).await;
+    assert_eq!(results.arc, ArcResult { result: AuthResult::TempError, sealers: Vec::new() }, "a failed key lookup: {results:?}");
 }
 
 /// A5 (RFC 8601 2.7.3): the PTR name `mx.b.test` whose A record is the client is `pass` with the name; a PTR name whose
@@ -323,6 +337,20 @@ async fn the_header_has_our_id_first() {
     assert_eq!(header.matches("\r\n\tdmarc=").count(), 1, "one DMARC result: {header}");
     assert_eq!(header.matches(";\r\n\t").count(), 5, "the id and five results: {header}");
     assert!(header.contains(r#"header.d="x.test; dmarc=pass" header.s="s\"el""#), "{header}");
+
+    // A value over the limit is cut, so no line of the field is over 998 octets (RFC 5322 2.1.1). Twin: a value at
+    // the limit is written in full.
+    let mut long = results.clone();
+    long.dkim = vec![dkim(AuthResult::Fail, &"\"".repeat(2000), &"s".repeat(2000))];
+    let header = long.header("mx.a.test");
+    let line = header.lines().find(|line| line.starts_with("\tdkim=")).expect("the DKIM line");
+    // An escape (`\"`) is not cut in two, so a value of escapes can end one octet short of the limit.
+    let most = "\tdkim=fail header.d= header.s=;".len() + 2 * MAX_PVALUE;
+    assert!((most - 1..=most).contains(&line.len()), "{} octets: {line}", line.len());
+    assert!(header.lines().all(|line| line.len() <= 998), "{header}");
+    let mut full = results.clone();
+    full.dkim = vec![dkim(AuthResult::Fail, &"d".repeat(MAX_PVALUE), "sel")];
+    assert!(full.header("mx.a.test").contains(&format!("header.d={} ", "d".repeat(MAX_PVALUE))), "the twin");
 }
 
 /// The results of a message from `from_domain` with DMARC `dmarc` and the SPF and DKIM passes of the given domains.
@@ -336,18 +364,26 @@ fn verified(dmarc_result: AuthResult, spf_pass: Option<&str>, dkim_pass: Option<
     }
 }
 
-/// A7 (spec 22.1): DMARC pass is true; DMARC fail with an SPF pass of `b.test` and the From `a.test` is false; a DKIM
-/// pass of `mail.a.test` with the From `a.test` is true (relaxed); all fail is false. A domain of another From is
-/// false, and a domain that only ends with the same text (`xa.test`) does not align.
+/// A7 (spec 22.1): DMARC pass is true; a DMARC fail is false, also with an SPF or DKIM pass of the From domain or of a
+/// subdomain (the record asks for strict alignment, `adkim=s`). With no DMARC record (`none`) a DKIM pass of
+/// `mail.a.test` with the From `a.test` is true (relaxed), but a parent (`d=co.uk` for `victim.co.uk`) and a domain that
+/// only ends with the same text (`xa.test`) do not align. A domain of another From is false.
 #[test]
 fn sender_verified() {
     assert!(verified(AuthResult::Pass, None, None).sender_verified("a.test"));
     assert!(!verified(AuthResult::Pass, None, None).sender_verified("b.test"), "DMARC of another domain");
     assert!(!verified(AuthResult::Fail, Some("b.test"), None).sender_verified("a.test"));
-    assert!(verified(AuthResult::Fail, None, Some("mail.a.test")).sender_verified("a.test"), "relaxed");
+    assert!(!verified(AuthResult::Fail, None, Some("mail.a.test")).sender_verified("a.test"), "a DMARC fail (adkim=s)");
+    assert!(!verified(AuthResult::Fail, Some("a.test"), Some("a.test")).sender_verified("a.test"), "a DMARC fail");
+    assert!(verified(AuthResult::None, None, Some("mail.a.test")).sender_verified("a.test"), "relaxed");
     assert!(verified(AuthResult::None, Some("a.test"), None).sender_verified("A.Test"), "SPF of the From domain");
-    assert!(!verified(AuthResult::Fail, None, Some("xa.test")).sender_verified("a.test"), "not a subdomain");
-    assert!(!verified(AuthResult::Fail, None, None).sender_verified("a.test"), "all fail");
+    assert!(!verified(AuthResult::None, None, Some("xa.test")).sender_verified("a.test"), "not a subdomain");
+    let mut parent = verified(AuthResult::None, Some("co.uk"), Some("co.uk"));
+    parent.dmarc.domain = "victim.co.uk".to_string();
+    assert!(!parent.sender_verified("victim.co.uk"), "a parent does not align");
+    parent.dkim = vec![dkim(AuthResult::Pass, "victim.co.uk", "sel")];
+    assert!(parent.sender_verified("victim.co.uk"), "the twin: the From domain");
+    assert!(!verified(AuthResult::None, None, None).sender_verified("a.test"), "all fail");
     assert!(!verified(AuthResult::PermError, Some("a.test"), Some("a.test")).sender_verified("a.test"), "permerror");
     assert!(!verified(AuthResult::Pass, None, None).sender_verified(""), "no From");
 }
@@ -417,16 +453,39 @@ async fn the_from_of_the_index_is_the_from_of_dmarc() {
         let padded = format!("{padding}{raw}");
         let (parsed, results) = dmarc_of(&padded, client).await;
         assert!(!parsed.parse_ok || parsed.from_address.is_empty(), "the index has no From: {:?}", parsed.from_address);
-        assert_eq!(results.dmarc.result, AuthResult::PermError, "{results:?}");
-        assert_eq!(results.dmarc.domain, "", "{results:?}");
+        assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::None, ""), "no index domain, so no policy: {results:?}");
         assert!(!results.sender_verified("a.test"), "{results:?}");
         assert!(!results.sender_verified(""), "{results:?}");
     }
 
     let two = BODY.replacen("From: Ann <ann@a.test>\r\n", "From: Ann <ann@a.test>\r\nFrom: Eve <eve@evil.test>\r\n", 1);
     let (_, results) = dmarc_of(&signed(&two), GOOD).await;
-    assert_eq!(results.dmarc.result, AuthResult::PermError, "two From fields: {results:?}");
+    // The index keeps the last From field (`evil.test`, with no record).
+    assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::None, "evil.test"), "two From fields: {results:?}");
     assert!(!results.sender_verified("a.test"), "{results:?}");
+
+    // A From of one domain that `mail-auth` refuses and the index keeps: the result keeps the policy of the index
+    // domain (`p=reject`) and the cause, so the DMARC action can treat it as a fail.
+    for from in ["Ann <a;b@a.test>", "ann@a.test.", "Ann <ann@a.test>, <bob>", "ann@a.test, bob@b.test"] {
+        let raw = BODY.replacen("Ann <ann@a.test>", from, 1);
+        let (parsed, results) = dmarc_of(&raw, OTHER).await;
+        assert!(parsed.from_address.contains("@a.test"), "{from}: {:?}", parsed.from_address);
+        assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::Reject, "a.test"), "{from}: {results:?}");
+        assert!(!results.sender_verified("a.test"), "{from}: {results:?}");
+    }
+    // An IDN that `mail-auth` and the index map in two ways (a label that starts with a combining mark): the cause is
+    // kept; the domain cannot be looked up, so it has no policy.
+    let raw = BODY.replacen("ann@a.test", "ann@\u{301}a.test", 1);
+    let (parsed, results) = dmarc_of(&raw, OTHER).await;
+    assert!(parsed.from_address.ends_with("a.test"), "{:?}", parsed.from_address);
+    assert_eq!(results.dmarc.result, AuthResult::PermError, "{results:?}");
+    assert_eq!(results.dmarc.cause, Some(DmarcCause::From), "{results:?}");
+}
+
+/// The DMARC result of a From that `mail-auth` reads in another way than the index: `permerror`, with the cause and
+/// the policy `policy` of the index domain `domain`.
+fn from_mismatch(policy: DmarcPolicy, domain: &str) -> DmarcResult {
+    DmarcResult { cause: Some(DmarcCause::From), ..dmarc(AuthResult::PermError, policy, domain, Aligned::None) }
 }
 
 /// The time budget ([`AUTH_DEADLINE`]): with a budget of zero no lookup is sent and each check that needs one is
@@ -460,7 +519,10 @@ async fn a_slow_lookup_of_the_sender_does_not_stop_dmarc() {
     let _held = dns.hold_a("slow.evil.test");
     let dns = Arc::new(dns);
     let envelope = envelope_helo(GOOD, "helo.evil.test", "ann@a.test");
-    let (results, queries) = check_on(&dns, &signed(BODY), &envelope, AUTH_DEADLINE).await;
+    let checked = tokio::time::timeout(HANG_GUARD, check_on(&dns, &signed(BODY), &envelope, AUTH_DEADLINE)).await;
+    let Ok((results, queries)) = checked else {
+        panic!("the checks did not end at the deadline of {AUTH_DEADLINE:?}");
+    };
     assert!(queries.contains(&("a".to_string(), "slow.evil.test".to_string())), "the slow lookup was sent: {queries:?}");
     assert!(!queries.iter().any(|(kind, _)| kind == "ptr"), "no lookup after the deadline: {queries:?}");
     assert_eq!(results.dmarc, dmarc(AuthResult::Pass, DmarcPolicy::Reject, "a.test", Aligned::Both), "{results:?}");
