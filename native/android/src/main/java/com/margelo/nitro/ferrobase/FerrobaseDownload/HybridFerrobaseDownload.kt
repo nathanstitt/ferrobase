@@ -213,7 +213,9 @@ class HybridFerrobaseDownload : HybridFerrobaseDownloadSpec() {
                         ?: throw DownloadException(DownloadErrorCode.Network, "the answer has no body")
                     val coding = DownloadRules.contentCodingOf(response.headers("Content-Encoding"))
                     val total = DownloadRules.expectedTotal(body.contentLength(), coding)
-                    DownloadRules.checkContentLength(total, maxBytes, part.file.parentFile!!.usableSpace)
+                    val dir = part.file.parentFile
+                        ?: throw DownloadException(DownloadErrorCode.Io, "the part file has no directory")
+                    DownloadRules.checkContentLength(total, maxBytes, dir.usableSpace)
                     val size = copy(job, decoded(body.source(), coding).inputStream(), part, total, maxBytes, onProgress)
                     val type = body.contentType()?.let { "${it.type}/${it.subtype}" }
                     return Fetched(size, type, response.request.url.toString())

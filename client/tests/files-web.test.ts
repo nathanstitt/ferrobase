@@ -98,6 +98,7 @@ describe('downloadToFile on the web', () => {
         expect(env.calls).toHaveLength(1)
         const init = env.calls[0]?.init
         expect(init?.credentials).toBe('omit')
+        expect(init?.referrerPolicy).toBe('no-referrer')
         // With headers of the caller, no redirect: the browser would send them on to another origin (S1).
         expect(init?.redirect).toBe('error')
         expect(init?.signal).toBe(signal)

@@ -12,7 +12,8 @@
 //   redirects with the rules of the browser (Fetch Standard). A request from an https page to http is blocked as
 //   mixed content; from an http page it is not. To download through a redirect, give a signed URL and no header.
 // - A cross-origin request with headers other than the CORS-safelisted ones needs a CORS preflight that the server
-//   allows. No cookies are sent (`credentials: 'omit'`).
+//   allows. No cookies are sent (`credentials: 'omit'`), and no Referer (`referrerPolicy: 'no-referrer'`), as on
+//   native.
 // - onProgress comes once for each chunk of the body. With a Content-Encoding that the page can read, the total is
 //   absent (Content-Length is the coded size). For a cross-origin answer the page cannot read Content-Encoding, so the
 //   total can then be smaller than the bytes received.
@@ -361,7 +362,7 @@ export async function downloadToFile(options: DownloadOptions): Promise<Download
             // With headers of the caller, a redirect fails (Network): the browser would send them on to the new
             // origin, and S1 says that they must be dropped.
             const redirect = Object.keys(options.headers ?? {}).length > 0 ? 'error' : 'follow'
-            response = await fetch(url, { headers, credentials: 'omit', redirect, signal })
+            response = await fetch(url, { headers, credentials: 'omit', referrerPolicy: 'no-referrer', redirect, signal })
         } catch (error) {
             throw readError(error, signal)
         }
