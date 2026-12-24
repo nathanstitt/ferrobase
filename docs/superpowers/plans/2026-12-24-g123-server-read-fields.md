@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Server code can read only the fields it names (`fields` on `db.get` and `db.find`, also for each expand path), can bound a `db.find` by stored bytes (`maxBytes`, catchable `too_large`), can aggregate a field with a read rule when it has full authority, and the schema can bound the bytes of a `text` field (`maxBytes`).
+**Goal:** Server code can read only the fields it names (`fields` on `db.get` and `db.find`, also for each expand path), can bound a `db.find` by stored bytes (`maxBytes`, catchable `result_too_large`), can aggregate a field with a read rule when it has full authority, and the schema can bound the bytes of a `text` field (`maxBytes`).
 
 **Architecture:** The data core gets one new read input, `ReadShape` (the field list of the root, the field list of each expand path, and `maxBytes`), and one new internal type, `ReadColumns` (the columns that one statement selects). `Condition` carries its `ReadColumns`; `select_statement`, `children_statement`, `each_row` and `select_rows_within` read the columns from it, so every read path that already uses a `Condition` (get, find, expand nodes, the byte-bounded find) selects only those columns. The JS side changes in one place (`makeView` in `server_module.js`), so `db`, `tx`, `ctx.db`, `ctx.admin.db`, `db.as(user)` and the guard `db` get the options together. The text limit (part B) is one check in `value_problem` (the one rule of a row value) plus one `CHECK` in the DDL of the column, which also binds raw SQL.
 
@@ -42,7 +42,7 @@
 
 ## Rulings of this plan (record them in the SDD ledger when the owner confirms)
 
-- **R1 `fields` entries.** Each entry is a field name of the collection, as the schema has it (`Collection::fields`, which holds `id`). `id` is allowed and changes nothing (it is always returned). `_version` is refused (`invalid_request`, "`_version` is always in the row; it is not a field"), because the list names fields and `_version` is not one. A name given twice is refused (`invalid_request`), as `groupBy` refuses a field twice. A `json` field is allowed. There is no separate count limit: unknown names and duplicates are refused, so a list has at most as many names as the collection has fields.
+- **R1 `fields` entries.** Each entry is a field name of the collection, as the schema has it (`Collection::fields`, which holds `id`). `id` is allowed and changes nothing (it is always returned). `_version` is allowed and changes nothing, the same as `id` (owner O5). A name given twice is refused (`invalid_request`), as `groupBy` refuses a field twice. A `json` field is allowed. There is no separate count limit: unknown names and duplicates are refused, so a list has at most as many names as the collection has fields.
 - **R2 Empty list** gives `id` and `_version`.
 - **R3 Errors.** New `QueryError::InvalidReadOption(ReadOptionError)`, code `invalid_request`. The message names the collection and the option, never a value of a row.
 - **R4 Field read rules.** With a user, the statement also selects each field that the read rule of a listed field reads (`Expr::row_fields`), so `Collection::project` judges the same row as in a read with no list. A hidden field is absent from the row, as in a read with no list. The extra columns are not returned.
@@ -50,7 +50,7 @@
 - **R6 Link columns.** A row (root or node) also selects `id` and the forward link field of each child node (`ExpandPlan::link_fields`); a back child needs only the parent's `id`. A back node also selects its OWN link field (`Link::Back { field }`): `Indexed::Back` groups the node's rows by it (`server_read.rs:66`), and the outer query of `children_statement` orders by `"field"`, which fails with "no such column" when the inner select list does not name it. A link column that is not in the list is not returned.
 - **R7 `maxBytes` measure.** `find` with `maxBytes` measures each column that the statement selects (the listed fields, `id`, the link and rule columns of R4/R6, `_version`) with `stored_bytes`, because those are the bytes that Rust copies.
 - **R8 `maxBytes` with `expand`.** Refused: `TypeError` in JS ("maxBytes cannot be given with expand"), and `invalid_request` in Rust as the second layer. Why: the expand path bounds its nodes by JSON bytes (`AnswerBytes`, `MAX_EXPANDED_BYTES`) and leaves a node out silently; counting the nodes into `maxBytes` would need a new error path in `Expander::read_node` and mixes two units. Revisit when a caller needs it (decision O4).
-- **R9 `too_large`.** New `QueryError::TooLarge { max_bytes, next_bytes }`, code `too_large`, message `the rows pass maxBytes {max_bytes}: the next row has {next_bytes} stored bytes; read fewer fields or rows`. The next row's id is not in the message.
+- **R9 `too_large`.** New `QueryError::ResultResultTooLarge { max_bytes, next_bytes }`, code `result_too_large`, message `the rows pass maxBytes {max_bytes}: the next row has {next_bytes} stored bytes; read fewer fields or rows`. The next row's id is not in the message.
 - **R10 `maxBytes` range.** An integer from 1 to 2^53 - 1. JS throws `TypeError` when it is not a finite number; Rust refuses another value with `invalid_request` (ruling 30: the data core checks the ranges). `limit` keeps its meaning; with no `limit` the bound is `MAX_FIND_ROWS + 1` rows and more than `MAX_FIND_ROWS` rows is `too_many_rows`, as today.
 - **R11 Aggregate.** With full authority, a group field or a measure field may have a field read rule. With a user, nothing changes (`HiddenField`).
 - **R12 (part B) Storage of the limit.** `Field` gets `max_bytes: Option<u64>` (only a `text` field may have `Some`). Not a new `FieldType::Text { .. }` shape: `FieldType::Text` has 93 uses and is compared with `==`; the `Field` literals (about 34, in 13 files) take one mechanical `max_bytes: None`. The compiled key is `maxBytes`, absent or `null` = no limit, else an integer 1..2^53 - 1 (the rule of `file_max_bytes`). The TS builder writes the key only when it is given, so the compiled JSON of every current schema stays the same.
@@ -64,7 +64,7 @@
 2. The root lists `fields: ['title']` and expands `author`: the root row has no `author` key, the expand still finds the author (Task 3, `a_link_field_that_is_not_listed_drives_the_expand_and_is_not_returned`).
 3. A prototype property or an accessor named `fields` or `maxBytes` (`Object.prototype.fields = ['x']`) is not an option; an accessor throws `TypeError` (Task 4, through `ownOption`; test `an_inherited_fields_option_is_not_an_option`).
 4. A text of multi-byte characters at the limit: 4-byte characters (emoji), a lone surrogate from JS, and exactly `maxBytes` bytes pass; one byte more fails, the same on the client and the server (Tasks 9 and 11, `the_limit_counts_utf8_bytes`).
-5. `maxBytes` smaller than the first row: `too_large` names that row's bytes, and with `limit: 1` a row that fits is no error (Task 7, `the_first_row_alone_above_max_bytes_is_too_large`).
+5. `maxBytes` smaller than the first row: `result_too_large` names that row's bytes, and with `limit: 1` a row that fits is no error (Task 7, `the_first_row_alone_above_max_bytes_is_result_too_large`).
 
 ---
 
@@ -73,7 +73,7 @@
 | File | Change |
 |---|---|
 | `crates/ferrobase-data/src/database/read_columns.rs` (new) | `ReadOptionError`, `FieldList` (a validated list), `ReadColumns` (the columns of one statement), `ReadShape` (the request form), and the column sets of R4/R6 |
-| `crates/ferrobase-data/src/database.rs` | `mod read_columns;`, `Condition.columns`, `select_statement`, `children_statement`, `each_row`, `each_row_measured`, `select_rows_within`, `rows_by_ids`, `read_children`, `Expander` (per-node columns), `QueryError::{InvalidReadOption, TooLarge}` |
+| `crates/ferrobase-data/src/database.rs` | `mod read_columns;`, `Condition.columns`, `select_statement`, `children_statement`, `each_row`, `each_row_measured`, `select_rows_within`, `rows_by_ids`, `read_children`, `Expander` (per-node columns), `QueryError::{InvalidReadOption, ResultTooLarge}` |
 | `crates/ferrobase-data/src/server_read.rs` | `get_on`/`find_on`/`find_on_within`/`expanded_on` take the shape; `FindQuery`; `Database::get_record_shaped`, `Database::find_records_shaped`; strip of internal columns in `Related::record` and for the root |
 | `crates/ferrobase-data/src/session.rs` | `TxRequest::Get.fields`, `TxRequest::Find.shape` |
 | `crates/ferrobase-data/src/tx.rs` | dispatch of the new fields |
@@ -367,30 +367,30 @@ export type ExpandPath = string | { readonly path: string; readonly fields: read
 ## Task 7: `maxBytes` of `db.find` (C)
 
 **Files:**
-- Modify: `crates/ferrobase-data/src/database.rs` (`QueryError::TooLarge`), `crates/ferrobase-data/src/server_read.rs` (`find_shaped_on`), `client/src/server.d.ts`, README
+- Modify: `crates/ferrobase-data/src/database.rs` (`QueryError::ResultTooLarge`), `crates/ferrobase-data/src/server_read.rs` (`find_shaped_on`), `client/src/server.d.ts`, README
 - Test: `crates/ferrobase-data/tests/read_fields.rs`, `crates/ferrobase-js/tests/read_fields.rs`, `client/tests/fixtures/server/packages/notes/server/good.ts`
 
 **Interfaces:**
 - Consumes: `ReadShape.max_bytes` (Task 4 parses it), `find_on_within` / `select_rows_within` (existing; Task 1 made it measure the selected columns).
-- Produces: `QueryError::TooLarge { max_bytes: u64, next_bytes: u64 }`, `code() == "too_large"`, message of R9. In `find_shaped_on`: `max_bytes` outside 1..=2^53-1 → `InvalidReadOption(MaxBytesRange { max: 9_007_199_254_740_991 })`; with `expand` → `InvalidReadOption(MaxBytesWithExpand)`; else `find_condition(.., limit)` with the caller's `limit`, then `select_rows_within(.., limit.unwrap_or(MAX_FIND_ROWS + 1), max_bytes)` directly. Do not go through `find_on_within`: it calls `find_condition(.., Some(limit))`, which refuses a limit above `MAX_FIND_ROWS` (`server_read.rs:217`), so `MAX_FIND_ROWS + 1` would be `invalid_order`. `select_rows_within` takes `NonZeroU64`; the range check comes first. `stop: Some` → `TooLarge`; no `limit` and more than `MAX_FIND_ROWS` rows → `TooManyRows`. Reuse the private `MAX_FILE_BYTES` of `schema.rs` by moving it to one `pub(crate) const MAX_SAFE_INTEGER_BYTES` (name it once; `file_max_bytes` uses it).
+- Produces: `QueryError::ResultResultTooLarge { max_bytes: u64, next_bytes: u64 }`, `code() == "result_too_large"`, message of R9. In `find_shaped_on`: `max_bytes` outside 1..=2^53-1 → `InvalidReadOption(MaxBytesRange { max: 9_007_199_254_740_991 })`; with `expand` → `InvalidReadOption(MaxBytesWithExpand)`; else `find_condition(.., limit)` with the caller's `limit`, then `select_rows_within(.., limit.unwrap_or(MAX_FIND_ROWS + 1), max_bytes)` directly. Do not go through `find_on_within`: it calls `find_condition(.., Some(limit))`, which refuses a limit above `MAX_FIND_ROWS` (`server_read.rs:217`), so `MAX_FIND_ROWS + 1` would be `invalid_order`. `select_rows_within` takes `NonZeroU64`; the range check comes first. `stop: Some` → `ResultTooLarge`; no `limit` and more than `MAX_FIND_ROWS` rows → `TooManyRows`. Reuse the private `MAX_FILE_BYTES` of `schema.rs` by moving it to one `pub(crate) const MAX_SAFE_INTEGER_BYTES` (name it once; `file_max_bytes` uses it).
 
 - [ ] **Step 1: Failing tests.** Data:
 ```rust
 #[test]
 fn find_with_max_bytes_gives_the_rows_that_fit() { /* 3 rows of known stored bytes; max = sum of all: 3 rows */ }
 #[test]
-fn rows_past_max_bytes_are_too_large() {
-    // max = bytes of row 1 + 1: Err(TooLarge { max_bytes, next_bytes: bytes of row 2 }), code "too_large",
+fn rows_past_max_bytes_are_result_too_large() {
+    // max = bytes of row 1 + 1: Err(ResultTooLarge { max_bytes, next_bytes: bytes of row 2 }), code "result_too_large",
     // message contains no id of a row
 }
 #[test]
-fn the_first_row_alone_above_max_bytes_is_too_large() { /* and with limit 1 and a row that fits: Ok(1 row) */ }
+fn the_first_row_alone_above_max_bytes_is_result_too_large() { /* and with limit 1 and a row that fits: Ok(1 row) */ }
 #[test]
 fn max_bytes_with_fields_measures_only_the_selected_columns() { /* body 1000 bytes: fields ["title"] fits where a full read does not */ }
 #[test]
 fn max_bytes_out_of_range_or_with_expand_is_invalid_request() { /* 0, 2^53 */ }
 ```
-JS (`read_fields.rs`): `try { await db.find('notes/notes', { maxBytes: 4 << 20 }) } catch (e) { return [e.code, e.message.includes('maxBytes')] }` over the 100 rows of 1 MiB → `["too_large", true]`, and the call does not end out of memory; `fields: ['title'], maxBytes: 4 << 20` → 100 rows.
+JS (`read_fields.rs`): `try { await db.find('notes/notes', { maxBytes: 4 << 20 }) } catch (e) { return [e.code, e.message.includes('maxBytes')] }` over the 100 rows of 1 MiB → `["result_too_large", true]`, and the call does not end out of memory; `fields: ['title'], maxBytes: 4 << 20` → 100 rows.
 - [ ] **Step 2: Red.** **Step 3: Implement**; `server.d.ts`: `readonly maxBytes?: number` with a comment (R7-R10); README: the option, the error, the reason (a text has no size limit unless the schema sets one, Task 9). **Step 4: Green.**
 - [ ] **Step 5: Commit** — `feat(data): maxBytes of a server find`
 
@@ -400,7 +400,7 @@ JS (`read_fields.rs`): `try { await db.find('notes/notes', { maxBytes: 4 << 20 }
 
 **Interfaces:** A find with no `maxBytes` and no `expand` gets `max_bytes = memory_bytes / 4` (`Outside::memory_bytes` for a call; `RuntimeSettings::memory_bytes` for a hook or a guard lease). A get gets the same bound through a one-row `select_rows_within`. A find with `expand` keeps no default (R8). Why a quarter: the answer is held as JSON text and as JS strings at one time, and a JS string can take 2 bytes per UTF-8 byte (one probe: 5 rows of 1 MiB pass a 16 MiB call, 6 fail).
 
-- [ ] **Step 1: Failing test** (`read_fields.rs`): job `full` of Task 4 now returns `e.code === 'too_large'` (it catches) and the next job on the thread runs. Change the proof test's second assert to the catch form only when this task runs.
+- [ ] **Step 1: Failing test** (`read_fields.rs`): job `full` of Task 4 now returns `e.code === 'result_too_large'` (it catches) and the next job on the thread runs. Change the proof test's second assert to the catch form only when this task runs.
 - [ ] **Steps 2-5** as above. Commit: `feat(js): a default byte bound for server reads`.
 
 ## Task 9 (B, after O1 and `git merge origin/main`): `maxBytes` of a text field in the schema and the write check
@@ -454,11 +454,21 @@ HTTP data API test (moved here from Task 9): `crates/ferrobase/tests/remote_reco
 
 ---
 
+## Owner answers (2026-12-24, binding)
+
+- O1 yes: text `maxBytes`, UTF-8 bytes, `invalid_row` with `field`, client checks before send. README says plainly it counts bytes, not characters (a UI character limit is the app's job). Message as R13.
+- O2 yes: the `CHECK`. Use `octet_length(col)` if the bundled SQLite has it, else `length(CAST(col AS BLOB))`; a test proves a raw SQL write above the limit fails.
+- O3 yes: default byte bound = call memory / 4 for every server find and get. An explicit `maxBytes` may be higher than the default but not higher than the call memory (above it: `invalid_request` / TypeError). README states the default.
+- O4 yes: `maxBytes` with `expand` is a TypeError now.
+- O5: `_version` in `fields` is accepted with no effect, as `id` (R1 changed).
+- O6: the code is `result_too_large` (NOT `too_large`, which means an input refused with 413). Catchable; message names maxBytes and the row's bytes; no row id. Variant `QueryError::ResultTooLarge`.
+- O7 yes, plus a README line.
+
 ## Decisions only the owner can make
 
 - **O1** Part B as designed: key `maxBytes` on `text`, unit UTF-8 bytes, absent/`null` = no limit, the message of R13 (vs the requested `field "<name>": the text is <n> bytes; the most is <max>`).
 - **O2** The DDL `CHECK` (R14/R15): it binds raw SQL and the auth crate, but each add, change or removal of `maxBytes` rebuilds the table, and stored rows above a new limit fail the migration (no truncation). The other choice: an app-level check only, with raw SQL not bound and an update of an old over-long row refused.
-- **O3** A default byte bound for every server find and get (Task 8), `memory / 4` of the call, so a plain read fails with a catchable `too_large` and not with `out_of_memory`. It changes the behavior of existing code that reads large rows today in a large route call.
+- **O3** A default byte bound for every server find and get (Task 8), `memory / 4` of the call, so a plain read fails with a catchable `result_too_large` and not with `out_of_memory`. It changes the behavior of existing code that reads large rows today in a large route call.
 - **O4** `maxBytes` with `expand`: `TypeError` now (R8), vs counting the related rows (new error path in the expand reader).
 - **O5** `_version` in `fields`: refused (R1) vs accepted as a no-op.
 - **O6** `too_large` as a new code of a read (R9) vs reusing `too_many_rows`.
@@ -475,10 +485,10 @@ HTTP data API test (moved here from Task 9): `crates/ferrobase/tests/remote_reco
 | 5 TS types, README | not started | | |
 | 6 aggregate, full authority (D) | not started | | R11 |
 | 7 maxBytes of find (C) | not started | | R7-R10 |
-| 8 default byte bound | blocked on O3 | | O3 |
-| 9 text maxBytes, write check (B) | blocked on O1, merge origin/main | | R12, R13 |
-| 10 CHECK and migration (B) | blocked on O1, O2 | | R14, R15 |
-| 11 client builder and check (B) | blocked on O1 | | R12, R13 |
+| 8 default byte bound | not started (O3 yes) | | O3 |
+| 9 text maxBytes, write check (B) | not started (O1/O2 yes; merge origin/main before 9) | | R12, R13 |
+| 10 CHECK and migration (B) | not started (O1/O2 yes; merge origin/main before 9) | | R14, R15 |
+| 11 client builder and check (B) | not started (O1/O2 yes; merge origin/main before 9) | | R12, R13 |
 | 12 final check | not started | | |
 
 ## Security checklist (every implementer brief carries it; every review checks it)
