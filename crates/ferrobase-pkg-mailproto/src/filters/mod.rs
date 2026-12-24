@@ -45,6 +45,63 @@ pub const TEMPFAIL_CODE: &str = "4.7.1";
 /// The reply text of a `tempfail`.
 pub const TEMPFAIL_TEXT: &str = "Temporary failure of the message filters, try again later";
 
+/// The code of a reason that has no character of `[a-z0-9]` or `_` after the map of [`ReasonCode::new`] (an empty text).
+pub const UNKNOWN_REASON: &str = "unknown";
+
+/// One reason code of a [`FilterResult`] (Task 9 fix round 2, N-1): 1 to
+/// [`MAX_REASON_CHARS`](crate::store::deliver::MAX_REASON_CHARS) bytes of `[a-z0-9_]`, the form that the index row
+/// takes (`store::deliver::reasons_text`). [`ReasonCode::new`] is the only way to make one, so a step cannot put a code
+/// in the result that makes the store refuse the message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReasonCode(String);
+
+impl ReasonCode {
+    /// The code of `text`: each ASCII capital in lower case, each other byte outside `[a-z0-9_]` as `_` (so a byte of a
+    /// non-ASCII character is one `_`), cut to the first 64 bytes; [`UNKNOWN_REASON`] for an empty text.
+    #[must_use]
+    pub fn new(text: &str) -> ReasonCode {
+        let code: String = text
+            .bytes()
+            .take(crate::store::deliver::MAX_REASON_CHARS)
+            .map(|byte| {
+                let byte = byte.to_ascii_lowercase();
+                if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' { char::from(byte) } else { '_' }
+            })
+            .collect();
+        if code.is_empty() { ReasonCode(UNKNOWN_REASON.to_string()) } else { ReasonCode(code) }
+    }
+
+    /// The code as a text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ReasonCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for ReasonCode {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for ReasonCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for ReasonCode {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
+
 /// How the message came in (ruling 17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboundPath {
@@ -87,7 +144,7 @@ pub struct FilterResult {
     /// The score. A later step can replace it (rspamd, a registry entry); the thresholds read it at the end.
     pub score: f64,
     /// The reason codes, at most [`builtin::MAX_REASONS`], in the order of the steps.
-    pub reasons: Vec<String>,
+    pub reasons: Vec<ReasonCode>,
     /// The SMTP reply code of a `reject` ([`REJECT_REPLY`], or [`VIRUS_REPLY`] for a virus on port 25) or of a
     /// `tempfail` ([`TEMPFAIL_REPLY`]); `None` for each other verdict.
     pub smtp_reply: Option<u16>,
@@ -151,7 +208,7 @@ impl FilterResult {
             self.reasons.remove(last);
         }
         if self.reasons.len() < builtin::MAX_REASONS {
-            self.reasons.push(reason.to_string());
+            self.reasons.push(ReasonCode::new(reason));
         }
     }
 
@@ -169,9 +226,10 @@ impl FilterResult {
 }
 
 /// True for the reason of an action or of a step, which [`FilterResult::push_step_reason`] keeps when the list is full:
-/// `virus`, the DMARC reasons, and each `clamav:` and `rspamd:` reason.
-fn is_step_reason(reason: &str) -> bool {
-    reason == VIRUS_REASON || builtin::ACTION_REASONS.contains(&reason) || reason.starts_with("clamav:") || reason.starts_with("rspamd:")
+/// `virus`, the DMARC reasons, and each `clamav_` and `rspamd_` reason.
+fn is_step_reason(reason: &ReasonCode) -> bool {
+    let reason = reason.as_str();
+    reason == VIRUS_REASON || builtin::ACTION_REASONS.contains(&reason) || reason.starts_with("clamav_") || reason.starts_with("rspamd_")
 }
 
 /// The order of the verdicts that the thresholds can give: `accept` < `junk` < `reject`.
@@ -279,7 +337,7 @@ async fn clamav_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: 
 
 /// The rspamd step (spec 14.1 step 3, ruling 19): the score of rspamd replaces the score (the reasons stay), and its
 /// action maps to an action of the chain, which never lowers the action before it. Each action but `no action` adds
-/// the reason `rspamd:<action>`, also when the action before it stays. A failure is `rspamd.onError`.
+/// the reason `rspamd_<action>`, also when the action before it stays. A failure is `rspamd.onError`.
 async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: FilterResult) -> (FilterResult, Next) {
     let Some(rspamd) = &inst.external.rspamd else {
         return (current, Next::Go);
@@ -317,17 +375,17 @@ async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: 
 }
 
 /// The result of a failure of the external step `step` (`clamav` or `rspamd`). `accept` adds the reason
-/// `<step>:error` and the chain goes on (fix round 1, M-c). `tempfail` adds the reason `<step>:tempfail`, sets the
+/// `<step>_error` and the chain goes on (fix round 1, M-c). `tempfail` adds the reason `<step>_tempfail`, sets the
 /// action `tempfail` unless a stronger action stays, and ends the chain on each path (F-B; ruling 16). The reason
 /// shows on the row that the step did not check the message.
 fn on_error(current: &mut FilterResult, action: FailureAction, step: &str) -> Next {
     match action {
         FailureAction::Accept => {
-            current.push_step_reason(&format!("{step}:error"));
+            current.push_step_reason(&format!("{step}_error"));
             Next::Go
         }
         FailureAction::Tempfail => {
-            current.push_step_reason(&format!("{step}:tempfail"));
+            current.push_step_reason(&format!("{step}_tempfail"));
             current.tempfail_action();
             Next::Stop
         }

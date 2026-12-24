@@ -10,7 +10,7 @@ use crate::model::Verdict;
 use crate::settings::{DmarcAction, DnsblAction, MailSettings};
 use crate::store::parse::{ParsedMessage, a_label};
 
-use super::{FilterInput, FilterResult};
+use super::{FilterInput, FilterResult, ReasonCode};
 
 /// The most reason codes of a result (spec 14.1). The later reasons are not kept; their scores count.
 pub const MAX_REASONS: usize = 16;
@@ -89,8 +89,10 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
     // With `dnsbl.action = reject` the session refused a listed client at RCPT; a listing here (none on the webhook
     // path) is not counted a second time.
     if settings.dnsbl_action == DnsblAction::Score {
+        // The code is `dnsbl_` and the zone in the form of `ReasonCode::new`: lower case, `_` for each other byte, at
+        // most 64 bytes (Task 9 fix round 2, N-1).
         for zone in &input.dnsbl.listed {
-            add(&mut result, &format!("dnsbl:{zone}"), settings.dnsbl_score);
+            add(&mut result, &format!("dnsbl_{zone}"), settings.dnsbl_score);
         }
     }
     match dmarc_action(&mut result.auth, settings) {
@@ -108,11 +110,12 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
     result
 }
 
-/// Adds `score` to the score of `result`, and `reason` to its reasons while it has fewer than [`MAX_REASONS`].
+/// Adds `score` to the score of `result`, and `reason` (through [`ReasonCode::new`]) to its reasons while it has fewer
+/// than [`MAX_REASONS`].
 fn add(result: &mut FilterResult, reason: &str, score: f64) {
     result.score += score;
     if result.reasons.len() < MAX_REASONS {
-        result.reasons.push(reason.to_string());
+        result.reasons.push(ReasonCode::new(reason));
     }
 }
 
@@ -120,7 +123,7 @@ fn add(result: &mut FilterResult, reason: &str, score: f64) {
 /// score reason goes, so the index row always shows why the action was taken.
 fn add_action_reason(result: &mut FilterResult, reason: &str) {
     result.reasons.truncate(MAX_REASONS.saturating_sub(1));
-    result.reasons.push(reason.to_string());
+    result.reasons.push(ReasonCode::new(reason));
 }
 
 /// The DMARC action of one message (ruling 15).

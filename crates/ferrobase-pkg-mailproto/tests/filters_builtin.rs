@@ -14,7 +14,9 @@ use ferrobase_pkg_mailproto::auth_results::{
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
 use ferrobase_pkg_mailproto::filters::builtin::{MAX_REASONS, SCORES, score_message};
-use ferrobase_pkg_mailproto::filters::{FilterInput, FilterResult, InboundPath, SCORE_REJECT_TEXT, apply_thresholds, run_chain};
+use ferrobase_pkg_mailproto::filters::{
+    FilterInput, FilterResult, InboundPath, ReasonCode, SCORE_REJECT_TEXT, apply_thresholds, run_chain,
+};
 use ferrobase_pkg_mailproto::instance::MailInstance;
 use ferrobase_pkg_mailproto::model::Verdict;
 use ferrobase_pkg_mailproto::settings::MailSettings;
@@ -120,7 +122,12 @@ fn listed(zones: &[&str]) -> DnsblResult {
 
 /// The reasons of `result` as texts.
 fn reasons(result: &FilterResult) -> Vec<&str> {
-    result.reasons.iter().map(String::as_str).collect()
+    result.reasons.iter().map(ReasonCode::as_str).collect()
+}
+
+/// True when `result` has the reason `code`.
+fn has(result: &FilterResult, code: &str) -> bool {
+    result.reasons.iter().any(|reason| reason == code)
 }
 
 /// The clean fixture with its text body replaced by `body`.
@@ -184,7 +191,7 @@ fn each_heuristic_scores() {
         (auth("a.test", AuthResult::None, DmarcPolicy::None, None), false),
     ] {
         let result = score(&own, &auth, &none, &settings);
-        assert_eq!(result.reasons.contains(&"own_domain_dmarc_fail".to_string()), counts, "{:?}: {result:?}", auth.dmarc);
+        assert_eq!(has(&result, "own_domain_dmarc_fail"), counts, "{:?}: {result:?}", auth.dmarc);
     }
     let result = score(&fixture("clean.eml"), &failing("b.test", DmarcPolicy::None), &none, &settings);
     assert!(result.reasons.is_empty(), "a DMARC fail of b.test is not of our domain: {result:?}");
@@ -201,7 +208,7 @@ fn each_heuristic_scores() {
         ("From: \"Service: help@Bank.Test\" <bob@b.test>", true),
     ] {
         let result = score(&with_from(from), &passing("b.test"), &none, &settings);
-        assert_eq!(result.reasons.contains(&"display_name_address".to_string()), counts, "{from}: {result:?}");
+        assert_eq!(has(&result, "display_name_address"), counts, "{from}: {result:?}");
     }
 
     // many_recipients: 50 addresses do not count (strict "more than 50").
@@ -222,7 +229,7 @@ fn each_heuristic_scores() {
         ("ftp://192.0.2.7/x", false),
     ] {
         let result = score(&with_body(body), &passing("b.test"), &none, &settings);
-        assert_eq!(result.reasons.contains(&"ip_link_only".to_string()), counts, "{body:?}: {result:?}");
+        assert_eq!(has(&result, "ip_link_only"), counts, "{body:?}: {result:?}");
     }
 }
 
@@ -455,7 +462,7 @@ fn executable_names() {
         ("report.pdf", false),
     ] {
         let result = score(&with_attachment(name), &pass, &none, &settings);
-        assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{name}: {result:?}");
+        assert_eq!(has(&result, "executable_attachment"), counts, "{name}: {result:?}");
     }
 
     // Fix round 1 (review M2, M3): each name field of the part counts (the `filename` of Content-Disposition and the
@@ -476,7 +483,7 @@ fn executable_names() {
         let raw = with_name_fields(&type_params, &disposition_params);
         let result = score(&raw, &pass, &none, &settings);
         let case = format!("{type_params} / {}", disposition_params.get(..80).unwrap_or(&disposition_params));
-        assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{case}: {result:?}");
+        assert_eq!(has(&result, "executable_attachment"), counts, "{case}: {result:?}");
     }
 }
 
@@ -504,7 +511,7 @@ fn attachment_name_fields() {
         let raw = with_name_fields(type_params, disposition_params);
         let names = parse(&raw).file_names;
         let result = score(&raw, &pass, &none, &settings);
-        let tripped = result.reasons.contains(&"executable_attachment".to_string());
+        let tripped = has(&result, "executable_attachment");
         if !names.iter().any(|name| name.ends_with(name_end)) || tripped != counts {
             wrong.push(format!("{type_params} / {disposition_params}: names {names:?}, executable_attachment {tripped}"));
         }
@@ -532,7 +539,7 @@ fn reasons_are_capped() {
     let zone_names: Vec<&str> = zones.iter().map(String::as_str).collect();
     let settings = settings(&[("dnsbl.action", "score"), ("dnsbl.score", "1")]);
     let heuristics: Vec<String> = RULING_14.iter().map(|(name, _)| (*name).to_string()).collect();
-    let dnsbl = |count: usize| zones.iter().take(count).map(|zone| format!("dnsbl:{zone}")).collect::<Vec<_>>();
+    let dnsbl = |count: usize| zones.iter().take(count).map(|zone| format!("dnsbl_{}", zone.replace('.', "_"))).collect::<Vec<_>>();
 
     for (policy, action_reason) in
         [(DmarcPolicy::Reject, Some("dmarc_reject")), (DmarcPolicy::Quarantine, Some("dmarc_quarantine")), (DmarcPolicy::None, None)]
@@ -577,7 +584,8 @@ async fn a_reject_ends_the_chain() {
     drop(h);
 }
 
-/// B8: with `dnsbl.action = score` a listing adds `dnsbl.score` and the reason `dnsbl:<zone>`. The twin: with
+/// B8: with `dnsbl.action = score` a listing adds `dnsbl.score` and the reason `dnsbl_<zone>` (the zone in lower case,
+/// `_` for each byte outside `[a-z0-9_]`, the code cut to 64 bytes; Task 9 fix round 2, N-1). The twin: with
 /// `dnsbl.action = reject` the session refused the client already, so the filter adds nothing.
 #[test]
 fn dnsbl_score_adds() {
@@ -585,7 +593,11 @@ fn dnsbl_score_adds() {
     let pass = passing("b.test");
     let result = score(&raw, &pass, &listed(&["bl.test"]), &settings(&[("dnsbl.action", "score"), ("dnsbl.score", "5")]));
     assert_eq!((result.verdict, result.score), (Verdict::Accept, 5.0), "{result:?}");
-    assert_eq!(reasons(&result), ["dnsbl:bl.test"], "{result:?}");
+    assert_eq!(reasons(&result), ["dnsbl_bl_test"], "{result:?}");
+    let long = format!("{}.Example-Zone.test", "x".repeat(70));
+    let result = score(&raw, &pass, &listed(&["BL.Zen-1.test", &long]), &settings(&[("dnsbl.action", "score")]));
+    let cut = format!("dnsbl_{}", "x".repeat(58));
+    assert_eq!(reasons(&result), ["dnsbl_bl_zen_1_test", cut.as_str()], "{result:?}");
 
     let result = score(&raw, &pass, &listed(&["bl.test"]), &settings(&[("dnsbl.action", "reject"), ("dnsbl.score", "5")]));
     assert_eq!((result.score, result.reasons.is_empty()), (0.0, true), "{result:?}");

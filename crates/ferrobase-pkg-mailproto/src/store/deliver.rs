@@ -169,7 +169,7 @@ pub const MAX_REASON_CHARS: usize = 64;
 /// # Errors
 /// `Reasons` for more than [`MAX_REASONS`] codes, and for a code that is not 1 to [`MAX_REASON_CHARS`] characters of
 /// `[a-z0-9_]`.
-fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
+pub fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
     let good = |code: &String| {
         (1..=MAX_REASON_CHARS).contains(&code.len())
             && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')

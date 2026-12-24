@@ -58,15 +58,16 @@ impl RspamdAction {
         })
     }
 
-    /// The reason code of the action (`rspamd:reject`, …); `None` for `no action`, which changes nothing.
+    /// The reason code of the action: `rspamd_` and the action, with `_` for a space (`rspamd_soft_reject`); `None` for
+    /// `no action`, which changes nothing.
     #[must_use]
     pub fn reason(self) -> Option<&'static str> {
         match self {
-            RspamdAction::Reject => Some("rspamd:reject"),
-            RspamdAction::SoftReject => Some("rspamd:soft_reject"),
-            RspamdAction::AddHeader => Some("rspamd:add_header"),
-            RspamdAction::RewriteSubject => Some("rspamd:rewrite_subject"),
-            RspamdAction::Greylist => Some("rspamd:greylist"),
+            RspamdAction::Reject => Some("rspamd_reject"),
+            RspamdAction::SoftReject => Some("rspamd_soft_reject"),
+            RspamdAction::AddHeader => Some("rspamd_add_header"),
+            RspamdAction::RewriteSubject => Some("rspamd_rewrite_subject"),
+            RspamdAction::Greylist => Some("rspamd_greylist"),
             RspamdAction::NoAction => None,
         }
     }
