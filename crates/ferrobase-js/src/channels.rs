@@ -340,6 +340,7 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
+            wall_limit: crate::call_backstop(limits.call),
             job: None,
             // The caller of `ctx.db`, with the recheck of a route call; no body, no head and no view `admin`.
             route: Some(Arc::new(RouteChannels::for_rule(identity))),

@@ -463,6 +463,36 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(server.after.after_failures(), (4, 4));
 }
 
+/// Ruling 14 of g88: the CPU limit of an `after` run on its shared thread counts the CPU time of its own turns only. The
+/// `before` hook of the run's write holds its write runtime while the CPU clocks of the runtime threads (the shared
+/// thread too) move by two call limits, below the wall backstop of three: the run, which waits for its write off its
+/// turns, ends well. Mutation: the meter counts the thread CPU time since the first turn of the run → it ends `cpu`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hooks_of_a_shared_calls_writes_do_not_count_in_its_budget() {
+    let hour = Duration::from_secs(3600);
+    let limits = HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, ..HookLimits::default() };
+    let server = server_with(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.before('notes/authors', 'create', async () => { await __test.wait('hook') })
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await db.create('notes/authors', { name: record.title })
+})
+",
+        settings(),
+        limits,
+    );
+    server.pool.gate_hooks_for_tests("hook");
+    server.write(&alice(), vec![insert_note("n1", "first", "alice")]).unwrap();
+    seen(&server.pool, "wait:hook");
+    server.timer.advance(settings().call_limit * 2);
+    server.pool.wake_limits_for_tests();
+    server.pool.open_for_tests("hook");
+    server.settle().await;
+    assert_eq!(server.names(), ["first"], "{:?}", server.events("after_hook_failed"));
+    assert!(server.after_rows().is_empty(), "the run did not end done: {:?}", server.after_rows());
+}
+
 /// Ruling 9 of g88: a run that throws at its first attempt runs again at the retry time, and the effect of the second
 /// attempt is there. The test moves the clock past `retry_base`. Mutation: a failed attempt ends the row `failed` →
 /// no `second` author.

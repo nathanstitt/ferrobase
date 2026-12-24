@@ -457,13 +457,14 @@ channels.define('notes.global', { subscribe: async () => {
     assert!(!server.decides("notes.global", RuleUse::Subscribe, None, "bob"));
 }
 
-/// F5: a rule that runs past the call limit is `false`, with a log line.
+/// F5: a rule that runs past the call limit is `false`, with a log line. The rule waits off the CPU, so it ends at the
+/// wall backstop of the limit (30 s, ruling 14 of g88).
 #[test]
 fn a_rule_past_its_limit_is_false() {
     let server = server("channels.define('notes.slow', { subscribe: async () => { await __test.wait('never'); return true } })\n");
     let task = server.spawn_rule("notes.slow", RuleUse::Subscribe, None, "alice");
     server.pool.wait_for_requests_for_tests("wait:never", 1);
-    server.timer.advance(Duration::from_secs(11));
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     assert_eq!(server.finish(task), Ok(false));
     let failed = server.events.named("channel_rule_failed");
@@ -609,6 +610,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
                 input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
                 origin,
                 limit: Duration::from_secs(3600),
+                wall_limit: ferrobase_js::call_backstop(Duration::from_secs(3600)),
                 job: None,
                 route: None,
                 seq: None,

@@ -143,9 +143,14 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
-    /// call and each wait for a new place when a thread ended before it started the call.
+    /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). A `stream`
+    /// route and a seed count no CPU time (ruling 15): their limit is `wall_limit` alone, and a constructor gives the
+    /// two the same value.
     pub limit: Duration,
+    /// The wall backstop of the call ([`call_backstop`] of `limit`), from its first attempt (when it first has a
+    /// place). It covers each later attempt of the call and each wait for a new place when a thread ended before it
+    /// started the call.
+    pub wall_limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
     pub job: Option<String>,
@@ -157,6 +162,29 @@ pub struct TopCall {
     /// The connection of a listener call: its output, its identity and its frame (`listener.write`,
     /// `listener.authenticate`, `listener.frame`). `None` for each other call: then those requests are refused.
     pub listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
+}
+
+/// The wall backstop of a call limit, in call limits (ruling 14 of g88): the limit counts the CPU time of the call's own
+/// turns, and a call that waits off the CPU ends at this many limits of wall time.
+const CALL_BACKSTOP_LIMITS: u32 = 3;
+
+/// The wall backstop of the call limit `limit` (`TopCall::wall_limit`): three limits, or `Duration::MAX` when that does
+/// not fit.
+#[must_use]
+pub fn call_backstop(limit: Duration) -> Duration {
+    limit.saturating_mul(CALL_BACKSTOP_LIMITS)
+}
+
+impl TopCall {
+    /// The CPU budget of an attempt of the call (`CallStart::cpu`): `limit`, except for a `stream` route and a seed,
+    /// which count wall time only (ruling 15 of g88).
+    fn cpu_limit(&self) -> Option<Duration> {
+        match &self.target {
+            TopTarget::Seed { .. } => None,
+            TopTarget::Route { entry } if entry.stream => None,
+            _ => Some(self.limit),
+        }
+    }
 }
 
 /// Why a top-level call failed.
@@ -1334,9 +1362,10 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
 impl Place {
     /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
-    /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
-    /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
-    /// The wait for the first place is not in the limit.
+    /// The CPU limit (`TopCall::limit`) counts in the engine. The wall backstop (`TopCall::wall_limit`) runs from the
+    /// first attempt (the start of `run`, on the clock of the pool's timer): it covers each later attempt of the call and
+    /// each wait for a new place after a thread that ended before it started the call. The wait for the first place is
+    /// not in the limit.
     ///
     /// # Errors
     ///
@@ -1347,8 +1376,8 @@ impl Place {
         let first = shared.timer.now();
         // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
         // new place after a thread end does not start it again.
-        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
-        let limit = call_limit(shared.clone(), call.limit, deadline);
+        let deadline = first.checked_add(call.wall_limit).unwrap_or_else(|| never_after(first));
+        let limit = call_limit(shared.clone(), call.wall_limit, deadline);
         let mut limit = std::pin::pin!(limit);
         loop {
             match self.attempt(&call, deadline, limit.as_mut()).await {
@@ -1479,8 +1508,8 @@ impl Place {
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline,
-            // A call of a shared thread has no CPU budget: its limits are wall time (the call limit and the turn limit).
-            cpu: None,
+            // The CPU time of the call's own turns (ruling 14 of g88); the deadline is the wall backstop.
+            cpu: call.cpu_limit(),
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),

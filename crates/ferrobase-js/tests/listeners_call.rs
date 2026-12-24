@@ -839,6 +839,7 @@ listeners.define('notes.other', { port: 7001, onConnect: () => ({ state: 'other'
                 input: input.to_string(),
                 origin: Origin::new(String::new(), None),
                 limit: HOUR,
+                wall_limit: ferrobase_js::call_backstop(HOUR),
                 job: None,
                 route: None,
                 seq: None,

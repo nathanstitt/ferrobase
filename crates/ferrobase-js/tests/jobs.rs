@@ -535,7 +535,8 @@ jobs.define('spent', async ({ job }) => { await db.create('notes/results', { nam
 }
 
 /// R10: a time-out of a turn, a time-out of the call, and the memory limit are failed attempts. The turn limit (30 ms)
-/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only.
+/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only. The call that waits off
+/// the CPU ends at the wall backstop of its limit (ruling 14 of g88).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timeout_of_a_turn_of_a_call_and_the_memory_limit_are_failed_attempts() {
     let (turn, call) = (ms(30), ms(60));
@@ -554,7 +555,7 @@ jobs.define('fill', () => { const a = []; for (;;) a.push({ i: a.length }) }, { 
     server.idle().await;
     server.enqueue("wait", "{}");
     seen(&server.pool, "wait:never");
-    server.timer.advance(call);
+    server.timer.advance(ferrobase_js::call_backstop(call));
     server.pool.wake_limits_for_tests();
     server.idle().await;
     server.enqueue("fill", "{}");

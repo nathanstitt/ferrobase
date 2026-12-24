@@ -868,9 +868,9 @@ async fn native_loop_child(log: Arc<Capturing>, code: String) {
         )
         .unwrap();
     requested(&built.pool, "mark:native-loop", 1).await;
-    // The turn of the loop began before its mark: the timer moves past the end of that turn and the grace of the watchdog,
-    // which then abandons the thread.
-    built.timer.advance(Duration::from_millis(30) + ferrobase_js::THREAD_GRACE);
+    // The turn of the loop began before its mark: the timer moves past the end of that turn (its wall backstop of three
+    // turn limits, ruling 17 of g88) and the grace of the watchdog, which then abandons the thread.
+    built.timer.advance(Duration::from_millis(30) * 3 + ferrobase_js::THREAD_GRACE);
     built.pool.wake_limits_for_tests();
     counts(&built.pool, |counts| counts.abandoned == 1).await;
     let mut alice = connect(&built, "alice").await;

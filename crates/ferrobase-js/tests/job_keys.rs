@@ -404,9 +404,10 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
     let job = server.job_run(&runtime, JOB, "j", "null");
-    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends: the
+    // wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.timer.advance_wall(call_limit);
+    server.timer.advance_wall(ferrobase_js::call_backstop(call_limit));
     server.pool.wake_limits_for_tests();
     assert_eq!(within_guard(&job, "the end of run 1"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");

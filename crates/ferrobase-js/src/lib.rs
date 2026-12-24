@@ -105,7 +105,7 @@ pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLook
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 #[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
-pub use shared::{CallError, Class, Place, TopCall, TopTarget};
+pub use shared::{CallError, Class, Place, TopCall, TopTarget, call_backstop};
 pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{

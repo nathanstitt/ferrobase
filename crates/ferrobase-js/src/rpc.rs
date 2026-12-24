@@ -268,6 +268,7 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
+            wall_limit: crate::call_backstop(limits.call),
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),
             seq: Some(seq.clone()),

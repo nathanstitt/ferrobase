@@ -480,6 +480,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
                 input: json!({ "input": { "name": "x" }, "registry": "test.greeters", "entry": 0, "user": null }).to_string(),
                 origin,
                 limit: Duration::from_secs(3600),
+                wall_limit: ferrobase_js::call_backstop(Duration::from_secs(3600)),
                 job: None,
                 route: None,
                 seq: None,

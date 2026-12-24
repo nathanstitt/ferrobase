@@ -1046,6 +1046,7 @@ impl Pool {
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
             origin: ferrobase_data::Origin::new("test".to_string(), None),
             limit: self.call_limit,
+            wall_limit: crate::call_backstop(self.call_limit),
             job: id.map(str::to_string),
             route: None,
             seq: None,
@@ -1414,7 +1415,9 @@ impl Pool {
             target: crate::TopTarget::Seed { package: package.clone(), run },
             input,
             origin: Origin::new("seed".to_string(), None),
+            // A seed counts no CPU time: its limit is wall time alone (ruling 15 of g88).
             limit,
+            wall_limit: limit,
             job: None,
             route: None,
             seq: None,

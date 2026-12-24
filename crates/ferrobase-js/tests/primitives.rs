@@ -479,8 +479,8 @@ jobs.define('ok', () => 'ok')
 
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
 /// own limits: the write runtime that they hold is free again soon after the call ended. The guard never ends; its own
-/// limits are longer than the call limit, and the test moves the held timer past the call limit only, when the guard
-/// holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
+/// limits are longer than the call limit, and the test moves the held timer past the wall backstop of the call limit
+/// only (the call waits off the CPU, ruling 14 of g88), when the guard holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
 /// timer never reaches, the server session stays, and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
@@ -514,7 +514,7 @@ jobs.define('guarded', async ({{ payload }}) => {{
     let Some(handle) = runtime.0.as_ref() else { unreachable!("the runtime is set above") };
     let job = server.job(handle, "guarded", &payload);
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance(call_limit);
+    server.advance(ferrobase_js::call_backstop(call_limit));
     let ended = within_guard(&job, "the end of the job");
     // The guard stops at the end of the call, and the limit of the call ends it at the same moment: the job ends with
     // whichever of the two comes first. The free session below is the proof.
@@ -1186,9 +1186,10 @@ jobs.define('t', () => db.transaction(async () => 1))
     // The tokio runtime lives past the gate: its blocking task still waits for "begun" after the job ended.
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "t", "null");
-    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends:
+    // the wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1275,9 +1276,10 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "j", "null");
-    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends: the
+    // wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1467,9 +1469,10 @@ fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
     assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
     let big = PoolSettings { shared_call_memory_bytes: 256 * 1024 * 1024, shared_thread_memory_bytes: 1024 * 1024 * 1024, ..settings() };
     assert_eq!(chain(big.clone(), big.turn_limit), Err(CallError::Timeout(TimeoutOf::Turn)));
-    // The third case is about the call limit: the turn limit is longer than the call limit.
+    // The third case is about the call limit: the turn limit is longer than the call limit. The chain runs on the CPU,
+    // so it ends at the CPU limit of the call (ruling 14 of g88).
     let long_turn = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
-    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Cpu)));
 }
 
 /// Probe of the review: an endless promise chain in a `before` hook ends at the record limit. The hook marks its start

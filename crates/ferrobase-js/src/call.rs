@@ -120,10 +120,11 @@ pub struct CallStart {
     pub origin: Origin,
     /// The end of the call, on the clock of the thread's `HookTimer`.
     pub deadline: Instant,
-    /// The CPU budget of the call (a hook call of a lease), on the thread CPU clock of the thread's `HookTimer`: the CPU
-    /// time of the turns of the call and of its nested calls, and the charges that come with its answers. A nested call
-    /// shares the budget of the outermost call of its chain, and its own is not read. `None`: no CPU budget (a call of
-    /// a shared thread, a data step). A call with a budget sends `CallEvent::Used` just before its end.
+    /// The CPU budget of the call, on the thread CPU clock of the thread's `HookTimer`. For a hook call of a lease: the
+    /// CPU time of the turns of the call and of its nested calls, and the charges that come with its answers; a nested
+    /// call shares the budget of the outermost call of its chain, and its own is not read. For a call of a shared thread:
+    /// the CPU time of its own turns (ruling 14 of g88). `None`: no CPU budget (a `stream` route, a seed, a data step).
+    /// A call with a budget sends `CallEvent::Used` just before its end.
     pub cpu: Option<Duration>,
     /// The channel of the events of the call.
     pub events: EventSink,

@@ -891,6 +891,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin::new(format!("job-{name}"), None),
         limit,
+        wall_limit: ferrobase_js::call_backstop(limit),
         job: None,
         route: None,
         seq: None,

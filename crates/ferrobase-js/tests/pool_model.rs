@@ -420,8 +420,8 @@ async fn criterion_1_a_cut_call_runs_no_js() {
     first_turn.send(()).unwrap();
     seen(&server.pool, "wait:cut");
     server.pool.wake_limits_for_tests();
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.events("job_attempt_failed")[0].field("outcome"), Some("timeout"));
@@ -559,12 +559,13 @@ fn cut_spec(cut: Cut) -> serde_json::Value {
 async fn cut_a_job_with_eight_others_in_flight(cut: Cut, outcome: &str) {
     let server = server();
     // A claim needs the writer, which the held hook of a client write holds: the cut job starts before the client writes.
-    // A wait is cut by the limit of its call (10 s). The calls that start later have their limit 10 s after the time that
-    // they start, so the clock moves 6 s before the others start.
+    // A wait is off the CPU, so it is cut by the wall backstop of the limit of its call (30 s, ruling 14 of g88). The
+    // calls that start later have their backstop 30 s after the time that they start, so the clock moves 26 s before the
+    // others start.
     let cut_job = server.work(cut_spec(cut));
     seen(&server.pool, if matches!(cut, Cut::Wait) { "wait:cut-wait" } else { "wait:cut" });
     if matches!(cut, Cut::Wait) {
-        server.timer.advance(Duration::from_secs(6));
+        server.timer.advance(Duration::from_secs(26));
     }
     let jobs = server.start_jobs_and_after_runs().await;
     let writes = server.start_gated_writes(0);
@@ -780,8 +781,8 @@ async fn a_job_cut_inside_db_transaction_frees_the_writer_after_one_statement_at
     seen(&server.pool, "mark:tx:3");
     fourth_turn.send(()).unwrap();
     seen(&server.pool, "wait:tx-cut");
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.pool.counts().abandoned, 0, "the cut of a call that waits abandons no thread");

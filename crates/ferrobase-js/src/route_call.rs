@@ -643,6 +643,8 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, user) },
             limit: if entry.stream { limits.stream_call } else { limits.call },
+            // A `stream` route counts no CPU time: its limit is wall time alone (ruling 15 of g88).
+            wall_limit: if entry.stream { limits.stream_call } else { crate::call_backstop(limits.call) },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
             seq: None,

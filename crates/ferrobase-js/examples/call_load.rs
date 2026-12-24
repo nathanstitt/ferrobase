@@ -160,6 +160,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
         origin: Origin::new("call-load".to_string(), None),
         limit: Duration::from_secs(60),
+        wall_limit: ferrobase_js::call_backstop(Duration::from_secs(60)),
         job: Some("load".to_string()),
         route: None,
         seq: None,

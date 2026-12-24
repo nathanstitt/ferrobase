@@ -4,6 +4,7 @@ mod after;
 mod audit_actor;
 mod audit_registry;
 mod auth_events;
+mod call_limits;
 mod capabilities;
 mod channels;
 mod convert;
