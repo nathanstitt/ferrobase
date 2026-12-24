@@ -184,9 +184,10 @@ pub struct StoredJson(Arc<str>);
 
 /// The value of the stored text of a `json` field. The check accepts exactly what a parse into a `serde_json::Value`
 /// accepts: also its recursion limit and its check of `\u` escapes. A text with an object whose first key is serde_json's
-/// number token is a number to that parse (`arbitrary_precision`), so it is parsed as before (ruling R15 of G118).
+/// number token or raw-value token is read in its own way by that parse (`arbitrary_precision`, `raw_value`), so it is
+/// parsed as before (rulings R15 and R25 of G118), whatever the features of the build.
 fn stored_json(text: &str) -> Result<Value, serde_json::Error> {
-    if serde_json::from_str::<Checked>(text)?.number_token {
+    if serde_json::from_str::<Checked>(text)?.token_object {
         return serde_json::from_str(text).map(Value::Json);
     }
     Ok(Value::StoredJson(StoredJson(Arc::from(text))))
@@ -203,7 +204,9 @@ impl StoredJson {
     ///
     /// # Errors
     ///
-    /// The error of the parse. The text passed the same parse when it was checked, so it does not fail.
+    /// The error of the parse. The check accepts what the parse accepts, and sends each text that the parse reads in its
+    /// own way (the token objects) to the parse, so a value that `Value::from_stored` made is expected not to fail.
+    /// Callers still map the error.
     pub fn value(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::from_str(self.text())
     }
@@ -221,15 +224,22 @@ impl Serialize for StoredJson {
 /// The key by which serde_json (`arbitrary_precision`) gives a number as a map of one entry to its text.
 const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
+/// The key by which serde_json (`raw_value`) gives a raw value. That feature is on in the product (axum and swc turn it
+/// on), and then a parse into a `serde_json::Value` reads an object with this first key as a raw value.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
 /// A JSON value that was checked and not kept. It goes through `deserialize_any`, as the Deserialize of
 /// `serde_json::Value` does, so it has the same recursion limit and the same check of strings. `IgnoredAny` skips a value
 /// with neither check, so it accepts a text that a parse refuses.
 #[derive(Default)]
 struct Checked {
-    /// The text has an object whose first key is [`NUMBER_TOKEN`] (a written key, not a number).
-    number_token: bool,
+    /// The text has an object whose first key is [`RAW_VALUE_TOKEN`], or [`NUMBER_TOKEN`] as a written key (not a
+    /// number): a parse reads such an object in its own way.
+    token_object: bool,
     /// A string equal to [`NUMBER_TOKEN`].
     is_token: bool,
+    /// A string equal to [`RAW_VALUE_TOKEN`].
+    is_raw_token: bool,
     /// A string that serde_json gave as an owned `String`: only the text of a number comes so. A string of the text comes
     /// borrowed, or through the scratch buffer.
     owned: bool,
@@ -275,11 +285,11 @@ impl<'de> serde::de::Visitor<'de> for CheckedVisitor {
     }
 
     fn visit_str<E>(self, text: &str) -> Result<Checked, E> {
-        Ok(Checked { is_token: text == NUMBER_TOKEN, ..Checked::default() })
+        Ok(Checked { is_token: text == NUMBER_TOKEN, is_raw_token: text == RAW_VALUE_TOKEN, ..Checked::default() })
     }
 
     fn visit_string<E>(self, text: String) -> Result<Checked, E> {
-        Ok(Checked { is_token: text == NUMBER_TOKEN, owned: true, ..Checked::default() })
+        Ok(Checked { is_token: text == NUMBER_TOKEN, is_raw_token: text == RAW_VALUE_TOKEN, owned: true, ..Checked::default() })
     }
 
     fn visit_unit<E>(self) -> Result<Checked, E> {
@@ -295,23 +305,24 @@ impl<'de> serde::de::Visitor<'de> for CheckedVisitor {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
-        let mut number_token = false;
+        let mut token_object = false;
         while let Some(item) = items.next_element::<Checked>()? {
-            number_token |= item.number_token;
+            token_object |= item.token_object;
         }
-        Ok(Checked { number_token, ..Checked::default() })
+        Ok(Checked { token_object, ..Checked::default() })
     }
 
     /// Also a number: serde_json gives a number as a map of [`NUMBER_TOKEN`] to its text as an owned `String`. An
-    /// object of the text with that first key has a value that is not so.
+    /// object of the text with that first key has a value that is not so. A first key [`RAW_VALUE_TOKEN`] always comes
+    /// from the text: this check reads no raw value.
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<Checked, A::Error> {
-        let mut number_token = false;
+        let mut token_object = false;
         let mut first = true;
         while let Some((key, value)) = fields.next_entry::<Checked, Checked>()? {
-            number_token |= value.number_token || (first && key.is_token && !value.owned);
+            token_object |= value.token_object || (first && (key.is_raw_token || (key.is_token && !value.owned)));
             first = false;
         }
-        Ok(Checked { number_token, ..Checked::default() })
+        Ok(Checked { token_object, ..Checked::default() })
     }
 }
 
@@ -727,13 +738,22 @@ mod tests {
         assert_eq!(serde_json::to_string(&one).unwrap(), "1");
     }
 
-    /// With serde_json's `raw_value` feature off, its raw-value token is a plain key.
+    /// Ruling R25: serde_json's `raw_value` feature is on in the product (axum and swc turn it on), and then a parse reads
+    /// an object whose first key is the raw-value token in its own way. Such a text reads as the parse of this build reads
+    /// it, with the feature on and with it off.
     #[test]
-    fn a_stored_object_with_the_raw_value_token_is_a_plain_object() {
-        let text = r#"{"$serde_json::private::RawValue":"[1]"}"#;
-        let value = stored_json(text);
-        let Value::StoredJson(json) = &value else { panic!("not stored json: {value:?}") };
-        assert_eq!(json.value().unwrap(), serde_json::json!({"$serde_json::private::RawValue": "[1]"}));
-        assert_eq!(serde_json::to_string(&value).unwrap(), text);
+    fn a_stored_object_with_the_raw_value_token_reads_as_the_parse_reads_it() {
+        for text in [
+            r#"{"$serde_json::private::RawValue":"[1]"}"#,
+            r#"{"$serde_json::private::RawValue":5}"#,
+            r#"{"$serde_json::private::RawValue":"[1"}"#,
+        ] {
+            let stored = Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes()));
+            match (stored, serde_json::from_str::<serde_json::Value>(text)) {
+                (Ok(Value::Json(stored)), Ok(parsed)) => assert_eq!(stored, parsed, "{text}"),
+                (Err(StoredValueError::Json(_)), Err(_)) => {}
+                (stored, parsed) => panic!("{text}: from_stored gave {stored:?}, the parse {parsed:?}"),
+            }
+        }
     }
 }

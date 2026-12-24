@@ -77,9 +77,11 @@ nodejs-semver = "=8.0.1"
 serde = { version = "1", features = ["derive"] }
 # Both features change the wire output, so every build of the product has them, not only the builds
 # where another crate turns them on: `preserve_order` keeps the key order of a json value, and
-# `arbitrary_precision` keeps the text of a number inside a json value. `raw_value` stays off: with it, each parse of a
-# `serde_json::Value` treats the key `$serde_json::private::RawValue` as a raw value and parses its text with a new
-# recursion limit.
+# `arbitrary_precision` keeps the text of a number inside a json value. This line does not turn on `raw_value`, but
+# axum (its default `json` feature) and swc_sourcemap do, so the product has it. With it, a parse of a
+# `serde_json::Value` reads an object whose first key is `$serde_json::private::RawValue` in its own way. The check of a
+# stored json text (`ferrobase_data::StoredJson`) sends such a text, and one with the number token of
+# `arbitrary_precision`, to that parse.
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 # The path of the field that a type error of a manifest names (spec 5.3). In Cargo.lock already.
 serde_path_to_error = "0.1.20"

@@ -1570,6 +1570,8 @@ fn same_value(a: &Value, b: &Value) -> bool {
 fn json_of(value: &Value) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
     match value {
         Value::Json(json) => Some(std::borrow::Cow::Borrowed(json)),
+        // A text that does not parse gives no value, so `same_value` is false: the field counts as changed and its write
+        // rule is checked. The error fails closed.
         Value::StoredJson(stored) => stored.value().ok().map(std::borrow::Cow::Owned),
         _ => None,
     }
