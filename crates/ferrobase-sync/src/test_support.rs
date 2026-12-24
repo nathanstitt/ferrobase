@@ -371,6 +371,22 @@ impl TestClock {
         }
     }
 
+    /// Ends when a wait of `sleep_until` whose time is exactly `at_ms` waits on this clock (a wait whose future was
+    /// dropped does not count). Other waits (for example a time limit of a call) do not count. It waits for an event,
+    /// not for a time: a hang is the caller's guard to catch.
+    pub async fn sleeping_until(&self, at_ms: i64) {
+        loop {
+            let added = self.0.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            let found = self.sleepers().iter().any(|Reverse(sleeper)| sleeper.at == at_ms && !sleeper.wake.is_closed());
+            if found {
+                return;
+            }
+            added.await;
+        }
+    }
+
     fn sleepers(&self) -> std::sync::MutexGuard<'_, BinaryHeap<Reverse<Sleeper>>> {
         self.0.sleepers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

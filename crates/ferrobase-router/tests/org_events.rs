@@ -244,16 +244,22 @@ async fn e9_a_shard_that_answers_at_once() {
         state.events_at_once = true;
         state.events_always_dropped = true;
     }
+    // The first poll started at `start`; the router waits on its clock until exactly 1 s after the start of each poll
+    // (review T1: a wait with this deadline, not a count of waits, as the time limit of a call is a wait too).
+    let start = mail.events_clock.now_ms();
+    let gap = i64::try_from(POLL_GAP.as_millis()).unwrap();
     // Wakes the poll that waits.
     shard.fake.push_dropped("a");
     came(mail.events.answers(1), "the router handled the answer").await;
+    came(mail.events_clock.sleeping_until(start + gap), "the router waits until 1 s after the start of the poll").await;
     assert_eq!(mail.events.gap_count(), 1, "the router waits before its next poll");
     assert_eq!(shard.fake.event_polls(), 1, "no second poll before the clock moves");
     mail.events_clock.advance(POLL_GAP - Duration::from_millis(1));
     assert_eq!(shard.fake.event_polls(), 1, "1 ms before the gap ends");
-    for n in 2..=5 {
+    for n in 2..=5_i64 {
         mail.events_clock.advance(Duration::from_millis(if n == 2 { 1 } else { 1000 }));
-        came(mail.events.answers(n), "the next poll after the gap").await;
+        came(mail.events.answers(u64::try_from(n).unwrap()), "the next poll after the gap").await;
+        came(mail.events_clock.sleeping_until(start + gap * n), "the next wait ends 1 s after the start of its poll").await;
         assert_eq!(shard.fake.event_polls(), usize::try_from(n).unwrap(), "one poll for each gap");
     }
     assert_eq!(dropped_warns(), 1, "one dropped warn in a minute: {:?}", warns(&capture));
@@ -263,24 +269,37 @@ async fn e9_a_shard_that_answers_at_once() {
 }
 
 /// E10 (review M5): at most one check that a claim started runs for each org: a second claim while the check of the
-/// first waits for the DNS adds its `pending` row and starts no lookup; the check loop checks it later. The twin: the
-/// first claim's check makes its two lookups.
+/// first waits for the DNS adds its `pending` row and starts no lookup; the check loop checks it later. The twins: the
+/// first claim's check makes its two lookups, and after its end the place is free: a new claim starts its two lookups.
 #[tokio::test]
 async fn e10_one_claim_check_for_each_org() {
     let mail = Mail::start("", "").await;
     let shard = mail.open("a", 1, 0).await;
     mail.dns.hold();
     shard.fake.push_events("a", vec![claim("mail-domain", "one.example"), claim("mail-domain", "two.example")]);
-    let skipped = tokio::select! {
-        () = mail.events.skipped_checks(1) => true,
-        () = mail.dns.in_flight_at_least(3) => false,
-    };
+    let skipped = came(
+        async {
+            tokio::select! {
+                () = mail.events.skipped_checks(1) => true,
+                () = mail.dns.in_flight_at_least(3) => false,
+            }
+        },
+        "the second claim neither skipped its check nor started a lookup",
+    )
+    .await;
     assert!(skipped, "a second claim started a check while the check of the first ran");
     assert_eq!((mail.dns.in_flight(), mail.dns.asked()), (2, 2), "the twin: the first check makes its two lookups");
     mail.dns.release();
     came(mail.events.answers(1), "the router handled the answer").await;
     assert_eq!(mail.row("two.example").await, Some(("a".to_owned(), NameState::Pending, 0)));
     assert_eq!(mail.dns.asked(), 2, "no lookup for the second claim");
+
+    // The first check ended with the answer: the place of the org is free again.
+    mail.events_clock.advance(POLL_GAP);
+    came(shard.fake.event_polls_came(2), "the next poll after the gap").await;
+    mail.push(&shard, "a", vec![claim("mail-domain", "three.example")], 2).await;
+    assert_eq!(mail.dns.asked(), 4, "the twin: a claim after the end of the check starts its two lookups");
+    assert_eq!(mail.row("three.example").await, Some(("a".to_owned(), NameState::Pending, 0)));
 }
 
 /// E6 (checklist 22): the poll is owned by the open: after the close of the org its task ends and the fake shard sees
