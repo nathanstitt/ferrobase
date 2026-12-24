@@ -399,7 +399,7 @@ async function sendMail(P, options) {
     const pair = await P.requestBytes(JSONStringify(sideRequest('mail.send', newSideHandle(), request.fields)), request.parts)
     const answer = JSONParse(pair[0])
     if (answer.error !== undefined) throw new FerrobaseError(answer.error.code, answer.error.message)
-    return { transport: answer.transport, code: answer.code, recipients: answer.recipients }
+    return { transport: answer.transport, code: answer.code, recipients: answer.recipients, refused: answer.refused }
 }
 
 // `mail.limits()` (g14, ruling C10): the side request `mail.limits`, refused in each place that refuses `mail.send`.

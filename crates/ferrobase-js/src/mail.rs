@@ -210,8 +210,8 @@ impl fmt::Debug for AppMailRequest {
     }
 }
 
-/// The answer of a mail that the service sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The answer of a mail that the service sent. `Debug` prints the count of `refused`, never an address.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppMailSent {
     /// `smtp` or `capture`.
     pub transport: &'static str,
@@ -219,6 +219,20 @@ pub struct AppMailSent {
     pub code: Option<u16>,
     /// The number of recipients (to, cc and bcc) of the mail.
     pub recipients: u32,
+    /// The addresses that the SMTP server refused (ruling R8), as the request gave them, in request order (to, then
+    /// cc, then bcc); the mail went to the others. Empty for the capture transport.
+    pub refused: Vec<String>,
+}
+
+impl std::fmt::Debug for AppMailSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppMailSent")
+            .field("transport", &self.transport)
+            .field("code", &self.code)
+            .field("recipients", &self.recipients)
+            .field("refused", &self.refused.len())
+            .finish()
+    }
 }
 
 /// The limits of the mail of server code: the values of the settings of the deployment.
@@ -239,7 +253,8 @@ pub struct AppMailLimits {
 /// The answer of a mail that the service did not send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMailRefusal {
-    /// The error code that server code sees (`mail_refused`, `mail_failed`, `not_found`, `rate_limited`, ...).
+    /// The error code that server code sees (`mail_refused`, `mail_deferred`, `mail_failed`, `not_found`, `rate_limited`,
+    /// ...).
     pub code: &'static str,
     /// The message that server code sees. It holds no address, subject or text.
     pub message: String,
@@ -729,7 +744,7 @@ pub(crate) fn limits_answer(context: &SideContext) -> String {
 
 /// The answer of a mail that the service sent.
 fn sent_answer(sent: &AppMailSent) -> String {
-    json!({ "transport": sent.transport, "code": sent.code, "recipients": sent.recipients }).to_string()
+    json!({ "transport": sent.transport, "code": sent.code, "recipients": sent.recipients, "refused": sent.refused }).to_string()
 }
 
 /// Checks the request `text` of `mail.send` of the package `package` (the package of the natives that sent it, ruling
@@ -1141,8 +1156,14 @@ mod tests {
 
     #[test]
     fn the_answer_has_the_recipients() {
-        let answer = sent_answer(&AppMailSent { transport: "capture", code: None, recipients: 3 });
-        assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), json!({ "transport": "capture", "code": null, "recipients": 3 }));
+        let answer = sent_answer(&AppMailSent { transport: "capture", code: None, recipients: 3, refused: Vec::new() });
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer).unwrap(),
+            json!({ "transport": "capture", "code": null, "recipients": 3, "refused": [] })
+        );
+        let sent = AppMailSent { transport: "smtp", code: Some(250), recipients: 3, refused: vec!["r550@b.example".to_owned()] };
+        assert_eq!(serde_json::from_str::<Value>(&sent_answer(&sent)).unwrap()["refused"], json!(["r550@b.example"]));
+        assert!(!format!("{sent:?}").contains('@'), "{sent:?}");
     }
 
     #[test]

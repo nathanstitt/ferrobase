@@ -65,13 +65,14 @@ impl AppMail for RecordingMail {
             return Box::pin(async move {
                 // The sender lives as long as the service, which outlives each call.
                 let _ = gate.wait_for(|open| *open).await;
-                Ok(AppMailSent { transport: "smtp", code: Some(250), recipients })
+                Ok(AppMailSent { transport: "smtp", code: Some(250), recipients, refused: Vec::new() })
             });
         }
         let answer = self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or(Ok(AppMailSent {
             transport: "smtp",
             code: Some(250),
             recipients,
+            refused: Vec::new(),
         }));
         Box::pin(async move { answer })
     }
@@ -187,7 +188,7 @@ async fn send_given() {
         }))
         ",
     );
-    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1, "refused": [] }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
     // The origin is the package of the natives that sent the request (ruling C14).
@@ -218,7 +219,7 @@ async fn send_a_template() {
         jobs.define('j', async () => mail.send({ to: 'ann@b.example', template: 'welcome', data: { name: 'Ann', n: [1, 2] } }))
         ",
     );
-    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1, "refused": [] }));
     let recorded = server.mail.recorded();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].to, vec![recipient("ann@b.example")]);
@@ -376,7 +377,7 @@ async fn the_request_has_no_prototype() {
     );
     let tampered = server.json("j", &json!({ "tamper": true }).to_string()).await;
     assert!(tampered[0].as_str().unwrap().contains("\"op\":\"mail.send\""), "the tamper is in effect: {tampered}");
-    assert_eq!(tampered[1], json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
+    assert_eq!(tampered[1], json!({ "transport": "smtp", "code": 250, "recipients": 1, "refused": [] }));
     let twin = server.json("j", &json!({ "tamper": false }).to_string()).await;
     assert_eq!(twin[1], tampered[1]);
     let recorded = server.mail.recorded();
@@ -502,7 +503,7 @@ async fn send_many_and_names() {
         }))
         ",
     );
-    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 4 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 4, "refused": [] }));
     let expected = AppMailRequest {
         origin: MailOrigin::Package(PackageName::parse("notes").unwrap()),
         to: vec![recipient("a@b.example"), named("c@b.example", "Cat")],
@@ -548,7 +549,7 @@ async fn send_with_attachments() {
         request.attachments.iter().map(part).collect()
     };
     let part = |name: &str, content_type: &str, bytes: &[u8]| (name.to_string(), content_type.to_string(), bytes.to_vec());
-    assert_eq!(server.json("bytes", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1 }));
+    assert_eq!(server.json("bytes", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 1, "refused": [] }));
     let int16: Vec<u8> = [1_i16, 2].iter().flat_map(|value| value.to_ne_bytes()).collect();
     assert_eq!(
         parts(&server.mail.recorded()[0]),
@@ -560,7 +561,7 @@ async fn send_with_attachments() {
     );
     server.json("views", "{}").await;
     assert_eq!(parts(&server.mail.recorded()[1]), vec![part("v", "text/plain", &[2, 3, 4]), part("d", "text/plain", &[5, 6])]);
-    assert_eq!(server.json("answer", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 3 }));
+    assert_eq!(server.json("answer", "{}").await, json!({ "transport": "smtp", "code": 250, "recipients": 3, "refused": [] }));
     assert_eq!(server.mail.recorded().len(), 3);
 }
 

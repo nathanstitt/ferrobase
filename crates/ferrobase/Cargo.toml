@@ -33,6 +33,8 @@ test-support = [
     "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
+    # `MailService::close_smtp_sender` stops the SMTP sender of a test.
+    "ferrobase-mail/test-support",
     "pkg-fbtest",
 ]
 

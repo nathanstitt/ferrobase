@@ -2,10 +2,11 @@
 //! `Mailer` of auth. No line of this module holds an address, a subject, a text or a password; a send that fails gives
 //! the fixed text of `SendError` or `MessageError`.
 //!
-//! The mail queue of auth does not retry a mail. That is on purpose for a send that gave `Timeout`: the server may have
-//! taken the mail late, and a second send would deliver it twice.
+//! The mail queue of auth does not retry a mail. That is on purpose for a send that gave `Unconfirmed`: the server may
+//! have taken the mail late, and a second send would deliver it twice.
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use anyhow::{Context as _, anyhow};
@@ -191,6 +192,15 @@ impl MailService {
             Transport::Smtp(_) => Ok(Vec::new()),
         }
     }
+
+    /// Stops the SMTP sender for a test: each later send ends `SendError::Closed` before it connects. No effect on the
+    /// capture transport.
+    #[cfg(feature = "test-support")]
+    pub fn close_smtp_sender(&self) {
+        if let Transport::Smtp(parts) = &self.transport {
+            parts.sender.close();
+        }
+    }
 }
 
 /// The most bytes of the capture file that [`MailService::captured`] reads, from its end.
@@ -233,11 +243,11 @@ fn refusal(code: &'static str, message: impl Into<String>) -> AppMailRefusal {
     AppMailRefusal { code, message: message.into() }
 }
 
-/// A `mail_failed` refusal that is not an SMTP error: one `warn` line with the kind and a fixed reason `code`, and no
-/// value of the mail (the same line as a failed SMTP send).
-fn failed_mail(code: &'static str, message: impl Into<String>) -> AppMailRefusal {
+/// A `mail_deferred` refusal that is not an SMTP error (ruling C29: the mail certainly did not go): one `warn` line with
+/// the kind and a fixed reason `code`, and no value of the mail (the same line as a failed SMTP send).
+fn deferred_mail(code: &'static str, message: impl Into<String>) -> AppMailRefusal {
     tracing::warn!(kind = "app", code, "a mail of server code was not sent");
-    refusal("mail_failed", message)
+    refusal("mail_deferred", message)
 }
 
 fn invalid(message: &str) -> AppMailRefusal {
@@ -251,7 +261,7 @@ fn over_limit(message: &str) -> AppMailRefusal {
 /// The refusal for a message that the builder did not build: the fixed text of the error, no value.
 fn unbuilt(error: MessageError) -> AppMailRefusal {
     match error {
-        MessageError::Build => failed_mail("build", error.to_string()),
+        MessageError::Build => deferred_mail("build", error.to_string()),
         MessageError::Address => refusal("invalid_email", error.to_string()),
         MessageError::Name
         | MessageError::Subject
@@ -263,9 +273,22 @@ fn unbuilt(error: MessageError) -> AppMailRefusal {
     }
 }
 
-/// The refusal for a send that the SMTP sender failed; the server's own text is never in it.
-fn undelivered(error: SendError) -> AppMailRefusal {
-    let code = if matches!(error, SendError::Refused { .. }) { "mail_refused" } else { "mail_failed" };
+/// The refusal for a send that the SMTP sender failed; the server's own text is never in it. Where the send stood
+/// decides the code (ruling R12): `mail_failed` only when the outcome is unknown (the dot was sent and no reply came, or
+/// the sender stopped after `dot_sent`), `mail_refused` for a refusal, and `mail_deferred` (certainly not sent) for the
+/// rest.
+fn undelivered(error: SendError, dot_sent: bool) -> AppMailRefusal {
+    let code = match error {
+        SendError::Refused { .. } => "mail_refused",
+        SendError::Unconfirmed => "mail_failed",
+        SendError::Closed if dot_sent => "mail_failed",
+        SendError::Deferred { .. }
+        | SendError::Tls
+        | SendError::Network
+        | SendError::Timeout
+        | SendError::Credentials
+        | SendError::Closed => "mail_deferred",
+    };
     refusal(code, error.to_string())
 }
 
@@ -297,7 +320,7 @@ async fn content_of(templates: &Arc<Templates>, content: AppMailContent) -> Resu
             let templates = templates.clone();
             let rendered = ferrobase_log::spawn_blocking(move || templates.render(&name, &data))
                 .await
-                .map_err(|_| failed_mail("render", "the mail template did not render"))?;
+                .map_err(|_| deferred_mail("render", "the mail template did not render"))?;
             match rendered {
                 Ok(Rendered { subject, text, html }) => Ok(Content { subject, text, html }),
                 Err(TemplateError::NotFound(name)) => Err(refusal("not_found", TemplateError::NotFound(name).to_string())),
@@ -377,7 +400,7 @@ fn captured(mail: OutgoingMail, origin: String) -> Mail {
 /// Builds the message of `outgoing` from `sender` and checks its encoded size against `max_bytes`
 /// (`mail.maxMessageBytes`). It runs on a blocking thread: lettre copies each attachment and writes its base64.
 fn built(sender: &Sender, outgoing: &OutgoingMail, max_bytes: u64) -> Result<Message, AppMailRefusal> {
-    let id = random_id().ok_or_else(|| failed_mail("random", "the system has no random source"))?;
+    let id = random_id().ok_or_else(|| deferred_mail("random", "the system has no random source"))?;
     let message = build(sender, outgoing, id).map_err(unbuilt)?;
     // `formatted` is a copy of the whole message: it is dropped here, before the send.
     let size = u64::try_from(message.formatted().len()).unwrap_or(u64::MAX);
@@ -400,22 +423,41 @@ async fn dispatch(
             // The hash of the attachments and the write of the capture file block, so they run on a blocking thread.
             let written = ferrobase_log::spawn_blocking(move || capture.mailer.send(captured(outgoing, origin))).await;
             match written {
-                Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None, recipients }),
-                Ok(Err(_)) | Err(_) => Err(failed_mail("capture", "the mail could not be captured")),
+                // The capture transport refuses no recipient (ruling R8).
+                Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None, recipients, refused: Vec::new() }),
+                Ok(Err(_)) | Err(_) => Err(deferred_mail("capture", "the mail could not be captured")),
             }
         }
         Transport::Smtp(parts) => {
+            // The address texts of the request in the order of the envelope that `build` makes: to, then cc, then bcc.
+            let addresses: Vec<String> =
+                outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc).map(|recipient| recipient.address.to_string()).collect();
             drop(outgoing);
-            match parts.sender.send(Lane::App, message).await {
-                Ok(delivered) => Ok(AppMailSent { transport: "smtp", code: Some(delivered.code), recipients }),
+            // One flag for this send; the clone here tells where a send that ended `Closed` stood (ruling C28).
+            let dot = Arc::new(AtomicBool::new(false));
+            match parts.sender.send_watched(Lane::App, message, dot.clone()).await {
+                Ok(delivered) => {
+                    let refused = refused_addresses(&addresses, &delivered.refused)?;
+                    Ok(AppMailSent { transport: "smtp", code: Some(delivered.code), recipients, refused })
+                }
                 Err(error) => {
                     // The line holds the kind, the code and the SMTP code; never an address, a subject or the text of the server.
                     tracing::warn!(kind = "app", code = error.code(), smtp_code = ?error.smtp_code(), "a mail of server code was not sent");
-                    Err(undelivered(error))
+                    Err(undelivered(error, dot.load(Ordering::SeqCst)))
                 }
             }
         }
     }
+}
+
+/// The address texts of the request at the envelope indexes `refused` (ruling C22), in request order. An index with no
+/// address is a bug: it is refused (ruling C29), and no address is invented.
+fn refused_addresses(addresses: &[String], refused: &[usize]) -> Result<Vec<String>, AppMailRefusal> {
+    refused
+        .iter()
+        .map(|index| addresses.get(*index).cloned())
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| deferred_mail("refused", "the SMTP sender named a refused recipient that the mail does not have"))
 }
 
 /// One mail of server code, after the limits and the rate. The order: the addresses, the content, the build and the
@@ -459,7 +501,7 @@ async fn deliver(
     };
     let checked = ferrobase_log::spawn_blocking(move || built(&sender, &outgoing, max_message_bytes).map(|message| (outgoing, message)))
         .await
-        .map_err(|_| failed_mail("build", "the message cannot be built"))??;
+        .map_err(|_| deferred_mail("build", "the message cannot be built"))??;
     let sent = dispatch(transport, checked, origin_value, recipients).await?;
     tracing::debug!(kind = "app", transport = sent.transport, "a mail of server code was sent");
     Ok(sent)
@@ -560,15 +602,16 @@ pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
 
 #[cfg(test)]
 mod tests {
-    use super::{failed_mail, unbuilt};
+    use super::{deferred_mail, unbuilt};
 
-    /// Each `mail_failed` that is no SMTP error is one warn line with the kind and a reason, and no value.
+    /// Each failure that is no SMTP error is `mail_deferred` (ruling C29) and one warn line with the kind and a reason,
+    /// and no value.
     #[test]
     fn a_failure_that_is_no_smtp_error_is_one_warn_line() {
         let log = ferrobase_testlog::Capturing::start();
-        let capture = failed_mail("capture", "the mail could not be captured");
+        let capture = deferred_mail("capture", "the mail could not be captured");
         let build = unbuilt(ferrobase_mail::message::MessageError::Build);
-        assert_eq!((capture.code, build.code), ("mail_failed", "mail_failed"));
+        assert_eq!((capture.code, build.code), ("mail_deferred", "mail_deferred"));
         let events = log.all();
         assert_eq!(events.len(), 2, "{events:?}");
         for (event, code) in events.iter().zip(["capture", "build"]) {

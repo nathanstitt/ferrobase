@@ -5,6 +5,7 @@
 //! connection is reused after a cut in the middle of a command. The cost is one TCP and TLS handshake and one `AUTH`
 //! for each mail. `lettre` 0.11.26 has no timeout for a read or a write on the async transport (its `timeout` bounds
 //! only the TCP connect), so the bound of `SmtpConfig::timeout` on the permits and the send together is the only one.
+//!
 //! Where the send stood when it failed decides the error (ruling R12): each send has one flag "the dot is sent", set the
 //! moment before the end-of-data dot is written. A failure with no 4xx or 5xx reply after that moment (a close, a fault,
 //! the deadline) is `Unconfirmed`: the server may have taken the mail. Before it, the mail was certainly not sent.
@@ -280,7 +281,7 @@ struct Inner {
     /// The connector (the config and the password) and the generation of the password that it was made with.
     cache: tokio::sync::Mutex<Option<(u64, Arc<Connector>)>>,
     waiting: watch::Sender<usize>,
-    /// A test fires this to end the waiting send with `Timeout` (see `start_with_cut`).
+    /// A test fires this to end the waiting send as the deadline would (see `start_with_cut`).
     #[cfg(feature = "test-support")]
     cut: Option<Arc<tokio::sync::Notify>>,
 }
@@ -306,7 +307,8 @@ impl SmtpSender {
         )
     }
 
-    /// As `start`, for a test: `cut.notify_one()` ends the send that waits for it with `Timeout`, as the deadline would.
+    /// As `start`, for a test: `cut.notify_one()` ends the send that waits for it as the deadline would: `Timeout`
+    /// before the dot, `Unconfirmed` after it.
     /// The configured timeout stays in force too.
     ///
     /// # Errors

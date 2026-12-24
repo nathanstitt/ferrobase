@@ -17,7 +17,7 @@ use ferrobase_js::mail::{
     AppMail, AppMailAttachment, AppMailContent, AppMailRefusal, AppMailRequest, AppMailSent, MailAutoSubmitted, MailHeader, MailOrigin,
     MailRecipient,
 };
-use ferrobase_mail::sink::{SinkOptions, SmtpSink};
+use ferrobase_mail::sink::{RcptRefusal, SinkEvent, SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::Security;
 use ferrobase_mail::templates::Templates;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -153,7 +153,7 @@ fn captured_lines(scene: &Scene) -> Vec<Value> {
 async fn capture_keeps_the_app_mail() {
     let scene = scene(&MailSettings::default());
     let sent = send(&scene, template("ann@b.example", "welcome", json!({ "name": "Ann" }))).await;
-    assert_eq!(sent, Ok(AppMailSent { transport: "capture", code: None, recipients: 1 }));
+    assert_eq!(sent, Ok(AppMailSent { transport: "capture", code: None, recipients: 1, refused: Vec::new() }));
     let lines = captured_lines(&scene);
     let last = lines.last().expect("a line was captured");
     assert_eq!(last["kind"], "app");
@@ -169,8 +169,9 @@ async fn smtp_to_the_sink() {
     let scene = scene(&smtp_settings(sink.port()));
     let mut request = given("ann@b.example", "Hi");
     request.reply_to = Some(recipient("r@b.example"));
-    assert_eq!(send(&scene, request).await, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 1 }));
-    assert_eq!(send(&scene, given("ann@b.example", "Hi")).await, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 1 }));
+    let sent = AppMailSent { transport: "smtp", code: Some(250), recipients: 1, refused: Vec::new() };
+    assert_eq!(send(&scene, request).await, Ok(sent.clone()));
+    assert_eq!(send(&scene, given("ann@b.example", "Hi")).await, Ok(sent));
     let messages = sink.messages();
     assert_eq!(messages.len(), 2, "{messages:?}");
     for message in &messages {
@@ -250,7 +251,8 @@ async fn hidden_header_text_and_address_forms() {
     assert_eq!(sink.messages().len(), 1, "the sink took only the good mail");
 }
 
-/// P5: a refusal of the server is `mail_refused` with the code and no address; a deferral is `mail_failed`.
+/// P5: a refusal of the server is `mail_refused` with the code and no address; a deferral (451 to the dot) is
+/// `mail_deferred` (ruling R12: the server said no, so the mail was certainly not sent).
 #[tokio::test]
 async fn refusals() {
     let refusing = SmtpSink::start(SinkOptions { refuse_rcpt: Some(550), ..SinkOptions::default() }).await.unwrap();
@@ -262,8 +264,79 @@ async fn refusals() {
     let deferring = SmtpSink::start(SinkOptions { refuse_data: Some(451), ..SinkOptions::default() }).await.unwrap();
     let scene_deferred = scene(&smtp_settings(deferring.port()));
     let deferred = send(&scene_deferred, given("ann@b.example", "Hi")).await.expect_err("the server defers");
-    assert_eq!(deferred.code, "mail_failed");
+    assert_eq!(deferred.code, "mail_deferred");
     assert!(deferred.message.contains("451") && !deferred.message.contains('@'), "{}", deferred.message);
+}
+
+fn rcpt_refusal(address: &str, code: u16, text: &str) -> RcptRefusal {
+    RcptRefusal { address: address.to_owned(), code, text: text.to_owned() }
+}
+
+/// R8: the SMTP server refuses one `to` and one `bcc` address; the mail goes to the other one, and the answer names the
+/// refused addresses as the request gave them, to first. Every recipient refused is `mail_refused`. Capture refuses
+/// none.
+#[tokio::test]
+async fn a_partial_refusal_answers_the_refused_addresses() {
+    let refusals = vec![
+        rcpt_refusal("r550@b.example", 550, "5.1.1 <r550@b.example> marker-reply-550"),
+        rcpt_refusal("r450@b.example", 450, "4.2.0 r450@b.example: marker-reply-450"),
+    ];
+    let sink = SmtpSink::start(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }).await.unwrap();
+    let scene = scene(&smtp_settings(sink.port()));
+    let request = many(&["r550@b.example", "ok@b.example"], &[], &["r450@b.example"]);
+    let sent = send(&scene, request).await;
+    let refused = vec!["r550@b.example".to_owned(), "r450@b.example".to_owned()];
+    assert_eq!(sent, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 3, refused }));
+    assert!(!format!("{sent:?}").contains('@'), "{sent:?}");
+    assert_eq!(sink.messages().len(), 1);
+    assert_eq!(sink.messages()[0].to, vec!["ok@b.example".to_owned()]);
+
+    let message = refused_with(send(&scene, given("r550@b.example", "Hi")).await, "mail_refused");
+    assert!(message.contains("550") && !message.contains('@') && !message.contains("marker-reply"), "{message}");
+
+    let capture = self::scene(&MailSettings::default());
+    let captured = send(&capture, many(&["r550@b.example", "ok@b.example"], &[], &["r450@b.example"])).await;
+    assert_eq!(captured, Ok(AppMailSent { transport: "capture", code: None, recipients: 3, refused: Vec::new() }));
+}
+
+/// R12: the code of an SMTP failure follows where the send stood: `mail_deferred` when the mail was certainly not sent,
+/// `mail_refused` for a 5xx, `mail_failed` only when the dot was sent and no reply came. Each send took its one slot (R5):
+/// with a rate of 1 the next send is `rate_limited`.
+#[tokio::test]
+async fn the_service_codes_follow_where_the_send_stood() {
+    let gone = SmtpSink::start(SinkOptions::default()).await.unwrap();
+    let gone_port = gone.port();
+    drop(gone);
+    let cases = [
+        (Some(SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
+        (Some(SinkOptions { refuse_data: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
+        (Some(SinkOptions { refuse_data: Some(554), ..SinkOptions::default() }), "mail_refused", "554"),
+        (Some(SinkOptions { close_after_dot: true, ..SinkOptions::default() }), "mail_failed", "the mail may be sent"),
+        (None, "mail_deferred", "cannot be reached"),
+    ];
+    for (options, code, text) in cases {
+        let sink = match options {
+            Some(options) => Some(SmtpSink::start(options).await.unwrap()),
+            None => None,
+        };
+        let port = sink.as_ref().map_or(gone_port, SmtpSink::port);
+        let scene = scene(&MailSettings { sends_per_minute: 1, ..smtp_settings(port) });
+        let message = refused_with(send(&scene, given("ann@b.example", "Hi")).await, code);
+        assert!(message.contains(text) && !message.contains('@'), "{code}: {message}");
+        assert_eq!(refusal_code(send(&scene, given("ann@b.example", "Hi")).await), "rate_limited", "{code}: the send took its slot");
+    }
+}
+
+/// C28: a sender that is stopped before the send ends `Closed` with the dot flag unset: the mail was certainly not sent,
+/// so the code is `mail_deferred`.
+#[tokio::test]
+async fn a_closed_sender_before_the_dot_is_mail_deferred() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.unwrap();
+    let scene = scene(&smtp_settings(sink.port()));
+    scene.service.close_smtp_sender();
+    let message = refused_with(send(&scene, given("ann@b.example", "Hi")).await, "mail_deferred");
+    assert_eq!(message, "the mail sender is stopped");
+    assert!(!sink.events().contains(&SinkEvent::Connected), "{:?}", sink.events());
 }
 
 /// P6: with a pool of 2, server code holds one connection, and a mail of auth still gets the other.
@@ -354,7 +427,7 @@ async fn no_address_or_subject_in_the_logs() {
 async fn a_send_to_three_recipients_takes_one_slot() {
     let scene = scene(&MailSettings { sends_per_minute: 2, ..MailSettings::default() });
     let three = many(&["ann@b.example", "amy@b.example"], &[], &["bob@b.example"]);
-    assert_eq!(send(&scene, three).await, Ok(AppMailSent { transport: "capture", code: None, recipients: 3 }));
+    assert_eq!(send(&scene, three).await, Ok(AppMailSent { transport: "capture", code: None, recipients: 3, refused: Vec::new() }));
     let five = many(&["a1@b.example", "a2@b.example"], &["a3@b.example", "a4@b.example"], &["a5@b.example"]);
     assert_eq!(send(&scene, five).await.map(|sent| sent.recipients), Ok(5));
     let over = refused_with(send(&scene, given("ann@b.example", "Hi")).await, "rate_limited");
@@ -532,7 +605,7 @@ async fn smtp_gets_the_rcpt_set_and_no_bcc_header() {
     let scene = scene(&smtp_settings(sink.port()));
     let request =
         AppMailRequest { from_name: Some("Support".to_owned()), ..many(&["ann@b.example"], &["cat@b.example"], &["bob@b.example"]) };
-    assert_eq!(send(&scene, request).await, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 3 }));
+    assert_eq!(send(&scene, request).await, Ok(AppMailSent { transport: "smtp", code: Some(250), recipients: 3, refused: Vec::new() }));
     let messages = sink.messages();
     assert_eq!(messages.len(), 1, "{messages:?}");
     let rcpt: std::collections::BTreeSet<&str> = messages[0].to.iter().map(String::as_str).collect();
