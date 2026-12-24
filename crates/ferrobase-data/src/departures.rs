@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// The core tables of the departures (ruling 14): one row for each (collection, scope column, scope, row id), with the
-/// commit and the time of the last departure of that row from that scope. **[hard]**
+/// commit and the time of the last departure of that row from that scope. **\[hard\]**
 pub(crate) const DEPARTURES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS _departures (
         collection TEXT NOT NULL, scope_column TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,

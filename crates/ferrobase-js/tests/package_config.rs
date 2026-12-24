@@ -86,7 +86,9 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
         access: access(),
         grants: Default::default(),
         build_id: "package-config".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -209,6 +211,7 @@ impl Stack {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
         match tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await {

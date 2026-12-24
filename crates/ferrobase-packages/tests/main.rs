@@ -12,6 +12,7 @@ mod npm_real;
 mod npm_registry;
 mod npm_spec;
 mod npm_store;
+mod offboard;
 mod order_property;
 mod package_data;
 mod plan;

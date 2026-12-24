@@ -1283,6 +1283,7 @@ mod tests {
             companion: Some("@acme/x-client".into()),
             companion_missing: None,
             routes: Some("routes".into()),
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,

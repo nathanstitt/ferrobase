@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, NextGeneration, Op, PackageName, Row, Scalar, Schema, Value, test_id};
 use ferrobase_packages::package_data::PackageData;
+use ferrobase_packages::package_handles::ChangeBatch;
 use ferrobase_packages::rust_package::PackageError;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
@@ -27,6 +28,7 @@ use ferrobase_pkg_mailproto::store::deliver::{
 };
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -70,6 +72,20 @@ fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
     match row.get(name) {
         Some(Value::Text(value)) => value,
         other => panic!("{name} is a text: {other:?}"),
+    }
+}
+
+/// The batches of `receiver` up to the first whose `through` is at `seq` or above. A task can have a batch, and write its
+/// cursor, before the same batch is on `changes()`: a cursor at `seq` does not tell that the receiver has the batch.
+async fn batches_through(receiver: &mut broadcast::Receiver<Arc<ChangeBatch>>, seq: u64) -> Vec<Arc<ChangeBatch>> {
+    let mut batches = Vec::new();
+    loop {
+        let batch = tokio::time::timeout(HANG_GUARD, receiver.recv()).await.expect("a batch").expect("the receiver");
+        let through = batch.through;
+        batches.push(batch);
+        if through >= seq {
+            return batches;
+        }
     }
 }
 
@@ -432,16 +448,8 @@ async fn changes_reach_each_receiver() {
     let mut first = started.inst.changes();
     let mut second = started.inst.changes();
     let seq = fx.bob_sets(&one.bob_state, "seen");
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<_>| {
-        let mut batches = Vec::new();
-        while let Ok(batch) = receiver.try_recv() {
-            batches.push(batch);
-        }
-        batches
-    };
-    let (one_batches, two_batches) = (drain(&mut first), drain(&mut second));
-    assert!(!one_batches.is_empty(), "the receivers got batches");
+    let one_batches = batches_through(&mut first, seq).await;
+    let two_batches = batches_through(&mut second, seq).await;
     assert_eq!(one_batches.len(), two_batches.len());
     assert!(one_batches.iter().zip(&two_batches).all(|(one, two)| Arc::ptr_eq(one, two)), "the same batches");
     let has_change = one_batches.iter().any(|batch| batch.changes.iter().any(|change| change.id == one.bob_state));
@@ -685,12 +693,8 @@ async fn a_batch_holds_no_body() {
     let body = "large body text ".repeat(16_384);
     let one = fx.deliver_body("m-big", "big", &body, T0).await;
     let seq = fx.seq_of(Table::States, &one.bob_state);
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let mut changes = Vec::new();
-    while let Ok(batch) = receiver.try_recv() {
-        changes.extend(batch.changes.iter().cloned());
-    }
-    assert!(!changes.is_empty(), "the receiver got changes");
+    let batches = batches_through(&mut receiver, seq).await;
+    let changes: Vec<_> = batches.iter().flat_map(|batch| batch.changes.iter().cloned()).collect();
     assert!(changes.iter().any(|change| change.id == one.bob_state), "the twin: bob's state row is in a batch");
     for change in &changes {
         let collection = change.collection.to_string();

@@ -732,6 +732,61 @@ fn a_plain_index_can_end_with_id() {
     assert_eq!(things.indexes[0].fields, ["title", "id"]);
 }
 
+/// `_seq` (the sequence number of the commit, not a field) is allowed by the rule of `id`: only as the last field of a
+/// plain index of two or more fields. Rows of one ms then read in commit order from the index.
+#[test]
+fn a_plain_index_can_end_with_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false}"#;
+    let accepted = Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","x","_seq"],"unique":false}"#, "null"));
+    assert!(accepted.is_ok(), "{accepted:?}");
+    let schema = accepted.unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.indexes[0].fields, ["title", "x", "_seq"]);
+    for index in [
+        r#"{"fields":["_seq"],"unique":false}"#,
+        r#"{"fields":["_seq","title"],"unique":false}"#,
+        r#"{"fields":["title","_seq"],"unique":true}"#,
+        r#"{"fields":["title","_seq","x"],"unique":true}"#,
+        r#"{"fields":["title","id","_seq"],"unique":false}"#,
+        r#"{"fields":["title","_seq","x","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":true}"#,
+        r#"{"fields":["title","_seq","_seq"],"unique":false}"#,
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains("notes/things") && error.contains("a plain index"), "{index}: {error}");
+    }
+}
+
+/// A plain index can hold fields after `_seq`: they cover a term of a read (the read takes their values from the index,
+/// with no read of the row), and they are not a key of the order. Each is a field of the collection, by the rules of
+/// each field of an index. `id` can come right after `_seq` ((`_seq`, `id`) ends the full order), and fields can cover
+/// after it.
+#[test]
+fn a_plain_index_can_cover_fields_after_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false},"y":{"type":"text","required":false},"j":{"type":"json","required":false}"#;
+    for index in [
+        r#"{"fields":["title","_seq","x"],"unique":false}"#,
+        r#"{"fields":["title","x","_seq","y"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","x"],"unique":false}"#,
+    ] {
+        let accepted = Schema::from_compiled(&package("notes"), &one(fields, index, "null"));
+        assert!(accepted.is_ok(), "{index}: {accepted:?}");
+    }
+    let schema =
+        Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","_seq","x"],"unique":false}"#, "null")).unwrap();
+    assert_eq!(schema.collections[&address("notes/things")].indexes[0].fields, ["title", "_seq", "x"]);
+    for (index, reason) in [
+        (r#"{"fields":["title","_seq","nope"],"unique":false}"#, "does not exist"),
+        (r#"{"fields":["title","_seq","j"],"unique":false}"#, "json"),
+        (r#"{"fields":["title","_seq","title"],"unique":false}"#, "more than once"),
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains(reason), "{index}: {error}");
+    }
+}
+
 #[test]
 fn an_empty_enum_value_is_refused() {
     refused_field(r#""state":{"type":"enum","values":["a",""],"required":false}"#, "state", "empty");
@@ -1445,4 +1500,95 @@ fn validate_refuses_a_search_index_that_code_set() {
         }
         other => panic!("merge did not refuse: {other:?}"),
     }
+}
+
+/// A compiled schema of collections, each `(name, fields)` with the fields as the JSON text inside their braces.
+fn collections(list: &[(&str, &str)]) -> String {
+    let body: Vec<String> = list
+        .iter()
+        .map(|(name, fields)| {
+            format!(r#""{name}":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}"#)
+        })
+        .collect();
+    format!(r#"{{"formatVersion":6,"collections":{{{}}}}}"#, body.join(","))
+}
+
+const REASSIGN: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"reassign"}"#;
+const PLAIN_USER: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false}"#;
+
+#[test]
+fn offboard_fields_are_listed_in_package_table_field_order() {
+    let mut schema = core_users();
+    // The packages, tables and fields are given out of order, so the order of the list comes from the schema.
+    let tasks = collections(&[
+        ("tasks", &format!(r#""owner":{REASSIGN},"assignee":{REASSIGN},"author":{PLAIN_USER}"#)),
+        ("boards", &format!(r#""lead":{REASSIGN}"#)),
+    ]);
+    let billing = collections(&[("invoices", &format!(r#""clerk":{REASSIGN}"#))]);
+    schema.merge(Schema::from_compiled(&package("tasks"), &tasks).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&package("billing"), &billing).unwrap()).unwrap();
+    schema.validate().unwrap();
+    let listed: Vec<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    let expected: Vec<(String, String)> =
+        [("billing/invoices", "clerk"), ("tasks/boards", "lead"), ("tasks/tasks", "assignee"), ("tasks/tasks", "owner")]
+            .iter()
+            .map(|(c, f)| (c.to_string(), f.to_string()))
+            .collect();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn offboard_needs_a_relation_to_core_users() {
+    let cases = [
+        // A local collection named users shadows the core one: the relation names the package's own table.
+        ("a relation to a local users", collections(&[("users", ""), ("things", &format!(r#""who":{REASSIGN}"#))])),
+        (
+            "a relation to notes",
+            collections(&[
+                ("notes", ""),
+                ("things", r#""who":{"type":"relation","target":"notes","onDelete":"restrict","required":false,"offboard":"reassign"}"#),
+            ]),
+        ),
+        // A target of the built-in package that is not users: only the name clause refuses it.
+        (
+            "a relation to another core collection",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"ferrobase/other","onDelete":"restrict","required":false,"offboard":"reassign"}"#,
+            )]),
+        ),
+        ("a text field", collections(&[("things", r#""who":{"type":"text","required":false,"offboard":"reassign"}"#)])),
+        (
+            "the value keep",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"keep"}"#,
+            )]),
+        ),
+    ];
+    for (case, json) in cases {
+        let error = match Schema::from_compiled(&package("notes"), &json) {
+            Ok(schema) => panic!("{case}: accepted: {schema:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "offboard_field_invalid", "{case}: {error}");
+        let text = error.to_string();
+        assert!(text.starts_with("offboard_field_invalid"), "{case}: {text}");
+        match error {
+            SchemaError::OffboardField { collection, field, .. } => {
+                assert_eq!((collection.as_str(), field.as_str()), ("notes/things", "who"), "{case}");
+            }
+            other => panic!("{case}: not refused with OffboardField: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn offboard_does_not_change_the_field() {
+    let json = collections(&[("things", &format!(r#""marked":{REASSIGN},"plain":{PLAIN_USER}"#))]);
+    let schema = Schema::from_compiled(&package("notes"), &json).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.fields["marked"], things.fields["plain"]);
+    let listed: BTreeSet<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    assert_eq!(listed, BTreeSet::from([("notes/things".to_string(), "marked".to_string())]));
 }

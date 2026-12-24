@@ -199,7 +199,9 @@ mod tests {
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             grants: ferrobase_data::PackageGrants::default(),
             build_id: String::new(),
+            build: ferrobase_data::BuildIdentity::unknown(),
             step_modules: Default::default(),
+            route_memory: Default::default(),
         })
     }
 

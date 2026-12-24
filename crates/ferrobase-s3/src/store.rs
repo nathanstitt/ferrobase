@@ -3,7 +3,7 @@
 //! Each request is a presigned URL of `rusty-s3`, sent by our own client ([`crate::http_client`]). The limits of the
 //! plan hold here:
 //!
-//! - **Deadlines (ruling 7).** The send and the status line of each request run inside [`before`], on the clock of the
+//! - **Deadlines (ruling 7).** The send and the status line of each request run inside `before`, on the clock of the
 //!   database, so a stalled service cannot hold an upload, a sweep or a stop. The clock of a test moves by hand. The
 //!   client of reqwest has real-time limits too: each request that is not a download gets a limit of twice its clock
 //!   deadline, which also bounds the answer body (the client's own read time-out runs from the send to the response
@@ -40,7 +40,7 @@ use crate::error::S3Error;
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The floor of the speed of a download: a download that gets fewer bytes for each second of waiting than this ends
-/// with `TimedOut` after [`RATE_GRACE_MS`] of waiting. The idle limit alone does not stop a service that sends one byte
+/// with `TimedOut` after `RATE_GRACE_MS` of waiting. The idle limit alone does not stop a service that sends one byte
 /// in each period of it.
 pub const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 

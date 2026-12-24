@@ -61,7 +61,7 @@ pub(crate) fn copy_public(app: &Path, out: &Path) -> Result<Vec<String>, BuildEr
 ///
 /// # Errors
 ///
-/// As [`copy_public`], with no write.
+/// As `copy_public`, with no write.
 pub fn public_files(app: &Path) -> Result<BTreeMap<String, PathBuf>, BuildError> {
     let root = app.join("public");
     let meta = match std::fs::symlink_metadata(&root) {

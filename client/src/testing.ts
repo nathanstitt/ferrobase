@@ -4,6 +4,7 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { isIP } from 'node:net'
 import { createInterface } from 'node:readline'
+import { isSessionAnswer, type SessionAnswer, sessionAnswerProblem } from './auth/http.ts'
 
 /** A running `ferrobase test-server`. */
 export interface TestServer {
@@ -21,8 +22,19 @@ export interface TestServer {
      * dates on it.
      */
     readonly seed?: SeedStart
-    /** `fetch` of `path` against `url`. */
-    fetch(path: string, init?: RequestInit): Promise<Response>
+    /**
+     * `fetch` of `path` against `url`. With `origin: true` the request has the app's own `Origin` (the server's URL), as a
+     * page of the app sends it: a route that starts a session then answers with the refresh cookie (`Set-Cookie`). Note:
+     * the `fetch` of Node sends `Sec-Fetch-Mode`, which marks a browser, so a start with no `origin` is refused with
+     * `origin_refused`; a test of the native path sends its request with `node:http`.
+     */
+    fetch(path: string, init?: TestFetchInit): Promise<Response>
+    /**
+     * A `SignedIn` that acts as the session of `answer`, the session answer of an app route (`ctx.auth.sessions.start`):
+     * its bearer is `answer.accessToken`. `refresh()` uses the refresh token of a native answer (R3); for a browser answer,
+     * which has none, it rejects.
+     */
+    adopt(answer: SessionAnswer): AdoptedSession
     /**
      * `fetch` of `path` against `url`, as a request from the client `address` (an IPv4 or IPv6 address): it sends
      * `X-Forwarded-For: <address>`. Only for a server of `startServer({ trustProxy: true })`: the loopback address is then
@@ -87,6 +99,17 @@ export interface SignedIn {
     fetch(path: string, init?: RequestInit): Promise<Response>
     /** `TestServer.fetchFrom` as this user: the request has the bearer and `X-Forwarded-For: <address>`. */
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
+}
+
+/** The `init` of `TestServer.fetch`: `origin: true` adds the app's own `Origin`. */
+export type TestFetchInit = RequestInit & { origin?: boolean }
+
+/** The session of an answer that `TestServer.adopt` took. */
+export interface AdoptedSession extends SignedIn {
+    /** The session answer. */
+    readonly answer: SessionAnswer
+    /** R3 with the refresh token of the answer: the next session, adopted. Rejects when the answer has no refresh token. */
+    refresh(): Promise<AdoptedSession>
 }
 
 // A test run must not leave a server behind. SIGTERM is its orderly stop: the server closes its database and removes its
@@ -226,6 +249,15 @@ function isUser(answer: unknown): answer is { id: string; token: string } {
     )
 }
 
+/** `fetch` of a path against the server at `url` with the bearer `token`. */
+function bearerFetch(url: string, token: string): SignedIn['fetch'] {
+    return (path, init) => {
+        const headers = new Headers(init?.headers)
+        headers.set('Authorization', `Bearer ${token}`)
+        return fetch(new URL(path, url), { ...init, headers })
+    }
+}
+
 /**
  * `fetch` of `path` against `url` with `X-Forwarded-For: <address>` (and the headers of `init`, then `more`). The server
  * reads the header only from a trusted proxy: with `trustProxy` the loopback address of the test is that proxy. The
@@ -235,7 +267,7 @@ async function fetchFrom(url: string, trustProxy: boolean, address: string, path
     if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
     if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
     const headers = new Headers(init?.headers)
-    for (const [name, value] of more ?? []) headers.set(name, value)
+    more?.forEach((value, name) => headers.set(name, value))
     headers.set('X-Forwarded-For', address)
     return fetch(new URL(path, url), { ...init, headers })
 }
@@ -247,13 +279,48 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
     return {
         id,
         token,
-        fetch(path, init) {
-            const headers = new Headers(init?.headers)
-            headers.set('Authorization', `Bearer ${token}`)
-            return fetch(new URL(path, url), { ...init, headers })
-        },
+        fetch: bearerFetch(url, token),
         fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
     }
+}
+
+/**
+ * The session of `answer` on the server at `url` (`TestServer.adopt`). An answer of another shape throws `TypeError`,
+ * which names the field and never the value (the answer holds live tokens).
+ */
+function adopted(url: string, answer: unknown, trustProxy: boolean): AdoptedSession {
+    if (!isSessionAnswer(answer)) {
+        throw new TypeError(`adopt: not a session answer: ${sessionAnswerProblem(answer)} is missing or of the wrong type`)
+    }
+    const token = answer.accessToken
+    return {
+        id: answer.user.id,
+        token,
+        answer,
+        fetch: bearerFetch(url, token),
+        fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
+        async refresh() {
+            const { refreshToken } = answer
+            if (refreshToken === undefined) throw new Error('adopt: a browser answer has no refresh token (the cookie holds it)')
+            const response = await fetch(new URL('/api/auth/refresh', url), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ refreshToken }),
+            })
+            const text = await response.text()
+            if (!response.ok) throw new Error(`/api/auth/refresh answered ${response.status}: ${text}`)
+            return adopted(url, JSON.parse(text), trustProxy)
+        },
+    }
+}
+
+/** `fetch` of `path` against the server at `url`; with `origin: true`, with the server's own `Origin`. */
+function serverFetch(url: string, path: string, init?: TestFetchInit): Promise<Response> {
+    const { origin, ...rest } = init ?? {}
+    if (origin !== true) return fetch(new URL(path, url), rest)
+    const headers = new Headers(rest.headers)
+    headers.set('Origin', new URL(url).origin)
+    return fetch(new URL(path, url), { ...rest, headers })
 }
 
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
@@ -287,7 +354,8 @@ export async function startServer(options: { app: string; prebuilt?: string; env
         url,
         listeners,
         seed,
-        fetch: (path, init) => fetch(new URL(path, url), init),
+        fetch: (path, init) => serverFetch(url, path, init),
+        adopt: (answer) => adopted(url, answer, trustProxy),
         fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init),
         jobs: {
             async idle() {

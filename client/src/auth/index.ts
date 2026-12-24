@@ -9,12 +9,16 @@
 import type { Connection } from '../connection.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
-import { type AdminHelpers, adminHelpers } from './admin.ts'
+import { type AdminHelpers, adminHelpers, deleteResultOf } from './admin.ts'
 import {
     type AuthConfig,
     callRoute,
+    type DeleteOptions,
+    type DeleteResult,
     errorCodeOf,
     type EventPage,
+    isSessionAnswer,
+    sessionAnswerProblem,
     type InviteView,
     type PendingAnswer,
     type Proof,
@@ -43,6 +47,8 @@ export type {
     AuthConfig,
     AuthEventName,
     CreatedApiToken,
+    DeleteOptions,
+    DeleteResult,
     EventFilter,
     EventPage,
     EventRow,
@@ -234,6 +240,13 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
     signIn(name: string, password: string): Promise<SignedIn>
     /**
+     * Takes the session answer of an app route that started a session (`ctx.auth.sessions.start`) and becomes signed in
+     * with it, as a sign-in does. A browser answer has no `refreshToken`: the server set the refresh cookie already. A
+     * native answer has one, and it goes in `storage`. An answer of another shape throws `TypeError`; a sign-out or a
+     * sign-in that comes while it writes rejects with `signed_out`.
+     */
+    adoptSession(answer: SessionAnswer): Promise<void>
+    /**
      * The state is `signingOut` at once; R4 starts in the background; the `onSignOut` listeners run, then the tokens and
      * `lastUserId` go, and the state is `signedOut`. It resolves then, with no wait for the network; `result.server`
      * tells whether R4 ended the session on the server.
@@ -245,6 +258,9 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     reauth(proof: ReauthProof): Promise<Proof>
     /** R7: a new shown name. */
     updateProfile(patch: { name: string }): Promise<UserView>
+    /** R57: deletes the user's own account, with a fresh proof. The rows stay; the packages run their offboard. After a
+     * delete (not a dry run) the session is gone and the auth object is signed out. */
+    deleteAccount(options?: DeleteOptions): Promise<DeleteResult>
     /** R9: the user's live sessions. */
     listSessions(): Promise<SessionRow[]>
     /** R10: ends one of the user's sessions. */
@@ -273,20 +289,11 @@ function malformed(what: string): FerrobaseError {
 
 /** The session answer in `body`, checked for the fields that this module reads. */
 function sessionAnswerOf(body: unknown): SessionAnswer {
-    if (
-        !isObject(body) ||
-        typeof body.accessToken !== 'string' ||
-        typeof body.expiresAt !== 'number' ||
-        !(body.refreshToken === undefined || typeof body.refreshToken === 'string') ||
-        !isObject(body.user) ||
-        typeof body.user.id !== 'string' ||
-        !isObject(body.session) ||
-        typeof body.session.id !== 'string'
-    ) {
+    if (!isSessionAnswer(body)) {
         throw malformed('session answer')
     }
     // The fields that this module does not read are passed on as the server gave them.
-    return body as unknown as SessionAnswer
+    return body
 }
 
 /**
@@ -757,6 +764,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const began = generation
             return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
         },
+        async adoptSession(answer) {
+            const problem = sessionAnswerProblem(answer)
+            if (problem !== null) {
+                throw new TypeError(`auth.adoptSession: not a session answer: ${problem} is missing or of the wrong type`)
+            }
+            await signedInWith(answer, generation)
+        },
         ...helpers,
         ...mfa,
         ...providerHelpers({ ...context, base }),
@@ -791,6 +805,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const user = answer.user as unknown as UserView
             store.update({ user })
             return user
+        },
+        async deleteAccount(options = {}) {
+            const path = options.dryRun === undefined ? '/me' : `/me?dryRun=${String(options.dryRun)}`
+            const body = options.options === undefined ? undefined : { options: options.options }
+            const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
+            // The server ended each session of the user: the local session goes too, with no call to the server.
+            if (!result.dryRun) await signedOut(async () => null)
+            return result
         },
         async listSessions() {
             const answer = await authed({ method: 'GET', path: '/sessions' })

@@ -1,0 +1,17 @@
+{
+    "uid": "b03-series@example.test",
+    "component": "VEVENT",
+    "summary": "Stand-up",
+    "description": null,
+    "location": null,
+    "start": 1767686400000,
+    "end": 1767690000000,
+    "allDay": false,
+    "tz": null,
+    "rrule": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20261229T080000Z",
+    "recurrenceEnd": 1798534800000,
+    "status": null,
+    "due": null,
+    "transp": null,
+    "organizer": null
+}

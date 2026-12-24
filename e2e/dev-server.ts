@@ -7,11 +7,14 @@ import type { Page } from '@playwright/test'
 import { testHome } from './test-home'
 import { testId } from './test-id'
 
-// The harness of `e2e/dev.spec.ts`: `ferrobase dev` on a copy of `e2e/fixture-dev`, its event lines (spec 5) as a
-// stream that a test waits on, and the page events of the dev client (spec 6, seam 3).
+// The harness of `e2e/dev.spec.ts`: `ferrobase dev` on a copy of a fixture of `e2e/` (`fixture-dev`, or
+// `fixture-mounts` for `e2e/package-mounts.spec.ts`), its event lines (spec 5) as a stream that a test waits on, and
+// the page events of the dev client (spec 6, seam 3).
 
 const root = join(import.meta.dirname, '..')
-const fixture = join(import.meta.dirname, 'fixture-dev')
+
+/** A fixture app of `e2e/` that `startDev` copies. */
+export type DevFixture = 'fixture-dev' | 'fixture-mounts'
 
 /** The events of the JSON lines of `ferrobase dev` that a test waits for. */
 type EventName = 'built' | 'failed' | 'backend' | 'applied'
@@ -27,9 +30,9 @@ export type DevServer = {
     nextEvent(name: EventName): Promise<Record<string, unknown>>
 }
 
-/** `ferrobase dev` (the release binary, PATH one empty directory) on a copy of e2e/fixture-dev at `port`, after `edit`
- * changed the copy. Resolves at the `ready` line. */
-export async function startDev(port: number, flags: string[], edit?: (app: string) => void): Promise<DevServer> {
+/** `ferrobase dev` (the release binary, PATH one empty directory) on a copy of the fixture `fixture` of e2e/ at `port`,
+ * after `edit` changed the copy. Resolves at the `ready` line. */
+export async function startDev(fixture: DevFixture, port: number, flags: string[], edit?: (app: string) => void): Promise<DevServer> {
     const work = mkdtempSync(join(tmpdir(), 'ferrobase-dev-'))
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
@@ -38,7 +41,7 @@ export async function startDev(port: number, flags: string[], edit?: (app: strin
         rmSync(emptyPath, { recursive: true, force: true })
     }
     try {
-        return await startIn(work, emptyPath, port, flags, remove, edit)
+        return await startIn(join(import.meta.dirname, fixture), work, emptyPath, port, flags, remove, edit)
     } catch (error) {
         // A start that failed leaves no copy of the fixture behind (review 26).
         remove()
@@ -57,8 +60,10 @@ function linkModules(app: string) {
     symlinkSync(join(root, 'crates/ferrobase-build/tests/fixture-uniwind/node_modules/tailwindcss'), join(modules, 'tailwindcss'))
 }
 
-/** The body of `startDev` in its two directories; `remove` deletes them. A failure stops the server first. */
+/** The body of `startDev` on the fixture directory `fixture`, in its two directories; `remove` deletes them. A failure
+ * stops the server first. */
 async function startIn(
+    fixture: string,
     work: string,
     emptyPath: string,
     port: number,

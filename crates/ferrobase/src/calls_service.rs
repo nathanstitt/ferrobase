@@ -18,7 +18,7 @@ use ferrobase_sync::auth::Authenticator;
 use ferrobase_sync::calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope};
 use ferrobase_sync::protocol::ErrorBody;
 
-use crate::routes_http::{RouteSettings, binding_recheck_of, client_of};
+use crate::routes_http::{RouteSettings, binding_recheck_of, client_of, session_of};
 
 /// Where the service reads the pool of now: the pool of the live generation; `None` when the server stops.
 pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
@@ -159,7 +159,8 @@ async fn call_rust(
         return refusal("invalid_request", "the arguments do not fit this function");
     }
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let record = CallRecord::new();
     let call = RustCall::new(identity, client.map(client_of), call_id, request_id, args, entry.cx, (record.clone(), code));
     // A call whose connection went away drops this future: a write that the writer has not begun then does not run, and a
@@ -206,7 +207,8 @@ async fn call_js(
 ) -> CallAnswer {
     let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, .. } = request;
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let client = client.map(client_of);
     match pool.rpc(found, RpcRequest { args, call_id, request_id, identity, client }, limits).await {
         // A caller that a recheck found gone ends the call whatever the function returned or threw, as for a Rust function.

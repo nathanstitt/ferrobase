@@ -163,6 +163,12 @@ describe('what must not type-check', () => {
             enumOf(['a', 'b'], { default: 'c' })
             // @ts-expect-error 'drop' is not an onDelete action
             relation('users', { onDelete: 'drop' })
+            // @ts-expect-error offboard is only for a relation to users
+            relation('notes', { offboard: 'reassign' })
+            // @ts-expect-error a text field has no offboard
+            text({ offboard: 'reassign' })
+            relation('users', { offboard: 'reassign' })
+            relation('ferrobase/users', { offboard: 'reassign' })
             // @ts-expect-error the schema has no collection nope
             void schema.nope
             // @ts-expect-error user has no name
@@ -373,6 +379,7 @@ describe('part 1b: field rules, inList and exists', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
         }>()
     })
 
@@ -391,6 +398,7 @@ describe('part 1b: field rules, inList and exists', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
             nickname?: string | null
             metadata?: unknown
         }>()
@@ -507,6 +515,20 @@ describe('session values (spec 1c, section 22a)', () => {
             void filter
             // @ts-expect-error no ordering on a session value
             void lt(session.kind, 'z')
+            // @ts-expect-error no ordering on session.package
+            void lt(session.package, 'z')
+            // @ts-expect-error no ordering on session.reason
+            void lt(session.reason, 'z')
+            // @ts-expect-error session.package is a text, not a number
+            void eq(session.package, 1)
+            // @ts-expect-error eq(session.package, null): isNull tests for null
+            void eq(session.package, null)
+            // @ts-expect-error ne(null, session.reason): isNull tests for null
+            void ne(null, session.reason)
+            // The positive controls: a text, and `package` as a kind.
+            void eq(session.package, 'demo')
+            void ne(session.reason, 'support')
+            void eq(session.kind, 'package')
             // The positive controls: a rule part holds either; a plain expression is a RuleExpr and a FilterExpr.
             const part: RuleExpr | SessionExpr = eq(session.mfa, true)
             const plain: FilterExpr = eq(user.id, 'x')

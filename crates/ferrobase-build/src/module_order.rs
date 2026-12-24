@@ -14,7 +14,7 @@
 //!
 //! A wait never blocks the build for ever. A listed module can fail to load or not be part of the build;
 //! then the modules after it in the order would wait for a turn that never comes. The runtime of
-//! [`runtime`] calls [`on_park`] when it is about to sleep: no task can run and its main future was not
+//! [`runtime`] calls `on_park` when it is about to sleep: no task can run and its main future was not
 //! woken. If then every alive task is a waiting module, no event can come: a task that waits for blocking
 //! work (Rolldown reads files with `spawn_blocking`), I/O or a timer is alive and not waiting at the gate,
 //! and the main future, during the module scan, waits only for the messages of the module tasks
@@ -57,7 +57,7 @@ fn push(problems: &Problems, text: String) {
 }
 
 /// The runtime for a build with a forced order: current-thread, with I/O and timers, and with
-/// [`on_park`] as its park hook. Run the build with its `block_on` on this thread.
+/// `on_park` as its park hook. Run the build with its `block_on` on this thread.
 ///
 /// # Panics
 ///

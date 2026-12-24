@@ -491,12 +491,13 @@ fn map_package(app: &Path, name: &str, required: &[&str], optional: &[&str]) -> 
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
         peer_sources: BTreeMap::new(),
+        client_only: Vec::new(),
     }
 }
 
 /// The map of `a` (no peers) and `b` (requires `a`).
 fn a_and_b(app: &Path) -> PackageImports {
-    PackageImports::new(vec![map_package(app, "a", &[], &[]), map_package(app, "b", &["a"], &[])], BTreeMap::new()).unwrap()
+    PackageImports::new(vec![map_package(app, "a", &[], &[]), map_package(app, "b", &["a"], &[])], BTreeMap::new(), Vec::new()).unwrap()
 }
 
 /// The server build of `names` with the map `imports`. A package with `seed.ts` has it as its seed.
@@ -585,7 +586,7 @@ async fn a_package_imports_its_own_server_files_by_its_npm_name() {
     ]);
     let mut core = map_package(dir.path(), "core", &[], &[]);
     core.exports = PackageExports::default();
-    let imports = PackageImports::new(vec![core], BTreeMap::new()).unwrap();
+    let imports = PackageImports::new(vec![core], BTreeMap::new(), Vec::new()).unwrap();
     let bundle = built_imports(dir.path(), &["core"], &imports).await;
     assert!(code_of(&bundle, "server/core.js").contains("MARKER_PARSE"));
 }
@@ -599,7 +600,7 @@ async fn a_folder_target_gives_an_index_file_to_a_server_file() {
     let mut a = map_package(dir.path(), "a", &[], &[]);
     a.exports =
         parse_exports(&serde_json::json!({"./client/*": "./client/*", "./server/*": "./server/*", "./shared/*": "./shared/*"})).unwrap();
-    let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new()).unwrap();
+    let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new(), Vec::new()).unwrap();
     let bundle = built_imports(dir.path(), &["b"], &imports).await;
     assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
 }
@@ -614,7 +615,7 @@ async fn a_null_target_keeps_a_subpath_private_on_the_server() {
             app(&[("packages/a/client/ok.ts", NORM), ("packages/a/client/internal/x.ts", NORM), ("packages/b/server/index.ts", &by_name)]);
         let mut a = map_package(dir.path(), "a", &[], &[]);
         a.exports = parse_exports(&serde_json::json!({"./client/*": "./client/*", "./client/internal/*": null})).unwrap();
-        let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(vec![a, map_package(dir.path(), "b", &["a"], &[])], BTreeMap::new(), Vec::new()).unwrap();
         if private {
             let error = refused_imports(dir.path(), &["b"], &imports).await;
             assert_eq!(error.code(), "package_export_missing", "{error}");
@@ -680,6 +681,7 @@ async fn the_server_refusals() {
         let imports = PackageImports::new(
             vec![map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", required, optional)],
             BTreeMap::new(),
+            Vec::new(),
         )
         .unwrap();
         let error = refused_imports(dir.path(), &["b"], &imports).await;
@@ -709,7 +711,7 @@ async fn a_map_package_whose_directory_holds_the_app_owns_no_file() {
     let mut companion = map_package(dir.path(), "fbclient", &[], &[]);
     companion.dir = dir.path().canonicalize().unwrap();
     companion.exports = PackageExports::default();
-    let imports = PackageImports::new(vec![companion, map_package(dir.path(), "b", &[], &[])], BTreeMap::new()).unwrap();
+    let imports = PackageImports::new(vec![companion, map_package(dir.path(), "b", &[], &[])], BTreeMap::new(), Vec::new()).unwrap();
     let error = refused_imports(dir.path(), &["b"], &imports).await;
     assert!(matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "lib/y.ts"), "{error:?}");
 
@@ -725,7 +727,7 @@ async fn a_map_package_whose_directory_holds_the_app_owns_no_file() {
     companion.dir = dir.path().canonicalize().unwrap();
     companion.exports = PackageExports::default();
     let map = vec![companion, map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", &[], &[])];
-    let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+    let imports = PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap();
     let error = refused_imports(dir.path(), &["b"], &imports).await;
     let codes: Vec<String> = error.diagnostics().into_iter().map(|diagnostic| diagnostic.code).collect();
     assert_eq!(codes, ["unresolved_import"], "{error}");
@@ -801,7 +803,7 @@ fn b_with_optional_c_and_shell(app: &Path, c_installed: bool, shell: &[(&str, &s
         packages.push(c);
     }
     let shell = shell.iter().map(|(name, npm)| ((*name).to_string(), (*npm).to_string())).collect();
-    PackageImports::new(packages, shell).unwrap()
+    PackageImports::new(packages, shell, Vec::new()).unwrap()
 }
 
 /// Spec 14.4.4 on the server: an absent optional peer is `undefined`; an installed pure one is its namespace; an
@@ -890,9 +892,12 @@ async fn the_optional_server_refusals() {
         "import { hooks } from 'ferrobase:server'\nimport a from '@t/a/lib/norm?optional'\nhooks.use(a ? a.norm('x') : 'none')\n";
     for required in [&[][..], &["a"][..]] {
         let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", optional)]);
-        let imports =
-            PackageImports::new(vec![map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", required, &[])], BTreeMap::new())
-                .unwrap();
+        let imports = PackageImports::new(
+            vec![map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", required, &[])],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
         let error = refused_imports(dir.path(), &["b"], &imports).await;
         assert_eq!(error.code(), "package_import_unknown", "required {required:?}: {error}");
         assert!(error.to_string().contains("packages/b/server/index.ts"), "{error}");

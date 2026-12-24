@@ -240,6 +240,45 @@ routes.post('/submit', async (_request, ctx) => {
 - A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
 - A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
 
+### Pages in a frame of another site
+
+By default, no other site can show a page of the app in a frame (`frame-ancestors 'none'`, `X-Frame-Options: DENY`). `pages.frameAncestors(pattern, fn)` lets the origins that `fn` gives frame the page documents whose path matches `pattern`. It works only while the entry module loads. The example app lets a site frame the form `/p/forms/:token`:
+
+```ts
+// server/index.ts: the origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+
+// server/routes.ts: a signed-in user stores the origins of a token. The first user that sets a token owns it.
+routes.post('/embeds', async (request, ctx) => {
+    // … check the body: { token, origins: 'any' | string[] } …
+    const claimed = await kv.set(`embed-owner:${token}`, ctx.user.id, { ifAbsent: true })
+    if (!claimed && (await kv.get<string>(`embed-owner:${token}`)) !== ctx.user.id) {
+        return Response.json({ error: { code: 'not_owner', message: 'another user owns this token' } }, { status: 403 })
+    }
+    await kv.set(`embed:${token}`, origins)
+    return Response.json({ token })
+})
+```
+
+```html
+<!-- The page of the other site. -->
+<script src="https://app.example.com/forms-embed.js"></script>
+<script>ferrobaseEmbed(document.getElementById('form'), 'https://app.example.com/p/forms/abc123')</script>
+```
+
+- `fn({ params, path }, ctx)` runs at each load of a matched page, with no user. `ctx` is `{ params, admin: { db } }` (frozen). `ctx.admin.db` has full authority; the imported `db` throws `unavailable_here`. The answer is `'any'`, `'none'` or a list of at most 32 origins (`https://host[:port]`, or `http://` for local development). Use `https` origins in production.
+- Each failure (a throw, a timeout, a bad answer, one bad origin, the server busy) gives `'none'`, and the page still loads. The server replaces only the `frame-ancestors` part of the policy, and removes `X-Frame-Options` only when an origin can frame the page.
+- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time; a load past it gets `'none'`.
+- The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
+- The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
+- Show only the framable screen at each path that the pattern matches: do not put other client screens of the same shape under its prefix. A literal segment matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`).
+- An origin of the same site (another subdomain of the same registrable domain) gets the session cookie, so list only origins of other sites.
+- Post a message to the host only at its origin: `location.ancestorOrigins[0]`, else the origin of `document.referrer`, never `'*'` (see `example/app/p/forms/[token].tsx`). In Firefox, a host page that sends no referrer gets no messages.
+- In the example, the client picks the token, and the first user that sets it owns it. A real app keeps the owner on its form row, and the server issues the token.
+- `ferrobase dev` refuses a frame of another site (403). Test the frame with `ferrobase serve` or `ferrobase test-server`.
+
+The full rules are in the main README (`../README.md`), "A page in a frame of another site". The manifest field `csp.connectSrc` adds origins that the app can connect to (`connect-src`): see "Packages" in the main README.
+
 ### Tokens and codes
 
 `tokens.sign` and `tokens.verify` make and check a signed text for a public route. Read these limits before you use them:
@@ -247,7 +286,7 @@ routes.post('/submit', async (_request, ctx) => {
 - A token works again and again until its end. The server keeps no record of it, so no one can revoke it. Use a short `ttl`, or use a code when one use must end it.
 - The `data` of a token is in the text as base64. Its holder can read it. It is not encrypted: put no secret in it.
 - A master key rotation (`ferrobase auth rotate-master-key`) or a secrets reset makes each token and each live code invalid: a token answers `invalid_token` and a code answers `invalid_code`. A link that you sent for 30 days stops working. Plan for it, and ask the person for a new link or code.
-- `codes.issue` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
+- `codes.issue` with no `proof` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`. An email-proof code (`proof: 'email'`) has caps of its own, and the server mails it: see "Sessions from a package route" in the main README (`../README.md`).
 
 ### Web globals
 
@@ -288,7 +327,7 @@ routes.get('/hello', async () => {
 - `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
-### The DAV package: `dav.files` and `dav.hooks`
+### The DAV package: `dav.files`, `dav.calendars` and `dav.hooks`
 
 The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
 
@@ -314,7 +353,47 @@ registries.provide('dav.files', {
 })
 ```
 
-`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`) and before a DELETE (`beforeDelete`) of an entry of the package, as the signed-in user, with a limit of 5 s:
+One call of `registries.provide('dav.calendars', …)` gives one entry (`DavCalendarEntry`), an object. An app with two entries calls `provide` two times:
+
+```ts
+registries.provide('dav.calendars', {
+    name: 'calendar', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/calendar'], // optional, at most 4
+    schedulingDefault: true, // optional
+    parent: {
+        collection: 'calendar/calendars', // the calendars: a collection of this package
+        owner: 'owner', // a relation to users
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' }, // optional
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort', // optional
+        deletedAt: 'deleted_at', // optional date: a soft delete hides the calendar
+    },
+    objects: {
+        collection: 'calendar/events', // the events and the tasks
+        parent: 'calendar', // the relation to the calendar, the first field of an index
+        raw: 'ics', // text: the .ics bytes of the client
+        mark: 'ics_mark', // text: the index mark
+        href: 'dav_name', // text: the name that the client chose; unique index (parent, href)
+        deletedAt: 'deleted_at', // optional date
+        modified: 'updated', // optional date: the DTSTAMP of a text that dav builds from the index
+        index: {
+            uid: 'ical_uid', // text; index (parent, uid)
+            component: 'kind', // text, or an enum with VEVENT and VTODO
+            start: 'start', end: 'ends', recurrenceEnd: 'recurrence_end', // dates (ms UTC)
+            allDay: 'all_day', // bool
+            summary: 'title', description: 'description', location: 'location', tz: 'timezone', // optional text
+            rrule: 'recurrence', status: 'status', transp: 'busy_status', organizer: 'organizer_email', // optional text
+            due: 'due', // optional date
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `dav` fills the `index` columns, `raw`, `mark` and `href` at each DAV write. The web app reads the index columns and can write them: a GET then merges the changed columns into the stored text (the mark tells `dav` that they changed). A row that the web app makes with an empty `raw` gets a text that `dav` builds from the index.
+- A column cannot be named `end`, because the schema refuses SQL keywords. The example package `calendar` uses `ends`.
+- Give `objects.modified` a column that a `before` hook sets at each write (the example does this), so that a built text has a `DTSTAMP` that changes with the row.
+
+`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`), before a DELETE (`beforeDelete`) and before it answers a calendar text that it builds from the index (`read`), for an entry of the package, as the signed-in user, with a limit of 5 s:
 
 ```ts
 interface DavHookInput {
@@ -337,12 +416,13 @@ type DavHookResult =
     | { refuse: { status: 403 | 409 | 507; reason: string } }
 ```
 
-- `{ ok: true, set }` adds columns to the write. A `set` key must be a column of the collection that the entry does not map. Only `beforeWrite` takes `set`.
+- `{ ok: true, set }` adds columns to the write. Only `beforeWrite` takes `set`. A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event, a task or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty and `set` holds calendar columns. A hook that adds an event column to each `beforeWrite` thus fails at MKCALENDAR; look at `index` or at the columns in `set` first.
+- `read` gets `row` (the row as the user reads it) and `index` (its index values). `{ ok: true, index }` changes the values that the text is built from. Only `read` takes `index`. Each key must be an index key of the entry kind (`summary`, `start`, …), with a value of its type. The ETag is the hash of the built text, so a hook that gives other values at each call changes the ETag at each read.
 - `{ refuse }` answers the client with that status, the code `dav_hook_refused` and the reason.
-- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written.
-- In this version `kind` is `files`, and the events `read` and `delivered` do not come (they are for CalDAV and CardDAV).
+- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written, and a failed `read` gives no text.
+- In this version `kind` is `files` or `calendars`, and the event `delivered` does not come (it is for scheduling).
 
-The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.addressbooks`) are declared too. Their entries pass the check, but this version does not serve them.
+The type `DavAddressbookEntry` (`dav.addressbooks`) is declared too. Its entries pass the check, but this version does not serve them.
 
 ### Tests
 

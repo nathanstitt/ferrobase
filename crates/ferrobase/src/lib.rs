@@ -8,6 +8,7 @@ mod app_users;
 pub mod audit_settings;
 pub mod audit_trim;
 pub mod auth_command;
+pub mod auth_delete_service;
 pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
@@ -51,13 +52,16 @@ pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
 pub mod npm_source;
+mod offboard;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
 mod outer_route;
 pub mod package_command;
 mod package_secrets;
+pub mod package_sessions_service;
 pub mod package_settings;
+pub mod page_frames;
 mod prebuilt_inputs;
 mod private_temp;
 pub mod push_command;
@@ -940,7 +944,19 @@ fn read_server_bundle(
     for step in &manifest.server.step_modules {
         step_modules.insert(step.key.clone(), read_server_file(dir, &step.file, &manifest.server.files)?);
     }
-    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules })
+    // `load_build` sets the route memory from the manifests of the app.
+    let route_memory = std::collections::BTreeMap::new();
+    Ok(Bundle {
+        modules,
+        packages,
+        access,
+        grants,
+        build_id: manifest.build_id.clone(),
+        // The identity of the build, not of this load: the server agrees with the client that it serves (ruling 11).
+        build: manifest.build.clone(),
+        step_modules,
+        route_memory,
+    })
 }
 
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
@@ -952,13 +968,24 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     let grants = app.grants();
+    let route_memory = app.route_memory();
+    let package_connect: Vec<static_files::PackageConnect> = app
+        .packages
+        .iter()
+        .map(|package| static_files::PackageConnect {
+            package: package.name.to_string(),
+            origins: package.manifest.csp.connect_src.clone(),
+        })
+        .collect();
     ferrobase_log::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
-        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        let headers = static_files::html_headers(&settings, site.script_hashes(), &package_connect)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
+        let mut server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
+        server.route_memory = route_memory;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
     })
     .await
@@ -1514,7 +1541,8 @@ async fn start(
         tracing::info!(count = refilled.fetched.len(), "npm_store_refilled: the store had no entry of {}", refilled.fetched.join(", "));
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_inputs.settings);
+    let app = App::load_in(app_dir, data, &roles, rust.clone(), &operator).await?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.
@@ -1674,11 +1702,15 @@ async fn start(
     let native = &settings.native;
     let (server_entries, client_packages) = (backend::server_entries_of(&inputs.app), inputs.app.client_packages());
     let package_imports = inputs.app.package_imports();
+    // The identity of the bundle that server code runs: `App.build` for a build at start, the `build` of `build.json`
+    // for `--prebuilt`. So the native client, the web client and the server code of one start agree (ruling 11).
+    let build_identity = inputs.bundle.build.clone();
     let build_inputs = ota::NativeBuildInputs {
         data,
         server_entries: &server_entries,
         client_packages: &client_packages,
         package_imports: &package_imports,
+        build_identity: &build_identity,
         schema_version: &schema_version,
     };
     let released = ota::release_at_start(&inputs.app.dir, build_inputs, native, now).await?;
@@ -1764,6 +1796,7 @@ async fn start(
         js_listeners: _,
         rust_functions,
         rust_channels,
+        started_packages,
         commit,
         channels,
         // `serve` builds its call service below, on the live generation.
@@ -1808,6 +1841,8 @@ async fn start(
     // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
     // `finish_backend`.
     seat_code::attach_live(&database, server_code.clone(), &live);
+    // The JS offboard hooks of a user delete follow the live generation too (plan offboard, F11).
+    auth.set_offboard(Arc::new(offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), server_code.clone())));
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
@@ -1970,6 +2005,7 @@ async fn start(
             throttle: conn_throttle,
             functions: rust_functions,
             channels: rust_channels,
+            started: started_packages,
             publisher: channels.clone(),
             convert: convert.clone(),
             convert_background: convert_background.clone(),
@@ -2389,7 +2425,7 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
-        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &crate::core_package::ManagerRoles::NONE, Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

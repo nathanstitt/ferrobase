@@ -563,7 +563,8 @@ impl MailInstance {
     /// the fields `thread`, `mailbox` and `_version` that it has: never a body or other text. A batch with no such change is not sent,
     /// so `through` can skip numbers. A receiver that falls behind more than [`crate::follower::EVENTS`] batches gets
     /// `Lagged`, and reads its state again from the rows. After a resync of the follower (`FollowCounts::resyncs` of
-    /// [`MailInstance::follow_counts`]) a batch can be missing: a receiver that keeps a state reads it again.
+    /// [`MailInstance::follow_counts`]) a batch can be missing: a receiver that keeps a state reads it again. A batch that
+    /// a receiver gets here is already queued for each task of the follow.
     pub fn changes(&self) -> broadcast::Receiver<Arc<ChangeBatch>> {
         self.changes.subscribe()
     }
@@ -584,13 +585,18 @@ impl MailInstance {
         self.passes.send_modify(|passes| *passes = passes.saturating_add(1));
     }
 
-    /// Sends `event` to the tasks of the follow, and a batch also to [`MailInstance::changes`]. A send with no receiver
-    /// is not an error: no task waits.
+    /// Sends `event` to the tasks of the follow, and a batch then also to [`MailInstance::changes`]. A send with no
+    /// receiver is not an error: no task waits.
     pub(crate) fn send_event(&self, event: FollowEvent) {
-        if let FollowEvent::Batch(batch) = &event {
-            let _ = self.changes.send(Arc::clone(batch));
-        }
+        let batch = match &event {
+            FollowEvent::Batch(batch) => Some(Arc::clone(batch)),
+            FollowEvent::Begin(_) | FollowEvent::Resync => None,
+        };
+        // The tasks first: a receiver of `changes()` that gets the batch knows that each task has it queued.
         let _ = self.events.send(event);
+        if let Some(batch) = batch {
+            let _ = self.changes.send(batch);
+        }
     }
 
     /// Sets the test seam of the batches (feature `test-support`): `hook` runs before each later batch of a task of the
@@ -819,5 +825,53 @@ impl MailInstance {
     #[must_use]
     pub fn passes(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::*;
+    use crate::test_support::MailHarness;
+
+    /// The waker of a receiver of `changes()`. The send of a batch wakes it on the thread of the send, inside the send:
+    /// it then reads whether the batch is already queued for the tasks.
+    struct QueuedCheck {
+        events: Mutex<broadcast::Receiver<FollowEvent>>,
+        queued: Mutex<Vec<bool>>,
+    }
+
+    impl Wake for QueuedCheck {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let event = self.events.lock().unwrap_or_else(PoisonError::into_inner).try_recv();
+            let queued = matches!(event, Ok(FollowEvent::Batch(batch)) if batch.through == 1);
+            self.queued.lock().unwrap_or_else(PoisonError::into_inner).push(queued);
+        }
+    }
+
+    /// A batch that a receiver of `changes()` gets is already queued for the tasks of the follow: a test that waits on
+    /// `changes()` knows that the tasks have the batch (tests/follow.rs, `waiting_events_share_one_full_pass`).
+    #[tokio::test]
+    async fn a_batch_on_changes_is_already_queued_for_the_tasks() {
+        let harness = MailHarness::start(&[]).await;
+        let inst = MailInstance::of_context(harness.cx()).expect("an instance");
+        let check = Arc::new(QueuedCheck { events: Mutex::new(inst.events.subscribe()), queued: Mutex::default() });
+        let waker = Waker::from(Arc::clone(&check));
+        let mut context = Context::from_waker(&waker);
+        let mut changes = inst.changes();
+        let mut recv = pin!(changes.recv());
+        assert!(recv.as_mut().poll(&mut context).is_pending(), "no batch yet");
+
+        inst.send_event(FollowEvent::Batch(Arc::new(ChangeBatch { through: 1, changes: Vec::new() })));
+        assert_eq!(*check.queued.lock().unwrap_or_else(PoisonError::into_inner), [true], "the wake found the batch queued");
+        let Poll::Ready(Ok(batch)) = recv.poll(&mut context) else { panic!("changes() has the batch") };
+        assert_eq!(batch.through, 1);
     }
 }

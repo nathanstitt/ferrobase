@@ -168,6 +168,154 @@ fn the_spec_seed_password_passes_the_rules() {
     assert_eq!(good["ok"], true, "{good}");
 }
 
+/// The fixture after a fresh run, with the roles `owner` (the first role), `member` and `guest` for the next runs: the
+/// default first role is the first of `auth.roles`, and a demo user cannot have it.
+fn seeded_with_guests() -> (tempfile::TempDir, tempfile::TempDir) {
+    let (app, dir) = seeded();
+    common::seed::write_private(&dir.path().join("ferrobase.toml"), "[auth]\nroles = [\"owner\", \"member\", \"guest\"]\n");
+    (app, dir)
+}
+
+/// The text of a seed of the package `demo` that runs each call of `calls` (a `ctx.users.create` argument) and records
+/// `c:ok` or `c:` with the code and the message of the refusal ([`report_lines`] finds the note by its `:`).
+fn demo_creating_seed(calls: &[&str]) -> String {
+    let lines: String = calls
+        .iter()
+        .map(|call| {
+            format!(
+                "    try {{ await ctx.users.create({call}); out.push('c:ok') }} catch (error) {{ const e = error as {{ code?: string, message?: string }}; out.push('c:' + String(e.code) + ' ' + String(e.message)) }}\n"
+            )
+        })
+        .collect();
+    format!(
+        "import {{ defineSeed }} from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {{\n\
+            const out: string[] = []\n\
+        {lines}    await ctx.put('demo/notes', {{ id: ctx.id('r'), title: out.join('\\n') }})\n\
+        }})\n"
+    )
+}
+
+/// The `user.demo_set` events, as (user, actor, package).
+fn demo_set_events(db: &Path) -> Vec<(String, String, String)> {
+    table(db, "_auth_events")
+        .into_iter()
+        .filter(|row| row["event"] == "user.demo_set")
+        .map(|row| {
+            let detail: serde_json::Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+            (text(&row["user"]), text(&row["actor"]), text(&detail["package"]))
+        })
+        .collect()
+}
+
+/// The package-sessions design, R10: `ctx.users.create({..., demo: true})` marks the user with the seed's own package;
+/// a `demo` that is not a boolean is `invalid_request`. One event `user.demo_set`, with the actor `system`.
+#[test]
+fn a_seed_marks_its_own_package() {
+    let (app, dir) = seeded_with_guests();
+    let db = db_of(dir.path());
+    let seed = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'guest', password: 'seed-password', demo: true }",
+        "{ email: 'oz@example.test', role: 'guest', password: 'seed-password', demo: 'other' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let lines = report_lines(&db);
+    assert_eq!(lines[0], "c:ok", "{lines:?}");
+    assert!(lines[1].starts_with("c:invalid_request ") && lines[1].contains("demo is true or false"), "{lines:?}");
+    let gus = seed_user_id("gus@example.test");
+    assert_eq!(row(&db, "users", &gus).unwrap()["demo_package"], "demo");
+    assert!(row(&db, "users", &seed_user_id("oz@example.test")).is_none(), "the refused user is not made");
+    assert_eq!(demo_set_events(&db), [(gus.clone(), "system".to_string(), "demo".to_string())]);
+    // A rerun changes nothing: no second event.
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(demo_set_events(&db).len(), 1, "a rerun writes no event");
+}
+
+/// The package-sessions design, R10 (controller ruling): with `demo: true` a seed may give no password. The user has no
+/// password and the mark `package_made_at`, so it is not a pending invite: `create-user --invite` with its values gives
+/// no invite token. With no `demo`, the password is still required (`invalid_request`).
+#[test]
+fn a_demo_seed_user_needs_no_password() {
+    let (app, dir) = seeded_with_guests();
+    let db = db_of(dir.path());
+    let seed = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'guest', name: 'Gus', demo: true }",
+        "{ email: 'oz@example.test', role: 'guest', name: 'Oz' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let lines = report_lines(&db);
+    assert_eq!(lines[0], "c:ok", "{lines:?}");
+    assert!(lines[1].starts_with("c:invalid_request "), "{lines:?}");
+    let gus = seed_user_id("gus@example.test");
+    assert_eq!(row(&db, "users", &gus).unwrap()["demo_package"], "demo");
+    let credentials = table(&db, "_credentials").into_iter().find(|row| row["user"] == gus.as_str()).unwrap();
+    assert!(credentials["password"].is_null(), "{credentials:?}");
+    assert!(credentials["package_made_at"].as_i64().is_some(), "{credentials:?}");
+    assert!(row(&db, "users", &seed_user_id("oz@example.test")).is_none());
+    assert_eq!(demo_set_events(&db).len(), 1);
+    let again = common::auth_json(
+        dir.path(),
+        &["create-user", "--id", &gus, "--email", "gus@example.test", "--name", "Gus", "--role", "guest", "--invite"],
+        "",
+    );
+    assert_eq!((again["ok"].as_bool(), again["result"]["created"].as_bool()), (Some(true), Some(false)), "{again}");
+    assert!(again["result"].get("invite").is_none(), "an active user gets no invite token: {again}");
+    // A rerun of the seed keeps the user as it is: no password, no second event.
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let credentials = table(&db, "_credentials").into_iter().find(|row| row["user"] == gus.as_str()).unwrap();
+    assert!(credentials["password"].is_null(), "{credentials:?}");
+    assert_eq!(demo_set_events(&db).len(), 1, "a rerun writes no event");
+}
+
+/// The `user.demo_cleared` events, as (user, actor, package).
+fn demo_cleared_events(db: &Path) -> Vec<(String, String, String)> {
+    table(db, "_auth_events")
+        .into_iter()
+        .filter(|row| row["event"] == "user.demo_cleared")
+        .map(|row| {
+            let detail: serde_json::Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+            (text(&row["user"]), text(&row["actor"]), text(&detail["package"]))
+        })
+        .collect()
+}
+
+/// Fix round 1, item 1 (ruling): a seed rerun with no `demo` clears the marker of its own package, with one
+/// `user.demo_cleared` of the actor `system`; the marker of another package stays. Fix round 2, item 1: the clear comes
+/// before the reset of the values, so the same rerun can give the user the first role.
+#[test]
+fn a_seed_rerun_without_demo_clears_its_own_marker() {
+    let (app, dir) = seeded_with_guests();
+    let db = db_of(dir.path());
+    let first = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'guest', password: 'seed-password', demo: true }",
+        "{ email: 'ivy@example.test', role: 'guest', password: 'seed-password' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), first).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let (gus, ivy) = (seed_user_id("gus@example.test"), seed_user_id("ivy@example.test"));
+    let other = common::auth_json(dir.path(), &["set-demo", "--user", &ivy, "--package", "other"], "");
+    assert_eq!(other["ok"], true, "{other}");
+
+    let second = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'owner', password: 'seed-password' }",
+        "{ email: 'ivy@example.test', role: 'guest', password: 'seed-password' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), second).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["c:ok", "c:ok"]);
+    let gus_row = row(&db, "users", &gus).unwrap();
+    assert!(gus_row["demo_package"].is_null(), "the own marker goes");
+    assert_eq!(gus_row["role"], "owner", "the same rerun gives the first role");
+    assert_eq!(row(&db, "users", &ivy).unwrap()["demo_package"], "other", "the marker of another package stays");
+    assert_eq!(demo_cleared_events(&db), [(gus.clone(), "system".to_string(), "demo".to_string())]);
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(demo_cleared_events(&db).len(), 1, "a rerun with no marker writes no event");
+}
+
 /// An in-place run of `app` on the database of `dir`.
 fn in_place(app: &Path, dir: &Path, env: &str) -> std::process::Output {
     run(&mut seed_command(app, dir, env, &["--in-place"]))
@@ -408,11 +556,7 @@ fn a_seed_deletes_a_user_that_an_admin_deleted() {
         })\n";
     std::fs::write(app.path().join(DEMO_SEED), creating).unwrap();
     report_of(&in_place(app.path(), dir.path(), "test"));
-    for id in [&zoe, &ann] {
-        let deleted = common::auth_json(dir.path(), &["delete-user", "--user", id], "");
-        assert_eq!(deleted["ok"], true, "{deleted}");
-        assert_eq!(row(&db, "users", id).unwrap()["deleted"], 1, "the admin delete keeps the row");
-    }
+    admin_delete(app.path(), dir.path(), &db, &[&zoe, &ann]);
     let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
         export default defineSeed(async (ctx) => {\n\
             const out: string[] = []\n\
@@ -451,11 +595,16 @@ fn zoe_and_yan_seed() -> String {
     )
 }
 
-/// An admin delete of the user `id` (`ferrobase auth delete-user`); the row stays in the state "deleted".
-fn admin_delete(dir: &Path, db: &Path, id: &str) {
-    let deleted = common::auth_json(dir, &["delete-user", "--user", id], "");
-    assert_eq!(deleted["ok"], true, "{deleted}");
-    assert_eq!(row(db, "users", id).unwrap()["deleted"], 1, "the admin delete keeps the row");
+/// An admin delete of each user of `ids` (`ferrobase auth delete-user`); each row stays in the state "deleted". The delete
+/// runs the offboard of the packages, so a server of `app` runs for it (plan offboard, F7); it stops before the return.
+fn admin_delete(app: &Path, dir: &Path, db: &Path, ids: &[&str]) {
+    let server = common::start_app(app, dir);
+    for id in ids {
+        let deleted = common::auth_json(dir, &["delete-user", "--user", id], "");
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(row(db, "users", id).unwrap()["deleted"], 1, "the admin delete keeps the row");
+    }
+    drop(server);
 }
 
 /// Core spec 6a: a seed rerun after an admin delete makes the user again. `ctx.users.create` finds its id held by a deleted
@@ -468,9 +617,7 @@ fn a_seed_rerun_makes_a_user_that_an_admin_deleted_again() {
     let zoe = seed_user_id("zoe@example.test");
     std::fs::write(app.path().join(DEMO_SEED), zoe_and_yan_seed()).unwrap();
     report_of(&in_place(app.path(), dir.path(), "test"));
-    for id in [zoe.as_str(), GIVEN_ID] {
-        admin_delete(dir.path(), &db, id);
-    }
+    admin_delete(app.path(), dir.path(), &db, &[zoe.as_str(), GIVEN_ID]);
     let report = report_of(&in_place(app.path(), dir.path(), "test"));
     assert_eq!(report["state"], "done", "{report}");
     for (id, email) in [(zoe.as_str(), "zoe@example.test"), (GIVEN_ID, "yan@example.test")] {
@@ -489,7 +636,7 @@ fn a_deleted_user_of_two_packages_comes_back() {
     let (app, dir) = seeded();
     let db = db_of(dir.path());
     let ann = seed_user_id("ann@example.test");
-    admin_delete(dir.path(), &db, &ann);
+    admin_delete(app.path(), dir.path(), &db, &[&ann]);
     let report = report_of(&in_place(app.path(), dir.path(), "test"));
     assert_eq!(report["state"], "done", "{report}");
     let user = row(&db, "users", &ann).unwrap();
@@ -527,9 +674,7 @@ fn a_seed_does_not_make_again_a_deleted_user_of_another_pair() {
     std::fs::write(app.path().join(EXTRA_SEED), xa_seed).unwrap();
     report_of(&in_place(app.path(), dir.path(), "demo"));
     report_of(&in_place(app.path(), dir.path(), "test"));
-    for id in [&zoe, &xa] {
-        admin_delete(dir.path(), &db, id);
-    }
+    admin_delete(app.path(), dir.path(), &db, &[&zoe, &xa]);
     let creating = "import { defineSeed } from '@ferrobase/client/seed'\n\
         export default defineSeed(async (ctx) => {\n\
             const out: string[] = []\n\
@@ -558,7 +703,7 @@ fn a_seed_does_not_purge_a_deleted_user_that_no_seed_made() {
         let conn = ferrobase_data::connection::open(&db).unwrap();
         assert_eq!(conn.execute("DELETE FROM _seeded WHERE collection = 'users' AND id = ?1", [&zoe]).unwrap(), 1);
     }
-    admin_delete(dir.path(), &db, &zoe);
+    admin_delete(app.path(), dir.path(), &db, &[&zoe]);
     let seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
         export default defineSeed(async (ctx) => {\n\
             const out: string[] = []\n\
@@ -581,7 +726,7 @@ fn a_seed_delete_leaves_a_deleted_user_of_a_given_id_to_the_clean_up() {
     let db = db_of(dir.path());
     std::fs::write(app.path().join(DEMO_SEED), zoe_and_yan_seed()).unwrap();
     report_of(&in_place(app.path(), dir.path(), "test"));
-    admin_delete(dir.path(), &db, GIVEN_ID);
+    admin_delete(app.path(), dir.path(), &db, &[GIVEN_ID]);
     let seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
         export default defineSeed(async (ctx) => {\n\
             await ctx.put('demo/notes', { id: ctx.id('r'), title: 'yan:' + (await ctx.users.delete('yan@example.test')) })\n\
@@ -769,9 +914,7 @@ fn the_clean_up_purges_a_user_that_an_admin_deleted() {
     let (app, dir) = seeded();
     let db = db_of(dir.path());
     let ann = seed_user_id("ann@example.test");
-    let deleted = common::auth_json(dir.path(), &["delete-user", "--user", &ann], "");
-    assert_eq!(deleted["ok"], true, "{deleted}");
-    assert_eq!(row(&db, "users", &ann).unwrap()["deleted"], 1, "the admin delete keeps the row");
+    admin_delete(app.path(), dir.path(), &db, &[&ann]);
     let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
     let without_ann = seed
         .replace("    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', name: 'Ann', password: 'seed-password' })\n", "")
@@ -786,6 +929,56 @@ fn the_clean_up_purges_a_user_that_an_admin_deleted() {
     let report = report_of(&in_place(app.path(), dir.path(), "test"));
     assert_eq!((report["kept"].as_u64(), report["state"].as_str()), (Some(0), Some("done")), "{report}");
     assert!(row(&db, "users", &ann).is_none(), "the row is purged: {:?}", table(&db, "users"));
+}
+
+/// The offboard hook of the seed test: it refuses the delete of `rex`, and logs each other delete with the leaver's address
+/// and the target. The leaver's address comes from the users row, so a log entry shows that the hook ran before the purge.
+const CREW_SEED_HOOK: &str = "import { hooks, reject } from 'ferrobase:server'\n\
+    hooks.offboard(async (ctx) => {\n\
+        if (ctx.user.email === 'rex@example.test') throw reject('keep_rex', 'rex stays')\n\
+        await ctx.db.create('crew/log', { entry: `${ctx.user.email}>${ctx.to === null ? 'kept' : ctx.to.id}` })\n\
+    })\n";
+
+/// Plan offboard, D4: a seed user delete runs the offboard of the packages in Keep mode. `ctx.users.delete` and the
+/// clean-up each run the hook with `ctx.to` null before the purge, and a refusal of the hook fails the seed step: the user
+/// stays live.
+#[test]
+fn a_seed_user_delete_runs_the_offboard_in_keep_mode() {
+    let app = fixture_app();
+    let crew = app.path().join("packages/crew");
+    common::copy_dir(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/offboard/packages/crew")), &crew);
+    std::fs::write(crew.join("server/index.ts"), CREW_SEED_HOOK).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let db = db_of(dir.path());
+    person(dir.path(), "bob@example.test", "member", false);
+    let rex = person(dir.path(), "rex@example.test", "member", false);
+    // demo deletes bob, and no package seeds ann any more: the clean-up deletes her.
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.delete('bob@example.test')\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    std::fs::write(
+        app.path().join(EXTRA_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let mut log = column(&table(&db, "crew_log"), "entry");
+    log.sort();
+    assert_eq!(log, ["ann@example.test>kept", "bob@example.test>kept"]);
+    assert_eq!(column(&table(&db, "users"), "email"), ["rex@example.test"], "bob and ann are purged");
+    let refused = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.delete('rex@example.test')\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), refused).unwrap();
+    let output = in_place(app.path(), dir.path(), "test");
+    assert!(!output.status.success(), "the refusal fails the seed step");
+    assert!(stderr_of(&output).contains("offboard_refused"), "{}", stderr_of(&output));
+    assert_eq!(row(&db, "users", &rex).unwrap()["deleted"], 0, "rex stays live");
+    assert_eq!(table(&db, "crew_log").len(), 2, "the refused delete logs nothing");
 }
 
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
@@ -846,14 +1039,14 @@ fn the_mark_of_a_user_comes_before_the_user() {
 }
 
 /// X1: the seed of the example app runs in the environment `test` (3 notes) and in `dev` (10 more). The seed of `notes`
-/// makes Ann; the seed of `drive` makes Ann with the same values, and Bob and Carl.
+/// makes Ann; the seeds of `drive` and `calendar` make Ann with the same values, and Bob; `drive` makes Carl too.
 #[test]
 fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
     // The load order: `drive` needs `notes`.
-    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
+    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
     let db = db_of(test_dir.path());
     let mut users = column(&table(&db, "users"), "id");
     users.sort();
@@ -866,7 +1059,7 @@ fn the_example_seeds() {
 
     let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
+    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

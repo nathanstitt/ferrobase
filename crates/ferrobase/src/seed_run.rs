@@ -795,6 +795,14 @@ async fn create_user_of(
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
+    if args.password.is_none() && !args.demo {
+        return Err(SeedServiceError::new("invalid_request", "password is a text of 1 to 1024 bytes"));
+    }
+    // A demo user of a role that cannot hold the marker is refused before any write (the package-sessions design, R10).
+    if args.demo {
+        let (role, superuser) = (args.role.clone(), args.superuser);
+        auth_blocking(auth, move |auth| auth.check_demo_target(&role, superuser).map_err(|error| refusal(&error))).await?;
+    }
     let held = id.clone();
     if auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
         purge_deleted_before_create(auth, database, &package, &run, &id).await?;
@@ -808,20 +816,40 @@ async fn create_user_of(
             // The mark first: a stop between the two writes then leaves a mark of a user that is not there, which does no
             // harm, and never a user that no seed owns (the next run would refuse it with `seed_user_not_seeded`).
             mark_user(database, &package, &run, &id).await?;
-            // `UserCreate` zeroes this copy of the password when it drops.
-            let create = UserCreate {
-                id: Some(id.clone()),
-                email: args.email.clone(),
-                name: args.name.clone(),
-                username: args.username.clone(),
-                role: args.role.clone(),
-                superuser: args.superuser,
-                password: Some(args.password.as_str().to_string()),
-                password_hash: None,
-                invite: None,
-            };
-            // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`, `seat_check_failed`).
-            ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed).await.map_err(|error| refusal(&error))?.user
+            match &args.password {
+                Some(password) => {
+                    // `UserCreate` zeroes this copy of the password when it drops.
+                    let create = UserCreate {
+                        id: Some(id.clone()),
+                        email: args.email.clone(),
+                        name: args.name.clone(),
+                        username: args.username.clone(),
+                        role: args.role.clone(),
+                        superuser: args.superuser,
+                        password: Some(password.as_str().to_string()),
+                        password_hash: None,
+                        invite: None,
+                    };
+                    // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`,
+                    // `seat_check_failed`).
+                    ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed)
+                        .await
+                        .map_err(|error| refusal(&error))?
+                        .user
+                }
+                // A demo user with no password (controller ruling): one write with the marker, the seeding package as
+                // the actor of the seat check.
+                None => {
+                    let demo = ops::SeedDemoUser {
+                        id: id.clone(),
+                        email: args.email.clone(),
+                        name: args.name.clone(),
+                        username: args.username.clone(),
+                        role: args.role.clone(),
+                    };
+                    ops::seed_demo_user_create(auth, &package, demo).await.map_err(|error| refusal(&error))?
+                }
+            }
         }
         Some(found) => {
             let owner_id = found.id.clone();
@@ -842,19 +870,35 @@ async fn create_user_of(
             if found.id != id {
                 return Err(SeedServiceError::new("conflict", "a seeded user with this email has another id"));
             }
+            // A seed with no `demo` clears the marker of its own package (R10) before the reset of the values, so the
+            // same run can give the user a manager role, the first role or the superuser flag. The marker of another
+            // package stays.
+            if !args.demo {
+                let (target, marker) = (found.id.clone(), package.clone());
+                auth_blocking(auth, move |auth| {
+                    auth.clear_own_demo_package(&Actor::System, &target, &marker).map_err(|error| refusal(&error))
+                })
+                .await?;
+            }
             let values = SeedUserValues {
                 email: args.email.clone(),
                 name: args.name.clone(),
                 username: args.username.clone(),
                 role: args.role.clone(),
                 superuser: args.superuser,
-                password: Zeroizing::new(args.password.as_str().to_string()),
+                password: args.password.as_ref().map(|password| Zeroizing::new(password.as_str().to_string())),
             };
             let reset = ops::seed_user_reset(auth, &found.id, values).await.map_err(|error| refusal(&error))?;
             tracing::debug!(event = "seed_user_reset", package = %package.as_str(), password_set = reset.password_set, "seed_user_reset");
             reset.user
         }
     };
+    // The demo marker of the seed's own package (R10): a user that has it already writes nothing more.
+    if args.demo {
+        let (target, marker) = (view.id.clone(), package.clone());
+        auth_blocking(auth, move |auth| auth.set_demo_package(&Actor::System, &target, Some(&marker)).map_err(|error| refusal(&error)))
+            .await?;
+    }
     // Again: the mark of a user that existed gets the number of this run.
     mark_user(database, &package, &run, &view.id).await?;
     Ok(seed_user(view))
@@ -1010,8 +1054,8 @@ async fn purge_deleted_seed_user(
     Ok(true)
 }
 
-/// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
-const POWER_ROLES: [&str; 2] = ["owner", "admin"];
+// A seed never deletes the account of a person with power over the app (`POWER_ROLES`) that no seed owns.
+use ferrobase_auth::package_sessions::POWER_ROLES;
 
 async fn delete_user_of(
     auth: &Arc<Auth>,
@@ -1195,10 +1239,11 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // (`tree_of_the_lock`): this test command takes no lock of the directory, and a repair deletes files that a server
     // or another command on the same directory can use. Its directory is a new one, or one that its test owns.
     let operator = crate::operation::record::operator_rows(&dir)?;
-    let loaded = App::load_in(&app, &dir, &auth_settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_settings);
+    let loaded = App::load_in(&app, &dir, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
     let limit = crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?;
     let system_now = system_now_ms.unwrap_or_else(|| {

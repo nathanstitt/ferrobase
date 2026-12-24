@@ -1,13 +1,13 @@
 //! The registry `ferrobase.audit` of the core (design `docs/specs/2026-12-22-audit-core-design.md`, section 3.2): a JS
 //! package registers a collection of its own for the audit log with
-//! `registries.provide('ferrobase.audit', { collection, fields, parent })`. The value check here sees the shape only;
+//! `registries.provide('ferrobase.audit', { collection, fields, redact, parent, readers })`. The value check here sees the shape only;
 //! the checks against the schema run after the registrations of a load (`Registrations::check_with`), so a refused entry
 //! refuses the bundle before a swap. The follower ([`follow`]) gives the entries of each new generation to the writer
 //! (`Database::install_audit`).
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ferrobase_data::{AuditRegistration, Database, DbError, PackageName};
+use ferrobase_data::{AuditReaders, AuditRegistration, Database, DbError, PackageName};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -30,15 +30,30 @@ pub const AUDIT_DECL: RegistryDecl = RegistryDecl {
 };
 
 /// The members of a value.
-const MEMBERS: [&str; 3] = ["collection", "fields", "parent"];
+const MEMBERS: [&str; 5] = ["collection", "fields", "redact", "parent", "readers"];
 
-/// The shape of a value: `{ collection: string, fields: string[], parent?: string }`, with no other member.
+/// The shape of a value: `{ collection: string, fields: string[], redact?: string[], parent?: string, readers?: 'rule' |
+/// 'managers' }`, with no other member. `redact` is empty and `readers` is `rule` when it is not given.
 fn check_value(value: &Value) -> Result<(), ValueFault> {
     let Value::Object(members) = value else {
-        return Err(ValueFault::new("$", "is not an object with collection, fields and parent"));
+        return Err(ValueFault::new("$", "is not an object with collection, fields, redact, parent and readers"));
     };
     if let Some(other) = members.keys().find(|key| !MEMBERS.contains(&key.as_str())) {
-        return Err(ValueFault::new(format!("$.{other}"), "is not a member: an entry has collection, fields and parent"));
+        return Err(ValueFault::new(format!("$.{other}"), "is not a member: an entry has collection, fields, redact, parent and readers"));
+    }
+    match members.get("redact") {
+        None => {}
+        Some(Value::Array(redact)) => {
+            if let Some(index) = redact.iter().position(|field| !field.is_string()) {
+                return Err(ValueFault::new(format!("$.redact[{index}]"), "is not a text"));
+            }
+        }
+        Some(_) => return Err(ValueFault::new("$.redact", "is not a list")),
+    }
+    match members.get("readers") {
+        None => {}
+        Some(Value::String(text)) if AuditReaders::parse(text).is_some() => {}
+        Some(_) => return Err(ValueFault::new("$.readers", "is not 'rule' or 'managers'")),
     }
     match members.get("collection") {
         None => return Err(ValueFault::new("$.collection", "is missing")),
@@ -63,11 +78,19 @@ fn check_value(value: &Value) -> Result<(), ValueFault> {
 pub(crate) fn registration_of(package: &PackageName, value: &Value) -> Option<AuditRegistration> {
     let text = |value: &Value| value.as_str().map(str::to_string);
     let fields = value.get("fields")?.as_array()?.iter().map(text).collect::<Option<Vec<_>>>()?;
+    let redact = match value.get("redact") {
+        None => Vec::new(),
+        Some(redact) => redact.as_array()?.iter().map(text).collect::<Option<Vec<_>>>()?,
+    };
     let parent = match value.get("parent") {
         None => None,
         Some(parent) => Some(text(parent)?),
     };
-    Some(AuditRegistration { package: package.clone(), collection: text(value.get("collection")?)?, fields, parent })
+    let readers = match value.get("readers") {
+        None => AuditReaders::Rule,
+        Some(readers) => AuditReaders::parse(readers.as_str()?)?,
+    };
+    Some(AuditRegistration { package: package.clone(), collection: text(value.get("collection")?)?, fields, redact, parent, readers })
 }
 
 /// The entries of the registry in the current generation of `pool`: none when its catalogue does not declare it.

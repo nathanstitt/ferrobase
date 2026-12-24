@@ -14,14 +14,14 @@ const testBinary = join(targetDir, 'release/ferrobase-test')
 // vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
 // warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
 // gets one such warning for each server start.
-// The example's own seeds (of `notes` and of `drive`) are left out too: with one, each test server would make or restore a
+// The example's own seeds (of `notes`, `drive` and `calendar`) are left out too: with one, each test server would make or restore a
 // seed snapshot, and the copy would have the seeded users, notes and items, which the client suites do not expect.
 /**
  * The limit of the check load of the server code in the build of the test setup (`--runtime-load-limit-ms`): one minute,
  * a test value. The production default (5 s) does not change.
  */
 const BUILD_LOAD_LIMIT_MS = 60_000
-const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts', 'packages/notes/seed.ts', 'packages/drive/seed.ts'])
+const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts', 'packages/notes/seed.ts', 'packages/drive/seed.ts', 'packages/calendar/seed.ts'])
 
 /** The copy of the example app and its built web app, below a directory of its own that `remove` removes. */
 export interface ExampleCopy {

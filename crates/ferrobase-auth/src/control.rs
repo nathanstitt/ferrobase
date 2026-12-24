@@ -320,6 +320,7 @@ pub const OPS: &[&str] = &[
     "user.set_password",
     "user.set_role",
     "user.set_superuser",
+    "user.set_demo",
     "user.disable",
     "user.enable",
     "user.delete",
@@ -413,7 +414,11 @@ pub fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
 
 /// The answer of an error.
 fn failure(error: &AuthError) -> Value {
-    json!({"ok": false, "error": {"code": error.code, "message": error.message}})
+    let mut body = json!({"code": error.code, "message": error.message});
+    if let Some(detail) = &error.detail {
+        body["detail"] = (**detail).clone();
+    }
+    json!({"ok": false, "error": body})
 }
 
 fn invalid(message: impl Into<String>) -> AuthError {
@@ -433,6 +438,20 @@ fn args<T: serde::de::DeserializeOwned>(op: &str, args: Value) -> AuthResult<T> 
 #[serde(deny_unknown_fields)]
 struct UserArgs {
     user: String,
+}
+
+/// The arguments of `user.delete` (plan offboard, D4 and rulings C1, C5): the new owner and the user are each an id or
+/// an email.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserDeleteArgs {
+    user: String,
+    #[serde(default)]
+    transfer_to: Option<String>,
+    #[serde(default)]
+    options: Option<Value>,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +488,14 @@ struct PasswordArgs {
 struct RoleArgs {
     user: String,
     role: String,
+}
+
+/// The args of `user.set_demo`: `package` is the package name of the demo marker; `null` clears it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoArgs {
+    user: String,
+    package: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -604,6 +631,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let view = auth.blocking(move |auth| ops::user_set_superuser(auth, &actor, &user, on)).await?;
             Ok(json!({"user": view}))
         }
+        "user.set_demo" => {
+            let DemoArgs { user, package } = args(&op, given)?;
+            let view = auth.blocking(move |auth| ops::user_set_demo(auth, &actor, &user, package.as_deref())).await?;
+            Ok(json!({"user": view}))
+        }
         "user.disable" | "user.enable" => {
             let UserArgs { user } = args(&op, given)?;
             let disabled = op == "user.disable";
@@ -611,9 +643,10 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             Ok(json!({"user": view, "sessionsEnded": ended}))
         }
         "user.delete" => {
-            let UserArgs { user } = args(&op, given)?;
-            auth.blocking(move |auth| ops::user_delete(auth, &actor, &user)).await?;
-            Ok(json!({}))
+            let UserDeleteArgs { user, transfer_to, options, dry_run } = args(&op, given)?;
+            let request = ops::DeleteRequest { transfer_to, options: ops::DeleteRequest::options_of(options)?, dry_run };
+            let answer = auth.blocking(move |auth| ops::user_delete_to(auth, &actor, &user, &request)).await?;
+            Ok(serde_json::to_value(answer).map_err(|error| AuthError::storage(error.to_string()))?)
         }
         "user.end_sessions" => {
             let UserArgs { user } = args(&op, given)?;
