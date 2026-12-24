@@ -24,11 +24,10 @@ use ferrobase_router::{
     front::{Drained, Front},
     helper::{self, GiveFault, HelperConfig, checks::HelloFields, wire::Request},
     hostnames::HostTable,
-    mail::MailFront,
-    mail_domains::DomainTable,
-    tls::RouterTls,
     idle::{Idle, IdleEvent},
     lifecycle::{GetError, LifeEvent, Lifecycle, OrgRequest, RETRY_AFTER, RouteState},
+    mail::MailFront,
+    mail_domains::DomainTable,
     org_files::OrgFiles,
     place::Placement,
     privileged::{Direct, Expect, HelperClient, Privileged, sha256_file},
@@ -38,6 +37,7 @@ use ferrobase_router::{
     store::{NewOrg, OrgStatus, Store},
     supervise::{STOP_GRACE, ShardHandle, Shards},
     test_support::FakeShard,
+    tls::RouterTls,
     uids::{GiveTarget, Owner},
 };
 use ferrobase_sync::{
@@ -544,8 +544,16 @@ async fn k5b_the_stop_drains_the_mail_front_before_the_shards_stop() {
     let tls = RouterTls::start(&world.settings, &world.store, Arc::new(TestClock::at(NOW_MS)), &Roots::System).await.unwrap();
     let tls = tls.expect("TLS is on");
     let lifecycle = world.lifecycle.clone();
-    let mail = MailFront::new(Arc::clone(&world.settings), lifecycle, Arc::clone(&world.timer), &tls, HostTable::default(), DomainTable::default())
-        .unwrap();
+    let mail = MailFront::new(
+        Arc::clone(&world.settings),
+        lifecycle,
+        Arc::clone(&world.timer),
+        &tls,
+        HostTable::default(),
+        DomainTable::default(),
+        None,
+    )
+    .unwrap();
     let port = world.settings.mail.ports[0].clone();
     let (mut client, server) = tokio::io::duplex(4096);
     let connection = mail.admit(server, "127.0.0.1:1".parse().unwrap(), &port).expect("a place");

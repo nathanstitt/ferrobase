@@ -107,6 +107,8 @@ const DIRECT: &[Entry] = &[
     router_dir("control", 0o700, true),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    // The spool of the MX front (9-3 ruling 22, checklist 28).
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o700, true),
     router_dir("builds", 0o700, true),
     router_dir("run", 0o700, true),
@@ -123,6 +125,7 @@ const HELPER: &[Entry] = &[
     router_dir("control", 0o700, false),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o711, false),
     router_dir("run", 0o711, false),
     router_dir("shards", 0o711, false),

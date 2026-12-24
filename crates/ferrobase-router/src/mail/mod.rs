@@ -1,7 +1,8 @@
 //! The mail front of the router (plan 9-3, Task 7; rulings 17 to 21; checklist 8, 9, 16, 17, 30, 35).
 //!
-//! One accept loop serves each port of `[[router.mail.ports]]` of kind `implicit` or `submission` ([`MailFront::serve`];
-//! the kind `mx` is Task 8). For each connection, in order:
+//! One accept loop serves each port of `[[router.mail.ports]]` ([`MailFront::serve`]). A port of kind `mx` is the
+//! store-and-forward of `mx.rs` (Task 8): the org of each recipient comes from its domain. For each connection of kind
+//! `implicit` or `submission`, in order:
 //!
 //! 1. The caps of ruling 21 ([`MailFront::admit`]): `router.mail.maxConnections` for the whole connection, and
 //!    `router.mail.maxPerAddress` for each address (an IPv6 address counts for its /64) until the org is known. Over a
@@ -39,13 +40,20 @@ use crate::{
     tls::RouterTls,
 };
 
+mod mx;
 pub mod refuse;
+mod relay;
 pub mod route;
 mod splice;
+pub mod spool;
 mod submission;
 
 pub use refuse::refuse_line;
 pub use route::{Route, Routed};
+pub use spool::Spool;
+
+/// One MiB.
+const MIB: u64 = 1024 * 1024;
 
 /// The longest TLS handshake of a mail connection (ruling 21).
 pub const MAIL_HANDSHAKE: Duration = Duration::from_secs(30);
@@ -99,6 +107,12 @@ struct Inner {
     cut: watch::Sender<bool>,
     /// The connections from their admit to their end.
     in_flight: Arc<watch::Sender<usize>>,
+    /// The spool of the MX ports (Task 8); `None`: an MX connection is closed at once.
+    spool: Option<Spool>,
+    /// The table of the verified mail domains, for the recipients of the MX ports.
+    domains: DomainTable,
+    /// `router.mail.maxMessageMb` in bytes.
+    max_message: u64,
 }
 
 /// One connection in [`Inner::in_flight`]: its drop counts it down.
@@ -132,7 +146,7 @@ impl std::fmt::Debug for MailFront {
 impl MailFront {
     /// The mail front of the orgs of `lifecycle`, with the settings `settings` (the caps, the base domain and
     /// `mxHostname`), the limits on `timer`, the TLS of `tls`, and the tables of the verified custom host names
-    /// (`hosts`) and of the verified mail domains (`domains`).
+    /// (`hosts`) and of the verified mail domains (`domains`). The MX ports keep their messages in `spool` (Task 8).
     ///
     /// # Errors
     /// The provider of the TLS refuses the protocol versions.
@@ -143,6 +157,7 @@ impl MailFront {
         tls: &RouterTls,
         hosts: HostTable,
         domains: DomainTable,
+        spool: Option<Spool>,
     ) -> Result<MailFront, ferrobase_tls::TlsError> {
         let greeting = settings.mail.mx_hostname.clone().unwrap_or_else(|| settings.base_domain.clone());
         let acceptor = TlsAcceptor::from(tls.mail_server_config(&greeting)?);
@@ -153,8 +168,11 @@ impl MailFront {
             lifecycle,
             timer,
             acceptor,
-            route: Route::new(&settings, hosts, domains),
+            route: Route::new(&settings, hosts, domains.clone()),
             greeting,
+            spool,
+            domains,
+            max_message: settings.mail.max_message_mb.saturating_mul(MIB),
             total,
             early,
             stop: watch::channel(false).0,
@@ -165,13 +183,13 @@ impl MailFront {
     }
 
     /// Takes the connection `io` of `peer` on the port `port`, or closes it at once with no byte (`None`): over a cap of
-    /// ruling 21, after [`MailFront::stop`], or on a port of kind `mx` (Task 8). The places of the caps are taken here,
-    /// before the first read.
+    /// ruling 21, after [`MailFront::stop`], or on a port of kind `mx` when the front has no spool. The places of the caps
+    /// are taken here, before the first read.
     pub fn admit<I>(&self, io: I, peer: SocketAddr, port: &MailPort) -> Option<Connection>
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if port.kind == PortKind::Mx || *self.inner.stop.borrow() {
+        if (port.kind == PortKind::Mx && self.inner.spool.is_none()) || *self.inner.stop.borrow() {
             return None;
         }
         let total = self.inner.total.admit(peer)?;
@@ -245,7 +263,10 @@ impl Inner {
                 Some(io) => io,
                 None => return,
             },
-            PortKind::Implicit | PortKind::Mx => io,
+            // The org of an MX connection comes from each recipient, never from the connection: the place of the
+            // address stays for the whole connection.
+            PortKind::Mx => return mx::session(Arc::clone(&self), io, peer, port, early, &mut cut).await,
+            PortKind::Implicit => io,
         };
         let accept = self.acceptor.accept(io);
         let Some(Ok(tls)) = bounded(&*self.timer, MAIL_HANDSHAKE, &mut cut, accept).await else { return };
@@ -294,12 +315,7 @@ impl Inner {
 
 /// `work`, at most `limit` on `timer`; `None` when the limit passed first or the stop cut the connection. The wait
 /// starts before the first poll of `work`.
-async fn bounded<T>(
-    timer: &dyn Timer,
-    limit: Duration,
-    cut: &mut watch::Receiver<bool>,
-    work: impl Future<Output = T>,
-) -> Option<T> {
+async fn bounded<T>(timer: &dyn Timer, limit: Duration, cut: &mut watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
     let wait = timer.sleep(limit);
     tokio::select! {
         biased;

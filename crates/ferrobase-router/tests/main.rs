@@ -12,6 +12,7 @@ mod hostnames;
 mod idle;
 mod mail_domains;
 mod mail_front;
+mod mail_mx;
 mod open;
 mod org_events;
 mod org_files;

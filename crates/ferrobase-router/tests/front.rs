@@ -31,7 +31,7 @@ use ferrobase_router::{
     settings::{PrivMode, RouterSettings},
     store::{NewOrg, OrgStatus, Store},
     supervise::{ShardHandle, Shards},
-    test_support::{FakeShard, HttpScript},
+    test_support::{FakeShard, HttpScript, SmtpScript},
 };
 use ferrobase_sync::{
     test_support::{HANG_GUARD, TestClock},
@@ -77,6 +77,8 @@ pub(crate) struct World {
     pub(crate) store: Store,
     pub(crate) lifecycle: Lifecycle,
     pub(crate) open_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    /// The script of the small SMTP server of each fake shard that starts after a change (plan 9-3, Task 8).
+    pub(crate) smtp: Arc<Mutex<SmtpScript>>,
     attached: Arc<Mutex<Vec<Arc<Attached>>>>,
     count: watch::Receiver<usize>,
 }
@@ -130,19 +132,22 @@ impl World {
         let lifecycle =
             Lifecycle::new(Arc::clone(&settings), store.clone(), placement, builds, privileged, shards.clone(), Arc::clone(&timer));
         let open_gate: Arc<Mutex<Option<Arc<Semaphore>>>> = Arc::new(Mutex::new(None));
+        let smtp: Arc<Mutex<SmtpScript>> = Arc::new(Mutex::new(SmtpScript::default()));
         let attached = Arc::new(Mutex::new(Vec::new()));
         let (counter, count) = watch::channel(0usize);
         {
             let (open_gate, attached, timer) = (Arc::clone(&open_gate), Arc::clone(&attached), Arc::clone(&timer));
+            let smtp = Arc::clone(&smtp);
             shards.on_ready(Arc::new(move |handle: &ShardHandle| {
                 let fake = FakeShard::bind(&handle.config, &handle.http, &handle.listen, Arc::clone(&timer)).unwrap();
                 fake.state().open_gate = open_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                fake.state().smtp = smtp.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
                 attached.push(Arc::new(Attached { handle: handle.clone(), fake }));
                 counter.send_replace(attached.len());
             }));
         }
-        World { _parent: parent, root, bin, app, clock, timer, settings, store, lifecycle, open_gate, attached, count }
+        World { _parent: parent, root, bin, app, clock, timer, settings, store, lifecycle, open_gate, smtp, attached, count }
     }
 
     /// Makes the org `slug` of the plan `shared`, `active`, with a valid build.
@@ -169,7 +174,7 @@ impl World {
     }
 
     /// The count of shards that started.
-    fn started(&self) -> usize {
+    pub(crate) fn started(&self) -> usize {
         self.attached.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 

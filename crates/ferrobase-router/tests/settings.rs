@@ -289,7 +289,7 @@ fn the_root_has_its_modes_and_owner() {
     let direct = Uids { root: 0, router: me };
 
     // `Direct` mode: the check makes each missing directory of ruling 3, 0700 of the router's uid; files are 0600.
-    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "orgs", "builds", "run", "shards"];
+    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "control/spool", "orgs", "builds", "run", "shards"];
     let expected_files = ["router.toml", "operator.env"];
     let paths: BTreeSet<&str> = layout(PrivMode::Direct).iter().map(|entry| entry.path).collect();
     assert_eq!(paths, expected_dirs.iter().chain(&expected_files).copied().collect());
@@ -397,6 +397,7 @@ fn the_root_has_its_modes_and_owner() {
         ("control", Holder::Router, 0o700, false),
         ("control/orgs", Holder::Router, 0o700, true),
         ("control/deploy", Holder::Router, 0o700, true),
+        ("control/spool", Holder::Router, 0o700, true),
         ("orgs", Holder::Router, 0o711, false),
         ("run", Holder::Router, 0o711, false),
         ("shards", Holder::Router, 0o711, false),

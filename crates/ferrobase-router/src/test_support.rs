@@ -80,6 +80,25 @@ pub struct FakeState {
     pub download_gate: Option<Arc<Semaphore>>,
     /// The listener socket: each connection, in the order of its accept (plan 9-3, Task 7).
     pub listen_conns: Vec<ListenConn>,
+    /// The answers of the small SMTP server of a listener whose name ends with `.smtp` (plan 9-3, Task 8).
+    pub smtp: SmtpScript,
+}
+
+/// The answers of the small SMTP server of the listener socket of a [`FakeShard`] (plan 9-3, Task 8). A connection
+/// whose preamble names a listener that ends with `.smtp` gets this server in place of the greeting and the echo. It
+/// greets `220`, answers `EHLO` and `MAIL` with `250`, each `RCPT` with the line of `rcpts` for its address (else
+/// `250`), `DATA` with `354`, the end of the data with the line of `finals` for the org of the preamble (else `250`),
+/// and `QUIT` with `221` and the close. Each byte after the preamble is recorded in [`ListenConn::bytes`].
+#[derive(Debug, Clone, Default)]
+pub struct SmtpScript {
+    /// The answer after the end of the data, by org (the line with no CRLF).
+    pub finals: BTreeMap<String, String>,
+    /// The answer of `RCPT`, by the address in its brackets (the line with no CRLF).
+    pub rcpts: BTreeMap<String, String>,
+    /// When set, the server waits for one permit of this gate after the end of the data, before its answer.
+    pub hold: Option<Arc<Semaphore>>,
+    /// The orgs whose server writes no byte (it reads until the end).
+    pub mute: std::collections::BTreeSet<String>,
 }
 
 /// One connection of the listener socket of a [`FakeShard`] (plan 9-3, Task 7).
@@ -377,6 +396,13 @@ impl FakeShard {
         self.listen_until(|conns| conns.len() >= n).await;
     }
 
+    /// Ends when the bytes of at least `n` connections of the listener socket hold the end of the data of SMTP
+    /// (`CRLF . CRLF`).
+    pub async fn listen_data_came(&self, n: usize) {
+        self.listen_until(|conns| conns.iter().filter(|conn| conn.bytes.windows(5).any(|window| window == b"\r\n.\r\n")).count() >= n)
+            .await;
+    }
+
     /// Ends when at least `n` connections of the listener socket ended.
     pub async fn listen_ended_came(&self, n: usize) {
         self.listen_until(|conns| conns.iter().filter(|conn| conn.ended).count() >= n).await;
@@ -410,9 +436,17 @@ async fn listen_connection(mut stream: tokio::net::UnixStream, shared: Arc<Share
     };
     shared.listened.send_modify(|count| *count = count.wrapping_add(1));
     // The server name with the rule of the real shard: a name that it refuses closes with no byte here too.
-    let text = String::from_utf8_lossy(&line);
-    let name = text.trim_end_matches("\r\n").rsplit(' ').next().unwrap_or("");
+    let text = String::from_utf8_lossy(&line).into_owned();
+    let words: Vec<&str> = text.trim_end_matches("\r\n").split(' ').collect();
+    let name = words.last().copied().unwrap_or("");
     let named_well = name == "-" || ferrobase_shard_protocol::is_dns_name(name);
+    if named_well && words.get(2).is_some_and(|listener| listener.ends_with(".smtp")) {
+        let org = words.get(1).copied().unwrap_or("").to_owned();
+        smtp_connection(stream, &shared, index, &org).await;
+        lock(&shared).listen_conns[index].ended = true;
+        shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+        return;
+    }
     let mut buffer = vec![0_u8; 16 * 1024];
     if named_well && stream.write_all(LISTEN_GREETING).await.is_ok() {
         loop {
@@ -431,6 +465,97 @@ async fn listen_connection(mut stream: tokio::net::UnixStream, shared: Arc<Share
     drop(stream);
     lock(&shared).listen_conns[index].ended = true;
     shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+}
+
+/// The reads of the small SMTP server of a [`FakeShard`]: each byte that it reads is recorded in the connection `index`.
+struct SmtpReads<'a> {
+    stream: tokio::net::UnixStream,
+    shared: &'a Shared,
+    index: usize,
+    buffer: Vec<u8>,
+}
+
+impl SmtpReads<'_> {
+    /// The next byte; `None` at the end of the connection.
+    async fn byte(&mut self) -> Option<u8> {
+        use tokio::io::AsyncReadExt as _;
+        if self.buffer.is_empty() {
+            let mut chunk = vec![0_u8; 64 * 1024];
+            let count = match self.stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return None,
+                Ok(count) => count,
+            };
+            chunk.truncate(count);
+            lock(self.shared).listen_conns[self.index].bytes.extend_from_slice(&chunk);
+            self.shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+            chunk.reverse();
+            self.buffer = chunk;
+        }
+        self.buffer.pop()
+    }
+
+    /// The next line, with its CRLF; `None` at the end of the connection.
+    async fn line(&mut self) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            line.push(self.byte().await?);
+        }
+        Some(line)
+    }
+
+    /// Writes `line` and its CRLF; false when the write failed.
+    async fn say(&mut self, line: &str) -> bool {
+        use tokio::io::AsyncWriteExt as _;
+        self.stream.write_all(format!("{line}\r\n").as_bytes()).await.is_ok()
+    }
+}
+
+/// The small SMTP server of [`SmtpScript`] for the org `org` on the connection `index`.
+async fn smtp_connection(stream: tokio::net::UnixStream, shared: &Shared, index: usize, org: &str) {
+    let script = lock(shared).smtp.clone();
+    let mut reads = SmtpReads { stream, shared, index, buffer: Vec::new() };
+    if script.mute.contains(org) {
+        while reads.byte().await.is_some() {}
+        return;
+    }
+    if !reads.say("220 fake.shard ESMTP").await {
+        return;
+    }
+    while let Some(line) = reads.line().await {
+        let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+        let verb = text.split([' ', ':']).next().unwrap_or("").to_ascii_uppercase();
+        let answer = match verb.as_str() {
+            "EHLO" => "250-fake.shard\r\n250 8BITMIME".to_owned(),
+            "MAIL" => "250 2.1.0 OK".to_owned(),
+            "RCPT" => {
+                let address = text.split_once('<').and_then(|(_, rest)| rest.split_once('>')).map_or("", |(address, _)| address);
+                script.rcpts.get(address).cloned().unwrap_or_else(|| "250 2.1.5 OK".to_owned())
+            }
+            "DATA" => {
+                if !reads.say("354 go on").await {
+                    return;
+                }
+                let mut data: Vec<u8> = b"\r\n".to_vec();
+                while !data.ends_with(b"\r\n.\r\n") {
+                    let Some(byte) = reads.byte().await else { return };
+                    data.push(byte);
+                }
+                if let Some(hold) = &script.hold {
+                    let Ok(permit) = hold.acquire().await else { return };
+                    permit.forget();
+                }
+                script.finals.get(org).cloned().unwrap_or_else(|| "250 2.0.0 queued".to_owned())
+            }
+            "QUIT" => {
+                let _ = reads.say("221 2.0.0 bye").await;
+                return;
+            }
+            _ => "250 2.0.0 OK".to_owned(),
+        };
+        if !reads.say(&answer).await {
+            return;
+        }
+    }
 }
 
 /// `GET /org/events` of the org `org`: the long poll. It waits until the queue of the org has an event or a `dropped`

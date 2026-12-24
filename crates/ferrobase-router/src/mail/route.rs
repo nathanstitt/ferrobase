@@ -39,9 +39,7 @@ impl Route {
         }
         let slug = match route(&name, &self.base) {
             HostRoute::Org(slug) => Some(slug),
-            HostRoute::Foreign => {
-                self.hosts.slug_of(&name).or_else(|| self.domains.org_of(name.strip_prefix(MAIL_HOST_LABEL)?))
-            }
+            HostRoute::Foreign => self.hosts.slug_of(&name).or_else(|| self.domains.org_of(name.strip_prefix(MAIL_HOST_LABEL)?)),
             HostRoute::Apex | HostRoute::Www | HostRoute::Reserved => None,
         }?;
         Some(Routed { slug, server_name: name })

@@ -91,6 +91,12 @@ fn mail_lines(extra: &str) -> String {
     )
 }
 
+/// One entry of `[[router.mail.ports]]` of the kind `kind` on a port that the system picks (`tests/mail_mx.rs` uses
+/// it too).
+pub(crate) fn mail_port(kind: &str, listener: &str) -> String {
+    port(kind, listener)
+}
+
 /// The mail front of a test over `World`, on loopback ports, with its own clock.
 struct Mail {
     world: World,
@@ -136,7 +142,8 @@ impl Mail {
         acme: Option<Acme>,
     ) -> Mail {
         let clock = TestClock::at(NOW_MS);
-        let front = MailFront::new(Arc::clone(&settings), world.lifecycle.clone(), Arc::new(clock.clone()), &tls, hosts, domains).unwrap();
+        let front =
+            MailFront::new(Arc::clone(&settings), world.lifecycle.clone(), Arc::new(clock.clone()), &tls, hosts, domains, None).unwrap();
         let (mut ports, mut tasks) = (Vec::new(), Vec::new());
         for entry in settings.mail.ports.clone() {
             let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,7 +208,7 @@ fn server_name(sni: Option<&str>) -> ServerName<'static> {
 }
 
 /// A TLS handshake on `io` with the server name `sni`; `None` when it fails.
-async fn tls<I: AsyncRead + AsyncWrite + Unpin>(io: I, sni: Option<&str>) -> Option<TlsStream<I>> {
+pub(crate) async fn tls<I: AsyncRead + AsyncWrite + Unpin>(io: I, sni: Option<&str>) -> Option<TlsStream<I>> {
     guarded(TlsConnector::from(client_config()).connect(server_name(sni), io)).await.ok()
 }
 

@@ -54,25 +54,54 @@ pub const MAIL_HOST_LABEL: &str = "mail.";
 /// The rows that one run of the checks proves at once: each proof makes two lookups.
 const ROWS_AT_ONCE: usize = crate::hostnames::MAX_LOOKUPS / 2;
 
+/// The route of a recipient domain of the MX front (ruling 22 and the ruling of the coordinator on suspended orgs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MxRoute {
+    /// The domain of an `active` org: the slug.
+    Active(String),
+    /// The domain of a `suspended` org: the recipient gets a temporary `451`.
+    Suspended(String),
+}
+
+/// One domain of the [`DomainTable`]: the slug of its org, and true when the org is `suspended` (read at the reload of
+/// the table, which each change of the status of an org runs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableEntry {
+    slug: String,
+    suspended: bool,
+}
+
 /// The live map of the MX route (checklist 8): each `verified` mail domain of an org with a name to the slug of its
 /// org. A clone shares it.
 #[derive(Debug, Clone, Default)]
-pub struct DomainTable(Arc<RwLock<HashMap<String, String>>>);
+pub struct DomainTable(Arc<RwLock<HashMap<String, TableEntry>>>);
 
 impl DomainTable {
     /// The slug of the org of the verified domain `domain` (any case, a last dot), or `None`.
     #[must_use]
     pub fn org_of(&self, domain: &str) -> Option<String> {
+        self.entry(domain).map(|entry| entry.slug)
+    }
+
+    /// The route of the recipient domain `domain` of the MX front (any case, a last dot): the rule of
+    /// [`DomainTable::org_of`], and the status of the org. `None` for a pending or unknown domain and for a domain of a
+    /// hidden, archived, purging or purged org (one `550` for each).
+    #[must_use]
+    pub fn mx_route(&self, domain: &str) -> Option<MxRoute> {
+        self.entry(domain).map(|entry| if entry.suspended { MxRoute::Suspended(entry.slug) } else { MxRoute::Active(entry.slug) })
+    }
+
+    fn entry(&self, domain: &str) -> Option<TableEntry> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).get(&normal_name(domain)).cloned()
     }
 
     /// Each domain of the table, with its slug.
     #[must_use]
     pub fn entries(&self) -> BTreeMap<String, String> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, slug)| (name.clone(), slug.clone())).collect()
+        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, entry)| (name.clone(), entry.slug.clone())).collect()
     }
 
-    fn replace(&self, map: HashMap<String, String>) {
+    fn replace(&self, map: HashMap<String, TableEntry>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = map;
     }
 }
@@ -616,7 +645,7 @@ impl MailDomains {
             .filter(|row| row.state == NameState::Verified)
             .filter_map(|row| {
                 let org = orgs.get(&row.org).filter(|org| has_name(org))?;
-                Some((row.name, org.slug.clone()))
+                Some((row.name, TableEntry { slug: org.slug.clone(), suspended: org.status == OrgStatus::Suspended }))
             })
             .collect();
         self.inner.table.replace(map);

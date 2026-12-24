@@ -24,14 +24,14 @@ use crate::{
     idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
-    mail::{MAIL_DRAIN, MailFront},
+    mail::{MAIL_DRAIN, MailFront, Spool},
     mail_domains::MailDomains,
     org_events::OrgEvents,
     packages::OrgOps,
     place::{Placement, binary_key},
     privileged::{PrivError, Privileged},
     root::{Root, RootError},
-    settings::{HostSystem, PortKind, RouterSettings, SettingsError},
+    settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
     supervise::{STOP_GRACE, Shards, SuperviseError},
     tls::{RouterTls, RouterTlsError, TlsHooks, serve_http01},
@@ -119,13 +119,7 @@ pub async fn stop(front: &Front, mail: Option<&MailFront>, shards: &Shards, plac
     };
     let (drained, mail_drained) = tokio::join!(front.drain(STOP_DRAIN), mail_drain);
     let (mail_waited, mail_cut) = mail_drained.map_or((0, 0), |mail| (mail.waited, mail.cut));
-    tracing::info!(
-        waited = drained.waited,
-        cut = drained.cut,
-        mail_waited,
-        mail_cut,
-        "the requests in flight ended; the shards stop"
-    );
+    tracing::info!(waited = drained.waited, cut = drained.cut, mail_waited, mail_cut, "the requests in flight ended; the shards stop");
     let shards_end = timer.now_ms().saturating_add(ms(STOP_GRACE + KILL_AFTER));
     let shards_ended = tokio::select! {
         () = shards.stop_all(STOP_GRACE) => true,
@@ -243,14 +237,15 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
     };
-    // The mail ports of kind `implicit` and `submission` (9-3 ruling 17); a mail port needs TLS (the settings check it).
+    // The mail ports (9-3 rulings 17 and 22); a mail port needs TLS (the settings check it).
     let mut mail_listeners = Vec::new();
     for port in &settings.mail.ports {
-        if port.kind == PortKind::Mx {
-            tracing::warn!(bind = %port.bind, "a mail port of kind mx is not served by this version of the router");
-            continue;
-        }
         mail_listeners.push((port.clone(), tokio::net::TcpListener::bind(port.bind).await?));
+    }
+    // The spool of the MX ports (9-3 ruling 22): the start removes each file that a crash left (checklist 26).
+    let (spool, removed) = Spool::start(root.path(), settings.mail.spool_max_mb.saturating_mul(1024 * 1024))?;
+    if removed > 0 {
+        tracing::warn!(removed, "the start removed spool files that an earlier router left");
     }
     let tls = RouterTls::start(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
     // The custom host names (9-3 rulings 9 to 14): the table of the front, and their checks again on the timer.
@@ -267,8 +262,16 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     // of the verified host names and mail domains.
     let mail = match &tls {
         Some(tls) if !mail_listeners.is_empty() => Some(
-            MailFront::new(Arc::clone(&settings), lifecycle.clone(), Arc::clone(&timer), tls, hostnames.table(), mail_domains.table())
-                .map_err(RouterTlsError::from)?,
+            MailFront::new(
+                Arc::clone(&settings),
+                lifecycle.clone(),
+                Arc::clone(&timer),
+                tls,
+                hostnames.table(),
+                mail_domains.table(),
+                Some(spool),
+            )
+            .map_err(RouterTlsError::from)?,
         ),
         _ => None,
     };

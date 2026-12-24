@@ -80,7 +80,7 @@ pub(crate) fn self_signed(names: &[&str], serial: u64, key_pem: &str) -> String 
 }
 
 /// The DER of the leaf of `chain`.
-fn leaf_of(chain: &str) -> Vec<u8> {
+pub(crate) fn leaf_of(chain: &str) -> Vec<u8> {
     CertificateDer::pem_slice_iter(chain.as_bytes()).next().expect("a leaf").expect("a PEM").as_ref().to_vec()
 }
 
