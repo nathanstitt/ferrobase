@@ -11,7 +11,7 @@ use std::{
 
 use ferrobase_data::{
     Database,
-    yjs::{DocTarget, DocumentId, StoreError},
+    yjs::{Compacted, DocTarget, DocumentId, StoreError},
 };
 use ferrobase_yjs::{ReadLimits, UpdateScan, YDoc, clocks_of, server_client_id};
 
@@ -34,8 +34,15 @@ pub(crate) struct Load {
     pub(crate) log: (u64, u64, u64),
     /// The size of the encoded full state.
     pub(crate) state_bytes: u64,
-    /// The apply weight of the parts of the load (ruling 32): the scan of the checkpoint and of each log batch.
-    pub(crate) weight: u64,
+    /// The weight that the load took from the apply budget before it built the document, when it was given one; it goes
+    /// back with the load.
+    pub(crate) _held: Option<Weight>,
+}
+
+/// The apply weight of the stored parts of a document: the scan of the checkpoint and of each log batch (a part that
+/// does not scan does not load either, and adds nothing).
+fn weight_of_parts<'a>(parts: impl Iterator<Item = &'a [u8]>, limits: &ReadLimits) -> u64 {
+    parts.filter_map(|part| ferrobase_yjs::scan_update(part, limits).ok()).fold(0, |total, scan| total.saturating_add(weight_of(&scan)))
 }
 
 /// The refusal of a failure of the store: a stop round of the WAL ceiling is `server_busy` (try again), another failure
@@ -58,27 +65,29 @@ pub(crate) fn weight_of(scan: &UpdateScan) -> u64 {
     scan.structs.saturating_mul(400).saturating_add(scan.delete_ranges().saturating_mul(48))
 }
 
-/// Reads `document` from the store and builds it (spec 11.1), with `server_id` (the room's id; `None` for a first load,
-/// which reads the database id now, ruling 9) and the read limits `limits` (ruling 25). It runs on a blocking thread:
-/// the replay is CPU work.
+/// Reads `document` from the store and builds it (spec 11.1), with `server_id` (the room's id for a copy of its committed
+/// state; `None` for a load of the room, which reads the database id now: a first load, a rebuild and a reload, rulings 9
+/// and 46) and the read limits `limits` (ruling 25). With `budget`, the weight of the stored parts is taken from it
+/// before the document is built (ruling 32, M-7): a full budget is `ServerBusy`. It runs on a blocking thread: the replay
+/// is CPU work.
 pub(crate) fn load_document(
     database: &Database,
     document: &DocumentId,
     limits: &ReadLimits,
     server_id: Option<u64>,
+    budget: Option<&Arc<ApplyBudget>>,
 ) -> Result<Load, OpenRefusal> {
     let loaded = database.yjs_load(document).map_err(|failure| store_refusal(&failure))?;
     let server_id = match server_id {
         Some(id) => id,
         None => server_client_id(database.database_id().map_err(|_| OpenRefusal::Storage)?),
     };
-    let mut weight = 0u64;
-    for part in loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)) {
-        // A part that does not scan does not load either (the load below refuses it).
-        if let Ok(scan) = ferrobase_yjs::scan_update(part, limits) {
-            weight = weight.saturating_add(weight_of(&scan));
-        }
-    }
+    let parts = loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)).map(Vec::as_slice);
+    let weight = weight_of_parts(parts, limits);
+    let held = match budget {
+        Some(budget) => Some(budget.take(weight).ok_or(OpenRefusal::ServerBusy)?),
+        None => None,
+    };
     let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, update)| update).collect();
     let doc = YDoc::load_with_limits(server_id, limits.clone(), loaded.checkpoint.as_deref(), &log).map_err(|_| OpenRefusal::Storage)?;
     let committed = doc.state_vector().ok().and_then(|vector| clocks_of(&vector).ok()).ok_or(OpenRefusal::Storage)?;
@@ -92,7 +101,7 @@ pub(crate) fn load_document(
         committed,
         log: (loaded.log_bytes, loaded.log_rows, checkpoint_bytes),
         state_bytes,
-        weight,
+        _held: held,
     })
 }
 
@@ -108,25 +117,34 @@ pub(crate) fn compaction_due(limits: &YjsLimits, log_bytes: u64, log_rows: u64, 
 /// Writes a checkpoint of the committed state of `document` (spec 11.3): one read transaction gives the checkpoint and
 /// the log up to the last sequence S; the state is encoded (GC on) and written with S, and the rows at or below S are
 /// pruned in one transaction (checklist 4). With `only_when_log`, a document with no log row writes nothing (a park).
-/// Gives the size of the new checkpoint, or `None` when nothing was written.
+/// The copy takes the apply weight of its stored parts from `budget` before it is built (ruling 32, M-7); a full budget
+/// writes nothing now (the next compaction or the next park writes it). The store writes nothing for an `S` below its
+/// checkpoint (C-1). Both run on the Yjs writer task only, so `S` only grows. `after_read` runs between the read and the
+/// build (a test gate). Gives the size of the new checkpoint and the log counters after it, or `None` when nothing was
+/// written.
 pub(crate) fn checkpoint(
     database: &Database,
     document: &DocumentId,
     limits: &ReadLimits,
     only_when_log: bool,
-) -> Result<Option<u64>, StoreError> {
+    budget: &Arc<ApplyBudget>,
+    after_read: impl FnOnce(),
+) -> Result<Option<(u64, Compacted)>, StoreError> {
     let loaded = database.yjs_load(document)?;
     if only_when_log && loaded.log_rows == 0 {
         return Ok(None);
     }
+    after_read();
+    let parts = loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)).map(Vec::as_slice);
+    let Some(_weight) = budget.take(weight_of_parts(parts, limits)) else { return Err(StoreError::Busy) };
     let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, update)| update).collect();
     // The client id of the copy is never used: the copy makes no edit.
     let doc = YDoc::load_with_limits(0, limits.clone(), loaded.checkpoint.as_deref(), &log)
         .map_err(|_| StoreError::Storage("the committed state of the document does not load".into()))?;
     let state = doc.encode_state().map_err(|_| StoreError::Storage("the committed state of the document does not encode".into()))?;
     let bytes = len_of(&state);
-    database.yjs_compact(document, loaded.seq, state)?;
-    Ok(Some(bytes))
+    let compacted = database.yjs_compact(document, loaded.seq, state)?;
+    Ok(compacted.written.then_some((bytes, compacted)))
 }
 
 /// The apply budget of the hub (`yjs.applyBudgetBytes`, ruling 32): the estimated memory of the applies that run now.

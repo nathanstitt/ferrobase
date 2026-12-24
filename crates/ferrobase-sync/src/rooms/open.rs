@@ -4,8 +4,9 @@
 //!
 //! The join of the connection runs under the work lock of the room, which also orders the bookkeeping of each commit
 //! (Task 9 review M2, N1): the `seq` of the reply and the state that it encodes agree with the updates that the room
-//! broadcasts after it, so no update is lost or sent twice between the `state_reply` and the first broadcast. A room
-//! that broke or parks takes no join.
+//! broadcasts after it, so no update is lost between the `state_reply` and the first broadcast. The reply holds the
+//! committed state only (ruling 47): a joiner gets the edits of the batches in progress with the broadcast of their
+//! commit. A room that broke or parks takes no join.
 use std::sync::Arc;
 
 use ferrobase_data::{
@@ -26,14 +27,23 @@ fn rights(database: &Database, user: &ferrobase_data::User, target: &DocTarget) 
         WriteError::Busy => OpenRefusal::ServerBusy,
         _ => OpenRefusal::Storage,
     };
-    let record: Row = [("id".to_string(), Value::Text(target.record.as_str().to_string()))].into_iter().collect();
     let collection = &target.collection;
-    let read = database.check(user, CheckOperation::Read, collection, &record, None).map_err(refusal)?;
+    let read = database.check(user, CheckOperation::Read, collection, &record_of(target), None).map_err(refusal)?;
     if !read {
         return Ok((false, false));
     }
-    let update = database.check(user, CheckOperation::Update, collection, &record, None).map_err(refusal)?;
+    let update = may_update(database, user, target).map_err(refusal)?;
     Ok((true, update))
+}
+
+/// The row of `target` as a rule check reads it: its id.
+fn record_of(target: &DocTarget) -> Row {
+    [("id".to_string(), Value::Text(target.record.as_str().to_string()))].into_iter().collect()
+}
+
+/// The answer of the update rule of the row of `target` for `user` now.
+pub(crate) fn may_update(database: &Database, user: &ferrobase_data::User, target: &DocTarget) -> Result<bool, WriteError> {
+    database.check(user, CheckOperation::Update, &target.collection, &record_of(target), None)
 }
 
 /// An open in progress (or a call of server code): the room counts it as an opener until its drop, also when the open
@@ -133,8 +143,9 @@ impl Rooms {
         Ok(reply)
     }
 
-    /// The join of `conn` to `room` under its work lock: the `seq` of the committed state, the encode of the reply, and
-    /// the connection in the room, in one critical section that each commit's bookkeeping also takes.
+    /// The join of `conn` to `room` under its work lock: the `seq` of the committed state, the encode of the reply (of the
+    /// committed state only, ruling 47), and the connection in the room, in one critical section that each commit's
+    /// bookkeeping also takes.
     fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8]) -> Result<(u64, Vec<u8>), OpenRefusal> {
         let work = room.work();
         #[cfg(feature = "test-support")]
@@ -143,6 +154,20 @@ impl Rooms {
             return Err(OpenRefusal::Storage);
         }
         let opened = room.opened()?;
+        // Ruling 47: no connection gets content before its commit. With no batch in progress the room's document is the
+        // committed state; else the reply is built on a copy of the committed state from the store, with the room's
+        // server id and the apply weight of its parts, and the joiner gets the edits in progress with their commit's
+        // broadcast.
+        let copy = if work.count() == 0 {
+            None
+        } else {
+            let database = self.database()?;
+            Some(load_document(&database, room.document(), &self.limits().read_limits, Some(opened.server_id), Some(self.apply_budget()))?)
+        };
+        let (doc, seq) = match &copy {
+            Some(load) => (&load.doc, load.seq),
+            None => (&opened.doc, work.seq),
+        };
         #[cfg(feature = "test-support")]
         let poisoned = self.take_poisoned_encode();
         #[cfg(not(feature = "test-support"))]
@@ -150,21 +175,23 @@ impl Rooms {
         let reply = if poisoned {
             Err(ferrobase_yjs::DocError::Poisoned)
         } else {
-            opened.doc.state_vector().and_then(|state_vector| {
-                let diff = opened.doc.encode_diff(client_sv)?;
+            doc.state_vector().and_then(|state_vector| {
+                let diff = doc.encode_diff(client_sv)?;
                 Ok(state_reply_payload(read_only, &state_vector, &diff))
             })
         };
         let payload = match reply {
             Ok(payload) => payload,
             Err(ferrobase_yjs::DocError::InvalidUpdate) => return Err(OpenRefusal::InvalidStateVector),
+            // The copy failed, not the room's document.
+            Err(_) if copy.is_some() => return Err(OpenRefusal::Storage),
             Err(_) => {
                 // A poisoned document is never used again (ruling 27): the next open makes a new room and loads again.
                 self.break_room(room);
                 return Err(OpenRefusal::Storage);
             }
         };
-        let seq = work.seq;
+        drop(copy);
         room.lock().conns.insert(conn.id, Member { conn, read_only, warned: false, first_diff: true });
         drop(work);
         Ok((seq, payload))
@@ -193,7 +220,7 @@ impl Rooms {
                     if let Some(rooms) = counter.upgrade() {
                         rooms.count_load();
                     }
-                    let load = load_document(&database, &document, &limits, None)?;
+                    let load = load_document(&database, &document, &limits, None, None)?;
                     held.work().take_load(&load);
                     Ok(Opened { doc: load.doc, server_id: load.server_id, target: load.target })
                 })

@@ -69,6 +69,13 @@ pub(crate) struct ConnYjs {
     pub(crate) opens: FuturesUnordered<BoxFuture<'static, OpenDone>>,
     /// The frames of each document whose open runs, in the order of arrival (at most `RATE_BURST`).
     waiting: HashMap<[u8; 16], VecDeque<YjsFrame>>,
+    /// The updates that run (I-4): pending work of the connection, polled by its task loop, so that pings, commits and
+    /// the frames of other documents go on while an update waits for the work lock of its room. One runs at a time for
+    /// each document.
+    pub(crate) updates: FuturesUnordered<BoxFuture<'static, UpdateDone>>,
+    /// The frames of each document whose update runs, in the order of arrival (at most `RATE_BURST`): the updates of a
+    /// document keep their order.
+    behind: HashMap<[u8; 16], VecDeque<YjsFrame>>,
     /// The `update` frames of the room of each document that came before its `state_reply` went out whole (the open
     /// runs, or the reply goes as chunks): they go after the reply, in order (Task 9 review M2).
     held: HashMap<[u8; 16], VecDeque<(u64, Vec<u8>)>>,
@@ -79,6 +86,13 @@ pub(crate) struct OpenDone {
     document: [u8; 16],
     id: DocumentId,
     result: Result<(u64, Vec<u8>), OpenRefusal>,
+}
+
+/// The end of an update: its document and counter, and the answer of the room.
+pub(crate) struct UpdateDone {
+    document: [u8; 16],
+    seq: u64,
+    answer: UpdateAnswer,
 }
 
 /// The `id` of a JSON `error` that names a document: `y:` and its ULID text (spec 12.1).
@@ -117,8 +131,18 @@ impl ConnYjs {
             pending: Vec::new(),
             opens: FuturesUnordered::new(),
             waiting: HashMap::new(),
+            updates: FuturesUnordered::new(),
+            behind: HashMap::new(),
             held: HashMap::new(),
         }
+    }
+
+    /// The queue that a frame of `document` waits in: the open of the document runs, or one of its updates.
+    fn line_of(&mut self, document: [u8; 16]) -> Option<&mut VecDeque<YjsFrame>> {
+        if self.waiting.contains_key(&document) {
+            return self.waiting.get_mut(&document);
+        }
+        self.behind.get_mut(&document)
     }
 
     /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls or a sender waits too long for its
@@ -138,6 +162,8 @@ impl ConnYjs {
     pub(crate) fn clear(&mut self) {
         self.opens.clear();
         self.waiting.clear();
+        self.updates.clear();
+        self.behind.clear();
         self.held.clear();
         self.open.clear();
         self.inbound.clear();
@@ -201,12 +227,13 @@ impl Connection {
             }
             return Vec::new();
         }
-        // The open of the document runs: its frames wait in order (spec 12.3), at most `RATE_BURST`.
+        // The open of the document runs, or one of its updates: its frames wait in order (spec 12.3), at most
+        // `RATE_BURST`.
         let bound = usize::try_from(self.hub.limits.rate_burst).unwrap_or(usize::MAX).max(1);
-        if let Some(waiting) = self.yjs.waiting.get_mut(&frame.document) {
+        if let Some(waiting) = self.yjs.line_of(frame.document) {
             if waiting.len() >= bound {
                 tracing::debug!(code = "rate_limited", "refused");
-                let message = "the frames that wait for the state reply of this document are at their bound; send fewer";
+                let message = "the frames that wait for the state reply or an update of this document are at their bound; send fewer";
                 self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "rate_limited", message));
             } else {
                 waiting.push_back(frame);
@@ -240,8 +267,10 @@ impl Connection {
     }
 
     /// A whole or reassembled (`chunked`) `update` of an open document (spec 11.2 steps 1 to 4): the actor check of the
-    /// connection first (ruling 42), then the checks and the apply of the room on a blocking thread. An accepted update
-    /// gets its `ack` after the commit of its batch; a refused one gets `error` with its `seq` now.
+    /// connection first (ruling 42), then the checks and the apply of the room on a blocking thread, as pending work of
+    /// the connection (I-4): the later frames of the document wait for it, and the other work of the connection goes on.
+    /// An accepted update gets its `ack` after the commit of its batch; a refused one gets `error` with its `seq` at the
+    /// end of its apply ([`Connection::finish_update`]).
     async fn yjs_update(&mut self, document: [u8; 16], seq: u64, update: Vec<u8>, chunked: bool) -> Vec<ServerMessage> {
         if let Some(refusal) = self.yjs_actor_refusal(document).await {
             return refusal;
@@ -252,13 +281,41 @@ impl Connection {
             return Vec::new();
         };
         let (rooms, conn_id) = (self.hub.rooms().clone(), self.id);
-        let answer =
-            blocking(move || rooms.client_update(&room, conn_id, seq, update, chunked)).await.unwrap_or(UpdateAnswer::Refused("storage"));
-        if let UpdateAnswer::Refused(code) = answer {
-            tracing::debug!(code, "refused");
-            self.yjs.pending.push(coded(FrameKind::Error, document, seq, code, message_of(code)));
-        }
+        let work = async move {
+            let answer = blocking(move || rooms.client_update(&room, conn_id, seq, update, chunked))
+                .await
+                .unwrap_or(UpdateAnswer::Refused("storage"));
+            UpdateDone { document, seq, answer }
+        };
+        self.yjs.updates.push(work.boxed());
+        self.yjs.behind.insert(document, VecDeque::new());
         Vec::new()
+    }
+
+    /// The end of an update that ran as pending work: its `error` when the room refused it, then the frames of the
+    /// document that waited for it, in order.
+    pub(crate) async fn finish_update(&mut self, done: UpdateDone) -> Vec<ServerMessage> {
+        if let UpdateAnswer::Refused(code) = done.answer {
+            tracing::debug!(code, "refused");
+            self.yjs.pending.push(coded(FrameKind::Error, done.document, done.seq, code, message_of(code)));
+        }
+        let waited = self.yjs.behind.remove(&done.document).unwrap_or_default();
+        self.run_waited(waited).await
+    }
+
+    /// The frames that waited for an open or an update, in order. A frame after one that started an open or an update
+    /// waits for that one.
+    async fn run_waited(&mut self, waited: VecDeque<YjsFrame>) -> Vec<ServerMessage> {
+        let mut answers = Vec::new();
+        for frame in waited {
+            if let Some(line) = self.yjs.line_of(frame.document) {
+                line.push_back(frame);
+                continue;
+            }
+            let now = self.hub.rooms().now();
+            answers.extend(self.yjs_frame(frame, now).await);
+        }
+        answers
     }
 
     /// The actor check of an impersonation connection (ruling 42) before a binary frame that reads or writes the document
@@ -305,17 +362,7 @@ impl Connection {
     pub(crate) async fn finish_open(&mut self, done: OpenDone) -> Vec<ServerMessage> {
         let waited = self.yjs.waiting.remove(&done.document).unwrap_or_default();
         self.answer_open(done);
-        let mut answers = Vec::new();
-        for frame in waited {
-            // A `state_request` that waited started a new open: the frames after it wait for that one.
-            if let Some(waiting) = self.yjs.waiting.get_mut(&frame.document) {
-                waiting.push_back(frame);
-                continue;
-            }
-            let now = self.hub.rooms().now();
-            answers.extend(self.yjs_frame(frame, now).await);
-        }
-        answers
+        self.run_waited(waited).await
     }
 
     /// The answer of an open: the `state_reply` (whole, or the first chunks of the window), or a `closed` with the

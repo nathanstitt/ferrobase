@@ -133,4 +133,6 @@ pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
 #[cfg(any(test, feature = "test-support"))]
 pub use yjs::YjsAppendFault;
-pub use yjs::{AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow};
+pub use yjs::{
+    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow,
+};

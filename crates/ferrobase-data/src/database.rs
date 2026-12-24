@@ -4394,6 +4394,8 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     // The number before the closure: a raise that the closure makes itself (`raise_unstamped` after a down or in an
     // uninstall) is not a counted change, and the commit watch must still follow it.
     let seq_before = read_meta(conn, "seq");
+    // The database id before the closure: a data step of a migration gives a new one (`replace_database_id_in`).
+    let id_before = read_database_id(conn).ok();
     let ran = {
         let _scope = in_scope.then(|| scope.enter());
         std::panic::catch_unwind(AssertUnwindSafe(|| job(conn)))
@@ -4439,6 +4441,14 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
             tracing::error!(before = ?before, after = ?after, "the number around a closure cannot be read");
             after.ok()
         }
+    };
+    // A closure that gave the database a new id (a data step: rows changed with no `_seq`, also when no counted row
+    // changed and no audit row went) is a raise too: `on_raise` gets the number, so that the sync hub ends each feed and
+    // each open Yjs room loads again with the server id of the new id (plan 2d-3 ruling 46).
+    let id_changed = id_before.is_some_and(|before| read_database_id(conn).is_ok_and(|after| after != before));
+    let moved = match moved {
+        None if id_changed => read_meta(conn, "seq").ok(),
+        moved => moved,
     };
     // The closure may have set another authorizer, or none: once the auth crate gave the guard, the chain is
     // set again with the guard as its layer (spec 5.5 of 1c; the chain of 3a). With no guard the chain stays
@@ -9138,7 +9148,7 @@ impl Database {
     /// The id changes: at an open after an unclean stop (`mark_open`), at a restore, at `ferrobase data new-id`, and in
     /// the transaction of a migration with a data step (`replace_database_id_in`), which can run while the server serves
     /// (the hold of a live operation). A reader that keeps the id reads it again to see a change; a Yjs room keeps the
-    /// id of its load until it parks (plan 2d-3 ruling 9).
+    /// id of its last load, and a change of the id makes it load again (plan 2d-3 rulings 9 and 46).
     ///
     /// # Errors
     ///

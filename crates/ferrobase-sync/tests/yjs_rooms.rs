@@ -768,8 +768,9 @@ async fn a_poisoned_room_closes_its_connections() {
     assert_eq!(open(&mut first, &document).await.kind, FrameKind::StateReply);
 }
 
-/// M5 (ruling 9): a room takes the database id of its load. After a new id (the data-step path) while the hub runs, a
-/// room that loads now has the new server id, and a room that was loaded before keeps the old one.
+/// M5 (rulings 9 and 46): a room takes the database id of its last load. A new id while the hub runs (the data-step
+/// path) is a raise: the sync connection closes with 1012, the room that was loaded before loads again and takes the new
+/// server id, and a room that loads now has the new id too.
 #[tokio::test]
 async fn a_room_keeps_the_server_id_of_its_load() {
     let server = start(SCHEMA).await;
@@ -778,10 +779,15 @@ async fn a_room_keeps_the_server_id_of_its_load() {
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     assert_eq!(open(&mut client, a.as_str()).await.kind, FrameKind::StateReply);
     let old_id = server.database.database_id().unwrap();
+    assert_eq!(server.hub.rooms().server_id(&a), Some(server_client_id(old_id)));
     server.database.with_writer(|conn| ferrobase_data::replace_database_id(conn).map(|_| ())).unwrap().unwrap();
     let new_id = server.database.database_id().unwrap();
     assert_ne!(new_id, old_id);
+    let (_, code) = client.frames_until_close().await;
+    assert_eq!(code, Some(1012), "the new id is a raise");
+    let new_server_id = Some(server_client_id(new_id));
+    server.hub.rooms().until("the reload of a", |rooms| rooms.server_id(&a) == new_server_id).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     assert_eq!(open(&mut client, b.as_str()).await.kind, FrameKind::StateReply);
-    assert_eq!(server.hub.rooms().server_id(&b), Some(server_client_id(new_id)), "b loaded after the change");
-    assert_eq!(server.hub.rooms().server_id(&a), Some(server_client_id(old_id)), "a keeps the id of its load");
+    assert_eq!(server.hub.rooms().server_id(&b), new_server_id, "b loaded after the change");
 }

@@ -5670,6 +5670,11 @@ async fn serve(
             Some(done) = connection.yjs.opens.next(), if !connection.yjs.opens.is_empty() => {
                 connection.finish_open(done).await
             }
+            // The end of a Yjs update (I-4): pending work of the connection, as an open is, so that pings and commits go on
+            // while it waits for the work lock of its room.
+            Some(done) = connection.yjs.updates.next(), if !connection.yjs.updates.is_empty() => {
+                connection.finish_update(done).await
+            }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
                 let client_frame = matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_))));

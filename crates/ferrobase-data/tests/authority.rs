@@ -739,6 +739,11 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("reads `_yjs_documents` only: the document id of a target, no row of a collection"),
     ),
     (
+        "yjs::store::Database::yjs_target",
+        Bound::Unruled("reads the target of one `_yjs_documents` row only, for the sync service that checks the right with it"),
+    ),
+    ("yjs::store::Database::yjs_seq", Bound::Unruled("reads the sequence of one `_yjs_documents` row only: no row of a collection")),
+    (
         "yjs::store::Database::yjs_load",
         Bound::Unruled("reads the Yjs tables of the server only, for the sync service that checked the right"),
     ),

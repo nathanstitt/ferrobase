@@ -3,8 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
-    AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow, storage, stored,
-    unsigned,
+    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow,
+    storage, stored, unsigned,
 };
 use crate::authority::{CheckOperation, check_on};
 use crate::database::{Database, QueryError, read_row};
@@ -36,6 +36,8 @@ pub(crate) enum YjsAnswer {
     Done,
     /// Whether a delete found its row.
     Deleted(bool),
+    /// The end of a compaction.
+    Compacted(Compacted),
 }
 
 /// The row of a document: its target and its counters.
@@ -224,7 +226,13 @@ pub(crate) fn yjs_alone(conn: &mut Connection, schema: &Schema, op: YjsOp, now_m
             YjsAnswer::Appended(appended)
         }
         YjsOp::Compact { document, seq, state } => {
-            known(&tx, &document)?;
+            let row = known(&tx, &document)?;
+            // A compaction at a seq below the checkpoint (a late one) would move the checkpoint back over rows that a
+            // later compaction pruned already: it writes nothing (Task 10 review C-1).
+            if seq < row.checkpoint_seq {
+                tx.commit().map_err(storage)?;
+                return Ok(YjsAnswer::Compacted(Compacted { written: false, log_bytes: row.log_bytes, log_rows: row.log_rows }));
+            }
             let at = stored(seq)?;
             tx.prepare_cached(
                 "INSERT INTO _yjs_checkpoints (document, seq, state, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -243,7 +251,8 @@ pub(crate) fn yjs_alone(conn: &mut Connection, schema: &Schema, op: YjsOp, now_m
             )
             .and_then(|mut statement| statement.execute(rusqlite::params![document.as_str(), at]))
             .map_err(storage)?;
-            YjsAnswer::Done
+            let after = known(&tx, &document)?;
+            YjsAnswer::Compacted(Compacted { written: true, log_bytes: after.log_bytes, log_rows: after.log_rows })
         }
         YjsOp::CreateVersion { document, row, state } => {
             known(&tx, &document)?;
@@ -402,18 +411,28 @@ impl Database {
     pub fn yjs_append(&self, batches: Vec<AppendBatch>) -> Result<Vec<Appended>, StoreError> {
         match written(self, YjsOp::Append(batches))? {
             YjsAnswer::Appended(appended) => Ok(appended),
-            YjsAnswer::Done | YjsAnswer::Deleted(_) => Err(StoreError::Storage("the writer gave another answer to an append".into())),
+            YjsAnswer::Done | YjsAnswer::Deleted(_) | YjsAnswer::Compacted(_) => {
+                Err(StoreError::Storage("the writer gave another answer to an append".into()))
+            }
         }
     }
 
     /// The compaction of a document in one transaction: the checkpoint at `seq` with `state`, the updates up to `seq`
     /// pruned, and the counters set from the updates that stay.
     ///
+    /// A `seq` below the checkpoint of the document writes nothing (`written` false): the checkpoint never moves back.
+    /// The answer holds the log counters after the transaction.
+    ///
     /// # Errors
     ///
     /// `unknown_document`, `storage`, `read_only`, `server_busy`.
-    pub fn yjs_compact(&self, document: &DocumentId, seq: u64, state: Vec<u8>) -> Result<(), StoreError> {
-        written(self, YjsOp::Compact { document: document.clone(), seq, state }).map(|_| ())
+    pub fn yjs_compact(&self, document: &DocumentId, seq: u64, state: Vec<u8>) -> Result<Compacted, StoreError> {
+        match written(self, YjsOp::Compact { document: document.clone(), seq, state })? {
+            YjsAnswer::Compacted(compacted) => Ok(compacted),
+            YjsAnswer::Done | YjsAnswer::Appended(_) | YjsAnswer::Deleted(_) => {
+                Err(StoreError::Storage("the writer gave another answer to a compaction".into()))
+            }
+        }
     }
 
     /// The state of a document at `seq`: the checkpoint and the log up to `seq` when the checkpoint is at or below it, or
@@ -535,7 +554,9 @@ impl Database {
     pub fn yjs_delete_version(&self, document: &DocumentId, id: &str) -> Result<bool, StoreError> {
         match written(self, YjsOp::DeleteVersion { document: document.clone(), id: id.to_string() })? {
             YjsAnswer::Deleted(deleted) => Ok(deleted),
-            YjsAnswer::Done | YjsAnswer::Appended(_) => Err(StoreError::Storage("the writer gave another answer to a delete".into())),
+            YjsAnswer::Done | YjsAnswer::Appended(_) | YjsAnswer::Compacted(_) => {
+                Err(StoreError::Storage("the writer gave another answer to a delete".into()))
+            }
         }
     }
 

@@ -22,7 +22,7 @@ use ferrobase_yjs::{
 use tokio::sync::{Notify, oneshot};
 
 use super::{
-    Rooms,
+    OpenRefusal, Rooms,
     batch::{Batch, Entry, From, ServerPart, error_frame, frame_for, sync_count},
     compact::{checkpoint, compaction_due, len_of, load_document, weight_of},
     room::Room,
@@ -138,8 +138,21 @@ struct Picked {
     append: AppendBatch,
 }
 
+/// Logs the end of the writer task while its rooms still live (M-12): the runtime of the first open ended, so no later
+/// batch commits until the hub starts again.
+struct WriterEnd(Weak<Rooms>);
+
+impl Drop for WriterEnd {
+    fn drop(&mut self) {
+        if self.0.upgrade().is_some() {
+            tracing::error!(code = "storage", "the Yjs writer task ended while its rooms live; no later Yjs batch commits");
+        }
+    }
+}
+
 /// The writer task: a round at each wake, until the rooms go.
 pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
+    let _end = WriterEnd(rooms.clone());
     loop {
         let Some(held) = rooms.upgrade() else { return };
         // The round takes the rooms and gives them back at its end: the wait below holds them only weakly.
@@ -151,10 +164,12 @@ pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
 }
 
 impl Rooms {
-    /// One round of the writer: the store notices first, then one append call. False when there was nothing to do.
+    /// One round of the writer: the store notices first, then the park checkpoints, then one append call. False when
+    /// there was nothing to do.
     async fn writer_round(self: Arc<Self>) -> bool {
         let notices = self.take_notices();
-        let mut worked = !notices.is_empty();
+        let parks = self.take_parks();
+        let mut worked = !notices.is_empty() || !parks.is_empty();
         for document in notices {
             let Some(room) = self.room(&document) else { continue };
             if room.opened().is_err() {
@@ -166,6 +181,9 @@ impl Rooms {
                 rooms.rebuild(&room, &mut work);
             })
             .await;
+        }
+        for document in parks {
+            self.park_checkpoint(document).await;
         }
         let queued = self.take_queue();
         let rooms = self.clone();
@@ -197,9 +215,16 @@ impl Rooms {
             };
             let rooms = self.clone();
             let room = picked.room.clone();
-            let compact = blocking(move || rooms.finish(&room, outcome, &picked.merged)).await.unwrap_or(false);
-            if compact {
-                due.push(picked.room);
+            match blocking(move || rooms.finish(&room, outcome, &picked.merged)).await {
+                Ok(true) => due.push(picked.room),
+                Ok(false) => {}
+                Err(_) => {
+                    // The bookkeeping panicked: its senders got no answer, and the document can be half changed. The room
+                    // breaks: each connection gets `closed` `storage` and syncs again (M-12).
+                    tracing::error!(code = "storage", "the bookkeeping of a Yjs batch failed; the room breaks");
+                    let (rooms, room) = (self.clone(), picked.room);
+                    let _ = blocking(move || rooms.break_room(&room)).await;
+                }
             }
         }
         for room in due {
@@ -276,9 +301,19 @@ impl Rooms {
                 // The room holds the committed state again before a sender learns of the refusal.
                 work.flight_dropped = false;
                 self.rebuild(room, &mut work);
+                let refused_users = self.refused_users(room, &batch, refusal);
                 for entry in batch.entries {
                     match entry.from {
-                        From::Client { conn, counter, .. } => self.send_to(room, conn, error_frame(&document, counter, "not_allowed")),
+                        From::Client { conn, counter, user } => {
+                            // Ruling 45: only a user whose rule refuses gets the lasting `not_allowed`; each other sender of
+                            // the batch gets `storage` and sends its update again.
+                            let code = if refused_users.as_ref().is_none_or(|refused| refused.contains(&user.id)) {
+                                "not_allowed"
+                            } else {
+                                "storage"
+                            };
+                            self.send_to(room, conn, error_frame(&document, counter, code));
+                        }
                         From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_refusal(refusal))),
                     }
                 }
@@ -302,6 +337,31 @@ impl Rooms {
         drop(work);
         self.notify_changed();
         compact
+    }
+
+    /// The users of a refused batch of clients whose update rule refuses them now (ruling 45), when the batch has more than
+    /// one user and the store refused it with `not_allowed`; `None` when each sender gets `not_allowed` (one user, or
+    /// another refusal). A check that fails counts as a pass: that sender gets the transient `storage`, and the store
+    /// checks its rule again when its update comes again.
+    fn refused_users(&self, room: &Arc<Room>, batch: &Batch, refusal: AppendRefusal) -> Option<HashSet<ferrobase_data::UserId>> {
+        let mut users: Vec<&ferrobase_data::User> = Vec::new();
+        for entry in &batch.entries {
+            if let From::Client { user, .. } = &entry.from
+                && !users.iter().any(|seen| seen.id == user.id)
+            {
+                users.push(user);
+            }
+        }
+        if refusal != AppendRefusal::NotAllowed || users.len() < 2 {
+            return None;
+        }
+        let (database, opened) = (self.database().ok()?, room.opened().ok()?);
+        let refused = users
+            .into_iter()
+            .filter(|user| matches!(super::open::may_update(&database, user, &opened.target), Ok(false)))
+            .map(|user| user.id.clone())
+            .collect();
+        Some(refused)
     }
 
     /// The frames of a committed batch: each client sender gets an `ack` for each of its updates (`seq` the client
@@ -332,17 +392,22 @@ impl Rooms {
     /// from the store, and the log counters of the room start again.
     async fn compact(self: &Arc<Self>, room: Arc<Room>) {
         let Ok(database) = self.database() else { return };
-        let limits = self.limits().read_limits.clone();
+        let (limits, budget) = (self.limits().read_limits.clone(), self.apply_budget().clone());
         let document = room.document().clone();
-        let written = blocking(move || checkpoint(&database, &document, &limits, false)).await;
-        let Ok(Ok(Some(bytes))) = written else {
-            tracing::warn!(code = "storage", "a compaction failed");
-            return;
+        let written = blocking(move || checkpoint(&database, &document, &limits, false, &budget, || {})).await;
+        let (bytes, compacted) = match written {
+            Ok(Ok(Some(done))) => done,
+            Ok(Ok(None)) => return,
+            _ => {
+                tracing::warn!(code = "storage", "a compaction failed; the next commit tries again");
+                return;
+            }
         };
         let rooms = self.clone();
         let _ = blocking(move || {
             let mut work = room.work();
-            (work.log_bytes, work.log_rows, work.checkpoint_bytes) = (0, 0, bytes);
+            // The counters of the store's transaction (M-5): a row transaction between the read and now is counted.
+            (work.log_bytes, work.log_rows, work.checkpoint_bytes) = (compacted.log_bytes, compacted.log_rows, bytes);
             drop(work);
             rooms.count_checkpoint();
             rooms.notify_changed();
@@ -409,8 +474,13 @@ impl Rooms {
         self.push_notices(documents);
     }
 
-    /// Each open room loads again from the store (ruling 43): the entry point for a change of the rows of open documents
-    /// outside the Yjs writes, such as a data step of a live migration.
+    /// Each open room loads again from the store (rulings 43 and 46): the entry point for a change of the rows of open
+    /// documents outside the Yjs writes, such as a data step of a live migration. Each load reads the database id again.
+    ///
+    /// The cost (M-13): `Hub::on_raise` calls it at each raise (an operation that changed rows, a down, an uninstall, a
+    /// `with_writer` closure that changed rows, a new database id). The writer task then loads each open room once, one
+    /// after the other, and the Yjs commits wait meanwhile. A raise is rare (operations and migrations), and the hub
+    /// cannot know which raise changed Yjs rows, so each raise reloads.
     pub fn reload_all(&self) {
         let documents = self.documents();
         self.push_notices(documents);
@@ -514,10 +584,11 @@ impl Rooms {
         let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
         let limits = self.limits().read_limits.clone();
         // The committed state, from the store with the room's server id (I-2); its load takes the apply weight of its
-        // parts (ruling 32).
+        // stored parts before it builds the document (ruling 32, M-7).
         let committed =
-            load_document(&database, room.document(), &limits, Some(opened.server_id)).map_err(|_| ServerAppendError::Storage)?;
-        let _weight = self.apply_budget().take(committed.weight).ok_or(ServerAppendError::ServerBusy)?;
+            load_document(&database, room.document(), &limits, Some(opened.server_id), Some(self.apply_budget())).map_err(|refusal| {
+                if refusal == OpenRefusal::ServerBusy { ServerAppendError::ServerBusy } else { ServerAppendError::Storage }
+            })?;
         let version =
             YDoc::load_with_limits(opened.server_id, limits, Some(version_state), &[]).map_err(|_| ServerAppendError::InvalidUpdate)?;
         let edit = restore_update(&committed.doc, &version).map_err(|_| ServerAppendError::InvalidUpdate)?;
@@ -545,8 +616,14 @@ impl Rooms {
     fn version_of(&self, room: &Arc<Room>, options: &AppendOptions) -> Result<Option<(String, Vec<u8>, String)>, ServerAppendError> {
         let Some(label) = options.version_label.clone() else { return Ok(None) };
         let database = self.database().map_err(|_| ServerAppendError::Storage)?;
+        let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
         let committed =
-            load_document(&database, room.document(), &self.limits().read_limits, None).map_err(|_| ServerAppendError::Storage)?;
+            load_document(&database, room.document(), &self.limits().read_limits, Some(opened.server_id), Some(self.apply_budget()))
+                .map_err(
+                    |refusal| {
+                        if refusal == OpenRefusal::ServerBusy { ServerAppendError::ServerBusy } else { ServerAppendError::Storage }
+                    },
+                )?;
         let state = committed.doc.encode_state().map_err(|_| ServerAppendError::Storage)?;
         Ok(Some((self.new_version_id(), state, label)))
     }

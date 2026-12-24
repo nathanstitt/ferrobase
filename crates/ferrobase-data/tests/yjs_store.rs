@@ -12,10 +12,10 @@ use std::{
 };
 
 use ferrobase_data::{
-    AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, DEFAULT_WAL_CEILING, Database, DocTarget, DocumentId,
-    HookCall, HookDeadline, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName,
-    QueryError, Row, RowId, Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow, WriteError,
-    YjsAppendFault, test_id,
+    AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, Compacted, DEFAULT_WAL_CEILING, Database, DocTarget,
+    DocumentId, HookCall, HookDeadline, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin,
+    PackageName, QueryError, Row, RowId, Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow,
+    WriteError, YjsAppendFault, test_id,
 };
 
 use crate::events;
@@ -346,7 +346,9 @@ fn a_gone_row_is_gone() {
     // The twin: a row that exists takes the batch.
     let other = fx.doc("d2", "alice", "b2");
     assert_eq!(fx.append(vec![by_users(&other, b"a", vec![user("alice")])]), vec![ok(&other, 1)]);
-    for read in [fx.db.yjs_load(&unknown).map(|_| ()), fx.db.yjs_compact(&unknown, 1, Vec::new()), fx.db.yjs_mark_notified(&unknown, 1)] {
+    for read in
+        [fx.db.yjs_load(&unknown).map(|_| ()), fx.db.yjs_compact(&unknown, 1, Vec::new()).map(|_| ()), fx.db.yjs_mark_notified(&unknown, 1)]
+    {
         assert_eq!(read.unwrap_err(), StoreError::UnknownDocument(unknown.clone()));
     }
 }
@@ -471,6 +473,28 @@ fn compaction_is_one_transaction() {
     let loaded = fx.db.yjs_load(&document).unwrap();
     assert_eq!((loaded.checkpoint_seq, loaded.checkpoint.as_deref(), loaded.log_bytes, loaded.log_rows), (3, Some(&b"state-3"[..]), 0, 0));
     assert_eq!(fx.rows(&document), [1, 0, 1, 0]);
+}
+
+#[test]
+fn a_compaction_below_the_checkpoint_writes_nothing() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    fx.append(vec![server(&document, b"aa"), server(&document, b"bbb"), server(&document, b"cccc")]);
+    done(fx.db.yjs_compact(&document, 3, b"state-3".to_vec()));
+    // A late compaction at an older seq (a slow park): it must not move the checkpoint back.
+    let late = done(fx.db.yjs_compact(&document, 2, b"state-2".to_vec()));
+    assert!(!late.written);
+    let loaded = fx.db.yjs_load(&document).unwrap();
+    assert_eq!((loaded.checkpoint_seq, loaded.checkpoint.as_deref()), (3, Some(&b"state-3"[..])));
+    assert_eq!(fx.count("SELECT seq FROM _yjs_checkpoints WHERE document = ?1", &document), 3);
+    // The pass twin: a compaction at the checkpoint seq or above writes.
+    fx.append(vec![server(&document, b"d")]);
+    fx.append(vec![server(&document, b"ee")]);
+    let compacted = done(fx.db.yjs_compact(&document, 4, b"state-4".to_vec()));
+    // M-5: the answer holds the counters of the log that stays (the row at seq 5).
+    assert_eq!(compacted, Compacted { written: true, log_bytes: 2, log_rows: 1 });
+    let loaded = fx.db.yjs_load(&document).unwrap();
+    assert_eq!((loaded.checkpoint_seq, loaded.checkpoint.as_deref(), loaded.log_rows), (4, Some(&b"state-4"[..]), 1));
 }
 
 #[test]

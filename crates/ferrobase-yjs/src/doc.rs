@@ -5,7 +5,7 @@
 //!
 //! Each decode and each apply uses the [`ReadLimits`] of the document ([`PRODUCTION_READ_LIMITS`] in production):
 //! y-octo refuses an input over a limit before it allocates for it, and stops an integration that takes more steps
-//! than the budget of `max_structs`.
+//! than its step budget: 32 steps for each struct of `max_structs` (ruling 28).
 //!
 //! An apply that y-octo refuses after the size check poisons the document (spec ruling 27): y-octo keeps what it
 //! integrated before the error, so the document can hold a part of the refused update. A panic inside y-octo is caught
@@ -56,6 +56,9 @@ impl ServerEdit {
 /// The largest checkpoint or log batch that [`YDoc::load`] reads (spec, `yjs.maxStateBytes`): 128 MiB.
 pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
 
+/// The integration steps of an apply for each struct of `max_structs` (ruling 28).
+const STEPS_PER_STRUCT: usize = 32;
+
 /// The guid of each document of the server. The server keeps the identity of a document in its own records; the guid
 /// is not in an update.
 const SERVER_GUID: &str = "ferrobase";
@@ -100,8 +103,16 @@ impl YDoc {
     /// An empty document with the client id `client_id`, whose decodes and applies use `limits`.
     #[must_use]
     pub fn new_with_limits(client_id: u64, limits: ReadLimits) -> YDoc {
-        let doc = DocOptions::from_identity(client_id, SERVER_GUID.to_string()).auto_gc(true).build();
+        let mut doc = DocOptions::from_identity(client_id, SERVER_GUID.to_string()).auto_gc(true).build();
+        // Ruling 28: 32 steps for each struct of the read limits (y-octo takes its own default, not these limits).
+        doc.set_max_remote_integration_steps(limits.max_structs.saturating_mul(STEPS_PER_STRUCT));
         YDoc { doc: Mutex::new(doc), client_id, limits, poisoned: AtomicBool::new(false) }
+    }
+
+    /// The integration step budget of each apply: y-octo stops an apply that takes more steps.
+    #[must_use]
+    pub fn integration_steps(&self) -> usize {
+        self.doc.lock().unwrap_or_else(PoisonError::into_inner).max_remote_integration_steps()
     }
 
     /// Loads a checkpoint (or nothing) and the log batches after it, in order, with the client id `client_id` and

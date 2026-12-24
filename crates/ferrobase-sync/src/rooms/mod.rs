@@ -157,6 +157,10 @@ struct Hooks {
     decodes: std::sync::atomic::AtomicUsize,
     poisons: std::sync::atomic::AtomicUsize,
     checkpoints: std::sync::atomic::AtomicUsize,
+    /// The park checkpoints that the writer task started.
+    parks_on_writer: std::sync::atomic::AtomicUsize,
+    /// The gate that the next park checkpoint waits at after its read (`hold_next_park`).
+    held_park: Mutex<Option<LoadGate>>,
     /// Woken at each change of the state of a room, for `until`.
     changed: Arc<tokio::sync::Notify>,
 }
@@ -177,6 +181,8 @@ pub struct Rooms {
     queue: Mutex<Vec<Weak<Room>>>,
     /// The documents of the store notices, for the writer.
     notices: Mutex<Vec<DocumentId>>,
+    /// The documents of the rooms that parked, whose checkpoints the writer writes.
+    parks: Mutex<Vec<DocumentId>>,
     /// Wakes the writer.
     wake: Arc<Notify>,
     /// Set once the writer task runs.
@@ -221,6 +227,7 @@ impl Rooms {
             clock: RwLock::new(Arc::new(SystemClock)),
             queue: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            parks: Mutex::new(Vec::new()),
             wake: Arc::new(Notify::new()),
             writer: OnceLock::new(),
             #[cfg(feature = "test-support")]
@@ -525,9 +532,11 @@ impl Rooms {
         self.park(&room);
     }
 
-    /// Parks `room`, which the caller took out of the table: its state is `Parking`, its park task stops, and a task
-    /// writes a checkpoint of the committed state when the log has rows (spec 11.1). Its memory goes with the last
-    /// reference.
+    /// Parks `room`, which the caller took out of the table: its state is `Parking`, its park task stops, and the Yjs
+    /// writer task writes a checkpoint of the committed state when the log has rows (spec 11.1). The checkpoint runs on
+    /// the writer task, as each compaction does (spec 11.3, C-1): a room of the same document that opens again commits
+    /// and compacts on that task too, so no compaction comes between the read and the write of the park checkpoint.
+    /// The memory of the room goes with the last reference.
     fn park(&self, room: &Arc<Room>) {
         {
             let mut inner = room.lock();
@@ -536,20 +545,34 @@ impl Rooms {
                 park.abort();
             }
         }
+        locked(&self.parks).push(room.document().clone());
+        self.wake.notify_one();
+    }
+
+    /// The documents whose park checkpoints the writer writes now.
+    fn take_parks(&self) -> Vec<DocumentId> {
+        std::mem::take(&mut *locked(&self.parks))
+    }
+
+    /// The park checkpoint of `document`, on the writer task.
+    async fn park_checkpoint(&self, document: DocumentId) {
+        self.count_park_on_writer();
         let Ok(database) = self.database() else { return };
-        let (document, limits, rooms) = (room.document().clone(), self.limits.read_limits.clone(), self.this());
-        drop(ferrobase_spawn::spawn(async move {
-            let written = blocking(move || compact::checkpoint(&database, &document, &limits, true)).await;
-            if !matches!(written, Ok(Ok(_))) {
-                tracing::warn!(code = "storage", "the checkpoint of a park failed");
-            }
-            if let Some(rooms) = rooms.upgrade() {
-                if matches!(written, Ok(Ok(Some(_)))) {
-                    rooms.count_checkpoint();
+        let (limits, budget, gate) = (self.limits.read_limits.clone(), self.apply_budget.clone(), self.this());
+        let written = blocking(move || {
+            compact::checkpoint(&database, &document, &limits, true, &budget, || {
+                if let Some(rooms) = gate.upgrade() {
+                    rooms.hold_park();
                 }
-                rooms.notify_changed();
-            }
-        }));
+            })
+        })
+        .await;
+        match written {
+            Ok(Ok(Some(_))) => self.count_checkpoint(),
+            Ok(Ok(None)) => {}
+            _ => tracing::warn!(code = "storage", "the checkpoint of a park failed; the next park or compaction writes one"),
+        }
+        self.notify_changed();
     }
 
     /// Queues `room` for the writer: it has a closed batch.
@@ -616,6 +639,21 @@ impl Rooms {
     fn count_poison(&self) {
         #[cfg(feature = "test-support")]
         self.hooks.poisons.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Counts a park checkpoint that the writer task starts (a test reading).
+    fn count_park_on_writer(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.parks_on_writer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
+    /// Waits at the gate of `hold_next_park`, once, on a blocking thread: the park checkpoint has read the store.
+    fn hold_park(&self) {
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = locked(&self.hooks.held_park).take() {
+            tokio::runtime::Handle::current().block_on(gate.wait());
+        }
     }
 
     /// Counts a checkpoint of a compaction or a park (a test reading).
@@ -741,6 +779,20 @@ impl Rooms {
     #[must_use]
     pub fn checkpoints(&self) -> usize {
         self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The park checkpoints that the Yjs writer task started so far.
+    #[must_use]
+    pub fn parks_on_writer(&self) -> usize {
+        self.hooks.parks_on_writer.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next park checkpoint waits at the gate that this gives, after it read the store and before it writes, until
+    /// [`LoadGate::release`] (a test hook).
+    pub fn hold_next_park(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_park) = Some(gate.clone());
+        gate
     }
 
     /// The next encode of a `state_reply` fails as the encode of a poisoned document does (a test hook: an engine panic

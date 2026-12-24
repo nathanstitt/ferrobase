@@ -27,6 +27,17 @@ fn the_read_limits_are_the_approved_values() {
     assert_eq!(INTEGRATION_STEPS, 32 * u64::try_from(limits.max_structs).unwrap_or_else(|e| panic!("{e}")));
 }
 
+/// I-3 (ruling 28): the step budget of a document is 32 steps for each struct of its read limits.
+#[test]
+fn the_step_budget_follows_max_structs() {
+    let production = u64::try_from(YDoc::new(SERVER_CLIENT_ID).integration_steps()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(production, INTEGRATION_STEPS);
+    let small = ReadLimits { max_structs: 100, ..PRODUCTION_READ_LIMITS };
+    assert_eq!(YDoc::new_with_limits(SERVER_CLIENT_ID, small.clone()).integration_steps(), 3_200);
+    let loaded = YDoc::load_with_limits(SERVER_CLIENT_ID, small, None, &[]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(loaded.integration_steps(), 3_200);
+}
+
 /// An update of JavaScript Yjs 13.6.33 (client id 8): `doc.getMap('m').set('k', 2 ** 40)`. Yjs writes 2^40 as a
 /// float32 (tag 124, the 4 bytes `53 80 00 00`), because the float32 holds it exactly.
 pub(crate) const FLOAT32_2_40_UPDATE: &[u8] = &[1, 1, 8, 0, 40, 1, 1, 109, 1, 107, 1, 124, 83, 128, 0, 0, 0];

@@ -40,9 +40,9 @@ pub enum RoomState {
 
 /// The document of an open room, as its last load (or rebuild) made it.
 pub(crate) struct Opened {
-    /// The document, with the server client id of the first load.
+    /// The document, with the server client id of the last load.
     pub(crate) doc: YDoc,
-    /// `server_client_id(Database::database_id())`, read in the first load (ruling 9).
+    /// `server_client_id(Database::database_id())`, read in the last load (rulings 9 and 46).
     pub(crate) server_id: u64,
     /// The row field that holds the document.
     pub(crate) target: DocTarget,
@@ -130,8 +130,8 @@ impl Room {
         self.lock().state
     }
 
-    /// The server client id of the room: `server_client_id(Database::database_id())` as the load read it (ruling 9). It
-    /// stays until the room parks; a room that has not loaded has none.
+    /// The server client id of the room: `server_client_id(Database::database_id())` as its last load read it (ruling 9).
+    /// A rebuild and a reload read the id again (ruling 46); a room that has not loaded has none.
     #[must_use]
     pub fn server_id(&self) -> Option<u64> {
         self.lock().opened.as_ref().map(|opened| opened.server_id)

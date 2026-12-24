@@ -22,7 +22,9 @@ use ferrobase_data::{
     FieldType, User,
     yjs::{BatchSource, DocumentId},
 };
-use ferrobase_yjs::{ServerEdit, YDoc, apply_with_roots, has_new_blocks_of, has_new_deletes_of, state_vector_of, touches_protected};
+use ferrobase_yjs::{
+    ServerEdit, YDoc, apply_with_roots, check_dependencies, has_new_blocks_of, has_new_deletes_of, state_vector_of, touches_protected,
+};
 use tokio::sync::oneshot;
 
 use super::{
@@ -138,9 +140,15 @@ impl Work {
     }
 }
 
-/// The margin of the state estimate for each struct and each delete range of an update: a split of an item adds a
-/// struct with its ids to the encoded state.
-const STATE_MARGIN: u64 = 64;
+/// The margin of the state estimate for each struct and each delete range of an update (M-4). The content of an update
+/// is in its bytes already; what it can add to the encoded state past its bytes is the splits that it makes. A struct
+/// splits at most two items (at its origin and at its right origin), and a delete range at most two (at its two ends).
+/// Each split adds one struct header: an info byte and at most two ids of two varints of 10 bytes each (41 bytes), and a
+/// delete range adds at most one entry of the delete set (a client varint and two varints: 30 bytes). So each struct
+/// adds at most 82 bytes and each delete range at most 112: 128 is an upper bound for both. When the estimate passes
+/// `yjs.maxStateBytes`, the room encodes the state to know; near the limit that is an encode for each update, which
+/// the binary rate limit of the connection bounds.
+const STATE_MARGIN: u64 = 128;
 
 /// The answer of a client update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,13 +163,40 @@ pub(crate) enum UpdateAnswer {
 
 /// Why a rebuild could not apply an update again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Again {
-    /// It waits for content that a dropped batch held: a sync clears it (`storage`).
+enum Why {
+    /// It waits for content that a dropped batch held, or it names server content that a dropped batch held: a sync
+    /// clears it (`storage`).
     Pending,
-    /// The engine refused it, or it holds new blocks of the server id (`invalid_update`).
+    /// The engine refused it (`invalid_update`).
     Invalid,
     /// It changes a protected root (`protected_key`).
     Protected,
+}
+
+/// What a rebuild checks each update against: the protected roots, and the server id of the load and whether it is the
+/// id of the room before the load.
+struct Again<'a> {
+    protected: &'a [String],
+    server_id: u64,
+    same_id: bool,
+}
+
+impl<'a> Again<'a> {
+    /// The checks of a rebuild.
+    fn checks(protected: &'a [String], server_id: u64, same_id: bool) -> Again<'a> {
+        Again { protected, server_id, same_id }
+    }
+}
+
+/// The first update that a rebuild refuses after its apply, or none.
+enum Refusal {
+    None,
+    /// The place of its batch (`Some(index)` in `closed`, `None` for the open batch), its index, and why.
+    At {
+        place: Option<usize>,
+        index: usize,
+        why: Why,
+    },
 }
 
 /// The message of an `error` of a refused client update. It names no document content.
@@ -299,6 +334,7 @@ impl Rooms {
             self.queue_room(room);
         }
         sync_count(room, work);
+        self.notify_changed();
     }
 
     /// Closes the open batch `id` of `room` (its window ended), when it is still open.
@@ -332,16 +368,18 @@ impl Rooms {
             let fails = self.take_failing_load();
             #[cfg(not(feature = "test-support"))]
             let fails = false;
-            let loaded =
-                if fails { Err(OpenRefusal::Storage) } else { load_document(&database, room.document(), &limits, Some(current.server_id)) };
+            // A rebuild is a load: it reads the database id again (ruling 46), so after a data step of a migration the room
+            // takes the server id of the new id. A rebuild takes no apply weight: it must end, or the room breaks (a first
+            // load takes none either; the room's document is in memory already).
+            let loaded = if fails { Err(OpenRefusal::Storage) } else { load_document(&database, room.document(), &limits, None, None) };
             let Ok(load) = loaded else {
                 self.break_with(room, work);
                 return;
             };
+            let again = Again::checks(&protected, load.server_id, load.server_id == current.server_id);
             let refused_in_flight = work.flight.as_ref().and_then(|flight| {
                 flight.entries.iter().enumerate().find_map(|(index, entry)| {
-                    (!kept_out.contains(&index) && self.apply_again(&load.doc, entry, &protected, current.server_id).is_err())
-                        .then_some(index)
+                    (!kept_out.contains(&index) && self.apply_again(&load.doc, entry, &again).is_err()).then_some(index)
                 })
             });
             if let Some(index) = refused_in_flight {
@@ -349,24 +387,31 @@ impl Rooms {
                 work.flight_dropped = true;
                 continue;
             }
-            if let Some((place, index, why)) = self.first_refusal(&load.doc, work, &protected, current.server_id) {
-                let batch = match place {
-                    Some(at) => work.closed.get_mut(at),
-                    None => work.open.as_mut(),
-                };
-                if let Some(batch) = batch {
+            match self.first_refusal(room, &load.doc, work, &again) {
+                Refusal::None => {}
+                Refusal::At { place, index, why } => {
+                    let batch = match place {
+                        Some(at) => work.closed.get_mut(at),
+                        None => work.open.as_mut(),
+                    };
+                    let Some(batch) = batch.filter(|batch| index < batch.entries.len()) else {
+                        // The place came from the batches under the same lock, so it is there; a rebuild that cannot drop
+                        // the refused update would load for good, so the room breaks.
+                        self.break_with(room, work);
+                        return;
+                    };
                     let entry = batch.entries.remove(index);
                     batch.bytes = batch.bytes.saturating_sub(entry.update.len());
                     self.refuse_again(room, entry, why);
+                    continue;
                 }
-                continue;
             }
             work.closed.retain(|batch| !batch.entries.is_empty());
             if work.open.as_ref().is_some_and(|batch| batch.entries.is_empty()) {
                 work.open = None;
             }
             work.take_load(&load);
-            room.replace(Opened { doc: load.doc, server_id: current.server_id, target: current.target.clone() });
+            room.replace(Opened { doc: load.doc, server_id: load.server_id, target: current.target.clone() });
             sync_count(room, work);
             self.notify_changed();
             return;
@@ -374,75 +419,104 @@ impl Rooms {
     }
 
     /// Applies again the updates of the closed batches and of the open batch to `doc`, in order, and gives the first one
-    /// that a check refuses: the place of its batch (`Some(index)` in `closed`, `None` for the open batch), its index,
-    /// and why.
-    fn first_refusal(&self, doc: &YDoc, work: &Work, protected: &[String], server_id: u64) -> Option<(Option<usize>, usize, Again)> {
-        let closed = work.closed.iter().enumerate().map(|(at, batch)| (Some(at), batch));
-        for (place, batch) in closed.chain(work.open.iter().map(|batch| (None, batch))) {
-            for (index, entry) in batch.entries.iter().enumerate() {
-                if let Err(why) = self.apply_again(doc, entry, protected, server_id) {
-                    return Some((place, index, why));
+    /// that a check refuses after its apply: the place of its batch (`Some(index)` in `closed`, `None` for the open
+    /// batch), its index, and why. An update whose dependencies are not in `doc` is pending (M-6): it leaves its batch with
+    /// `storage` before any apply, so the load goes on with no reload.
+    fn first_refusal(&self, room: &Arc<Room>, doc: &YDoc, work: &mut Work, again: &Again<'_>) -> Refusal {
+        let closed = work.closed.iter_mut().enumerate().map(|(at, batch)| (Some(at), batch));
+        for (place, batch) in closed.chain(work.open.iter_mut().map(|batch| (None, batch))) {
+            let mut index = 0;
+            while index < batch.entries.len() {
+                let Some(entry) = batch.entries.get(index) else { break };
+                if self.is_pending(doc, entry) {
+                    let entry = batch.entries.remove(index);
+                    batch.bytes = batch.bytes.saturating_sub(entry.update.len());
+                    self.refuse_again(room, entry, Why::Pending);
+                    continue;
                 }
+                if let Err(why) = self.apply_again(doc, entry, again) {
+                    return Refusal::At { place, index, why };
+                }
+                index += 1;
             }
         }
-        None
+        Refusal::None
+    }
+
+    /// True when a client update or a server-code append depends on content that `doc` does not hold (its `check_dependencies`
+    /// against the state vector of `doc` fails): it is pending, and no apply is needed to know it. A restore is checked by
+    /// its apply.
+    fn is_pending(&self, doc: &YDoc, entry: &Entry) -> bool {
+        if matches!(entry.from, From::Restore(..)) {
+            return false;
+        }
+        doc.state_vector().is_ok_and(|vector| check_dependencies(&entry.update, &vector).is_err())
     }
 
     /// Applies one update again in a rebuild, checked by its kind: a client update and a server-code append through
     /// `apply_with_roots` (pending; a protected root for a client); a restore through `YDoc::apply_server_edit` and then
-    /// `YDoc::has_pending` (`apply_with_roots` would poison the document for the room's own blocks, ruling 31).
-    fn apply_again(&self, doc: &YDoc, entry: &Entry, protected: &[String], server_id: u64) -> Result<(), Again> {
+    /// `YDoc::has_pending` (`apply_with_roots` would poison the document for the room's own blocks, ruling 31). A restore
+    /// that was built with another server id (the database id changed, ruling 46) is not applied: it is `storage`, and
+    /// server code builds it again.
+    fn apply_again(&self, doc: &YDoc, entry: &Entry, again: &Again<'_>) -> Result<(), Why> {
+        let (protected, server_id) = (again.protected, again.server_id);
         if let From::Restore(edit, _) = &entry.from {
+            if !again.same_id {
+                return Err(Why::Pending);
+            }
             if doc.apply_server_edit(edit).is_err() {
                 self.count_poison();
-                return Err(Again::Invalid);
+                return Err(Why::Invalid);
             }
             return match doc.has_pending() {
                 Ok(false) => Ok(()),
-                Ok(true) => Err(Again::Pending),
-                Err(_) => Err(Again::Invalid),
+                Ok(true) => Err(Why::Pending),
+                Err(_) => Err(Why::Invalid),
             };
         }
         let client = matches!(entry.from, From::Client { .. });
-        let scanned = doc.scan(&entry.update).map_err(|_| Again::Invalid)?;
+        let scanned = doc.scan(&entry.update).map_err(|_| Why::Invalid)?;
         if client {
-            let vector = doc.state_vector().map_err(|_| Again::Invalid)?;
+            let vector = doc.state_vector().map_err(|_| Why::Invalid)?;
             let new_blocks = !self.skips_blocks_check() && has_new_blocks_of(&vector, scanned.scan(), server_id).unwrap_or(true);
             if new_blocks || has_new_deletes_of(&vector, scanned.scan(), server_id).unwrap_or(true) {
-                return Err(Again::Invalid);
+                // The update passed these checks at its first apply, on the room's document then: the server content that
+                // it names left with a dropped batch (a restore that was refused), or the server id changed. A sync clears
+                // it, and its resent diff is checked again as a new update (M-8).
+                return Err(Why::Pending);
             }
         }
         self.count_decode();
         let applied = apply_with_roots(doc, &scanned).map_err(|_| {
             self.count_poison();
-            Again::Invalid
+            Why::Invalid
         })?;
         if applied.pending {
-            return Err(Again::Pending);
+            return Err(Why::Pending);
         }
         if client && touches_protected(&applied.roots, protected) {
-            return Err(Again::Protected);
+            return Err(Why::Protected);
         }
         Ok(())
     }
 
     /// The answer to the sender of an update that a rebuild refused: `storage` for a pending one (a sync clears it), the
     /// lasting code of a first apply for each other refusal (ruling 37).
-    fn refuse_again(&self, room: &Arc<Room>, entry: Entry, why: Again) {
+    fn refuse_again(&self, room: &Arc<Room>, entry: Entry, why: Why) {
         match entry.from {
             From::Client { conn, counter, .. } => {
                 let code = match why {
-                    Again::Pending => "storage",
-                    Again::Invalid => "invalid_update",
-                    Again::Protected => "protected_key",
+                    Why::Pending => "storage",
+                    Why::Invalid => "invalid_update",
+                    Why::Protected => "protected_key",
                 };
                 tracing::debug!(code, "refused");
                 self.send_to(room, conn, error_frame(room.document(), counter, code));
             }
             From::Server(reply) | From::Restore(_, reply) => {
                 let refusal = match why {
-                    Again::Pending => ServerAppendError::Storage,
-                    Again::Invalid | Again::Protected => ServerAppendError::InvalidUpdate,
+                    Why::Pending => ServerAppendError::Storage,
+                    Why::Invalid | Why::Protected => ServerAppendError::InvalidUpdate,
                 };
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(refusal));

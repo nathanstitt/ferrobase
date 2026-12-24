@@ -257,6 +257,17 @@ pub struct Appended {
 /// The store notice of `Options::on_yjs_append`: gets the outcomes of the Yjs batches of a committed transaction.
 pub type OnYjsAppend = Box<dyn Fn(&[Appended]) + Send>;
 
+/// The end of a compaction: whether it wrote, and the log counters of the document after its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compacted {
+    /// False when the `seq` of the compaction was below the checkpoint: nothing was written.
+    pub written: bool,
+    /// The bytes of the log after the checkpoint.
+    pub log_bytes: u64,
+    /// The rows of the log after the checkpoint.
+    pub log_rows: u64,
+}
+
 /// The state of a document at a sequence: the checkpoint state, if any, and the log updates after it.
 pub type StateAt = (Option<Vec<u8>>, Vec<Vec<u8>>);
 
