@@ -848,13 +848,10 @@ impl Pool {
         if let Some(refusal) = settings.refusal() {
             return Err(PoolError::Settings(refusal));
         }
-        // A seed run starts a pool of its own with the same settings (`seed` is set only there).
-        if settings.always_reuse_runtimes && settings.seed.is_some() {
+        if settings.always_reuse_runtimes {
+            // A seed run starts a pool of its own with the same settings (`seed` is set only there).
             tracing::info!(
-                "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting; seed pool)"
-            );
-        } else if settings.always_reuse_runtimes {
-            tracing::info!(
+                seed_pool = settings.seed.is_some(),
                 "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting)"
             );
         }

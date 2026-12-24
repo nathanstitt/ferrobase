@@ -493,8 +493,8 @@ fn second_round_with(always_reuse_runtimes: bool) -> Vec<String> {
         results.sort();
         rounds.push(results);
     }
-    assert_eq!(pool.counts().abandoned, 0);
-    rounds.pop().unwrap_or_default()
+    assert_eq!((rounds.len(), pool.counts().abandoned), (2, 0), "two rounds, and no thread is abandoned");
+    rounds.swap_remove(1)
 }
 
 /// G105 (e). With `always_reuse_runtimes`, the thread keeps both runtimes of round 1 (not only `idle_runtimes`, 1), so

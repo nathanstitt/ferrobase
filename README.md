@@ -5764,6 +5764,8 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
+`--always-reuse-runtimes` is a flag of `ferrobase dev` and `ferrobase test-server` only: `serve` has no such flag, and no key sets it. With it, each shared thread keeps each runtime of a call that ended clean and gives it to the next call, so a fault that depends on module state shows at once. The seed pool of `dev --seed` keeps its runtimes too.
+
 A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
