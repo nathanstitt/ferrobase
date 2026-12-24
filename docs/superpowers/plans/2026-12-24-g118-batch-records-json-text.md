@@ -159,3 +159,274 @@
 - R10: `_writes.created` keeps the creates of a job batch with `records: false` (the ids come from the ops, not from read-back records) — spec keeps replays and divergence as they are — cost if wrong: none; dropping it would break a run again.
 - R11: B2 is measured as Rust heap (counting allocator), not RSS. SQLite's page cache is bounded by its own cache size, not by the row count — cost if wrong: RSS above heap by the page cache (a fixed amount).
 - R12: `StoredJson` reaches every read path (snapshots, find/get, search, feed), as the spec asks ("a json value read from the database stays its JSON text") — cost if wrong: a site that needs the value parses it; Task 1 audits each.
+
+---
+
+# Part G121 (folded in by the coordinator, 2026-12-24)
+
+Owner accepted D1-D5 as recommended (D1 `{ record: false }`, the README names the difference from a batch op's `record`; D2 `written_not_sent`; D3 own `seq` property only for that code; D4 unknown write-option keys are a TypeError that names the key and the allowed keys; D5 `"seq": N` in every error body of a route call that committed, same rule as RPC `ErrorBody.seq`). The design (parseWritten with ctx.catch, the half-of-call-memory guard, the facts test first) is accepted. If the Task 4 facts test fails, STOP and bring the fallback to the coordinator before building it. Draft rulings R14-R22 are renumbered R16-R24 here (R14, R15 are taken by Task 1).
+
+
+Draft plan tasks for the G118 plan (`docs/superpowers/plans/2026-12-24-g118-batch-records-json-text.md`). Checked on
+commit 40af336c7 (Task 1 done). Line numbers are of that commit.
+
+## Facts (checked on the code)
+
+### a. The call memory limit and the reply of a write
+
+- A call on a shared thread (job, route, RPC, `after` hook, registry function) has its own QuickJS runtime. Its limit is
+  `shared_call_memory_bytes`, 16 MiB (`pool.rs:149`), or `routeMemoryMb` for a route or RPC call (`pool.rs:607-628`,
+  `route_memory_of` `pool.rs:1844`). The engine sets it with `runtime.set_memory_limit(memory)` (`engine.rs:335`).
+  A hook runs on the write runtime, 128 MiB (`runtime.rs:219`, `RuntimeKind::Write`).
+- The same number is a second limit in Rust (the M5 ruling): the bytes that Rust holds for a call (answers in the
+  mailbox, request texts not answered) (`Control::count_bytes`, `runtime.rs:479-492`; limit `runtime.rs:883-887`, per
+  call `runtime.rs:948-951`). An answer that takes the call over it is not queued, and the call ends `OutOfMemory` at
+  once (`runtime.rs:961-967`, `engine.rs:1605-1611`). No JS can catch this end.
+- The reply of an outside write: `TxRequest::Write` (`primitives.rs:1967-1982`) → `write` → `before_session` /
+  `with_session` → `Database::write_unless_gone` (`database.rs:9593`, `records: true` at `:9608`) or
+  `write_job_unless_gone` (`:9747`, `records: true` at `:9764`) → `write_batch` (`:3013`) → `finish_batch` (`:3197`)
+  commits, with `_writes.answer` = `job_answer` (`:3130`, the full rows for a job key). Then `outside.note_commit(seq)`
+  (`primitives.rs:1980`), `TxReply::Written(records)` (the seq is dropped), `reply_text` (`primitives.rs:2229`;
+  `serde_json::to_value` builds a Rust tree, Rust heap, not counted) gives `{"written":[…]}`.
+- The text reaches JS in `Action::Resolve` (`engine.rs:597-604`): `resolve.call((text,))` makes a JS string of it. A
+  failure there is `ran.failed`, and the call ends at once (`engine.rs:1428-1430`).
+- The parse: `askVia` (`server_module.js:1880-1897`), `JSONParse(await send(JSONStringify(request)))` at `:1887`. The
+  G121 text says `~1719`; that is wrong. It is the one parse site of every primitive answer.
+- Why it cannot be caught: QuickJS-ng marks each `InternalError` as uncatchable (`JS_ThrowInternalError` →
+  `js_set_uncatchable_error`, rquickjs-sys 0.15.0 `quickjs.c:8749`; `JS_ThrowOutOfMemory` `:8805`). A JS `catch` skips
+  it; it rejects each awaiting async function up to the call, and `read_end` makes it `CallEnd::OutOfMemory`
+  (`error.rs:242-245`). When QuickJS has no memory for the error object it throws `null`, which JS can catch; which
+  form comes depends on the heap (facts test `the_null_form_of_the_memory_limit_can_be_caught`,
+  `tests/quickjs_facts.rs:1265-1308`). So the end is uncatchable in most cases, and random in the rest.
+- Rust can take the exception: `Ctx::catch()` (`JS_GetException`, rquickjs-core `ctx.rs:256`) removes it from the
+  context, uncatchable or not, with no `unsafe`. `Ctx::json_parse` (`ctx.rs:279`) is `JS_ParseJSON`, the parser of
+  `JSON.parse`. The partial tree of a failed parse is freed by reference count (no cycles).
+- Memory use from Rust: `AsyncRuntime::memory_usage()` (`malloc_size`, used at `engine.rs:973`, `:1531`). It takes the
+  runtime lock, so only the engine can call it between turns. A native function runs inside that lock; rquickjs has no
+  safe memory-usage call on `Ctx`.
+
+### b. Design options for (2)
+
+| | Cost | Risk |
+|---|---|---|
+| (i) Engine checks `malloc_size` + an estimate of the parsed size before `Action::Resolve` | The engine must know which answer is a write reply (a new answer kind); a node count of the text; a per-node cost | The per-node cost is a guess per QuickJS version (G121's fail points give ~170 B per `{}`, ~2 B per text byte). `malloc_size` holds garbage until a GC; a `run_gc` before each large answer costs a full GC. Too low: a false error (data is stored, so it is safe but noisy). Too high: today's uncatchable end. |
+| (ii) A native parse of the write reply that catches the memory error in Rust | One native function (`json_parse` + `catch`), one JS call site, one facts test | Exact: it fails only when the parse fails. The new error object must still fit: after the free it does. It does not cover the M5 limit or the JS string of the text. |
+| (iii) A fixed byte cap on a write answer | One compare in `serve_outside` | The fail point differs by 25× with the shape of the row (`{}` 256 KiB, text 6 MiB). A cap low enough for `{}` refuses a 1 MiB text row that fits; a cap high enough for text does not stop the `{}` case. |
+
+Recommendation: (ii) for the heap, plus (iii) only as a guard for the two paths that (ii) cannot reach: a reply text
+longer than half the call memory (`Outside::memory_bytes`, `primitives.rs:155`) gets the new error from Rust and no
+rows. Such a text cannot parse in the call (its JS string plus its parse are each about its size or more), and it
+would also hit the M5 limit or the JS string. Not (i).
+
+Existing error codes (for the style): `rejected`, `invalid_row`, `invalid_code`, `invalid_request`, `invalid_token`,
+`token_expired`, `session_ended`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`,
+`rate_limited`, `server_busy`, `hook_timeout`, `read_only`, `unavailable_here`, `key_reused`, `transaction_closed`,
+`limit_exceeded`, `server_error`, `storage`, `pool_retired`, `seat_refused`, `audit_read_only`, `unknown_job`; the
+outcome `out_of_memory`. Candidates: `written_not_sent` (recommended), `record_not_sent`, `committed_too_large`
+(`too_large` and `record_too_large` read as a refusal: nothing stored).
+
+### c. The job retry
+
+- Every outside write of a job run has a key (an order number `n:<order>` or `{ key }`, `writeKeyOption`
+  `server_module.js:1660`). The payload hash is of the authority and the ops only (`Keyed::job_write`,
+  `write_key.rs:128`); `records` is not in it.
+- A run again: `before_session` reads `stored_job_answer` (`database.rs:9818`), which gives the number only
+  (`records: Vec::new()`, `:9826`); the replay then goes to the writer, and `write_batch` reads the key itself and
+  returns `stored_answer_records` of `_writes.answer` (`database.rs:3024-3035`). That path ignores `records` today.
+- So with (2) and no stored-answer change, a run again gets the same rows, the same native parse fails, and the call
+  gets the same `written_not_sent` with the stored seq. Job code that caught it the first time catches it again and
+  goes on. Job code that does not catch it fails again at the same place; the attempt error is now the message of the
+  error (`jobs.rs:800-803`), not `out_of_memory`. The G121 text "a job retry then goes on past that write" holds only
+  for code that catches.
+- With `record: false`, `job_answer` stores `[]`, and a replay must give no rows whatever the key stores.
+
+### d. Route and RPC after a commit
+
+- RPC: `normalized` (`rpc.rs:196-201`) returns `OutOfMemory`, `Timeout`, `NeverEnds`, `Abandoned` with no `report`;
+  `record_end` (`trace.rs:68`) only records span fields. So no log line (G121 is right). The seq: `CallSeq`
+  (`rpc.rs:82`) in `Outside::seq`, `note_commit` (`primitives.rs:162`); the hub puts it in the error body
+  (`calls_service.rs:219`, `ErrorBody::seq` `ferrobase-sync/src/protocol.rs:636`).
+- Route: a route call has `seq: None` (`route_call.rs:698`), so no commit is recorded. The no-head failure answer is
+  `answer_of` (`route_call.rs:504`) → `RouteResponse::Error` (`route_call.rs:219`, no seq), rendered as
+  `{code, message, field?, reason?, retryAfter?}` (`routes_http.rs:1123-1137`). A route DOES write a log line for
+  `OutOfMemory` (`report(error, Reported::Route)` at `route_call.rs:704-709`: `route_failed: the route ran out of
+  memory`); G121's "route 500 with no sign of commit" is right for the answer only.
+- "Shows the commit" for a route: the error body gets `"seq": N` (the same name as the RPC error body), on every error
+  answer of a route call that made a commit.
+
+### e. Views and paths
+
+- Views of a request: `global`, `ctx`, `tx`, `route`, `admin` (`primitives.rs:600-606`; `makeViews`
+  `server_module.js:2531-2540`; `web/route.js:83`, `web/listener.js:89`). `ctx.db` of a route is `route`, `ctx.admin.db`
+  is `admin`, the module's `db` (jobs, `after` hooks, registry functions, `dbFor` `server_module.js:2567-2573`) is
+  `global`. All three are outside only: `checkScope` refuses them while a transaction is open
+  (`server_module.js:1924`). Each goes through `serve_outside` → the same `TxRequest::Write` outside path.
+- `ctx` is the `db` of a `before`/`beforeCommit`/offboard hook (served by the lease, in the hook's transaction); `tx`
+  is the handle of `db.transaction`. A failure there rolls back everything, as today.
+
+### Other facts that differ from the G121 text
+
+- `record: false` does not move the fail point of a large create much. The request side holds the app's value, the
+  `safeCopy` copy (`askVia`, `server_module.js:1886`) and the JSON text; only the reply parse goes away.
+- `writeKeyOption` ignores unknown keys: a typo such as `{ records: false }` is silently ignored and the record still
+  comes back.
+
+---
+
+## Additions to Task 2 (G121-(1): `create`/`update` with `{ record: false }`)
+
+**Files (add to Task 2's list):**
+- Modify: `crates/ferrobase-js/src/server_module.js`: a new `recordOption(name, options)` beside `writeKeyOption`
+  (`:1660`): `undefined` options or no `record` → `true`; `record: false` → `false`; `record: true` → `true`; any other
+  value → `TypeError` that names `record`. Unknown keys in a write options object → `TypeError` (decision D4). `create`
+  (`:2307-2312`) and `update` (`:2314-2318`) send `records: recordOption(...)`, and return `undefined` when it is
+  `false`. `delete` (`:2319`) and `batch` (`:2324`) refuse `record` with a `TypeError` (ruling R18). `transactionOf`
+  (`:2430`) refuses `record` (a transaction has no record).
+- Modify: `crates/ferrobase-data/src/database.rs` `write_batch` Replayed path (`:3024-3035`): with `wanted == false`
+  return no rows, whatever `_writes.answer` holds (ruling R19).
+- Modify: `client/src/server.d.ts` (`WriteOptions` `:195-198`, `UserDb` `:199-204`): `CreateOptions`/`UpdateOptions`
+  with `readonly record?: boolean`; overloads: `options: WriteOptions & { readonly record: false }` →
+  `Promise<void>`, else `Promise<Rec<A>>`. `delete`/`batch` keep `WriteOptions` (no `record`).
+- The R10 fix of Task 2 (ids of `_writes.created` from the insert ops) also covers `create(..., { record: false })`.
+
+**Interfaces:** no new Rust interface (Task 2's `records: bool` carries it). JS: `recordOption(name, options) -> boolean`.
+
+- [ ] **Step 1a (add to Task 2 Step 1), in `crates/ferrobase-js/tests/batch_records.rs`:**
+  - `a_job_update_with_no_record_beside_large_json_then_a_create_passes` (G121 test 1): the schema of Task 2 with
+    `data` (`json`); one row whose `data` is 1 MiB of `{}` objects (raw SQL, as Task 1's helper). A job runs
+    `await db.update('notes', id, { title: 'x' }, { record: false })`, then `await db.create('notes', { title: 'y' })`.
+    `run_job_for_tests` (harness of `tests/job_keys.rs:99-135`, default `PoolSettings`, 16 MiB) gives `Ok` on the first
+    run; the row has `title == 'x'`; a row with `title == 'y'` exists.
+  - `create_and_update_with_no_record_give_undefined`: in a route, outside and in no transaction: the two calls give
+    `undefined`; the rows are written.
+  - `the_stored_answer_of_a_job_update_with_no_record_is_empty`: `_writes.answer` of its key (SQL, as Task 2's batch
+    test) is `[]`; for a create with `{ record: false }`, `_writes.created` holds `[collection, id]`.
+  - `a_run_again_of_a_key_with_no_record_gives_no_rows`: same job twice with one job id; the second run writes nothing
+    and its `update` gives `undefined`.
+  - `the_record_option_is_checked`: `{ record: 0 }` → `TypeError` naming `record`; `{ records: false }` → `TypeError`
+    (unknown key); `db.batch(ops, { record: false })` and `db.delete(c, id, { record: false })` → `TypeError`.
+- [ ] **Step 2a:** the run of Task 2 Step 2 shows the job test red with `out_of_memory`.
+- [ ] **Step 3a:** implement the Files items above. Run Task 2 Step 4 commands, and the type test of `server.d.ts`
+  (name it in the commit).
+
+---
+
+### Task 4: a committed row that does not fit in the call gives a catchable error (G121-(2))
+
+**Files:**
+- Test first: `crates/ferrobase-js/tests/quickjs_facts.rs` (beside `:1265`): the facts of the native parse.
+- Modify: `crates/ferrobase-data/src/session.rs:623` (`TxReply::Written(Vec<Row>)` → `TxReply::Written { seq: u64,
+  records: Vec<Row> }`); its builders: `primitives.rs:1979-1982` (outside), the transaction and hook builders that the
+  compiler names (`tx.rs`, `lease.rs`), and the patterns at `primitives.rs:768`, `:794`, `:815`, `:852`, `:935`,
+  `:952`, `:1585` if any binds the tuple.
+- Modify: `crates/ferrobase-js/src/primitives.rs` `reply_text` (`:2229`): a write reply is `{"seq":N,"written":[…]}`,
+  written with `serde_json::to_string` (no `Value` tree). `serve_outside` (`:1488-1527`): for a `Written` reply whose
+  text is longer than `outside.memory_bytes / 2`, answer the error text of `written_not_sent` with the seq and no rows
+  (ruling R17). The `diverged` insert (`:1521-1526`) keeps working on that text.
+- Modify: `crates/ferrobase-js/src/runtime.rs` natives (`:1898-2017`): a new global native `parseWritten(text)`:
+  `ctx.json_parse(text)`; on `Err(Exception)` it takes `ctx.catch()`; when `Thrown::read` (`error.rs:183`) is
+  `OutOfMemory`, it returns a small frozen object `{ notSent: true, seq, diverged }`, with `seq` and `diverged` read in
+  Rust from the text by a serde struct that ignores `written` (`IgnoredAny`); any other exception is thrown again as
+  it was.
+- Modify: `crates/ferrobase-js/src/server_module.js`: `write` in `makeView` (`:2280-2283`) for the views `global`,
+  `route` and `admin` asks with a variant of `askVia` that parses with `native.parseWritten`; on `notSent` it sets
+  `jobRunId = null` when `diverged`, and throws `FerrobaseError('written_not_sent', …, { seq })`. `FerrobaseError`
+  (`:204-212`) takes `seq` (an own property, only when given). The views `tx` and `ctx` keep `JSONParse` (ruling R16).
+- Modify: `client/src/server.d.ts`: the error code in the doc text of `create`/`update`; `seq?: number` on the error
+  type.
+- Create: tests in `crates/ferrobase-js/tests/batch_records.rs` (one file for G118/G121).
+
+**Interfaces:**
+- Produces: `TxReply::Written { seq: u64, records: Vec<Row> }`; native `parseWritten(text: string) -> object`; JS error
+  `FerrobaseError { code: 'written_not_sent', seq: number }`; write reply text `{"seq":N,"written":[…]}`.
+- Consumes: Task 2 (`records` flag), Task 1 (`StoredJson` rows).
+
+- [ ] **Step 1: Write the facts test** `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust` in
+  `quickjs_facts.rs`: a 16 MiB runtime with `ferrobase:server` loaded; a test native parses `[` + `{}` × 1,000,000
+  joined by `,` + `]` with `ctx.json_parse`. Assert: the result is `Err(Exception)`; `ctx.catch()` reads as
+  `Thrown::OutOfMemory`; `ctx.has_exception()` is false after it; `malloc_size` is at most half the limit after the
+  native returns; JS then runs `try { throw new Error('x') } catch (e) { 'caught' }` and gives `'caught'`.
+- [ ] **Step 2: Run; expect PASS** (it is a fact; record the `malloc_size` in the ledger). If it fails, stop and report:
+  option (ii) does not hold. Run: `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-g118 -- env
+  CARGO_BUILD_JOBS=16 cargo test -p ferrobase-js --test integration quickjs_facts::a_native_parse`.
+- [ ] **Step 3: Write the tests** in `batch_records.rs`:
+  - `a_job_catches_written_not_sent_and_creates_a_row` (G121 test 2): the row of Task 2 Step 1a (1 MiB of `{}`). The
+    job runs `try { await db.update('notes', id, { title: 'x' }) } catch (e) { await db.create('notes', { title:
+    e.code + ':' + typeof e.seq }) }`. First run `Ok`; `title == 'x'`; a row with `title == 'written_not_sent:number'`.
+  - `a_run_again_gets_the_same_written_not_sent`: the same job body, then `throw new Error('again')` on the first run
+    only (a `kv` flag); the second run with the same job id gives `Ok`, the row `x` is written once, and the created
+    row exists once (its id comes from the run, Task 2's `_writes.created`).
+  - `a_route_catches_written_not_sent_with_the_seq`: a route with `ctx.admin.db.update` of that row; it answers
+    `e.code` and `e.seq`; the seq equals the `_meta` seq after the write.
+  - `a_reply_longer_than_half_the_call_memory_is_not_sent`: a row with one text field of 9 MiB (raw SQL); a job
+    update with no option catches `written_not_sent`; the call does not end `out_of_memory`.
+  - `a_write_in_a_transaction_that_does_not_fit_still_rolls_back`: `db.transaction(tx => tx.update(...))` of the 1 MiB
+    `{}` row in a job ends `out_of_memory` (or `never_ends`, as `primitives.rs` test `:1166` allows) and the title is
+    unchanged (ruling R16).
+- [ ] **Step 4: Run; expect FAIL** (the job ends `out_of_memory`). Run: `buri-run … -- env CARGO_BUILD_JOBS=16 cargo
+  test -p ferrobase-js --test integration batch_records::`. Record the first red.
+- [ ] **Step 5: Implement** the Files items.
+- [ ] **Step 6: Run** Step 3 tests, `cargo test -p ferrobase-js --test integration job_keys::`, `… primitives::`,
+  `cargo test -p ferrobase-data --lib tx::`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings` (`TxReply` is a shared type). Expected: PASS.
+- [ ] **Step 7: Commit** `feat(js): a committed write whose record does not fit gives written_not_sent`.
+
+### Task 5: a failed route shows its commit; an RPC that runs out of memory logs (G121-(3))
+
+**Files:**
+- Modify: `crates/ferrobase-js/src/route_call.rs`: `TopCall` of a route (`:691-700`) gets `seq:
+  Some(Arc::new(CallSeq::new()))`; `RouteResponse::Error` (`:219-232`) gets `seq: Option<u64>`; the no-head failure
+  path (`:729-737`) sets it from the call's `CallSeq`. Other constructors (29 sites in all crates) give `None`.
+- Modify: `crates/ferrobase/src/routes_http.rs:1123-1137`: `"seq": N` in the error body when `Some`.
+- Modify: `crates/ferrobase-js/src/rpc.rs` `normalized` (`:196-201`): `report(&error, Reported::Function)` for
+  `OutOfMemory` before it returns (ruling R21).
+- Modify: the route docs (find with `grep -rn "retryAfter" docs client/src`).
+
+**Interfaces:** `RouteResponse::Error { …, seq: Option<u64> }` (public type of `ferrobase-js`); the route error body
+field `seq`.
+
+- [ ] **Step 1: Write the tests:**
+  - `crates/ferrobase-js/tests/route_calls.rs`: `a_route_that_fails_after_a_commit_answers_its_seq`: a route that
+    writes with `ctx.admin.db.create`, then throws `new Error('x')`: the answer is `Error { status: 500, code:
+    "server_error", seq: Some(n) }` with `n` the seq of the create; a route that throws before any write has `seq:
+    None`; a route that throws `rejected` after a write keeps 400 and has the seq.
+  - `crates/ferrobase/tests/…` (the HTTP route tests; find with `grep -rln "retryAfter" crates/ferrobase/tests`): the
+    body holds `"seq"` for the first case and no `seq` key for the second.
+  - `crates/ferrobase-js/tests/rpc.rs`: `an_rpc_that_runs_out_of_memory_logs_rpc_failed`: a function that fills its
+    heap (`const a = []; for (;;) a.push({ i: a.length })`) after one write: `RpcFailure` with `OutOfMemory` and the
+    seq, and one `error` event `rpc_failed: the function ran out of memory` (the `events` helper of the tests).
+- [ ] **Step 2: Run; expect FAIL** (no seq; no event). Run: `buri-run … -- env CARGO_BUILD_JOBS=16 cargo test -p
+  ferrobase-js --test integration route_calls::a_route_that_fails rpc::an_rpc_that` (two runs if the filter does not
+  take two), and `cargo test -p ferrobase --test <name of the HTTP test binary> <filter>`.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** Step 1 tests, `cargo test -p ferrobase-js --lib route_call::tests::`, `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS.
+- [ ] **Step 5: Commit** `feat(js): a route that fails after a commit answers its seq; rpc_failed for out of memory`.
+
+Task 3 (docs) adds: the `record` option, `written_not_sent` with `seq`, the route error `seq`.
+
+---
+
+## Decisions for the owner (hard to reverse: public names and wire fields)
+
+| # | Decision | Options | Recommendation |
+|---|---|---|---|
+| D1 | Name of the option of (1) | (a) `record: false` (TinyCld's proposal; matches "the record" that `create`/`update` return; but a batch op also has a key `record`, the row); (b) `returning: false` (SQL `RETURNING`); (c) `readBack: false` | (a) `record: false`, with D4 so that a typo fails. |
+| D2 | Error code of (2) | (a) `written_not_sent`; (b) `record_not_sent`; (c) `committed_too_large` | (a): it says the write is stored; `too_large` already means a refusal (413). |
+| D3 | Where the seq goes in the JS error | (a) a new own property `seq` (number) of `FerrobaseError`, only on this code; (b) the text of `reason`; (c) the message only | (a): typed, and the RPC/route answers already call it `seq`. |
+| D4 | Unknown keys in the options of a write | (a) `TypeError` (new); (b) ignored, as today | (a): a later change to strict breaks apps; today a typo of `record` silently brings the OOM back. Cost: an app that passes extra keys today breaks now (none known). |
+| D5 | The commit of a failed route | (a) `"seq": N` in the error body, on each error answer of a route call that committed; (b) a header `Ferrobase-Seq`; (c) only for `server_error` | (a): the same name and rule as the RPC error body (`ErrorBody::seq`). |
+
+## Proposed rulings (with cost if wrong)
+
+| # | Ruling | Cost if wrong |
+|---|---|---|
+| R16 | `written_not_sent` only for the views `global`, `route`, `admin` (outside, committed). In `tx` and `ctx` (a transaction or a hook) the memory end stays as today, and everything rolls back. | A tx author gets no catchable error; but a catchable one there would invite a commit of a write whose answer was lost. |
+| R17 | A write reply text longer than half the call memory gets `written_not_sent` from Rust, with no rows. | A row of mostly escaped control characters that would just fit gets the error: data stored, record not given. |
+| R18 | `record` on `delete`, `batch` and `db.transaction` is a `TypeError`. | Easy to loosen later. |
+| R19 | A replay with `records: false` gives no rows, whatever the key stores; `records` is not in the payload hash. | A job that changes its option between runs gets `undefined` (or the stored rows go unused); no divergence. |
+| R20 | The stored job answer does not change for (2): a run again gets the same `written_not_sent` with the stored seq. | `_writes.answer` keeps large rows on disk; a cap would change the column's meaning. |
+| R21 | `normalized` reports `OutOfMemory` as `rpc_failed`; `NeverEnds` and `Abandoned` stay as they are (not asked). | Two silent ends remain; a later one-line change. |
+| R22 | The native parse uses only safe rquickjs calls (`json_parse`, `catch`); no `unsafe`, no `JS_ResetUncatchableError`. | None if the facts test passes; if it fails, (ii) is dropped and the owner picks (i) or a cap. |
+| R23 | `create`/`update` with `record: false` give `undefined`, as `delete`/`batch` do. | A later wish for `{ id }` is an additive change. |
+| R24 | A write reply carries `seq` (`{"seq":N,"written":[…]}`); the text of the embedded module only, not a client wire. | None outside the binary. |
