@@ -216,14 +216,22 @@ fn package_not_installed(package: &str) -> AuthError {
     AuthError::new("not_found", 404, format!("the package {package} is not installed: it cannot start a session or make a user"))
 }
 
+/// The roles of a person with power over the app, by name. A package never gives one or starts a session of one, and a
+/// user with one never holds the demo marker, also when `auth.managerRoles` does not name it: the app's own data rules
+/// can give such a role more than a member has.
+pub const POWER_ROLES: [&str; 2] = ["owner", "admin"];
+
 /// The role bound of a user that a package makes or starts a session of: the first text of a broken bound, or `None`.
-/// The role must be in `auth.roles`, must not be a manager role and must not be `auth.firstRole`.
+/// The role must be in `auth.roles`, and must not be a manager role, a role of `POWER_ROLES` or `auth.firstRole`.
 fn role_problem(settings: &AuthSettings, role: &str) -> Option<String> {
     if !settings.roles.iter().any(|each| each == role) {
         return Some(format!("the role {role} is not in auth.roles"));
     }
     if settings.manager_roles.iter().any(|each| each == role) {
         return Some(format!("the role {role} is a manager role: a package cannot give it"));
+    }
+    if POWER_ROLES.contains(&role) {
+        return Some(format!("the role {role} has power over the app: a package cannot give it"));
     }
     if settings.first_role == role {
         return Some(format!("the role {role} is the role of the first user (auth.firstRole): a package cannot give it"));
@@ -265,9 +273,9 @@ fn demo_user_role() -> AuthError {
 }
 
 /// True for a user that cannot hold the demo marker: a superuser, a role of `auth.managerRoles` (also one that is not in
-/// `auth.roles`: the check fails closed), or `auth.firstRole`.
+/// `auth.roles`: the check fails closed), a role of `POWER_ROLES`, or `auth.firstRole`.
 fn above_demo(settings: &AuthSettings, role: &str, superuser: bool) -> bool {
-    superuser || settings.manager_roles.iter().any(|each| each == role) || settings.first_role == role
+    superuser || settings.manager_roles.iter().any(|each| each == role) || POWER_ROLES.contains(&role) || settings.first_role == role
 }
 
 /// The check of a role or superuser change of `target` inside its write (R10): when the change gives `role` or sets

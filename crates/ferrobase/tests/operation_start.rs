@@ -410,7 +410,7 @@ fn a_lost_directory_stops_with_package_removed() {
     assert_eq!(kept, [vec!["kept in the backup".to_string()]], "the backup restores the rows of applater");
 }
 
-/// R19: an app package with `sessions` that leaves the app between two starts: the second start ends its live
+/// R19: an app package that starts sessions and leaves the app between two starts: the second start ends its live
 /// sessions with the reason `package_revoked` before it serves. A session of another kind stays live.
 #[test]
 fn a_removed_app_package_ends_its_sessions() {

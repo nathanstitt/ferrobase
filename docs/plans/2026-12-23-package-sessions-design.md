@@ -1,5 +1,7 @@
 # A session from a package route (TinyCld G10) — design
 
+> Ruling (b), 2026-12-23: the capability `sessions` is removed. R5, R6 and Task 4 are superseded; see spec 22b.
+
 Lane: package-sessions. PR 1 = G10. PR 2 = G14 (mail.send extensions), separate design after G10 is ruled.
 Base: origin/main 0ea1a0b73. The TinyCld shapes are proposals; changes from them are rulings (R) below. Open questions
 for the controller are (Q).

@@ -1027,6 +1027,31 @@ async fn start_refusals_in_order() {
     assert_eq!(row(&auth, &started.session.id).1, "demo", "a demo start");
 }
 
+/// `owner` and `admin` are refused by name (`POWER_ROLES`), also when they are not manager roles and not the first role:
+/// `ensure` does not give them, `start` and a demo start do not start a session of them, and they do not get the demo
+/// marker. `guest` of the same settings passes, so the refusal is the role.
+#[tokio::test]
+async fn power_roles_are_refused_by_name() {
+    let settings =
+        SettingsPatch::default().set("auth.roles", "lead,owner,admin,guest").set("auth.managerRoles", "lead").set("auth.firstRole", "lead");
+    let auth = TestAuth::start(settings).await;
+    let cli = Actor::Cli { uid: 0 };
+    for role in ["owner", "admin"] {
+        let call = EnsureCall { role: role.to_string(), ..EnsureCall::proved("ann@example.com") };
+        let error = call.on(&auth).await.expect_err("ensure of a power role");
+        assert_eq!((error.code, error.status), ("invalid_target", 422), "ensure {role}: {}", error.message);
+        let user = auth.make_user(role).await;
+        let error = StartCall::proved(&user).on(&auth).await.expect_err("start of a power role");
+        assert_eq!(error.code, "invalid_target", "start {role}");
+        let error = set_demo(&auth, &cli, &user.id, Some("demo")).await.expect_err("the marker on a power role");
+        assert_eq!(error.code, "invalid_target", "the marker on {role}");
+        assert!(package_rows(&auth, &user.id).is_empty(), "{role}: no session row");
+    }
+    assert!(ids_of_email(&auth, "ann@example.com").is_empty(), "no refusal wrote a user");
+    let guest = EnsureCall::proved("ann@example.com").on(&auth).await.expect("ensure of guest");
+    assert!(guest.created, "a new guest");
+}
+
 /// A start with an email proof writes the row (kind `package`, package `demo`, the reason, method `email`, `proved_at`
 /// 0) and one event `session.package_start` with the actor `package:demo`; a native answer has a refresh token and the
 /// session kind `package`.

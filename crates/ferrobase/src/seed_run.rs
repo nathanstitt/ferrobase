@@ -1054,8 +1054,8 @@ async fn purge_deleted_seed_user(
     Ok(true)
 }
 
-/// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
-const POWER_ROLES: [&str; 2] = ["owner", "admin"];
+// A seed never deletes the account of a person with power over the app (`POWER_ROLES`) that no seed owns.
+use ferrobase_auth::package_sessions::POWER_ROLES;
 
 async fn delete_user_of(
     auth: &Arc<Auth>,

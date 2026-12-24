@@ -193,7 +193,7 @@ pub struct OpRequest {
 /// Reads each `--grant` of the command (ruling 11 of plan 4f), before any other step.
 ///
 /// # Errors
-/// `invalid_grant`, with one detail for each text that is not `<name>:<fetch|sql|listen|sessions>`.
+/// `invalid_grant`, with one detail for each text that is not `<name>:<fetch|sql|listen>`.
 pub fn parse_grants(texts: &[String]) -> Result<Vec<GrantSpec>, OpRefused> {
     let mut grants = Vec::with_capacity(texts.len());
     let mut invalid = Vec::new();
@@ -239,12 +239,6 @@ impl OpRefused {
     #[must_use]
     pub fn new(code: &str, message: impl Into<String>) -> OpRefused {
         OpRefused { code: code.to_string(), message: message.into(), details: Vec::new() }
-    }
-
-    /// The refusal `code` whose one detail is its message.
-    #[must_use]
-    pub fn with_detail(code: &str, message: String) -> OpRefused {
-        OpRefused { code: code.to_string(), details: vec![message.clone()], message }
     }
 
     /// A refusal of a text that starts with its code (`code: message`), as the errors of a load give it; `fallback` when

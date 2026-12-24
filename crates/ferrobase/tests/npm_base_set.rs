@@ -157,7 +157,7 @@ fn an_npm_name_of_the_base_set_loads() {
     assert_eq!(row["origin"], "app", "{row}");
     assert_eq!(row["kind"], "js", "{row}");
     assert_eq!(row["source"], json!({"npm": "@acme/ferrobase-notes2", "integrity": null}), "{row}");
-    assert_eq!(row["grants"], json!({"fetch": [], "sql": true, "listen": [], "sessions": null}), "{row}");
+    assert_eq!(row["grants"], json!({"fetch": [], "sql": true, "listen": []}), "{row}");
     // The twin: the local package keeps its local source.
     let demo = rows.iter().find(|row| row["name"] == "demo").unwrap_or_else(|| panic!("no row demo: {list}"));
     assert_eq!(demo["source"], json!({"local": "packages/demo"}), "{demo}");

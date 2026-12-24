@@ -1,5 +1,7 @@
 # A session from a package route (package-sessions, PR 1; TinyCld G10) Implementation Plan
 
+> Ruling (b), 2026-12-23: the capability `sessions` is removed. R5, R6 and Task 4 are superseded; see spec 22b.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 Spec: `docs/plans/2026-12-23-package-sessions-design.md` (binding: rulings R1-R21, controller answers Q1-Q7, TinyCld points T1-T5) and `docs/specs/2026-12-10-auth-1c-design.md` (this plan changes sections 5.1, 5.2, 7.1, 12, 14.2, 19.3, 21, 22a, 23, 24, 25). Also read: `docs/specs/2026-12-14-packages-4-design.md` (capabilities, spec 16.3) and `docs/specs/2026-12-06-js-runtime-3-design.md` (codes, ruling 23).

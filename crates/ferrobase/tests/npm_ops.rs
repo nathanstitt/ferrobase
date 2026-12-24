@@ -548,7 +548,7 @@ async fn a_missing_peer_is_installed_with_its_grants() {
     assert_eq!(package_row(fixture.data(), "calendar")[0][3], "2.0.0");
     assert_eq!(package_row(fixture.data(), "crm")[0][3], "2.0.0");
     let grants = strings(&database(fixture.data()), "SELECT grants FROM _packages WHERE name = 'calendar'", []);
-    assert_eq!(grants[0][0], r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[],"sessions":null}"#, "the stored grant");
+    assert_eq!(grants[0][0], r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[]}"#, "the stored grant");
 
     // F24: a later install keeps the grants that calendar has stored (it is not asked again, and not reset).
     fixture.op(&["install", "@acme/todo@^1"], &env).done();

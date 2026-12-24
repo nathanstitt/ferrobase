@@ -671,8 +671,9 @@ declare module 'ferrobase:server' {
         readonly users: {
             /**
              * The user of `email`, or a new one. The route call must first redeem an email-proof code of this package for
-             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. `role` must be in `auth.roles`, must
-             * not be a manager role and must not be `auth.firstRole` (else `invalid_target`, also for a user that exists).
+             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. `role` must be in `auth.roles`, and must
+             * not be a manager role, `owner`, `admin` or `auth.firstRole` (else `invalid_target`, also for a user that
+             * exists). Give a constant role, never a value from the request.
              * A user that is found (not deleted) comes back as it is, with no change, and `created` is false. A new user
              * gets `role`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
              * the seat check of the app (`hooks.beforeSeat`) sees the actor `package`. The event is `user.created`.
