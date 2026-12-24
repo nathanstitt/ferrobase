@@ -6,7 +6,13 @@ declare module 'ferrobase:server' {
     /** The input of a filter (spec 23.1). */
     interface MailprotoFilterInput {
         envelope: { from: string; to: string[]; clientAddress: string; helo: string; tls: boolean }
-        /** At most 64 KiB of headers, by lower-case name. */
+        /**
+         * The header fields of the message, by name in lower case. The values of a repeated name are in message order.
+         * Each value is unfolded and trimmed. The fields come from the header block that the server received, without
+         * the trace block of this server (and without an Authentication-Results field with the name of this server).
+         * A name that the message does not have is no key (undefined). At most 64 KiB in all: the fields after the cap
+         * are left out.
+         */
         headers: Record<string, string[]>
         /** The results of the auth checks after the ARC override of DMARC. */
         auth: Record<string, unknown>

@@ -40,11 +40,19 @@ const ID: &str = "01JTESTTRANSACTION000000010";
 
 /// The filters of the app: the first entry answers by the subject; the second entry refuses a message with the subject
 /// `virus`, and throws too for the subject `throw`. `sizes` gives the byte counts of `headers` (name and value bytes;
-/// the test values are ASCII) and of `text`.
+/// the test values are ASCII) and of `text`. For `secret-q4-salaries` the first entry throws an error that holds the
+/// subject. For `loop-headers` and `loop-none` it answers a reason that shows the `auto-submitted` and
+/// `x-tinycld-loop` values (`undef` for no key; the count, then the values) and whether a name has an upper-case letter.
 const FILTERS: &str = "import { registries } from 'ferrobase:server'
 const subject = (input) => (input.headers.subject || [''])[0]
+const part = (values) => values === undefined ? 'undef' : values.length + '_' + values.join('_').replace(/-/g, '_')
+const loopReason = (h) => 'g7_' + part(h['auto-submitted']) + '_' + part(h['x-tinycld-loop']) + '_'
+    + (Object.keys(h).some((name) => name !== name.toLowerCase()) ? 'upper' : 'lower')
 registries.provide('mailproto.filters', (input) => {
     switch (subject(input)) {
+        case 'secret-q4-salaries': throw new Error('SECRET-BODY-TEXT ' + subject(input))
+        case 'loop-headers':
+        case 'loop-none': return { reason: loopReason(input.headers) }
         case 'reject-me': return { verdict: 'reject', smtpCode: '5.7.1', reason: 'app_rule' }
         case 'reject-code': return { verdict: 'reject', smtpCode: '5.7.26' }
         case 'tempfail-me': return { verdict: 'tempfail', smtpCode: '4.7.0' }
@@ -253,6 +261,48 @@ async fn a_throw_follows_filter_failure() {
     let unchanged = chain(&no_pool, &message("throw"), InboundPath::Smtp).await;
     assert_eq!(reply(&unchanged), (Verdict::Accept, Verdict::Accept, None, None, None), "{unchanged:?}");
     assert!(unchanged.reasons.is_empty(), "{unchanged:?}");
+}
+
+/// G3b (security C50): the log of a filter that throws holds the package and a fixed code, never the text of the throw.
+/// The entry throws `SECRET-BODY-TEXT` and the subject: the capture has one line `mail_filter_failed` that names `crm`,
+/// and no event (its message, a field or a field of a span) and no span holds the text or the subject.
+#[tokio::test]
+async fn a_throw_logs_no_message_text() {
+    let (_h, inst) = with_filters(&[]).await;
+    let (log, result) = ferrobase_testlog::capture_async(chain(&inst, &message("secret-q4-salaries"), InboundPath::Smtp)).await;
+    assert_eq!(reasons(&result), ["registry_error"], "{result:?}");
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_filter_failed")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.events);
+    assert_eq!(lines[0].field("package"), Some("crm"));
+    assert_eq!(lines[0].field("code"), Some("registry_entry_failed"));
+    for needle in ["SECRET-BODY-TEXT", "secret-q4-salaries"] {
+        assert!(!holds(&log, needle), "a captured line holds {needle}: {:?}", log.events);
+    }
+}
+
+/// Whether an event or a span of `log` holds `needle`: in the message of an event, a field or a field of a span.
+fn holds(log: &ferrobase_testlog::Captured, needle: &str) -> bool {
+    let in_map = |map: &BTreeMap<String, String>| map.values().any(|value| value.contains(needle));
+    log.events
+        .iter()
+        .any(|event| event.message.contains(needle) || in_map(&event.fields) || event.spans.iter().any(|(_, fields)| in_map(fields)))
+        || log.spans.iter().any(|span| in_map(&span.fields))
+}
+
+/// G7 (security C50 review; spec 23.1): an entry reads the loop headers. `Auto-Submitted: auto-replied` gives
+/// `['auto-replied']`, two `X-TinyCld-Loop` fields give `['a', 'b']` in message order, and each name is in lower case.
+/// The twin with neither field has no key (`undefined` in JS).
+#[tokio::test]
+async fn an_entry_reads_loop_headers() {
+    let (_h, inst) = with_filters(&[]).await;
+    let raw = "Message-ID: <reg-loop@b.test>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\nFrom: Bob Sender <bob@b.test>\r\n\
+               To: Ann <ann@a.test>\r\nSubject: loop-headers\r\nAuto-Submitted: auto-replied\r\nX-TinyCld-Loop: a\r\n\
+               MIME-Version: 1.0\r\nX-TinyCld-Loop: b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Ann.\r\n";
+    let result = chain(&inst, raw.as_bytes(), InboundPath::Smtp).await;
+    assert_eq!(reasons(&result), ["g7_1_auto_replied_2_a_b_lower"], "{result:?}");
+
+    let twin = chain(&inst, &message("loop-none"), InboundPath::Smtp).await;
+    assert_eq!(reasons(&twin), ["g7_undef_undef_lower"], "{twin:?}");
 }
 
 /// Review I-4 (ruling 20, pre-flight F5; security C43): a `RegistryError` follows `filterFailure`. The catalogue of the

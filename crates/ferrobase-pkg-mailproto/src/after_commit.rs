@@ -561,7 +561,9 @@ async fn delivered(inst: &Arc<MailInstance>, pending: &Pending, index: &ferrobas
         "users": users,
         "verdict": text(index, "verdict").unwrap_or_default(),
     });
-    let answers = match pool.call_registry(crate::DELIVERED.name, &input, None).await {
+    // Withheld: an entry reads the message, and its throw can copy the text of the message into the log line of the
+    // pool (security C50).
+    let answers = match pool.call_registry_withheld(crate::DELIVERED.name, &input, None).await {
         Ok(answers) => answers,
         Err(error) => {
             tracing::warn!(

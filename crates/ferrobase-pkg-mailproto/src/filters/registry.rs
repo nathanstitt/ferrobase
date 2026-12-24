@@ -72,7 +72,9 @@ pub async fn call_filters(inst: &MailInstance, input: &FilterInput<'_>, mut curr
         return current;
     };
     let value = filter_input(input, &current);
-    let answers = match pool.call_registry(FILTERS.name, &value, None).await {
+    // Withheld: the input holds the headers and the text of the message, and a throw of an entry can copy them into
+    // the log line of the pool (security C50).
+    let answers = match pool.call_registry_withheld(FILTERS.name, &value, None).await {
         Ok(answers) => answers,
         Err(error) => {
             tracing::error!(event = "mail_filter_failed", code = error.code(), id = input.id, "the filter registry cannot be called");

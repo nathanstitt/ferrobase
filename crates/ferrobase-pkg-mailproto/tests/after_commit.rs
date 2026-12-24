@@ -58,9 +58,9 @@ registries.provide('mailproto.delivered', async (input) => {
 })
 ";
 
-/// A `mailproto.delivered` entry that throws.
+/// A `mailproto.delivered` entry that throws an error with the text `SECRET-BODY-TEXT` (security C50).
 const THROWING_CODE: &str = "import { registries } from 'ferrobase:server'
-registries.provide('mailproto.delivered', (input) => { throw new Error('the entry fails') })
+registries.provide('mailproto.delivered', (input) => { throw new Error('SECRET-BODY-TEXT ' + input.subject) })
 ";
 
 fn text(value: &str) -> Value {
@@ -648,19 +648,28 @@ async fn a_deleted_message_gets_no_call() {
 }
 
 /// N6c (carry 2): a `mailproto.delivered` entry that throws keeps the mail, writes one `warn` line
-/// `mail_delivered_failed` that names the package, and its row goes.
+/// `mail_delivered_failed` that names the package, and its row goes. No captured event (its message, a field or a field
+/// of a span) and no span holds the text of the throw or the subject (security C50).
 #[tokio::test]
 async fn a_failing_delivered_entry_keeps_the_mail() {
     let fx = fixture(MailHarness::with_registry(&[], THROWING_CODE).await.with_after_commit_paused());
     let inst = fx.h.offline_instance();
     verdict(&inst, Verdict::Accept);
-    let m1 = one(&deliver(&inst, vec![ann()], "n6c", "Throw").await);
+    let m1 = one(&deliver(&inst, vec![ann()], "n6c", "secret-q4-salaries").await);
     let (log, _) = ferrobase_testlog::capture_async(inst.after_commit.run_due(&inst)).await;
     let failed = lines(&log, "mail_delivered_failed", None);
     assert_eq!(failed.len(), 1, "{:?}", log.events);
     assert_eq!(failed[0].level, tracing::Level::WARN);
     assert_eq!(failed[0].field("package"), Some("crm"));
     assert_eq!(failed[0].field("id"), Some(m1.as_str()));
+    for needle in ["SECRET-BODY-TEXT", "secret-q4-salaries"] {
+        let held = |map: &std::collections::BTreeMap<String, String>| map.values().any(|value| value.contains(needle));
+        let in_events = log
+            .events
+            .iter()
+            .any(|event| event.message.contains(needle) || held(&event.fields) || event.spans.iter().any(|(_, fields)| held(fields)));
+        assert!(!in_events && !log.spans.iter().any(|span| held(&span.fields)), "a captured line holds {needle}: {:?}", log.events);
+    }
     assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "delivered"), "the row is gone");
     assert!(fx.h.system().get(MESSAGES, &m1).expect("the read").is_some(), "the mail stays");
 }

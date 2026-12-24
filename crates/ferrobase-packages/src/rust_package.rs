@@ -141,6 +141,20 @@ impl PackagePool {
         self.pool.call_registry(name, input, caller).await
     }
 
+    /// Calls the entries of the function registry `name`; the log line of a failed entry holds no text that the entry
+    /// made (`Pool::call_registry_withheld`). For a registry whose input holds private data.
+    ///
+    /// # Errors
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry_withheld(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.pool.call_registry_withheld(name, input, caller).await
+    }
+
     /// Calls the entries of the function registry `name` that `package` gave (`Pool::call_registry_of`).
     ///
     /// # Errors
