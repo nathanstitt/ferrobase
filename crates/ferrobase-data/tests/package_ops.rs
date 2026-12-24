@@ -138,6 +138,41 @@ fn the_op_page_is_newest_first() {
     assert_eq!(next, None, "the last page");
 }
 
+/// Ruling 19: the page has the order of `ops_on` (the starts), also when a clock step back gives a newer operation the
+/// smaller id.
+#[test]
+fn the_op_page_keeps_the_start_order_after_a_clock_step_back() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+    let open_at = |ms: i64| {
+        let options = Options { clock: Arc::new(TestClock::at(ms)), durability: Durability::Off, ..Options::default() };
+        Database::open(&dir.path().join("data"), schema.clone(), options).unwrap()
+    };
+    let op = |db: &Database| {
+        let id = begin(db).unwrap();
+        db.op_end(&id, OpState::Done, None).unwrap();
+        id
+    };
+    let first = {
+        let db = open_at(NOW + 60_000);
+        let id = op(&db);
+        db.close().unwrap();
+        id
+    };
+    let db = open_at(NOW);
+    let second = op(&db);
+    assert!(second < first, "the newer operation has the smaller id");
+
+    let listed: Vec<String> = db.ops(10).unwrap().into_iter().map(|row| row.id).collect();
+    assert_eq!(listed, [second.clone(), first.clone()], "the order of `ops_on`");
+    let (rows, next) = db.ops_page(None, 1).unwrap();
+    assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), std::slice::from_ref(&second), "the newest start first");
+    assert_eq!(next.as_deref(), Some(second.as_str()));
+    let (rows, next) = db.ops_page(next.as_deref(), 1).unwrap();
+    assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), [first], "then the older start");
+    assert_eq!(next, None);
+}
+
 /// P3: raw SQL of server code cannot read the record (`_` prefix); the twin reads its own collection.
 #[test]
 fn server_code_cannot_read_the_record() {

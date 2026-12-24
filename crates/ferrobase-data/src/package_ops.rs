@@ -234,8 +234,10 @@ pub fn ops_on(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<OpRow>> {
 /// The largest page of operations.
 pub const OPS_PAGE_MAX: u32 = 100;
 
-/// A page of operations on a connection, newest first by id: ids below `before` when given, at most `limit` rows (1 to
-/// [`OPS_PAGE_MAX`]). The second value is the `before` of the next page, or `None` on the last page.
+/// A page of operations on a connection, newest start first, as [`ops_on`] gives them (ruling 19). `before` keeps only
+/// the operations that started before the operation with that id. The page has 1 to [`OPS_PAGE_MAX`] rows (`limit`).
+/// The second value is the `before` of the next page, or `None` on the last page. The order is the rowid: an id (a
+/// ULID) does not keep the order of the starts.
 ///
 /// # Errors
 /// The error of SQLite.
@@ -245,7 +247,7 @@ pub fn ops_page_on(conn: &Connection, before: Option<&str>, limit: u32) -> rusql
     let mut rows: Vec<OpRow> = conn
         .prepare(
             "SELECT id, kind, plan, state, error, backup, started_at, ended_at, actor, step FROM _package_ops \
-             WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR rowid < (SELECT rowid FROM _package_ops WHERE id = ?1)) ORDER BY rowid DESC LIMIT ?2",
         )?
         .query_map(params![before, limit + 1], row_of)?
         .collect::<rusqlite::Result<_>>()?;

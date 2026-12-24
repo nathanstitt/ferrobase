@@ -5,8 +5,8 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use ferrobase_data::operator_runs::{
-    NewRun, RUN_PROGRESS_BYTES, RUN_RESULT_BYTES, RUNS_KEEP_COUNT, RUNS_KEEP_DAYS, RunChange, RunCredential, RunLinks, RunReader, RunRow,
-    RunState, visible,
+    NewRun, RUN_ERROR_BYTES, RUN_PROGRESS_BYTES, RUN_RESULT_BYTES, RUN_STEP_BYTES, RUNS_KEEP_COUNT, RUNS_KEEP_DAYS, RunChange,
+    RunCredential, RunLinks, RunReader, RunRow, RunState, visible,
 };
 use ferrobase_data::package_ops::OpState;
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema, TestClock, new_ulid};
@@ -196,10 +196,24 @@ fn the_start_marks_active_runs() {
     let running = fx.db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
     let ended = fx.db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
     let ended = fx.db.run_change(&ended.id, &RunChange { state: Some(RunState::Failed), ..RunChange::default() }).unwrap();
+    // A row that breaks the rule "active state when no end time": the marking does not change it, so it does not
+    // give its id.
+    let broken = new_ulid(u64::try_from(NOW).unwrap(), [9; 10]);
+    let insert = broken.clone();
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO _operator_runs (id, group_name, function, actor, credential, state, rev, created_at, \
+                 updated_at, ended_at) VALUES (?1, 'backups', 'work', 'u1', 'system', 'running', 1, ?2, ?2, ?2)",
+                rusqlite::params![insert, NOW],
+            )
+        })
+        .unwrap()
+        .unwrap();
     fx.clock.advance(Duration::from_millis(7));
 
     let marked: BTreeSet<String> = fx.db.interrupt_runs().unwrap().into_iter().collect();
-    assert_eq!(marked, ids(&[queued.clone(), running.clone()]));
+    assert_eq!(marked, ids(&[queued.clone(), running.clone()]), "not the broken row {broken}");
     for begun in [&queued, &running] {
         let row = fx.db.run(&begun.id).unwrap().unwrap();
         assert_eq!((row.state, row.error.as_deref()), (RunState::Interrupted, Some("interrupted")), "{}", begun.id);
@@ -276,7 +290,8 @@ fn the_trim_keeps_90_days_and_10000_runs() {
     assert!(fx.db.run(&old_active.id).unwrap().is_some(), "an active run never goes");
     assert!(fx.db.run(&trigger.id).unwrap().is_some());
 
-    // The count cut: RUNS_KEEP_COUNT + 2 ended rows, made in one transaction with ids in time order.
+    // The count cut: RUNS_KEEP_COUNT + 2 ended rows, made in one transaction. They go in from the largest id to the
+    // smallest, so the order of the starts is not the order of the ids (a clock that stepped back).
     let now = fx.db.now_ms();
     let made: Vec<String> = (0..RUNS_KEEP_COUNT + 2)
         .map(|n| {
@@ -289,7 +304,7 @@ fn the_trim_keeps_90_days_and_10000_runs() {
     fx.db
         .with_writer(move |conn| {
             let tx = conn.transaction()?;
-            for id in &rows {
+            for id in rows.iter().rev() {
                 tx.execute(
                     "INSERT INTO _operator_runs (id, group_name, function, actor, credential, state, rev, created_at, \
                      updated_at, ended_at) VALUES (?1, 'backups', 'work', 'u1', 'system', 'done', 1, ?2, ?2, ?2)",
@@ -301,12 +316,69 @@ fn the_trim_keeps_90_days_and_10000_runs() {
         .unwrap()
         .unwrap();
     fx.db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
-    for gone in &made[..2] {
-        assert_eq!(fx.db.run(gone).unwrap(), None, "{gone}: among the oldest ended runs past the count");
+    let last = made.len() - 1;
+    for gone in &made[last - 1..] {
+        assert_eq!(fx.db.run(gone).unwrap(), None, "{gone}: among the first ended runs past the count");
     }
-    for kept in [&made[2], &made[made.len() - 1]] {
+    for kept in [&made[0], &made[last - 2]] {
         assert!(fx.db.run(kept).unwrap().is_some(), "{kept}");
     }
     assert!(fx.db.run(&old_active.id).unwrap().is_some(), "an active run never goes, also past the count");
     assert_eq!(fx.db.run(&young_ended.id).unwrap(), None, "an older ended run past the count goes");
+}
+
+#[test]
+fn a_run_moves_only_forward() {
+    let fx = open();
+    let state = |state| RunChange { state: Some(state), ..RunChange::default() };
+    let run = fx.db.run_begin(&new_run("backups", "u1", RunState::Queued)).unwrap();
+    assert_eq!(fx.db.run_change(&run.id, &state(RunState::Queued)).unwrap().rev, 2, "queued to queued");
+    assert_eq!(fx.db.run_change(&run.id, &state(RunState::Running)).unwrap().rev, 3, "queued to running");
+    assert_eq!(fx.db.run_change(&run.id, &state(RunState::Running)).unwrap().rev, 4, "running to running");
+    assert_eq!(code_of(fx.db.run_change(&run.id, &state(RunState::Queued))), "run_bad_state", "running back to queued");
+    assert_eq!(fx.db.run(&run.id).unwrap().map(|row| (row.state, row.rev)), Some((RunState::Running, 4)), "no change");
+    assert_eq!(fx.db.run_change(&run.id, &state(RunState::Done)).unwrap().state, RunState::Done);
+    for next in [RunState::Queued, RunState::Running, RunState::Failed] {
+        assert_eq!(code_of(fx.db.run_change(&run.id, &state(next))), "run_ended", "out of an end state to {next:?}");
+    }
+}
+
+#[test]
+fn the_step_and_the_error_have_their_caps() {
+    let fx = open();
+    let run = fx.db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
+    let over = RunChange { step: Some("s".repeat(RUN_STEP_BYTES + 1)), ..RunChange::default() };
+    assert_eq!(code_of(fx.db.run_change(&run.id, &over)), "run_too_large");
+    let over = RunChange { error: Some("e".repeat(RUN_ERROR_BYTES + 1)), ..RunChange::default() };
+    assert_eq!(code_of(fx.db.run_change(&run.id, &over)), "run_too_large");
+    assert_eq!(fx.db.run(&run.id).unwrap().map(|row| row.rev), Some(1), "a refusal adds no rev");
+
+    let at = RunChange { step: Some("s".repeat(RUN_STEP_BYTES)), error: Some("e".repeat(RUN_ERROR_BYTES)), ..RunChange::default() };
+    let row = fx.db.run_change(&run.id, &at).unwrap();
+    assert_eq!(
+        (row.rev, row.step.map(|step| step.len()), row.error.map(|error| error.len())),
+        (2, Some(RUN_STEP_BYTES), Some(RUN_ERROR_BYTES))
+    );
+}
+
+/// A clock that steps back makes an id that sorts before the ids of older runs. The page keeps the order of the starts.
+#[test]
+fn the_page_keeps_the_start_order_after_a_clock_step_back() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let first = {
+        let db = open_in(dir.path(), Arc::new(TestClock::at(NOW + 60_000)), true);
+        let run = db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
+        db.close().unwrap();
+        run
+    };
+    let db = open_in(dir.path(), Arc::new(TestClock::at(NOW)), false);
+    let second = db.run_begin(&new_run("backups", "u1", RunState::Running)).unwrap();
+    assert!(second.id < first.id, "the newer run has the smaller id");
+
+    let (rows, next) = db.runs_page(None, None, 1, &RunReader::All).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [second.id.as_str()], "the newest start first");
+    assert_eq!(next.as_deref(), Some(second.id.as_str()));
+    let (rows, next) = db.runs_page(Some("backups"), next.as_deref(), 1, &RunReader::All).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [first.id.as_str()], "then the older start");
+    assert_eq!(next, None);
 }
