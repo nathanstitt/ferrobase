@@ -934,7 +934,11 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
     let bundle = Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| ferrobase_js::BundleModule { name: format!("server/{package}.js"), code: code.clone(), map: None })
+            .map(|(package, code)| ferrobase_js::BundleModule {
+                name: format!("server/{package}.js"),
+                code: support::fingerprinted(code),
+                map: None,
+            })
             .collect(),
         packages: entries
             .iter()

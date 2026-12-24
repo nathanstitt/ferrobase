@@ -20,7 +20,7 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookLimits, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode,
     SqlValue, TestClock, User, Value, WriteError, Written, test_id,
 };
-use ferrobase_js::{Bundle, JobSettings, Jobs, JobsPoolSource, Pool, PoolSettings};
+use ferrobase_js::{Bundle, JobSettings, Jobs, JobsPoolSource, LoadError, Pool, PoolError, PoolSettings};
 use support::{CALL_MEMORY, Events, HANG_GUARD, TestTimer, bundle, collect_events, seen, wait_for};
 
 const SCHEMA: &str = r#"{
@@ -728,23 +728,116 @@ async fn an_edited_hook_body_ends_its_pending_row_as_gone() {
     );
 }
 
-/// Ruling B of g88: a hook that the build gave no hash (a bundle made with no fingerprint step) never runs a stored row:
-/// the pending row of the hook with a hash ends gone, and so does the row of a new write, whose stored fingerprint is
-/// empty. Mutation: a hook with no hash matches on a shared value (an empty fingerprint) → `bare:two` is there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hook_with_no_fingerprint_entry_never_runs_a_pending_row() {
-    let code = format!("import {{ hooks, db }} from 'ferrobase:server'\n{}", named_hook("bare"));
-    let server = server(SCHEMA, &code);
-    write_then_swap(&server, |server| {
-        let bare = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code.clone(), None, "no-hash");
-        server.pool.swap(bare).unwrap();
-    })
-    .await;
-    server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap();
+/// The code and the message of the registration error of the start of a pool of `bundle`, or a text that says what came
+/// instead.
+fn load_refusal(bundle: Bundle) -> Result<(&'static str, String), String> {
+    match Pool::start(bundle, Arc::new(schema()), settings()) {
+        Err(PoolError::Load(LoadError::Registration { code, message, .. })) => Ok((code, message)),
+        Err(other) => Err(format!("another error: {other}")),
+        Ok(_) => Err("the bundle loaded".to_string()),
+    }
+}
+
+/// Fix round 2 of Task 3: the build gives each `hooks.after` call a hash or stops, so a hook with no hash (or with a
+/// fourth argument of the app that is not a hash) is a bundle that no build made. Its load is refused
+/// (`after_hook_fingerprint`), and no hook has an empty fingerprint. Red before the fix: each bundle loads.
+#[test]
+fn a_hook_with_no_fingerprint_stops_the_load() {
+    let notes = || PackageName::parse("notes").unwrap();
+    let bare = format!("import {{ hooks, db }} from 'ferrobase:server'\n{}", named_hook("bare"));
+    let upper =
+        format!("import {{ hooks }} from 'ferrobase:server'\nhooks.after('notes/notes', 'create', () => {{}}, '{}')\n", "A".repeat(64));
+    for code in [bare, upper] {
+        let refused = load_refusal(Bundle::single(notes(), code.clone(), None, "no-hash"));
+        let Ok((refused, message)) = refused else { panic!("{code}: {refused:?}") };
+        assert_eq!(refused, "after_hook_fingerprint", "{message}");
+        assert!(message.contains("hooks.after"), "{message}");
+    }
+}
+
+/// Final controller ruling of fix round 2: two registrations of one function (one fingerprint) on one package,
+/// collection and operation are a load error, `after_hook_duplicate`, that names the file and the line of both. The
+/// twins load: the same function on two operations, and two functions on one operation. Red before the fix: the bundle
+/// loads.
+#[test]
+fn a_second_registration_of_one_function_on_one_collection_and_operation_stops_the_load() {
+    let prelude = "import { hooks, db } from 'ferrobase:server'
+const onCreate = async ({ record }) => { await db.create('notes/authors', { name: record.title }) }
+const onOther = async ({ record }) => { await db.create('notes/authors', { name: `other:${record.title}` }) }
+";
+    let twice = format!("{prelude}hooks.after('notes/notes', 'create', onCreate)\nhooks.after('notes/notes', 'create', onCreate)\n");
+    let refused = load_refusal(bundle(&twice));
+    let Ok((refused, message)) = refused else { panic!("{refused:?}") };
+    assert_eq!(refused, "after_hook_duplicate", "{message}");
+    assert!(message.contains("server/notes.js:4:") && message.contains("server/notes.js:5:"), "{message}");
+    for code in [
+        format!("{prelude}hooks.after('notes/notes', 'create', onCreate)\nhooks.after('notes/notes', 'update', onCreate)\n"),
+        format!("{prelude}hooks.after('notes/notes', 'create', onCreate)\nhooks.after('notes/notes', 'create', onOther)\n"),
+    ] {
+        if let Err(error) = Pool::start(bundle(&code), Arc::new(schema()), settings()) {
+            panic!("the twin must load: {error}\n{code}");
+        }
+    }
+}
+
+/// The TinyCld form: a function that registers one inline arrow in a loop over its entries, with the operation a value
+/// of the loop and a value that the arrow captures; a set keeps each operation to one registration. The last argument
+/// of `register` is the order of the loop.
+fn loop_code(entries: &str) -> String {
+    format!(
+        "import {{ hooks, db }} from 'ferrobase:server'
+const onChange = async (tag, {{ record }}) => {{ await db.create('notes/authors', {{ name: `${{tag}}:${{record.title}}` }}) }}
+function register(collection, entries) {{
+    const seen = new Set()
+    for (const [on, tag] of entries) {{
+        if (seen.has(on)) continue
+        seen.add(on)
+        hooks.after(collection, on, (args) => onChange(tag, args))
+    }}
+}}
+register('notes/notes', {entries})
+"
+    )
+}
+
+/// Writes a create and an update of the note `n1` while the claims of the after runner are held, then restarts the
+/// server with `code`, and gives the server when its runs ended.
+async fn create_update_then_restart(server: Server, code: &str) -> Server {
+    server.after.hold_claims_for_tests();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    let set: Row = [("title".to_string(), text("two"))].into();
+    server.write(&alice(), vec![Op::Update { collection: notes(), id: RowId::from(test_id("n1")), set }]).unwrap();
+    if tokio::time::timeout(HANG_GUARD, server.after.held_claims_for_tests(1)).await.is_err() {
+        panic!("the runner made no claim in {HANG_GUARD:?}");
+    }
+    assert_eq!(server.after_rows().len(), 2, "{:?}", server.after_rows());
+    let server = server.restart(code);
     server.settle().await;
-    assert!(server.names().is_empty(), "{:?}", server.names());
+    server
+}
+
+/// Controller ruling of fix round 2 (the TinyCld loop): one arrow that a loop registers for `create` and for `update`
+/// has one fingerprint, on two keys. Each key has its own ordinal 0, so after a restart each pending row runs on the
+/// registration of its own operation, with the value that it captured. The `seen` set drops the third entry: no
+/// second registration on `create`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_arrow_registered_in_a_loop_for_two_operations_runs_each_pending_row_on_its_own_registration_after_a_restart() {
+    let code = loop_code("[['create', 'made'], ['update', 'changed'], ['create', 'again']]");
+    let server = create_update_then_restart(server(SCHEMA, &code), &code).await;
+    assert_eq!(server.names(), ["changed:two", "made:one"]);
     assert!(server.after_rows().is_empty(), "{:?}", server.after_rows());
-    assert_eq!(server.events("after_hook_gone").len(), 2);
+    assert!(server.events("after_hook_gone").is_empty());
+}
+
+/// As the test above, with the order of the loop changed at the restart: each key still has one registration at its
+/// ordinal 0 with the same fingerprint, so each row still runs the registration of its own operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_arrow_registered_in_a_loop_in_another_order_still_runs_each_pending_row_on_its_own_registration() {
+    let code = loop_code("[['create', 'made'], ['update', 'changed']]");
+    let reordered = loop_code("[['update', 'changed'], ['create', 'made']]");
+    let server = create_update_then_restart(server(SCHEMA, &code), &reordered).await;
+    assert_eq!(server.names(), ["changed:two", "made:one"]);
+    assert!(server.events("after_hook_gone").is_empty());
 }
 
 /// Ruling 3 of g88: a row whose hook the current table no longer has ends `done` with `after_hook_gone` (`warn`, with

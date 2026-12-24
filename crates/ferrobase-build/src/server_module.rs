@@ -38,7 +38,7 @@ use rolldown::{
         PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
+use rolldown_common::{ImportKind, Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
 use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
@@ -1003,7 +1003,7 @@ impl Plugin for ServerModulePlugin {
     /// Before it, on the same files, the fingerprint step (`after_hooks`, ruling B of g88) gives each
     /// `hooks.after` call the hash of the source text of its function. It reads the text before TypeScript is removed,
     /// and it adds no line either.
-    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+    async fn transform(&self, ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         // The two steps each need a text that a quick search finds: the other modules pay no read of the file system.
         if args.id.starts_with('\0') || !(self.imports.wants_optional_step(args.code) || args.code.contains("ferrobase:server")) {
             return Ok(None);
@@ -1017,13 +1017,36 @@ impl Plugin for ServerModulePlugin {
         }
         // The syntax of the server's own parse: `.js` with no JSX.
         let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
-        let fingerprinted = crate::after_hooks::fingerprint_after_hooks(source_type, args.code);
+        let label = self.owners.name(&canonical);
+        // The step reads the files of the imports that name a hook, with the resolver of the build: each read is a watch
+        // file of this module, so an edit of an imported hook builds this module again, with the new hash.
+        let read = |path: &Path| {
+            ctx.add_watch_file(&path.to_string_lossy());
+            std::fs::read_to_string(path).ok()
+        };
+        let resolve = |importer: &Path, specifier: &str| {
+            ctx.resolver()
+                .resolve(Some(importer), specifier, ImportKind::Import, false)
+                .ok()
+                .map(|found| PathBuf::from(found.path.as_str()))
+        };
+        let fingerprinted = match crate::after_hooks::fingerprint_after_hooks(source_type, args.code, file, &resolve, &read) {
+            Ok(fingerprinted) => fingerprinted,
+            Err(refusal) => {
+                let error = BuildError::AfterHookFunction {
+                    file: label.clone(),
+                    line: refusal.line,
+                    column: refusal.column,
+                    reason: refusal.reason,
+                };
+                return Err(self.refuse_with(&label, "hooks.after", error));
+            }
+        };
         let code = fingerprinted.as_deref().unwrap_or(args.code);
         let changed = |text: String| HookTransformOutput { code: Some(text), map: HookTransformOutputMap::Null, ..Default::default() };
         if !self.imports.wants_optional_step(code) {
             return Ok(fingerprinted.map(changed));
         }
-        let label = self.owners.name(&canonical);
         let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
         match optional::rewrite(source_type, &label, code, &judge) {
             Ok(Some(rewritten)) => {

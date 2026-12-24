@@ -31,7 +31,8 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
             .iter()
             .map(|(package, code)| BundleModule {
                 name: format!("server/{package}.js"),
-                code: ferrobase_build::fingerprint_server_code(code),
+                code: ferrobase_build::fingerprint_server_code(code)
+                    .unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}")),
                 map: None,
             })
             .collect(),

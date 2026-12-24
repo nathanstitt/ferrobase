@@ -183,6 +183,18 @@ pub enum BuildError {
         /// What is wrong with the file: the text after the file name in the message.
         reason: String,
     },
+    /// A `hooks.after` call whose function the build cannot fingerprint (plan g88, ruling B and fix round 2).
+    #[error("after_hook_function: {file}:{line}:{column}: {reason}")]
+    AfterHookFunction {
+        /// The file of the call, relative to the app.
+        file: String,
+        /// The line of the argument, from 1.
+        line: usize,
+        /// The column of the argument, from 1.
+        column: usize,
+        /// What is wrong, with the words of the fix.
+        reason: String,
+    },
     /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
     /// installed.
     #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
@@ -1032,6 +1044,7 @@ impl BuildError {
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
             BuildError::EnvObject { .. } => "env_object",
+            BuildError::AfterHookFunction { .. } => "after_hook_function",
             BuildError::EnvFile { .. } => "env_file_invalid",
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
             BuildError::TsconfigOutsideApp { .. } => "tsconfig_outside_app",
@@ -1116,7 +1129,7 @@ impl BuildError {
                 let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
                 vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
             }
-            BuildError::EnvObject { file, line, column, .. } => {
+            BuildError::EnvObject { file, line, column, .. } | BuildError::AfterHookFunction { file, line, column, .. } => {
                 let text = self.to_string();
                 let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
                 vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
@@ -1372,6 +1385,7 @@ mod tests {
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
+            BuildError::AfterHookFunction { file: text(), line: 1, column: 1, reason: text() },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },
             BuildError::Tsconfig { file: text(), reason: text() },
             BuildError::TsconfigOutsideApp { file: text(), alias: text(), target: text() },
@@ -1468,6 +1482,7 @@ mod tests {
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
                 | BuildError::EnvObject { .. }
+                | BuildError::AfterHookFunction { .. }
                 | BuildError::EnvFile { .. }
                 | BuildError::Tsconfig { .. }
                 | BuildError::TsconfigOutsideApp { .. }

@@ -122,7 +122,12 @@ pub fn bundle(code: &str) -> Bundle {
 /// `Bundle::single` of `code` after the fingerprint step of the server build (ruling B of g88): each `hooks.after` call
 /// gets the hash of its function, as a built bundle gives it. A test of the code with no hash calls `Bundle::single`.
 pub fn single(package: ferrobase_data::PackageName, code: impl Into<String>, map: Option<String>, build_id: &str) -> Bundle {
-    Bundle::single(package, ferrobase_build::fingerprint_server_code(&code.into()), map, build_id)
+    Bundle::single(package, fingerprinted(&code.into()), map, build_id)
+}
+
+/// The text `code` after the fingerprint step of the server build. A refusal of the step fails the test.
+pub fn fingerprinted(code: &str) -> String {
+    ferrobase_build::fingerprint_server_code(code).unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}"))
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names

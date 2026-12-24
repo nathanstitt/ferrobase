@@ -90,6 +90,14 @@ impl Built {
     }
 }
 
+impl Built {
+    /// As `restart`, with the server code `bundle` (a build of the app after an edit).
+    pub async fn restart_with(mut self, bundle: Bundle) -> Built {
+        self.bundle = bundle;
+        self.restart().await
+    }
+}
+
 /// The directory of the fixture `name` (`tests/fixtures/<name>`).
 pub fn fixture_dir(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)

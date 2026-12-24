@@ -414,7 +414,7 @@ function hooksOf(P) {
         // `fingerprint`: the hash of the source text of `run` that the build adds to the call (ruling B of g88). It goes in
         // the `name` field of the record; a value that is no hash is no fingerprint, and Rust checks it again.
         after(collection, operation, run, fingerprint) {
-            const hash = typeof fingerprint === 'string' && fingerprint.length === 64 ? fingerprint : null
+            const hash = typeof fingerprint === 'string' && /^[0-9a-f]{64}$/.test(fingerprint) ? fingerprint : null
             register(P, 'after', 'hooks.after', collection, operation, null, null, run, hash)
         },
     })

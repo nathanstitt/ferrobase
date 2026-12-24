@@ -40,6 +40,7 @@ mod tls;
 
 // The test files.
 mod after_durable;
+mod after_imports;
 mod audit;
 mod audit_trim;
 mod auth_api_token_cli;
