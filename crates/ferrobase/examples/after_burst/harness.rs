@@ -4,9 +4,8 @@
 //! Also the real-clock burst of transactions of G107 (`run_tx_burst`): route calls at one time on one shared thread,
 //! each with one small `db.transaction`.
 //!
-//! No test compiles this file: the numbers of `run_burst` and `run_tx_burst` depend on the speed of the machine, so they
-//! run only as the example `after_burst` of the measurements (ruling 5 of the plan of G105), which compiles this file
-//! with `#[path]`. The cargo forms of the bars are the deterministic tests
+//! No test calls `run_burst` or `run_tx_burst`: their numbers depend on the speed of the machine, so they run only as
+//! this example of the measurements (ruling 5 of the plan of G105). The cargo forms of the bars are the deterministic tests
 //! `a_route_starts_before_queued_after_loads_and_no_run_is_lost` and
 //! `twenty_transactions_behind_gated_loads_get_no_refusal` of `ferrobase-js`.
 use std::{

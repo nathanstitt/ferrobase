@@ -8,28 +8,38 @@
 //! ```
 //!
 //! `--after` is the total `--after-hook-concurrency` of the pool, not a value for each thread. The bundle is the server
-//! build of a package that imports zod (`--zod`, default: the zod of the lockfile of `web/`), padded to the size of
-//! TinyCld's server code. With `--users 0` the probes run one after the other, so their p50 is the time of one route call:
+//! build of a package that imports zod (`--zod`, default: the zod of `fixture/`, after `pnpm install --frozen-lockfile`
+//! in `crates/ferrobase/examples/after_burst/fixture`), padded to the size of TinyCld's server code. With `--users 0` the probes run one after the other, so their p50 is the time of one route call:
 //! with a new runtime at `--idle 0`, with an idle runtime at `--idle 2`.
 //!
 //! Burst of transactions (G107): `--tx 20 --threads 1 --idle 0 --tx-limit-ms 1000`.
 //!
 //! Each line of a run starts with the 1-minute load of the machine before and after the run (`/proc/loadavg`; `-` where
 //! the file does not exist).
-#[path = "../tests/common/after_burst.rs"]
-mod after_burst;
+mod harness;
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use after_burst::{Burst, TxBurst, run_burst, run_tx_burst, zod_bundle};
 use ferrobase::ServerCodeFlags;
+use harness::{Burst, TxBurst, run_burst, run_tx_burst, zod_bundle};
 
 /// The writer threads of a burst, as the bar of Task 1.
 const WRITERS: usize = 20;
 
-/// The zod of the lockfile of `web/` (4.6.7, a dependency of astro), after `pnpm install --frozen-lockfile` in `web/`.
-const ZOD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/node_modules/.pnpm/zod@4.6.7/node_modules/zod");
+/// The zod of the example's own lockfile (`fixture/pnpm-lock.yaml`, MIT).
+const ZOD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/after_burst/fixture/node_modules/zod");
+
+/// The version of zod that the lockfile pins: a run refuses any other.
+const ZOD_VERSION: &str = "4.6.7";
+
+/// The `version` of the `package.json` of the zod package at `zod`.
+fn zod_version(zod: &std::path::Path) -> String {
+    let file = zod.join("package.json");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    manifest["version"].as_str().unwrap_or_else(|| panic!("{} has no version", file.display())).to_string()
+}
 
 /// The arguments of one run.
 #[derive(Debug, Default)]
@@ -117,6 +127,8 @@ fn main() {
     }
     let zod = args.zod.unwrap_or_else(|| PathBuf::from(ZOD));
     let zod = zod.canonicalize().unwrap_or_else(|error| panic!("the zod package at {}: {error}", zod.display()));
+    let version = zod_version(&zod);
+    assert_eq!(version, ZOD_VERSION, "the zod package at {} has another version than the lockfile", zod.display());
     let began = Instant::now();
     let built = zod_bundle(&zod);
     println!("bundle bytes={} unpadded_bytes={} build_ms={}", built.bytes, built.unpadded_bytes, began.elapsed().as_millis());
