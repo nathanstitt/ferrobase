@@ -1,0 +1,17 @@
+{
+    "uid": "b05-zone@example.test",
+    "component": "VEVENT",
+    "summary": "Team meeting",
+    "description": null,
+    "location": "Room 4",
+    "start": 1767686400000,
+    "end": 1767690000000,
+    "allDay": false,
+    "tz": "Europe/Berlin",
+    "rrule": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20261229T080000Z",
+    "recurrenceEnd": 1798534800000,
+    "status": null,
+    "due": null,
+    "transp": null,
+    "organizer": null
+}

@@ -905,6 +905,28 @@ fn an_idle_runtime_with_a_large_heap_is_not_used_again() {
     assert_eq!(driver.run(4), done("3"), "call 4 got the runtime of call 3, which holds 10 MiB of a limit of 16 MiB");
 }
 
+/// Ruling 16 of user-sql-read: an idle runtime serves only a call of its own memory limit. A raised runtime (48 MiB)
+/// must not serve a normal call (16 MiB), which would get more memory than its places, nor the reverse. Mutation: any
+/// idle runtime serves → call 2 takes the idle runtime of call 1.
+#[test]
+fn an_idle_runtime_is_not_shared_between_sizes() {
+    let body = code("jobs.define('loads', () => __test.loads())\n");
+    let RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes: 2 };
+    let raised = Some(3 * call_memory_bytes);
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin_with_memory(&thread, 1, job(0), raised);
+    assert_eq!(driver.run(1), done("2"), "the start and the raised call 1");
+    driver.begin_with_memory(&thread, 2, job(0), None);
+    assert_eq!(driver.run(2), done("3"), "the normal call 2 loads a new runtime: the idle one of call 1 is raised");
+    driver.begin_with_memory(&thread, 3, job(0), raised);
+    assert_eq!(driver.run(3), done("3"), "the raised call 3 takes the idle runtime of call 1");
+    driver.begin_with_memory(&thread, 4, job(0), None);
+    assert_eq!(driver.run(4), done("3"), "the normal call 4 takes the idle runtime of call 2");
+}
+
 /// The bundle of a call that makes eight requests that take a permit (four sends and four file reads) and then a ninth.
 fn nine_requests(ninth: &str) -> String {
     format!(

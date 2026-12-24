@@ -183,6 +183,15 @@ pub enum BuildError {
         /// What is wrong with the file: the text after the file name in the message.
         reason: String,
     },
+    /// A package has `client.publicRoutes`, and the app's `package.json` has no `ferrobase.packageRoutes.publicDir` to
+    /// mount them below (ruling 3 of plan package-mounts): a public page must not get the session layouts by accident.
+    #[error(
+        "route_public_dir_missing: the package {package} has client.publicRoutes, but the app's package.json has no ferrobase.packageRoutes.publicDir; add one (\"p\") or remove the public routes"
+    )]
+    RoutePublicDirMissing {
+        /// The package.
+        package: String,
+    },
     /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
     /// installed.
     #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
@@ -198,6 +207,15 @@ pub enum BuildError {
     #[error("package.json: {reason}")]
     AppPackageJson {
         /// What is wrong.
+        reason: String,
+    },
+    /// `ferrobase.packageRoutes` of the app's `package.json` is not an object of route directories that the packages
+    /// can mount below (ruling 4 of plan package-mounts). The load gives the same code as a `ManifestError`.
+    #[error("app_package_routes: package.json: {reason}")]
+    AppPackageRoutes {
+        /// The JSON path of the bad value: `ferrobase.packageRoutes`, or `ferrobase.packageRoutes.<key>`.
+        field: String,
+        /// What is wrong: at most 40 characters of a bad part, escaped.
         reason: String,
     },
     /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
@@ -250,14 +268,15 @@ pub enum BuildError {
         /// `the app`, or the name of the other package.
         other: String,
     },
-    /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
+    /// The `routes`, `publicRoutes` or `help` of a Rust package's client part is not a directory inside its companion
+    /// (ruling 39).
     #[error(
         "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
     )]
     RustClientPath {
         /// The Rust package.
         package: String,
-        /// `routes` or `help`.
+        /// `routes`, `publicRoutes` or `help`.
         field: &'static str,
     },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
@@ -468,7 +487,11 @@ pub enum BuildError {
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
     /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
-    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}", chain_text(chain))]
+    #[error(
+        "{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}{}",
+        chain_text(chain),
+        hint.as_deref().map_or_else(String::new, |hint| format!("; hint: {hint}"))
+    )]
     ServerCodeImported {
         /// The importing file, relative to the app.
         importer: String,
@@ -477,6 +500,26 @@ pub enum BuildError {
         /// The import chain: from the route or client file at the start of the graph to the importer, then the server
         /// file or `ferrobase:server`, each as an error names it. Empty when the importer is no module of the graph (the
         /// entry, or the `load` hook, which knows no importer).
+        chain: Vec<String>,
+        /// How to fix it, when the build knows: a file that server code reaches only by an inline type import is fixed
+        /// by `import type` in that server file, and one that it reaches only by an inline type re-export by
+        /// `export type`.
+        hint: Option<Box<str>>,
+    },
+    /// Server code imports client code (G77 of plan wrong-side-imports): a fixed client module (`react-native`, `one`,
+    /// `react-dom` but its `server` and `static` forms, `ferrobase:packages`), or a file in a client-only folder. The
+    /// build judges the import before the target loads, so this error comes before an error of the target's text.
+    #[error("{importer} imports {import}: client code cannot be imported by server code ({why}){}", chain_text(chain))]
+    ClientCodeImported {
+        /// The importing file, as an error names it.
+        importer: String,
+        /// The import as written, escaped.
+        import: String,
+        /// Why the target is client code: `react-native is a client module`, or the client-only folder. A `Box<str>`
+        /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
+        why: Box<str>,
+        /// The import chain: from the first file of the entry to the importer, then the target (a file as an error
+        /// names it, else the import as written).
         chain: Vec<String>,
     },
     /// App code reads `process.env` or `import.meta.env` as a whole object, which the web build cannot define safely.
@@ -981,6 +1024,14 @@ pub enum BuildError {
     /// (spec section 6). The build stops before it replaces the output.
     #[error("the bundle cannot be an update: {0}")]
     Update(crate::native::UpdateError),
+    /// The process environment has a `FERROBASE_BUILD_COMMIT` that is not 40 or 64 lower-case hex characters. The
+    /// message does not hold the value.
+    #[error("the environment variable FERROBASE_BUILD_COMMIT must be 40 or 64 lower-case hex characters")]
+    InvalidBuildCommit,
+    /// The process environment has a `SOURCE_DATE_EPOCH` that is not whole seconds from 0 to 253402300799. The
+    /// message does not hold the value.
+    #[error("the environment variable SOURCE_DATE_EPOCH must be whole seconds since 1970, from 0 to 253402300799")]
+    InvalidSourceDateEpoch,
 }
 
 impl BuildError {
@@ -1021,8 +1072,10 @@ impl BuildError {
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
+            BuildError::RoutePublicDirMissing { .. } => "route_public_dir_missing",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::AppPackageJson { .. } => "package_json_invalid",
+            BuildError::AppPackageRoutes { .. } => "app_package_routes",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientMoved { .. } => "rust_client_moved",
             BuildError::ClientPackageTwoCopies { .. } => "client_package_two_copies",
@@ -1031,6 +1084,7 @@ impl BuildError {
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
+            BuildError::ClientCodeImported { .. } => "client_code_imported",
             BuildError::EnvObject { .. } => "env_object",
             BuildError::EnvFile { .. } => "env_file_invalid",
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
@@ -1083,6 +1137,8 @@ impl BuildError {
             BuildError::IosLinkSetMissing => "ios_link_set_missing",
             BuildError::FingerprintMismatch { .. } => "fingerprint_mismatch",
             BuildError::Update(_) => "ota_bundle_invalid",
+            BuildError::InvalidBuildCommit => "invalid_build_commit",
+            BuildError::InvalidSourceDateEpoch => "invalid_source_date_epoch",
         }
     }
 
@@ -1158,7 +1214,11 @@ impl BuildError {
             BuildError::SlotNotAPeer { package, .. } | BuildError::SlotUnknown { package, .. } => {
                 vec![whole(Some(&format!("packages/{package}/manifest.ts")))]
             }
-            BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
+            BuildError::RustClientMissing { .. }
+            | BuildError::RustClientMoved { .. }
+            | BuildError::AppPackageJson { .. }
+            | BuildError::AppPackageRoutes { .. }
+            | BuildError::RoutePublicDirMissing { .. } => {
                 vec![whole(Some("package.json"))]
             }
             BuildError::ServerNodeBuiltin { chain, .. }
@@ -1169,6 +1229,7 @@ impl BuildError {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
+            | BuildError::ClientCodeImported { importer, .. }
             | BuildError::ServerImportsSchema { importer, .. }
             | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
@@ -1208,6 +1269,8 @@ impl BuildError {
             | BuildError::IosLinkSetMissing
             | BuildError::FingerprintMismatch { .. }
             | BuildError::Update(_)
+            | BuildError::InvalidBuildCommit
+            | BuildError::InvalidSourceDateEpoch
             | BuildError::HelpTokenTaken { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
@@ -1361,8 +1424,10 @@ mod tests {
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
+            BuildError::RoutePublicDirMissing { package: text() },
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
             BuildError::AppPackageJson { reason: text() },
+            BuildError::AppPackageRoutes { field: text(), reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientMoved { package: text(), npm: text() },
             BuildError::ClientPackageTwoCopies { package: text(), copies: text(), importer: text() },
@@ -1370,7 +1435,8 @@ mod tests {
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
-            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()] },
+            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()], hint: None },
+            BuildError::ClientCodeImported { importer: text(), import: text(), why: "x".into(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },
             BuildError::Tsconfig { file: text(), reason: text() },
@@ -1423,6 +1489,8 @@ mod tests {
             BuildError::IosLinkSetMissing,
             BuildError::FingerprintMismatch { given: text(), computed: text(), link_set: text() },
             BuildError::Update(crate::native::UpdateError::NoFingerprint),
+            BuildError::InvalidBuildCommit,
+            BuildError::InvalidSourceDateEpoch,
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -1457,8 +1525,10 @@ mod tests {
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
+                | BuildError::RoutePublicDirMissing { .. }
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::AppPackageJson { .. }
+                | BuildError::AppPackageRoutes { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientMoved { .. }
                 | BuildError::ClientPackageTwoCopies { .. }
@@ -1467,6 +1537,7 @@ mod tests {
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
+                | BuildError::ClientCodeImported { .. }
                 | BuildError::EnvObject { .. }
                 | BuildError::EnvFile { .. }
                 | BuildError::Tsconfig { .. }
@@ -1518,7 +1589,9 @@ mod tests {
                 | BuildError::IosLinkSetInvalid { .. }
                 | BuildError::IosLinkSetMissing
                 | BuildError::FingerprintMismatch { .. }
-                | BuildError::Update(_) => {}
+                | BuildError::Update(_)
+                | BuildError::InvalidBuildCommit
+                | BuildError::InvalidSourceDateEpoch => {}
             }
         }
         all

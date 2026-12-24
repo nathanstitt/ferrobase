@@ -3,6 +3,10 @@
 // `@ferrobase/client/packages`.
 
 declare module 'ferrobase:packages' {
+    import type { BuildIdentity } from '@ferrobase/client/build-identity'
+    export type { BuildIdentity }
+    /** The build identity: the same value as `build` of `build.json`. Frozen. */
+    export const build: BuildIdentity
     /** An app widens this to give the type of a settings component: `interface ClientTypes { settingsComponent: ComponentType }`. */
     export interface ClientTypes {}
     type SettingsComponent = ClientTypes extends { settingsComponent: infer C } ? C : unknown
@@ -36,7 +40,10 @@ declare module 'ferrobase:packages' {
     export interface ClientPackageEntry {
         readonly name: string
         readonly version: string
+        /** The path of the package's `routes` (`/a/notes` with `ferrobase.packageRoutes.dir` `a/(app)`), or null. */
         readonly mount: string | null
+        /** The path of the package's `publicRoutes` (`/p/notes` with `ferrobase.packageRoutes.publicDir` `p`), or null. */
+        readonly publicMount: string | null
         readonly nav: PackageNav | null
         readonly settings: readonly PackageSettingsScreen[]
         readonly help: readonly PackageHelpTopic[]

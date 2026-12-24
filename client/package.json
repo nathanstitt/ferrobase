@@ -13,6 +13,9 @@
         "./auth/events": {
             "types": "./src/auth/events.ts"
         },
+        "./build-identity": {
+            "types": "./src/build-identity.ts"
+        },
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./manifest": "./src/manifest.ts",
@@ -25,6 +28,7 @@
         "./seed": "./src/seed.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./testing": "./src/testing.ts",
+        "./text": "./src/text.ts",
         "./updates": {
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"

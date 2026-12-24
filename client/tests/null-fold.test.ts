@@ -66,11 +66,20 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
     it(`refuses each tree with values of two kinds and keeps the rows that TanStack DB keeps for every other tree, for ${SEEDS} random trees`, async () => {
         const indexOptions = index === 'eager BasicIndex' ? { autoIndex: 'eager' as const, defaultIndexType: BasicIndex } : {}
         const local = createCollection(localOnlyCollectionOptions({ getKey: (row: Item) => row.id, initialData: ROWS, ...indexOptions }))
-        const keptBy = async (where: Where<Name>): Promise<Set<string>> => {
+        // The rows that the live query of a `where` keeps, by the text that names the `where`. A text names one `where`, of a
+        // tree or of a leaf: half of the trees are one leaf, `not(<leaf>)` is also the `not` query of that leaf, and trees
+        // come back over the seeds. So each `where` runs one time (a live query is the cost of this test).
+        const keptOf = new Map<string, Set<string>>()
+        const keptBy = async (text: string, where: Where<Name>): Promise<Set<string>> => {
+            const known = keptOf.get(text)
+            if (known) {
+                return known
+            }
             const view = createLiveQueryCollection((q) => q.from({ row: local }).where(({ row }) => where(row as never)))
             await view.preload()
             const ids = new Set(view.toArray.map((row) => row.id))
             await view.cleanup()
+            keptOf.set(text, ids)
             return ids
         }
         // The three values of a leaf in TanStack DB: the rows of the leaf are true, the rows of its `not` are false.
@@ -80,10 +89,22 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
             if (known) {
                 return known
             }
-            const yes = await keptBy(where)
-            const no = await keptBy((row) => not(where(row)))
+            const yes = await keptBy(text, where)
+            const no = await keptBy(`not(${text})`, (row) => not(where(row)))
             const truths = new Map(ROWS.map((row): [string, Truth] => [row.id, yes.has(row.id) ? true : no.has(row.id) ? false : null]))
             leafTruths.set(text, truths)
+            return truths
+        }
+        // The three values of a leaf by the server's rules, on each row: a leaf comes back in many trees, and its text names
+        // it (as for TanStack DB's values above), so each leaf is evaluated on the rows one time.
+        const serverTruths = new Map<string, Map<string, Truth>>()
+        const serverTruthOf = (leaf: Leaf<Name>): Map<string, Truth> => {
+            const known = serverTruths.get(leaf.text)
+            if (known) {
+                return known
+            }
+            const truths = new Map(ROWS.map((row): [string, Truth] => [row.id, truthOf(leaf.raw, row)]))
+            serverTruths.set(leaf.text, truths)
             return truths
         }
 
@@ -127,23 +148,30 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
             undefinedEven += Number(tree.undefinedEven > 0)
             undefinedOdd += Number(tree.undefinedOdd > 0)
             deepNot += Number(tree.notDepth >= 3)
-            const kept = await keptBy(tree.where)
+            const kept = await keptBy(tree.text, tree.where)
             const tanstack = new Map<Leaf<Name>, Map<string, Truth>>()
             for (const leaf of tree.leaves) {
                 tanstack.set(leaf, await tanstackTruthOf(leaf.text, leaf.where))
             }
+            const serverOf = new Map(tree.leaves.map((leaf) => [leaf, serverTruthOf(leaf)]))
             for (const row of ROWS) {
-                const where = `seed ${seed}: ${tree.text} on the row ${row.id}`
-                const server = (leaf: Leaf<Name>) => truthOf(leaf.raw, row)
+                // Made only for a failure: the text of a tree is long, and most rows pass.
+                const where = () => `seed ${seed}: ${tree.text} on the row ${row.id}`
+                // Null is a value (unknown) here, so a missing entry throws and is not read as one.
+                const server = (leaf: Leaf<Name>): Truth => {
+                    const truth = serverOf.get(leaf)?.get(row.id)
+                    if (truth === undefined) throw new Error(`seed ${seed}: no server value of the leaf ${leaf.text} on the row ${row.id}`)
+                    return truth
+                }
                 const raw = truthOf(tree.raw, row)
                 if (tree.truth(server) !== raw) {
-                    failures.push(`${where}: the generator's three values differ from holds`)
+                    failures.push(`${where()}: the generator's three values differ from holds`)
                 }
                 truths[raw === null ? 'unknown' : raw ? 'true' : 'false'] += 1
                 foldChanged += Number(truthOf(folded, row) !== raw)
                 // The fold theorem: the folded filter keeps a row exactly when the tree before the fold is true.
                 if (holds(folded, row) !== (raw === true)) {
-                    failures.push(`${where}: the fold ${holds(folded, row) ? 'keeps' : 'drops'} it`)
+                    failures.push(`${where()}: the fold ${holds(folded, row) ? 'keeps' : 'drops'} it`)
                 }
                 // Each leaf: TanStack DB's three values are the server's.
                 for (const leaf of tree.leaves.filter((leaf) => tanstack.get(leaf)?.get(row.id) !== server(leaf))) {
@@ -151,7 +179,7 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
                 }
                 // The whole tree: TanStack DB keeps the row exactly when the server's value is true.
                 if (kept.has(row.id) !== (raw === true)) {
-                    failures.push(`${where}: TanStack DB ${kept.has(row.id) ? 'keeps' : 'drops'} it`)
+                    failures.push(`${where()}: TanStack DB ${kept.has(row.id) ? 'keeps' : 'drops'} it`)
                 }
             }
         }

@@ -236,7 +236,7 @@ describe('the token source of connect', () => {
         connections.push(connection)
         await untilReady(connection)
         expect(connection.user).toEqual({ id: bob, role: 'admin' })
-        expect(connection.auth).toEqual({ kind: 'user', mfa: false, scopes: null })
+        expect(connection.auth).toEqual({ kind: 'user', mfa: false, scopes: null, package: null, reason: null })
     })
 
     it('a TokenSource function works for a script', async () => {

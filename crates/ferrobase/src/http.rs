@@ -14,9 +14,9 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport, guard::INSECURE_TRANSPO
 use ferrobase_sync::server::{Hub, upgrade_on};
 
 use crate::ota::OtaService;
+use crate::page_frames::WebPages;
 use crate::routes_http::{RouteCaller, request_client};
 use crate::rust_runtime::TopLevel;
-use crate::static_files::Site;
 
 /// The first segment of each path below `/api/` that the core serves (spec 6.1). A new core router below `/api/` adds
 /// its segment here; `tests/reserved_names.rs` checks that each one is reserved. The routes of a package are at
@@ -51,8 +51,8 @@ pub const CORE_PATH_PREFIXES: &[&str] = &[
 /// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of
 /// [`ferrobase_auth::http::api_without_rest`], before the static site), `routes` for `/api/<package>` and the 404 JSON
 /// of each other path below `/api/` (the one route `/api/{*rest}` of `routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below
-/// it (the raw path, with no percent-decoding: the prefix is reserved), and the files of `site` that serve now for every
-/// other request. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard, the rule of `/ws`
+/// it (the raw path, with no percent-decoding: the prefix is reserved), and the files of `pages` that serve now for every
+/// other request (with the frame policy of a page document, [`WebPages::respond`]). Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard, the rule of `/ws`
 /// and the throttle of routes read the peer address.
 ///
 /// The fallback answers `/ota/v1` first, then the top-level paths that the Rust packages declared (`rust`), then the files.
@@ -61,13 +61,12 @@ pub fn app_router(
     plain_http: PlainHttpPeers,
     api: Router,
     routes: Router,
-    site: Arc<Site>,
+    pages: WebPages,
     ota: Option<Arc<OtaService>>,
     rust: TopLevel,
 ) -> Router {
     sync_router(sync, plain_http).merge(api).merge(routes).fallback(move |request: Request| {
-        // The files of one build answer the whole request, also when a reload replaces them meanwhile.
-        let files = site.current();
+        let pages = pages.clone();
         let ota = ota.clone();
         let rust = rust.clone();
         async move {
@@ -78,7 +77,7 @@ pub fn app_router(
             }
             match rust.dispatch(request).await {
                 Ok(response) => response,
-                Err(request) => files.respond(request.method(), request.uri().path(), request.headers()).await,
+                Err(request) => pages.respond(*request).await,
             }
         }
     })
@@ -151,7 +150,8 @@ mod tests {
         let rule = PlainHttpPeers::LoopbackAndProxies(vec!["10.0.0.0/8".parse().unwrap()]);
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
         let sync = super::SyncSocket { hub: Hub::new(), caller: Arc::new(crate::routes_http::NoCallers) };
-        super::app_router(sync, rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
+        let pages = crate::page_frames::WebPages::new(site, None);
+        super::app_router(sync, rule, Router::new(), Router::new(), pages, None, crate::rust_runtime::TopLevel::none())
     }
 
     /// The status and the error code ("" for none) of an upgrade of `/ws` from `peer`, over TLS when `tls`.

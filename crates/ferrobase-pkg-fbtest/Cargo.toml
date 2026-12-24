@@ -26,6 +26,11 @@ rusqlite.workspace = true
 # The password of the users that the seed of `fbserialprobe` makes.
 zeroize.workspace = true
 
+[features]
+# `SeedContext::at_limit_for_tests`, which the seed of `fbstopprobe` calls. The `test-support` of `ferrobase` turns it on;
+# a workspace build of the shipped feature set (`--workspace --lib --bins`) leaves it off.
+test-support = ["ferrobase-packages/test-support"]
+
 [dev-dependencies]
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The router and the listener of the package run against a real database in `tests/runtime.rs`.

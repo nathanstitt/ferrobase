@@ -48,6 +48,7 @@ fn bare(name: &str, dir: PathBuf) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,
@@ -97,6 +98,19 @@ fn slot_set() -> Vec<ClientPackage> {
     vec![drive, notes, alpha]
 }
 
+/// The modules of `set` in `app`, with no mounts and no build identity.
+fn modules_of(app: &Path, set: &[ClientPackage]) -> Result<PackagesModules, BuildError> {
+    PackagesModules::of(app, set, &PackageMounts::default(), &ferrobase_data::BuildIdentity::unknown())
+}
+
+/// The export `build` of `BuildIdentity::unknown()` (G85 ruling 8).
+fn unknown_build() -> String {
+    format!(
+        "export const build = Object.freeze({{\n  app: Object.freeze({{ commit: null, builtAt: null }}),\n  server: Object.freeze({{ version: \"{}\" }}),\n  packages: Object.freeze(Object.assign(Object.create(null), {{\n  }})),\n}})\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Ruling 4 order, keys in name order, a declared slot with no entry is an empty list, and the entry of the absent
 /// optional definer `ghost` is not in the text. A package with only slots is not in the list (ruling 17).
 #[test]
@@ -118,10 +132,13 @@ export const slots = Object.freeze(Object.assign(Object.create(null), {
 export function slot(name) {
   return Object.hasOwn(slots, name) ? slots[name] : []
 }
-export default packages
-"#;
-    assert_eq!(packages_module(&slot_set(), &BTreeMap::new()), expected);
-    let built = PackagesModules::of(Path::new("/app"), &slot_set()).unwrap();
+"#
+    .to_string()
+        + &unknown_build()
+        + "export default packages\n";
+    let unknown = ferrobase_data::BuildIdentity::unknown();
+    assert_eq!(packages_module(&slot_set(), &BTreeMap::new(), &PackageMounts::default(), &unknown), expected);
+    let built = modules_of(Path::new("/app"), &slot_set()).unwrap();
     assert_eq!(built.code, expected);
 }
 
@@ -132,7 +149,7 @@ fn the_set_checks_who_may_give_and_what() {
     let app = Path::new("/app");
     let mut set = slot_set();
     set[2].required_peers.clear();
-    let Err(error) = PackagesModules::of(app, &set) else { panic!("alpha is no peer of notes") };
+    let Err(error) = modules_of(app, &set) else { panic!("alpha is no peer of notes") };
     assert_eq!(error.code(), "slot_not_a_peer");
     assert!(
         matches!(&error, BuildError::SlotNotAPeer { package, slot, definer } if package == "alpha" && slot == "notes.cards" && definer == "notes")
@@ -140,32 +157,32 @@ fn the_set_checks_who_may_give_and_what() {
 
     let mut set = slot_set();
     set[2].slots = vec![entry("notes.none", "slots/c", 0)];
-    let Err(error) = PackagesModules::of(app, &set) else { panic!("notes declares no slot none") };
+    let Err(error) = modules_of(app, &set) else { panic!("notes declares no slot none") };
     assert_eq!(error.code(), "slot_unknown");
     assert!(matches!(&error, BuildError::SlotUnknown { package, slot } if package == "alpha" && slot == "notes.none"));
 
     let mut set = slot_set();
     set[2].required_peers = vec!["mail".into(), "notes".into()];
     set[2].slots = vec![entry("mail.cards", "slots/c", 0)];
-    let Err(error) = PackagesModules::of(app, &set) else { panic!("the required definer mail is not installed") };
+    let Err(error) = modules_of(app, &set) else { panic!("the required definer mail is not installed") };
     assert_eq!(error.code(), "slot_unknown");
 
     // The optional definer dav is installed but has no client part (a Rust package): not absent, so slot_unknown.
     let mut set = slot_set();
     set[0].optional_peers = vec!["dav".into(), "ghost".into(), "notes".into()];
     set[0].slots.push(entry("dav.x", "slots/dav", 0));
-    let Err(error) = PackagesModules::of(app, &set) else { panic!("the installed definer dav declares no slot x") };
+    let Err(error) = modules_of(app, &set) else { panic!("the installed definer dav declares no slot x") };
     assert!(matches!(&error, BuildError::SlotUnknown { package, slot } if package == "drive" && slot == "dav.x"));
 
     // Twin: the set as it is passes.
-    PackagesModules::of(app, &slot_set()).unwrap();
+    modules_of(app, &slot_set()).unwrap();
 }
 
 /// The security rule of ruling 6: the list imports a slot entry only when the manifest gives that path to a slot of an
 /// installed definer; no other importer imports it.
 #[test]
 fn the_list_imports_only_the_given_slot_entries() {
-    let mut ids = PackagesModules::of(Path::new("/app"), &slot_set()).unwrap().ids;
+    let mut ids = modules_of(Path::new("/app"), &slot_set()).unwrap().ids;
     let list = PACKAGES_RESOLVED;
     let Some(Step::File(request)) = ids.step(list, "ferrobase:packages/file/drive/slots/a") else { panic!("the entry is refused") };
     assert_eq!(request.purpose, FilePurpose::Slot("notes.cards".into()));
@@ -345,10 +362,10 @@ import s1 from "ferrobase:packages/file/notes/schema.ts"
 export const schemas = Object.freeze(Object.assign(Object.create(null), { "drive": s0, "notes": s1 }))
 export default schemas
 "#;
-    let built = PackagesModules::of(Path::new("/app"), &schema_set()).unwrap();
+    let built = modules_of(Path::new("/app"), &schema_set()).unwrap();
     assert_eq!(built.schemas, expected);
     assert_eq!(load_module(SCHEMAS_RESOLVED, &built.code, &built.schemas, &built.help).as_deref(), Some(expected));
-    let none = PackagesModules::of(Path::new("/app"), &[]).unwrap();
+    let none = modules_of(Path::new("/app"), &[]).unwrap();
     assert_eq!(
         none.schemas,
         "// The schemas of the packages with a client part (spec 14.5). Generated by ferrobase.\nexport const schemas = Object.freeze(Object.assign(Object.create(null), {}))\nexport default schemas\n"
@@ -359,7 +376,7 @@ export default schemas
 /// importer but the list gets the module.
 #[test]
 fn the_schemas_module_imports_only_the_schema_files() {
-    let ids = PackagesModules::of(Path::new("/app"), &schema_set()).unwrap().ids;
+    let ids = modules_of(Path::new("/app"), &schema_set()).unwrap().ids;
     let Some(Step::File(request)) = ids.step(SCHEMAS_RESOLVED, "ferrobase:packages/file/notes/schema.ts") else {
         panic!("the schema of notes is refused")
     };

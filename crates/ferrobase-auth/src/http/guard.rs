@@ -1,6 +1,6 @@
 //! The checks of each request to `/api/auth` (spec 11, 11.1, 14.2) and the extractors that the routes share.
 //!
-//! [`guard`] runs before each route: it finds the client address, counts class G, and for each method other than GET
+//! `guard` runs before each route: it finds the client address, counts class G, and for each method other than GET
 //! checks the content type, the `Origin`, `Sec-Fetch-Site` and the body size. Check 4 of spec 11.1 (a cookie needs an
 //! `Origin`) is [`cookie_needs_origin`], which the cookie routes call.
 use std::{
@@ -36,7 +36,7 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 /// The most characters of a user agent that the server keeps (spec 5.2).
 pub const USER_AGENT_CHARS: usize = 256;
 
-/// The client address that [`guard`] found, in the extensions of the request.
+/// The client address that `guard` found, in the extensions of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientAddress(pub IpAddr);
 
@@ -82,8 +82,8 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     }
     let api_token = api_token_route(state, &request);
     api_token_policy(state, api_token).await?;
-    let closed = closed_to_impersonation(state, &request);
-    impersonation_policy(state, closed).await?;
+    let limited = limited_route(state, &request);
+    limited_kind_policy(state, limited).await?;
     if request.method() == Method::GET || request.method() == Method::HEAD {
         return Ok(request);
     }
@@ -146,28 +146,35 @@ async fn api_token_policy(state: &HttpState, found: Option<(Zeroizing<String>, &
     Ok(())
 }
 
-/// The column `impersonation` of [`ROUTES`] (spec 21): on each route of the table that does not open itself to an
-/// impersonation session, a bearer of one is `not_allowed`, whatever the route's kind (also a route with no caller
-/// check, so that no new route forgets it). Before the body is read. A bearer that does not verify is left to the
-/// route; an API token is left to [`api_token_policy`].
-async fn impersonation_policy(state: &HttpState, bearer: Option<Zeroizing<String>>) -> AuthResult<()> {
-    let Some(text) = bearer else { return Ok(()) };
-    if state.auth.bearer_kind(&text).await == Some(ferrobase_sync::auth::SessionKind::Impersonation) {
-        return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
+/// The column `limited` of [`ROUTES`] (spec 21, decision D5): on each route of the table, a bearer of an impersonation
+/// session or of a package session is `not_allowed` unless the column lets that kind call the route, whatever the
+/// route's kind (also a route with no caller check, so that no new route forgets it). Before the body is read. A bearer
+/// that does not verify is left to the route; an API token is left to [`api_token_policy`].
+async fn limited_kind_policy(state: &HttpState, found: Option<(Zeroizing<String>, super::LimitedKinds)>) -> AuthResult<()> {
+    let Some((text, limited)) = found else { return Ok(()) };
+    match state.auth.bearer_kind(&text).await {
+        Some(kind) if !limited.allows(kind) => Err(kind_not_allowed(kind)),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-/// The bearer of `request` (not an API token) when its route of [`ROUTES`] is closed to an impersonation session.
-fn closed_to_impersonation(state: &HttpState, request: &Request) -> Option<Zeroizing<String>> {
+/// The refusal of a session of `kind` on a route that its kind cannot call.
+pub(crate) fn kind_not_allowed(kind: ferrobase_sync::auth::SessionKind) -> AuthError {
+    AuthError::new("not_allowed", 403, format!("a session of the kind {} cannot call this route", kind.as_str()))
+}
+
+/// The bearer of `request` (not an API token) and the column `limited` of its route of [`ROUTES`].
+fn limited_route(state: &HttpState, request: &Request) -> Option<(Zeroizing<String>, super::LimitedKinds)> {
     let text = bearer_text(request.headers())?;
     if crate::api_tokens::parse(&state.settings.api_token_prefix, &text).is_some() {
         return None;
     }
     let matched = request.extensions().get::<MatchedPath>()?;
     let path = matched.as_str().strip_prefix("/api/auth").unwrap_or(matched.as_str());
-    let route = ROUTES.iter().find(|route| route.method == request.method() && route.path == path)?;
-    (!route.impersonation).then_some(text)
+    // Axum serves HEAD with the GET route, so HEAD has the column of that route.
+    let method = if request.method() == Method::HEAD { &Method::GET } else { request.method() };
+    let route = ROUTES.iter().find(|route| route.method == method && route.path == path)?;
+    Some((text, route.limited))
 }
 
 /// The API token of `request` and its route of [`ROUTES`] that reads a bearer, or `None`.
@@ -247,6 +254,22 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     }
 }
 
+/// An optional JSON body of type `T`: an empty body is `None`; another body is read as [`JsonBody`] reads it.
+pub struct MaybeJsonBody<T>(pub Option<T>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for MaybeJsonBody<T> {
+    type Rejection = AuthError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(request, state).await.map_err(|_| too_large())?;
+        if bytes.is_empty() {
+            return Ok(MaybeJsonBody(None));
+        }
+        let request = Request::new(Body::from(bytes));
+        JsonBody::<T>::from_request(request, state).await.map(|JsonBody(value)| MaybeJsonBody(Some(value)))
+    }
+}
+
 /// A bearer token: a secret. It has no `Debug` that prints it.
 pub struct BearerToken(Zeroizing<String>);
 
@@ -289,7 +312,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Bearer {
 /// whether it is a browser (the request has an `Origin`).
 #[derive(Debug, Clone)]
 pub struct ClientInfo {
-    /// The client address of [`guard`].
+    /// The client address of `guard`.
     pub ip: IpAddr,
     /// The user agent, cut.
     pub user_agent: String,

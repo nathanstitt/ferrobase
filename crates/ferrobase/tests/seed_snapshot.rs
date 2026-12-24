@@ -23,7 +23,8 @@ use serde_json::Value;
 
 const EXTRA_SEED: &str = "packages/extra/seed.ts";
 
-/// `ferrobase-test seed-snapshot --app <app> --data <data> --env <env> <more>`, with `info` lines on stderr.
+/// `ferrobase-test seed-snapshot --app <app> --data <data> --env <env> <more>`, with `info` lines on stderr. The limits
+/// are the real ones, as for `common::seed::seed_command`.
 fn snapshot_command(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
     let mut command = ferrobase_test(&["seed-snapshot", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--env", env]);
     command.args(more).env("RUST_LOG", "info");
@@ -105,6 +106,52 @@ fn a_snapshot_is_made_then_reused() {
     let restored = one.path().join("db");
     assert_eq!(std::fs::metadata(&restored).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(db_of(one.path())).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+/// Plan test-e2e, ruling 9: the package settings that the seed run gets are in the key. Two values of a setting give two keys
+/// and two snapshots; the same value reuses its snapshot. A secret of a package is not in the key: a change of it reuses the
+/// snapshot. The seed records the setting and the secret that it read in a note, so a wrong env name of either one shows:
+/// the seed saw each value that the test gave.
+#[test]
+fn the_package_settings_are_in_the_key_and_a_secret_is_not() {
+    let app = fixture_app();
+    let manifest = app.path().join("packages/extra/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let declared = "    seed: 'seed.ts',\n    config: { color: { type: 'string', default: 'blue', description: 'A color' } },\n    \
+                    secrets: { apiKey: { description: 'The key of the package' } },\n";
+    assert!(text.contains("    seed: 'seed.ts',\n"), "{text}");
+    std::fs::write(&manifest, text.replace("    seed: 'seed.ts',\n", declared)).unwrap();
+    let seed = app.path().join("packages/extra/seed.ts");
+    let text = std::fs::read_to_string(&seed).unwrap();
+    let put = "    await ctx.put('demo/notes', { id: ctx.id('e1'), title: 'extra', owner: ann.id })\n";
+    let seen = "    const seen = `seen:${config.get('color')}/${await secrets.get('apiKey')}`\n    \
+                await ctx.put('demo/notes', { id: ctx.id('e1'), title: seen, owner: ann.id })\n";
+    assert!(text.contains(put), "{text}");
+    std::fs::write(&seed, format!("import {{ config, secrets }} from 'ferrobase:server'\n{}", text.replace(put, seen))).unwrap();
+    let start = |color: &str, secret: &str| {
+        let data = ferrobase_testlog::private_tempdir();
+        let report = report_of(&run(snapshot_command(app.path(), data.path(), "test", &[])
+            .env("FERROBASE_PKG_EXTRA_COLOR", color)
+            .env("FERROBASE_PKG_EXTRA_API_KEY", secret)));
+        let notes = table(&db_of(data.path()), "demo_notes");
+        let seen: Vec<String> =
+            notes.iter().filter_map(|row| row.get("title")?.as_str()?.strip_prefix("seen:").map(String::from)).collect();
+        (report["key"].as_str().unwrap().to_string(), report["made"].clone(), seen)
+    };
+
+    let (red, red_made, red_seen) = start("red", "secret-one");
+    let (green, green_made, green_seen) = start("green", "secret-one");
+    let (red_again, red_again_made, red_again_seen) = start("red", "secret-two");
+    assert_eq!(red_seen, ["red/secret-one"], "the seed saw the setting and the secret");
+    assert_eq!(green_seen, ["green/secret-one"], "the seed saw the setting and the secret");
+    assert_ne!(red, green, "two values of a setting give two keys");
+    assert_eq!((red_made, green_made), (Value::Bool(true), Value::Bool(true)), "each value makes its snapshot");
+    assert_eq!(red_again, red, "the same setting and another secret give the same key");
+    assert_eq!(red_again_made, Value::Bool(false), "the same setting reuses its snapshot");
+    assert_eq!(red_again_seen, ["red/secret-one"], "the reused snapshot holds the data of the first run");
+    let mut wanted = vec!["lock".to_string(), red, green];
+    wanted.sort();
+    assert_eq!(names(&cache_of(app.path())), wanted, "two snapshots");
 }
 
 /// The cache directory and each path below it.

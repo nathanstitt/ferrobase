@@ -10,7 +10,7 @@ use ferrobase_router::{
     store::{NewOrg, OrgStatus, RESERVED_SLUGS, STORE_FILE, STORE_VERSION, Store, StoreError},
 };
 
-use crate::common::{MINIMAL, private_dir};
+use crate::common::{MINIMAL, private_dir, private_dir_in};
 
 /// A checked root of the test in `parent`, `Direct` mode.
 fn new_root(parent: &tempfile::TempDir) -> Root {
@@ -48,6 +48,23 @@ fn set_version(path: &Path, version: u32) {
 fn version_of(path: &Path) -> u32 {
     let conn = ferrobase_data::connection::open(path).unwrap();
     conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+}
+
+/// A store file below a symbolic link is refused with an error that names the link, before any file is made: with no
+/// check, SQLite (which opens with no follow of a link) gives only `CANTOPEN` (extended code 1550). The twin: the
+/// same file by its path with no link opens.
+#[test]
+fn a_store_below_a_symbolic_link_is_refused_with_the_name_of_the_link() {
+    let parent = private_dir();
+    let real = private_dir_in(parent.path());
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let error = Store::open_file(&link.join("router.sqlite")).expect_err("a store below a link").to_string();
+    assert!(error.contains(&format!("the symbolic link {}", link.display())), "{error}");
+    assert!(error.contains("refuses a symbolic link"), "{error}");
+    assert!(!file_in(&real).exists(), "the refusal makes no file");
+    let opened = Store::open_file(&file_in(&real));
+    assert!(opened.is_ok(), "the twin: the path with no link: {opened:?}");
 }
 
 /// T1: a created org reads back with each field, its `app` too, also after a reopen of the store. The file is 0600.

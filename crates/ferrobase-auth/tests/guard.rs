@@ -507,6 +507,40 @@ fn raw_sql_cannot_set_deleted() {
     assert!(exists(&db, "ann") && exists(&db, "eve"));
 }
 
+/// The package-sessions design, R10: `demo_package` is a guarded column (spec 5.5), so only auth marks a demo user. An
+/// app write (on the writer and raw SQL of server code, both outside the auth scope) cannot set it on an update (the
+/// guard names `users.demo_package`) or on an insert (`auth_column`). The positive controls: an insert with no marker
+/// passes outside the scope, and an update in the scope sets it.
+#[test]
+fn server_code_cannot_write_demo_package() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    refused_with(&db, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &[&id("mallory")], "users.demo_package");
+    let error = server_sql(&db, "UPDATE users SET demo_package = 'demo' WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL");
+    assert!(error.contains("auth guard") && error.contains("users.demo_package"), "{error}");
+    let error = raw(&db, "INSERT INTO users (id, demo_package) VALUES (?1, 'demo')", &[&id("eve")]).expect_err("an insert on the writer");
+    assert!(error.contains("auth_column"), "{error}");
+    let error =
+        server_sql(&db, "INSERT INTO users (id, demo_package) VALUES (?, 'demo')", &[&id("eve")]).expect_err("an insert of raw SQL");
+    assert!(error.contains("auth_column"), "{error}");
+    assert!(!exists(&db, "eve"));
+    let marker = |db: &Database| {
+        let mallory = id("mallory");
+        db.auth_read(move |c| c.query_row("SELECT demo_package FROM users WHERE id = ?1", [mallory], |r| r.get::<_, Option<String>>(0)))
+            .expect("read")
+    };
+    assert_eq!(marker(&db), None);
+    assert_eq!(given(&changes), []);
+    raw(&db, "INSERT INTO users (id, demo_package) VALUES (?1, NULL)", &[&id("ann")]).expect("no marker outside the scope");
+    let mallory = id("mallory");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("UPDATE users SET demo_package = 'demo' WHERE id = ?1", [mallory])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("the marker in the scope");
+    assert_eq!(marker(&db).as_deref(), Some("demo"));
+}
+
 /// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
 /// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
 /// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
@@ -1108,7 +1142,9 @@ async fn last_superuser_guard_routes() {
     // The positive control.
     auth.make_superuser().await;
     let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
-    assert_eq!(reply.status, 204, "{reply:?}");
+    // R44 answers its counts (plan offboard, ruling C2).
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.json(), json!({"reassigned": {}, "packages": {}, "dryRun": false}));
     assert_eq!(enabled_superusers(&auth), 1);
     // Two superusers delete each other at once.
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -1120,9 +1156,9 @@ async fn last_superuser_guard_routes() {
         by_first.send("DELETE", &path_second, Some("application/json"), Vec::new()),
         by_second.send("DELETE", &path_first, Some("application/json"), Vec::new()),
     );
-    let passed = [&a, &b].iter().filter(|reply| reply.status == 204).count();
+    let passed = [&a, &b].iter().filter(|reply| reply.status == 200).count();
     assert_eq!(passed, 1, "{a:?} {b:?}");
-    let refused = if a.status == 204 { &b } else { &a };
+    let refused = if a.status == 200 { &b } else { &a };
     // The refused one lost at the trigger (`last_superuser`), or came after the commit: its session ended then, or its
     // actor row was not a manager when it was read, or the row, which stays in the state "deleted" (spec 6a), was
     // disabled when the bearer route read it before the end reached the ended-session set (`user_disabled`).

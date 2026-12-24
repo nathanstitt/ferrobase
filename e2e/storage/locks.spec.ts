@@ -150,7 +150,12 @@ async function crashPage(browserName: string, page: Page): Promise<void> {
     expect(navigation).toBe('failed')
 }
 
-test('a lock of a page that crashed goes to the page that waits', async ({ browserName, context }) => {
+// The subject of this test needs page A and page B in separate renderer processes: B lives on after the process of A
+// ends. Flashwright's default isolation 'recycled' starts Chromium with --renderer-process-limit=1, so the two tabs share
+// one process and the crash of A ends B too. The tag puts the test in the project `chromium-own-renderer` of
+// playwright.storage.config.ts, which uses 'strict': the process model of a real browser. (Firefox and WebKit do not
+// recycle a context, so their projects run it as it is.)
+test('a lock of a page that crashed goes to the page that waits', { tag: '@own-renderer' }, async ({ browserName, context }) => {
     test.skip(browserName === 'webkit' && process.platform !== 'linux', 'a WebKit page is killed through /proc, which only Linux has')
     const name = nameOf()
     const a = await openPage(context, '/')

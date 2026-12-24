@@ -16,7 +16,7 @@ use std::{
 use ferrobase_data::{
     AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput,
     HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName,
-    RequestFault, Row, Schema, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
+    RequestFault, Row, Schema, TimeoutKind, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
@@ -843,6 +843,29 @@ fn the_wall_time_of_a_batch_passes_the_wall_limit_for_hooks() {
     assert_eq!(state(&fx), start);
 }
 
+/// The wall time of the hooks of a batch grows with its ops, so a large batch with hooks fails on a loaded host where a
+/// small one passes (Task 12 of plan test-e2e). Each hook here waits 6 ms off the CPU, as on a host so loaded that a
+/// thread waits for the OS scheduler. With the default limits, the batch of 1,000 notes that `e2e/reconnect.spec.ts`
+/// wrote ends at the wall limit for hooks (5 s) after 834 calls, and the batch of 11 notes that the spec writes now
+/// passes. No real time passes: the result does not depend on the speed of the machine.
+#[test]
+fn a_batch_of_1000_hooked_inserts_on_a_loaded_host_ends_at_the_wall_limit_and_a_batch_of_11_passes() {
+    let wait = Duration::from_millis(6);
+    let batch = |count: usize| -> Vec<Op> { (0..count).map(|n| note(&format!("n{n}"), "t")).collect() };
+    let (fx, timer) = open_timed(HookLimits::default());
+    let start = state(&fx);
+    let table = || before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
+    let error = write(&fx, batch(1000), session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(seen.count(), 834, "the wall limit for hooks is used up after 834 waits of 6 ms");
+    assert_eq!(state(&fx), start);
+    let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
+    write(&fx, batch(11), session).unwrap();
+    assert_eq!(seen.count(), 11);
+    assert_eq!(state(&fx).notes.len(), 11);
+}
+
 /// The deadline that a session gets: its CPU budget is the earliest CPU limit, and its wall end the earliest wall end.
 #[test]
 fn the_deadline_of_a_hook_has_the_earliest_cpu_limit_and_the_earliest_wall_end() {
@@ -1155,6 +1178,130 @@ fn a_stored_refusal_keeps_at_most_its_byte_caps_and_gives_the_same_answer_again(
     let again = send(refuse);
     assert!(matches!(&again, WriteError::Stored { .. }), "{again:?}");
     assert_eq!((again.to_string(), again.reason(), again.field()), (message, first.reason(), first.field()));
+}
+
+/// The wall end of a hook in a client batch stops a find of the hook that runs (G93), not only its next request: the
+/// request fault moves the wall clock of the timer past the wall end after the end check of the find, and the progress
+/// handler stops the find. The stop is the fatal `hook_timeout` with the limit of the hook's wall end, and the batch
+/// leaves nothing.
+#[test]
+fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
+    let timer = Arc::new(TestTimer::default());
+    let mover = timer.clone();
+    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
+        if finds_authors(request) {
+            mover.advance_wall(Duration::from_secs(3601));
+        }
+        None
+    });
+    let fx = open_options(Options { hook_timer: timer, request_fault: Some(fault), ..Options::default() });
+    // 500 authors: a read of them all runs many more SQLite instructions than one step of the progress handler (1,000).
+    fx.db.write_as(&Authority::Full, (0..500).map(|index| author(&format!("a{index}"))).collect()).unwrap();
+    let start = state(&fx);
+    let found: Arc<Mutex<Option<TxReply>>> = Arc::default();
+    let slot = found.clone();
+    let hook = script(move |call, tx, session, _| {
+        let find = TxRequest::Find {
+            authority: Authority::Full,
+            collection: name("authors"),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
+        *slot.lock().unwrap() = Some(tx.serve(find, session));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
+    let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
+    assert_eq!(seen.count(), 1);
+    let found = found.lock().unwrap().take();
+    assert!(
+        matches!(&found, Some(TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. })) if reason == "hook_wall"),
+        "the find is stopped: {found:?}"
+    );
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "next");
+}
+
+/// The message of the event of a statement that the end of its time stopped (`dispatch_in_time`), not of a request that
+/// came after the end (`past_end`).
+const STATEMENT_STOPPED: &str = "a statement of server code ran past the end of its time; it is stopped and its transaction fails";
+
+/// A note hook whose nested write deletes the author `ann` of 2,000 notes. The `before` hook of the delete moves the wall
+/// clock past the wall end of hooks, after the check of the end before the op: the end comes while the delete statement
+/// sets `author` to null on the 2,000 notes (many more SQLite instructions than one step of the progress handler,
+/// 1,000). After the stop the note hook asks for one more write (the author `bob`), keeps the two replies, and then
+/// ends with `end`. Gives the state before the write, the result of the write, and the two replies.
+fn stopped_nested_write(
+    request_id: &str,
+    end: fn(&HookCall) -> Result<HookReply, HookError>,
+) -> (Fx, State, Result<Written, WriteError>, Vec<TxReply>) {
+    let (fx, timer) = open_timed(HookLimits::default());
+    fx.db.write_as(&Authority::Full, vec![author("ann")]).unwrap();
+    let notes = (0..2000)
+        .map(|index| Op::Insert {
+            collection: name("notes"),
+            row: row(&[("id", text(&test_id(&format!("n{index}")))), ("title", text("t")), ("author", text(&test_id("ann")))]),
+        })
+        .collect();
+    fx.db.write_as(&Authority::Full, notes).unwrap();
+    let start = state(&fx);
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let slot = replies.clone();
+    let note_hook = script(move |call, tx, session, _| {
+        let delete = TxRequest::Write {
+            authority: Authority::Full,
+            ops: vec![Op::Delete { collection: name("authors"), id: test_id("ann").into() }],
+        };
+        let stopped = tx.serve(delete, session);
+        let later = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("bob")] }, session);
+        slot.lock().unwrap().extend([stopped, later]);
+        end(call)
+    });
+    let mover = timer.clone();
+    let delete_hook = script(move |_, _, _, _| {
+        mover.advance_wall(Duration::from_secs(3601));
+        Ok(HookReply::Done)
+    });
+    let table = before(&[("notes", Operation::Create, &[0]), ("authors", Operation::Delete, &[1])]);
+    let (session, seen) = Scripted::boxed(table, vec![note_hook, delete_hook]);
+    let result = fx.db.write_keyed_with(&as_alice(), origin(request_id), None, vec![note("x", "x")], Some(session));
+    assert_eq!(seen.count(), 2, "the note hook and the delete hook");
+    let replies = replies.lock().unwrap().clone();
+    (fx, start, result, replies)
+}
+
+/// The worst path after a stop (G93): a nested write of a hook is stopped in its statement, which can make SQLite roll
+/// back the whole transaction of the batch. After it the hook asks for one more write, and then its op writes its own
+/// row. No statement after the stop may run outside a transaction and commit by itself: the later write of the hook
+/// runs nothing, the op of the hook fails, and the batch leaves nothing.
+#[test]
+fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
+    let (fx, start, result, replies) = stopped_nested_write("stopped-nested", |call| Ok(HookReply::Record(record_of(call).unwrap())));
+    let logged = limit_events("stopped-nested", "hook_timeout");
+    assert_eq!(logged.len(), 1, "one event for the one stop: {logged:?}");
+    assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED), "the delete statement is stopped");
+    let timed_out = |reply: &TxReply| matches!(reply, TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. }) if reason == "hook_wall");
+    assert!(replies.len() == 2 && replies.iter().all(timed_out), "the nested write is stopped and the later one runs nothing: {replies:?}");
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start, "no note x, no author bob, and ann with her 2,000 notes as they were");
+    assert_writer_serves(&fx, "next");
+}
+
+/// A hook whose call ends at the wall end of hooks after its nested write was stopped there: the engine gives
+/// `HookError::Timeout(Wall)` for it. One stop is one `hook_timeout` event, not one of the stop and one of the call.
+#[test]
+fn a_hook_that_times_out_after_a_stopped_nested_write_logs_the_stop_once() {
+    let (fx, start, result, replies) = stopped_nested_write("stopped-twice", |_| Err(HookError::Timeout(TimeoutKind::Wall)));
+    let logged = limit_events("stopped-twice", "hook_timeout");
+    assert_eq!(logged.len(), 1, "one event for the one stop: {logged:?}");
+    assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED));
+    assert_eq!(replies.len(), 2);
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "next");
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn the_decl_compiles() {
     assert!(!DECL.has_seed && DECL.client.is_none());
 
     let keys: Vec<_> = DECL.config.iter().map(|key| (key.key, key.key_type)).collect();
-    assert_eq!(keys.len(), 12);
+    assert_eq!(keys.len(), 13);
     for (key, key_type) in &keys {
         let want = match *key {
             "realm" => ConfigType::String,
@@ -99,6 +99,7 @@ fn the_settings_have_the_spec_defaults() {
             max_expand_instances: 1000,
             max_series_instances: 100_000,
             max_multiget_hrefs: 1000,
+            max_answer_bytes: 67_108_864,
             max_tree_items: 10_000,
             sync_retention: Duration::from_secs(30 * 24 * 3600),
             lock_max_duration: Duration::from_secs(600),
@@ -145,12 +146,13 @@ fn the_keydecl_defaults_are_the_settings_defaults() {
     assert_eq!(number("maxExpandInstances"), settings.max_expand_instances as u64);
     assert_eq!(number("maxSeriesInstances"), settings.max_series_instances as u64);
     assert_eq!(number("maxMultigetHrefs"), settings.max_multiget_hrefs as u64);
+    assert_eq!(number("maxAnswerBytes"), settings.max_answer_bytes as u64);
     assert_eq!(number("maxTreeItems"), settings.max_tree_items as u64);
     assert_eq!(milliseconds("syncRetention"), settings.sync_retention);
     assert_eq!(milliseconds("lockMaxDuration"), settings.lock_max_duration);
     assert_eq!(number("maxLocks"), settings.max_locks as u64);
     assert_eq!(number("maxLocksPerUser"), settings.max_locks_per_user as u64);
-    assert_eq!(DECL.config.len(), 12, "each key of the decl is compared above");
+    assert_eq!(DECL.config.len(), 13, "each key of the decl is compared above");
 }
 
 /// D3: the types text of the package passes the check of `RustPackages::new` (it names only registries of the decl), and

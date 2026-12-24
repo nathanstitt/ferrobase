@@ -38,7 +38,7 @@ use ferrobase_js::{
 };
 use ferrobase_packages::{
     package_data::PackageFiles,
-    rust_package::{RustPackage, SeedContext},
+    rust_package::{RustPackage, SeedContext, SeedEnd},
 };
 use zeroize::Zeroizing;
 
@@ -141,6 +141,58 @@ pub(crate) struct FreshRun<'a> {
     pub files: FileSettings,
     pub mail: MailSettings,
     pub push: PushSettings,
+    /// The timer of the hook limits of the caller's start (`crate::hook_timer` of its settings): the seed pool and the
+    /// writer of the run share it, as an in-place run shares the timer of its backend. It is the real clock, except in a
+    /// start of the tests with `serve --test-held-limits`, where a hook of the run ends by its work, never by the speed of the
+    /// machine.
+    pub timer: Arc<dyn HookTimer>,
+}
+
+/// The limit of each seed call of a run (`seed.limitMs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeedLimit {
+    /// The time of the limit.
+    pub time: Duration,
+    /// The test seam `--test-seed-limit-on-signal` (feature `test-support`): a Rust seed meets its limit when it calls
+    /// `SeedContext::at_limit_for_tests`, and has no timer. A JS seed keeps the timer of `time`.
+    #[cfg(feature = "test-support")]
+    pub on_signal: bool,
+}
+
+impl SeedLimit {
+    /// The limit of `time`, on its timer.
+    pub(crate) fn timer(time: Duration) -> SeedLimit {
+        SeedLimit {
+            time,
+            #[cfg(feature = "test-support")]
+            on_signal: false,
+        }
+    }
+
+    /// The signal that ends a Rust seed in place of the timer: the test seam of [`SeedLimit::on_signal`]. It holds no
+    /// borrow of `end`, whose receiver is not `Sync`, so an await can hold it.
+    #[cfg(feature = "test-support")]
+    fn signal(self, end: &SeedEnd) -> Option<impl Future<Output = ()> + Send + 'static> {
+        self.on_signal.then(|| end.at_limit_for_tests())
+    }
+
+    /// A build with no test seam has no signal: the timer ends each Rust seed.
+    #[cfg(not(feature = "test-support"))]
+    fn signal(self, _end: &SeedEnd) -> Option<std::future::Pending<()>> {
+        None
+    }
+
+    /// Runs the seed of a Rust package under the limit: `None` when the seed meets the limit, at `signal` when there is
+    /// one, else at the timer. The future of the seed is dropped when this returns.
+    async fn bound<T>(self, signal: Option<impl Future<Output = ()>>, seed: impl Future<Output = T>) -> Option<T> {
+        match signal {
+            Some(signal) => tokio::select! {
+                outcome = seed => Some(outcome),
+                () = signal => None,
+            },
+            None => tokio::time::timeout(self.time, seed).await.ok(),
+        }
+    }
 }
 
 /// One run of the seeds.
@@ -151,7 +203,7 @@ pub(crate) struct SeedRun<'a> {
     pub start_ms: i64,
     /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
     pub utc_offset_minutes: i16,
-    pub limit: Duration,
+    pub limit: SeedLimit,
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
     pub server_code: ServerCodeSettings,
@@ -194,15 +246,18 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
     let terms = Terms { env, start_ms, utc_offset_minutes, limit };
     match kind {
         RunKind::Fresh(fresh_run) => {
-            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
+            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push, timer } = *fresh_run;
             // A fresh run makes the database: a directory that has one already is a caller's mistake, and the seed clock
             // must not write into a live database.
             if dir.join("db").exists() {
                 bail!("seed_dir_not_empty: {} holds a database already; a fresh seed run needs an empty directory", dir.display());
             }
+            // The other fields are the defaults, not those of the caller: the `settings.test` seams of the caller
+            // (`TestSeams`: held limits, holds and the like) do not reach a fresh seed run. The timer of the caller's
+            // limits comes in as `timer` (FreshPool), not through these settings.
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
-            let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, terms).await
+            let auth = FreshAuth { settings: auth, env_values, secret_keys };
+            fresh(inputs, dir, auth, FreshPool { settings, counts: &counts, timer }, terms).await
         }
         RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, terms).await,
     }
@@ -213,7 +268,7 @@ struct Terms {
     env: SeedEnv,
     start_ms: i64,
     utc_offset_minutes: i16,
-    limit: Duration,
+    limit: SeedLimit,
 }
 
 /// Runs `work`, which blocks (a start of the backend: migrations, a stop that waits, a pool that joins its threads), so that
@@ -228,32 +283,44 @@ pub(crate) fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// The `AuthInputs` of a data directory: the master key as the directory and the env give it.
+/// Auth reads the system time: the clock of auth in a process with no shifted clock (`serve`, `dev`, the commands).
 pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues, secret_keys: Vec<String>) -> anyhow::Result<AuthInputs> {
-    let wrapped = crate::rust_packages::wrapped_tables()?;
-    let master = MasterKey::load(dir, &env, &wrapped).map_err(|error| anyhow!(error.message))?;
-    Ok(AuthInputs::new(dir, settings, env, secret_keys, master, wrapped, Arc::new(ferrobase_sync::time::SystemTimer)))
+    auth_inputs_on(dir, FreshAuth { settings, env_values: env, secret_keys }, Arc::new(ferrobase_sync::time::SystemTimer))
 }
 
-/// The settings of the backend of a fresh run, and the engine counts that its seed pool gets.
+/// [`auth_inputs_of`] with auth on `timer`.
+fn auth_inputs_on(dir: &Path, auth: FreshAuth, timer: Arc<dyn ferrobase_sync::time::Timer>) -> anyhow::Result<AuthInputs> {
+    let FreshAuth { settings, env_values, secret_keys } = auth;
+    let wrapped = crate::rust_packages::wrapped_tables()?;
+    let master = MasterKey::load(dir, &env_values, &wrapped).map_err(|error| anyhow!(error.message))?;
+    Ok(AuthInputs::new(dir, settings, env_values, secret_keys, master, wrapped, timer))
+}
+
+/// The auth parts of a fresh run, before its seed clock exists: the run makes its `AuthInputs` on that clock.
+struct FreshAuth {
+    settings: AuthSettings,
+    env_values: EnvValues,
+    secret_keys: Vec<String>,
+}
+
+/// The settings of the backend of a fresh run, the engine counts that its seed pool gets, and the timer of its hook limits
+/// ([`FreshRun::timer`]).
 struct FreshPool<'a> {
     settings: Settings,
     counts: &'a Arc<ferrobase_js::EngineCounts>,
+    timer: Arc<dyn HookTimer>,
 }
 
-async fn fresh(
-    inputs: &BackendInputs,
-    dir: &Path,
-    auth_inputs: &AuthInputs,
-    pool: FreshPool<'_>,
-    terms: Terms,
-) -> anyhow::Result<SeedReport> {
-    let FreshPool { settings, counts } = pool;
+async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshPool<'_>, terms: Terms) -> anyhow::Result<SeedReport> {
+    let FreshPool { settings, counts, timer } = pool;
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
+    // One rule (Task 5b fix round 1): the auth writes of a seed use the clock that auth reads in that process. A fresh run's
+    // database is on the seed clock, so its auth is too: users, keys and tokens of the snapshot carry seed-clock times.
+    let auth_inputs = &auth_inputs_on(dir, auth, source.clock())?;
     let settings = Settings { seed: Some(source.clone()), ..settings };
-    let timer = crate::hook_timer(&settings);
-    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit);
+    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
@@ -262,7 +329,13 @@ async fn fresh(
     let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
     let started = off_the_workers(|| {
         let opened = backend::open_backend(inputs, dir, &settings, pool, timer)?;
-        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        let with = backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: &settings.push,
+            convert: &convert,
+            keep_mail: None,
+        };
         backend::finish_backend(opened, inputs, auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
@@ -302,7 +375,7 @@ async fn in_place(
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
+    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit.time);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
@@ -360,7 +433,7 @@ struct Drive<'a> {
     /// The anchor of `ctx.clock`: the UTC day of the start of the seed clock and `seed.utcOffsetMinutes`. It is the same for
     /// each package of the run.
     anchor: SeedClockInfo,
-    limit: Duration,
+    limit: SeedLimit,
 }
 
 /// Runs `work` on a blocking thread.
@@ -436,7 +509,7 @@ impl Drive<'_> {
                 }
                 self.seed_rust(&package.name, rust, info).await?;
             } else if with_seed.seeds.contains_key(&package.name) {
-                self.pool.run_seed(&package.name, info, self.limit).await.map_err(|error| {
+                self.pool.run_seed(&package.name, info, self.limit.time).await.map_err(|error| {
                     anyhow!(
                         "seed_failed: the seed of the package {} (packages/{}/seed.ts) failed: {}",
                         package.name.as_str(),
@@ -499,17 +572,20 @@ impl Drive<'_> {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };
         // The future of the seed drops at the end of this statement, with its clone of the context.
-        let outcome = tokio::time::timeout(self.limit, seed).await;
+        let outcome = self.limit.bound(self.limit.signal(&end), seed).await;
         end.end();
-        if outcome.is_err() {
+        if outcome.is_none() {
             tracing::warn!(package = %name, "seed_rust_stopping: the Rust seed met seed.limitMs; the run waits until its blocking work stops");
         }
         blocking(move || end.wait_stopped()).await?;
         match outcome {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
-            Err(_) => {
-                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", self.limit.as_millis())
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
+            None => {
+                bail!(
+                    "seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)",
+                    self.limit.time.as_millis()
+                )
             }
         }
     }
@@ -795,6 +871,14 @@ async fn create_user_of(
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
+    if args.password.is_none() && !args.demo {
+        return Err(SeedServiceError::new("invalid_request", "password is a text of 1 to 1024 bytes"));
+    }
+    // A demo user of a role that cannot hold the marker is refused before any write (the package-sessions design, R10).
+    if args.demo {
+        let (role, superuser) = (args.role.clone(), args.superuser);
+        auth_blocking(auth, move |auth| auth.check_demo_target(&role, superuser).map_err(|error| refusal(&error))).await?;
+    }
     let held = id.clone();
     if auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
         purge_deleted_before_create(auth, database, &package, &run, &id).await?;
@@ -808,20 +892,40 @@ async fn create_user_of(
             // The mark first: a stop between the two writes then leaves a mark of a user that is not there, which does no
             // harm, and never a user that no seed owns (the next run would refuse it with `seed_user_not_seeded`).
             mark_user(database, &package, &run, &id).await?;
-            // `UserCreate` zeroes this copy of the password when it drops.
-            let create = UserCreate {
-                id: Some(id.clone()),
-                email: args.email.clone(),
-                name: args.name.clone(),
-                username: args.username.clone(),
-                role: args.role.clone(),
-                superuser: args.superuser,
-                password: Some(args.password.as_str().to_string()),
-                password_hash: None,
-                invite: None,
-            };
-            // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`, `seat_check_failed`).
-            ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed).await.map_err(|error| refusal(&error))?.user
+            match &args.password {
+                Some(password) => {
+                    // `UserCreate` zeroes this copy of the password when it drops.
+                    let create = UserCreate {
+                        id: Some(id.clone()),
+                        email: args.email.clone(),
+                        name: args.name.clone(),
+                        username: args.username.clone(),
+                        role: args.role.clone(),
+                        superuser: args.superuser,
+                        password: Some(password.as_str().to_string()),
+                        password_hash: None,
+                        invite: None,
+                    };
+                    // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`,
+                    // `seat_check_failed`).
+                    ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed)
+                        .await
+                        .map_err(|error| refusal(&error))?
+                        .user
+                }
+                // A demo user with no password (controller ruling): one write with the marker, the seeding package as
+                // the actor of the seat check.
+                None => {
+                    let demo = ops::SeedDemoUser {
+                        id: id.clone(),
+                        email: args.email.clone(),
+                        name: args.name.clone(),
+                        username: args.username.clone(),
+                        role: args.role.clone(),
+                    };
+                    ops::seed_demo_user_create(auth, &package, demo).await.map_err(|error| refusal(&error))?
+                }
+            }
         }
         Some(found) => {
             let owner_id = found.id.clone();
@@ -842,19 +946,35 @@ async fn create_user_of(
             if found.id != id {
                 return Err(SeedServiceError::new("conflict", "a seeded user with this email has another id"));
             }
+            // A seed with no `demo` clears the marker of its own package (R10) before the reset of the values, so the
+            // same run can give the user a manager role, the first role or the superuser flag. The marker of another
+            // package stays.
+            if !args.demo {
+                let (target, marker) = (found.id.clone(), package.clone());
+                auth_blocking(auth, move |auth| {
+                    auth.clear_own_demo_package(&Actor::System, &target, &marker).map_err(|error| refusal(&error))
+                })
+                .await?;
+            }
             let values = SeedUserValues {
                 email: args.email.clone(),
                 name: args.name.clone(),
                 username: args.username.clone(),
                 role: args.role.clone(),
                 superuser: args.superuser,
-                password: Zeroizing::new(args.password.as_str().to_string()),
+                password: args.password.as_ref().map(|password| Zeroizing::new(password.as_str().to_string())),
             };
             let reset = ops::seed_user_reset(auth, &found.id, values).await.map_err(|error| refusal(&error))?;
             tracing::debug!(event = "seed_user_reset", package = %package.as_str(), password_set = reset.password_set, "seed_user_reset");
             reset.user
         }
     };
+    // The demo marker of the seed's own package (R10): a user that has it already writes nothing more.
+    if args.demo {
+        let (target, marker) = (view.id.clone(), package.clone());
+        auth_blocking(auth, move |auth| auth.set_demo_package(&Actor::System, &target, Some(&marker)).map_err(|error| refusal(&error)))
+            .await?;
+    }
     // Again: the mark of a user that existed gets the number of this run.
     mark_user(database, &package, &run, &view.id).await?;
     Ok(seed_user(view))
@@ -1010,8 +1130,8 @@ async fn purge_deleted_seed_user(
     Ok(true)
 }
 
-/// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
-const POWER_ROLES: [&str; 2] = ["owner", "admin"];
+// A seed never deletes the account of a person with power over the app (`POWER_ROLES`) that no seed owns.
+use ferrobase_auth::package_sessions::POWER_ROLES;
 
 async fn delete_user_of(
     auth: &Arc<Auth>,
@@ -1165,6 +1285,9 @@ pub struct SeedForTests {
     pub system_now_ms: Option<i64>,
     /// `--seed-limit-ms`.
     pub limit_ms: Option<u64>,
+    /// `--test-seed-limit-on-signal`: a Rust seed meets its limit when it calls `SeedContext::at_limit_for_tests`, not on
+    /// a timer.
+    pub limit_on_signal: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
 }
@@ -1177,7 +1300,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, runtime_memory_mb } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -1195,12 +1318,14 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // (`tree_of_the_lock`): this test command takes no lock of the directory, and a repair deletes files that a server
     // or another command on the same directory can use. Its directory is a new one, or one that its test owns.
     let operator = crate::operation::record::operator_rows(&dir)?;
-    let loaded = App::load_in(&app, &dir, &auth_settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_settings);
+    let loaded = App::load_in(&app, &dir, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
-    let limit = crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?;
+    let limit =
+        SeedLimit { on_signal: limit_on_signal, ..SeedLimit::timer(crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?) };
     let system_now = system_now_ms.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });
@@ -1234,9 +1359,126 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             files: defaults.files,
             mail: defaults.mail,
             push: defaults.push,
+            timer: crate::hook_timer(&settings),
         }));
         let server_code = settings.server_code.clone();
         run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts }).await?
     };
     Ok(serde_json::to_string(&report)?)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ferrobase_packages::rust_package::RustPackages;
+
+    use super::*;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seed");
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A record limit of 1 ns: it ends any hook whose limit counts time on the real clock.
+    fn record_limit_of_1_ns() -> ServerCodeSettings {
+        ServerCodeSettings { hook_limit: Duration::from_nanos(1), ..ServerCodeSettings::default() }
+    }
+
+    /// A fresh run of the fixture `tests/fixtures/seed` (its `before` hook of `demo/notes` runs at each put) with the hook
+    /// timer `timer` and the server code settings `server_code`.
+    async fn fresh_run_with(timer: Arc<dyn HookTimer>, server_code: ServerCodeSettings) -> anyhow::Result<SeedReport> {
+        let app = ferrobase_testlog::private_tempdir();
+        copy_dir(Path::new(FIXTURE), app.path());
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+        std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = crate::serve_settings::registry().unwrap();
+        let start =
+            crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
+        let layers = crate::serve_settings::layers(dir.path(), Some(app.path()), None, &start).unwrap();
+        let (auth, env_values) = crate::load_auth_settings(layers, &registry).unwrap();
+        let roles = crate::core_package::ManagerRoles::of(&auth);
+        let inputs = BackendInputs::load(app.path(), &roles, RustPackages::default(), Arc::default(), &[], Some(dir.path())).await.unwrap();
+        let defaults = Settings::default();
+        let kind = RunKind::Fresh(Box::new(FreshRun {
+            dir: dir.path(),
+            auth,
+            env_values,
+            secret_keys: registry.secret_keys().map(String::from).collect(),
+            files: defaults.files,
+            mail: defaults.mail,
+            push: defaults.push,
+            timer,
+        }));
+        let run = SeedRun {
+            inputs: &inputs,
+            kind,
+            env: SeedEnv::parse("test").unwrap(),
+            start_ms: 1_799_000_000_000,
+            utc_offset_minutes: 0,
+            limit: SeedLimit::timer(Duration::from_secs(600)),
+            server_code,
+            counts: ferrobase_js::EngineCounts::new(),
+        };
+        run_seeds(run).await
+    }
+
+    /// The hooks of a fresh run are on the timer of its caller: with a held timer (`serve --test-held-limits`) a hook ends
+    /// by its work, never by the speed of the machine, so a record limit of 1 ns does not end it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_keeps_the_held_timer_of_its_caller() {
+        let report = fresh_run_with(Arc::new(ferrobase_data::FrozenTimer::new()), record_limit_of_1_ns()).await;
+        let report = report.map_err(|error| format!("{error:#}"));
+        assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
+    }
+
+    /// The twin of [`a_fresh_run_keeps_the_held_timer_of_its_caller`]: on the real clock the record limit of 1 ns ends the
+    /// hook, so the held timer of the twin is what lets its run pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_on_the_real_clock_ends_at_the_record_limit() {
+        let report = fresh_run_with(Arc::new(ferrobase_data::SystemTimer), record_limit_of_1_ns()).await;
+        let error = report.map(|report| report.seeded).map_err(|error| format!("{error:#}"));
+        assert!(error.as_ref().is_err_and(|text| text.contains("hook_timeout")), "{error:?}");
+    }
+
+    /// The clock of a machine so loaded that each thread only waits for the OS scheduler: the wall clock is the real
+    /// one, and the CPU clock of each thread never moves. Its limits are not held, so the call limits, the turn limits
+    /// and the wall limit for hooks run on the real clock.
+    struct Starved;
+
+    impl HookTimer for Starved {
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+
+    /// A seed on a loaded machine passes without held limits: the record limit counts the CPU time of the hook, not the
+    /// time in which its threads wait for the scheduler (spec 8.7 of js-runtime-3). On `Starved` all the wall time of a
+    /// hook is such a wait, so a record limit of 1 ns, which each hook passes on the real wall clock, does not end it.
+    /// The wall limit for hooks (the backstop) is far, so that the load of the machine cannot change the result; the
+    /// backstop has its own tests. Mutation: the record limit on wall time, or a fresh run on a timer of its own, gives
+    /// `hook_timeout`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_whose_hooks_wait_for_the_scheduler_past_the_record_limit_passes() {
+        let server_code = ServerCodeSettings { hook_wall_limit: Duration::from_secs(24 * 3600), ..record_limit_of_1_ns() };
+        let report = fresh_run_with(Arc::new(Starved), server_code).await;
+        let report = report.map_err(|error| format!("{error:#}"));
+        assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
+    }
 }

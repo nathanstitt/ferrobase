@@ -236,7 +236,7 @@ impl Live {
         Arc::new(move || live.current().pool.clone())
     }
 
-    /// The pool of the current generation as a weak [`PoolSource`]: the Rust packages and the claimed paths reach the pool of
+    /// The pool of the current generation as a weak [`PoolSource`](ferrobase_packages::rust_package::PoolSource): the Rust packages and the claimed paths reach the pool of
     /// the live generation, not the pool of the start (row 55 of the pre-flight), and the source does not keep `serve` alive.
     pub(crate) fn weak_pool_source(self: &Arc<Self>) -> ferrobase_packages::rust_package::PoolSource {
         let live = Arc::downgrade(self);
@@ -345,6 +345,22 @@ impl ServerCode for LiveCode {
             None => Err(Busy),
         }
     }
+
+    /// The offboard session of the pool of the current generation. A server that stops is busy: the delete is refused.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.offboard_session(),
+            None => Err(Busy),
+        }
+    }
+}
+
+/// The code source of the data handles over `live`: at each call, the pool of the current generation and its writer
+/// generation, read one time ([`LiveCode::pinned`]). The handles of the Rust packages and the record route of
+/// `test-server` both take it. It holds `live` weakly, as [`LiveCode`].
+pub(crate) fn pinned_code_of(live: &Arc<Live>) -> ferrobase_packages::package_data::CodeSource {
+    let code = LiveCode(Arc::downgrade(live));
+    crate::rust_runtime::pinned_code(move || code.pinned())
 }
 
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the

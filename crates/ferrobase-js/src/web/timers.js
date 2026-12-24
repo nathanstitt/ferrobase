@@ -35,7 +35,9 @@ function resetTimers() {
 /** Throws `unavailable_here` at the load, in a guard or a hook, and in a transaction (spec 6.1 and 8.6, ruling 34). */
 function checkTimers(name) {
     if (!native.inCall()) throw unavailable(name, AT_LOAD)
-    if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit') throw unavailable(name, TIMERS_IN_A_HOOK)
+    if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'offboard') {
+        throw unavailable(name, TIMERS_IN_A_HOOK)
+    }
     // A seat rule leaves `callKind` as the call around it left it (`runSeat`), so it is read from its own count.
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     if (callKind === 'migrationStep') throw unavailable(name, TIMERS_IN_A_STEP)

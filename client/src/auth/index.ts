@@ -9,12 +9,16 @@
 import type { Connection } from '../connection.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
-import { type AdminHelpers, adminHelpers } from './admin.ts'
+import { type AdminHelpers, adminHelpers, deleteResultOf } from './admin.ts'
 import {
     type AuthConfig,
     callRoute,
+    type DeleteOptions,
+    type DeleteResult,
     errorCodeOf,
     type EventPage,
+    isSessionAnswer,
+    sessionAnswerProblem,
     type InviteView,
     type PendingAnswer,
     type Proof,
@@ -35,6 +39,7 @@ import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {
     AdminUserPage,
@@ -43,6 +48,8 @@ export type {
     AuthConfig,
     AuthEventName,
     CreatedApiToken,
+    DeleteOptions,
+    DeleteResult,
     EventFilter,
     EventPage,
     EventRow,
@@ -234,6 +241,13 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
     signIn(name: string, password: string): Promise<SignedIn>
     /**
+     * Takes the session answer of an app route that started a session (`ctx.auth.sessions.start`) and becomes signed in
+     * with it, as a sign-in does. A browser answer has no `refreshToken`: the server set the refresh cookie already. A
+     * native answer has one, and it goes in `storage`. An answer of another shape throws `TypeError`; a sign-out or a
+     * sign-in that comes while it writes rejects with `signed_out`.
+     */
+    adoptSession(answer: SessionAnswer): Promise<void>
+    /**
      * The state is `signingOut` at once; R4 starts in the background; the `onSignOut` listeners run, then the tokens and
      * `lastUserId` go, and the state is `signedOut`. It resolves then, with no wait for the network; `result.server`
      * tells whether R4 ended the session on the server.
@@ -245,6 +259,9 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     reauth(proof: ReauthProof): Promise<Proof>
     /** R7: a new shown name. */
     updateProfile(patch: { name: string }): Promise<UserView>
+    /** R57: deletes the user's own account, with a fresh proof. The rows stay; the packages run their offboard. After a
+     * delete (not a dry run) the session is gone and the auth object is signed out. */
+    deleteAccount(options?: DeleteOptions): Promise<DeleteResult>
     /** R9: the user's live sessions. */
     listSessions(): Promise<SessionRow[]>
     /** R10: ends one of the user's sessions. */
@@ -273,36 +290,11 @@ function malformed(what: string): FerrobaseError {
 
 /** The session answer in `body`, checked for the fields that this module reads. */
 function sessionAnswerOf(body: unknown): SessionAnswer {
-    if (
-        !isObject(body) ||
-        typeof body.accessToken !== 'string' ||
-        typeof body.expiresAt !== 'number' ||
-        !(body.refreshToken === undefined || typeof body.refreshToken === 'string') ||
-        !isObject(body.user) ||
-        typeof body.user.id !== 'string' ||
-        !isObject(body.session) ||
-        typeof body.session.id !== 'string'
-    ) {
+    if (!isSessionAnswer(body)) {
         throw malformed('session answer')
     }
     // The fields that this module does not read are passed on as the server gave them.
-    return body as unknown as SessionAnswer
-}
-
-/**
- * The session id (`sid`) in the payload of an access token, or null when the text is not a JWT with one. The client
- * does not verify the token (the server does); it only reads whose session the token is.
- */
-function sessionOfToken(token: string): string | null {
-    const payload = token.split('.')[1]
-    if (payload === undefined) return null
-    try {
-        const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
-        const claims: unknown = JSON.parse(atob(base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')))
-        return isObject(claims) && typeof claims.sid === 'string' ? claims.sid : null
-    } catch {
-        return null
-    }
+    return body
 }
 
 /** True for a host name of the local machine: plain `http:` is allowed only there (`auth.fetch`). */
@@ -327,8 +319,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const store = createAuthStore()
     const keys = keysOf(base)
     const signOutListeners = new Set<() => void | Promise<void>>()
-    // The access token of the session, in memory only.
-    let access: { token: string; expiresAt: number } | null = null
+    // The access token of the session, in memory only. `expiresAt` is on the server clock; `offset` is the server time
+    // minus the local time when the token came (`clockOffsetOf`), so `liveToken` judges the end on the server clock.
+    let access: { token: string; expiresAt: number; offset: number } | null = null
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
@@ -402,7 +395,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // An impersonation is of the user before: its token must not go to a connection of the new user.
             acting.drop()
         }
-        access = { token: answer.accessToken, expiresAt: answer.expiresAt }
+        access = { token: answer.accessToken, expiresAt: answer.expiresAt, offset: clockOffsetOf(answer.accessToken, Date.now()) }
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
         return true
     }
@@ -461,7 +454,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 const answer = await connection.requestToken()
                 const session = store.fields.session
                 if (began === generation && session !== null && sessionOfToken(answer.token) === session.id) {
-                    access = answer
+                    access = { token: answer.token, expiresAt: answer.expiresAt, offset: clockOffsetOf(answer.token, Date.now()) }
                     return answer.token
                 }
             } catch {
@@ -506,9 +499,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more, else null.
+    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more on the server clock, else null.
     function liveToken(): string | null {
-        return access !== null && access.expiresAt - Date.now() >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
+        return access !== null && access.expiresAt - (Date.now() + access.offset) >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
     }
 
     // A call of a bearer route; after `token_expired`, one more with a new token.
@@ -757,6 +750,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const began = generation
             return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
         },
+        async adoptSession(answer) {
+            const problem = sessionAnswerProblem(answer)
+            if (problem !== null) {
+                throw new TypeError(`auth.adoptSession: not a session answer: ${problem} is missing or of the wrong type`)
+            }
+            await signedInWith(answer, generation)
+        },
         ...helpers,
         ...mfa,
         ...providerHelpers({ ...context, base }),
@@ -791,6 +791,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const user = answer.user as unknown as UserView
             store.update({ user })
             return user
+        },
+        async deleteAccount(options = {}) {
+            const path = options.dryRun === undefined ? '/me' : `/me?dryRun=${String(options.dryRun)}`
+            const body = options.options === undefined ? undefined : { options: options.options }
+            const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
+            // The server ended each session of the user: the local session goes too, with no call to the server.
+            if (!result.dryRun) await signedOut(async () => null)
+            return result
         },
         async listSessions() {
             const answer = await authed({ method: 'GET', path: '/sessions' })

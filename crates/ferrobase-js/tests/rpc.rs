@@ -66,7 +66,7 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
@@ -90,9 +90,13 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_on(bundle(&format!("{PRELUDE}{code}")), settings)
+}
+
+fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -249,16 +253,38 @@ rpc.define('notes.ping', () => 'pong')",
     assert_eq!(server.ok("notes.ping", Json::Null).value, json!("pong"));
 }
 
-/// P2: the context has the caller, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
+/// Ruling 16 of user-sql-read: a function of `rpc.define` reads with `ctx.db.read` as a route does, so it has the route
+/// memory of its package (`routeMemoryMb`): its runtime and its `read.all` cap are 64 MiB in a package with
+/// `routeMemoryMb: 64`. A function of a package with no value has the memory of a call (16 MiB).
+#[test]
+fn a_function_has_the_route_memory_of_its_package() {
+    const MEMORY: &str =
+        "rpc.define('notes.memory', async () => JSON.parse(await __test.request(JSON.stringify({ op: 'test.memory' }))).memoryBytes)";
+    let mut raised = bundle(&format!("{PRELUDE}{MEMORY}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 64 * 1024 * 1024);
+    let raised = server_on(raised, settings());
+    assert_eq!(raised.ok("notes.memory", Json::Null).value, json!(64 * 1024 * 1024), "a function of a package with routeMemoryMb: 64");
+    let normal = server(MEMORY);
+    assert_eq!(normal.ok("notes.memory", Json::Null).value, json!(support::CALL_MEMORY), "a function of a package with no routeMemoryMb");
+}
+
+/// P2: the context has the caller, its session, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
 #[test]
 fn ctx_has_the_route_fields_and_the_call_id() {
     let server = server(
-        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, keys: Object.keys(ctx).sort(), args }))",
+        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, session: ctx.session, keys: Object.keys(ctx).sort(), args }))",
     );
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "auth", "call", "client", "db", "limit", "user"], "args": { "a": [1, 2] } })
+        json!({
+            "id": alice_id(),
+            "role": "member",
+            "call": "call-1",
+            "session": { "kind": "user", "package": null, "reason": null },
+            "keys": ["admin", "auth", "call", "client", "db", "limit", "session", "user"],
+            "args": { "a": [1, 2] },
+        })
     );
     assert_eq!(answer.seq, None);
 }
@@ -931,6 +957,22 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
         ferrobase_js::CallEnd::LoadFailed("registration_differs".to_string()),
         "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
     );
+}
+
+/// `ctx.db.read` of a function (plan user-sql-read): a read with SQL as the caller, with the read rule of the caller. The
+/// twin: `ctx.admin.db` sees both notes.
+#[test]
+fn a_function_reads_with_sql_as_its_caller() {
+    let server = server(
+        "rpc.define('notes.titles', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { title: 'mine', owner: ctx.user.id })
+    await ctx.admin.db.create('notes/notes', { title: 'theirs', owner: args.other })
+    const own = await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} ORDER BY title`))
+    return { own: own.map((row) => row.title), all: (await ctx.admin.db.find('notes/notes', {})).length }
+})",
+    );
+    let answer = server.ok("notes.titles", json!({ "other": test_id("bob") }));
+    assert_eq!(answer.value, json!({ "own": ["mine"], "all": 2 }));
 }
 
 /// The hooks of the test of the hook context of `rpc.define`, as `CONTEXT_HOOKS` of `route_calls.rs`: the `before` hook of

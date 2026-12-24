@@ -9,9 +9,9 @@
 //! adds `ferrobase test-server` (a process, spec 8.13: a free port for each JS listener, the shifted clock) and a `dev`
 //! session in this process (the harness of `tests/common/dev.rs`).
 //!
-//! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a
-//! failure path. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
-//! fail is never bound, since the start fails before it binds.
+//! Test rules: no sleep, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a failure path. No poll: the
+//! start of `GET /api/fbtest/hang` is the log line `fbtest_hang_begun`. No random input. Each server and each listener binds
+//! `127.0.0.1:0`; the fixed port of a bind that must fail is never bound, since the start fails before it binds.
 use crate::common;
 use crate::dev;
 
@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use common::{EXAMPLE, PUBLIC_URL, Server, copy_dir, exit_output, ferrobase, token_for};
+use common::{EXAMPLE, PUBLIC_URL, Server, control_post, copy_dir, exit_output, ferrobase, token_for};
 use ferrobase::listener_service::ListenerProbe;
 use ferrobase::listener_settings::ListenerSettings;
 use ferrobase_auth::http::address::limit_key;
@@ -828,6 +828,37 @@ fn listener_names(ready: &Value) -> Vec<String> {
     names
 }
 
+/// The keys of a JSON object, as a set.
+fn keys_of(value: &Value) -> std::collections::BTreeSet<String> {
+    value.as_object().unwrap_or_else(|| panic!("not an object: {value}")).keys().cloned().collect()
+}
+
+/// Ruling 26 of plan test-e2e: the `--help` of `test-server` names each field of its ready line. The quoted names of
+/// the help text are the keys of the ready lines of this fixture (JS listeners) and of the seed fixture (a seed with no
+/// superuser), and the keys of its `seed`.
+#[test]
+fn the_help_of_test_server_names_the_fields_of_the_ready_line() {
+    let output = ferrobase(&["test-server", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    let named: std::collections::BTreeSet<String> = help
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric()) && *word != "ready")
+        .map(String::from)
+        .collect();
+    let (listening_app, seeded_app) = (app(), common::seed::fixture_app());
+    let listening = Logged::start(test_server_command(listening_app.path(), &[], "ferrobase=info"));
+    let seeded = Logged::start(test_server_command(seeded_app.path(), &[], "ferrobase=info"));
+    let mut keys = keys_of(&listening.ready);
+    keys.extend(keys_of(&seeded.ready));
+    keys.extend(keys_of(&seeded.ready["seed"]));
+    listening.stop();
+    seeded.stop();
+    assert_eq!(named, keys, "{help}");
+}
+
 /// T12 (plan 3c-2, ruling 5; spec 8.13): `test-server` with no `listeners.bind` binds each JS listener of the bundle on
 /// `127.0.0.1` with a free port, and its ready line has each one; the Rust listener `fbtest.greet` of an active package
 /// has no value, so it is not bound. The twin: with `--listen` it is bound, a `--listen` of a JS name wins over its
@@ -862,6 +893,102 @@ fn test_server_binds_each_js_listener() {
     });
     let log = server.stop();
     assert_eq!(log.lines().filter(|line| line.contains("listener_bound")).count(), 3, "one bind for each name: {log}");
+}
+
+/// Ruling 1d of plan test-e2e: after `/_test/reset` the JS listeners of `test-server` are bound on the ports of the first
+/// ready line, so a client that holds a listener address reaches the new instance.
+#[test]
+fn a_reset_of_the_test_server_keeps_the_ports_of_its_listeners() {
+    let app = app();
+    let server = Logged::start(test_server_command(app.path(), &[], "ferrobase=info"));
+    let (hello, second) = (server.port(HELLO), server.port("notes.second"));
+    let answer = control_post(&server.server.url, &server.ready, "/_test/reset")
+        .send_string("{}")
+        .unwrap_or_else(|error| panic!("/_test/reset: {error}"));
+    assert_eq!(answer.status(), 200);
+    // The app has no seed, and no superuser: the answer has the setup token of the new database only (ruling 4).
+    let answer = serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap();
+    let keys: Vec<&String> = answer.as_object().map_or_default(|fields| fields.keys().collect());
+    assert_eq!(keys, ["setupToken"], "{answer}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for (name, port) in [(HELLO, hello), ("notes.second", second)] {
+            let open = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+            assert!(open.is_ok(), "{name} listens on its first port {port} after the reset: {open:?}");
+        }
+        let mut client = Client::connect(hello).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"), "notes.hello on its first port");
+        let mut client = Client::connect(second).await;
+        assert_eq!(client.line().await.as_deref(), Some("SECOND"), "notes.second on its first port");
+    });
+    server.stop();
+}
+
+/// Ruling 3b of plan test-e2e: a stop of `test-server` ends while a request cannot end. `GET /api/fbtest/hang` never
+/// answers and holds the slot (the test waits for its log line `fbtest_hang_begun`); the stop closes the instance, waits
+/// for that request at most `STOP_LIMIT`, logs `stop_requests_running`, and goes on, so the process ends and removes its
+/// directories. `HANG_GUARD` bounds the stop.
+#[test]
+fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
+    let app = app_with_fbtest();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = test_server_command(app.path(), &[], "ferrobase=info,ferrobase_pkg_fbtest=info");
+    command.env("TMPDIR", tmp.path());
+    let server = Lines::start(command);
+    let hang_url = format!("{}/api/fbtest/hang", server.server.url);
+    // The answer does not matter: the end of the process ends the connection. HANG_GUARD bounds the request, so that the
+    // join below cannot hang on a connection that stays open.
+    let agent = ureq::AgentBuilder::new().timeout(HANG_GUARD).build();
+    let hang = ferrobase_log::spawn_thread(move || drop(agent.get(&hang_url).call()));
+    server.lines_until(&["fbtest_hang_begun"]);
+    let (status, log) = server.stop_with_status();
+    assert!(status.success(), "the stop ends in order: {status}\n{log}");
+    assert!(log.contains("stop_requests_running"), "{log}");
+    assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none(), "the directories of the test server are removed");
+    hang.join().unwrap();
+}
+
+/// Item E of the Task 5 review (concern 2): a request that the slot forwards holds the slot until its handler ends, also
+/// when its client goes away. `GET /api/fbtest/hang` cannot end on its own; its client sends it, sees it begin
+/// (the log line `fbtest_hang_begun`) and closes the connection. A reset then waits (`reset_waits`): the old instance is
+/// not closed, so its listener `greet` answers, and that connection is the seam that ends the hang
+/// (`fbtest_hang_ended`). Only after that does the reset close the old instance (`reset_closes`) and answer 200. A
+/// forward that let the hang go with its client would drop it (`fbtest_hang_dropped`) and close the instance under it.
+#[test]
+fn a_reset_waits_for_a_request_whose_client_went_away() {
+    use std::io::Write as _;
+    let app = app_with_fbtest();
+    let args = listen_args(&["fbtest.greet=127.0.0.1:0/plain"]);
+    let server = Lines::start(test_server_command(app.path(), &as_strs(&args), "ferrobase=info,ferrobase_pkg_fbtest=info"));
+    let url = server.server.url.clone();
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(format!("GET /api/fbtest/hang HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+    server.lines_until(&["fbtest_hang_begun"]);
+    drop(client);
+
+    let request = control_post(&url, &server.ready, "/_test/reset");
+    let reset = ferrobase_log::spawn_thread(move || match request.send_string("{}") {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => (response.status(), response.into_string().unwrap_or_default()),
+        Err(error) => (0, error.to_string()),
+    });
+    let before = server.lines_until(&["reset_waits"]);
+    assert!(!before.iter().any(|line| line.contains("fbtest_hang_dropped")), "{before:#?}");
+    let greet = port_in(&server.ready, "fbtest.greet");
+    let greeting = std::net::TcpStream::connect(("127.0.0.1", greet)).map(|stream| {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).map(|_| line)
+    });
+    assert!(
+        matches!(&greeting, Ok(Ok(line)) if !line.is_empty()),
+        "the listener of the old instance answers while the reset waits: {greeting:?}"
+    );
+    let lines = server.lines_until(&["fbtest_hang_ended", "fbtest_hang_dropped", "reset_closes"]);
+    let last = lines.last().unwrap();
+    assert!(last.contains("fbtest_hang_ended"), "the hang ends by its seam before the reset closes its instance: {lines:#?}");
+    let lines = server.lines_until(&["reset_closes"]);
+    assert!(!lines.iter().any(|line| line.contains("fbtest_hang_dropped")), "{lines:#?}");
+    let (status, body) = reset.join().unwrap();
+    assert_eq!(status, 200, "{body}");
 }
 
 /// Ruling 4 for `test-server`: a bad value of a flag of the listeners stops the start with its code and its key (a name
@@ -926,10 +1053,44 @@ impl Lines {
         }
     }
 
+    /// The lines up to the next line that holds one of `texts`, that line last. `HANG_GUARD` is a failure path only.
+    fn lines_until(&self, texts: &[&str]) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|error| panic!("no line with {texts:?}: {error}\n{lines:#?}"));
+            let found = texts.iter().any(|text| line.contains(text));
+            lines.push(line);
+            if found {
+                return lines;
+            }
+        }
+    }
+
+    /// Stops the server in order (SIGTERM) and gives its exit status and the lines that it wrote after the ones already
+    /// read. The wait for the exit and for the end of stderr fails the test at `HANG_GUARD`.
+    fn stop_with_status(mut self) -> (std::process::ExitStatus, String) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let status = common::wait_guarded(&mut self.server.child).unwrap_or_else(|message| panic!("{message}"));
+        // The child has ended: the drop of `Server` sees it and sends nothing.
+        drop(self.server);
+        let mut log = String::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => {
+                    log.push_str(&line);
+                    log.push('\n');
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("stderr did not end: {error}\n{log}"),
+            }
+        }
+        (status, log)
+    }
+
     /// `POST /_test/clock`: the shifted clock moves forward by `ms`.
     fn advance(&self, ms: u64) {
-        let response = ureq::post(&format!("{}/_test/clock", self.server.url))
-            .set("Content-Type", "application/json")
+        let response = control_post(&self.server.url, &self.ready, "/_test/clock")
             .send_string(&json!({"advanceMs": ms}).to_string())
             .unwrap_or_else(|error| panic!("the clock: {error}"));
         assert_eq!(response.status(), 200);

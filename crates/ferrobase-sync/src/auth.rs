@@ -13,17 +13,33 @@ pub enum SessionKind {
     ApiToken,
     /// A superuser who acts as another user.
     Impersonation,
+    /// A session that a package started for one of its users.
+    Package,
 }
 
 impl SessionKind {
-    /// The text of the kind: `user`, `api_token` or `impersonation` (the `kind` column of `_sessions` and the rule
-    /// value).
+    /// The text of the kind: `user`, `api_token`, `impersonation` or `package` (the `kind` column of `_sessions`, the
+    /// `knd` claim of an access token and the rule value).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             SessionKind::User => "user",
             SessionKind::ApiToken => "api_token",
             SessionKind::Impersonation => "impersonation",
+            SessionKind::Package => "package",
+        }
+    }
+
+    /// The kind of the text `text`, the exact text of [`SessionKind::as_str`]; `None` for any other text. A caller
+    /// refuses a session whose kind text gives `None` (fail closed): an unknown kind is never a session of kind `user`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<SessionKind> {
+        match text {
+            "user" => Some(SessionKind::User),
+            "api_token" => Some(SessionKind::ApiToken),
+            "impersonation" => Some(SessionKind::Impersonation),
+            "package" => Some(SessionKind::Package),
+            _ => None,
         }
     }
 
@@ -34,16 +50,19 @@ impl SessionKind {
             SessionKind::User => SessionKindValue::User,
             SessionKind::ApiToken => SessionKindValue::ApiToken,
             SessionKind::Impersonation => SessionKindValue::Impersonation,
+            SessionKind::Package => SessionKindValue::Package,
         }
     }
 }
 
 /// The user of a token as the rules see it: the id, the role, and the session values of `kind` and `mfa` (spec 22a).
-/// `session.mfa` is true only for a session of kind `user` that proved a second factor: false for an API token and
-/// for impersonation.
+/// `session.mfa` is true only for a session of kind `user` that proved a second factor: false for an API token, for
+/// impersonation and for a package session. `package` and `reason` are kept only for a session of kind `package`:
+/// for another kind they are `None`.
 #[must_use]
-pub fn session_user(id: UserId, role: String, kind: SessionKind, mfa: bool) -> User {
-    User { id, role, session: SessionValues { kind: kind.rule_value(), mfa: mfa && kind == SessionKind::User } }
+pub fn session_user(id: UserId, role: String, kind: SessionKind, mfa: bool, package: Option<String>, reason: Option<String>) -> User {
+    let (package, reason) = if kind == SessionKind::Package { (package, reason) } else { (None, None) };
+    User { id, role, session: SessionValues { kind: kind.rule_value(), mfa: mfa && kind == SessionKind::User, package, reason } }
 }
 
 /// The scopes of an API token (spec 22).

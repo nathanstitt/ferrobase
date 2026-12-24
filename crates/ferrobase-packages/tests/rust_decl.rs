@@ -5,8 +5,8 @@ use std::time::Duration;
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
-    SettingsDecl, WrappedTable, compile_rust, duration_ms, full_key,
+    AuditDecl, AuditReaders, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl,
+    PackageDecl, SettingsDecl, WrappedTable, audit_registrations, compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
@@ -415,6 +415,8 @@ fn a_rust_decl_compiles_its_client() {
     assert_eq!((screen.id.as_str(), screen.label.as_str(), screen.component.as_str()), ("main", "Main", "settings/main"));
     assert_eq!(manifest.client.routes.as_deref(), Some("routes"));
     assert_eq!(manifest.client.help.as_deref(), Some("help"));
+    // Ruling 15 of plan wrong-side-imports: a decl has no `client.only`; the whole companion is client code.
+    assert_eq!(manifest.client.only, Vec::<String>::new());
     assert_eq!(
         manifest.client.help_tokens.iter().map(|(token, source)| (token.as_str(), source.setting.as_str())).collect::<Vec<_>>(),
         [("fbclient-greeting", "greeting")]
@@ -430,9 +432,22 @@ fn a_rust_decl_compiles_its_client() {
     let modules = compile_rust(&with_client(ClientDecl { native_modules: &["react-native-keychain", "@scope/native"], ..CLIENT }))
         .expect("native modules compile");
     assert_eq!(modules.native_modules, ["react-native-keychain", "@scope/native"]);
-    let bare = compile_rust(&with_client(ClientDecl { routes: None, help: None, nav: None, settings: &[], help_tokens: &[], ..CLIENT }))
-        .expect("a client part with only the npm name compiles");
+    let bare = compile_rust(&with_client(ClientDecl {
+        routes: None,
+        public_routes: None,
+        help: None,
+        nav: None,
+        settings: &[],
+        help_tokens: &[],
+        ..CLIENT
+    }))
+    .expect("a client part with only the npm name compiles");
     assert_eq!(bare.client, ClientParts::default());
+
+    // Ruling 2 of plan package-mounts: the public routes directory of the companion.
+    let public = compile_rust(&with_client(ClientDecl { public_routes: Some("public"), ..CLIENT })).expect("public routes compile");
+    assert_eq!((public.client.routes.as_deref(), public.client.public_routes.as_deref()), (Some("routes"), Some("public")));
+    assert_eq!(manifest.client.public_routes, None);
 }
 
 /// RC0, the refusals: each row has the code and the field. The twin is the first test of RC0.
@@ -468,6 +483,36 @@ fn a_rust_client_part_is_checked() {
             "client.routes",
         ),
         ("routes that climb out", with_client(ClientDecl { routes: Some("../x"), ..CLIENT }), "manifest_client", "client.routes"),
+        (
+            "public routes that climb out",
+            with_client(ClientDecl { public_routes: Some("../x"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "hidden public routes",
+            with_client(ClientDecl { public_routes: Some("a/.x"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "public routes inside the routes",
+            with_client(ClientDecl { public_routes: Some("routes/public"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "routes inside the public routes",
+            with_client(ClientDecl { routes: Some("routes/x"), public_routes: Some("routes"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
+        (
+            "public routes that are the routes",
+            with_client(ClientDecl { public_routes: Some("routes"), ..CLIENT }),
+            "manifest_client",
+            "client.publicRoutes",
+        ),
         ("hidden help", with_client(ClientDecl { help: Some("docs/.help"), ..CLIENT }), "manifest_client", "client.help"),
         ("absolute help", with_client(ClientDecl { help: Some("/help"), ..CLIENT }), "manifest_client", "client.help"),
         ("npm name with a space", with_client(ClientDecl { npm: "Bad Name", ..CLIENT }), "manifest_client", "client.npm"),
@@ -547,11 +592,40 @@ const AUDITED: &str = r#"{"formatVersion":6,"collections":{
         "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
         "project":{"type":"relation","target":"projects","required":true,"onDelete":"cascade"},
         "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
-        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"}
+        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"},
+        "guard":{"type":"relation","target":"teams","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// One audit decl of `notes` with `title`.
-const NOTES_TITLE: AuditDecl = AuditDecl { collection: "notes", fields: &["title"], parent: None };
+const NOTES_TITLE: AuditDecl =
+    AuditDecl { collection: "notes", fields: &["title"], redact: &[], parent: None, readers: AuditReaders::Rule };
+
+/// A2 (audit-read Task 1): a decl with `AuditReaders::Managers` compiles, and its registration keeps the readers.
+#[test]
+fn an_audit_decl_with_managers_compiles_and_keeps_its_readers() {
+    const MANAGED: [AuditDecl; 2] = [
+        AuditDecl { readers: AuditReaders::Managers, ..NOTES_TITLE },
+        AuditDecl { collection: "projects", fields: &["name"], redact: &[], parent: None, readers: AuditReaders::Rule },
+    ];
+    let decl = PackageDecl { schema: Some(AUDITED), audit: &MANAGED, ..GOOD };
+    compile_rust(&decl).expect("a decl with managers compiles");
+    let package = ferrobase_data::PackageName::parse("demo").unwrap();
+    let readers: Vec<(String, AuditReaders)> =
+        audit_registrations(&package, &decl).into_iter().map(|registration| (registration.collection, registration.readers)).collect();
+    assert_eq!(readers, [("notes".to_string(), AuditReaders::Managers), ("projects".to_string(), AuditReaders::Rule)]);
+}
+
+/// A3 (audit-read Task 4): a decl with a redacted field that has a field read rule, and no recorded field, compiles, and
+/// its registration keeps the redacted fields.
+#[test]
+fn an_audit_decl_with_redacted_fields_compiles_and_keeps_them() {
+    const REDACTED: [AuditDecl; 1] = [AuditDecl { fields: &[], redact: &["secret", "title"], ..NOTES_TITLE }];
+    let decl = PackageDecl { schema: Some(AUDITED), audit: &REDACTED, ..GOOD };
+    compile_rust(&decl).expect("a decl with redacted fields compiles");
+    let package = ferrobase_data::PackageName::parse("demo").unwrap();
+    let redact: Vec<Vec<String>> = audit_registrations(&package, &decl).into_iter().map(|registration| registration.redact).collect();
+    assert_eq!(redact, [vec!["secret".to_string(), "title".to_string()]]);
+}
 
 /// A1 (design of the audit log, section 3.3): each refusal of an audit decl stops the start in `compile_rust`, with the
 /// code `audit_registration`, the field `audit` and the reason.
@@ -570,6 +644,16 @@ fn audit_decls_are_checked() {
             "the field \"secret\" of demo/notes has a read rule: an audit row has one read rule for all its values",
         ),
         (&[AuditDecl { fields: &[], ..NOTES_TITLE }], "the registration of demo/notes names 0 fields; it names 1 to 64"),
+        (&[AuditDecl { redact: &["title"], ..NOTES_TITLE }], "the field \"title\" of demo/notes is both recorded and redacted"),
+        (&[AuditDecl { redact: &["_version"], ..NOTES_TITLE }], "the field \"_version\" of demo/notes is a system column"),
+        (
+            &[AuditDecl { redact: &["team"], parent: Some("team"), ..NOTES_TITLE }],
+            "the parent \"team\" of demo/notes is redacted: each reader of a row reads its parent",
+        ),
+        (
+            &[AuditDecl { parent: Some("guard"), ..NOTES_TITLE }],
+            "the parent \"guard\" of demo/notes has a read rule: each reader of a row reads its parent",
+        ),
         (&[AuditDecl { parent: Some("loose"), ..NOTES_TITLE }], "the parent \"loose\" of demo/notes is not a required relation field"),
         (&[AuditDecl { parent: Some("title"), ..NOTES_TITLE }], "the parent \"title\" of demo/notes is not a required relation field"),
         (
@@ -591,7 +675,7 @@ fn audit_decls_are_checked() {
     // The twins: a parent whose target has a conditional rule, and a parent into a built-in collection (its read rule is
     // checked at the start, with the merged schema), compile.
     const CONDITIONAL: [AuditDecl; 2] =
-        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], parent: None }];
+        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], ..NOTES_TITLE }];
     compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CONDITIONAL, ..GOOD }).expect("a parent with a conditional rule compiles");
     const CORE_PARENT: [AuditDecl; 1] = [AuditDecl { parent: Some("owner"), ..NOTES_TITLE }];
     compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CORE_PARENT, ..GOOD })

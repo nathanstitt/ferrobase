@@ -1005,6 +1005,7 @@ fn client_package(root: &Path, name: &str, peers: &[&str]) -> ferrobase_build::C
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,
@@ -1053,10 +1054,12 @@ fn linked_peer(root: &Path, outside: &Path) -> (ferrobase_build::CompileWatch, P
         required_peers: peers.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: Vec::new(),
         peer_sources: std::collections::BTreeMap::new(),
+        client_only: Vec::new(),
     };
     let imports = ferrobase_build::PackageImports::new(
         vec![importing("extra", serde_json::Value::Null, &["kit"]), importing("kit", serde_json::json!({"./ui/*": "./ui/*"}), &[])],
         std::collections::BTreeMap::new(),
+        Vec::new(),
     )
     .unwrap();
     let watch = ferrobase_build::CompileWatch::default()
