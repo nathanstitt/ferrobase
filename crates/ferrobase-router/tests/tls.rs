@@ -8,7 +8,8 @@
 //! keys of `ferrobase-tls` (no random input).
 //!
 //! Test rules: no sleep, no poll, no fixed port; `HANG_GUARD` is a failure path only. The handshake limit of T6 runs on
-//! tokio's clock, which the test pauses after the handshake started. Each refusal has a twin that passes.
+//! a test clock of its own (the listener takes the timer), so no test pauses tokio's clock while a kernel socket is in
+//! use. Each refusal has a twin that passes.
 use std::{collections::BTreeSet, net::SocketAddr, os::unix::fs::PermissionsExt as _, path::PathBuf, sync::Arc, time::Duration};
 
 use ferrobase_router::{
@@ -170,6 +171,8 @@ struct TlsFront {
     started: watch::Receiver<usize>,
     /// The cap of the listener.
     cap: ConnCap,
+    /// The clock of the handshake limit of the listener; only T6 moves it.
+    handshake_clock: TestClock,
     front: Front,
     task: tokio::task::JoinHandle<()>,
 }
@@ -204,13 +207,14 @@ async fn start_front(
 ) -> Result<TlsFront, RouterTlsError> {
     let address = tcp.local_addr().unwrap();
     let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), roots).await?.expect("TLS is on"));
-    let listener = tls.listener(tcp, &settings);
+    let handshake_clock = TestClock::at(NOW_MS);
+    let listener = tls.listener(tcp, &settings, Arc::new(handshake_clock.clone()));
     let (started, cap) = (listener.started_watch(), listener.cap());
     let settings = Arc::new(settings);
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&settings), Arc::clone(&world.timer));
     let serving = front.clone();
     let task = ferrobase_spawn::spawn(async move { serving.serve_tls(listener).await });
-    Ok(TlsFront { tls, settings, address, started, cap, front, task })
+    Ok(TlsFront { tls, settings, address, started, cap, handshake_clock, front, task })
 }
 
 /// Accepts each certificate: the test reads the leaf and checks it itself.
@@ -542,30 +546,36 @@ async fn t6_limits() {
     let (v4, v6) = (SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
     let settings = settings(&world, &files.lines(), "maxConnections = 4\nmaxConnectionsPerAddress = 2");
     let mut front = start_front(&world, settings, &clock, &Roots::System, tcp).await.unwrap();
-    // The handshake limit is measured from before the connect, so the handshake started after `start`.
-    let start = tokio::time::Instant::now();
     let mut silent_one = TcpStream::connect(v4).await.unwrap();
-    let _silent_two = TcpStream::connect(v4).await.unwrap();
+    let mut silent_two = TcpStream::connect(v4).await.unwrap();
     guarded(front.started.wait_for(|count| *count >= 2)).await.unwrap();
     assert_eq!(front.cap.refused(), 0, "the twin: the second connection of the address passes");
     let mut third = TcpStream::connect(v4).await.unwrap();
     assert!(ends(&mut third).await, "a third connection of the address is closed with no byte");
     assert_eq!(front.cap.refused(), 1);
     assert_eq!(*front.started.borrow(), 2, "no handshake of the refused connection started");
-    // The twin: another address passes and gets the certificate.
-    let other = TcpStream::connect(v6).await.unwrap();
-    assert!(handshake(other, Some("a.example.test"), &[b"http/1.1"]).await.is_some());
-    assert_eq!(front.cap.refused(), 1);
+    // The twin: a connection of another address passes while the first address is full.
+    let mut silent_other = TcpStream::connect(v6).await.unwrap();
+    guarded(front.started.wait_for(|count| *count >= 3)).await.unwrap();
+    assert_eq!(front.cap.refused(), 1, "the other address is not refused");
 
-    // The handshake limit on the paused clock: the timer of the first silent connection runs out at 10 s after its
-    // start, which is after `start` and before `paused`.
-    tokio::time::pause();
-    let paused = tokio::time::Instant::now();
-    assert!(ends(&mut silent_one).await);
-    let (total, after_pause) = (start.elapsed(), paused.elapsed());
-    assert!(total >= HANDSHAKE, "a silent client is not closed before 10 s: {total:?}");
-    assert!(after_pause <= HANDSHAKE, "a silent client is closed at 10 s: {after_pause:?}");
-    tokio::time::resume();
+    // The handshake limit runs on the listener's own test clock, which does not move by itself: each of the three
+    // handshakes waits until 10 s after its start. A wait that the clock reached ends inside `advance`, so `waits` is
+    // exact after each step, with no wait on a socket.
+    let limits = &front.handshake_clock;
+    guarded(limits.sleeping(3)).await;
+    assert_eq!(limits.waits(), 3);
+    limits.advance(HANDSHAKE - Duration::from_millis(1));
+    assert_eq!(limits.waits(), 3, "no silent client is closed before 10 s");
+    limits.advance(Duration::from_millis(1));
+    assert_eq!(limits.waits(), 0, "each silent client is closed at 10 s");
+    // The server closes each one with no byte (a real socket, on tokio's own clock).
+    for (what, stream) in [("one", &mut silent_one), ("two", &mut silent_two), ("other", &mut silent_other)] {
+        assert!(ends(stream).await, "{what}");
+    }
+    // The twin: a client that sends a hello gets the certificate.
+    let client = TcpStream::connect(v6).await.unwrap();
+    assert!(handshake(client, Some("a.example.test"), &[b"http/1.1"]).await.is_some());
     front.tls.end().await;
 }
 

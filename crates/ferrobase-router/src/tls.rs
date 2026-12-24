@@ -334,16 +334,16 @@ impl RouterTls {
 
     /// The TLS listener of the front on `tcp` (ruling 8): the handshake has [`WEB_HANDSHAKE`], and the caps
     /// `router.http.maxConnections` and `maxConnectionsPerAddress` count each connection at its accept, before the
-    /// handshake.
+    /// handshake. The handshake limit runs on `timer`, the timer of the router.
     #[must_use]
-    pub fn listener(&self, tcp: TcpListener, settings: &RouterSettings) -> TlsListener {
+    pub fn listener(&self, tcp: TcpListener, settings: &RouterSettings, timer: Arc<dyn ferrobase_sync::time::Timer>) -> TlsListener {
         let limits = ListenerLimits {
             handshake: WEB_HANDSHAKE,
             max_open: settings.http_max_connections,
             max_per_peer: settings.http_max_per_address,
             ..ListenerLimits::serve()
         };
-        TlsListener::new(vec![tcp], self.server_config(), limits)
+        TlsListener::with_timer(vec![tcp], self.server_config(), limits, timer)
     }
 
     /// Ends the service: its tasks stop, and no write of the store comes after this returns. A second call does nothing.

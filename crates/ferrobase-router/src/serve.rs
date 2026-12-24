@@ -323,7 +323,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     // `router.http.tls`: the front ends TLS (9-3 rulings 7 and 8), else plain HTTP behind a proxy.
     let web = async {
         match &tls {
-            Some(tls) if settings.http_tls => front.serve_tls(tls.listener(http, &settings)).await,
+            Some(tls) if settings.http_tls => front.serve_tls(tls.listener(http, &settings, Arc::clone(&timer))).await,
             _ => front.serve(http).await,
         }
     };
