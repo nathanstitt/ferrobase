@@ -38,7 +38,8 @@ impl Pool {
     /// The frame policy of the page `path` (the raw request path, with no query) that `matched` (of `find_frame`) found.
     /// The function runs as `fn({ params, path }, { params, admin })` on a place of the class `Route` of the generation
     /// whose table gave the match, with no user and with full authority (`ctx.admin.db`). It waits at most `limits.wait`
-    /// for a place and runs at most `limits.call`. The drop of this future cuts the run.
+    /// for a place. It runs at most `limits.call` of CPU time, and at most `limits.call_wall` of wall time (the backstop).
+    /// The drop of this future cuts the run.
     ///
     /// It never fails: a throw, a timeout, no place (`server_busy`), a retired pool, a match with no generation, an
     /// answer of a bad shape, an answer of more than `MAX_FRAME_ANSWER_BYTES` and a bad origin each give
