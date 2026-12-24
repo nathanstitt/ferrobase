@@ -4626,6 +4626,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 | `mail.smtp.timeoutSeconds` | 30 | 1 to 300 | The time limit of one send |
 | `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
 | `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
+| `mail.packageSendsPerMinute` | half of `mail.sendsPerMinute`, at least 1 (30) | 1 to 10 000 | The most `mail.send` calls of one package in one minute |
 
 An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`). Auth uses the same rule: a sign-up, an invite, an email change or a created user with a non-ASCII local part (`josé@example.test`) or a label of more than 63 bytes is refused with `invalid_email`.
 
@@ -4741,7 +4742,7 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 - `replyTo` is one address. It replaces `mail.replyTo` for this mail.
 - The address of `mail.from` does not change. `fromName` replaces the name of `mail.from` for this mail.
 - An address is one bare address, in ASCII. A bad address in `to`, `cc`, `bcc` or `replyTo` is `invalid_email`.
-- A name (`name`, `fromName`) is 1 to 128 bytes of UTF-8. It has no `"`, `<`, `>`, line break or hidden character. A name with non-ASCII letters (`Zoë Müller`) is sent as an encoded word.
+- A name (`name`, `fromName`) is 1 to 128 bytes of UTF-8. It has no `"`, `<`, `>`, line break or hidden character. It has no space at its start or at its end, and no two spaces next to each other (also other white space, such as U+00A0). A name with non-ASCII letters (`Zoë Müller`) is sent as an encoded word.
 - One address must not be two times in `to`, `cc` and `bcc`. The check ignores the case of letters (`Ann@Example.test` and `ann@example.test` are one address). A mail with an address two times is `invalid_request`.
 - A `bcc` address is only in the envelope of the mail. No header of the mail holds it, so the other recipients cannot see it.
 - The recipients of one mail (`to`, `cc` and `bcc` together) are at most `mail.maxRecipients` (default 50, at most 500). More recipients is `too_many_recipients`.
@@ -4753,12 +4754,13 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 **Attachments.**
 
 - An attachment is `{ name, type, bytes }`. All three are required.
-- `name` is the filename: 1 to 255 bytes of UTF-8, with no `"`, `<`, `>`, `/`, `\`, line break or hidden character.
+- `name` is the filename: 1 to 255 bytes of UTF-8, with no `"`, `<`, `>`, `/`, `\`, line break or hidden character. The space rule of a name applies too.
 - `type` is a content type `token/token` (`application/pdf`) of at most 127 bytes, with no parameters.
 - `bytes` is a `Uint8Array`, another view (`DataView`, `Int16Array`, a `subarray`) or an `ArrayBuffer`. The server sends only the bytes of the view. A text is not accepted: encode it first (`new TextEncoder().encode(text)`).
 - One mail has at most `mail.maxAttachments` attachments (default 10, at most 50). More attachments is `limit_exceeded`.
 - The bytes of all attachments of one mail, before encoding, are at most `mail.maxAttachmentBytes` (default 10 MiB, at most 25 MiB). More bytes is `attachment_too_large`.
 - The encoded mail (headers, parts and attachments in base64) is at most `mail.maxMessageBytes` (default 20 MiB, at most 35 MiB). A larger mail is `limit_exceeded`. The default lets 10 MiB of attachments go with a text and an HTML part of 1 MiB each.
+- The server builds the mails in flight in a memory budget of (`mail.smtp.pool` + 1) × `mail.maxMessageBytes`, also for `capture`. Before the build, a send takes an estimate of its encoded size from the budget. It gives the bytes back when the send ends, also when it fails. When the budget is full, the send waits until a send in flight ends. Thus many large sends at one time wait, and do not use more memory.
 
 **The memory rule of attachments.** The attachments of one send must fit the memory of the call. The server copies the bytes once, out of the JS heap. That copy counts against the memory of the call (16 MiB, `--shared-call-memory-mb`) until the send ends. The JS makes no second copy.
 
@@ -4774,6 +4776,8 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 - The option `header` adds one header of the app: `{ name, value }`. The name is `X-` and then letters, digits or `-`, at most 64 bytes. The name must not start with `X-Ferrobase-`. The name must not be a header that the server writes. These headers are `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `Reply-To`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `Content-Disposition` and `Auto-Submitted`. Case is ignored. The value is 1 to 256 bytes of UTF-8 with no line break or hidden character. A non-ASCII value is sent as encoded words. A bad name or value is `invalid_request`.
 - The mail of auth has none of these headers.
 - A line break or a hidden character in a text of a header is `invalid_request`. These texts are the subject, a name, a filename, a type and the header of the app. The message of an error names the field (`cc[2].name`, `header.value`), never the value.
+- A hidden character is a control character, a format character (the Unicode category Cf, for example U+00AD, U+200B and U+202E), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, a variation selector (U+FE00 to U+FE0F and U+E0100 to U+E01EF) or a tag character (U+E0000 to U+E007F). These characters are not visible, or they change the order of the text.
+- A text of a header can hold `=?`, the start of an encoded word. The server then sends the whole text as an encoded word (a filename in the RFC 2231 form). Thus a mail client shows the text as the app wrote it, and does not decode it into other text.
 
 **The answer.** The answer is `{ transport, code, recipients, refused }`.
 
@@ -4782,7 +4786,7 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 - `recipients` is the number of recipients: `to`, `cc` and `bcc`.
 - `refused` is the list of the addresses that the SMTP server refused. The server took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later. A 5xx refusal is permanent: a new send to that address fails again.
 - When the SMTP server refuses each recipient, no recipient gets the mail, and the call throws (`mail_refused` or `mail_deferred`, see the table).
-- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each word of the reply that holds `@` is replaced by `<address>`.
+- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each hidden character of the reply is replaced by a space, and each word that holds `@`, `＠` (U+FF20) or `%40` is replaced by `<address>`.
 
 **`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute }`. It throws `unavailable_here` in the places where `mail.send` throws it.
 
@@ -4790,19 +4794,20 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 
 - Server code cannot use the name of a template of auth: `template: 'reset'` is refused. Thus a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
 - A call waits on the network. Thus it throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`.
-- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute. Server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts. Examples: `invalid_email` when the server parses an address, `not_found`, a mail larger than `mail.maxMessageBytes` and an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
+- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute. Server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients.
+- `mail.packageSendsPerMinute` limits the mails of one package in a fixed window of one minute. Each package has a window of its own. When no layer sets the key, its value is half of `mail.sendsPerMinute`, rounded down, and at least 1 (30 for the default of 60). Thus one package cannot use all the mail of the server. A call counts one mail in the window of its package and one mail in the total. When one of the two windows is full, the call is `rate_limited` and counts in neither window. The message names the key of the full window. The mail of `codes.issue({ proof: 'email' })` counts in the window of its package too. When a layer sets `mail.packageSendsPerMinute` to `mail.sendsPerMinute` or more, `serve` writes one warning at the start. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts. Examples: `invalid_email` when the server parses an address, `not_found`, a mail larger than `mail.maxMessageBytes` and an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
 
 | Code | When |
 |---|---|
 | `invalid_request` | A value that the checks refuse: an unknown option, an empty list `to: []`, an address two times, a bad name, filename, type, subject or header, a text that is too large |
 | `invalid_email` | An address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address |
 | `not_found` | No template of that name |
-| `rate_limited` | Over `mail.sendsPerMinute` |
+| `rate_limited` | Over `mail.sendsPerMinute` or `mail.packageSendsPerMinute` |
 | `too_many_recipients` | More recipients than `mail.maxRecipients` (or 500) |
 | `attachment_too_large` | More attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do not fit the memory of the call |
 | `limit_exceeded` | More attachments than `mail.maxAttachments` (or 50), a mail larger than `mail.maxMessageBytes`, or too many mails and fetches of the call in flight |
 | `mail_refused` | The SMTP server refused the mail. It sent a 5xx reply to MAIL, to DATA or to the end of the data. Or it refused each recipient, with at least one 5xx. Do not try again |
-| `mail_deferred` | The mail was certainly not sent, so a retry is safe. One cause is a fault before or during the connect, TLS or AUTH. Another cause is a 4xx reply to MAIL, to DATA or to the end of the data. A third cause is a 4xx refusal of each recipient. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
+| `mail_deferred` | The mail was certainly not sent, so a retry is safe. One cause is a fault before or during the connect, TLS or AUTH, also a 5xx reply there. Another cause is a 4xx reply to MAIL, to DATA or to the end of the data. A third cause is a 4xx refusal of each recipient. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
 | `mail_failed` | The outcome is unknown: the connection closed, failed or timed out after the whole mail was sent. The mail can be delivered, so a retry can send the mail two times |
 | `unavailable_here` | Not allowed in this place, or the server has no mail service |
 

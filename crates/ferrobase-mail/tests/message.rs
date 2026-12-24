@@ -467,10 +467,10 @@ fn with_header(name: &str, value: &str) -> OutgoingMail {
 
 #[test]
 fn m20_the_app_header() {
-    let text = formatted(&sender(), &with_header("X-TinyCld-Loop", "h.example"));
-    assert_eq!(header_lines(&text, "X-TinyCld-Loop"), ["X-TinyCld-Loop: h.example"], "{text}");
-    let text = formatted(&sender(), &with_header("X-TinyCld-Loop", "Zoë"));
-    let lines = header_lines(&text, "X-TinyCld-Loop");
+    let text = formatted(&sender(), &with_header("X-App-Loop", "h.example"));
+    assert_eq!(header_lines(&text, "X-App-Loop"), ["X-App-Loop: h.example"], "{text}");
+    let text = formatted(&sender(), &with_header("X-App-Loop", "Zoë"));
+    let lines = header_lines(&text, "X-App-Loop");
     assert_eq!(lines.len(), 1, "{text}");
     assert!(lines[0].contains("=?utf-8?"), "{text}");
 
@@ -481,10 +481,10 @@ fn m20_the_app_header() {
     }
     let long_value = "v".repeat(257);
     for value in ["", "a\rb", "a\nb", "a\u{2028}b", "a\u{200b}b", "a\u{202e}b", long_value.as_str()] {
-        assert_eq!(build(&sender(), &with_header("X-TinyCld-Loop", value), ID).unwrap_err(), MessageError::Header, "{value:?}");
+        assert_eq!(build(&sender(), &with_header("X-App-Loop", value), ID).unwrap_err(), MessageError::Header, "{value:?}");
     }
     // Ruling C26: an app header on a mail with no origin is refused.
-    let mut no_origin = with_header("X-TinyCld-Loop", "h.example");
+    let mut no_origin = with_header("X-App-Loop", "h.example");
     no_origin.origin = None;
     assert_eq!(build(&sender(), &no_origin, ID).unwrap_err(), MessageError::Header);
 
@@ -493,9 +493,9 @@ fn m20_the_app_header() {
     assert_eq!(edge_name.len(), 64);
     let text = formatted(&sender(), &with_header(&edge_name, "v"));
     assert_eq!(header_lines(&text, &edge_name).len(), 1, "{text}");
-    let text = formatted(&sender(), &with_header("x-tinycld-loop", "h.example"));
-    assert_eq!(header_lines(&text, "x-tinycld-loop").len(), 1, "{text}");
-    assert!(build(&sender(), &with_header("X-TinyCld-Loop", &"v".repeat(256)), ID).is_ok());
+    let text = formatted(&sender(), &with_header("x-app-loop", "h.example"));
+    assert_eq!(header_lines(&text, "x-app-loop").len(), 1, "{text}");
+    assert!(build(&sender(), &with_header("X-App-Loop", &"v".repeat(256)), ID).is_ok());
 }
 
 #[test]
@@ -506,5 +506,237 @@ fn m21_no_built_header_is_a_valid_app_header_name() {
         assert!(!app_header_name_is_valid(&name.to_ascii_lowercase()), "{name}");
     }
     // The twin: an X- name that is not built is valid.
-    assert!(app_header_name_is_valid("X-TinyCld-Loop"));
+    assert!(app_header_name_is_valid("X-App-Loop"));
+}
+
+/// The ranges of the hidden set of the final fix M1, written out again here: every format character (Cf), U+2028,
+/// U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, the variation selectors and the tag block.
+const EXPECTED_HIDDEN: [(u32, u32); 30] = [
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x0600, 0x0605),
+    (0x061c, 0x061c),
+    (0x06dd, 0x06dd),
+    (0x070f, 0x070f),
+    (0x0890, 0x0891),
+    (0x08e2, 0x08e2),
+    (0x115f, 0x1160),
+    (0x180e, 0x180e),
+    (0x200b, 0x200f),
+    (0x2028, 0x2029),
+    (0x202a, 0x202e),
+    (0x2060, 0x2064),
+    (0x2066, 0x206f),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0f),
+    (0xfeff, 0xfeff),
+    (0xfff9, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0000),
+    (0xe0001, 0xe0001),
+    (0xe0002, 0xe001f),
+    (0xe0020, 0xe007f),
+    (0xe0100, 0xe01ef),
+];
+
+/// Final fix M1: the hidden set is the control characters and the ranges above, on every `char`, and a name and a
+/// subject with the first or the last character of a range are refused.
+#[test]
+fn m22_the_hidden_set_on_every_char() {
+    use ferrobase_mail::message::hidden_in_header;
+    let expected = |c: char| c.is_control() || EXPECTED_HIDDEN.iter().any(|&(first, last)| (first..=last).contains(&u32::from(c)));
+    let differ: Vec<u32> = ('\0'..=char::MAX).filter(|&c| hidden_in_header(c) != expected(c)).map(u32::from).take(8).collect();
+    assert!(differ.is_empty(), "the set differs at {differ:x?}");
+    for &(first, last) in &EXPECTED_HIDDEN {
+        for code in [first, last] {
+            let c = char::from_u32(code).expect("a char");
+            assert_eq!(parse_mailbox(&format!("Ac{c}me <noreply@a.example>")).unwrap_err(), MessageError::Name, "{code:x}");
+            assert_eq!(build(&sender(), &mail(&format!("a{c}b"), "b", None), ID).unwrap_err(), MessageError::Subject, "{code:x}");
+        }
+    }
+    // The twins: the characters just outside some ranges build.
+    for code in [0xac_u32, 0xae, 0x034e, 0x0350, 0x2027, 0x27ff, 0x2801, 0xfdff, 0xfe10, 0xfff8, 0xfffc, 0xe0080, 0xe00ff, 0xe01f0] {
+        let c = char::from_u32(code).expect("a char");
+        assert!(build(&sender(), &mail(&format!("a{c}b"), "b", None), ID).is_ok(), "{code:x}");
+    }
+}
+
+/// Final fix M4: a name or a filename with whitespace at its start or end, or two whitespace characters in a row, is
+/// refused; one space between words is the twin.
+#[test]
+fn m23_a_name_has_one_space_between_words() {
+    let base = || mail("Hi", "b", None);
+    let named = |name: &str| {
+        let mut outgoing = base();
+        outgoing.to = vec![recipient("ann@b.example", Some(name))];
+        build(&sender(), &outgoing, ID)
+    };
+    let from_named = |name: &str| {
+        let mut outgoing = base();
+        outgoing.from_name = Some(name.to_owned());
+        build(&sender(), &outgoing, ID)
+    };
+    let filed = |name: &str| {
+        let mut outgoing = base();
+        outgoing.attachments = vec![Attachment { filename: name.to_owned(), ..attachment("a.txt", "text/plain", b"x") }];
+        build(&sender(), &outgoing, ID)
+    };
+    for bad in [" Ann", "Ann ", "Ann  Lee", "Ann \u{a0}Lee", "\u{3000}Ann", "Ann\u{2003}", " "] {
+        assert_eq!(named(bad).unwrap_err(), MessageError::Name, "{bad:?}");
+        assert_eq!(from_named(bad).unwrap_err(), MessageError::Name, "{bad:?}");
+        assert_eq!(parse_mailbox(&format!("{bad} <noreply@a.example>")).unwrap_err(), MessageError::Name, "{bad:?}");
+    }
+    for bad in [" a.txt", "a.txt ", "a  b.txt", "a\u{a0}\u{a0}b.txt"] {
+        assert_eq!(filed(bad).unwrap_err(), MessageError::Attachment, "{bad:?}");
+    }
+    // The twins.
+    for good in ["Ann Lee", "A B C", "Ann\u{a0}Lee", "Zoë Müller"] {
+        assert!(named(good).is_ok() && from_named(good).is_ok(), "{good:?}");
+    }
+    for good in ["a b.txt", "résumé final.pdf"] {
+        assert!(filed(good).is_ok(), "{good:?}");
+    }
+}
+
+/// The value of the header `name` of `text` (the first one), with its folded lines joined.
+fn unfolded(text: &str, name: &str) -> String {
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    let mut lines = text.split("\r\n").skip_while(|line| !line.to_ascii_lowercase().starts_with(&prefix));
+    let mut value = lines.next().map(|line| line[prefix.len()..].trim().to_owned()).expect("the header");
+    for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
+        value.push(' ');
+        value.push_str(line.trim());
+    }
+    value
+}
+
+fn base64_decoded(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut bits, mut count) = (0_u32, 0);
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("not base64: {text}"),
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).expect("a byte"));
+        }
+    }
+    out
+}
+
+fn hex_decoded(text: &str, escape: u8) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == escape {
+            out.push(u8::from_str_radix(&text[at + 1..at + 3], 16).expect("hex"));
+            at += 3;
+        } else {
+            out.push(if bytes[at] == b'_' && escape == b'=' { b' ' } else { bytes[at] });
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The text of one RFC 2047 encoded word (`=?utf-8?b?…?=` or `=?utf-8?q?…?=`), or `None` when `word` is not one.
+fn encoded_word(word: &str) -> Option<String> {
+    let inner = word.strip_prefix("=?")?.strip_suffix("?=")?;
+    let mut parts = inner.splitn(3, '?');
+    let (charset, kind, data) = (parts.next()?, parts.next()?, parts.next()?);
+    assert!(charset.eq_ignore_ascii_case("utf-8"), "{word}");
+    let bytes = match kind {
+        "b" | "B" => base64_decoded(data),
+        "q" | "Q" => hex_decoded(data, b'='),
+        _ => return None,
+    };
+    Some(String::from_utf8(bytes).expect("utf-8"))
+}
+
+/// The header value `value` as a mail client shows it: each encoded word decoded, the white space between two encoded
+/// words dropped (RFC 2047).
+fn decoded(value: &str) -> String {
+    let mut out = String::new();
+    let mut last_encoded = false;
+    for (index, word) in value.split(' ').enumerate() {
+        match encoded_word(word) {
+            Some(text) => {
+                if index > 0 && !last_encoded {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+                last_encoded = true;
+            }
+            None => {
+                if index > 0 {
+                    out.push(' ');
+                }
+                out.push_str(word);
+                last_encoded = false;
+            }
+        }
+    }
+    out
+}
+
+/// Final fix S1 (owner ruling): a header text that holds `=?` reaches the raw message only inside an encoded word (a
+/// filename: in the RFC 2231 form), so no mail client decodes the literal text of the app into other text. Text with
+/// no `=?` keeps its form.
+#[test]
+fn m24_a_literal_encoded_word_is_encoded() {
+    let literal = "=?utf-8?b?4oCuZmRwLmV4ZQ==?=";
+    let with = |set: fn(&mut OutgoingMail, String)| {
+        let mut outgoing = mail("Hi", "b", None);
+        outgoing.origin = Some(MailOrigin::Package("demo".to_owned()));
+        set(&mut outgoing, format!("Bill {literal}"));
+        formatted(&sender(), &outgoing)
+    };
+    type Set = fn(&mut OutgoingMail, String);
+    let fields: [(&str, Set); 6] = [
+        ("To", |m, text| m.to = vec![recipient("ann@b.example", Some(&text))]),
+        ("Cc", |m, text| m.cc = vec![recipient("cat@b.example", Some(&text))]),
+        ("Reply-To", |m, text| m.reply_to = Some(recipient("r@b.example", Some(&text)))),
+        ("From", |m, text| m.from_name = Some(text)),
+        ("Subject", |m, text| m.subject = text),
+        ("X-App-Loop", |m, text| m.header = Some(AppHeader { name: "X-App-Loop".to_owned(), value: text })),
+    ];
+    for (header, set) in fields {
+        let text = with(set);
+        let value = unfolded(&text, header);
+        assert!(!value.contains(literal), "{header}: the literal is in the raw header: {value}");
+        assert!(decoded(&value).contains(&format!("Bill {literal}")), "{header}: {value} decodes to {}", decoded(&value));
+    }
+
+    let mut outgoing = mail("Hi", "b", None);
+    outgoing.attachments = vec![attachment(&format!("{literal}.pdf"), "application/pdf", b"x")];
+    let text = formatted(&sender(), &outgoing);
+    let disposition = unfolded(&text, "Content-Disposition");
+    assert!(!disposition.contains(literal) && !disposition.contains("=?"), "{disposition}");
+    let encoded = disposition.split("filename*0*=utf-8''").nth(1).expect("the RFC 2231 form");
+    let name = String::from_utf8(hex_decoded(encoded.trim_end_matches(';'), b'%')).expect("utf-8");
+    assert_eq!(name, format!("{literal}.pdf"), "{disposition}");
+
+    // The twins: text with no `=?` keeps the form of today.
+    let mut plain = mail("a = b? c", "b", None);
+    plain.to = vec![recipient("ann@b.example", Some("Ann Lee"))];
+    plain.attachments = vec![attachment("a=b?.pdf", "application/pdf", b"x")];
+    let text = formatted(&sender(), &plain);
+    assert_eq!(unfolded(&text, "Subject"), "a = b? c", "{text}");
+    // `lettre` quotes a name with a space, as before this fix.
+    assert_eq!(unfolded(&text, "To"), "\"Ann Lee\" <ann@b.example>", "{text}");
+    assert!(unfolded(&text, "Content-Disposition").contains("filename=\"a=b?.pdf\""), "{text}");
 }

@@ -109,6 +109,7 @@ mail.maxAttachmentBytes Deployment Org false - ignored
 mail.maxAttachments Deployment Org false - ignored
 mail.maxMessageBytes Deployment Org false - ignored
 mail.maxRecipients Deployment Org false - ignored
+mail.packageSendsPerMinute Deployment Org false - ignored
 mail.replyTo Deployment Org false - ignored
 mail.sendsPerMinute Deployment Org false - ignored
 mail.smtp.host Deployment Org false - ignored

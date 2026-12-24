@@ -661,7 +661,7 @@ async fn auto_submitted_and_header_reach_the_request() {
             await mail.send(base)
             return 'sent'
         })
-        jobs.define('header', async () => mail.send({ ...base, header: { name: 'X-TinyCld-Loop', value: 'h.example' } }))
+        jobs.define('header', async () => mail.send({ ...base, header: { name: 'X-App-Loop', value: 'h.example' } }))
         ",
     );
     assert_eq!(server.json("auto", "{}").await, json!("sent"));
@@ -671,7 +671,7 @@ async fn auto_submitted_and_header_reach_the_request() {
     assert!(server.mail.recorded().iter().all(|request| request.header.is_none()));
     server.json("header", "{}").await;
     let header = server.mail.recorded()[5].header.clone();
-    assert_eq!(header, Some(MailHeader { name: "X-TinyCld-Loop".to_string(), value: "h.example".to_string() }));
+    assert_eq!(header, Some(MailHeader { name: "X-App-Loop".to_string(), value: "h.example".to_string() }));
 }
 
 /// Rulings R7 and C18: the JS half and the Rust read agree on the name and the value of the app header. Each text of a
@@ -680,7 +680,7 @@ async fn auto_submitted_and_header_reach_the_request() {
 async fn the_app_header_rules_of_the_js_half_match_the_read() {
     use ferrobase_js::mail::{BUILT_HEADERS, header_name_is_valid, header_value_is_valid};
     let mut names: Vec<String> = (0_u8..=0x7f).map(|byte| format!("X-{}", char::from(byte))).collect();
-    names.extend(["X-Ferrobase", "X-Ferrobase-", "X-é", "X-TinyCld-Loop"].map(str::to_owned));
+    names.extend(["X-Ferrobase", "X-Ferrobase-", "X-é", "X-App-Loop"].map(str::to_owned));
     names.push(format!("X-{}", "a".repeat(62)));
     names.push(format!("X-{}", "a".repeat(63)));
     // Each built name in mixed case: the even characters in upper case, the odd ones in lower case.
@@ -721,6 +721,102 @@ async fn the_app_header_rules_of_the_js_half_match_the_read() {
     // The twins: each table has texts of both kinds.
     assert!(names.iter().any(|name| header_name_is_valid(name)) && names.iter().any(|name| !header_name_is_valid(name)));
     assert!(values.iter().any(|value| header_value_is_valid(value)) && values.iter().any(|value| !header_value_is_valid(value)));
+}
+
+/// Final fixes F3 and M4: the JS half and the Rust read agree on the rules of a name, a filename and a content type.
+/// Each text of a table goes through `mail.send` as a `fromName`, as the name of an attachment and as its type; it is
+/// sent exactly when the Rust rule accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_name_rules_of_the_js_half_match_the_read() {
+    use ferrobase_js::mail::{content_type_is_valid, filename_is_valid, name_is_valid};
+    let mut texts: Vec<String> = [
+        "Ann",
+        "Ann Lee",
+        " Ann",
+        "Ann ",
+        "Ann  Lee",
+        "Ann\u{a0}Lee",
+        "Ann \u{a0}Lee",
+        "\u{3000}Ann",
+        "Ann\u{2003}",
+        "Ann\u{2028}Lee",
+        "Ann\u{ad}Lee",
+        "A\"B",
+        "A<B",
+        "A>B",
+        "a/b",
+        "a\\b",
+        "a.txt",
+        "a  b.txt",
+        "résumé.pdf",
+        "",
+        " ",
+        "text/plain",
+        "application/vnd.ms-excel",
+        "text/plain; charset=x",
+        "text",
+        "/x",
+        "x/",
+        "text/plain/x",
+        "tëxt/plain",
+        "a@b",
+    ]
+    .map(str::to_owned)
+    .into();
+    for (unit, count) in [("n", 127), ("n", 128), ("n", 129), ("é", 64), ("é", 65), ("f", 254), ("f", 255), ("f", 256)] {
+        texts.push(unit.repeat(count));
+    }
+    texts.push(format!("a/{}", "b".repeat(125)));
+    texts.push(format!("a/{}", "b".repeat(126)));
+    let server = server(
+        r"
+        const attempt = async (options) => {
+            try { await mail.send({ to: 'a@b.example', subject: 's', text: 't', ...options }); return true }
+            catch (error) { return `${error.name}:${error.code}` }
+        }
+        jobs.define('j', async ({ payload }) => {
+            const out = []
+            for (const text of payload) {
+                const bytes = new Uint8Array(1)
+                out.push([
+                    await attempt({ fromName: text }),
+                    await attempt({ attachments: [{ name: text, type: 'text/plain', bytes }] }),
+                    await attempt({ attachments: [{ name: 'a.txt', type: text, bytes }] }),
+                ])
+            }
+            return out
+        })
+        ",
+    );
+    let expected = |valid: bool| if valid { json!(true) } else { json!("FerrobaseError:invalid_request") };
+    let got = server.json("j", &json!(texts).to_string()).await;
+    let want: Vec<Value> = texts
+        .iter()
+        .map(|text| json!([expected(name_is_valid(text)), expected(filename_is_valid(text)), expected(content_type_is_valid(text))]))
+        .collect();
+    let differ: Vec<(&String, &Value, &Value)> =
+        texts.iter().zip(got.as_array().unwrap()).zip(&want).filter(|((_, got), want)| got != want).map(|((t, g), w)| (t, g, w)).collect();
+    assert!(differ.is_empty(), "the JS half and the read differ (text, js, rust): {differ:?}");
+    // The twins: each rule accepts some texts and refuses others.
+    for rule in [name_is_valid, filename_is_valid, content_type_is_valid] {
+        assert!(texts.iter().any(|text| rule(text)) && texts.iter().any(|text| !rule(text)));
+    }
+    assert!(!name_is_valid("Ann  Lee") && !filename_is_valid(" a.txt"), "the spacing rule of M4");
+}
+
+/// Final fix F3: the hard ceilings of the JS half are those of the Rust read.
+#[test]
+fn the_ceilings_of_the_js_half_are_those_of_the_read() {
+    let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/mail.js")).unwrap();
+    let constant = |name: &str| -> u64 {
+        let prefix = format!("const {name} = ");
+        let line = source.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap_or_else(|| panic!("{name} in mail.js"));
+        line.trim().parse().unwrap()
+    };
+    use ferrobase_js::mail::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_RECIPIENTS};
+    assert_eq!(constant("MAX_MAIL_RECIPIENTS"), u64::try_from(MAX_RECIPIENTS).unwrap());
+    assert_eq!(constant("MAX_MAIL_ATTACHMENTS"), u64::try_from(MAX_ATTACHMENTS).unwrap());
+    assert_eq!(constant("MAX_MAIL_ATTACHMENT_BYTES"), MAX_ATTACHMENT_BYTES);
 }
 
 /// Finding 7e (R3): one attachment of 10 MiB, given as a view, fits a job call of the default memory (16 MiB): the JS
@@ -767,26 +863,48 @@ async fn the_length_of_a_recipient_list_is_read_once() {
     assert_eq!((recorded.len(), recorded[0].to.clone()), (1, vec![recipient("a@b.example")]));
 }
 
-/// The ranges of the set of `hidden_in_header` (the Global Constraints of g14), as the security checklist lists them.
-const HIDDEN_RANGES: [(u32, u32); 11] = [
+/// The ranges of the set of `hidden_in_header` (the control characters, and the ranges of the final fix M1: every
+/// format character, U+2028, U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, the variation selectors and the tag block).
+const HIDDEN_RANGES: [(u32, u32); 28] = [
     (0x00, 0x1f),
     (0x7f, 0x9f),
-    (0x2028, 0x2029),
-    (0x200b, 0x200d),
-    (0xfeff, 0xfeff),
-    (0x202a, 0x202e),
-    (0x2066, 0x2069),
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x0600, 0x0605),
     (0x061c, 0x061c),
-    (0x200e, 0x200f),
+    (0x06dd, 0x06dd),
+    (0x070f, 0x070f),
+    (0x0890, 0x0891),
+    (0x08e2, 0x08e2),
+    (0x115f, 0x1160),
+    (0x180e, 0x180e),
+    (0x200b, 0x200f),
+    (0x2028, 0x202e),
     (0x2060, 0x2064),
-    (0x206a, 0x206f),
+    (0x2066, 0x206f),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0f),
+    (0xfeff, 0xfeff),
+    (0xfff9, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe007f),
+    (0xe0100, 0xe01ef),
 ];
 
-/// The characters just outside each range of the set (the ranges that touch are one range here).
-const JUST_OUTSIDE: [u32; 14] = [0x20, 0x7e, 0xa0, 0x061b, 0x061d, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2065, 0x2070, 0xfefe, 0xff00];
+/// The characters just outside each range of the set.
+const JUST_OUTSIDE: [u32; 46] = [
+    0x20, 0x7e, 0xa0, 0xac, 0xae, 0x034e, 0x0350, 0x05ff, 0x0606, 0x061b, 0x061d, 0x06dc, 0x06de, 0x070e, 0x0710, 0x088f, 0x0892, 0x08e1,
+    0x08e3, 0x115e, 0x1161, 0x180d, 0x180f, 0x200a, 0x2027, 0x202f, 0x205f, 0x2065, 0x2070, 0x27ff, 0x2801, 0x3163, 0x3165, 0xfdff, 0xfe10,
+    0xfefe, 0xff00, 0xfff8, 0xfffc, 0x110bc, 0x1342f, 0x13440, 0x1d172, 0x1d17b, 0xe0080, 0xe01f0,
+];
 
-/// G14: the JS half has the set of the Rust read and of the builder: the first and the last character of each range in
-/// a `fromName` are `invalid_request`; the characters just outside each range are sent.
+/// G14 and the final fix M1: the JS half has the set of the Rust read and of the builder: the first and the last
+/// character of each range in a `fromName` are `invalid_request`; the characters just outside each range are sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hidden_set_of_the_js_half() {
     let inside: Vec<u32> = HIDDEN_RANGES.iter().flat_map(|&(first, last)| [first, last]).collect();
@@ -798,7 +916,7 @@ async fn the_hidden_set_of_the_js_half() {
             const out = []
             for (const code of payload) {
                 try {
-                    await mail.send({ to: 'a@b.example', subject: 's', text: 't', fromName: `a${String.fromCharCode(code)}b` })
+                    await mail.send({ to: 'a@b.example', subject: 's', text: 't', fromName: `a${String.fromCodePoint(code)}b` })
                     out.push('sent')
                 } catch (error) {
                     out.push(`${error.name}:${error.code}`)
@@ -811,7 +929,7 @@ async fn the_hidden_set_of_the_js_half() {
     let refused = server.json("j", &json!(inside).to_string()).await;
     assert_eq!(refused, json!(vec!["FerrobaseError:invalid_request"; inside.len()]), "{inside:x?}");
     assert!(server.mail.recorded().is_empty(), "no hidden character reached Rust");
-    let sent = server.json("j", &json!(JUST_OUTSIDE).to_string()).await;
+    let sent = server.json("j", &json!(JUST_OUTSIDE.as_slice()).to_string()).await;
     assert_eq!(sent, json!(vec!["sent"; JUST_OUTSIDE.len()]));
     assert_eq!(server.mail.recorded().len(), JUST_OUTSIDE.len());
 }

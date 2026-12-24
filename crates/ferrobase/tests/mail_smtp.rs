@@ -723,6 +723,26 @@ async fn the_code_follows_where_the_send_stood() {
     assert_eq!(count(&sink.events(), &SinkEvent::Data), 1, "{:?}", sink.events());
 }
 
+/// R12 (final fix F1): a 4xx or 5xx reply before the mail (the greeting, `AUTH` other than 535) is `Deferred`: the
+/// mail was certainly not sent, and a later retry can pass. Only 535 to `AUTH` is a credentials fault.
+#[tokio::test]
+async fn a_refusal_at_the_connect_or_auth_is_deferred() {
+    let (sent, sink) = send_to_sink(SinkOptions { greeting: Some(554), ..SinkOptions::default() }, &["ann@b.example"]).await;
+    assert_eq!(sent, Err(SendError::Deferred { code: 554 }));
+    assert!(!sink.events().contains(&SinkEvent::Ehlo), "{:?}", sink.events());
+
+    let auth = |code| SinkOptions { auth: Some(("u".to_owned(), "pw".to_owned())), auth_reply: Some(code), ..SinkOptions::default() };
+    for (code, expected) in
+        [(534, SendError::Deferred { code: 534 }), (454, SendError::Deferred { code: 454 }), (535, SendError::Credentials)]
+    {
+        let sink = SmtpSink::start(auth(code)).await.unwrap();
+        let with_user = SmtpConfig { username: Some("u".to_owned()), ..plain(sink.port()) };
+        let sender = start(with_user, &TestCredentials::new(Some("pw")));
+        assert_eq!(guarded("send", sender.send(Lane::App, message("Hi"))).await, Err(expected), "AUTH {code}");
+        assert!(!sink.events().contains(&SinkEvent::MailFrom), "{:?}", sink.events());
+    }
+}
+
 /// R12: a cut before the dot (the server sent nothing, not even its greeting) is `Timeout`: the mail was certainly not
 /// sent. The twin after the dot is `a_timed_out_send_is_not_reused` (`Unconfirmed`).
 #[tokio::test]

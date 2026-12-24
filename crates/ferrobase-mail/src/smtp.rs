@@ -16,7 +16,7 @@
 //! No line of this module holds the host, an address, a subject or the password. The `Display` and `Debug` of a
 //! `lettre` error are never used: their text can hold an address or the reply of the server (fact F8). Only the kind
 //! of the error and the SMTP code are used. The one exception is the reply text of a refused recipient (ruling C21):
-//! it is logged in one `warn` line, with each word that holds `@` replaced by `<address>` (see `logged_reply`).
+//! it is logged in one `warn` line, with each word that holds an at sign replaced by `<address>` (see `logged_reply`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,6 +245,40 @@ impl SendError {
     }
 }
 
+/// A message in the form that goes on the wire: its envelope and its formatted bytes (`Message::formatted`). The caller
+/// makes it once, checks its size and drops the `Message`, so a send holds one copy of the encoded mail (final fix S2).
+/// `Debug` prints the length only: the envelope holds the addresses.
+pub struct Formatted {
+    envelope: Envelope,
+    body: Vec<u8>,
+}
+
+impl Formatted {
+    /// The envelope and the formatted bytes of `message`.
+    #[must_use]
+    pub fn new(message: &lettre::Message) -> Formatted {
+        Formatted { envelope: message.envelope().clone(), body: message.formatted() }
+    }
+
+    /// The length of the formatted bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.body.len()
+    }
+
+    /// True when the formatted bytes are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.body.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Formatted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Formatted").field("len", &self.body.len()).finish_non_exhaustive()
+    }
+}
+
 /// A spawned send that ends when the guard is dropped.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -353,16 +387,18 @@ impl SmtpSender {
     /// # Errors
     /// See `SendError`.
     pub async fn send(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
-        self.send_watched(lane, message, Arc::new(AtomicBool::new(false))).await
+        let formatted = Formatted::new(&message);
+        drop(message);
+        self.send_watched(lane, formatted, Arc::new(AtomicBool::new(false))).await
     }
 
-    /// As `send`, with the flag "the dot is sent" of this send (one new flag for each send). The caller keeps a clone,
-    /// so it can tell where a send that ended `Closed` stood (ruling C28): with the flag unset the mail was certainly not
-    /// sent.
+    /// As `send`, for a message that the caller formatted, with the flag "the dot is sent" of this send (one new flag
+    /// for each send). The caller keeps a clone, so it can tell where a send that ended `Closed` stood (ruling C28): with
+    /// the flag unset the mail was certainly not sent.
     ///
     /// # Errors
     /// See `SendError`.
-    pub async fn send_watched(&self, lane: Lane, message: lettre::Message, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
+    pub async fn send_watched(&self, lane: Lane, message: Formatted, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
         let work = run(self.inner.clone(), lane, message, dot);
         // A caller that is dropped (a cancelled call) ends its send: the task and its connection go with it, so the
         // permit of the caller is never free while its send still runs. The task keeps the span and the dispatch of
@@ -385,6 +421,7 @@ impl SmtpSender {
     pub fn send_blocking(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
         let (answer, receive) = std::sync::mpsc::channel();
         let inner = self.inner.clone();
+        let message = Formatted::new(&message);
         let work = async move {
             let _ = answer.send(run(inner, lane, message, Arc::new(AtomicBool::new(false))).await);
         };
@@ -414,7 +451,7 @@ impl Drop for SmtpSender {
     }
 }
 
-async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
+async fn run(inner: Arc<Inner>, lane: Lane, message: Formatted, dot: Arc<AtomicBool>) -> Result<Delivered, SendError> {
     // The deadline and the cut read the known outcome first: a server that stalls on `QUIT` cannot change it. Else they
     // read the flag: after the dot the server may have the mail.
     let known = Known::new();
@@ -440,7 +477,7 @@ async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message, dot: Arc<A
 }
 
 impl Inner {
-    async fn deliver(&self, lane: Lane, message: lettre::Message, dot: &AtomicBool, known: &Known) -> Result<Delivered, SendError> {
+    async fn deliver(&self, lane: Lane, message: Formatted, dot: &AtomicBool, known: &Known) -> Result<Delivered, SendError> {
         let waiting = Waiting::enter(&self.waiting);
         let _app = match lane {
             Lane::App => Some(self.app.clone().acquire_owned().await.map_err(|_| SendError::Closed)?),
@@ -556,9 +593,9 @@ impl Connector {
         let mut connection =
             AsyncSmtpConnection::connect_tokio1((self.host.as_str(), self.port), Some(self.timeout), &self.hello, wrapper, None)
                 .await
-                .map_err(|error| map_error(&error))?;
+                .map_err(|error| connect_error(&error))?;
         if let ConnectTls::StartTls(tls) = &self.tls {
-            connection.starttls(tls.clone(), &self.hello).await.map_err(|error| map_error(&error))?;
+            connection.starttls(tls.clone(), &self.hello).await.map_err(|error| connect_error(&error))?;
         }
         if let Some(credentials) = &self.credentials {
             connection.auth(DEFAULT_MECHANISMS, credentials).await.map_err(|error| auth_error(&error))?;
@@ -654,14 +691,12 @@ async fn failed(
 async fn send_on(
     connection: &mut AsyncSmtpConnection,
     lane: Lane,
-    message: &lettre::Message,
+    message: &Formatted,
     dot: &AtomicBool,
     known: &Known,
 ) -> Result<Delivered, SendError> {
-    let envelope = message.envelope();
-    // The same copy of the message that `lettre`'s `send` makes.
-    let body = message.formatted();
-    let parameters = mail_parameters(connection.server_info(), envelope, &body)?;
+    let Formatted { envelope, body } = message;
+    let parameters = mail_parameters(connection.server_info(), envelope, body)?;
     if let Err(error) = connection.command(Mail::new(envelope.from().cloned(), parameters)).await {
         return failed(connection, known, &error).await;
     }
@@ -702,7 +737,7 @@ async fn send_on(
         Err(error) => return failed(connection, known, &error).await,
     }
     let unconfirmed = |fallback: SendError| if dot.load(Ordering::SeqCst) { SendError::Unconfirmed } else { fallback };
-    match connection.message_iter(DotWatch { body: Some(&body), sent: dot }).await {
+    match connection.message_iter(DotWatch { body: Some(body.as_slice()), sent: dot }).await {
         Ok(response) if response.code().severity == Severity::PositiveCompletion => {
             let code = positive_code(&response).ok_or(SendError::Unconfirmed)?;
             quit(connection, known, Ok(Delivered { code, refused })).await
@@ -744,10 +779,21 @@ fn tls_parameters(config: &SmtpConfig) -> Result<TlsParameters, SendError> {
     builder.build_rustls().map_err(|_| SendError::Tls)
 }
 
-/// The reply to `AUTH`: 535 is the server refusing the user name or the password; the rest follows `map_error`.
+/// A failure of the connect, the greeting, `EHLO` or `STARTTLS` (ruling R12): the mail was certainly not sent, so a 5xx
+/// reply there is `Deferred` too, never `Refused` (`mail_refused` is for a refusal of the mail itself).
+fn connect_error(error: &lettre::transport::smtp::Error) -> SendError {
+    match map_error(error) {
+        SendError::Refused { code } => SendError::Deferred { code },
+        other => other,
+    }
+}
+
+/// The reply to `AUTH`: 535 is the server refusing the user name or the password; any other 5xx is `Deferred`, as at the
+/// connect (ruling R12: the mail was certainly not sent); the rest follows `map_error`.
 fn auth_error(error: &lettre::transport::smtp::Error) -> SendError {
     match map_error(error) {
         SendError::Refused { code: 535 } => SendError::Credentials,
+        SendError::Refused { code } => SendError::Deferred { code },
         other => other,
     }
 }
@@ -821,13 +867,18 @@ fn is_handshake_failure(error: &lettre::transport::smtp::Error) -> bool {
     false
 }
 
-/// The reply text of a refused recipient as the log holds it (ruling C21): each control character becomes a space,
-/// each word that holds `@` becomes `<address>`, and the text is cut to `MAX_LOGGED_REPLY` bytes at a character edge.
-/// The words are replaced before the cut, so no part of an address is left. A server text that names an address with
-/// no `@` keeps it.
+/// True when `word` can be an address: it holds `@`, the fullwidth `＠` (U+FF20) or `%40` (final fix M3).
+fn holds_an_at_sign(word: &str) -> bool {
+    word.contains(['@', '\u{ff20}']) || word.contains("%40")
+}
+
+/// The reply text of a refused recipient as the log holds it (ruling C21, final fix M3): each control or other hidden
+/// character (`hidden_in_header`) becomes a space, each word that holds an at sign (`holds_an_at_sign`) becomes
+/// `<address>`, and the text is cut to `MAX_LOGGED_REPLY` bytes at a character edge. The words are replaced before the
+/// cut, so no part of an address is left. A server text that names an address with no at sign keeps it.
 pub(crate) fn logged_reply(text: &str) -> String {
-    let plain: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let words: Vec<&str> = plain.split_whitespace().map(|word| if word.contains('@') { "<address>" } else { word }).collect();
+    let plain: String = text.chars().map(|c| if crate::message::hidden_in_header(c) { ' ' } else { c }).collect();
+    let words: Vec<&str> = plain.split_whitespace().map(|word| if holds_an_at_sign(word) { "<address>" } else { word }).collect();
     let mut logged = words.join(" ");
     if logged.len() > MAX_LOGGED_REPLY {
         let mut end = MAX_LOGGED_REPLY;
@@ -870,5 +921,16 @@ mod tests {
         assert!(long.len() <= 512 && long.len() > 500, "{}", long.len());
         assert!(long.chars().all(|c| c == 'é'));
         assert_eq!(logged_reply(&format!("{}@", "a".repeat(599))), "<address>");
+    }
+
+    /// Final fix M3: each hidden character is a space too, and a token with a fullwidth at sign or `%40` (any case) is
+    /// an address.
+    #[test]
+    fn the_logged_reply_drops_hidden_characters_and_other_at_signs() {
+        assert_eq!(logged_reply("a\u{202e}b\u{200b}c\u{ad}d"), "a b c d");
+        assert_eq!(logged_reply("550 ann\u{ff20}b.example unknown"), "550 <address> unknown");
+        assert_eq!(logged_reply("550 ann%40b.example x%4Fy"), "550 <address> x%4Fy");
+        // The twins: a plain text keeps its words.
+        assert_eq!(logged_reply("550 5.1.1 user unknown 40%"), "550 5.1.1 user unknown 40%");
     }
 }

@@ -44,6 +44,10 @@ pub struct SinkOptions {
     pub data_reply: Option<u16>,
     /// `QUIT` gets no reply: the sink reads and drops the input until the client closes.
     pub stall_quit: bool,
+    /// The code of the greeting, in place of 220. The session then answers only `QUIT`.
+    pub greeting: Option<u16>,
+    /// The reply code to each `AUTH`, in place of the check of the user and password.
+    pub auth_reply: Option<u16>,
 }
 
 /// The refusal of one `RCPT TO` address: the reply is `"{code} {text}"`.
@@ -429,11 +433,28 @@ impl Session {
         if self.shared.options.implicit_tls {
             self.upgrade().await?;
         }
+        if let Some(code) = self.shared.options.greeting {
+            self.say(&format!("{code} no service")).await?;
+            return self.refuse_until_quit().await;
+        }
         self.say("220 sink").await?;
         while let Some(line) = self.next_line().await? {
             if self.command(&line).await? == Next::End {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// After a refused greeting: each command but `QUIT` gets `503`, and `QUIT` ends the session.
+    async fn refuse_until_quit(&mut self) -> io::Result<()> {
+        while let Some(line) = self.next_line().await? {
+            if line.trim().eq_ignore_ascii_case("QUIT") {
+                self.shared.event(SinkEvent::Quit);
+                self.shared.quits.send_modify(|quits| *quits += 1);
+                return self.say("221 bye").await;
+            }
+            self.say("503 no service").await?;
         }
         Ok(())
     }
@@ -549,6 +570,9 @@ impl Session {
         };
         if !self.greeted || self.auth.is_some() {
             return self.say("503 bad sequence").await;
+        }
+        if let Some(code) = self.shared.options.auth_reply {
+            return self.say(&format!("{code} the auth reply")).await;
         }
         let mechanism = words.first().map_or_default(|word| word.to_ascii_uppercase());
         let initial = words.get(1).map(|word| (*word).to_owned());

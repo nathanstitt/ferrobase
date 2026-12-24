@@ -235,6 +235,9 @@ x509-parser = "=0.18.1"
 # host) and no `tracing` (it would log SMTP lines, which hold addresses). No `pool`: its connections outlive the permit
 # of the sender (it recycles them in a spawned task), so each send owns one connection and closes it.
 lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+# The RFC 2047 encoder of `lettre` (the same version it uses, so no new crate): a header text that holds `=?` is sent
+# as one encoded word (final fix S1).
+email-encoding = { version = "=0.4.4", default-features = false }
 # Mail templates (part 1e-3, ruling 3): no `multi_template` (no include, extends, import, block), no `macros`, no
 # `serde`, no loader. `fuel` bounds each render.
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel"] }

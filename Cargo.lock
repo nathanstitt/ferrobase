@@ -2378,6 +2378,7 @@ name = "ferrobase-mail"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "email-encoding",
  "ferrobase-mail",
  "ferrobase-spawn",
  "ferrobase-testlog",

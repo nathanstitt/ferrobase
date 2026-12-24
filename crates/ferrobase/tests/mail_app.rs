@@ -81,7 +81,7 @@ fn recipients(addresses: &[&str]) -> Vec<MailRecipient> {
 }
 
 fn loop_header() -> MailHeader {
-    MailHeader { name: "X-TinyCld-Loop".to_owned(), value: "h.example".to_owned() }
+    MailHeader { name: "X-App-Loop".to_owned(), value: "h.example".to_owned() }
 }
 
 /// A request of the package `demo` to the one address `to`, with `content`.
@@ -183,10 +183,11 @@ async fn smtp_to_the_sink() {
     assert!(!messages[1].data.contains("r@b.example"), "{}", messages[1].data);
 }
 
-/// P3: the rate window. A send that fails on its address counts too.
+/// P3: the rate window. A send that fails on its address counts too. The window of the package is larger than the total
+/// here, so the total refuses.
 #[tokio::test]
 async fn the_rate() {
-    let settings = MailSettings { sends_per_minute: 2, ..MailSettings::default() };
+    let settings = MailSettings { sends_per_minute: 2, package_sends_per_minute: Some(3), ..MailSettings::default() };
     let scene = scene(&settings);
     assert!(send(&scene, given("ann@b.example", "Hi")).await.is_ok());
     assert!(send(&scene, given("ann@b.example", "Hi")).await.is_ok());
@@ -312,6 +313,7 @@ async fn the_service_codes_follow_where_the_send_stood() {
     let gone_port = gone.port();
     drop(gone);
     let cases = [
+        (Some(SinkOptions { greeting: Some(554), ..SinkOptions::default() }), "mail_deferred", "554"),
         (Some(SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
         (Some(SinkOptions { data_reply: Some(451), ..SinkOptions::default() }), "mail_deferred", "451"),
         (Some(SinkOptions { data_reply: Some(554), ..SinkOptions::default() }), "mail_refused", "554"),
@@ -432,7 +434,7 @@ async fn no_address_or_subject_in_the_logs() {
 /// G1 (ruling R5): one call takes one slot of `mail.sendsPerMinute`, whatever its recipient count.
 #[tokio::test]
 async fn a_send_to_three_recipients_takes_one_slot() {
-    let scene = scene(&MailSettings { sends_per_minute: 2, ..MailSettings::default() });
+    let scene = scene(&MailSettings { sends_per_minute: 2, package_sends_per_minute: Some(3), ..MailSettings::default() });
     let three = many(&["ann@b.example", "amy@b.example"], &[], &["bob@b.example"]);
     assert_eq!(send(&scene, three).await, Ok(AppMailSent { transport: "capture", code: None, recipients: 3, refused: Vec::new() }));
     let five = many(&["a1@b.example", "a2@b.example"], &["a3@b.example", "a4@b.example"], &["a5@b.example"]);
@@ -567,7 +569,7 @@ async fn the_capture_line_holds_the_new_fields() {
     assert_eq!((&line["reply_to"], &line["reply_to_name"], &line["from_name"]), (&json!("r@b.example"), &json!("Desk"), &json!("Support")));
     assert_eq!(
         line["headers"],
-        json!({ "Auto-Submitted": "auto-replied", "X-Ferrobase-Origin": "package/demo", "X-TinyCld-Loop": "h.example" })
+        json!({ "Auto-Submitted": "auto-replied", "X-Ferrobase-Origin": "package/demo", "X-App-Loop": "h.example" })
     );
     assert_eq!(
         line["attachments"],
@@ -587,7 +589,7 @@ async fn smtp_gets_auto_submitted_no_and_the_app_header() {
     let lines = |prefix: &str| messages[0].data.lines().filter(|line| line.starts_with(prefix)).count();
     assert_eq!(lines("Auto-Submitted: no"), 1, "{}", messages[0].data);
     assert_eq!(lines("Auto-Submitted:"), 1, "{}", messages[0].data);
-    assert_eq!(lines("X-TinyCld-Loop: h.example"), 1, "{}", messages[0].data);
+    assert_eq!(lines("X-App-Loop: h.example"), 1, "{}", messages[0].data);
 }
 
 /// G7 (ruling C15): the service refuses a mail with no `to` and a mail with one address twice (in another case), so a
@@ -638,6 +640,71 @@ fn the_header_rules_of_the_read_and_the_builder_agree() {
     assert!(differ.is_empty(), "the sets differ at {differ:x?}");
 }
 
+/// Final fix F3: the copies of the name, filename and content-type rules in the Rust read of `ferrobase-js` agree with
+/// the builder, on a table of edge cases and on 3 000 texts of a fixed sequence; and the hard ceilings of the read are
+/// the highest values of the settings.
+#[test]
+fn the_name_rules_of_the_read_and_the_builder_agree() {
+    use ferrobase::mail_settings::{MAX_ATTACHMENT_BYTES_CEILING, MAX_ATTACHMENTS_CEILING, MAX_RECIPIENTS_CEILING};
+    assert_eq!(usize::try_from(MAX_RECIPIENTS_CEILING).unwrap(), ferrobase_js::mail::MAX_RECIPIENTS);
+    assert_eq!(usize::try_from(MAX_ATTACHMENTS_CEILING).unwrap(), ferrobase_js::mail::MAX_ATTACHMENTS);
+    assert_eq!(MAX_ATTACHMENT_BYTES_CEILING, ferrobase_js::mail::MAX_ATTACHMENT_BYTES);
+
+    let mut texts: Vec<String> = [
+        "",
+        " ",
+        "Ann",
+        "Ann Lee",
+        " Ann",
+        "Ann ",
+        "Ann  Lee",
+        "Ann\u{a0}Lee",
+        "Ann \u{a0}Lee",
+        "\u{3000}Ann",
+        "A\"B",
+        "A<B",
+        "A>B",
+        "a/b",
+        "a\\b",
+        "a\rb",
+        "a\u{ad}b",
+        "a\u{2028}b",
+        "a\u{e0041}b",
+        "résumé.pdf",
+        "text/plain",
+        "text/plain; charset=x",
+        "text",
+        "/x",
+        "x/",
+        "text/plain/x",
+        "tëxt/plain",
+        "application/vnd.ms-excel",
+    ]
+    .map(str::to_owned)
+    .into();
+    for (unit, count) in [("n", 128), ("n", 129), ("é", 64), ("é", 65), ("f", 255), ("f", 256)] {
+        texts.push(unit.repeat(count));
+    }
+    texts.push(format!("a/{}", "b".repeat(125)));
+    texts.push(format!("a/{}", "b".repeat(126)));
+    let alphabet: Vec<char> = ('a'..='e').chain(['/', ' ', '\u{a0}', '"', '<', '\\', '\r', '\u{ad}', 'é', ';', '+']).collect();
+    let mut sequence = Xorshift(0x2545_f491_4f6c_dd1d);
+    for _ in 0..3000 {
+        texts.push(sequence.text(&alphabet, 0, 260));
+    }
+    type Rule = fn(&str) -> bool;
+    let rules: [(&str, Rule, Rule); 3] = [
+        ("name", ferrobase_js::mail::name_is_valid, ferrobase_mail::message::name_is_valid),
+        ("filename", ferrobase_js::mail::filename_is_valid, ferrobase_mail::message::filename_is_valid),
+        ("content type", ferrobase_js::mail::content_type_is_valid, ferrobase_mail::message::content_type_is_valid),
+    ];
+    for (what, read, builder) in rules {
+        let differ: Vec<&String> = texts.iter().filter(|text| read(text) != builder(text)).take(8).collect();
+        assert!(differ.is_empty(), "the {what} rules differ at {differ:?}");
+        assert!(texts.iter().any(|text| read(text)) && texts.iter().any(|text| !read(text)), "{what}: both kinds");
+    }
+}
+
 /// A fixed sequence of numbers (xorshift64): the "random" texts of the parity test are the same on each run.
 struct Xorshift(u64);
 
@@ -674,8 +741,8 @@ fn the_app_header_rules_of_the_read_and_the_builder_agree() {
         "X-Ferrobase-Origin",
         "x-ferrobase-anything",
         "Y-Loop",
-        "X-TinyCld-Loop",
-        "x-tinycld-loop",
+        "X-App-Loop",
+        "x-app-loop",
         "X-Ferrobase",
         "X-Ferrobase-",
         "X-é",
@@ -709,4 +776,123 @@ fn the_app_header_rules_of_the_read_and_the_builder_agree() {
     let differ: Vec<&String> = values.iter().filter(|value| header_value_is_valid(value) != app_header_value_is_valid(value)).collect();
     assert!(differ.is_empty(), "the value rules differ at {differ:?}");
     assert!(values.iter().any(|value| header_value_is_valid(value)), "some values are valid");
+}
+
+/// A given mail of the package `package` to `ann@b.example`.
+fn from_package(package: &str) -> AppMailRequest {
+    AppMailRequest { origin: MailOrigin::Package(PackageName::parse(package).unwrap()), ..given("ann@b.example", "Hi") }
+}
+
+/// Final fix M2 (owner ruling): each package has a window of its own, `mail.packageSendsPerMinute`, which is half of
+/// `mail.sendsPerMinute` by default (30 of 60). Package A sends 30 mails; its 31st is `rate_limited` with the package key;
+/// package B still sends.
+#[tokio::test]
+async fn a_package_that_fills_its_window_leaves_the_others_their_mail() {
+    let scene = scene(&MailSettings::default());
+    for n in 0..30 {
+        assert!(send(&scene, from_package("alpha")).await.is_ok(), "send {n} of alpha");
+    }
+    let over = refused_with(send(&scene, from_package("alpha")).await, "rate_limited");
+    assert_eq!(over, "a package sends at most 30 mails a minute (mail.packageSendsPerMinute)");
+    assert!(send(&scene, from_package("beta")).await.is_ok(), "beta has its own window");
+    scene.clock.advance(Duration::from_millis(60_000));
+    assert!(send(&scene, from_package("alpha")).await.is_ok(), "a new window starts");
+}
+
+/// M2: one send takes a slot of its package window and one of the total, all or none. With a total of 3 and package
+/// windows of 2, the refusal of alpha's third send takes no slot of the total (beta sends after it), and beta's second
+/// send is refused by the total.
+#[tokio::test]
+async fn the_package_window_and_the_total_take_all_or_none() {
+    let scene = scene(&MailSettings { sends_per_minute: 3, package_sends_per_minute: Some(2), ..MailSettings::default() });
+    assert!(send(&scene, from_package("alpha")).await.is_ok());
+    assert!(send(&scene, from_package("alpha")).await.is_ok());
+    let over = refused_with(send(&scene, from_package("alpha")).await, "rate_limited");
+    assert_eq!(over, "a package sends at most 2 mails a minute (mail.packageSendsPerMinute)");
+    assert!(send(&scene, from_package("beta")).await.is_ok(), "the refusal of alpha took no slot of the total");
+    let over = refused_with(send(&scene, from_package("beta")).await, "rate_limited");
+    assert_eq!(over, "server code sends at most 3 mails a minute (mail.sendsPerMinute)");
+}
+
+/// M2: a set `mail.packageSendsPerMinute` at or above `mail.sendsPerMinute` gives one warn line at start that names both
+/// keys; the default and a lower value give none.
+#[test]
+fn a_package_rate_at_the_total_is_one_warn_line() {
+    let lines = |settings: &MailSettings| {
+        let log = Capturing::start();
+        ferrobase::mail_service::warn_package_rate(settings);
+        log.all()
+    };
+    for set in [60, 61, 10_000] {
+        let events = lines(&MailSettings { package_sends_per_minute: Some(set), ..MailSettings::default() });
+        assert_eq!(events.len(), 1, "{set}: {events:?}");
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert!(
+            events[0].message.contains("mail.packageSendsPerMinute") && events[0].message.contains("mail.sendsPerMinute"),
+            "{events:?}"
+        );
+    }
+    assert!(lines(&MailSettings::default()).is_empty());
+    assert!(lines(&MailSettings { package_sends_per_minute: Some(59), ..MailSettings::default() }).is_empty());
+    assert!(lines(&MailSettings { sends_per_minute: 1, ..MailSettings::default() }).is_empty(), "a derived 1 of a total of 1");
+}
+
+/// One mail to `ann@b.example` with one attachment of `length` bytes of 0xff (base64 in the message).
+fn with_binary(length: usize) -> AppMailRequest {
+    let attachment = AppMailAttachment {
+        name: "a.bin".to_owned(),
+        content_type: "application/octet-stream".to_owned(),
+        bytes: Bytes::from(vec![0xff; length]),
+    };
+    with_attachments(vec![attachment])
+}
+
+/// Final fix S2: the encoded bytes of the sends in flight are bounded by a budget of the service, (`mail.smtp.pool` + 1)
+/// × `mail.maxMessageBytes` (4 MiB with a pool of 1 and 2 MiB). Two sends of 1.2 MiB of attachments hold most of it, so
+/// a third waits before its build until one ends, and then sends.
+#[tokio::test]
+async fn a_build_waits_for_the_byte_budget() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.unwrap();
+    sink.hold();
+    let scene = scene(&MailSettings { pool: 1, max_message_bytes: 2 * 1024 * 1024, ..smtp_settings(sink.port()) });
+    let service = scene.service.clone();
+    assert_eq!(service.budget_free_kib(), 4096);
+    let first = ferrobase_log::spawn(AppMail::send(&*service, with_binary(1_200_000)));
+    guarded("the first send at the gate", sink.held_reach(1)).await;
+    let second = ferrobase_log::spawn(AppMail::send(&*service, with_binary(1_200_000)));
+    let third = ferrobase_log::spawn(AppMail::send(&*service, with_binary(1_200_000)));
+    let mut waiting = service.budget_waiting();
+    guarded("a send waits for the budget", waiting.wait_for(|count| *count == 1)).await.unwrap();
+    assert!(service.budget_free_kib() < 2048, "two sends hold the budget: {} KiB free", service.budget_free_kib());
+    assert_eq!((sink.max_sessions(), sink.messages().len()), (1, 0), "only the first send is at the server");
+    sink.open();
+    for send in [first, second, third] {
+        assert!(guarded("a send", send).await.unwrap().is_ok());
+    }
+    assert_eq!(sink.messages().len(), 3);
+    assert_eq!(*service.budget_waiting().borrow(), 0);
+    assert_eq!(service.budget_free_kib(), 4096, "each send gave its part back");
+}
+
+/// S2: the budget comes back on each error path (a mail over `mail.maxMessageBytes` after the build, a refusal of the
+/// server, a mail on the capture transport), and a large send that fits goes after them.
+#[tokio::test]
+async fn the_byte_budget_comes_back_after_an_error() {
+    let refusals = vec![RcptRefusal { address: "r550@b.example".to_owned(), code: 550, text: "unknown".to_owned() }];
+    let sink = SmtpSink::start(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }).await.unwrap();
+    let scene = scene(&MailSettings { pool: 1, max_message_bytes: 1_048_576, ..smtp_settings(sink.port()) });
+    let full = scene.service.budget_free_kib();
+    assert_eq!(full, 2048);
+    refused_with(send(&scene, with_binary(900_000)).await, "limit_exceeded");
+    assert_eq!(scene.service.budget_free_kib(), full, "after a mail over mail.maxMessageBytes");
+    let refused = AppMailRequest { to: vec![recipient("r550@b.example")], ..with_binary(700_000) };
+    refused_with(send(&scene, refused).await, "mail_refused");
+    assert_eq!(scene.service.budget_free_kib(), full, "after a refusal of the server");
+    assert!(send(&scene, with_binary(700_000)).await.is_ok(), "a send that fits");
+    assert_eq!(scene.service.budget_free_kib(), full);
+
+    let capture = self::scene(&MailSettings { pool: 1, max_message_bytes: 1_048_576, ..MailSettings::default() });
+    refused_with(send(&capture, with_binary(900_000)).await, "limit_exceeded");
+    assert!(send(&capture, with_binary(700_000)).await.is_ok());
+    assert_eq!(capture.service.budget_free_kib(), full, "the capture transport gives its part back too");
 }

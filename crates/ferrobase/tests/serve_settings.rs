@@ -332,6 +332,28 @@ fn s9b_the_limit_keys_of_mail() {
     assert_eq!(limits(&bounds), (500, 0, 26_214_400, 1_048_576));
 }
 
+/// Final fix M2 (owner ruling): `mail.packageSendsPerMinute` is half of `mail.sendsPerMinute` (rounded down, at least 1)
+/// when no layer gives it, and the value of the layer when one does.
+#[test]
+fn s9c_the_package_rate_of_mail() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        layers.check(&registry).unwrap();
+        ferrobase::mail_settings::MailSettings::resolve(&layers, &registry).unwrap()
+    };
+    let rates =
+        |mail: &ferrobase::mail_settings::MailSettings| (mail.sends_per_minute, mail.package_sends_per_minute, mail.package_limit());
+    assert_eq!(rates(&resolve("")), (60, None, 30));
+    assert_eq!(rates(&resolve("[mail]\nsendsPerMinute = 7\n")), (7, None, 3));
+    assert_eq!(rates(&resolve("[mail]\nsendsPerMinute = 1\n")), (1, None, 1));
+    assert_eq!(rates(&resolve("[mail]\npackageSendsPerMinute = 10\n")), (60, Some(10), 10));
+    assert_eq!(rates(&resolve("[mail]\npackageSendsPerMinute = 10000\n")), (60, Some(10_000), 10_000));
+    assert_eq!(rates(&resolve("[mail]\npackageSendsPerMinute = 1\n")), (60, Some(1), 1));
+}
+
 /// Each file stops `resolve` with a message that holds the key and the file and not the marker.
 #[test]
 fn s10_mail_refusals() {
@@ -352,6 +374,8 @@ fn s10_mail_refusals() {
         ("[mail.smtp]\npool = 65\n", "mail.smtp.pool"),
         ("[mail.smtp]\ntimeoutSeconds = 301\n", "mail.smtp.timeoutSeconds"),
         ("[mail]\nsendsPerMinute = 10001\n", "mail.sendsPerMinute"),
+        ("[mail]\npackageSendsPerMinute = 10001\n", "mail.packageSendsPerMinute"),
+        ("[mail]\npackageSendsPerMinute = 0\n", "mail.packageSendsPerMinute"),
         ("[mail]\nmaxRecipients = 501\n", "mail.maxRecipients"),
         ("[mail]\nmaxRecipients = 0\n", "mail.maxRecipients"),
         ("[mail]\nmaxAttachments = 51\n", "mail.maxAttachments"),

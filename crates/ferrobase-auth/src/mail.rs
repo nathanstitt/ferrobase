@@ -434,7 +434,7 @@ impl CaptureMailer {
     /// `O_NOFOLLOW` and scans it in blocks from its end backward, until it has `limit` complete lines or has scanned the last
     /// `max_bytes` bytes; then it reads that window into one buffer. It never reads the whole file. A line cut at `max_bytes`
     /// is left out. It holds the file lock of `send` for the scan and the read (not for the parse), so it never reads half
-    /// of a line that a writer of this process is adding. That lock does not exclude another process (an `ferrobase auth`
+    /// of a line that a writer of this process is adding. That lock does not exclude another process (a `ferrobase auth`
     /// command on the same data directory): a half line from one fails closed as a line that is not JSON. It opens the path
     /// again for each call, so a file that replaced the capture file is read as it is found. It blocks: call it on a
     /// blocking thread.

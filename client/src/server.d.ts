@@ -1153,14 +1153,17 @@ declare module 'ferrobase:server' {
 
     /**
      * An address of `mail.send`: a bare address (`ann@example.test`), or an address with a display name. An address is
-     * ASCII. A name is 1 to 128 bytes of UTF-8 with no `"`, `<`, `>`, line break or hidden character; a non-ASCII name is
-     * sent as an encoded word.
+     * ASCII. A name is 1 to 128 bytes of UTF-8 with no `"`, `<`, `>`, line break or hidden character, and no space at its
+     * start, at its end or next to a space; a non-ASCII name, or a name that holds `=?`, is sent as an encoded word. A
+     * hidden character is a control or format character (Unicode Cf), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800,
+     * U+3164, a variation selector or a tag character.
      */
     export type MailAddress = string | { readonly address: string; readonly name?: string }
 
     /**
      * An attachment of `mail.send`. `name` is the filename: 1 to 255 bytes with no `"`, `<`, `>`, `/`, `\`, line break or
-     * hidden character. `type` is a content type `token/token` of at most 127 bytes, with no parameters. `bytes` is the
+     * hidden character, and no space at its start, at its end or next to a space; a filename that holds `=?` is sent in
+     * the RFC 2231 form. `type` is a content type `token/token` of at most 127 bytes, with no parameters. `bytes` is the
      * content: the server reads only the bytes of the view, and the JS makes no copy of them.
      */
     export interface MailAttachment {
@@ -1178,7 +1181,7 @@ declare module 'ferrobase:server' {
     /**
      * One header of the app. `name` is `X-` and then letters, digits or `-`, at most 64 bytes; it is not `X-Ferrobase-…`
      * and not a header that the server writes. `value` is 1 to 256 bytes of UTF-8 with no line break or hidden character;
-     * a non-ASCII value is sent as encoded words.
+     * a non-ASCII value, or a value that holds `=?`, is sent as encoded words.
      */
     export interface MailHeader {
         readonly name: string
@@ -1270,13 +1273,15 @@ declare module 'ferrobase:server' {
         /**
          * Sends one mail from `mail.from` of the server to the recipients of `to`, `cc` and `bcc`. Each mail has the header
          * `X-Ferrobase-Origin: package/<name>` (the package of the caller) and `Auto-Submitted`. One call counts one mail in
-         * `mail.sendsPerMinute`, whatever its number of recipients. A wrong type is a `TypeError` with no code. The codes
+         * `mail.sendsPerMinute` and one in `mail.packageSendsPerMinute` of its package (by default half of
+         * `mail.sendsPerMinute`, at least 1), all or none, whatever its number of recipients. When the mails in flight fill
+         * the memory budget of the server ((`mail.smtp.pool` + 1) × `mail.maxMessageBytes`), a call waits. A wrong type is a `TypeError` with no code. The codes
          * (`MailErrorCode`):
-         * - `invalid_request`: a value that the checks refuse: an unknown option, no `to`, one address two times in `to`,
+         * - `invalid_request`: a value that the checks refuse: an unknown option, an empty `to` list, one address two times in `to`,
          *   `cc` and `bcc` (case is ignored), a bad name, filename, type, subject or header, a text that is too large.
          * - `invalid_email`: an address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address.
          * - `not_found`: no template of that name.
-         * - `rate_limited`: over `mail.sendsPerMinute`.
+         * - `rate_limited`: over `mail.sendsPerMinute` or `mail.packageSendsPerMinute`; the message names the key.
          * - `too_many_recipients`: more recipients than `mail.maxRecipients` (or 500).
          * - `attachment_too_large`: more attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do
          *   not fit the memory of the call (raise `routeMemoryMb` of a route or rpc function).
@@ -1284,8 +1289,8 @@ declare module 'ferrobase:server' {
          *   many mails and fetches of the call in flight.
          * - `mail_refused`: the SMTP server refused the mail: a 5xx reply to MAIL, to DATA or to the end of the data, or
          *   each recipient refused with at least one 5xx. Do not try again.
-         * - `mail_deferred`: the mail certainly did not go: a fault before or during the connect, TLS or AUTH (also a
-         *   refused password), a 4xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with a
+         * - `mail_deferred`: the mail certainly did not go: a fault before or during the connect, TLS or AUTH (also a 5xx
+         *   reply there and a refused password), a 4xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with a
          *   4xx. A retry is safe.
          * - `mail_failed`: the outcome is unknown: the connection closed, failed or timed out after the whole mail was sent.
          *   A retry can send the mail two times.

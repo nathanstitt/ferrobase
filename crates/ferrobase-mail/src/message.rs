@@ -3,9 +3,10 @@
 use std::str::FromStr;
 
 use bytes::Bytes;
+use email_encoding::headers::writer::EmailWriter;
 use lettre::Address;
 use lettre::address::Envelope;
-use lettre::message::header::{ContentType, HeaderName, HeaderValue};
+use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MessageBuilder, MultiPart, SinglePart};
 
 /// The longest address (RFC 5321).
@@ -175,34 +176,74 @@ pub fn parse_mailbox(text: &str) -> Result<Mailbox, MessageError> {
     Ok(Mailbox::new(Some(name.to_owned()), address))
 }
 
-/// A character that a header text must not hold: a control character, a line or paragraph separator, a zero-width
-/// character, a bidi control or mark, or an invisible format character (these hide or reorder text). The subject check
-/// of the templates shares it; the Rust read of `ferrobase-js` keeps a copy that a test compares with it.
+/// The ranges of the characters that a header text must not hold, besides the control characters (final fix M1): each
+/// format character (General Category Cf of Unicode 16), the line and paragraph separators U+2028 and U+2029, and the
+/// blank or invisible characters U+034F, U+115F, U+1160, U+2800, U+3164, the variation selectors U+FE00-U+FE0F and
+/// U+E0100-U+E01EF, and the whole tag block U+E0000-U+E007F. The ranges are sorted and do not touch. The Rust read of
+/// `ferrobase-js` and `web/mail.js` keep copies that tests compare with it.
+pub const HIDDEN_RANGES: [(char, char); 26] = [
+    ('\u{00ad}', '\u{00ad}'),
+    ('\u{034f}', '\u{034f}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061c}', '\u{061c}'),
+    ('\u{06dd}', '\u{06dd}'),
+    ('\u{070f}', '\u{070f}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08e2}', '\u{08e2}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{180e}', '\u{180e}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{2028}', '\u{202e}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206f}'),
+    ('\u{2800}', '\u{2800}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e007f}'),
+    ('\u{e0100}', '\u{e01ef}'),
+];
+
+/// A character that a header text must not hold: a control character, or a character of `HIDDEN_RANGES` (these hide,
+/// reorder or fake text). The subject check of the templates shares it.
 pub fn hidden_in_header(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{feff}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{061c}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{206a}'..='\u{206f}'
-        )
+    c.is_control() || HIDDEN_RANGES.iter().any(|&(first, last)| (first..=last).contains(&c))
 }
 
-/// True when `name` (a display name or a `fromName`) is 1 to 128 bytes with no hidden character and no `"`, `<` or `>`.
+/// True when `text` has no whitespace at its start or its end and no two whitespace characters in a row (final fix M4):
+/// such a name can look like another name in a mail client.
+fn spaced_once(text: &str) -> bool {
+    let mut previous_space = true;
+    for c in text.chars() {
+        let space = c.is_whitespace();
+        if space && previous_space {
+            return false;
+        }
+        previous_space = space;
+    }
+    !previous_space
+}
+
+/// True when `name` (a display name or a `fromName`) is 1 to 128 bytes with no hidden character, no `"`, `<` or `>`, no
+/// whitespace at its start or end and no two whitespace characters in a row.
 pub fn name_is_valid(name: &str) -> bool {
-    (1..=MAX_NAME_BYTES).contains(&name.len()) && !name.chars().any(|c| hidden_in_header(c) || matches!(c, '"' | '<' | '>'))
+    (1..=MAX_NAME_BYTES).contains(&name.len())
+        && !name.chars().any(|c| hidden_in_header(c) || matches!(c, '"' | '<' | '>'))
+        && spaced_once(name)
 }
 
-/// True when `name` is an attachment filename: 1 to 255 bytes, no hidden character, no `"`, `<`, `>`, `/` or `\`.
+/// True when `name` is an attachment filename: 1 to 255 bytes, no hidden character, no `"`, `<`, `>`, `/` or `\`, no
+/// whitespace at its start or end and no two whitespace characters in a row.
 pub fn filename_is_valid(name: &str) -> bool {
     (1..=MAX_FILENAME_BYTES).contains(&name.len())
         && !name.chars().any(|c| hidden_in_header(c) || matches!(c, '"' | '<' | '>' | '/' | '\\'))
+        && spaced_once(name)
 }
 
 /// True when `text` is `token/token` (RFC 2045 token characters, ASCII), with no parameters, of at most 127 bytes.
@@ -453,6 +494,90 @@ fn check(mail: &OutgoingMail) -> Result<Option<String>, MessageError> {
     Ok(origin)
 }
 
+/// The start of an RFC 2047 encoded word. `lettre` writes a word of printable ASCII as it is, so a literal encoded word
+/// in a header text would be decoded by a mail client into other text (final fix S1).
+const ENCODED_WORD_START: &str = "=?";
+
+/// The header `name: text`: as `lettre` writes it, or, when `text` holds `=?`, the whole text as RFC 2047 encoded words.
+/// The text passed the checks of `check` (no line break, no control character), and the encoder writes only printable
+/// ASCII with folds, so the pre-encoded value holds no injection.
+fn text_header(name: HeaderName, text: String) -> Result<HeaderValue, MessageError> {
+    if !text.contains(ENCODED_WORD_START) {
+        return Ok(HeaderValue::new(name, text));
+    }
+    let mut encoded = String::new();
+    {
+        let mut writer = EmailWriter::new(&mut encoded, name.len() + ": ".len(), 0, false);
+        email_encoding::headers::rfc2047::encode(&text, &mut writer).map_err(|_| MessageError::Header)?;
+    }
+    Ok(HeaderValue::dangerous_new_pre_encoded(name, text, encoded))
+}
+
+/// The bytes of an RFC 2231 value that need no percent form (`attribute-char`).
+fn attribute_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte)
+}
+
+/// The most characters of the value of one `filename*N*` line.
+const FILENAME_SEGMENT: usize = 60;
+
+/// The header `Content-Disposition: attachment` of a filename that holds `=?`, with the filename always in the RFC 2231
+/// form (`filename*0*=utf-8''…`, then `filename*1*=…`): `lettre` writes a printable ASCII filename in quotes, where a
+/// mail client can decode a literal encoded word (final fix S1).
+#[derive(Debug, Clone, PartialEq)]
+struct EncodedDisposition(HeaderValue);
+
+impl EncodedDisposition {
+    fn attachment(filename: &str) -> EncodedDisposition {
+        let mut segments = vec![String::new()];
+        for byte in filename.bytes() {
+            let piece = if attribute_char(byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") };
+            if segments.last().is_some_and(|segment| segment.len() + piece.len() > FILENAME_SEGMENT) {
+                segments.push(String::new());
+            }
+            if let Some(segment) = segments.last_mut() {
+                segment.push_str(&piece);
+            }
+        }
+        let lines: Vec<String> = segments
+            .iter()
+            .enumerate()
+            .map(
+                |(index, segment)| {
+                    if index == 0 { format!("filename*0*=utf-8''{segment}") } else { format!("filename*{index}*={segment}") }
+                },
+            )
+            .collect();
+        // Only printable ASCII and folds: the percent form leaves no other byte.
+        let encoded = format!("attachment;\r\n {}", lines.join(";\r\n "));
+        let raw = format!("attachment; filename=\"{filename}\"");
+        EncodedDisposition(HeaderValue::dangerous_new_pre_encoded(Self::name(), raw, encoded))
+    }
+}
+
+impl Header for EncodedDisposition {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("Content-Disposition")
+    }
+
+    fn parse(_: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Err("the builder writes this header and never reads it".into())
+    }
+
+    fn display(&self) -> HeaderValue {
+        self.0.clone()
+    }
+}
+
+/// The part of `attachment`: as `lettre` writes it, or with `EncodedDisposition` when its filename holds `=?`.
+fn attachment_part(attachment: &Attachment, content_type: ContentType) -> SinglePart {
+    let bytes = attachment.bytes.to_vec();
+    if attachment.filename.contains(ENCODED_WORD_START) {
+        return SinglePart::builder().header(EncodedDisposition::attachment(&attachment.filename)).content_type(content_type).body(bytes);
+    }
+    LettreAttachment::new(attachment.filename.clone()).body(bytes, content_type)
+}
+
 /// The body: the text (and the HTML) as before, in a `multipart/mixed` with the attachments when there are any.
 fn with_body(builder: MessageBuilder, mail: &OutgoingMail) -> Result<lettre::Message, MessageError> {
     let built = match (&mail.html, mail.attachments.is_empty()) {
@@ -467,8 +592,7 @@ fn with_body(builder: MessageBuilder, mail: &OutgoingMail) -> Result<lettre::Mes
                 // A type that passed `content_type_is_valid` and that `lettre` still refuses is an attachment fault; the
                 // text of its error is not kept.
                 let content_type = ContentType::parse(&attachment.content_type).map_err(|_| MessageError::Attachment)?;
-                let part = LettreAttachment::new(attachment.filename.clone()).body(attachment.bytes.to_vec(), content_type);
-                mixed = mixed.singlepart(part);
+                mixed = mixed.singlepart(attachment_part(attachment, content_type));
             }
             builder.multipart(mixed)
         }
@@ -490,7 +614,7 @@ pub fn build(sender: &Sender, mail: &OutgoingMail, id: [u8; 16]) -> Result<lettr
     let from_name = mail.from_name.clone().or_else(|| sender.from.name.clone());
     let mut builder = lettre::Message::builder()
         .from(Mailbox::new(from_name, sender.from.email.clone()))
-        .subject(mail.subject.clone())
+        .raw_header(text_header(HeaderName::new_from_ascii_str("Subject"), mail.subject.clone())?)
         .message_id(Some(format!("<{}@{}>", hex(&id), sender.id_domain)))
         .date_now();
     for recipient in &mail.to {
@@ -513,7 +637,7 @@ pub fn build(sender: &Sender, mail: &OutgoingMail, id: [u8; 16]) -> Result<lettr
     if let Some(header) = &mail.header {
         // `new_from_ascii` checks the name again; its error is a header fault, never a panic.
         let name = HeaderName::new_from_ascii(header.name.clone()).map_err(|_| MessageError::Header)?;
-        builder = builder.raw_header(HeaderValue::new(name, header.value.clone()));
+        builder = builder.raw_header(text_header(name, header.value.clone())?);
     }
     with_body(builder, mail)
 }

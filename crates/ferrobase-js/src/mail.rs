@@ -272,26 +272,58 @@ pub trait AppMail: Send + Sync {
     fn limits(&self) -> AppMailLimits;
 }
 
-/// True when no header text may hold `c`: a control character (`char::is_control`, CR and LF too), U+2028, U+2029, a
-/// zero-width or bidi mark (U+200B-U+200F, U+FEFF, U+202A-U+202E, U+2066-U+2069, U+061C), the word joiner and the
-/// invisible operators (U+2060-U+2064) and the deprecated format characters (U+206A-U+206F). It is a copy of
-/// `ferrobase_mail::message::hidden_in_header` (this crate has no lettre); a test of the binary compares the two on
-/// every `char`, and `web/mail.js` has the same set.
+/// The ranges of the characters that no header text may hold, besides the control characters (final fix M1): each
+/// format character (General Category Cf), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, the variation
+/// selectors and the tag block. A copy of `ferrobase_mail::message::HIDDEN_RANGES` (this crate has no lettre); a test of
+/// the binary compares the two sets on every `char`, and `web/mail.js` has the same ranges.
+pub const HIDDEN_RANGES: [(char, char); 26] = [
+    ('\u{00ad}', '\u{00ad}'),
+    ('\u{034f}', '\u{034f}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061c}', '\u{061c}'),
+    ('\u{06dd}', '\u{06dd}'),
+    ('\u{070f}', '\u{070f}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08e2}', '\u{08e2}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{180e}', '\u{180e}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{2028}', '\u{202e}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206f}'),
+    ('\u{2800}', '\u{2800}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e007f}'),
+    ('\u{e0100}', '\u{e01ef}'),
+];
+
+/// True when no header text may hold `c`: a control character (`char::is_control`, CR and LF too) or a character of
+/// `HIDDEN_RANGES`. A copy of `ferrobase_mail::message::hidden_in_header`.
 #[must_use]
 pub fn hidden_in_header(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{feff}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{061c}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{206a}'..='\u{206f}'
-        )
+    c.is_control() || HIDDEN_RANGES.iter().any(|&(first, last)| (first..=last).contains(&c))
+}
+
+/// True when `text` has no whitespace at its start or its end and no two whitespace characters in a row (final fix M4).
+/// A copy of the rule of `ferrobase_mail::message::name_is_valid`.
+fn spaced_once(text: &str) -> bool {
+    let mut previous_space = true;
+    for c in text.chars() {
+        let space = c.is_whitespace();
+        if space && previous_space {
+            return false;
+        }
+        previous_space = space;
+    }
+    !previous_space
 }
 
 /// The headers that the builder writes (ruling C18): a copy of `ferrobase_mail::message::BUILT_HEADERS`, which a test
@@ -403,18 +435,31 @@ fn header_of(json: &Value) -> Result<Option<MailHeader>, String> {
     Ok(Some(MailHeader { name: name.clone(), value: value.clone() }))
 }
 
-/// True when `name` is a display name: 1 to 128 bytes, no `"`, `<` or `>` (the hidden characters are checked first).
-fn name_is_valid(name: &str) -> bool {
-    (1..=MAX_NAME_BYTES).contains(&name.len()) && !name.contains(['"', '<', '>'])
+/// True when `name` is a display name: 1 to 128 bytes, no hidden character, no `"`, `<` or `>`, no whitespace at its
+/// start or end and no two whitespace characters in a row. A copy of `ferrobase_mail::message::name_is_valid`, which a
+/// test of the binary compares with it.
+#[must_use]
+pub fn name_is_valid(name: &str) -> bool {
+    (1..=MAX_NAME_BYTES).contains(&name.len())
+        && !name.chars().any(hidden_in_header)
+        && !name.contains(['"', '<', '>'])
+        && spaced_once(name)
 }
 
-/// True when `name` is a filename: the rule of a name with 1 to 255 bytes, and no `/` or `\`.
-fn filename_is_valid(name: &str) -> bool {
-    (1..=MAX_FILENAME_BYTES).contains(&name.len()) && !name.contains(['"', '<', '>', '/', '\\'])
+/// True when `name` is a filename: the rule of a name with 1 to 255 bytes, and no `/` or `\`. A copy of
+/// `ferrobase_mail::message::filename_is_valid`, which a test of the binary compares with it.
+#[must_use]
+pub fn filename_is_valid(name: &str) -> bool {
+    (1..=MAX_FILENAME_BYTES).contains(&name.len())
+        && !name.chars().any(hidden_in_header)
+        && !name.contains(['"', '<', '>', '/', '\\'])
+        && spaced_once(name)
 }
 
-/// True when `text` is `token/token` (RFC 2045 token characters, ASCII), with no parameters, of at most 127 bytes.
-fn content_type_is_valid(text: &str) -> bool {
+/// True when `text` is `token/token` (RFC 2045 token characters, ASCII), with no parameters, of at most 127 bytes. A
+/// copy of `ferrobase_mail::message::content_type_is_valid`, which a test of the binary compares with it.
+#[must_use]
+pub fn content_type_is_valid(text: &str) -> bool {
     let token = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
     text.len() <= MAX_CONTENT_TYPE_BYTES && text.split_once('/').is_some_and(|(kind, sub)| token(kind) && token(sub))
 }
@@ -655,7 +700,7 @@ fn read(text: &str, bytes: Option<Bytes>, package: &PackageName) -> Result<AppMa
         }
     }
 
-    let name_rule = "a name of 1 to 128 bytes with no \", < or >";
+    let name_rule = "a name of 1 to 128 bytes with no \", < or >, and no space at its start, at its end or next to a space";
     let named = each_recipient(lists).map(|(field, index, recipient)| (label(field, Some(index)), recipient));
     for (field, recipient) in named.chain(reply_to.iter().map(|recipient| ("replyTo".to_string(), recipient))) {
         if let Some(name) = &recipient.name {
@@ -667,7 +712,7 @@ fn read(text: &str, bytes: Option<Bytes>, package: &PackageName) -> Result<AppMa
     }
     for (index, attachment) in list.iter().enumerate() {
         let field = label("attachments", Some(index));
-        let rule = "a filename of 1 to 255 bytes with no \", <, >, / or \\";
+        let rule = "a filename of 1 to 255 bytes with no \", <, >, / or \\, and no space at its start, at its end or next to a space";
         header_text(&format!("{field}.name"), &attachment.name, filename_is_valid, rule)?;
         let rule = "a content type token/token of at most 127 bytes, with no parameters";
         header_text(&format!("{field}.type"), &attachment.content_type, content_type_is_valid, rule)?;
@@ -929,7 +974,7 @@ mod tests {
                 { "name": "empty.bin", "type": "application/x-empty", "length": 0 },
             ],
             "autoSubmitted": "no",
-            "header": { "name": "X-TinyCld-Loop", "value": "h.example" },
+            "header": { "name": "X-App-Loop", "value": "h.example" },
         });
         let read = read_with(&request, Some(b"abc")).unwrap();
         let named = |address: &str, name: Option<&str>| MailRecipient { address: address.into(), name: name.map(str::to_string) };
@@ -941,7 +986,7 @@ mod tests {
         assert_eq!(read.from_name.as_deref(), Some("Shop"));
         assert_eq!(read.content, AppMailContent::Given { subject: "s".into(), text: "t".into(), html: None });
         assert_eq!(read.auto_submitted, MailAutoSubmitted::No);
-        assert_eq!(read.header, Some(MailHeader { name: "X-TinyCld-Loop".into(), value: "h.example".into() }));
+        assert_eq!(read.header, Some(MailHeader { name: "X-App-Loop".into(), value: "h.example".into() }));
         assert_eq!(read.attachments.len(), 2);
         assert_eq!((read.attachments[0].name.as_str(), read.attachments[0].content_type.as_str()), ("a.txt", "text/plain"));
         assert_eq!(read.attachments[0].bytes, Bytes::from_static(b"abc"));
@@ -1102,8 +1147,8 @@ mod tests {
     #[test]
     fn the_app_header_is_read_and_checked() {
         let header = |name: &str, value: &str| with("header", json!({ "name": name, "value": value }));
-        let good = read(&header("X-TinyCld-Loop", "h.example")).unwrap();
-        assert_eq!(good.header, Some(MailHeader { name: "X-TinyCld-Loop".into(), value: "h.example".into() }));
+        let good = read(&header("X-App-Loop", "h.example")).unwrap();
+        assert_eq!(good.header, Some(MailHeader { name: "X-App-Loop".into(), value: "h.example".into() }));
         let long_name = format!("X-{}", "a".repeat(63));
         let bad_names = [
             "Loop",
@@ -1124,7 +1169,7 @@ mod tests {
         }
         let long_value = "v".repeat(257);
         for value in ["", "a\rb", "a\nb", "a\u{2028}b", "a\u{200b}b", "a\u{202e}b", long_value.as_str(), "zz-marker-zz\r"] {
-            let message = refusal(&header("X-TinyCld-Loop", value));
+            let message = refusal(&header("X-App-Loop", value));
             assert!(message.starts_with("header.value"), "{value:?}: {message}");
             assert!(!message.contains("zz-marker-zz"), "{message}");
         }
@@ -1136,7 +1181,7 @@ mod tests {
         refusal(&with("header", json!(5)));
         // The twins: a name of 64 bytes, a lower-case prefix, a value of 256 bytes and no header at all.
         assert!(read(&header(&format!("X-{}", "a".repeat(62)), "v")).is_ok());
-        assert!(read(&header("x-tinycld-loop", &"v".repeat(256))).is_ok());
+        assert!(read(&header("x-app-loop", &"v".repeat(256))).is_ok());
         assert_eq!(read(&with("header", Value::Null)).unwrap().header, None);
         assert_eq!(BUILT_HEADERS.len(), 14);
         assert!(BUILT_HEADERS.iter().all(|name| !header_name_is_valid(name)));

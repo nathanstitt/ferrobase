@@ -4,7 +4,7 @@
 //!
 //! The mail queue of auth does not retry a mail. That is on purpose for a send that gave `Unconfirmed`: the server may
 //! have taken the mail late, and a second send would deliver it twice.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -14,19 +14,19 @@ use ferrobase_auth::{
     Auth,
     mail::{CaptureMailer, CapturedAddress, CapturedAttachment, CapturedRecipients, Mail, MailError, MailKind, Mailer},
 };
-use ferrobase_data::Clock;
+use ferrobase_data::{Clock, PackageName};
 use ferrobase_js::mail::{
     AppMail, AppMailAttachment, AppMailContent, AppMailFuture, AppMailLimits, AppMailRefusal, AppMailRequest, AppMailSent,
     MailAutoSubmitted, MailHeader, MailOrigin as AppMailOrigin, MailRecipient,
 };
-use ferrobase_mail::Message;
 use ferrobase_mail::message::{
     AUTO_SUBMITTED_HEADER, AppHeader, Attachment, AutoSubmitted, MailOrigin, MessageError, ORIGIN_HEADER, OutgoingMail, Recipient, Sender,
     build, parse_address, random_id, subject_is_valid,
 };
-use ferrobase_mail::smtp::{Credentials, Lane, SendError, SmtpSender};
+use ferrobase_mail::smtp::{Credentials, Formatted, Lane, SendError, SmtpSender};
 use ferrobase_mail::templates::{Rendered, TemplateError, Templates};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 use zeroize::Zeroizing;
 
 use crate::mail_settings::{MailSettings, MailTransport};
@@ -103,14 +103,106 @@ struct SmtpParts {
     from: Sender,
 }
 
+/// The windows of the rate of server code: one of `mail.sendsPerMinute` for the whole server, and one of
+/// `mail.packageSendsPerMinute` for each package that sent (final fix M2). The map holds one entry for each package
+/// name that sent a mail; the names come from the natives of a call (ruling C14), so they are the installed packages.
+#[derive(Default)]
+struct RateWindows {
+    total: RateWindow,
+    packages: HashMap<PackageName, RateWindow>,
+}
+
+/// The window that refused a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullWindow {
+    /// The window of the package.
+    Package,
+    /// The window of the whole server.
+    Total,
+}
+
+impl RateWindows {
+    /// Takes one slot of the window of `package` and one of the total at `now`, all or none: a refusal of either
+    /// window takes no slot of the other.
+    fn take(&mut self, now: i64, package: &PackageName, total_limit: u32, package_limit: u32) -> Result<(), FullWindow> {
+        let window = self.packages.entry(package.clone()).or_default();
+        if !window.fits(now, 1, package_limit) {
+            return Err(FullWindow::Package);
+        }
+        if !self.total.fits(now, 1, total_limit) {
+            return Err(FullWindow::Total);
+        }
+        // Both fit, under the one lock, at the same `now`: the two takes cannot fail.
+        window.take(now, 1, package_limit);
+        self.total.take(now, 1, total_limit);
+        Ok(())
+    }
+}
+
+/// The byte budget of the mails of server code in flight (final fix S2): (`mail.smtp.pool` + 1) ×
+/// `mail.maxMessageBytes`, in permits of 1 KiB. A send takes the estimated encoded size of its message before the build
+/// and holds it until the send ends, on both transports, so the copies of a message that the service makes (the copy of
+/// each attachment, the base64 body, the formatted text) stay bounded however many sends wait for a connection.
+struct ByteBudget {
+    permits: Arc<Semaphore>,
+    capacity_kib: u32,
+    /// The count of the sends that wait for the budget now.
+    waiting: watch::Sender<usize>,
+}
+
+/// The count of the sends that wait for the budget; the drop of the guard takes the send out of it.
+struct BudgetWait<'a>(&'a watch::Sender<usize>);
+
+impl<'a> BudgetWait<'a> {
+    fn enter(count: &'a watch::Sender<usize>) -> BudgetWait<'a> {
+        count.send_modify(|waiting| *waiting += 1);
+        BudgetWait(count)
+    }
+}
+
+impl Drop for BudgetWait<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|waiting| *waiting = waiting.saturating_sub(1));
+    }
+}
+
+impl ByteBudget {
+    fn new(settings: &MailSettings) -> ByteBudget {
+        let pool = u64::try_from(settings.pool).unwrap_or(u64::MAX).saturating_add(1);
+        let kib = pool.saturating_mul(settings.max_message_bytes).div_ceil(1024);
+        // At most 65 × 35 MiB, so about 2.3 million permits: far below `u32::MAX` and `Semaphore::MAX_PERMITS`.
+        let capacity_kib = u32::try_from(kib).unwrap_or(u32::MAX).max(1);
+        ByteBudget {
+            permits: Arc::new(Semaphore::new(usize::try_from(capacity_kib).unwrap_or(usize::MAX))),
+            capacity_kib,
+            waiting: watch::channel(0).0,
+        }
+    }
+
+    /// The permits of `bytes` (at least 1 KiB, at most the whole budget, so one send always fits), when they are free.
+    async fn take(&self, bytes: u64) -> Result<OwnedSemaphorePermit, AppMailRefusal> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX).clamp(1, self.capacity_kib);
+        let stopped = || deferred_mail("budget", "the mail service is stopped");
+        match self.permits.clone().try_acquire_many_owned(kib) {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => return Err(stopped()),
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let _waiting = BudgetWait::enter(&self.waiting);
+        self.permits.clone().acquire_many_owned(kib).await.map_err(|_| stopped())
+    }
+}
+
 /// The mail of one backend (ruling 10).
 pub struct MailService {
     transport: Transport,
     templates: Arc<Templates>,
     settings: MailSettings,
     clock: Arc<dyn Clock>,
-    /// The mails of server code in the window of `mail.sendsPerMinute` (one slot a call, ruling R5).
-    rate: Mutex<RateWindow>,
+    /// The windows of `mail.sendsPerMinute` and `mail.packageSendsPerMinute` (one slot a call, ruling R5), under one lock.
+    rate: Mutex<RateWindows>,
+    /// The bytes of the mails of server code in flight (final fix S2).
+    budget: Arc<ByteBudget>,
 }
 
 impl std::fmt::Debug for MailService {
@@ -154,7 +246,14 @@ impl MailService {
                 Transport::Smtp(Arc::new(SmtpParts { sender, from }))
             }
         };
-        Ok(Arc::new(MailService { transport, templates, settings: settings.clone(), clock, rate: Mutex::new(RateWindow::default()) }))
+        Ok(Arc::new(MailService {
+            transport,
+            templates,
+            settings: settings.clone(),
+            clock,
+            rate: Mutex::new(RateWindows::default()),
+            budget: Arc::new(ByteBudget::new(settings)),
+        }))
     }
 
     /// The `Mailer` of auth.
@@ -191,6 +290,18 @@ impl MailService {
             Transport::Capture(capture) => capture.mailer.tail(limit, CAPTURED_MAX_BYTES, CAPTURED_MAX_LINE),
             Transport::Smtp(_) => Ok(Vec::new()),
         }
+    }
+
+    /// The free part of the byte budget of the mails in flight, in KiB, for a test.
+    #[cfg(feature = "test-support")]
+    pub fn budget_free_kib(&self) -> usize {
+        self.budget.permits.available_permits()
+    }
+
+    /// The count of the sends that wait for the byte budget now; a test waits on it with `wait_for`.
+    #[cfg(feature = "test-support")]
+    pub fn budget_waiting(&self) -> watch::Receiver<usize> {
+        self.budget.waiting.subscribe()
     }
 
     /// Stops the SMTP sender for a test: each later send ends `SendError::Closed` before it connects. No effect on the
@@ -397,23 +508,77 @@ fn captured(mail: OutgoingMail, origin: String) -> Mail {
     line
 }
 
+/// The bytes of `length` bytes in base64, with a line break after each 76 characters.
+fn base64_lines(length: u64) -> u64 {
+    let text = length.div_ceil(3).saturating_mul(4);
+    text.saturating_add(text.div_ceil(76).saturating_mul(2))
+}
+
+/// The bytes of a message that the budget holds for a part: its headers and its boundary.
+const PART_OVERHEAD: u64 = 512;
+
+/// The bytes of a message that the budget holds for the headers that hold no text of the app.
+const MESSAGE_OVERHEAD: u64 = 4096;
+
+/// An upper bound of the encoded size of the message of `outgoing` (final fix S2), for the byte budget: each text and
+/// each attachment in base64 (the largest form that lettre writes), each header text two times (an encoded word), and a
+/// fixed part for each part and for the message.
+fn estimated_bytes(outgoing: &OutgoingMail) -> u64 {
+    let len = |text: &str| u64::try_from(text.len()).unwrap_or(u64::MAX);
+    let recipients = outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc).chain(&outgoing.reply_to);
+    let addresses = recipients.fold(0_u64, |sum, recipient| {
+        let name = recipient.name.as_deref().map_or(0, len);
+        sum.saturating_add(len(recipient.address.as_ref())).saturating_add(name.saturating_mul(2)).saturating_add(16)
+    });
+    let headers = len(&outgoing.subject)
+        .saturating_add(outgoing.from_name.as_deref().map_or(0, len))
+        .saturating_add(outgoing.header.as_ref().map_or(0, |header| len(&header.name).saturating_add(len(&header.value))))
+        .saturating_mul(2);
+    let texts = base64_lines(len(&outgoing.text)).saturating_add(outgoing.html.as_deref().map_or(0, |html| base64_lines(len(html))));
+    let attachments = outgoing.attachments.iter().fold(0_u64, |sum, attachment| {
+        let bytes = u64::try_from(attachment.bytes.len()).unwrap_or(u64::MAX);
+        sum.saturating_add(base64_lines(bytes))
+            .saturating_add(len(&attachment.filename).saturating_mul(3))
+            .saturating_add(len(&attachment.content_type))
+            .saturating_add(PART_OVERHEAD)
+    });
+    MESSAGE_OVERHEAD
+        .saturating_add(addresses)
+        .saturating_add(headers)
+        .saturating_add(texts)
+        .saturating_add(PART_OVERHEAD * 2)
+        .saturating_add(attachments)
+}
+
 /// Builds the message of `outgoing` from `sender` and checks its encoded size against `max_bytes`
-/// (`mail.maxMessageBytes`). It runs on a blocking thread: lettre copies each attachment and writes its base64.
-fn built(sender: &Sender, outgoing: &OutgoingMail, max_bytes: u64) -> Result<Message, AppMailRefusal> {
+/// (`mail.maxMessageBytes`). It runs on a blocking thread: lettre copies each attachment and writes its base64. The
+/// formatted bytes are made once, for the size check and for the send (final fix S2), and the `Message` is dropped. When
+/// `keep_attachments` is false (SMTP), the attachment bytes of the request are dropped once the message has its copy;
+/// the capture transport keeps them for the SHA-256 of its line.
+fn built(
+    sender: &Sender,
+    mut outgoing: OutgoingMail,
+    max_bytes: u64,
+    keep_attachments: bool,
+) -> Result<(OutgoingMail, Formatted), AppMailRefusal> {
     let id = random_id().ok_or_else(|| deferred_mail("random", "the system has no random source"))?;
-    let message = build(sender, outgoing, id).map_err(unbuilt)?;
-    // `formatted` is a copy of the whole message: it is dropped here, before the send.
-    let size = u64::try_from(message.formatted().len()).unwrap_or(u64::MAX);
+    let message = build(sender, &outgoing, id).map_err(unbuilt)?;
+    if !keep_attachments {
+        outgoing.attachments = Vec::new();
+    }
+    let formatted = Formatted::new(&message);
+    drop(message);
+    let size = u64::try_from(formatted.len()).unwrap_or(u64::MAX);
     if size > max_bytes {
         return Err(over_limit("the encoded message is larger than mail.maxMessageBytes allows"));
     }
-    Ok(message)
+    Ok((outgoing, formatted))
 }
 
 /// Hands the built mail to the transport: SMTP sends `message`; capture drops it and writes the line of `outgoing`.
 async fn dispatch(
     transport: Transport,
-    (outgoing, message): (OutgoingMail, Message),
+    (outgoing, message): (OutgoingMail, Formatted),
     origin: String,
     recipients: u32,
 ) -> Result<AppMailSent, AppMailRefusal> {
@@ -460,11 +625,13 @@ fn refused_addresses(addresses: &[String], refused: &[usize]) -> Result<Vec<Stri
     })
 }
 
-/// One mail of server code, after the limits and the rate. The order: the addresses, the content, the build and the
-/// size (on each transport, so capture refuses what SMTP refuses), the transport.
+/// One mail of server code, after the limits and the rate. The order: the addresses, the content, the byte budget, the
+/// build and the size (on each transport, so capture refuses what SMTP refuses), the transport. The part of the budget
+/// is held until the transport ends, and comes back on each path (the permit is dropped).
 async fn deliver(
     transport: Transport,
     templates: Arc<Templates>,
+    budget: Arc<ByteBudget>,
     max_message_bytes: u64,
     request: AppMailRequest,
     recipients: u32,
@@ -495,11 +662,12 @@ async fn deliver(
         auto_submitted: auto_submitted_of(auto_submitted),
         header: header.map(|MailHeader { name, value }| AppHeader { name, value }),
     };
-    let sender = match &transport {
-        Transport::Capture(capture) => capture.from.clone(),
-        Transport::Smtp(parts) => parts.from.clone(),
+    let (sender, keep_attachments) = match &transport {
+        Transport::Capture(capture) => (capture.from.clone(), true),
+        Transport::Smtp(parts) => (parts.from.clone(), false),
     };
-    let checked = ferrobase_log::spawn_blocking(move || built(&sender, &outgoing, max_message_bytes).map(|message| (outgoing, message)))
+    let _budget = budget.take(estimated_bytes(&outgoing)).await?;
+    let checked = ferrobase_log::spawn_blocking(move || built(&sender, outgoing, max_message_bytes, keep_attachments))
         .await
         .map_err(|_| deferred_mail("build", "the message cannot be built"))??;
     let sent = dispatch(transport, checked, origin_value, recipients).await?;
@@ -541,15 +709,24 @@ impl MailService {
         u32::try_from(count).map_err(|_| too_many())
     }
 
-    /// Counts one mail of server code in the window (ruling R5: one slot a call, whatever its recipient count); the
-    /// refusal when the window is full.
-    fn take_slot(&self) -> Result<(), AppMailRefusal> {
-        let limit = self.settings.sends_per_minute;
-        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), 1, limit);
-        if taken {
-            return Ok(());
+    /// Counts one mail of server code of `origin` (ruling R5: one slot a call, whatever its recipient count) in the
+    /// window of its package and in the total, all or none (final fix M2); the refusal names the key of the full window.
+    fn take_slot(&self, origin: &AppMailOrigin) -> Result<(), AppMailRefusal> {
+        let package = match origin {
+            AppMailOrigin::App => PackageName::app(),
+            AppMailOrigin::Package(name) => name.clone(),
+        };
+        let (total, per_package) = (self.settings.sends_per_minute, self.settings.package_limit());
+        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), &package, total, per_package);
+        match taken {
+            Ok(()) => Ok(()),
+            Err(FullWindow::Package) => {
+                Err(refusal("rate_limited", format!("a package sends at most {per_package} mails a minute (mail.packageSendsPerMinute)")))
+            }
+            Err(FullWindow::Total) => {
+                Err(refusal("rate_limited", format!("server code sends at most {total} mails a minute (mail.sendsPerMinute)")))
+            }
         }
-        Err(refusal("rate_limited", format!("server code sends at most {limit} mails a minute (mail.sendsPerMinute)")))
     }
 }
 
@@ -560,13 +737,13 @@ impl AppMail for MailService {
     fn send(&self, request: AppMailRequest) -> AppMailFuture {
         // The limits and the rate are checked before the build and the wait for a connection permit; a send that fails
         // later still counts.
-        let admitted = self.admit(&request).and_then(|recipients| self.take_slot().map(|()| recipients));
+        let admitted = self.admit(&request).and_then(|recipients| self.take_slot(&request.origin).map(|()| recipients));
         let recipients = match admitted {
             Ok(recipients) => recipients,
             Err(refused) => return Box::pin(std::future::ready(Err(refused))),
         };
         let max_message_bytes = self.settings.max_message_bytes;
-        Box::pin(deliver(self.transport.clone(), self.templates.clone(), max_message_bytes, request, recipients))
+        Box::pin(deliver(self.transport.clone(), self.templates.clone(), self.budget.clone(), max_message_bytes, request, recipients))
     }
 
     fn limits(&self) -> AppMailLimits {
@@ -581,11 +758,20 @@ impl AppMail for MailService {
     }
 }
 
+/// The warning of a start when a layer sets `mail.packageSendsPerMinute` at or above `mail.sendsPerMinute` (final fix
+/// M2): then one package can use the whole rate of the server. The derived default (half of the total) gives none.
+pub fn warn_package_rate(settings: &MailSettings) {
+    if settings.package_sends_per_minute.is_some_and(|set| set >= settings.sends_per_minute) {
+        tracing::warn!("mail.packageSendsPerMinute is at or above mail.sendsPerMinute: one package can send all the mail of server code");
+    }
+}
+
 /// The warnings of each start of `serve` (not `dev`), written once. `public_host` is the host of the public URL.
 ///
 /// - Ruling 21: the transport is `capture` and the public host is not a loopback host.
 /// - Ruling 13: a user name and no password (the read is synchronous: the start is, and it holds the data lock).
 pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
+    warn_package_rate(settings);
     if settings.transport == MailTransport::Capture && !ferrobase_mail::smtp::is_loopback_host(public_host) {
         tracing::warn!("mail.transport is capture: this public server sends no mail");
     }
@@ -602,7 +788,23 @@ pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_mail, refused_addresses, unbuilt};
+    use super::{FullWindow, RateWindows, deferred_mail, refused_addresses, unbuilt};
+    use ferrobase_data::PackageName;
+
+    /// Final fix M2: a refusal of either window takes no slot of the other. A total of 2 and package windows of 1.
+    #[test]
+    fn the_two_windows_take_all_or_none() {
+        let (alpha, beta, gamma) =
+            (PackageName::parse("alpha").unwrap(), PackageName::parse("beta").unwrap(), PackageName::parse("gamma").unwrap());
+        let mut windows = RateWindows::default();
+        assert_eq!(windows.take(1_000, &alpha, 2, 1), Ok(()));
+        // The package window of alpha refuses: the total keeps its one free slot.
+        assert_eq!(windows.take(1_001, &alpha, 2, 1), Err(FullWindow::Package));
+        assert_eq!(windows.take(1_002, &beta, 2, 1), Ok(()), "the refusal of alpha took no slot of the total");
+        // The total refuses: the window of gamma keeps its one slot.
+        assert_eq!(windows.take(1_003, &gamma, 2, 1), Err(FullWindow::Total));
+        assert_eq!(windows.take(1_004, &gamma, 3, 1), Ok(()), "the refusal by the total took no slot of gamma");
+    }
 
     /// Each failure that is no SMTP error is `mail_deferred` (ruling C29) and one warn line with the kind and a reason,
     /// and no value.

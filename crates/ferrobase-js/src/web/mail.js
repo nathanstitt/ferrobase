@@ -42,10 +42,15 @@ const MAX_MAIL_NAME_BYTES = 128
 const MAX_MAIL_FILENAME_BYTES = 255
 const MAX_MAIL_CONTENT_TYPE_BYTES = 127
 
-// The characters that no header text holds: the set of `hidden_in_header` of the Rust read and of the builder (control
-// characters, U+061C, U+200B-U+200F, U+2028-U+202E, U+2060-U+2064, U+2066-U+206F and U+FEFF). Each is in the BMP, so a
-// test of the UTF-16 units finds each one.
-const HIDDEN_IN_HEADER = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/
+// The characters that no header text holds: the set of `hidden_in_header` of the Rust read and of the builder (the
+// control characters and the ranges of `HIDDEN_RANGES`: each format character, U+2028, U+2029, U+034F, U+115F, U+1160,
+// U+2800, U+3164, the variation selectors and the tag block). The `u` flag reads code points, so the ranges above U+FFFF
+// match too.
+const HIDDEN_IN_HEADER =
+    /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u115f-\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/u
+// A name or a filename with whitespace at its start or end, or two whitespace characters in a row (final fix M4). The
+// class is the White_Space set of Rust's `char::is_whitespace`.
+const BADLY_SPACED = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]{2}/
 const NOT_IN_A_NAME = /["<>]/
 const NOT_IN_A_FILENAME = /["<>/\\]/
 const RECIPIENT_KEYS = ['address', 'name']
@@ -109,8 +114,11 @@ function hasBytes(text, max) {
 /** Refuses a display name (a recipient name, `fromName`) that breaks the rule of a name. */
 function mailName(field, name) {
     mailHeaderText(field, name)
-    if (!hasBytes(name, MAX_MAIL_NAME_BYTES) || RegExpTest(NOT_IN_A_NAME, name)) {
-        throw new FerrobaseError('invalid_request', `${field} is a name of 1 to 128 bytes with no ", < or >`)
+    if (!hasBytes(name, MAX_MAIL_NAME_BYTES) || RegExpTest(NOT_IN_A_NAME, name) || RegExpTest(BADLY_SPACED, name)) {
+        throw new FerrobaseError(
+            'invalid_request',
+            `${field} is a name of 1 to 128 bytes with no ", < or >, and no space at its start, at its end or next to a space`,
+        )
     }
 }
 
@@ -188,8 +196,11 @@ function mailAttachment(field, value) {
     const bytes = asBytes(ownOption('mail.send', value, 'bytes'))
     if (bytes === undefined) throw typeError('mail.send', `${field}.bytes must be a Uint8Array, another ArrayBuffer view or an ArrayBuffer`)
     mailHeaderText(`${field}.name`, name)
-    if (!hasBytes(name, MAX_MAIL_FILENAME_BYTES) || RegExpTest(NOT_IN_A_FILENAME, name)) {
-        throw new FerrobaseError('invalid_request', `${field}.name is a filename of 1 to 255 bytes with no ", <, >, / or \\`)
+    if (!hasBytes(name, MAX_MAIL_FILENAME_BYTES) || RegExpTest(NOT_IN_A_FILENAME, name) || RegExpTest(BADLY_SPACED, name)) {
+        throw new FerrobaseError(
+            'invalid_request',
+            `${field}.name is a filename of 1 to 255 bytes with no ", <, >, / or \\, and no space at its start, at its end or next to a space`,
+        )
     }
     mailHeaderText(`${field}.type`, type)
     if (type.length > MAX_MAIL_CONTENT_TYPE_BYTES || !RegExpTest(MAIL_CONTENT_TYPE, type)) {

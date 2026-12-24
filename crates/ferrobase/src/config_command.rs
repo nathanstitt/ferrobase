@@ -668,6 +668,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        // Half of `mail.sendsPerMinute`, at least 1 (final fix M2).
+        "mail.packageSendsPerMinute" => derived(json!(mail.package_limit())),
         "push.transport" => plain(json!(match push.transport {
             PushTransport::Capture => "capture",
             PushTransport::Send => "send",
