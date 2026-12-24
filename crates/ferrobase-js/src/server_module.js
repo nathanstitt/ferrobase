@@ -1840,19 +1840,68 @@ function listOption(name, options, key, nullAllowed) {
     return plainValue(list, key)
 }
 
+/** True when each item of `list` is a string. */
+function allStrings(list) {
+    for (let i = 0; i < list.length; i++) if (typeof list[i] !== 'string') return false
+    return true
+}
+
+/** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
+function fieldsOption(name, options) {
+    const fields = listOption(name, options, 'fields', true)
+    if (fields !== null && !allStrings(fields)) throw typeError(name, 'fields must be an array of field names')
+    return fields
+}
+
+/**
+ * The `expand` option of `db.find`: each item is a path, or a plain object whose own keys are exactly `path` (a string)
+ * and `fields` (an array of field names), for the fields of the last node of the path. Null when it is not given.
+ */
+function expandOption(name, options) {
+    const expand = listOption(name, options, 'expand', true)
+    if (expand === null) return null
+    const why = 'each expand item must be a path or an object { path, fields } with an array of field names'
+    for (let i = 0; i < expand.length; i++) {
+        const item = expand[i]
+        if (typeof item === 'string') continue
+        if (!isPlainObject(item)) throw typeError(name, why)
+        // The copy of `listOption` has only the string keys of the item, as data properties.
+        const keys = ReflectOwnKeys(item)
+        const own = (key) => ReflectGetOwnPropertyDescriptor(item, key) !== undefined
+        if (keys.length !== 2 || !own('path') || !own('fields')) throw typeError(name, why)
+        if (typeof item.path !== 'string' || !ArrayIsArray(item.fields) || !allStrings(item.fields)) throw typeError(name, why)
+    }
+    return expand
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null, expand: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null, fields: null, maxBytes: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
     out.where = whereOption(name, collection, options)
     out.orderBy = listOption(name, options, 'orderBy', false)
-    out.expand = listOption(name, options, 'expand', true)
+    out.expand = expandOption(name, options)
+    out.fields = fieldsOption(name, options)
     const limit = ownOption(name, options, 'limit')
     if (limit !== undefined) {
         if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
         out.limit = limit
     }
+    const maxBytes = ownOption(name, options, 'maxBytes')
+    if (maxBytes !== undefined && maxBytes !== null) {
+        if (typeof maxBytes !== 'number' || !NumberIsFinite(maxBytes)) throw typeError(name, 'maxBytes must be a number')
+        // The expand path bounds its related rows by their JSON bytes, a second unit (ruling R8).
+        if (out.expand !== null) throw typeError(name, 'maxBytes cannot be given with expand')
+        out.maxBytes = maxBytes
+    }
     return out
+}
+
+/** The options of `db.get`: `fields`, or `{ fields: null }` when no options are given. */
+function getOptions(name, options) {
+    if (options === undefined || options === null) return { fields: null }
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return { fields: fieldsOption(name, options) }
 }
 
 /** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
@@ -2285,9 +2334,10 @@ function makeView(P, view, as, prefix, actor = null) {
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
-        async get(collection, id) {
+        async get(collection, id, options) {
             checkScope(name('get'), view)
             const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            defineValue(fields, 'fields', getOptions(name('get'), options).fields)
             return (await request('get', 'get', fields)).record
         },
         async find(collection, options) {

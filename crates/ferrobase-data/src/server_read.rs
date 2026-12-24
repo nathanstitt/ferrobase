@@ -477,27 +477,6 @@ impl Database {
         self.with_reader(|conn| find_on_within(conn, &schema, authority, collection, filter, order, (limit, max_bytes)))
     }
 
-    /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by
-    /// the last segment of their path (a forward relation gives the record, and no key when its link is null or its target is
-    /// hidden; a back relation gives the list). The rows and the related rows come from one read transaction.
-    ///
-    /// # Errors
-    ///
-    /// As `find_on`; also a collection of the read that has a field named `expand` (`invalid_expand`), and a plan that does not
-    /// fit the schema.
-    pub fn find_records_expanded(
-        &self,
-        authority: &Authority,
-        collection: &CollectionName,
-        filter: Option<&Expr>,
-        order: &[OrderTerm],
-        limit: Option<usize>,
-        plan: &ExpandPlan,
-    ) -> Result<Vec<Row>, QueryError> {
-        let shape = ReadShape::default();
-        self.find_records_shaped(authority, collection, &FindQuery { filter, order, limit, expand: Some(plan), shape: &shape })
-    }
-
     /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
     /// as for an `agg` frame; with full authority, none. A text group field groups by bytes: "Foo" and "foo" are two groups.
     ///

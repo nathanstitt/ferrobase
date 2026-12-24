@@ -704,7 +704,7 @@ fn the_seat_hook_is_pure() {
     let held = replies.clone();
     let seat: Script = Arc::new(move |call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
         let requests = vec![
-            TxRequest::Get { authority: Authority::Full, collection: users(), id: test_id("a").into() },
+            TxRequest::Get { authority: Authority::Full, collection: users(), id: test_id("a").into(), fields: None },
             TxRequest::Write { authority: Authority::Full, ops: vec![update("a", &[("role", text("admin"))])] },
             TxRequest::Sql { text: "UPDATE users SET role = ?".into(), params: vec![SqlValue::Text("admin".into())], scope: None },
         ];

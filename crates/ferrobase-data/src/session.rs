@@ -11,7 +11,7 @@ use std::{
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
-    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, ReadShape, WriteError, capped},
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
@@ -498,6 +498,8 @@ pub enum TxRequest {
         collection: CollectionName,
         /// The id of the record.
         id: RowId,
+        /// The fields of the record, with `id` and `_version`; `None`: every field.
+        fields: Option<Vec<String>>,
     },
     /// `db.find`: the records that match, as `authority` sees them.
     Find {
@@ -513,6 +515,9 @@ pub enum TxRequest {
         limit: Option<usize>,
         /// The related records to give with each record, under its key `expand`; the answer is still [`TxReply::Records`].
         expand: Option<ExpandPlan>,
+        /// The fields of the records and of the related records, and the byte bound. Each path of `shape.expand_fields`
+        /// is a node of `expand`.
+        shape: ReadShape,
     },
     /// `db.aggregate`: the groups of an aggregate of `collection`, as `authority` sees its rows. The answer is
     /// [`TxReply::Groups`].

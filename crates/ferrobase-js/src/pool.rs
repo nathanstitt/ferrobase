@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
-    TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, FindQuery, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits,
+    HookReply, HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode,
+    SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
@@ -2492,16 +2492,15 @@ impl TxServer for Reader<'_> {
         // The guard reads as the user of the write, whatever authority the request names.
         let authority = Authority::User(self.user.clone());
         match request {
-            TxRequest::Get { collection, id, .. } => match database.get_record(&authority, &collection, &id) {
-                Ok(record) => TxReply::Record(record),
-                Err(error) => TxReply::Failed(DbError::from(&error)),
-            },
-            TxRequest::Find { collection, filter, order, limit, expand, .. } => {
-                let found = match &expand {
-                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
-                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
-                };
-                match found {
+            TxRequest::Get { collection, id, fields, .. } => {
+                match database.get_record_shaped(&authority, &collection, &id, fields.as_deref()) {
+                    Ok(record) => TxReply::Record(record),
+                    Err(error) => TxReply::Failed(DbError::from(&error)),
+                }
+            }
+            TxRequest::Find { collection, filter, order, limit, expand, shape, .. } => {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                match database.find_records_shaped(&authority, &collection, &query) {
                     Ok(records) => TxReply::Records(records),
                     Err(error) => TxReply::Failed(DbError::from(&error)),
                 }

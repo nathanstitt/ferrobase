@@ -1916,3 +1916,119 @@ jobs.define('same', (ctx) => ctx.db === db)
     settle(&server.pool);
     assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
 }
+
+/// g123: `fields` works on each surface: db, tx, db.as(user), ctx.db of a before hook, ctx.db of a guard (on the
+/// guard's reader and on the lease of a transaction), ctx.admin.db of a route. Each answer has only id, _version and
+/// title (the hook's list is empty: id and _version).
+#[test]
+fn fields_works_on_every_surface_of_db() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "import {{ routes }} from 'ferrobase:server'
+const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('global', async () => keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+jobs.define('tx', async () => keys((await db.transaction((tx) => tx.find('notes/notes', {{ fields: ['title'] }})))[0]))
+jobs.define('as', async ({{ payload }}) => keys((await db.as(payload.user).find('notes/notes', {{ fields: ['title'] }}))[0]))
+hooks.before('notes/notes', 'create', async ({{ record, db }}) => {{
+    record.title = keys((await db.find('notes/authors', {{ fields: [] }}))[0])
+}})
+hooks.guard('notes/notes', 'update', async ({{ db }}) => {{
+    throw reject('seen', keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+}})
+jobs.define('guard', async ({{ payload }}) => {{
+    try {{
+        await db.transaction((tx) => tx.as(payload.user).update('notes/notes', '{n1}', {{ title: 'y' }}))
+        return 'ran'
+    }} catch (e) {{
+        return e.reason + ' ' + e.message
+    }}
+}})
+routes.get('/admin-fields', async (request, ctx) => new Response(keys((await ctx.admin.db.find('notes/notes', {{ fields: ['title'] }}))[0])), {{ public: true }})
+"
+    ));
+    server.seed(vec![author("a1", "ann"), insert(note("n1", "alice", false, "n1"))]);
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    let fields = "_version,id,title";
+    assert_eq!(server.run("global", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.get");
+    assert_eq!(server.run("tx", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "tx.find");
+    assert_eq!(server.run("as", &payload).map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.as(user).find");
+    assert_eq!(route_body(&server, "/admin-fields"), fields, "ctx.admin.db.find");
+    server.write(&alice(), vec![insert(note("n2", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("n2"), Some(text("_version,id")), "ctx.db.find of a before hook");
+    let update = Op::Update { collection: notes(), id: n1.clone().into(), set: [("title".to_string(), text("y"))].into() };
+    match server.write(&alice(), vec![update]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, fields, "ctx.db.get of a guard of a client write"),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert_eq!(
+        server.run("guard", &payload).map(|text| json(&text)),
+        Ok(serde_json::json!(format!("seen {fields}"))),
+        "ctx.db.get of a guard in a transaction"
+    );
+}
+
+/// g123: a bad `fields`, `expand` item or `maxBytes` throws: a wrong type is a `TypeError` of the JS half; a name that
+/// the schema does not have, a name given twice and a `maxBytes` that is not an integer from 1 to 2^53 - 1 are
+/// `invalid_request` of the data core.
+#[test]
+fn bad_fields_options_throw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('bad', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: 'title' }}),
+        () => db.find('notes/notes', {{ fields: [1] }}),
+        () => db.find('notes/notes', {{ fields: ['nope'] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 'title'] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x' }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 1, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [1] }}] }}),
+        () => db.find('notes/notes', {{ expand: [3] }}),
+        () => db.find('notes/notes', {{ maxBytes: '1' }}),
+        () => db.find('notes/notes', {{ maxBytes: Infinity }}),
+        () => db.find('notes/notes', {{ maxBytes: 10, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: 1.5 }}),
+        () => db.find('notes/notes', {{ maxBytes: -1 }}),
+        () => db.find('notes/notes', {{ maxBytes: 0 }}),
+        () => db.find('notes/notes', {{ maxBytes: 2 ** 53 }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: 'title' }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [1] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['nope'] }}),
+        () => db.get('notes/notes', '{n1}', 'title'),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? 'TypeError' : e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let got = server.run("bad", "null").map(|text| json(&text));
+    let (t, i) = ("TypeError", "invalid_request");
+    assert_eq!(got, Ok(serde_json::json!([t, t, i, i, t, t, t, t, t, t, t, t, i, i, i, i, t, t, i, t])));
+}
+
+/// g123 guard: a `fields` property that app code put on `Object.prototype` is not an option of `db.find` or `db.get`:
+/// the rows still hold every field.
+#[test]
+fn an_inherited_fields_option_is_not_an_option() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('inherited', async () => {{
+    Object.prototype.fields = ['title']
+    try {{
+        const found = await db.find('notes/notes', {{}})
+        const got = await db.get('notes/notes', '{n1}', {{}})
+        return ['owner' in found[0], 'owner' in got]
+    }} finally {{
+        delete Object.prototype.fields
+    }}
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("inherited", "null").map(|text| json(&text)), Ok(serde_json::json!([true, true])));
+}

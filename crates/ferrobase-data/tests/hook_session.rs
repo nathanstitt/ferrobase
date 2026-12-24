@@ -199,7 +199,8 @@ fn the_order_is_rule_then_type_check_then_hook_then_statement() {
     let slot = read.clone();
     let hook = script(move |call, tx, session, _| {
         let id = test_id("c").into();
-        *slot.lock().unwrap() = Some(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id }, session));
+        *slot.lock().unwrap() =
+            Some(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id, fields: None }, session));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let table = || before(&[("notes", Operation::Create, &[0])]);
@@ -978,6 +979,7 @@ fn write_with_a_reading_hook(fx: &Fx, k: &str) -> Result<Written, WriteError> {
             order: Vec::new(),
             limit: None,
             expand: None,
+            shape: ferrobase_data::ReadShape::default(),
         };
         let _ignored = tx.serve(find, session);
         Ok(HookReply::Record(record_of(call).unwrap()))
@@ -1034,7 +1036,10 @@ fn after_a_nested_write_that_ended_the_transaction_a_later_write_of_the_hook_run
         assert!(matches!(&first, TxReply::Failed(DbError { code: "storage", .. })), "{first:?}");
         let mut later = slot.lock().unwrap();
         later.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("after")] }, session));
-        later.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into() }, session));
+        later.push(tx.serve(
+            TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into(), fields: None },
+            session,
+        ));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
@@ -1065,11 +1070,15 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
             order: Vec::new(),
             limit: None,
             expand: None,
+            shape: ferrobase_data::ReadShape::default(),
         };
         let mut replies = sink.lock().unwrap();
         replies.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-guard")] }, session));
         replies.push(tx.serve(find(Authority::Full), session));
-        replies.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("x").into() }, session));
+        replies.push(tx.serve(
+            TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("x").into(), fields: None },
+            session,
+        ));
         replies.push(tx.serve(find(Authority::User(ferrobase_data::test_user(test_id("mallory"), "admin"))), session));
         replies.push(tx.serve(find(Authority::User(user.clone())), session));
         Ok(HookReply::Done)
@@ -1185,6 +1194,7 @@ fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
             order: Vec::new(),
             limit: None,
             expand: None,
+            shape: ferrobase_data::ReadShape::default(),
         };
         *slot.lock().unwrap() = Some(tx.serve(find, session));
         Ok(HookReply::Record(record_of(call).unwrap()))

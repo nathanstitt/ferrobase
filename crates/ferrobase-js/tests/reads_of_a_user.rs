@@ -541,3 +541,64 @@ fn a_changed_prototype_changes_neither_the_options_nor_the_request() {
     );
     assert_eq!(server.ran("tamper"), Ok(json!([4, false, "A1", 1, 0, 4, 3])));
 }
+
+// ---- g123: field lists ----
+
+/// g123 R5, R6: an expand item `{ path, fields }` gives only the listed fields of the last node of its path (also a path
+/// of depth 2: `note.author`, where `note` comes in full); a text item gives the full related rows; the root's link
+/// field that drives `author` is not returned when it is not listed. A path with a list given twice is refused.
+#[test]
+fn expand_objects_give_the_fields_of_each_path() {
+    let server = server(
+        "const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('objects', async () => {
+    const notes = await db.find('notes/notes', { fields: ['title'], expand: [{ path: 'author', fields: ['name'] }, 'comments_via_note'] })
+    const n1 = notes.find((n) => n.title === 'n1')
+    const comments = n1.expand.comments_via_note
+    return [keys(n1), keys(n1.expand.author), n1.expand.author.name, comments.map((c) => c.body).sort(), keys(comments[0])]
+})
+jobs.define('deep', async () => {
+    const comments = await db.find('notes/comments', { expand: [{ path: 'note.author', fields: ['name'] }] })
+    const c1 = comments.find((c) => c.body === 'c1')
+    return [keys(c1.expand.note), keys(c1.expand.note.expand.author), c1.expand.note.expand.author.name]
+})
+jobs.define('twice', async () => {
+    const tries = [
+        () => db.find('notes/notes', { expand: ['author', { path: 'author', fields: ['name'] }] }),
+        () => db.find('notes/notes', { expand: [{ path: 'author', fields: ['name'] }, { path: 'author', fields: ['id'] }] }),
+        () => db.find('notes/notes', { expand: [{ path: 'author', fields: ['nope'] }] }),
+    ]
+    const out = []
+    for (const run of tries) {
+        try { await run(); out.push('ran') } catch (e) { out.push(e instanceof TypeError ? 'TypeError' : e.code) }
+    }
+    return out
+})
+",
+    );
+    assert_eq!(
+        server.ran("objects"),
+        Ok(json!(["_version,expand,id,title", "_version,id,name", "A1", ["c1", "c2", "c3"], "_version,body,id,note,owner,private"]))
+    );
+    assert_eq!(server.ran("deep"), Ok(json!(["_version,amount,author,expand,id,owner,private,title", "_version,id,name", "A1"])));
+    assert_eq!(server.ran("twice"), Ok(json!(["invalid_request", "invalid_request", "invalid_request"])));
+}
+
+/// g123 guard (R4): a user that lists a field with a field read rule sees it only where the rule lets it, as in a read
+/// with no list; the rule's own column (`owner`) is read for the rule and is not returned.
+#[test]
+fn a_user_with_fields_does_not_see_a_hidden_field() {
+    let server = server(
+        "jobs.define('hidden', async ({ payload }) => {
+    const rows = await db.as(payload.bob).find('notes/authors', { fields: ['secret'] })
+    const out = {}
+    for (const row of rows) out[row.id] = [Object.keys(row).sort().join(','), row.secret === undefined ? null : row.secret]
+    return out
+})
+",
+    );
+    let mut expected = serde_json::Map::new();
+    expected.insert(test_id("a1"), json!(["_version,id", null]));
+    expected.insert(test_id("a2"), json!(["_version,id,secret", "s2"]));
+    assert_eq!(server.ran("hidden"), Ok(Json::Object(expected)));
+}

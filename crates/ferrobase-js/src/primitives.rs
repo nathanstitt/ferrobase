@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession,
-    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece,
-    QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue,
-    WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, FindQuery,
+    HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName,
+    Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User,
+    UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -431,26 +431,77 @@ fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError>
     }
 }
 
-/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
-/// plan depends on the schema and the paths only, never on a user or a row).
-fn expand_of(
-    value: Option<&Value>,
-    schema: Option<&Schema>,
-    collection: &CollectionName,
-    name: &str,
-) -> Result<Option<ExpandPlan>, DbError> {
-    let paths = match value {
-        None | Some(Value::Null) => return Ok(None),
+/// A list of field names (`fields` of `db.get` and `db.find`, and of an expand item); `None` when it is not given. The
+/// JS half checks the type, and the data core checks each name against the schema.
+fn fields_of(value: Option<&Value>, name: &str) -> Result<Option<Vec<String>>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "an expand path is text")))
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "a name of fields is text")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(invalid(name, "fields is a list of field names")),
+    }
+}
+
+/// One item of `expand`: a path, or `{ path, fields }`.
+fn expand_item(item: &Value, name: &str) -> Result<(String, Option<Vec<String>>), DbError> {
+    match item {
+        Value::String(path) => Ok((path.clone(), None)),
+        Value::Object(object) => {
+            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| invalid(name, "an expand item has a text path"))?;
+            let Some(fields) = fields_of(object.get("fields"), name)? else {
+                return Err(invalid(name, "an expand item object has a list of fields"));
+            };
+            Ok((path.to_string(), Some(fields)))
+        }
+        _ => Err(invalid(name, "an expand item is a path or an object { path, fields }")),
+    }
+}
+
+/// The expand plan of a find, and the field list of each path that has one (`ReadShape::expand_fields`).
+type ExpandOption = (Option<ExpandPlan>, Vec<(String, Vec<String>)>);
+
+/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
+/// plan depends on the schema and the paths only, never on a user or a row), and the field list of each path that has
+/// one. The plan and the lists come from the same items, so each path of a list is a node of the plan. A path with a
+/// list that is given more than once (also once as a text) is refused (ruling R5).
+fn expand_of(value: Option<&Value>, schema: Option<&Schema>, collection: &CollectionName, name: &str) -> Result<ExpandOption, DbError> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok((None, Vec::new())),
+        Some(Value::Array(items)) => items.iter().map(|item| expand_item(item, name)).collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(invalid(name, "expand is a list of paths")),
     };
+    let paths: Vec<String> = items.iter().map(|(path, _)| path.clone()).collect();
+    let mut lists = Vec::new();
+    for (path, fields) in items {
+        let Some(fields) = fields else { continue };
+        if paths.iter().filter(|other| **other == path).count() > 1 {
+            return Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::PathTwice { path })));
+        }
+        lists.push((path, fields));
+    }
     let Some(schema) = schema else {
         return Err(unavailable(name, "the database is not attached to the pool"));
     };
-    schema.expand_plan(collection, &paths).map(Some).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))
+    let plan = schema.expand_plan(collection, &paths).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))?;
+    Ok((Some(plan), lists))
+}
+
+/// `maxBytes` of `db.find`, or `None` when it is not given. The JS half checks that it is a finite number; the data
+/// core's range is an integer from 1 to 2^53 - 1 (ruling R10), so a fraction, a negative number, 0 or a larger number
+/// is `invalid_request`.
+fn max_bytes_of(value: Option<&Value>, name: &str) -> Result<Option<u64>, DbError> {
+    let max = ferrobase_data::MAX_INT.unsigned_abs();
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(bytes) if (1..=max).contains(&bytes) => Ok(Some(bytes)),
+            _ => Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::MaxBytesRange { max }))),
+        },
+        Some(_) => Err(invalid(name, "maxBytes is a number")),
+    }
 }
 
 /// The group fields and the measures of `db.aggregate`, in the JSON shape of the `agg` frame. The data core checks the
@@ -631,16 +682,24 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             authority,
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
+            fields: fields_of(message.get("fields"), &name)?,
         }),
         "find" => {
             let collection = collection_of(&message, &name)?;
+            let (expand, expand_fields) = expand_of(message.get("expand"), schema, &collection, &name)?;
+            let shape = ReadShape {
+                fields: fields_of(message.get("fields"), &name)?,
+                expand_fields,
+                max_bytes: max_bytes_of(message.get("maxBytes"), &name)?,
+            };
             Request::Data(TxRequest::Find {
                 authority,
                 filter: filter_of(message.get("where"), &name)?,
                 order: order_of(message.get("orderBy"), &name)?,
                 limit: limit_of(message.get("limit"), &name)?,
-                expand: expand_of(message.get("expand"), schema, &collection, &name)?,
+                expand,
                 collection,
+                shape,
             })
         }
         "aggregate" => Request::Data(TxRequest::Aggregate {
@@ -1441,11 +1500,11 @@ pub(crate) fn hook_request(
         (CallScope::Guard { .. } | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a guard or a hook cannot open or end a transaction"))
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, .. })) => {
-            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, fields, .. })) => {
+            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id, fields })
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, .. })) => {
-            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, shape, .. })) => {
+            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand, shape })
         }
         (CallScope::Guard { .. }, _, Request::Data(TxRequest::Kv(_))) => {
             refuse(unavailable(name, "a guard reads the request; it cannot read or change KV"))
@@ -1910,18 +1969,19 @@ async fn outside_request(
 ) -> TxReply {
     let database = outside.database.clone();
     let answer = match request {
-        TxRequest::Get { authority, collection, id } => {
-            blocking(move || database.get_record(&authority, &collection, &id).map(TxReply::Record).map_err(|cause| DbError::from(&cause)))
-                .await
-        }
-        TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+        TxRequest::Get { authority, collection, id, fields } => {
             blocking(move || {
-                match &expand {
-                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
-                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
-                }
-                .map(TxReply::Records)
-                .map_err(|cause| DbError::from(&cause))
+                database
+                    .get_record_shaped(&authority, &collection, &id, fields.as_deref())
+                    .map(TxReply::Record)
+                    .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Find { authority, collection, filter, order, limit, expand, shape } => {
+            blocking(move || {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                database.find_records_shaped(&authority, &collection, &query).map(TxReply::Records).map_err(|cause| DbError::from(&cause))
             })
             .await
         }
