@@ -4468,6 +4468,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::package_lock::PACKAGE_LOCK_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::operator_runs::OPERATOR_RUNS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(DEPARTURES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;

@@ -231,6 +231,31 @@ pub fn ops_on(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<OpRow>> {
     statement.query_map([limit], row_of)?.collect()
 }
 
+/// The largest page of operations.
+pub const OPS_PAGE_MAX: u32 = 100;
+
+/// A page of operations on a connection, newest first by id: ids below `before` when given, at most `limit` rows (1 to
+/// [`OPS_PAGE_MAX`]). The second value is the `before` of the next page, or `None` on the last page.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn ops_page_on(conn: &Connection, before: Option<&str>, limit: u32) -> rusqlite::Result<(Vec<OpRow>, Option<String>)> {
+    let limit = limit.clamp(1, OPS_PAGE_MAX);
+    // One row more than the page tells if a next page exists.
+    let mut rows: Vec<OpRow> = conn
+        .prepare(
+            "SELECT id, kind, plan, state, error, backup, started_at, ended_at, actor, step FROM _package_ops \
+             WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+        )?
+        .query_map(params![before, limit + 1], row_of)?
+        .collect::<rusqlite::Result<_>>()?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more { rows.last().map(|row| row.id.clone()) } else { None };
+    Ok((rows, next))
+}
+
 fn conversion(index: usize, cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, cause.into())
 }
@@ -335,6 +360,14 @@ impl Database {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(crate::database::storage)
         })
+    }
+
+    /// A page of operations; see [`ops_page_on`].
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn ops_page(&self, before: Option<&str>, limit: u32) -> Result<(Vec<OpRow>, Option<String>), QueryError> {
+        self.with_reader(|conn| ops_page_on(conn, before, limit).map_err(crate::database::storage))
     }
 
     /// Ends each operation that a stop left `planned` or `running` (ruling 28); gives their ids. The start of a server

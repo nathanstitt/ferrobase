@@ -116,6 +116,28 @@ fn a_start_marks_running_rows_interrupted() {
     assert_eq!(fx.db.op(&done).unwrap().unwrap(), kept, "a done row is not changed");
 }
 
+/// The page of operations (G16 Task 5): newest first by id, and `next` leads to the older rows.
+#[test]
+fn the_op_page_is_newest_first() {
+    let fx = open();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        // One ms between the operations, so that the order of the ids (ULIDs) is the order of the starts.
+        fx.clock.advance(Duration::from_millis(1));
+        let id = begin(&fx.db).unwrap();
+        fx.db.op_end(&id, OpState::Done, None).unwrap();
+        made.push(id);
+    }
+    let (rows, next) = fx.db.ops_page(None, 2).unwrap();
+    let listed: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(listed, [made[2].as_str(), made[1].as_str()], "the newest two");
+    assert_eq!(next.as_deref(), Some(made[1].as_str()));
+    let (rows, next) = fx.db.ops_page(next.as_deref(), 2).unwrap();
+    let listed: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(listed, [made[0].as_str()], "the oldest");
+    assert_eq!(next, None, "the last page");
+}
+
 /// P3: raw SQL of server code cannot read the record (`_` prefix); the twin reads its own collection.
 #[test]
 fn server_code_cannot_read_the_record() {
