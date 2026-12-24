@@ -29,6 +29,7 @@ use super::delete::{ObjectRemoval, removal};
 use super::mark::{mark_is_current, mark_of};
 use super::put::{Mode, Place, Store, check_text, index_columns, other_of_uid, uid_conflict, values_of};
 use super::{CodecCtx, IndexValues, ObjectEntry, PutOutcome, deleted_holders};
+use crate::carddav::home::row_is_group;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
@@ -118,7 +119,9 @@ async fn copy_object(
     let text = source.text(target, row).await?.bytes;
     let raw = String::from_utf8(text).map_err(|_| entry.invalid_data())?;
     let new_id = new_row_id(target.state)?;
-    let mut checked = check_text(target, entry, place.zone(), raw, &new_id).await?;
+    // The copy is a group when the source row is one by its `kind` column (fix round 2 of Task 3).
+    let group = row_is_group(entry, row);
+    let mut checked = check_text(target, entry, place.zone(), raw, &new_id, group).await?;
     let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id: new_id.clone() };
     for attempt in 0..2 {
         if attempt > 0 {
@@ -126,7 +129,7 @@ async fn copy_object(
             // As in `put_object`: the index read the zone of the calendar, and a zone that changed since gives another
             // index (final review B, minor 2).
             if place.zone() != checked.zone {
-                checked = check_text(target, entry, place.zone(), checked.text.clone(), &new_id).await?;
+                checked = check_text(target, entry, place.zone(), checked.text.clone(), &new_id, group).await?;
             }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
@@ -326,8 +329,9 @@ impl Mover<'_> {
 
     /// 403 `dav_group_member_invalid` unless each member of a group card `row` names a live card of the target book
     /// `parent` that the user reads (ruling 11, as for a PUT and a COPY). The members come from the stored text: the web
-    /// app has no index key for them. A row with no stored text has no members, and a stored text that does not parse
-    /// is not refused (a MOVE does not refuse a text that a PUT accepted; fix round 2 of dav-3).
+    /// app has no index key for them. The card is a group by a kind line of its text or by its `kind` column (fix round
+    /// 2 of Task 3). A row with no stored text has no members, and a stored text that does not parse is not refused (a
+    /// MOVE does not refuse a text that a PUT accepted; fix round 2 of dav-3).
     async fn check_members(&self, row: &Row, parent: &str) -> Result<(), DavError> {
         let Target { state, user, .. } = *self.target;
         let entry = self.entry;
@@ -335,9 +339,9 @@ impl Mover<'_> {
         if !entry.is_card() || raw.is_empty() {
             return Ok(());
         }
-        let text = raw.to_string();
+        let (text, group) = (raw.to_string(), row_is_group(entry, row));
         let members = blocking(move || match crate::carddav::index::parse_card(&text) {
-            Ok(card) => crate::carddav::index::checked_members(&card),
+            Ok(card) => crate::carddav::index::checked_members(&card, group),
             Err(_) => Ok(Vec::new()),
         })
         .await?;

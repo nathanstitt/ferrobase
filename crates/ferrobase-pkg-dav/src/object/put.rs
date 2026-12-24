@@ -37,7 +37,7 @@ use super::etag::etag_of;
 use super::mark::mark_of;
 use super::{CodecCtx, IndexValues, ObjectEntry, Parsed, PutOutcome, deleted_holders, rows_of_uid};
 use crate::caldav::home::CalendarRef;
-use crate::carddav::home::{BookRef, group_member_invalid, members_readable};
+use crate::carddav::home::{BookRef, group_member_invalid, members_readable, row_is_group};
 use crate::carddav::index::checked_members;
 use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
@@ -134,6 +134,8 @@ pub(crate) struct Checked {
 /// The check of the codec of `entry` on `text` for a parent with the zone `zone` (spec 16.1 step 2), in
 /// `resolve::blocking`. The log lines of the check name `entry` and the row `row` (ruling 13). A card with more than
 /// [`crate::carddav::home::MAX_MEMBERS`] members is refused here with the answer of a member that names no card (R-C5).
+/// `column_group` is true when the stored `kind` column of the row that the write reads is `group`: then the card is a
+/// group with no kind line in the text too (fix round 2 of Task 3).
 ///
 /// # Errors
 /// The precondition refusal of the text; 500 for a panic of the parse (S35: `resolve::blocking` maps it).
@@ -143,6 +145,7 @@ pub(crate) async fn check_text(
     zone: Option<chrono_tz::Tz>,
     text: String,
     row: &str,
+    column_group: bool,
 ) -> Result<Checked, DavError> {
     let ctx = CodecCtx {
         calendar_tz: zone,
@@ -157,7 +160,7 @@ pub(crate) async fn check_text(
         // The mark reads the RRULE with `calcard` too (`normalize_rrule`), so it is made here (S35).
         let mark = mark_of(&values, &keys);
         let members = match &parsed {
-            Parsed::VCard(card) => checked_members(card)?,
+            Parsed::VCard(card) => checked_members(card, column_group)?,
             Parsed::ICal(_) => Vec::new(),
         };
         Ok(Checked { text, values, uid, zone, mark, members })
@@ -568,15 +571,17 @@ pub async fn put_object(target: &Target<'_>, entry: &ObjectEntry, headers: &Head
     let mut place = Place::of(target.path, target.resource)?;
     let new_id = new_row_id(target.state)?;
     let subject = place.row().and_then(|row| text_of(row, "id")).unwrap_or(&new_id).to_string();
-    let mut checked = check_text(target, entry, place.zone(), text, &subject).await?;
+    let group = |place: &Place| place.row().is_some_and(|row| row_is_group(entry, row));
+    let mut checked = check_text(target, entry, place.zone(), text, &subject, group(&place)).await?;
     let store = Store { target, entry, headers, mode: Mode::Put, new_id };
     for attempt in 0..2 {
         if attempt > 0 {
             let resource = resolve(target.state, target.user, target.mapping, target.path).await?;
             place = Place::of(target.path, &resource)?;
-            // The index read the zone of the calendar: a zone that changed since gives another index.
-            if place.zone() != checked.zone {
-                checked = check_text(target, entry, place.zone(), checked.text.clone(), &subject).await?;
+            // The index read the zone of the calendar: a zone that changed since gives another index. A row that became
+            // a group since gives a member check that the first check did not make.
+            if place.zone() != checked.zone || (group(&place) && checked.members.is_empty()) {
+                checked = check_text(target, entry, place.zone(), checked.text.clone(), &subject, group(&place)).await?;
             }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {

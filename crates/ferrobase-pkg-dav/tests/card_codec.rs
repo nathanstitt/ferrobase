@@ -327,18 +327,21 @@ fn members_card(kind: &str, uids: impl Iterator<Item = String>) -> String {
 fn the_member_count_has_a_bound() {
     let uid = |at: usize| format!("{at:08}-0000-4000-8000-000000000000");
     let over = card(&members_card("KIND:group\r\n", (0..=MAX_MEMBERS).map(uid)));
-    let error = checked_members(&over).err().unwrap_or_else(|| panic!("MAX_MEMBERS + 1 members passed"));
+    let error = checked_members(&over, false).err().unwrap_or_else(|| panic!("MAX_MEMBERS + 1 members passed"));
     assert_eq!(refusal(&error), (403, "need-privileges", "dav_group_member_invalid"));
 
-    let full = checked_members(&card(&members_card("KIND:group\r\n", (0..MAX_MEMBERS).map(uid))));
+    let full = checked_members(&card(&members_card("KIND:group\r\n", (0..MAX_MEMBERS).map(uid))), false);
     assert_eq!(full.map(|members| members.len()).ok(), Some(MAX_MEMBERS));
     let twice = (0..MAX_MEMBERS).map(uid).chain(std::iter::once(uid(0)));
-    let twice = checked_members(&card(&members_card("KIND:group\r\n", twice)));
+    let twice = checked_members(&card(&members_card("KIND:group\r\n", twice)), false);
     assert_eq!(twice.map(|members| members.len()).ok(), Some(MAX_MEMBERS), "a UID two times counts one time");
-    let apple = checked_members(&card(&members_card("X-ADDRESSBOOKSERVER-KIND:group\r\n", (0..2).map(uid))));
+    let apple = checked_members(&card(&members_card("X-ADDRESSBOOKSERVER-KIND:group\r\n", (0..2).map(uid))), false);
     assert_eq!(apple.ok(), Some(vec![uid(0), uid(1)]), "the 3.0 kind is a group too");
-    let individual = checked_members(&card(&members_card("", (0..=MAX_MEMBERS).map(uid))));
+    let individual = checked_members(&card(&members_card("", (0..=MAX_MEMBERS).map(uid))), false);
     assert_eq!(individual.ok(), Some(Vec::new()), "a card that is not a group");
+    // Fix round 2: a `kind` column of `group` makes a card with no kind line a group.
+    let by_column = checked_members(&card(&members_card("", (0..2).map(uid))), true);
+    assert_eq!(by_column.ok(), Some(vec![uid(0), uid(1)]), "a group by its kind column");
 }
 
 /// S3 (fix round 1, minor 6): a built line with non-ASCII text folds at a character boundary: each physical line has

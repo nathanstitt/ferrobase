@@ -469,6 +469,52 @@ fn a_hidden_card_of_the_same_book_is_no_member() {
     assert_eq!(group.status, 201, "the twin: {}", shown(&group));
 }
 
+/// Fix round 2: a card is a group when its text has a kind line OR its `kind` column is `group`. A web write makes a
+/// card with two MEMBER lines in `vcf`, no KIND line, and `kind: group`. A COPY and a MOVE of it to `Shared`, where its
+/// members are not, are 403 `dav_group_member_invalid`, and nothing is written. The twins: after copies of the members
+/// to `Shared`, the COPY is 201, and (with that copy deleted) the MOVE is 201.
+#[test]
+fn a_group_by_its_kind_column_has_its_members_checked() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let vcf = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:web-group@example.test\r\nFN:Web Group\r\n\
+               MEMBER:urn:uuid:7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11\r\nMEMBER:urn:uuid:c4e8a1f3-6d2b-4e9c-8f70-1a3b5c7d9e33\r\n\
+               END:VCARD\r\n";
+    let mut row = web_card(&seeded.ann_book, "web-group", "Web Group");
+    row["vcf"] = json!(vcf);
+    row["kind"] = json!("group");
+    web_write(&dav, ann, json!([{ "op": "insert", "collection": "contacts/cards", "row": row }]));
+    let id = test_id("web-group");
+    let source = card(ann, &seeded.ann_book, &format!("{id}.vcf"));
+    let copy_to = card(ann, &seeded.shared_book, "copy-group.vcf");
+    let move_to = card(ann, &seeded.shared_book, "moved-group.vcf");
+
+    let answer = client.send("COPY", &source, &[("Destination", &copy_to)], b"");
+    assert_eq!(answer.status, 403, "COPY: {}", shown(&answer));
+    assert!(answer.xml().contains("dav_group_member_invalid"), "COPY: {}", shown(&answer));
+    let answer = client.send("MOVE", &source, &[("Destination", &move_to)], b"");
+    assert_eq!(answer.status, 403, "MOVE: {}", shown(&answer));
+    assert!(answer.xml().contains("dav_group_member_invalid"), "MOVE: {}", shown(&answer));
+    assert_eq!(cards_of_uid(&dav, ann, "web-group@example.test").len(), 1, "no copy and no move");
+    let stays = card_row(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
+    assert_eq!(stays["book"], json!(seeded.ann_book), "the group did not move");
+
+    for name in ["card-pref.vcf", "zoe.vcf"] {
+        let to = card(ann, &seeded.shared_book, name);
+        let answer = client.send("COPY", &card(ann, &seeded.ann_book, name), &[("Destination", &to)], b"");
+        assert_eq!(answer.status, 201, "{name}: {}", shown(&answer));
+    }
+    let answer = client.send("COPY", &source, &[("Destination", &copy_to)], b"");
+    assert_eq!(answer.status, 201, "the COPY twin: {}", shown(&answer));
+    let etag = get(&client, &copy_to, &[]).header("etag").unwrap_or_default().to_string();
+    assert_eq!(client.send("DELETE", &copy_to, &[("If-Match", &etag)], b"").status, 204);
+    let answer = client.send("MOVE", &source, &[("Destination", &move_to)], b"");
+    assert_eq!(answer.status, 201, "the MOVE twin: {}", shown(&answer));
+    let moved = card_row(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
+    assert_eq!(moved["book"], json!(seeded.shared_book), "the group moved");
+}
+
 /// Ruling 11 for MOVE (fix round 1): a MOVE of a group to a book that does not hold its members is 403
 /// `dav_group_member_invalid` and moves nothing. The twin: after copies of the two members to that book, the MOVE is
 /// 201.

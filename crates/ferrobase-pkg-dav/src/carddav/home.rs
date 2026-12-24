@@ -161,6 +161,13 @@ pub fn group_member_invalid() -> DavError {
     DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: "dav_group_member_invalid" }
 }
 
+/// True when the `kind` index column of the card `row` of `entry` is `group` (fix round 2 of Task 3). False for an entry
+/// with no `kind` column and for a row of another value.
+#[must_use]
+pub(crate) fn row_is_group(entry: &ObjectEntry, row: &Row) -> bool {
+    entry.map.index.get("kind").and_then(|column| text_of(row, column)) == Some("group")
+}
+
 /// True when each UID of `uids` (at most [`MAX_MEMBERS`], each once) is the UID of a live card of `entry` in the book
 /// `book` that `data` reads (ruling 11, R-C5; S1: `data` is the handle of the user, so a hidden card is not found).
 ///

@@ -130,15 +130,17 @@ pub(crate) fn is_group(card: &VCard) -> bool {
 }
 
 /// The UIDs that the members of a group card name (`MEMBER` and `X-ADDRESSBOOKSERVER-MEMBER`; ruling 11): the value
-/// with no `urn:uuid:` (any case). Each UID once, in the order of the text. A card that is not a group has no members
-/// to check: the list is empty. The work is linear in the count of properties (S3): a set finds a UID that came
+/// with no `urn:uuid:` (any case). Each UID once, in the order of the text. The card is a group when its text has a
+/// kind line of a group, or when `column_group` is true: the stored `kind` column of its row is `group` (a web write can
+/// set it with no kind line in the text, and GET then adds the line). A card that is not a group has no members to
+/// check: the list is empty. The work is linear in the count of properties (S3): a set finds a UID that came
 /// before, and the read stops at the first UID past [`MAX_MEMBERS`].
 ///
 /// # Errors
 /// 403 `dav_group_member_invalid` for more than [`MAX_MEMBERS`] distinct UIDs (R-C5): the answer of a member that names
 /// no card.
-pub fn checked_members(card: &VCard) -> Result<Vec<String>, DavError> {
-    if !is_group(card) {
+pub fn checked_members(card: &VCard, column_group: bool) -> Result<Vec<String>, DavError> {
+    if !column_group && !is_group(card) {
         return Ok(Vec::new());
     }
     let mut seen: BTreeSet<String> = BTreeSet::new();
