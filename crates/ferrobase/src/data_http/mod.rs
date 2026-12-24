@@ -685,6 +685,48 @@ mod tests {
         assert_eq!(answer_of(&api, query()).await.0, 503, "one second of the monotonic time gives one request");
     }
 
+    /// The JSON text of `levels` objects with serde_json's `RawValue` token key, each under `inner` arrays. With the
+    /// `raw_value` feature on, a `Value` parse reads the string of a token key as JSON again, with a new depth limit.
+    fn token_nested(levels: usize, inner: usize) -> String {
+        (0..levels).fold("1".to_owned(), |text, _| {
+            let quoted = Value::String(text).to_string();
+            format!("{}{{\"$serde_json::private::RawValue\":{quoted}}}{}", "[".repeat(inner), "]".repeat(inner))
+        })
+    }
+
+    /// The answer of `POST call/notes.x` with `body`, on a thread with the stack of a tokio worker (2 MiB), as in the
+    /// binary.
+    fn call_answer_on_worker_stack(body: String) -> (u16, Option<String>, Option<String>) {
+        std::thread::scope(|scope| {
+            let worker = ferrobase_spawn::thread("token-call").stack_size(2 * 1024 * 1024).spawn_scoped(scope, move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let api = api_of(LimitSettings::STANDARD, TestClock::at(0));
+                runtime.block_on(answer_of(&api, request("POST", "/api/ferrobase/v1/call/notes.x", Body::from(body))))
+            });
+            worker.unwrap().join().unwrap()
+        })
+    }
+
+    /// A call body nested deeper than serde_json's limit of 128 through the `RawValue` token key is `400
+    /// invalid_request`, as a body nested 130 deep is (no backend: a body that parses is `503 server_busy`).
+    #[test]
+    fn a_call_body_nested_through_the_raw_value_token_is_invalid_request() {
+        let refused = (400, Some("invalid_request".to_owned()), None);
+        let plain = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        assert_eq!(call_answer_on_worker_stack(plain), refused, "the twin: 130 plain levels");
+        let body = token_nested(17, 126);
+        assert!(body.len() as u64 <= BODY_LIMIT, "{} bytes", body.len());
+        assert_eq!(call_answer_on_worker_stack(body), refused, "17 token levels, about 2 150 deep");
+    }
+
+    /// A call body that is one `RawValue` token object is `400 invalid_request`: the parse must not put the JSON of
+    /// its string in its place.
+    #[test]
+    fn a_call_body_with_the_raw_value_token_key_is_invalid_request() {
+        let body = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
+        assert_eq!(call_answer_on_worker_stack(body), (400, Some("invalid_request".to_owned()), None));
+    }
+
     /// M2: a GET path that does not decode to UTF-8 is the JSON `invalid_request`, after the caller check.
     #[tokio::test]
     async fn a_path_that_does_not_decode_is_invalid_request() {
