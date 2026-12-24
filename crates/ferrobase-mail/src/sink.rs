@@ -30,8 +30,27 @@ pub struct SinkOptions {
     pub auth: Option<(String, String)>,
     /// The reply code to each `RCPT TO` (else 250).
     pub refuse_rcpt: Option<u16>,
+    /// The `RCPT TO` addresses that get their own refusal; checked before `refuse_rcpt`.
+    pub refuse_rcpt_to: Vec<RcptRefusal>,
+    /// The reply code to `MAIL FROM` (else 250).
+    pub refuse_mail: Option<u16>,
     /// The reply code to the end of `DATA` (else 250).
     pub refuse_data: Option<u16>,
+    /// Each session is counted, then the sink sends nothing (not even the greeting) until the client closes.
+    pub silent: bool,
+    /// After the line `.` of the data the sink closes the socket with no reply, and takes no message.
+    pub close_after_dot: bool,
+}
+
+/// The refusal of one `RCPT TO` address: the reply is `"{code} {text}"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcptRefusal {
+    /// The address; compared in ASCII lower case.
+    pub address: String,
+    /// The reply code.
+    pub code: u16,
+    /// The text after the code.
+    pub text: String,
 }
 
 /// One message that the sink took.
@@ -85,6 +104,8 @@ struct Shared {
     options: SinkOptions,
     messages: Mutex<Vec<SunkMessage>>,
     events: Mutex<Vec<SinkEvent>>,
+    /// Each `RCPT TO` of each session with its reply code, in order.
+    rcpts: Mutex<Vec<(String, u16)>>,
     /// The count of messages that were taken.
     taken: watch::Sender<usize>,
     open: Mutex<usize>,
@@ -182,6 +203,7 @@ impl SmtpSink {
             options,
             messages: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            rcpts: Mutex::new(Vec::new()),
             taken: watch::channel(0).0,
             open: Mutex::new(0),
             most: watch::channel(0).0,
@@ -212,6 +234,11 @@ impl SmtpSink {
     /// The events of all sessions, in the order that they happened.
     pub fn events(&self) -> Vec<SinkEvent> {
         locked(&self.shared.events).clone()
+    }
+
+    /// Each `RCPT TO` address of each session, in order, with the code of its reply.
+    pub fn rcpt_replies(&self) -> Vec<(String, u16)> {
+        locked(&self.shared.rcpts).clone()
     }
 
     /// Ends when the sink has taken `count` messages.
@@ -382,6 +409,11 @@ impl Session {
     }
 
     async fn run(&mut self) -> io::Result<()> {
+        if self.shared.options.silent {
+            // No greeting and no reply: the input is read and dropped until the client closes.
+            tokio::io::copy(&mut self.reader, &mut tokio::io::sink()).await?;
+            return Ok(());
+        }
         if self.shared.options.implicit_tls {
             self.upgrade().await?;
         }
@@ -564,8 +596,11 @@ impl Session {
         let Some(address) = path_after(line, "MAIL FROM:") else {
             return self.say("501 bad syntax").await;
         };
-        self.from = Some(address);
         self.shared.event(SinkEvent::MailFrom);
+        if let Some(code) = self.shared.options.refuse_mail {
+            return self.say(&format!("{code} refused")).await;
+        }
+        self.from = Some(address);
         self.say("250 ok").await
     }
 
@@ -577,8 +612,17 @@ impl Session {
             return self.say("501 bad syntax").await;
         };
         self.shared.event(SinkEvent::RcptTo);
-        if let Some(code) = self.shared.options.refuse_rcpt {
-            return self.say(&format!("{code} refused")).await;
+        let options = &self.shared.options;
+        let chosen = options.refuse_rcpt_to.iter().find(|refusal| refusal.address.eq_ignore_ascii_case(&address));
+        let reply = match (chosen, options.refuse_rcpt) {
+            (Some(refusal), _) => Some((refusal.code, format!("{} {}", refusal.code, refusal.text))),
+            (None, Some(code)) => Some((code, format!("{code} refused"))),
+            (None, None) => None,
+        };
+        let code = reply.as_ref().map_or(250, |(code, _)| *code);
+        locked(&self.shared.rcpts).push((address.clone(), code));
+        if let Some((_, text)) = reply {
+            return self.say(&text).await;
         }
         self.to.push(address);
         self.say("250 ok").await
@@ -593,6 +637,10 @@ impl Session {
         let Some(data) = self.read_data().await? else {
             return Err(io::Error::other("message too long"));
         };
+        if self.shared.options.close_after_dot {
+            // The error ends the session, and the end of the session closes the socket: the client gets no reply.
+            return Err(io::Error::other("closed after the dot"));
+        }
         self.shared.pass_gate().await;
         if let Some(code) = self.shared.options.refuse_data {
             self.reset_transaction();
