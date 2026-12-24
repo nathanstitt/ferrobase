@@ -237,7 +237,7 @@ pub struct Mail {
     /// The name that replaces the name of `mail.from`, in a mail of server code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_name: Option<String>,
-    /// The headers that the server adds to a mail of server code (`Auto-Submitted`, `X-Ferrobase-Origin`).
+    /// The headers of a mail of server code: `Auto-Submitted`, `X-Ferrobase-Origin` and the one app header, if any.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     /// The attachments of a mail of server code: what they are, never their content.
@@ -290,7 +290,7 @@ impl fmt::Debug for CapturedRecipients {
 #[derive(Clone, Serialize)]
 pub struct CapturedAddress {
     /// The address.
-    pub email: String,
+    pub address: String,
     /// The display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -307,8 +307,9 @@ impl fmt::Debug for CapturedAddress {
 #[derive(Clone, Serialize)]
 pub struct CapturedAttachment {
     /// The filename.
-    pub filename: String,
-    /// The content type.
+    pub name: String,
+    /// The content type (the key `type` of the capture line).
+    #[serde(rename = "type")]
     pub content_type: String,
     /// The number of bytes.
     pub bytes: u64,
@@ -546,14 +547,10 @@ mod tests {
     /// of auth (`Mail::auth`) serializes none of the new fields, so its capture line does not change.
     #[test]
     fn debug_prints_no_captured_value_and_a_mail_of_auth_adds_no_field() {
-        let address = CapturedAddress { email: "mk-email".to_owned(), name: Some("mk-name".to_owned()) };
+        let address = CapturedAddress { address: "mk-address".to_owned(), name: Some("mk-name".to_owned()) };
         let recipients = CapturedRecipients { to: vec![address.clone()], cc: vec![address.clone()], bcc: vec![address.clone()] };
-        let attachment = CapturedAttachment {
-            filename: "mk-file".to_owned(),
-            content_type: "mk-type".to_owned(),
-            bytes: 2,
-            sha256: "mk-sha".to_owned(),
-        };
+        let attachment =
+            CapturedAttachment { name: "mk-file".to_owned(), content_type: "mk-type".to_owned(), bytes: 2, sha256: "mk-sha".to_owned() };
         let mut mail = Mail::auth("mk-to".to_owned(), MailKind::App, "mk-subject".to_owned(), "mk-text".to_owned(), None, None);
         mail.reply_to_name = Some("mk-reply".to_owned());
         mail.from_name = Some("mk-from".to_owned());

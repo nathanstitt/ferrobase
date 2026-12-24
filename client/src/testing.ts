@@ -95,15 +95,15 @@ export interface CapturedMail {
     /** The name that replaces the name of `mail.from`. */
     fromName?: string
     recipients?: { to: CapturedAddress[]; cc?: CapturedAddress[]; bcc?: CapturedAddress[] }
-    /** The headers that the server adds (`Auto-Submitted`, `X-Ferrobase-Origin`). */
+    /** The headers of a mail of server code (`Auto-Submitted`, `X-Ferrobase-Origin` and the one app header, if any). */
     headers?: Record<string, string>
-    /** What each attachment is: its size in bytes and the lower-hex SHA-256 of its content, never the content. */
-    attachments?: { filename: string; contentType: string; bytes: number; sha256: string }[]
+    /** What each attachment is: its filename, its type, its size in bytes and the lower-hex SHA-256 of its content, never the content. */
+    attachments?: { name: string; type: string; bytes: number; sha256: string }[]
 }
 
 /** A recipient of a `CapturedMail`. */
 export interface CapturedAddress {
-    email: string
+    address: string
     name?: string
 }
 
@@ -373,13 +373,13 @@ const MAIL_KEYS = new Map<string, keyof CapturedMail>([
     ['attachments', 'attachments'],
 ])
 const ATTACHMENT_KEYS = new Map<string, string>([
-    ['filename', 'filename'],
-    ['content_type', 'contentType'],
+    ['name', 'name'],
+    ['type', 'type'],
     ['bytes', 'bytes'],
     ['sha256', 'sha256'],
 ])
 const ADDRESS_KEYS = new Map<string, string>([
-    ['email', 'email'],
+    ['address', 'address'],
     ['name', 'name'],
 ])
 const RECIPIENT_KEYS = new Map<string, string>([
@@ -409,13 +409,13 @@ function checkTexts(record: Record<string, unknown>, required: readonly string[]
     for (const key of optional) if (record[key] !== undefined && typeof record[key] !== 'string') throw malformed(`${what} whose ${key} is no text`, line)
 }
 
-/** A list of `{email, name?}`; `undefined` stays `undefined` unless `required`. */
+/** A list of `{address, name?}`; `undefined` stays `undefined` unless `required`. */
 function capturedAddresses(value: unknown, required: boolean, line: unknown): Record<string, unknown>[] | undefined {
     if (value === undefined && !required) return undefined
     if (!Array.isArray(value)) throw malformed('a mail whose recipient list is no array', line)
     return value.map((entry) => {
         const address = renamed(entry, ADDRESS_KEYS, 'a recipient')
-        checkTexts(address, ['email'], ['name'], 'a recipient', line)
+        checkTexts(address, ['address'], ['name'], 'a recipient', line)
         return address
     })
 }
@@ -441,7 +441,7 @@ function capturedMail(line: unknown): CapturedMail {
         if (!Array.isArray(mail.attachments)) throw malformed('a mail whose attachments are no array', line)
         mail.attachments = mail.attachments.map((entry) => {
             const attachment = renamed(entry, ATTACHMENT_KEYS, 'an attachment')
-            checkTexts(attachment, ['filename', 'contentType', 'sha256'], [], 'an attachment', line)
+            checkTexts(attachment, ['name', 'type', 'sha256'], [], 'an attachment', line)
             if (typeof attachment.bytes !== 'number') throw malformed('an attachment whose bytes is no number', line)
             return attachment
         })

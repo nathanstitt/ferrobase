@@ -77,8 +77,9 @@ routes.post(
 // The time that server code reads: in `test-server` it is the clock that `clock.advance` moves.
 routes.get('/now', async () => Response.json({ now: Date.now(), date: new Date().getTime(), text: Date().length > 0 }), { public: true })
 
-// A mail to three recipients (to with a name, cc, bcc) with a sender name and one attachment, which `/_test/mail` and
-// `server.mail.captured()` read back. `?n=<n>` gives the subject `Hello <n>`, so a test can tell the mails apart.
+// A mail to three recipients (to with a name, cc, bcc) with a sender name, one attachment, an `Auto-Submitted` value and
+// one app header, which `/_test/mail` and `server.mail.captured()` read back. `?n=<n>` gives the subject `Hello <n>`, so a
+// test can tell the mails apart.
 routes.post(
     '/mail',
     async (request) => {
@@ -86,13 +87,15 @@ routes.post(
         const subject = n === null ? 'Hello' : `Hello ${n}`
         return Response.json(
             await mail.send({
-                to: { email: 'ann@example.test', name: 'Ann' },
+                to: { address: 'ann@example.test', name: 'Ann' },
                 cc: 'cat@example.test',
                 bcc: ['bob@example.test'],
                 fromName: 'Harness',
                 subject,
                 text: 'Hi',
-                attachments: [{ filename: 'a.txt', contentType: 'text/plain', content: 'hi' }],
+                attachments: [{ name: 'a.txt', type: 'text/plain', bytes: new TextEncoder().encode('hi') }],
+                autoSubmitted: 'auto-replied',
+                header: { name: 'X-Harness-Loop', value: 'h.example' },
             })
         )
     },

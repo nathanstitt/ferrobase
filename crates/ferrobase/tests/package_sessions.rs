@@ -215,7 +215,7 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
     assert!(mails[0].get("html").is_none_or(Value::is_null), "a proof mail is plain text: {mails:?}");
     // One recipient, the two headers of server code with the package of the code, and nothing else of server code.
     let recipients = &mails[0]["recipients"];
-    assert_eq!(recipients["to"], json!([{ "email": "ann@example.com" }]), "{mails:?}");
+    assert_eq!(recipients["to"], json!([{ "address": "ann@example.com" }]), "{mails:?}");
     for list in ["cc", "bcc"] {
         assert!(recipients.get(list).is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)), "{list}: {mails:?}");
     }

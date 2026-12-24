@@ -327,20 +327,22 @@ it('mail.captured gives the mails of the server, with bcc only in the envelope',
     expect(sent.status).toBe(200)
     const [mail] = await server.mail.captured()
     if (mail === undefined) throw new Error('the server captured no mail')
-    expect(mail.recipients?.bcc).toEqual([{ email: 'bob@example.test' }])
-    expect(mail.headers?.['X-Ferrobase-Origin']).toBe('package/notes')
+    expect(mail.recipients?.to).toEqual([{ address: 'ann@example.test', name: 'Ann' }])
+    expect(mail.recipients?.bcc).toEqual([{ address: 'bob@example.test' }])
+    expect(mail.headers).toEqual({ 'Auto-Submitted': 'auto-replied', 'X-Ferrobase-Origin': 'package/notes', 'X-Harness-Loop': 'h.example' })
     expect(mail.fromName).toBe('Harness')
-    expect(mail.attachments?.[0]).toMatchObject({ filename: 'a.txt', contentType: 'text/plain', bytes: 2 })
+    expect(mail.attachments?.[0]).toMatchObject({ name: 'a.txt', type: 'text/plain', bytes: 2 })
     expect(mail).not.toHaveProperty('from_name')
-    expect(mail.attachments?.[0]).not.toHaveProperty('content_type')
 })
 
 it('mail.captured rejects a mail with a field of a wrong type', async () => {
     const server = await start()
     const good = { to: 'ann@example.test', kind: 'app', subject: 'Hello', text: 'Hi', link: null }
     const answers = [
-        { ...good, attachments: [{ filename: 'a.txt', content_type: 'text/plain', bytes: '2', sha256: 'ab' }] },
-        { ...good, recipients: { to: [{ email: 1 }] } },
+        { ...good, attachments: [{ name: 'a.txt', type: 'text/plain', bytes: '2', sha256: 'ab' }] },
+        { ...good, attachments: [{ filename: 'a.txt', content_type: 'text/plain', bytes: 2, sha256: 'ab' }] },
+        { ...good, recipients: { to: [{ address: 1 }] } },
+        { ...good, recipients: { to: [{ email: 'ann@example.test' }] } },
         { ...good, subject: 3 },
         { ...good, link: 4 },
     ]

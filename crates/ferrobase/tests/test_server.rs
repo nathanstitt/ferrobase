@@ -683,9 +683,9 @@ fn the_mail_route_is_not_on_serve() {
 }
 
 /// `/_test/mail` gives the captured mails of the test server in the form of the capture file: the bcc only under
-/// `recipients.bcc`, the origin header, the SHA-256 of each attachment. It gives the last 100, the oldest first. Each send
-/// of the fixture has 3 recipients and `mail.sendsPerMinute` is 60, so the test moves the clock by a minute after each 20
-/// sends (the mail service counts on the shifted clock).
+/// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the SHA-256 of each attachment. It gives
+/// the last 100, the oldest first. Each send takes one slot and `mail.sendsPerMinute` is 60, so the test moves the clock by
+/// a minute after each 20 sends (the mail service counts on the shifted clock).
 #[test]
 fn the_mail_route_gives_the_captured_mails() {
     use sha2::Digest as _;
@@ -700,13 +700,14 @@ fn the_mail_route_gives_the_captured_mails() {
     let mail = &mails[0];
     assert_eq!(mail["to"], "ann@example.test", "{mail}");
     assert_eq!(mail["subject"], "Hello", "{mail}");
-    assert_eq!(mail["recipients"]["to"], json!([{"email": "ann@example.test", "name": "Ann"}]), "{mail}");
-    assert_eq!(mail["recipients"]["cc"], json!([{"email": "cat@example.test"}]), "{mail}");
-    assert_eq!(mail["recipients"]["bcc"], json!([{"email": "bob@example.test"}]), "{mail}");
-    assert_eq!(mail["headers"]["X-Ferrobase-Origin"], "package/notes", "{mail}");
+    assert_eq!(mail["recipients"]["to"], json!([{"address": "ann@example.test", "name": "Ann"}]), "{mail}");
+    assert_eq!(mail["recipients"]["cc"], json!([{"address": "cat@example.test"}]), "{mail}");
+    assert_eq!(mail["recipients"]["bcc"], json!([{"address": "bob@example.test"}]), "{mail}");
+    let headers = json!({"Auto-Submitted": "auto-replied", "X-Ferrobase-Origin": "package/notes", "X-Harness-Loop": "h.example"});
+    assert_eq!(mail["headers"], headers, "{mail}");
     assert_eq!(mail["from_name"], "Harness", "{mail}");
     let sha: String = sha2::Sha256::digest(b"hi").iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(mail["attachments"], json!([{"filename": "a.txt", "content_type": "text/plain", "bytes": 2, "sha256": sha}]), "{mail}");
+    assert_eq!(mail["attachments"], json!([{"name": "a.txt", "type": "text/plain", "bytes": 2, "sha256": sha}]), "{mail}");
     // 100 more sends, 101 in all: the list holds the last 100, the oldest first, so the first one is gone.
     for n in 1..=100 {
         if n % 20 == 0 {

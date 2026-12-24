@@ -1,13 +1,13 @@
 // `mail` of server code (plan 1e-3, Task 8; ruling 17). This text is part of the module `ferrobase:server` (see `web.rs`).
 //
 // `mail.send` is one side request `{ op: 'mail.send', h, to, cc, bcc, replyTo, fromName, subject, text, html, template,
-// data, attachments }` that `sideRequest` builds: the object has no prototype and every field is a primitive (`to`,
-// `cc` and `bcc` are the JSON text of a list of `{ email, name }`, `replyTo` of one, `data` of an object and
-// `attachments` of a list of `{ filename, contentType, length }`), so that no `toJSON` of the app can rewrite it. The
-// bytes of the attachments go, in order, as the one buffer of the request (`P.requestBytes` with an array of views:
-// Rust copies them, so the JS heap holds no second copy). Each option is an own data property: a getter or an inherited
-// value is never read. This half checks the types, the one-of rule, the hard ceilings and the header texts; Rust checks
-// them all again, with the sizes.
+// data, attachments, autoSubmitted, header }` that `sideRequest` builds: the object has no prototype and every field is
+// a primitive (`to`, `cc` and `bcc` are the JSON text of a list of `{ address, name }`, `replyTo` of one, `data` of an
+// object, `attachments` of a list of `{ name, type, length }` and `header` of `{ name, value }`; `autoSubmitted` is a
+// string), so that no `toJSON` of the app can rewrite it. The bytes of the attachments go, in order, as the one buffer
+// of the request (`P.requestBytes` with an array of views: Rust copies them, so the JS heap holds no second copy). Each
+// option is an own data property: a getter or an inherited value is never read. This half checks the types, the one-of
+// rule, the hard ceilings and the header texts; Rust checks them all again, with the sizes.
 
 /** The text option `key` of `options`: a well-formed string, or null when it is absent. */
 function mailTextOption(options, key) {
@@ -17,7 +17,21 @@ function mailTextOption(options, key) {
     return value
 }
 
-const MAIL_OPTIONS = ['to', 'cc', 'bcc', 'replyTo', 'fromName', 'subject', 'text', 'html', 'template', 'data', 'attachments']
+const MAIL_OPTIONS = [
+    'to',
+    'cc',
+    'bcc',
+    'replyTo',
+    'fromName',
+    'subject',
+    'text',
+    'html',
+    'template',
+    'data',
+    'attachments',
+    'autoSubmitted',
+    'header',
+]
 
 // The hard ceilings of one mail, whatever the settings say (Rust has the same: `MAX_RECIPIENTS`, `MAX_ATTACHMENTS`,
 // `MAX_ATTACHMENT_BYTES`).
@@ -34,9 +48,33 @@ const MAX_MAIL_CONTENT_TYPE_BYTES = 127
 const HIDDEN_IN_HEADER = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/
 const NOT_IN_A_NAME = /["<>]/
 const NOT_IN_A_FILENAME = /["<>/\\]/
-const RECIPIENT_KEYS = ['email', 'name']
-const ATTACHMENT_KEYS = ['filename', 'contentType', 'content']
+const RECIPIENT_KEYS = ['address', 'name']
+const ATTACHMENT_KEYS = ['name', 'type', 'bytes']
+const HEADER_KEYS = ['name', 'value']
 const MAIL_CONTENT_TYPE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+\/[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
+const AUTO_SUBMITTED_VALUES = ['auto-generated', 'auto-replied', 'auto-forwarded', 'no']
+// The app header (ruling R7): `X-`, then letters, digits or hyphens, at most 64 bytes; not `X-Ferrobase-*` and not a
+// header that the builder writes (ruling C18, the `BUILT_HEADERS` of Rust, in lower case).
+const APP_HEADER_NAME = /^[Xx]-[A-Za-z0-9-]+$/
+const FERROBASE_HEADER = /^x-ferrobase-/i
+const MAX_APP_HEADER_NAME_BYTES = 64
+const MAX_APP_HEADER_VALUE_BYTES = 256
+const BUILT_HEADERS = [
+    'from',
+    'to',
+    'cc',
+    'bcc',
+    'subject',
+    'date',
+    'message-id',
+    'reply-to',
+    'mime-version',
+    'content-type',
+    'content-transfer-encoding',
+    'content-disposition',
+    'auto-submitted',
+    'x-ferrobase-origin',
+]
 
 /** The length in UTF-8 of the well-formed string `text`. */
 function utf8Length(text) {
@@ -96,19 +134,19 @@ function mailOnlyKeys(field, object, keys, names) {
     }
 }
 
-/** One recipient, `{ email, name }` with no prototype: a well-formed string, or a plain object `{ email, name? }`. */
+/** One recipient, `{ address, name }` with no prototype: a well-formed string, or a plain object `{ address, name? }`. */
 function mailRecipient(field, value) {
     if (typeof value === 'string') {
         if (StringToWellFormed(value) !== value) throw typeError('mail.send', `${field} must be a well-formed string`)
-        return { __proto__: null, email: value, name: null }
+        return { __proto__: null, address: value, name: null }
     }
-    if (!isPlainObject(value)) throw typeError('mail.send', `${field} must be an address or an object { email, name }`)
-    mailOnlyKeys(field, value, RECIPIENT_KEYS, 'email or name')
-    const email = mailOwnText(field, value, 'email')
-    if (email === undefined) throw typeError('mail.send', `${field}.email must be a string`)
+    if (!isPlainObject(value)) throw typeError('mail.send', `${field} must be an address or an object { address, name }`)
+    mailOnlyKeys(field, value, RECIPIENT_KEYS, 'address or name')
+    const address = mailOwnText(field, value, 'address')
+    if (address === undefined) throw typeError('mail.send', `${field}.address must be a string`)
     const name = mailOwnText(field, value, 'name')
     if (name !== undefined) mailName(`${field}.name`, name)
-    return { __proto__: null, email, name: name === undefined ? null : name }
+    return { __proto__: null, address, name: name === undefined ? null : name }
 }
 
 /** The number of recipients of the option `value`: 0 when it is absent, the length of an array, else 1. */
@@ -139,75 +177,96 @@ function mailRecipientList(field, value, count) {
     return JSONStringify(list)
 }
 
-/** One attachment `{ filename, contentType, content }`: `content` is a `Uint8Array` over the caller's memory, or a string. */
+/** One attachment `{ name, type, bytes }`: `bytes` is a view of the caller's memory (a typed array, a `DataView`) or an `ArrayBuffer`. */
 function mailAttachment(field, value) {
-    if (!isPlainObject(value)) throw typeError('mail.send', `${field} must be an object { filename, contentType, content }`)
-    mailOnlyKeys(field, value, ATTACHMENT_KEYS, 'filename, contentType or content')
-    const filename = mailOwnText(field, value, 'filename')
-    if (filename === undefined) throw typeError('mail.send', `${field}.filename must be a string`)
-    mailHeaderText(`${field}.filename`, filename)
-    if (!hasBytes(filename, MAX_MAIL_FILENAME_BYTES) || RegExpTest(NOT_IN_A_FILENAME, filename)) {
-        throw new FerrobaseError('invalid_request', `${field}.filename is a filename of 1 to 255 bytes with no ", <, >, / or \\`)
+    if (!isPlainObject(value)) throw typeError('mail.send', `${field} must be an object { name, type, bytes }`)
+    mailOnlyKeys(field, value, ATTACHMENT_KEYS, 'name, type or bytes')
+    const name = mailOwnText(field, value, 'name')
+    if (name === undefined) throw typeError('mail.send', `${field}.name must be a string`)
+    const type = mailOwnText(field, value, 'type')
+    if (type === undefined) throw typeError('mail.send', `${field}.type must be a string`)
+    const bytes = asBytes(ownOption('mail.send', value, 'bytes'))
+    if (bytes === undefined) throw typeError('mail.send', `${field}.bytes must be a Uint8Array, another ArrayBuffer view or an ArrayBuffer`)
+    mailHeaderText(`${field}.name`, name)
+    if (!hasBytes(name, MAX_MAIL_FILENAME_BYTES) || RegExpTest(NOT_IN_A_FILENAME, name)) {
+        throw new FerrobaseError('invalid_request', `${field}.name is a filename of 1 to 255 bytes with no ", <, >, / or \\`)
     }
-    const contentType = mailOwnText(field, value, 'contentType')
-    if (contentType !== undefined) {
-        mailHeaderText(`${field}.contentType`, contentType)
-        if (contentType.length > MAX_MAIL_CONTENT_TYPE_BYTES || !RegExpTest(MAIL_CONTENT_TYPE, contentType)) {
-            throw new FerrobaseError('invalid_request', `${field}.contentType is a content type token/token of at most 127 bytes, with no parameters`)
-        }
+    mailHeaderText(`${field}.type`, type)
+    if (type.length > MAX_MAIL_CONTENT_TYPE_BYTES || !RegExpTest(MAIL_CONTENT_TYPE, type)) {
+        throw new FerrobaseError('invalid_request', `${field}.type is a content type token/token of at most 127 bytes, with no parameters`)
     }
-    const content = ownOption('mail.send', value, 'content')
-    // A string is checked and encoded later, after the sizes: a string longer than the ceiling is never copied.
-    const bytes = typeof content === 'string' ? content : asBytes(content)
-    if (bytes === undefined) throw typeError('mail.send', `${field}.content must be a Uint8Array, an ArrayBuffer or a string`)
-    return { __proto__: null, filename, contentType: contentType === undefined ? null : contentType, content: bytes }
+    return { __proto__: null, name, type, bytes }
 }
 
 function attachmentsTooLarge() {
-    return new FerrobaseError('limit_exceeded', `the attachments of a mail are at most ${MAX_MAIL_ATTACHMENT_BYTES} bytes in all`)
+    return new FerrobaseError('attachment_too_large', `the attachments of a mail are at most ${MAX_MAIL_ATTACHMENT_BYTES} bytes in all`)
 }
 
 /**
- * The attachments: the JSON text of their list (`{ filename, contentType, length }`) and the list of their bytes, the
- * parts of the one buffer of the request. Null when there is none. The count and the declared sizes are checked before
- * any string is encoded (the UTF-16 length of a string is at most its UTF-8 length).
+ * The attachments: the JSON text of their list (`{ name, type, length }`) and the list of their bytes, the parts of the
+ * one buffer of the request. Null when there is none. The count is checked before any attachment is read, and the sum
+ * of the lengths before any part goes to Rust.
  */
 function mailAttachments(value) {
     if (value === undefined) return null
     if (!ArrayIsArray(value)) throw typeError('mail.send', 'attachments must be an array')
     const count = value.length
     if (count > MAX_MAIL_ATTACHMENTS) throw new FerrobaseError('limit_exceeded', `a mail has at most ${MAX_MAIL_ATTACHMENTS} attachments`)
-    const read = nullList()
-    let atLeast = 0
+    if (count === 0) return null
+    const declared = nullList()
+    const parts = nullList()
+    let total = 0
     for (let i = 0; i < count; i++) {
         const descriptor = ReflectGetOwnPropertyDescriptor(value, i)
         if (descriptor === undefined || ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) {
             throw typeError('mail.send', 'attachments has a hole or a getter')
         }
         const attachment = mailAttachment(`attachments[${i}]`, descriptor.value)
-        const content = attachment.content
-        atLeast += typeof content === 'string' ? content.length : TypedArrayLength(content)
-        append(read, attachment)
-    }
-    if (atLeast > MAX_MAIL_ATTACHMENT_BYTES) throw attachmentsTooLarge()
-    if (count === 0) return null
-    const declared = nullList()
-    const parts = nullList()
-    let total = 0
-    for (let i = 0; i < count; i++) {
-        const attachment = read[i]
-        let bytes = attachment.content
-        if (typeof bytes === 'string') {
-            if (StringToWellFormed(bytes) !== bytes) throw typeError('mail.send', `attachments[${i}].content must be a well-formed string`)
-            bytes = utf8Encode(bytes)
-        }
-        const length = TypedArrayLength(bytes)
+        const length = TypedArrayLength(attachment.bytes)
         total += length
-        if (total > MAX_MAIL_ATTACHMENT_BYTES) throw attachmentsTooLarge()
-        append(declared, { __proto__: null, filename: attachment.filename, contentType: attachment.contentType, length })
-        append(parts, bytes)
+        append(declared, { __proto__: null, name: attachment.name, type: attachment.type, length })
+        append(parts, attachment.bytes)
     }
+    if (total > MAX_MAIL_ATTACHMENT_BYTES) throw attachmentsTooLarge()
     return { __proto__: null, list: JSONStringify(declared), parts }
+}
+
+/** The option `autoSubmitted`: one of the four values, or null when it is absent. */
+function mailAutoSubmitted(value) {
+    if (value === undefined) return null
+    if (typeof value !== 'string') throw typeError('mail.send', 'autoSubmitted must be a string')
+    for (let i = 0; i < AUTO_SUBMITTED_VALUES.length; i++) {
+        if (AUTO_SUBMITTED_VALUES[i] === value) return value
+    }
+    throw new FerrobaseError('invalid_request', 'autoSubmitted is auto-generated, auto-replied, auto-forwarded or no')
+}
+
+/** True when `name` is the name of a header that the builder writes (case-insensitive). */
+function isBuiltHeader(name) {
+    const lower = StringToLowerCase(name)
+    for (let i = 0; i < BUILT_HEADERS.length; i++) {
+        if (BUILT_HEADERS[i] === lower) return true
+    }
+    return false
+}
+
+/** The option `header`: the JSON text of `{ name, value }` with no prototype, or null when it is absent. */
+function mailHeader(value) {
+    if (value === undefined) return null
+    if (!isPlainObject(value)) throw typeError('mail.send', 'header must be an object { name, value }')
+    mailOnlyKeys('header', value, HEADER_KEYS, 'name or value')
+    const name = mailOwnText('header', value, 'name')
+    if (name === undefined) throw typeError('mail.send', 'header.name must be a string')
+    const text = mailOwnText('header', value, 'value')
+    if (text === undefined) throw typeError('mail.send', 'header.value must be a string')
+    // The name is ASCII when it passes the pattern, so its UTF-16 length is its length in bytes.
+    if (!RegExpTest(APP_HEADER_NAME, name) || name.length > MAX_APP_HEADER_NAME_BYTES || RegExpTest(FERROBASE_HEADER, name) || isBuiltHeader(name)) {
+        throw new FerrobaseError('invalid_request', 'header.name is X- and letters, digits or hyphens, at most 64 bytes, and not a header of the server')
+    }
+    if (RegExpTest(HIDDEN_IN_HEADER, text) || !hasBytes(text, MAX_APP_HEADER_VALUE_BYTES)) {
+        throw new FerrobaseError('invalid_request', 'header.value is 1 to 256 bytes with no line break or hidden character')
+    }
+    return JSONStringify({ __proto__: null, name, value: text })
 }
 
 function isMailOption(key) {
@@ -281,7 +340,7 @@ function mailFields(options) {
     const ccCount = mailRecipientCount(ccOption)
     const bccCount = mailRecipientCount(bccOption)
     if (toCount + ccCount + bccCount > MAX_MAIL_RECIPIENTS) {
-        throw new FerrobaseError('limit_exceeded', `a mail has at most ${MAX_MAIL_RECIPIENTS} recipients: to, cc and bcc`)
+        throw new FerrobaseError('too_many_recipients', `a mail has at most ${MAX_MAIL_RECIPIENTS} recipients: to, cc and bcc`)
     }
     if (toCount === 0) throw new FerrobaseError('invalid_request', 'to has no recipient: a mail needs at least one')
     const to = mailRecipientList('to', toOption, toCount)
@@ -305,6 +364,8 @@ function mailFields(options) {
     }
     if (data !== undefined && !isPlainObject(data)) throw typeError('mail.send', 'data must be a plain object')
     const sent = data === undefined ? null : JSONStringify(mailData(data, 0))
+    const autoSubmitted = mailAutoSubmitted(ownOption('mail.send', options, 'autoSubmitted'))
+    const header = mailHeader(ownOption('mail.send', options, 'header'))
     const attachments = mailAttachments(ownOption('mail.send', options, 'attachments'))
     const fields = {
         __proto__: null,
@@ -319,6 +380,8 @@ function mailFields(options) {
         template,
         data: sent,
         attachments: attachments === null ? null : attachments.list,
+        autoSubmitted,
+        header,
     }
     return { __proto__: null, fields, parts: attachments === null ? undefined : attachments.parts }
 }

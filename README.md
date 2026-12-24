@@ -4621,11 +4621,11 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 | `mail.smtp.password` | none | a secret | The password for `AUTH` |
 | `mail.smtp.timeoutSeconds` | 30 | 1 to 300 | The time limit of one send |
 | `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
-| `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most recipients of `mail.send` in one minute |
+| `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
 | `mail.maxRecipients` | 50 | 1 to 500 | The most recipients (`to`, `cc` and `bcc`) of one `mail.send` |
 | `mail.maxAttachments` | 10 | 0 to 50 | The most attachments of one `mail.send` |
-| `mail.maxAttachmentBytes` | 5 242 880 (5 MiB) | 0 to 26 214 400 (25 MiB) | The most bytes of all attachments of one `mail.send`, before encoding |
-| `mail.maxMessageBytes` | 15 728 640 (15 MiB) | 1 048 576 to 36 700 160 (1 MiB to 35 MiB) | The most bytes of one encoded message of `mail.send` |
+| `mail.maxAttachmentBytes` | 10 485 760 (10 MiB) | 0 to 26 214 400 (25 MiB) | The most bytes of all attachments of one `mail.send`, before encoding |
+| `mail.maxMessageBytes` | 20 971 520 (20 MiB) | 1 048 576 to 36 700 160 (1 MiB to 35 MiB) | The most bytes of one encoded message of `mail.send` |
 
 An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`). Auth uses the same rule: a sign-up, an invite, an email change or a created user with a non-ASCII local part (`josé@example.test`) or a label of more than 63 bytes is refused with `invalid_email`.
 
