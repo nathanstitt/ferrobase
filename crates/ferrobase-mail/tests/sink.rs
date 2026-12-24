@@ -26,13 +26,13 @@ async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
 
 fn message() -> lettre::Message {
     let sender = Sender::new("noreply@a.example", None).expect("sender");
-    let mail = OutgoingMail {
-        to: parse_address("ann@b.example").expect("to"),
-        reply_to: None,
-        subject: "Hi".to_owned(),
-        text: "Hello\r\n.dotted line\r\n".to_owned(),
-        html: None,
-    };
+    let mail = OutgoingMail::single(
+        parse_address("ann@b.example").expect("to"),
+        None,
+        "Hi".to_owned(),
+        "Hello\r\n.dotted line\r\n".to_owned(),
+        None,
+    );
     build(&sender, &mail, ID).expect("builds")
 }
 

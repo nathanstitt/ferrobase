@@ -1,6 +1,11 @@
 //! The message builder: header injection, one address, sizes, the envelope.
 
-use ferrobase_mail::message::{MAX_ADDRESS_BYTES, MessageError, OutgoingMail, Sender, build, parse_address, parse_mailbox};
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+use ferrobase_mail::message::{
+    Attachment, MAX_ADDRESS_BYTES, MailOrigin, MessageError, OutgoingMail, Recipient, Sender, build, parse_address, parse_mailbox,
+};
 
 const ID: [u8; 16] = [0xab; 16];
 const MIB: usize = 1024 * 1024;
@@ -14,13 +19,21 @@ fn long_address(last_label: usize) -> String {
 }
 
 fn mail(subject: &str, text: &str, html: Option<&str>) -> OutgoingMail {
-    OutgoingMail {
-        to: parse_address("ann@b.example").expect("to"),
-        reply_to: None,
-        subject: subject.to_owned(),
-        text: text.to_owned(),
-        html: html.map(str::to_owned),
-    }
+    OutgoingMail::single(parse_address("ann@b.example").expect("to"), None, subject.to_owned(), text.to_owned(), html.map(str::to_owned))
+}
+
+fn recipient(address: &str, name: Option<&str>) -> Recipient {
+    Recipient { address: parse_address(address).expect("address"), name: name.map(str::to_owned) }
+}
+
+fn attachment(filename: &str, content_type: &str, bytes: &'static [u8]) -> Attachment {
+    Attachment { filename: filename.to_owned(), content_type: content_type.to_owned(), bytes: Bytes::from_static(bytes) }
+}
+
+/// The lines of `text` that start with `name:` (any case).
+fn header_lines<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    text.lines().filter(|line| line.to_ascii_lowercase().starts_with(&prefix)).collect()
 }
 
 fn formatted(sender: &Sender, mail: &OutgoingMail) -> String {
@@ -110,7 +123,7 @@ fn m6_the_envelope_and_reply_to() {
     assert!(text.contains("Reply-To: help@a.example"), "{text}");
 
     let mut own = mail("Hi", "b", None);
-    own.reply_to = Some(parse_address("r@b.example").expect("reply-to"));
+    own.reply_to = Some(recipient("r@b.example", None));
     let text = formatted(&with_default, &own);
     assert!(text.contains("Reply-To: r@b.example"), "{text}");
     assert!(!text.contains("help@a.example"), "{text}");
@@ -118,12 +131,21 @@ fn m6_the_envelope_and_reply_to() {
 
 #[test]
 fn m7_errors_hold_no_value() {
-    for error in [MessageError::Address, MessageError::Name, MessageError::Subject, MessageError::TooLarge, MessageError::Build] {
+    for error in [
+        MessageError::Address,
+        MessageError::Name,
+        MessageError::Subject,
+        MessageError::TooLarge,
+        MessageError::Build,
+        MessageError::Attachment,
+        MessageError::Origin,
+        MessageError::NoRecipient,
+    ] {
         assert!(!error.to_string().contains('@'), "{error}");
     }
     let mut outgoing = mail("marker-subj-91", "marker-body-91", Some("marker-html-91"));
-    outgoing.to = parse_address("marker91@b.example").expect("to");
-    outgoing.reply_to = Some(parse_address("marker92@b.example").expect("reply-to"));
+    outgoing.to = vec![recipient("marker91@b.example", None)];
+    outgoing.reply_to = Some(recipient("marker92@b.example", None));
     let debug = format!("{outgoing:?}");
     for marker in ["marker-subj-91", "marker91", "marker92", "marker-body-91", "marker-html-91"] {
         assert!(!debug.contains(marker), "{debug}");
@@ -155,14 +177,20 @@ fn m9_build_checks_an_address_that_did_not_come_from_parse_address() {
     use std::str::FromStr;
     let unchecked = lettre::Address::from_str(&long_address(63)).expect("lettre accepts it");
     let mut to_long = mail("Hi", "b", None);
-    to_long.to = unchecked.clone();
+    to_long.to = vec![Recipient { address: unchecked.clone(), name: None }];
     assert_eq!(build(&sender(), &to_long, ID).unwrap_err(), MessageError::Address);
     let mut reply_long = mail("Hi", "b", None);
-    reply_long.reply_to = Some(unchecked);
+    reply_long.reply_to = Some(Recipient { address: unchecked, name: None });
     assert_eq!(build(&sender(), &reply_long, ID).unwrap_err(), MessageError::Address);
     let mut non_ascii = mail("Hi", "b", None);
-    non_ascii.to = lettre::Address::from_str("ännä@b.example").expect("lettre accepts it");
+    non_ascii.to = vec![Recipient { address: lettre::Address::from_str("ännä@b.example").expect("lettre accepts it"), name: None }];
     assert_eq!(build(&sender(), &non_ascii, ID).unwrap_err(), MessageError::Address);
+    let mut cc_long = mail("Hi", "b", None);
+    cc_long.cc = to_long.to.clone();
+    assert_eq!(build(&sender(), &cc_long, ID).unwrap_err(), MessageError::Address);
+    let mut bcc_long = mail("Hi", "b", None);
+    bcc_long.bcc = to_long.to;
+    assert_eq!(build(&sender(), &bcc_long, ID).unwrap_err(), MessageError::Address);
 }
 
 #[test]
@@ -175,13 +203,225 @@ fn m10_the_message_id_hex_keeps_order_and_padding() {
 
 #[test]
 fn m11_a_name_and_a_subject_refuse_hidden_characters() {
-    let hidden = ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200d}', '\u{feff}'];
+    // The last seven are the bidi marks and the invisible format characters of ruling C13.
+    let hidden = [
+        '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200d}', '\u{feff}', '\u{61c}', '\u{200e}', '\u{200f}', '\u{2060}',
+        '\u{2064}', '\u{206a}', '\u{206f}',
+    ];
     for c in hidden {
         assert_eq!(parse_mailbox(&format!("Ac{c}me <noreply@a.example>")).unwrap_err(), MessageError::Name, "{c:?}");
         let err = build(&sender(), &mail(&format!("a{c}b"), "b", None), ID).unwrap_err();
         assert_eq!(err, MessageError::Subject, "{c:?}");
     }
-    // The twin: a name and a subject with accents build.
+    // The twin: a name and a subject with accents build, and so do the characters just outside the ranges of C13.
     assert!(parse_mailbox("Café <noreply@a.example>").is_ok());
     assert!(build(&sender(), &mail("Réunion", "b", None), ID).is_ok());
+    for c in ['\u{61b}', '\u{61d}', '\u{2070}', '\u{2065}'] {
+        assert!(parse_mailbox(&format!("Ac{c}me <noreply@a.example>")).is_ok(), "{c:?}");
+        assert!(build(&sender(), &mail(&format!("a{c}b"), "b", None), ID).is_ok(), "{c:?}");
+    }
+}
+
+#[test]
+fn m12_bcc_is_only_in_the_envelope() {
+    let mut outgoing = mail("Hi", "b", None);
+    outgoing.cc = vec![recipient("cat@b.example", None)];
+    outgoing.bcc = vec![recipient("bob@b.example", None)];
+    let message = build(&sender(), &outgoing, ID).expect("builds");
+    let text = String::from_utf8(message.formatted()).expect("utf-8");
+    assert!(!text.to_ascii_lowercase().contains("bcc"), "{text}");
+    assert!(!text.contains("bob@b.example"), "{text}");
+    let to: BTreeSet<String> = message.envelope().to().iter().map(ToString::to_string).collect();
+    let expected: BTreeSet<String> = ["ann@b.example", "cat@b.example", "bob@b.example"].map(str::to_owned).into();
+    assert_eq!(to, expected);
+    assert_eq!(message.envelope().from().map(ToString::to_string).as_deref(), Some("noreply@a.example"));
+    // The twin: the cc is a header.
+    assert_eq!(header_lines(&text, "Cc"), ["Cc: cat@b.example"], "{text}");
+}
+
+#[test]
+fn m13_the_origin_headers() {
+    let mut outgoing = mail("Hi", "b", None);
+    outgoing.origin = Some(MailOrigin::Package("demo".to_owned()));
+    let text = formatted(&sender(), &outgoing);
+    assert_eq!(header_lines(&text, "X-Ferrobase-Origin"), ["X-Ferrobase-Origin: package/demo"], "{text}");
+    assert_eq!(header_lines(&text, "Auto-Submitted"), ["Auto-Submitted: auto-generated"], "{text}");
+
+    outgoing.origin = Some(MailOrigin::App);
+    let text = formatted(&sender(), &outgoing);
+    assert_eq!(header_lines(&text, "X-Ferrobase-Origin"), ["X-Ferrobase-Origin: app"], "{text}");
+    assert_eq!(header_lines(&text, "Auto-Submitted"), ["Auto-Submitted: auto-generated"], "{text}");
+
+    // Ruling C4: a mail with no origin (the mail of auth) has neither header.
+    outgoing.origin = None;
+    let text = formatted(&sender(), &outgoing);
+    assert!(header_lines(&text, "X-Ferrobase-Origin").is_empty(), "{text}");
+    assert!(header_lines(&text, "Auto-Submitted").is_empty(), "{text}");
+
+    for bad in ["Demo", "a/b", "", "1demo", "demo-x", &"a".repeat(33)] {
+        outgoing.origin = Some(MailOrigin::Package(bad.to_owned()));
+        assert_eq!(build(&sender(), &outgoing, ID).unwrap_err(), MessageError::Origin, "{bad:?}");
+    }
+    // The twin: the longest package name and one with digits build.
+    for good in ["a".repeat(32), "demo2".to_owned()] {
+        outgoing.origin = Some(MailOrigin::Package(good.clone()));
+        let text = formatted(&sender(), &outgoing);
+        assert_eq!(header_lines(&text, "X-Ferrobase-Origin"), [format!("X-Ferrobase-Origin: package/{good}")], "{text}");
+    }
+}
+
+#[test]
+fn m14_names_are_encoded_and_cc_is_a_header() {
+    let mut outgoing = mail("Hi", "b", None);
+    outgoing.to = vec![recipient("ann@b.example", Some("Ann Lee"))];
+    outgoing.cc = vec![recipient("cat@b.example", Some("Zoë Müller"))];
+    outgoing.reply_to = Some(recipient("r@b.example", Some("Help Desk")));
+    outgoing.from_name = Some("Support".to_owned());
+    let text = formatted(&sender(), &outgoing);
+    let to = header_lines(&text, "To");
+    assert_eq!(to.len(), 1, "{text}");
+    assert!(to[0].contains("Ann Lee") && to[0].contains("<ann@b.example>"), "{text}");
+    let cc = header_lines(&text, "Cc");
+    assert_eq!(cc.len(), 1, "{text}");
+    assert!(cc[0].contains("=?utf-8?") && cc[0].contains("cat@b.example"), "{text}");
+    assert!(!text.contains("Zoë"), "{text}");
+    assert_eq!(header_lines(&text, "From"), ["From: Support <noreply@a.example>"], "{text}");
+    let reply_to = header_lines(&text, "Reply-To");
+    assert_eq!(reply_to.len(), 1, "{text}");
+    assert!(reply_to[0].contains("Help Desk") && reply_to[0].contains("<r@b.example>"), "{text}");
+    // The twin: with no fromName the name of the sender stays.
+    let text = formatted(&sender(), &mail("Hi", "b", None));
+    assert_eq!(header_lines(&text, "From"), ["From: Acme <noreply@a.example>"], "{text}");
+}
+
+#[test]
+fn m15_attachments_are_mixed_with_an_rfc2231_filename() {
+    let mut outgoing = mail("Hi", "plain-body", Some("<p>html-body</p>"));
+    outgoing.attachments = vec![attachment("résumé.pdf", "application/pdf", &[0xff, 0xfe, 0xfd])];
+    let text = formatted(&sender(), &outgoing);
+    for needle in [
+        "multipart/mixed",
+        "multipart/alternative",
+        "text/plain",
+        "text/html",
+        "plain-body",
+        "<p>html-body</p>",
+        "Content-Type: application/pdf",
+        "Content-Disposition: attachment;",
+        "filename*0*=utf-8''r%C3%A9sum%C3%A9.pdf",
+        "//79",
+    ] {
+        assert!(text.contains(needle), "{needle} missing in {text}");
+    }
+    let mixed = text.find("multipart/mixed").expect("mixed");
+    let alternative = text.find("multipart/alternative").expect("alternative");
+    assert!(mixed < alternative, "{text}");
+
+    let mut plain = mail("Hi", "plain-body", None);
+    plain.attachments = vec![attachment("a.bin", "application/octet-stream", &[0xff, 0xfe, 0xfd])];
+    let text = formatted(&sender(), &plain);
+    for needle in ["multipart/mixed", "text/plain", "plain-body", "Content-Type: application/octet-stream", "//79"] {
+        assert!(text.contains(needle), "{needle} missing in {text}");
+    }
+    assert!(!text.contains("multipart/alternative"), "{text}");
+    // The twin: no attachment, no mixed body.
+    assert!(!formatted(&sender(), &mail("Hi", "plain-body", None)).contains("multipart/mixed"));
+}
+
+#[test]
+fn m16_hidden_text_in_every_header_is_refused() {
+    let hidden = ["\r", "\n", "\u{2028}", "\u{200b}", "\u{202e}", "\u{7}", "\u{85}", "\u{200e}", "\u{2060}", "\u{61c}"];
+    let base = || mail("Hi", "b", None);
+    type Set = fn(&mut OutgoingMail, String);
+    let name_fields: [(&str, Set); 5] = [
+        ("to", |m, name| m.to = vec![recipient("ann@b.example", Some(&name))]),
+        ("cc", |m, name| m.cc = vec![recipient("cat@b.example", Some(&name))]),
+        ("bcc", |m, name| m.bcc = vec![recipient("bob@b.example", Some(&name))]),
+        ("from_name", |m, name| m.from_name = Some(name)),
+        ("reply_to", |m, name| m.reply_to = Some(recipient("r@b.example", Some(&name)))),
+    ];
+    let attachment_fields: [(&str, Set); 2] = [
+        ("filename", |m, name| m.attachments = vec![Attachment { filename: name, ..attachment("a.txt", "text/plain", b"x") }]),
+        ("content_type", |m, name| m.attachments = vec![Attachment { content_type: name, ..attachment("a.txt", "text/plain", b"x") }]),
+    ];
+    let build_with = |set: Set, value: String| {
+        let mut outgoing = base();
+        set(&mut outgoing, value);
+        build(&sender(), &outgoing, ID)
+    };
+    for c in hidden {
+        for (field, set) in name_fields {
+            assert_eq!(build_with(set, format!("Ann{c}Lee")).unwrap_err(), MessageError::Name, "{field} {c:?}");
+        }
+        assert_eq!(build_with(attachment_fields[0].1, format!("a{c}b.txt")).unwrap_err(), MessageError::Attachment, "{c:?}");
+        assert_eq!(build_with(attachment_fields[1].1, format!("text/pl{c}ain")).unwrap_err(), MessageError::Attachment, "{c:?}");
+    }
+    let long_name = "n".repeat(129);
+    for (field, set) in name_fields {
+        for bad in [long_name.as_str(), "", "A\"B", "A<B", "A>B"] {
+            assert_eq!(build_with(set, bad.to_owned()).unwrap_err(), MessageError::Name, "{field} {bad:?}");
+        }
+    }
+    let long_filename = format!("{}.txt", "f".repeat(252));
+    assert_eq!(long_filename.len(), 256);
+    for bad in ["a/b", "a\\b", "", "a\"b", long_filename.as_str()] {
+        assert_eq!(build_with(attachment_fields[0].1, bad.to_owned()).unwrap_err(), MessageError::Attachment, "{bad:?}");
+    }
+    let long_type = format!("a/{}", "b".repeat(126));
+    assert_eq!(long_type.len(), 128);
+    for bad in ["text/plain; charset=x", "text", "/x", "x/", "text/plain/x", "text /plain", "tëxt/plain", long_type.as_str()] {
+        assert_eq!(build_with(attachment_fields[1].1, bad.to_owned()).unwrap_err(), MessageError::Attachment, "{bad:?}");
+    }
+    // The twins: a name of 128 bytes, a filename of 255 bytes, a content type of 127 bytes and a vendor type build.
+    let edge_name = "n".repeat(128);
+    for (field, set) in name_fields {
+        assert!(build_with(set, edge_name.clone()).is_ok(), "{field}");
+        assert!(build_with(set, "Zoë Müller".to_owned()).is_ok(), "{field}");
+    }
+    let edge_filename = format!("{}.txt", "f".repeat(251));
+    assert_eq!(edge_filename.len(), 255);
+    assert!(build_with(attachment_fields[0].1, edge_filename).is_ok());
+    assert!(build_with(attachment_fields[0].1, "résumé.pdf".to_owned()).is_ok());
+    let edge_type = format!("a/{}", "b".repeat(125));
+    assert_eq!(edge_type.len(), 127);
+    assert!(build_with(attachment_fields[1].1, edge_type).is_ok());
+    assert!(build_with(attachment_fields[1].1, "application/vnd.ms-excel".to_owned()).is_ok());
+}
+
+#[test]
+fn m17_no_to_is_refused() {
+    let mut outgoing = mail("Hi", "b", None);
+    outgoing.to = Vec::new();
+    outgoing.cc = vec![recipient("cat@b.example", None)];
+    assert_eq!(build(&sender(), &outgoing, ID).unwrap_err(), MessageError::NoRecipient);
+    // The twin: the same mail with one to builds.
+    outgoing.to = vec![recipient("ann@b.example", None)];
+    assert!(build(&sender(), &outgoing, ID).is_ok());
+}
+
+#[test]
+fn m18_debug_prints_no_value() {
+    let markers = ["marker-to-81", "marker-name-82", "marker-cc-83", "marker-bcc-84", "marker-from-85", "marker-file-86", "marker-type-87"];
+    let to = recipient("marker-to-81@b.example", Some("marker-name-82"));
+    let file = Attachment {
+        filename: "marker-file-86.txt".to_owned(),
+        content_type: "text/marker-type-87".to_owned(),
+        bytes: Bytes::from_static(b"marker-bytes-88"),
+    };
+    let origin = MailOrigin::Package("markerpkg89".to_owned());
+    let mut outgoing = mail("marker-subj-90", "b", None);
+    outgoing.to = vec![to.clone()];
+    outgoing.cc = vec![recipient("marker-cc-83@b.example", Some("marker-name-82"))];
+    outgoing.bcc = vec![recipient("marker-bcc-84@b.example", Some("marker-name-82"))];
+    outgoing.from_name = Some("marker-from-85".to_owned());
+    outgoing.attachments = vec![file.clone()];
+    outgoing.origin = Some(origin.clone());
+    for debug in [format!("{to:?}"), format!("{file:?}"), format!("{origin:?}"), format!("{outgoing:?}")] {
+        for marker in markers.iter().chain(&["marker-bytes-88", "markerpkg89", "marker-subj-90"]) {
+            assert!(!debug.contains(marker), "{marker} in {debug}");
+        }
+    }
+    // The twin: the counts are there.
+    assert!(format!("{file:?}").contains("15"), "{file:?}");
+    assert!(format!("{outgoing:?}").contains("attachments: 1"), "{outgoing:?}");
 }

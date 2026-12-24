@@ -178,7 +178,7 @@ impl Mailer for MailService {
                 let SmtpParts { sender, from } = &**parts;
                 let to = parse_address(&mail.to).map_err(failed)?;
                 let reply_to = mail.reply_to.as_deref().map(parse_address).transpose().map_err(failed)?;
-                let outgoing = OutgoingMail { to, reply_to, subject: mail.subject, text: mail.text, html: mail.html };
+                let outgoing = OutgoingMail::single(to, reply_to, mail.subject, mail.text, mail.html);
                 let id = random_id().ok_or_else(|| MailError("the system has no random source".to_owned()))?;
                 let message = build(from, &outgoing, id).map_err(failed)?;
                 sender.send_blocking(Lane::Auth, message).map(|_| ()).map_err(failed)
@@ -206,7 +206,13 @@ fn invalid(message: &str) -> AppMailRefusal {
 fn unbuilt(error: MessageError) -> AppMailRefusal {
     match error {
         MessageError::Build => failed_mail("build", error.to_string()),
-        MessageError::Address | MessageError::Name | MessageError::Subject | MessageError::TooLarge => invalid(&error.to_string()),
+        MessageError::Address
+        | MessageError::Name
+        | MessageError::Subject
+        | MessageError::TooLarge
+        | MessageError::Attachment
+        | MessageError::Origin
+        | MessageError::NoRecipient => invalid(&error.to_string()),
     }
 }
 
@@ -277,7 +283,7 @@ async fn dispatch(transport: &Transport, to: Address, reply_to: Option<Address>,
             }
         }
         Transport::Smtp(parts) => {
-            let outgoing = OutgoingMail { to, reply_to, subject: content.subject, text: content.text, html: content.html };
+            let outgoing = OutgoingMail::single(to, reply_to, content.subject, content.text, content.html);
             let id = random_id().ok_or_else(|| failed_mail("random", "the system has no random source"))?;
             let message = build(&parts.from, &outgoing, id).map_err(unbuilt)?;
             match parts.sender.send(Lane::App, message).await {

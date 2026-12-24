@@ -74,13 +74,7 @@ fn config(port: u16, security: Security, roots: Roots) -> SmtpConfig {
 
 fn message(subject: &str) -> ferrobase_mail::Message {
     let sender = Sender::new("noreply@a.example", None).unwrap();
-    let mail = OutgoingMail {
-        to: parse_address("ann@b.example").unwrap(),
-        reply_to: None,
-        subject: subject.to_owned(),
-        text: "Hello".to_owned(),
-        html: None,
-    };
+    let mail = OutgoingMail::single(parse_address("ann@b.example").unwrap(), None, subject.to_owned(), "Hello".to_owned(), None);
     build(&sender, &mail, random_id().unwrap()).unwrap()
 }
 
