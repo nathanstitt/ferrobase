@@ -77,7 +77,7 @@ try {
 }
 ```
 
-The client sends a write again, with its key, after `server_busy`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error`, `hook_timeout` or `rejected`: the same write would give the same answer. The hook limits count CPU time, so a write that passed a limit passes it again.
+A write with no queue is sent again, with its key, after `server_busy`: 5 times in a row at most, after 1, 2, 4, 8 and 16 s. After that the app gets the error. After `rate_limited` it is sent again every 1 s, and after `read_only` after 2 s or at the next `ready`, until its wait limit (60 s). A write of the offline queue has its own waits: the part "The answers of the server" of the main README has the full table. It does not send a write again after `server_error`, `hook_timeout` or `rejected`: the same write would give the same answer. The hook limits count CPU time, so a write that passed a limit passes it again.
 
 ## Server functions: `call()`
 

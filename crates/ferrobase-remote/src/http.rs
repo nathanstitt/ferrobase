@@ -8,7 +8,7 @@
 //!   environment (a `CONNECT` tunnel: the credential is inside TLS); a loopback `http` origin uses no proxy.
 //! - A read and a keyed write are tried again after a connect failure, a cut answer, 429 and 503, at most
 //!   [`MAX_TRIES`] times; a request of [`RequestKind::Once`] is never sent again; a TLS failure (`tls_failed`) is never
-//!   tried again. A keyed write that was cut once and does not succeed later is `unknown_outcome`. The decisions are
+//!   tried again, and neither is an answer with the code `hook_timeout` ([`is_hook_timeout`]). A keyed write that was cut once and does not succeed later is `unknown_outcome`. The decisions are
 //!   the pure functions [`should_retry`] and [`wait_of`]; the wait itself is [`ClientOptions::pause`].
 //! - The credential is in a [`Credential`] (erased on drop). `Debug` of [`Client`] and the `--verbose` line never show
 //!   it, and no error holds it.
@@ -215,6 +215,14 @@ pub fn should_retry(kind: RequestKind, outcome: &Outcome, tries: u32) -> bool {
         return false;
     }
     matches!(outcome, Outcome::Connect | Outcome::Cut | Outcome::Status(429 | 503))
+}
+
+/// `true` when the error body `body` has the code `hook_timeout`. Such an answer is not tried again, also as a 503: the
+/// hook limits of the server count CPU time, so a repeat passes the same limit again.
+#[must_use]
+pub fn is_hook_timeout(body: Option<&[u8]>) -> bool {
+    body.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .is_some_and(|body| body.get("error").and_then(|error| error.get("code")).and_then(Value::as_str) == Some("hook_timeout"))
 }
 
 /// The wait before the next try after an answer with `headers`: `Retry-After` in seconds, at most [`MAX_WAIT`]; else
@@ -500,7 +508,8 @@ impl Client {
             sent |= outcome == Outcome::Cut;
             let request_id = answer.as_ref().and_then(|(headers, _)| request_id_of(headers));
             self.trace(&method, path, &outcome, request_id.as_deref(), started.elapsed());
-            if should_retry(kind, &outcome, tries) {
+            let same_again = answer.as_ref().is_some_and(|(_, body)| body.as_ref().is_ok_and(|bytes| is_hook_timeout(bytes.as_deref())));
+            if should_retry(kind, &outcome, tries) && !same_again {
                 let wait = answer.as_ref().map_or(DEFAULT_WAIT, |(headers, _)| wait_of(headers));
                 match &self.pause {
                     Some(pause) => pause(wait).await,

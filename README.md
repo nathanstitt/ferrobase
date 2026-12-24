@@ -1592,7 +1592,7 @@ Client error codes: `usage` (2), `insecure_url` (2: plain `http` to a host that 
 
 - The client refuses a plain `http` URL before it sends a credential, except for `localhost` and a loopback address (`insecure_url`). The server keeps its own rule of plain HTTP (see "Behind a reverse proxy").
 - The client sends the credential only to the origin of its context, and follows no redirect: a 3xx answer is `redirect_refused`. For an `https` origin it uses the proxy of the environment variables `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (or their lower-case names); it reads no proxy settings of the system. For a loopback `http` origin it uses no proxy.
-- The client sends a read and a keyed write again after a connect failure, a cut answer, 429 and 503: at most 3 tries, with a wait of `Retry-After` seconds (at most 30) or 1 s. It never sends a call, an upload, or a route other than `GET` and `HEAD` again. A cut after the request was sent gives exit 9 for a write and a call, and 8 for a read.
+- The client sends a read and a keyed write again after a connect failure, a cut answer, 429 and 503: at most 3 tries, with a wait of `Retry-After` seconds (at most 30) or 1 s. A 503 with the code `hook_timeout` is not sent again: the hook limits count CPU time, so a repeat passes the same limit again. The client shows the error at once, with the name of the limit in `reason`. It never sends a call, an upload, or a route other than `GET` and `HEAD` again. A cut after the request was sent gives exit 9 for a write and a call, and 8 for a read.
 - `--verbose` writes one line on stderr for each try: the method, the path, the status (or `no-connection`, `cut`, `tls-failed`), the request id and the time. It never writes a header or a credential.
 
 ### The v1 API
@@ -4104,15 +4104,21 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 
 ### The answers of the server
 
-| Answer | The write | The screen |
+The table gives each answer, what the client does with a write with no queue (`connection.write` of a connection with no `queue`), and what it does with a write of the offline queue. Each write that the client sends again has the same write key, so the server applies it one time at most. While a write waits, the later writes of the connection wait behind it.
+
+| Answer | A write with no queue | A write of the offline queue |
 |---|---|---|
-| `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
-| `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again), `hook_timeout` (the hook limits count CPU time, so the write passes the same limit again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
-| `storage`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
-| `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
-| A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
-| No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
-| No answer, and the server's write key retention is over | Refused with `unknown_outcome`: a resend could apply it twice | The change leaves the screen |
+| `ok` | Resolves | Leaves the queue. The change stays. The server's row takes its place when the stream reaches the commit |
+| `server_busy` | Sent again after 1, 2, 4, 8 and 16 s (5 times). The next `server_busy` rejects the write | Stays. Sent again after 1, 2, 5, 10 and 30 s, then every 60 s. `stalled` after 3 attempts |
+| `storage` | Rejects at once | As `server_busy` |
+| `rate_limited` | Sent again every 1 s. When the wait limit of the write (`MAX_WRITE_WAIT_MS`, 60 s) ends, it rejects with `rate_limited` | Stays. Sent again after 1 s, doubled for each `rate_limited` in a row, at most 30 s. `stalled` after 3 in a row |
+| `read_only` | Sent again after 2 s, or at the next `ready` if that comes first. This counts no attempt. When the wait limit (60 s) ends, it rejects with `read_only` | Stays. Sent again after 2 s, or at the next `ready` if that comes first. This counts no attempt |
+| `server_error` (a hook that throws throws again), `hook_timeout` (the hook limits count CPU time, so the write passes the same limit again), `rejected`, `rule_denied`, `invalid_row`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, and each other code | Rejects at once. Never sent again | Leaves the queue and goes to `refused()`, with `onRefused`. Never sent again by the queue; the app can send it again. The change leaves the screen |
+| `storage`, `server_busy` or `rate_limited`, and a later write of the same connection was applied or its outcome is unknown | Does not apply | Refused with the code of its wait (overtaken). Never sent again, because the server would apply it after the later write. As a refusal on the screen |
+| No answer (the socket closed) | Sent again after the next `ready`. When the wait limit (60 s) ends, it rejects with `unknown_outcome` if it was sent, or with `offline` if it was never sent | Stays. Sent again after the next `ready`. The change stays |
+| No answer, and the server no longer keeps the write key (`--write-key-retention-days`, less `EXPIRY_MARGIN_MS`, 1 h) | Does not apply: the wait limit ends first | Refused with `unknown_outcome`: a resend could apply it two times. The change leaves the screen |
+
+A call (`call()`) is never sent again. A call that was sent and got no answer rejects with `unknown_outcome`: the function may have run.
 
 A write that was never sent has no age limit: it cannot be applied twice. The age of a sent write is measured with the server's clock (`ready.time`, protocol 6), not the device's.
 
