@@ -12,7 +12,7 @@ use ferrobase_router::{
     settings::{DEFAULT_IDLE_MINUTES, PrivMode, RouterSettings, SettingsError, SystemView},
 };
 
-use crate::common::{MINIMAL, mode_of, private_dir, private_dir_in};
+use crate::common::{MINIMAL, mode_of, private_dir};
 
 fn parse(extra: &str) -> Result<RouterSettings, SettingsError> {
     RouterSettings::parse(PathBuf::from("/srv/router"), &format!("{MINIMAL}\n{extra}"))
@@ -364,7 +364,8 @@ fn the_root_has_its_modes_and_owner() {
     );
 
     // A long root is refused: its longest socket path (ruling 3) would not fit; the twin at the limit passes.
-    let short = private_dir_in(Path::new("/tmp"));
+    // The length is the length of the real path (`/private/tmp` on macOS), as the check resolves the parents.
+    let short = private_dir();
     let base_len = short.path().as_os_str().len();
     assert!(base_len + 2 <= MAX_ROOT, "the temporary directory {} is too long for the test", short.path().display());
     let at_limit = short.path().join("r".repeat(MAX_ROOT - base_len - 1));

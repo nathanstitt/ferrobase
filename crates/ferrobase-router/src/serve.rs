@@ -158,9 +158,11 @@ pub fn init_log() -> Result<Delivery, ServeError> {
 ///
 /// A [`ServeError`] of the start.
 pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
-    let settings = RouterSettings::load(root)?;
+    // Once, before each use: the settings, the helper and each path below the root read the real path.
+    let root = crate::root::resolve(root)?;
+    let settings = RouterSettings::load(&root)?;
     let mode = settings.check_uids(&HostSystem)?;
-    let root = Root::check(root, mode)?;
+    let root = Root::check(&root, mode)?;
     // Before the reap and before the bind, which removes the socket of an earlier router.
     let lock = RootLock::take(&root)?;
     if let Some(delivery) = &log {

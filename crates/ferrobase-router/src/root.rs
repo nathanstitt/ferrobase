@@ -220,7 +220,7 @@ pub struct Root {
 impl Root {
     /// Checks the root `path` for the mode `mode` with the router's own uid: its length (ruling 3), and the kind, the
     /// owner and the mode of each entry of [`layout`]. A link is refused. A missing directory that the router makes is
-    /// made with its mode.
+    /// made with its mode. The checked root has the real path of [`resolve`].
     ///
     /// # Errors
     ///
@@ -247,8 +247,15 @@ impl Root {
     }
 }
 
-/// The checks of [`Root::check`] with the uids `uids`.
-fn check_with(path: &Path, mode: PrivMode, uids: Uids) -> Result<Root, RootError> {
+/// The real path of the root `path`: an absolute path in normal form, whose parent directories are resolved
+/// (`realpath`). The root itself is not resolved, so that [`Root::check`] still refuses a root that is a link. Each open
+/// below the root refuses a link on its path (`O_NOFOLLOW`, `SQLITE_OPEN_NOFOLLOW`); a link above the root (`/tmp` on
+/// macOS is a link to `/private/tmp`) is the choice of the operator, so the start resolves it once here.
+///
+/// # Errors
+///
+/// [`RootError::NotAbsolute`], [`RootError::NotNormal`], or [`RootError::Io`] when the parent does not resolve.
+pub fn resolve(path: &Path) -> Result<PathBuf, RootError> {
     if !path.is_absolute() {
         return Err(RootError::NotAbsolute(path.to_path_buf()));
     }
@@ -259,6 +266,17 @@ fn check_with(path: &Path, mode: PrivMode, uids: Uids) -> Result<Root, RootError
     if dots || rebuilt.as_os_str() != path.as_os_str() {
         return Err(RootError::NotNormal(path.to_path_buf()));
     }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(path.to_path_buf());
+    };
+    let parent = fs::canonicalize(parent).map_err(|source| RootError::Io { path: parent.to_path_buf(), source })?;
+    Ok(parent.join(name))
+}
+
+/// The checks of [`Root::check`] with the uids `uids`.
+fn check_with(path: &Path, mode: PrivMode, uids: Uids) -> Result<Root, RootError> {
+    let path = resolve(path)?;
+    let path = path.as_path();
     let len = path.as_os_str().len();
     if len > MAX_ROOT {
         return Err(RootError::TooLong { path: path.to_path_buf(), len });

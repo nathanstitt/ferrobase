@@ -189,13 +189,23 @@ impl Conn {
     ///
     /// On any other error of the write.
     pub(crate) async fn send_or_closed(&mut self, value: &Value) -> bool {
-        let body = serde_json::to_vec(value).unwrap();
+        self.send_raw_or_closed(&serde_json::to_vec(value).unwrap()).await
+    }
+
+    /// [`Conn::send_or_closed`] for the body `body`, with no check of its size. The helper can refuse a frame from its
+    /// length alone and close before the body is written: the socket buffer of macOS (8 KiB) holds less of the body
+    /// than the one of Linux.
+    ///
+    /// # Panics
+    ///
+    /// On any other error of the write.
+    pub(crate) async fn send_raw_or_closed(&mut self, body: &[u8]) -> bool {
         let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
-        frame.extend_from_slice(&body);
+        frame.extend_from_slice(body);
         match self.0.write_all(&frame).await {
             Ok(()) => true,
             Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => false,
-            Err(error) => panic!("the write of {value}: {error}"),
+            Err(error) => panic!("the write of a frame of {} bytes: {error}", body.len()),
         }
     }
 
@@ -405,7 +415,8 @@ async fn h3_frames() {
     timely.send_raw(&body).await;
     assert_eq!(timely.recv().await["answer"], "builds");
     body.push(b' ');
-    timely.send_raw(&body).await;
+    // The helper refuses the frame from its length and closes: the rest of the body can meet that close.
+    timely.send_raw_or_closed(&body).await;
     assert_eq!(code(&timely.recv().await), "limit");
     assert!(timely.closed().await);
     running.session_ended(session).await;

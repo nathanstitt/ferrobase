@@ -265,6 +265,47 @@ async fn t7_durability_and_schema_version() {
     assert!(matches!(error, StoreError::NotAFile(_)), "{error:?}");
 }
 
+/// T9: a root reached through a link in a parent directory (as `/tmp` on macOS, a link to `/private/tmp`) is checked
+/// at its real path, and the store opens below it. A link below the root stays refused: a link at a directory between
+/// the root and the store file, and a link at the store file.
+#[tokio::test]
+async fn t9_a_root_through_a_linked_parent() {
+    let parent = private_dir();
+    let real = parent.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let via = parent.path().join("via");
+    std::os::unix::fs::symlink(&real, &via).unwrap();
+    let linked = via.join("root");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(linked.join("router.toml"), MINIMAL).unwrap();
+    std::fs::set_permissions(linked.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let root = Root::check(&linked, PrivMode::Direct).unwrap();
+    assert_eq!(root.path(), std::fs::canonicalize(&real).unwrap().join("root"));
+    let store = Store::open(&root).unwrap();
+    store.create_org(new_org("acme"), 1).await.unwrap();
+    drop(store);
+
+    // A link at a directory below the root: the open refuses the path, it does not follow the link.
+    let control = root.path().join("control");
+    let moved = root.path().join("control-real");
+    std::fs::rename(&control, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &control).unwrap();
+    assert!(Store::open(&root).is_err(), "a link at control/ below the root is refused");
+    std::fs::remove_file(&control).unwrap();
+    std::fs::rename(&moved, &control).unwrap();
+
+    // A link at the store file below the root.
+    let file = root.path().join(STORE_FILE);
+    let target = root.path().join("control/target.sqlite");
+    std::fs::rename(&file, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    let error = Store::open(&root).map(|_| ()).unwrap_err();
+    assert!(matches!(error, StoreError::NotAFile(_)), "{error:?}");
+}
+
 /// T8: an operation with no end is listed by `open_operations`; an ended operation is not.
 #[tokio::test]
 async fn t8_open_operations() {

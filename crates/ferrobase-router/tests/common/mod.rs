@@ -67,15 +67,21 @@ pub fn unlock_tree(dir: &Path) {
     }
 }
 
-/// A new temporary directory of the test, mode 0700, below `parent`.
+/// A new temporary directory of the test, mode 0700, below `parent`, of the test's own group. On macOS a new directory
+/// takes the group of its parent (`/private/tmp` is of the group `wheel`), not the group of the process as on Linux;
+/// with the test's group on the top, each directory that a test makes below it has the group that the helper checks.
 pub fn private_dir_in(parent: &Path) -> tempfile::TempDir {
-    ferrobase_testlog::private_tempdir_in_with_prefix(parent, "router-")
+    let dir = ferrobase_testlog::private_tempdir_in_with_prefix(parent, "router-");
+    std::os::unix::fs::chown(dir.path(), None, Some(nix::unistd::getegid().as_raw())).unwrap();
+    dir
 }
 
 /// A new temporary directory of the test, mode 0700, below `/tmp`: a short path, so that each socket path of a shard
-/// below it fits `sun_path` (103 bytes on macOS, where the temporary directory of the system is long).
+/// below it fits `sun_path` (103 bytes on macOS, where the temporary directory of the system is long). It is the real
+/// path of `/tmp` (on macOS a link to `/private/tmp`): a test that opens a file below it directly (`Store::open_file`)
+/// gives a path with no link, as the router does for each path below its resolved root.
 pub fn private_dir() -> tempfile::TempDir {
-    private_dir_in(Path::new("/tmp"))
+    private_dir_in(&std::fs::canonicalize("/tmp").unwrap())
 }
 
 /// The smallest `router.toml`: the keys that have no default.
