@@ -14,7 +14,8 @@ export const unsetEnv = String(process.env.FIXTURE_NOT_SET)
 // The identity of the bundle that runs: e2e-native/run.sh gives each build a new value, which the build inlines into
 // the code (a public env value), and checks the value in the start line. An app copy that runs another bundle logs
 // another value. A build without the value (build-binaries.sh) logs `undefined`.
-const buildNonce = String(process.env.FERROBASE_PUBLIC_E2E_NONCE)
+// The flow files-save also names the saved file with it (app/files.tsx), so the runner finds this run's file.
+export const buildNonce = String(process.env.FERROBASE_PUBLIC_E2E_NONCE)
 
 // The bundles of the flow `ota` (e2e-native/run.sh, Task 20): the label names the bundle in the start line (E, A, B,
 // …; `undefined` in the other builds), and the fail mode makes app/_layout.tsx throw or hang before the root layout.

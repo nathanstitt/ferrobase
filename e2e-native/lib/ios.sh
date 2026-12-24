@@ -216,3 +216,29 @@ app_stop() {
 
 orientation_prepare() { :; }
 orientation_restore() { :; }
+
+# The flow files-save-ios saves into "On My iPhone" of the Files app. On the simulator that folder is a directory of the
+# host, below a shared app group of the device: `File Provider Storage`. saved_file_path <name>: the path of each file
+# <name> there.
+saved_file_path() {
+    find "$HOME/Library/Developer/CoreSimulator/Devices/$DEVICE/data/Containers/Shared/AppGroup" \
+        -path '*/File Provider Storage/*' -type f -name "$1"
+}
+
+# saved_file_sha256 <name>: the SHA-256 of the saved file <name> (nothing and not 0 when there is not exactly one).
+saved_file_sha256() {
+    local found
+    found=$(saved_file_path "$1") || return 1
+    [ -n "$found" ] && [ "$(grep -c . <<< "$found")" = 1 ] || return 1
+    shasum -a 256 "$found" | awk '{ print $1 }'
+}
+
+# saved_file_remove <name>: deletes each saved file <name> (the Files storage is not the app's, so a new install
+# keeps it).
+saved_file_remove() {
+    local found file
+    found=$(saved_file_path "$1") || return 1
+    while IFS= read -r file; do
+        [ -z "$file" ] || rm -f "$file" || return 1
+    done <<< "$found"
+}

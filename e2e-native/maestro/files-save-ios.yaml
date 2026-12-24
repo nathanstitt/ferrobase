@@ -1,0 +1,78 @@
+# saveFile of @ferrobase/client/files on iOS (app/files.tsx): the Files export (UIDocumentPickerViewController for
+# exporting, as a copy). The page downloads the 300 MiB body (G95), then opens the dialog with the name
+# fixture-save-<nonce of the run>.bin. Save 1: Cancel (`save-1:cancelled`). Save 2: a swipe down closes the sheet with
+# no delegate call (`save-2:cancelled`, settled once, and the next save is not Busy). Save 3: On My iPhone, then Save
+# (`save-3:saved`). After each save the page checks that the private copy is gone. The runner then reads the SHA-256
+# of the saved file in the simulator's Files storage on the host and deletes it (run.sh, lib/ios.sh).
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: files-open.yaml
+- tapOn:
+    id: "files-save-prepare"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save-prepare"
+        text: "save-prepare:(pass|fail)"
+    timeout: 600000
+- assertVisible:
+    id: "files-result-save-prepare"
+    text: "save-prepare:pass"
+# Save 1: Cancel.
+- tapOn:
+    id: "files-save"
+- extendedWaitUntil:
+    visible: "Cancel"
+    timeout: 30000
+- tapOn: "Cancel"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save"
+        text: "save-1:.*"
+    timeout: 30000
+- assertVisible:
+    id: "files-result-save"
+    text: "save-1:cancelled"
+# Save 2: a swipe down on the sheet.
+- tapOn:
+    id: "files-save"
+- extendedWaitUntil:
+    visible: "Cancel"
+    timeout: 30000
+- swipe:
+    start: 50%, 15%
+    end: 50%, 95%
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save"
+        text: "save-2:.*"
+    timeout: 30000
+- assertVisible:
+    id: "files-result-save"
+    text: "save-2:cancelled"
+# Save 3: the local folder of the Files app, then Save.
+- tapOn:
+    id: "files-save"
+- extendedWaitUntil:
+    visible: "Cancel"
+    timeout: 30000
+- runFlow:
+    when:
+        visible: "Browse"
+    commands:
+        - tapOn: "Browse"
+- runFlow:
+    when:
+        visible: "On My iPhone"
+    commands:
+        - tapOn: "On My iPhone"
+- tapOn: "Save|Move"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-save"
+        text: "save-3:.*"
+    timeout: 600000
+- assertVisible:
+    id: "files-result-save"
+    text: "save-3:saved"
+- runFlow: mark.yaml

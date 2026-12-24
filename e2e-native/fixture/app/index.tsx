@@ -76,6 +76,9 @@ export default function Home() {
             <Link testID="go-live" href="/live">
                 <Text>Live query</Text>
             </Link>
+            <Link testID="go-files" href="/files">
+                <Text>Files</Text>
+            </Link>
         </View>
     )
 }

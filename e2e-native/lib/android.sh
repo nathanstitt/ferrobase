@@ -245,6 +245,19 @@ app_stop() {
     adb_device shell am force-stop "$APP_ID"
 }
 
+# The flow files-save-android saves into the Downloads folder of DocumentsUI, which is /sdcard/Download/ for the
+# shell. saved_file_sha256 <name>: the SHA-256 of the saved file <name> (nothing and not 0 when it is missing).
+saved_file_sha256() {
+    local out
+    out=$(adb_device shell sha256sum "/sdcard/Download/$1" | tr -d '\r') || return 1
+    awk '{ print $1 }' <<< "$out"
+}
+
+# saved_file_remove <name>: deletes the saved file <name> (the folder is not the app's, so a new install keeps it).
+saved_file_remove() {
+    adb_device shell rm -f "/sdcard/Download/$1"
+}
+
 # Maestro's setOrientation needs the automatic rotation off.
 orientation_prepare() { adb_device shell settings put system accelerometer_rotation 0; }
 orientation_restore() { adb_device shell settings put system accelerometer_rotation 1 || true; }

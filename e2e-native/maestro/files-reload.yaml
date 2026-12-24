@@ -1,0 +1,64 @@
+# A JS reload during a download (app/files.tsx, lib/files-cases.ts reloadCheck). The page starts a download of the
+# slow body to reload.bin; after the first progress event (`reload:running`: one part file) the flow taps reload, and
+# One.Updates.reload() starts a new JS context while the native download of the old one still runs. The new page then
+# checks the part file of the old download, runs a new download in the same directory (its start deletes only the
+# part files whose lock it can take), and checks again. `reload-check:pass` means kept (the part file stays while the
+# old download runs: the lock holds across the reload) or gone (the old download ended cleanly with its context); the
+# log line says which. Then /slow-stop ends the old download. The step has two start lines (run.sh: launches 2).
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: files-open.yaml
+- tapOn:
+    id: "files-reload-start"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-reload"
+        text: "reload:(running|fail)"
+    timeout: 60000
+- assertVisible:
+    id: "files-result-reload"
+    text: "reload:running"
+- tapOn:
+    id: "files-reload"
+# The new context: the old page shows `reload:running` until it goes, so wait for the result of a new page
+# (`reload:none`) or for Home (when the router of the new context starts at /), or for a failed reload.
+- extendedWaitUntil:
+    visible: "reload:none|reload:fail|Ferrobase fixture"
+    timeout: 60000
+- assertNotVisible: "reload:fail"
+- runFlow:
+    when:
+        visible: "Ferrobase fixture"
+    commands:
+        - tapOn:
+            id: "go-files"
+- extendedWaitUntil:
+    visible:
+        id: "files-status"
+        text: "files:(ready|error.*)"
+    timeout: 15000
+- assertVisible:
+    id: "files-status"
+    text: "files:ready"
+- tapOn:
+    id: "files-reload-check"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-reload-check"
+        text: "reload-check:(pass|fail)"
+    timeout: 60000
+- assertVisible:
+    id: "files-result-reload-check"
+    text: "reload-check:pass"
+- tapOn:
+    id: "files-slow-stop"
+- extendedWaitUntil:
+    visible:
+        id: "files-result-slow-stop"
+        text: "slow-stop:(pass|fail)"
+    timeout: 60000
+- assertVisible:
+    id: "files-result-slow-stop"
+    text: "slow-stop:pass"
+- runFlow: mark.yaml
