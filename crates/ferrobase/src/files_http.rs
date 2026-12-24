@@ -532,7 +532,7 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
     };
     // The files service is taken after the body, so that a slow body does not hold an old service.
     let Some(files) = (service.files)() else { return busy() };
-    let ids = match serde_json::from_slice::<SignRequest>(&bytes) {
+    let ids = match ferrobase_json::from_slice::<SignRequest>(&bytes) {
         Ok(request) if (1..=SIGN_IDS).contains(&request.ids.len()) => request.ids,
         Ok(_) => return refuse(400, "invalid_request", "send 1 to 100 ids"),
         Err(_) => return refuse(400, "invalid_request", "the body must be {\"ids\": [...]} with texts"),

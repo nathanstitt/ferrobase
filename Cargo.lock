@@ -2008,6 +2008,7 @@ dependencies = [
  "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-log",
  "ferrobase-mail",
