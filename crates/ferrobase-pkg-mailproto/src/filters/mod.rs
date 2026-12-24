@@ -5,6 +5,7 @@
 
 pub mod builtin;
 pub mod clamav;
+pub mod registry;
 pub mod rspamd;
 
 use crate::auth_results::AuthResults;
@@ -45,8 +46,24 @@ pub const TEMPFAIL_CODE: &str = "4.7.1";
 /// The reply text of a `tempfail`.
 pub const TEMPFAIL_TEXT: &str = "Temporary failure of the message filters, try again later";
 
-/// The code of a reason that has no character of `[a-z0-9]` or `_` after the map of [`ReasonCode::new`] (an empty text).
+/// The code of an empty reason text ([`ReasonCode::new`]).
 pub const UNKNOWN_REASON: &str = "unknown";
+
+/// The prefix of the score reason of a DNSBL listing (`dnsbl_<zone>`, ruling N-1).
+pub const DNSBL_REASON_PREFIX: &str = "dnsbl_";
+
+/// The prefixes of the reason codes that a step of the chain makes (rulings N-1 and M-2): ClamAV, rspamd, a failure
+/// of the `mailproto.filters` step, and a DNSBL listing.
+pub const STEP_REASON_PREFIXES: [&str; 4] = ["clamav_", "rspamd_", "registry_", DNSBL_REASON_PREFIX];
+
+/// True for a reason code that only a step of the chain gives (ruling M-2): [`VIRUS_REASON`], the DMARC reasons, and
+/// each code with a prefix of [`STEP_REASON_PREFIXES`]. The result check of `mailproto.filters`
+/// ([`crate::registries::check_filter_result`]) refuses these codes, so that the row of a message cannot show a step
+/// that did not occur.
+#[must_use]
+pub fn is_reserved_reason(code: &str) -> bool {
+    code == VIRUS_REASON || builtin::ACTION_REASONS.contains(&code) || STEP_REASON_PREFIXES.iter().any(|prefix| code.starts_with(prefix))
+}
 
 /// One reason code of a [`FilterResult`] (Task 9 fix round 2, N-1): 1 to
 /// [`MAX_REASON_CHARS`](crate::store::deliver::MAX_REASON_CHARS) bytes of `[a-z0-9_]`, the form that the index row
@@ -188,6 +205,18 @@ impl FilterResult {
         }
     }
 
+    /// The action `discard` (the message is accepted and not stored), unless the action is stronger already. It has no
+    /// SMTP code: the sender gets the reply of an accepted message.
+    fn discard_action(&mut self) {
+        if action_rank(self.action) < action_rank(Verdict::Discard) {
+            self.action = Verdict::Discard;
+            self.verdict = Verdict::Discard;
+            self.smtp_reply = None;
+            self.smtp_code = None;
+            self.smtp_text = None;
+        }
+    }
+
     /// The action `virus` with the reason [`VIRUS_REASON`]. No later step changes it (spec 14.1 item 4).
     fn virus_action(&mut self) {
         self.action = Verdict::Virus;
@@ -226,10 +255,11 @@ impl FilterResult {
 }
 
 /// True for the reason of an action or of a step, which [`FilterResult::push_step_reason`] keeps when the list is full:
-/// `virus`, the DMARC reasons, and each `clamav_` and `rspamd_` reason.
+/// each reserved code ([`is_reserved_reason`]) but a DNSBL reason. A DNSBL reason is a score reason: up to 16 zones can
+/// list a client, and a list that is full of them must still have a place for a virus.
 fn is_step_reason(reason: &ReasonCode) -> bool {
     let reason = reason.as_str();
-    reason == VIRUS_REASON || builtin::ACTION_REASONS.contains(&reason) || reason.starts_with("clamav_") || reason.starts_with("rspamd_")
+    is_reserved_reason(reason) && !reason.starts_with(DNSBL_REASON_PREFIX)
 }
 
 /// The order of the verdicts that the thresholds can give: `accept` < `junk` < `reject`.
@@ -299,13 +329,12 @@ enum Next {
 }
 
 impl Step {
-    /// The result after this step. The registry (Task 10) is not built in this part of the plan: it gives `current`
-    /// with no change.
+    /// The result after this step. The registry is the last step, so it has no [`Next::Stop`].
     async fn run(self, inst: &MailInstance, input: &FilterInput<'_>, current: FilterResult) -> (FilterResult, Next) {
         match self {
             Step::Clamav => clamav_step(inst, input, current).await,
             Step::Rspamd => rspamd_step(inst, input, current).await,
-            Step::Registry => (current, Next::Go),
+            Step::Registry => (registry::call_filters(inst, input, current).await, Next::Go),
         }
     }
 }

@@ -92,7 +92,7 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
         // The code is `dnsbl_` and the zone in the form of `ReasonCode::new`: lower case, `_` for each other byte, at
         // most 64 bytes (Task 9 fix round 2, N-1).
         for zone in &input.dnsbl.listed {
-            add(&mut result, &format!("dnsbl_{zone}"), settings.dnsbl_score);
+            add(&mut result, &format!("{}{zone}", super::DNSBL_REASON_PREFIX), settings.dnsbl_score);
         }
     }
     match dmarc_action(&mut result.auth, settings) {

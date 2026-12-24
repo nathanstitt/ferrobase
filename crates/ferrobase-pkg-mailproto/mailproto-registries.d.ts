@@ -24,9 +24,15 @@ declare module 'ferrobase:server' {
         | {
               verdict?: MailprotoVerdict
               score?: number
-              /** At most 64 characters of `[a-z0-9_]`. */
+              /**
+               * 1 to 64 characters of `[a-z0-9_]`. The codes of the steps of the chain (`virus`, `dmarc_reject`,
+               * `dmarc_quarantine`, and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`) are refused.
+               */
               reason?: string
-              /** An enhanced status code of class 4 or 5, for example `5.7.1`. */
+              /**
+               * An enhanced status code, for example `5.7.1`: only with the verdict `reject` (class 5) or `tempfail`
+               * (class 4).
+               */
               smtpCode?: string
           }
 

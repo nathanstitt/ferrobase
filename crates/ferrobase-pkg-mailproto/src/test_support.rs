@@ -160,7 +160,8 @@ impl MailHarness {
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
-    /// imports `ferrobase:server`), and whose catalogue has the registry `mailproto.extract`. The context gives the pool.
+    /// imports `ferrobase:server`), and whose catalogue has the registries `mailproto.extract` and `mailproto.filters`.
+    /// The context gives the pool.
     ///
     /// # Panics
     /// When a part does not start: this is a test helper.
@@ -510,13 +511,14 @@ impl SeedServices for NoSeedServices {
 /// The name of the JS package of [`MailHarness::with_registry`].
 const REGISTRY_APP: &str = "crm";
 
-/// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has `mailproto.extract`: one shared thread.
+/// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has `mailproto.extract` and
+/// `mailproto.filters`: one shared thread.
 /// With `one_place`, the registry calls have one place and no wait for it.
 fn registry_pool(database: &Arc<Database>, code: &str, one_place: bool) -> Arc<Pool> {
     let app = PackageName::parse(REGISTRY_APP).expect("the package name");
     let bundle = Bundle::single(app, code, None, "mailproto-test");
     let mut settings = PoolSettings {
-        registries: Catalogue::new(&[crate::EXTRACT]).expect("the catalogue"),
+        registries: Catalogue::new(&[crate::EXTRACT, crate::FILTERS]).expect("the catalogue"),
         write_runtimes: 2,
         server_sessions: 1,
         shared_threads: 1,

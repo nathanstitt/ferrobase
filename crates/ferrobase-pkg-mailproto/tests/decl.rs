@@ -421,9 +421,9 @@ fn registry_results_have_the_spec_shapes() {
     for good in [
         json!(null),
         json!({}),
-        json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" }),
-        // Spec 23.1: "at most 64 characters", so an empty reason passes, and the verdict stays.
-        json!({ "verdict": "reject", "reason": "" }),
+        json!({ "verdict": "reject", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" }),
+        json!({ "verdict": "tempfail", "smtpCode": "4.7.1" }),
+        json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1" }),
         json!({ "reason": "a".repeat(64) }),
     ] {
         assert!(check_filter_result(&good).is_ok(), "{good}");
@@ -432,7 +432,14 @@ fn registry_results_have_the_spec_shapes() {
         (json!({ "verdict": "virus" }), "$.verdict"),
         (json!({ "reason": "Has Space" }), "$.reason"),
         (json!({ "reason": "a".repeat(65) }), "$.reason"),
+        // Plan mail-3, ruling 21: a reason has 1 to 64 characters, and a step's code is not a filter's reason (M-2).
+        (json!({ "verdict": "reject", "reason": "" }), "$.reason"),
+        (json!({ "reason": "rspamd_reject" }), "$.reason"),
         (json!({ "smtpCode": "2.0.0" }), "$.smtpCode"),
+        // Ruling 21: an `smtpCode` needs the verdict `reject` (class 5) or `tempfail` (class 4).
+        (json!({ "verdict": "junk", "smtpCode": "5.7.1" }), "$.smtpCode"),
+        (json!({ "verdict": "reject", "smtpCode": "4.7.1" }), "$.smtpCode"),
+        (json!({ "smtpCode": "5.7.1" }), "$.smtpCode"),
         (json!({ "score": "1" }), "$.score"),
         (json!({ "other": 1 }), "$.other"),
         (json!("accept"), "$"),

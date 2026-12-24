@@ -610,23 +610,16 @@ async fn every_reason_fits_the_index_row() {
 
 /// Task 9 fix round 2 (coordinator ruling): an odd code of a step never makes a message unstored. `ReasonCode::new`
 /// maps it (lower case, `_` for each other byte, at most 64 bytes, `unknown` for an empty text), and `store_copy`
-/// stores the message with the mapped codes.
+/// stores the message with the mapped codes. The store comes before the asserts of the map (Task 10, M-1), so a map
+/// that is not done fails at the store.
 #[tokio::test]
 async fn odd_step_codes_are_stored() {
-    assert_eq!(ReasonCode::new("Odd:Code.with-Chars"), "odd_code_with_chars");
-    assert_eq!(ReasonCode::new(&"A".repeat(100)).as_str(), "a".repeat(64));
-    assert_eq!(ReasonCode::new(""), "unknown");
-    assert_eq!(ReasonCode::new("b\u{fc}cher"), "b__cher", "each byte of a non-ASCII character is one _");
-    assert_eq!(ReasonCode::new("spf_pass"), "spf_pass", "a good code stays");
-
     let (h, inst) = instance(&[("dnsbl.action", "score")], &[]).await;
     let long_zone = "Q".repeat(100);
     let zones = DnsblResult { listed: vec!["Odd:Code.with-Chars".to_string(), long_zone] };
     let raw = clean();
     let result = chain_with(&inst, &raw, &passing(), &zones, InboundPath::Smtp).await;
     let codes: Vec<String> = result.reasons.iter().map(ToString::to_string).collect();
-    let long_code = format!("dnsbl_{}", "q".repeat(58));
-    assert_eq!(codes, ["dnsbl_odd_code_with_chars".to_string(), long_code]);
 
     let user = h.make_user("ann", "member");
     let mailbox = test_id("box-ann");
@@ -666,6 +659,14 @@ async fn odd_step_codes_are_stored() {
     assert!(matches!(stored, Ok(CopyOutcome::Stored { .. })), "{stored:?}");
     let row = system.get("mailproto/messages", &meta.id).expect("the read").expect("the row");
     assert_eq!(row.get("reasons"), Some(&text(&codes.join(" "))));
+
+    let long_code = format!("dnsbl_{}", "q".repeat(58));
+    assert_eq!(codes, ["dnsbl_odd_code_with_chars".to_string(), long_code]);
+    assert_eq!(ReasonCode::new("Odd:Code.with-Chars"), "odd_code_with_chars");
+    assert_eq!(ReasonCode::new(&"A".repeat(100)).as_str(), "a".repeat(64));
+    assert_eq!(ReasonCode::new(""), "unknown");
+    assert_eq!(ReasonCode::new("b\u{fc}cher"), "b__cher", "each byte of a non-ASCII character is one _");
+    assert_eq!(ReasonCode::new("spf_pass"), "spf_pass", "a good code stays");
 }
 
 /// V6: the headers of the request (ruling 19): `IP`, `Helo`, `From`, one `Rcpt` for each recipient, `Hostname`,

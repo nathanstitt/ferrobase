@@ -121,6 +121,18 @@ pub fn header_block_len(raw: &[u8]) -> usize {
     Fields::of(raw).last().map_or(0, |field| field.end)
 }
 
+/// The name and the value of each field of the top header block of `raw`, in order, with the line model of
+/// [`strip_own_auth_results`]: the input of a `mailproto.filters` entry (plan mail-3, ruling 20). The name is the bytes
+/// before the colon, the value the bytes after it to the end of the field, with its folds and its last line end.
+pub(crate) fn header_fields(raw: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    Fields::of(raw).map(move |field| {
+        let bytes = raw.get(field.start..field.end).unwrap_or_default();
+        let name = bytes.get(..field.colon).unwrap_or_default();
+        let value = bytes.get(field.colon.saturating_add(1)..).unwrap_or_default();
+        (name, value)
+    })
+}
+
 /// The received bytes with our own `Authentication-Results` removed, and their one parse (ruling 28).
 #[derive(Debug, Clone)]
 pub struct Prepared {
