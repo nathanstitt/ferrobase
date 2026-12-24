@@ -2056,6 +2056,57 @@ jobs.define('accessor', async () => {{
     );
 }
 
+/// g123 fix round 2: the JS half reads each entry of `fields` once, and the request holds the value that it checked: a
+/// Proxy whose `get` gives another value than its descriptor cannot slip a number past the check.
+#[test]
+fn a_proxy_cannot_give_the_request_other_fields_than_the_check_saw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('proxy', async () => {{
+    const names = new Proxy(['title'], {{ get(target, key, receiver) {{ return key === '0' ? 1 : Reflect.get(target, key, receiver) }} }})
+    const found = await db.find('notes/notes', {{ fields: names }})
+    const got = await db.get('notes/notes', '{n1}', {{ fields: names }})
+    return [keys(found[0]), keys(got)]
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("proxy", "null").map(|text| json(&text)), Ok(serde_json::json!(["_version,id,title", "_version,id,title"])));
+}
+
+/// g123 fix round 2, the second layer: a request that skips the JS checks (`__test.request`) with a bad entry of
+/// `fields` or a bad expand item is `invalid_request` of Rust, never `server_error` and never ignored.
+#[test]
+fn rust_refuses_a_bad_field_list_that_skips_the_js_checks() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('raw', async () => {{
+    const ask = async (request) => JSON.parse(await __test.request(JSON.stringify({{ name: 'db.x', view: 'global', as: null, collection: 'notes/notes', ...request }})))
+    const requests = [
+        {{ op: 'find', fields: ['title', 1] }},
+        {{ op: 'find', fields: 'title' }},
+        {{ op: 'get', id: '{n1}', fields: [null] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }},
+        {{ op: 'find', expand: [{{ path: 1, fields: [] }}] }},
+        {{ op: 'find', expand: [{{ path: 'x' }}] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: [2] }}] }},
+        {{ op: 'find', expand: [3] }},
+    ]
+    const out = []
+    for (const request of requests) {{
+        const answer = await ask(request)
+        out.push(answer.error === undefined ? 'ran' : answer.error.code)
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let i = "invalid_request";
+    assert_eq!(server.run("raw", "null").map(|text| json(&text)), Ok(serde_json::json!([i, i, i, i, i, i, i, i])));
+}
+
 /// g123 fix round 1: an entry of `fields` (also of the `fields` of an expand item) that is not a string is a `TypeError`
 /// that names the entry by its index and its kind; an expand item with a symbol key or an accessor is a `TypeError`.
 #[test]

@@ -584,6 +584,24 @@ jobs.define('twice', async () => {
     assert_eq!(server.ran("twice"), Ok(json!(["invalid_request", "invalid_request", "invalid_request"])));
 }
 
+/// g123 fix round 2: an expand item that is a Proxy gives the request the values of its descriptors, read once: a `get`
+/// that gives another list than the descriptor cannot widen the fields of the node.
+#[test]
+fn a_proxy_expand_item_gives_the_values_that_were_checked() {
+    let server = server(
+        "jobs.define('proxy', async () => {
+    const item = new Proxy({ path: 'author', fields: ['name'] }, {
+        get(target, key, receiver) { return key === 'fields' ? ['name', 'owner'] : Reflect.get(target, key, receiver) },
+    })
+    const notes = await db.find('notes/notes', { expand: [item] })
+    const n1 = notes.find((n) => n.title === 'n1')
+    return Object.keys(n1.expand.author).sort().join(',')
+})
+",
+    );
+    assert_eq!(server.ran("proxy"), Ok(json!("_version,id,name")));
+}
+
 /// g123 guard (R4): a user that lists a field with a field read rule sees it only where the rule lets it, as in a read
 /// with no list; the rule's own column (`owner`) is read for the rule and is not returned.
 #[test]

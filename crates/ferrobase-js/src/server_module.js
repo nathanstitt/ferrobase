@@ -1858,32 +1858,46 @@ function kindOf(value) {
 }
 
 /**
- * Checks the ORIGINAL list `list` of field names (before the copy, whose strict writer would give `invalid_row` for an
- * entry that is not JSON): an array whose entries are all strings, as data properties. An error names the entry.
+ * The length of the array `list`, from its own `length` descriptor, so that a Proxy's `get` is never asked; `label`
+ * names the list in the error.
  */
-function checkFieldNames(name, list, label) {
+function ownLength(name, list, label) {
+    const length = ownData(name, list, 'length', `${label}.length`)
+    if (typeof length !== 'number') throw typeError(name, `${label} must be an array`)
+    return length
+}
+
+/**
+ * The copy of a list of field names, made in ONE pass over the original: each entry is read once, from its own data
+ * descriptor, checked to be a string, and that same value goes into the copy (an array with no prototype). A second read
+ * (the copy of `plainValue`) could get another value from a Proxy than the check saw. An error names the entry.
+ */
+function copyFieldNames(name, list, label) {
     if (!ArrayIsArray(list)) throw typeError(name, `${label} must be an array of field names`)
-    for (let i = 0; i < list.length; i++) {
+    const length = ownLength(name, list, label)
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
         const entry = ownData(name, list, StringConstructor(i), `${label}[${i}]`)
         if (typeof entry !== 'string') throw typeError(name, `${label}[${i}] is ${kindOf(entry)}, not a field name`)
+        append(out, entry)
     }
+    return out
 }
 
 /** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
 function fieldsOption(name, options) {
     const fields = ownOption(name, options, 'fields')
     if (fields === undefined || fields === null) return null
-    checkFieldNames(name, fields, 'fields')
-    return plainValue(fields, 'fields')
+    return copyFieldNames(name, fields, 'fields')
 }
 
 /**
- * Checks one ORIGINAL item of `expand`: a path, or a plain object whose own keys are exactly `path` (a string) and
- * `fields` (an array of field names), both data properties, for the fields of the last node of the path. A symbol key is
- * refused here, since the copy would drop it.
+ * The copy of one item of `expand`, made in one pass as `copyFieldNames`: a path, or a plain object whose own keys are
+ * exactly `path` (a string) and `fields` (an array of field names), both data properties, for the fields of the last
+ * node of the path. A symbol key, another key and an accessor are refused.
  */
-function checkExpandItem(name, item, label) {
-    if (typeof item === 'string') return
+function copyExpandItem(name, item, label) {
+    if (typeof item === 'string') return item
     const why = 'an expand item is a path or an object { path, fields }'
     if (!isPlainObject(item)) throw typeError(name, `${label} is ${kindOf(item)}: ${why}`)
     const keys = ReflectOwnKeys(item)
@@ -1895,7 +1909,7 @@ function checkExpandItem(name, item, label) {
     if (typeof path !== 'string') throw typeError(name, `${label}.path must be a string`)
     const fields = ownData(name, item, 'fields', `${label}.fields`)
     if (fields === undefined) throw typeError(name, `${label} has no fields: ${why}`)
-    checkFieldNames(name, fields, `${label}.fields`)
+    return { __proto__: null, path, fields: copyFieldNames(name, fields, `${label}.fields`) }
 }
 
 /** The `expand` option of `db.find`: a list of paths and `{ path, fields }` objects, or null when it is not given. */
@@ -1903,8 +1917,13 @@ function expandOption(name, options) {
     const expand = ownOption(name, options, 'expand')
     if (expand === undefined || expand === null) return null
     if (!ArrayIsArray(expand)) throw typeError(name, 'expand must be an array')
-    for (let i = 0; i < expand.length; i++) checkExpandItem(name, ownData(name, expand, StringConstructor(i), `expand[${i}]`), `expand[${i}]`)
-    return plainValue(expand, 'expand')
+    const length = ownLength(name, expand, 'expand')
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const label = `expand[${i}]`
+        append(out, copyExpandItem(name, ownData(name, expand, StringConstructor(i), label), label))
+    }
+    return out
 }
 
 function findOptions(name, collection, options) {

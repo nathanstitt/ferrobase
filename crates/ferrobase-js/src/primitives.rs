@@ -432,31 +432,37 @@ fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError>
 }
 
 /// A list of field names (`fields` of `db.get` and `db.find`, and of an expand item); `None` when it is not given. The
-/// JS half checks the type, and the data core checks each name against the schema.
+/// JS half checks the type first; a list that is not of strings still comes here from a request that skipped the JS
+/// half, so it is `invalid_request` (the second layer), never ignored. The data core checks each name against the schema.
 fn fields_of(value: Option<&Value>, name: &str) -> Result<Option<Vec<String>>, DbError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "a name of fields is text")))
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid_read(name, "fields: each entry is a field name")))
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
-        Some(_) => Err(invalid(name, "fields is a list of field names")),
+        Some(_) => Err(invalid_read(name, "fields must be a list of field names")),
     }
 }
 
-/// One item of `expand`: a path, or `{ path, fields }`.
+/// One item of `expand`: a path, or an object with exactly the keys `path` and `fields` (ruling R5). Any other form is
+/// `invalid_request`, as `fields_of`: an unknown key is refused, never ignored.
 fn expand_item(item: &Value, name: &str) -> Result<(String, Option<Vec<String>>), DbError> {
+    const WHY: &str = "expand: each item is a path or an object { path, fields }";
     match item {
         Value::String(path) => Ok((path.clone(), None)),
         Value::Object(object) => {
-            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| invalid(name, "an expand item has a text path"))?;
+            if object.len() != 2 || !object.contains_key("path") || !object.contains_key("fields") {
+                return Err(invalid_read(name, WHY));
+            }
+            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| invalid_read(name, WHY))?;
             let Some(fields) = fields_of(object.get("fields"), name)? else {
-                return Err(invalid(name, "an expand item object has a list of fields"));
+                return Err(invalid_read(name, WHY));
             };
             Ok((path.to_string(), Some(fields)))
         }
-        _ => Err(invalid(name, "an expand item is a path or an object { path, fields }")),
+        _ => Err(invalid_read(name, WHY)),
     }
 }
 
