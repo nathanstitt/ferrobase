@@ -16,21 +16,27 @@
 //!
 //! The live test also joins `_sessions`: the session must be live. This join is only a second guard against a missed
 //! write of `ended_at`. The rule does not depend on it.
+//!
+//! [`Auth::operator_step_up`] is the step-up check of each operator change (ruling 10). An API token presents its grant
+//! there. The check and the use of the grant are one write. The check also reads the users row at the time of the use.
+//! A disabled user, a deleted user or a user who is not a superuser now cannot use a grant.
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::WriteError;
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::{
-    AuthError, AuthResult,
+    AuthError, AuthResult, api_tokens,
     api_tokens::new_id,
     events::Source,
-    operator::{OperatorEvent, OperatorGroup, record_operator_in, record_operator_refusal_in},
+    operator::{GroupSet, OperatorEvent, OperatorGroup, TokenStepUp, record_operator_in, record_operator_refusal_in},
     random,
     service::{Actor, Auth, Caller},
+    sessions::FailureBound,
 };
 
 /// The fixed prefix of a grant text (owner item O5). Secret scanners and scripts use it, so no setting changes it.
@@ -380,5 +386,370 @@ impl Auth {
             })
             .map_err(storage)?;
         Ok(revoked)
+    }
+}
+
+/// What a change asks of the step-up check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpNeed {
+    /// A session proof, or a grant for an API token.
+    Grantable,
+    /// A session proof only. No API token passes, with or without a grant.
+    SessionOnly,
+}
+
+/// One operator change for the step-up check.
+#[derive(Debug, Clone, Copy)]
+pub struct OperatorCall<'a> {
+    /// The group that the change needs.
+    pub group: &'a OperatorGroup,
+    /// The function of the change.
+    pub function: &'a str,
+    /// What the change asks of the check.
+    pub need: StepUpNeed,
+}
+
+/// What let a change pass the step-up check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepUpProof {
+    /// The fresh step-up proof of the caller's session.
+    Session,
+    /// The grant `id`, now used for this change.
+    Grant {
+        /// The id of the grant.
+        id: String,
+    },
+    /// An API token with `api.tokenStepUp = off` and no grant.
+    NotRequired,
+}
+
+/// Why a grant, or the lack of one, did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GrantReason {
+    /// An API token made a change with no grant.
+    Missing,
+    /// The text is not a grant of this server.
+    Unknown,
+    /// The grant is of another user.
+    OtherUser,
+    /// The grant is of another group or function.
+    OtherScope,
+    /// The grant expired.
+    Expired,
+    /// The grant was of one use, and it was used.
+    Used,
+    /// The grant was revoked.
+    Revoked,
+    /// The grant ended, its session ended, or its user is disabled.
+    Ended,
+    /// The change needs a session proof. An API token cannot make it.
+    SessionOnly,
+}
+
+impl GrantReason {
+    /// The code of the reason, as the answer and the event give it.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            GrantReason::Missing => "grant_missing",
+            GrantReason::Unknown => "grant_unknown",
+            GrantReason::OtherUser => "grant_other_user",
+            GrantReason::OtherScope => "grant_other_scope",
+            GrantReason::Expired => "grant_expired",
+            GrantReason::Used => "grant_used",
+            GrantReason::Revoked => "grant_revoked",
+            GrantReason::Ended => "grant_ended",
+            GrantReason::SessionOnly => "session_only",
+        }
+    }
+}
+
+/// A refusal of the step-up check: the error, and the reason when a grant caused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorRefusal {
+    /// The error of the answer.
+    pub error: AuthError,
+    /// The reason of a `reauth_required` that a grant (or no grant) caused. `None` for each other refusal.
+    pub reason: Option<GrantReason>,
+}
+
+impl OperatorRefusal {
+    fn plain(error: AuthError) -> OperatorRefusal {
+        OperatorRefusal { error, reason: None }
+    }
+
+    /// The `reauth_required` of `reason`. The message names the reason only, never the text of a grant.
+    fn reauth(reason: GrantReason) -> OperatorRefusal {
+        let message = match reason {
+            GrantReason::Missing => "an API token needs a step-up grant in the header X-Ferrobase-Step-Up".to_string(),
+            GrantReason::SessionOnly => "this change needs the step-up proof of a signed-in session".to_string(),
+            other => format!("the step-up grant does not pass: {}", other.code()),
+        };
+        OperatorRefusal { error: AuthError::new("reauth_required", 403, message), reason: Some(reason) }
+    }
+
+    fn not_superuser() -> OperatorRefusal {
+        OperatorRefusal::plain(AuthError::new("forbidden", 403, "the scope admin works only while the user is a superuser"))
+    }
+}
+
+/// The refusal of the step-up check for an impersonation session.
+const IMPERSONATION_STEP_UP: &str = "an impersonation session cannot make an operator change";
+
+/// Why the checks of a grant refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantFault {
+    /// A refusal with a reason (`reauth_required`).
+    Reason(GrantReason),
+    /// The user of the grant is not a superuser now (`forbidden`).
+    NotSuperuser,
+}
+
+impl GrantFault {
+    fn refusal(self) -> OperatorRefusal {
+        match self {
+            GrantFault::Reason(reason) => OperatorRefusal::reauth(reason),
+            GrantFault::NotSuperuser => OperatorRefusal::not_superuser(),
+        }
+    }
+}
+
+/// The group and the function of a change, for the scope check of a grant.
+struct CallScope<'a> {
+    group: &'a OperatorGroup,
+    function: &'a str,
+}
+
+/// The checks of the grant `id` with the text hash `hash` for `user` at `now` (plan G16 PR 2, ruling 10), in the order
+/// of the ruling. `scope` is the change, or `None` for a read of the scope only. A use calls it in its write, so no
+/// other write comes between the checks and the use.
+fn check_grant(
+    conn: &rusqlite::Connection,
+    id: &str,
+    hash: &[u8],
+    user: &str,
+    now: i64,
+    scope: Option<CallScope<'_>>,
+) -> rusqlite::Result<Result<GrantView, GrantFault>> {
+    type Row = (Vec<u8>, String, GrantView, Option<i64>, Option<i64>, Option<i64>, bool, Option<bool>, Option<bool>);
+    let found: Option<Row> = conn
+        .query_row(
+            "SELECT g.hash, g.user, g.group_name, g.function, g.single_use, g.created_at, g.expires_at, g.used_at, \
+             g.revoked_at, g.ended_at, \
+             EXISTS (SELECT 1 FROM _sessions s WHERE s.id = g.session AND s.ended_at IS NULL AND s.expires_at > ?2), \
+             u.disabled, u.superuser \
+             FROM _operator_grants g LEFT JOIN users u ON u.id = g.user WHERE g.id = ?1",
+            params![id, now],
+            |row| {
+                let view = GrantView {
+                    id: id.to_string(),
+                    group: row.get(2)?,
+                    function: row.get(3)?,
+                    single_use: row.get(4)?,
+                    created_at: row.get(5)?,
+                    expires_at: row.get(6)?,
+                };
+                Ok((row.get(0)?, row.get(1)?, view, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?))
+            },
+        )
+        .optional()?;
+    let fault = |reason| Ok(Err(GrantFault::Reason(reason)));
+    let Some((stored, owner, view, used_at, revoked_at, ended_at, session_live, disabled, superuser)) = found else {
+        return fault(GrantReason::Unknown);
+    };
+    if !bool::from(stored.as_slice().ct_eq(hash)) {
+        return fault(GrantReason::Unknown);
+    }
+    if owner != user {
+        return fault(GrantReason::OtherUser);
+    }
+    // Fail closed on the users row now, whatever `ended_at` says: a missed end write cannot let a grant pass.
+    if disabled.is_none_or(|disabled| disabled) {
+        return fault(GrantReason::Ended);
+    }
+    if superuser != Some(true) {
+        return Ok(Err(GrantFault::NotSuperuser));
+    }
+    if let Some(call) = scope {
+        // A stored group that does not parse holds nothing.
+        let mut held = GroupSet::default();
+        if let Some(group) = OperatorGroup::parse(&view.group) {
+            held.insert(group);
+        }
+        let other_function = view.function.as_deref().is_some_and(|function| function != call.function);
+        if !held.holds(call.group) || other_function {
+            return fault(GrantReason::OtherScope);
+        }
+    }
+    if revoked_at.is_some() {
+        return fault(GrantReason::Revoked);
+    }
+    if ended_at.is_some() || !session_live {
+        return fault(GrantReason::Ended);
+    }
+    if view.expires_at <= now {
+        return fault(GrantReason::Expired);
+    }
+    if view.single_use && used_at.is_some() {
+        return fault(GrantReason::Used);
+    }
+    Ok(Ok(view))
+}
+
+/// The event of a refused use of a presented grant, in `tx`: bounded per user (plan G16 PR 2, ruling 12).
+fn record_use_refusal_in(
+    tx: &Transaction<'_>,
+    mut event: OperatorEvent<'_>,
+    grant_id: Option<&str>,
+    fault: GrantFault,
+    bound: FailureBound,
+) -> Result<(), WriteError> {
+    let mut extra = serde_json::Map::new();
+    if let Some(id) = grant_id {
+        extra.insert("grantId".into(), json!(id));
+    }
+    match fault {
+        GrantFault::Reason(reason) => {
+            event.outcome = "reauth_required";
+            extra.insert("reason".into(), json!(reason.code()));
+        }
+        GrantFault::NotSuperuser => event.outcome = "forbidden",
+    }
+    event.extra = serde_json::Value::Object(extra);
+    record_operator_refusal_in(tx, "operator.grant.used", event, bound)
+}
+
+impl Auth {
+    /// The step-up check of an operator change (plan G16 PR 2, ruling 10). A route calls it after its group check and
+    /// before the change runs.
+    ///
+    /// - An impersonation session: `not_allowed`.
+    /// - A session of a user: [`Auth::require_step_up`]. A grant header is not read: the session proof rules.
+    /// - An API token and [`StepUpNeed::SessionOnly`]: `reauth_required` (`session_only`).
+    /// - An API token with `grant`: the grant is checked and used in one write, also when `api.tokenStepUp` is `off`.
+    /// - An API token with no `grant`: [`StepUpProof::NotRequired`] when `api.tokenStepUp` is `off`, else
+    ///   `reauth_required` (`grant_missing`).
+    ///
+    /// A use writes the event `operator.grant.used` in the same write. A refused use of a presented grant writes a
+    /// bounded refusal event. A single-use grant passes at most one time, also for two uses at the same time. A change
+    /// that fails after this check does not give the use back.
+    ///
+    /// # Errors
+    ///
+    /// - `not_allowed`: an impersonation session, or an actor of another user.
+    /// - `reauth_required`: no fresh session proof (no reason), or a grant that does not pass (with a reason).
+    /// - `forbidden`: the user of the grant is not a superuser now.
+    /// - `session_ended`, `storage`, `read_only`.
+    pub fn operator_step_up(
+        &self,
+        caller: &Caller,
+        actor: &Actor,
+        call: OperatorCall<'_>,
+        grant: Option<&str>,
+        source: &Source,
+    ) -> Result<StepUpProof, OperatorRefusal> {
+        match caller.kind {
+            SessionKind::Impersonation => return Err(OperatorRefusal::plain(not_allowed(IMPERSONATION_STEP_UP))),
+            _ if !actor_is_caller(actor, caller) => return Err(OperatorRefusal::plain(not_allowed(OTHER_ACTOR_REFUSED))),
+            SessionKind::User => {
+                self.require_step_up(caller).map_err(OperatorRefusal::plain)?;
+                return Ok(StepUpProof::Session);
+            }
+            SessionKind::ApiToken => {}
+        }
+        if call.need == StepUpNeed::SessionOnly {
+            return Err(OperatorRefusal::reauth(GrantReason::SessionOnly));
+        }
+        match (grant, self.settings.api_token_step_up) {
+            (Some(text), _) => self.use_grant(caller, actor, call, text, source),
+            (None, TokenStepUp::Off) => Ok(StepUpProof::NotRequired),
+            (None, TokenStepUp::Required) => Err(OperatorRefusal::reauth(GrantReason::Missing)),
+        }
+    }
+
+    /// The check and the use of the grant `text` of an API token, in one write.
+    fn use_grant(
+        &self,
+        caller: &Caller,
+        actor: &Actor,
+        call: OperatorCall<'_>,
+        text: &str,
+        source: &Source,
+    ) -> Result<StepUpProof, OperatorRefusal> {
+        let now = self.timer.now_ms();
+        let bound = self.failure_bound();
+        let (actor, source, group, function) = (actor.clone(), source.clone(), call.group.clone(), call.function.to_string());
+        let group_name = group.name();
+        // A text of another form is unknown with no read of the table. Its event names no id: the text is not a grant.
+        let Some((id, _)) = api_tokens::parse(GRANT_PREFIX, text) else {
+            let written = self.db.system_write(Vec::new(), move |tx| {
+                let event = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &source,
+                    group: &group_name,
+                    function: Some(&function),
+                    outcome: "reauth_required",
+                    extra: serde_json::Value::Null,
+                };
+                record_use_refusal_in(tx, event, None, GrantFault::Reason(GrantReason::Unknown), bound)
+            });
+            if let Err(error) = written {
+                tracing::warn!(error = %error, "the event of a refused step-up grant was not written");
+            }
+            return Err(OperatorRefusal::reauth(GrantReason::Unknown));
+        };
+        let (id, hash, user) = (id.to_string(), random::sha256(text), caller.user.to_string());
+        let (_, verdict) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<Result<String, GrantFault>, WriteError> {
+                let scope = CallScope { group: &group, function: &function };
+                let mut verdict = check_grant(tx, &id, hash.as_slice(), &user, now, Some(scope))?.map(|view| view.single_use);
+                // The guard `used_at IS NULL` in the write that checked makes the use of a single-use grant happen once.
+                if verdict == Ok(true) {
+                    let changed =
+                        tx.execute("UPDATE _operator_grants SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL", params![now, id])?;
+                    if changed == 0 {
+                        verdict = Err(GrantFault::Reason(GrantReason::Used));
+                    }
+                }
+                let event = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &source,
+                    group: &group_name,
+                    function: Some(&function),
+                    outcome: "ok",
+                    extra: json!({"grantId": id}),
+                };
+                // A refusal changes no grant, so its event commits in this same write.
+                match verdict {
+                    Ok(_) => record_operator_in(tx, "operator.grant.used", event)?,
+                    Err(fault) => record_use_refusal_in(tx, event, Some(&id), fault, bound)?,
+                }
+                Ok(verdict.map(|_| id))
+            })
+            .map_err(|error| OperatorRefusal::plain(storage(error)))?;
+        verdict.map(|id| StepUpProof::Grant { id }).map_err(GrantFault::refusal)
+    }
+
+    /// The scope of the grant `grant` of `caller`, after the checks of a use but with no use and no event (plan G16
+    /// PR 2, ruling 21). `GET operator/me` shows it, so a script can test its grant. A group or a function is not
+    /// checked: no change is named.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` (an impersonation session), `reauth_required` with a reason, `forbidden` (the user is not a
+    /// superuser now), `storage`.
+    pub fn operator_grant_scope(&self, caller: &Caller, grant: &str) -> Result<GrantView, OperatorRefusal> {
+        if caller.kind == SessionKind::Impersonation {
+            return Err(OperatorRefusal::plain(not_allowed(IMPERSONATION_STEP_UP)));
+        }
+        let Some((id, _)) = api_tokens::parse(GRANT_PREFIX, grant) else { return Err(OperatorRefusal::reauth(GrantReason::Unknown)) };
+        let (id, hash, user, now) = (id.to_string(), random::sha256(grant), caller.user.to_string(), self.timer.now_ms());
+        self.db
+            .auth_read(move |conn| check_grant(conn, &id, hash.as_slice(), &user, now, None))
+            .map_err(|error| OperatorRefusal::plain(storage(error)))?
+            .map_err(GrantFault::refusal)
     }
 }
