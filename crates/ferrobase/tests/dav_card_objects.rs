@@ -737,6 +737,62 @@ fn a_card_put_whose_row_changes_in_each_attempt_is_503_with_retry_after() {
     assert_eq!(row["full_name"], "Pia Changed", "the twin is stored after its retries");
 }
 
+/// A JS guard of the updates of `contacts/books` that passes each: the update of a book PROPPATCH then records the
+/// version of the book row, and the writer checks it.
+const BOOK_GUARD: &str = "\nhooks.guard('contacts/books', 'update', () => {})\n";
+
+/// The answer of a PROPPATCH of the display name of Ann's book whose row changes after the guards of each of the first
+/// `conflicts` attempts of its update: a web update of the book (`description`) between the hold and the writer.
+fn book_proppatch_with_conflicts(conflicts: usize) -> (DavApp, DavAnswer) {
+    use std::io::Write as _;
+    let (dav, log, mut stdin) = DavApp::start_held_guards_edited(|app| append_to(app, "packages/contacts/server/index.ts", BOOK_GUARD));
+    let (ann, client) = (dav.seeded.ann.clone(), dav.client(ANN));
+    let id = dav.seeded.ann_book.clone();
+    let path = book(&ann, &id);
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>Renamed</D:displayname></D:prop></D:set></D:propertyupdate>"#;
+    if conflicts > 0 {
+        writeln!(stdin, "arm").unwrap();
+        log.first_of(&["guards_armed"]);
+    }
+    let answer = std::thread::scope(|scope| {
+        let patched =
+            ferrobase_log::spawn_scoped(scope, || client.send("PROPPATCH", &path, &[("Content-Type", "application/xml")], body.as_bytes()));
+        for number in 0..conflicts {
+            log.first_of(&["guards_held"]);
+            let op =
+                json!({ "op": "update", "collection": "contacts/books", "id": id, "set": { "description": format!("between {number}") } });
+            web_write(&dav, &ann, json!([op]));
+            if number + 1 < conflicts {
+                writeln!(stdin, "arm").unwrap();
+                log.first_of(&["guards_armed"]);
+            }
+            writeln!(stdin, "release").unwrap();
+        }
+        patched.join().unwrap()
+    });
+    (dav, answer)
+}
+
+/// Plan dav-4, Task 3e, fix round 1: a book PROPPATCH whose book row changes after the guards of each of its 3 attempts
+/// is 503 with `Retry-After: 1`, not 500, and the name is not stored. The twin: with 2 conflicts, attempt 3 stores the
+/// name (207).
+#[test]
+fn a_book_proppatch_whose_row_changes_in_each_attempt_is_503_with_retry_after() {
+    let name_of = |dav: &DavApp| {
+        let books = dav.sync_rows(&dav.seeded.ann, "contacts/books");
+        let book = books.into_iter().find(|row| row["id"] == dav.seeded.ann_book.as_str()).unwrap_or_else(|| panic!("no book"));
+        book["name"].clone()
+    };
+    let (dav, answer) = book_proppatch_with_conflicts(3);
+    assert_eq!(answer.status, 503, "{}", shown(&answer));
+    assert_eq!(answer.header("retry-after"), Some("1"));
+    assert_ne!(name_of(&dav), "Renamed", "the PROPPATCH stored nothing");
+
+    let (dav, answer) = book_proppatch_with_conflicts(2);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert_eq!(name_of(&dav), "Renamed", "the twin is stored after its retries");
+}
+
 /// V12g (plan dav-4, Task 3d; S2): two writes of one card that come at the same time cannot make a bad group. W1 sets
 /// `kind` to `group` on a card whose text has no MEMBER line (it passes its guard) and waits after its guard. W2 sets the
 /// text to one with a MEMBER of no card and no KIND line (no group: it passes) and commits. Before Task 3d, W1 then

@@ -356,7 +356,8 @@ pub(crate) fn refusal_of(error: DataError) -> Result<Outcome, DavError> {
         DataError::Stale | DataError::Conflict => Ok((409, None)),
         DataError::Validation { .. } => Ok((400, None)),
         DataError::NotFound => Ok((404, None)),
-        error => Err(read_error(&error)),
+        // A fault of the server, also `write_conflict` (503 with `Retry-After`, plan dav-4, Task 3e).
+        error => Err(crate::files::write_refusal(&error)),
     }
 }
 
@@ -369,5 +370,14 @@ mod tests {
         assert_eq!(display_text("d.txt").as_deref(), Some("d.txt"));
         assert_eq!(display_text(" a&amp;b ").as_deref(), Some("a&b"));
         assert_eq!(display_text("<b xmlns=\"urn:x\">x</b>"), None);
+    }
+
+    /// Plan dav-4, Task 3e, fix round 1: the update of a PROPPATCH (a rename, a book, a calendar) whose guarded row
+    /// changed in each attempt of the server (`write_conflict`) is 503 with `Retry-After: 1`, not 500. The twin:
+    /// `conflict` stays a 409 of the property.
+    #[test]
+    fn a_write_conflict_of_a_proppatch_is_busy() {
+        assert_eq!(refusal_of(DataError::WriteConflict), Err(DavError::Busy { retry_after: 1 }));
+        assert_eq!(refusal_of(DataError::Conflict), Ok((409, None)));
     }
 }

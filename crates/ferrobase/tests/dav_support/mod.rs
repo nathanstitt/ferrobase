@@ -219,7 +219,12 @@ impl DavApp {
     /// line `arm` on the third value arms the hold (the log says `guards_armed`), the next user's write whose guards ran
     /// waits after them (the log says `guards_held`), and each other line lets the oldest held write go on.
     pub fn start_held_guards() -> (DavApp, ServerLog, std::process::ChildStdin) {
-        let (app, data, seed_log) = DavApp::seeded_copy(|_| {});
+        DavApp::start_held_guards_edited(|_| {})
+    }
+
+    /// As [`DavApp::start_held_guards`], with `edit` run on the copy of the app before the seed.
+    pub fn start_held_guards_edited(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog, std::process::ChildStdin) {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
         let (mut server, log) = DavApp::serve_logged_with(&app, &data, &[], &["--test-hold-after-guards"]);
         let stdin = server.child.stdin.take().expect("the stdin of the server is a pipe");
         (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log, stdin)

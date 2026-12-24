@@ -13,7 +13,7 @@ export const MAX_QUEUE_ENTRIES = 10_000
 export const MAX_QUEUE_BYTES = 67_108_864
 /** A write that was sent with no answer is sent again only while the server keeps its key by this margin; else it ends as `unknown_outcome`. */
 export const EXPIRY_MARGIN_MS = 3_600_000
-/** The waits before a write that got a transient answer (`storage`, `hook_timeout`) is sent again; the last one repeats. */
+/** The waits before a write that got a transient answer (a code of `TRANSIENT_CODES`) is sent again; the last one repeats. */
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10_000, 30_000, 60_000])
 /** `status().stalled` is set from this attempt of a transient answer, or this many `rate_limited` answers in a row. */
 export const STALLED_AFTER = 3

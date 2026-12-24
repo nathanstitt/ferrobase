@@ -132,3 +132,22 @@ pub(crate) fn allowed(checked: Result<bool, DataError>) -> Result<bool, DavError
         Err(error) => Err(read_error(&error)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plan dav-4, Task 3e (condition c): a write whose guarded row changed in each attempt of the server
+    /// (`write_conflict`) is 503 with `Retry-After: 1`: a DAV client sends a 503 again, and takes a 409 of a PUT as final.
+    /// The twin: `conflict` stays 409 with no `Retry-After`.
+    #[test]
+    fn a_write_conflict_is_503_with_retry_after_1() {
+        let response = write_refusal(&DataError::WriteConflict).into_response();
+        assert_eq!(response.status(), 503);
+        let retry = response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok());
+        assert_eq!(retry, Some("1"));
+        let twin = write_refusal(&DataError::Conflict).into_response();
+        assert_eq!(twin.status(), 409);
+        assert_eq!(twin.headers().get(axum::http::header::RETRY_AFTER), None);
+    }
+}
