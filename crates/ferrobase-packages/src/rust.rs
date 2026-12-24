@@ -7,8 +7,8 @@ use ferrobase_js::Catalogue;
 
 use crate::manifest::{
     ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, HelpTokenSource, MANIFEST_FORMAT, ManifestCsp, ManifestError, Nav,
-    PackageKind, SecretKey, SettingsScreen, capabilities_of, check_client, check_description, check_name, check_native_modules,
-    check_settings, clip, is_listener_name, is_native_module, is_plain_relative,
+    PackageKind, SecretKey, ServerStarts, SettingsScreen, capabilities_of, check_client, check_description, check_name,
+    check_native_modules, check_settings, clip, is_listener_name, is_native_module, is_plain_relative,
 };
 use crate::version::{PackageVersion, VersionRange};
 
@@ -319,8 +319,10 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
         slot_types: BTreeMap::new(),
         slots: BTreeMap::new(),
         public_routes: client.public_routes.map(str::to_string),
+        // The whole companion is client code (ruling 15 of plan wrong-side-imports): a decl names no folder.
+        only: Vec::new(),
     };
-    check_client(ctx, &parts, config)?;
+    check_client(ctx, &parts, config, &ServerStarts::default())?;
     let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;
     Ok((parts, native_modules))
 }

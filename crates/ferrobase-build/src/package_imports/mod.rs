@@ -41,6 +41,9 @@ pub struct ImportingPackage {
     pub optional_peers: Vec<String>,
     /// The npm name of each peer, by package name (`peerSources`).
     pub peer_sources: BTreeMap<String, String>,
+    /// The client-only folders of the manifest (`client.only`), relative to `dir`, with no trailing `/`: server code may
+    /// not import a file in one.
+    pub client_only: Vec<String>,
 }
 
 /// The map of the installed packages for imports by npm name, and the shell's `ferrobase.optionalPackages`. A build
@@ -499,6 +502,7 @@ mod tests {
             required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
             optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
             peer_sources: sources.iter().map(|(peer, npm)| ((*peer).to_string(), (*npm).to_string())).collect(),
+            client_only: Vec::new(),
         }
     }
 

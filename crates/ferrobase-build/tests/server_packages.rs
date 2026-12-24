@@ -491,6 +491,7 @@ fn map_package(app: &Path, name: &str, required: &[&str], optional: &[&str]) -> 
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
         peer_sources: BTreeMap::new(),
+        client_only: Vec::new(),
     }
 }
 

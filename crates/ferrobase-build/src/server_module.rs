@@ -2358,6 +2358,7 @@ mod tests {
             required_peers: Vec::new(),
             optional_peers: Vec::new(),
             peer_sources: BTreeMap::new(),
+            client_only: Vec::new(),
         };
         let imports = PackageImports::new(vec![cal], BTreeMap::new()).unwrap();
         let declared = ServerEntries::from([("cal".to_string(), ServerStart::of(Some("src/main.ts"), None))]);

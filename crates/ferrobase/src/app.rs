@@ -652,6 +652,7 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
             required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
             optional_peers: manifest.optional_peers.clone(),
             peer_sources: manifest.peer_sources.clone(),
+            client_only: manifest.client.only.clone(),
         });
     }
     if !failed.is_empty() {
@@ -1262,5 +1263,37 @@ mod tests {
         assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[], None).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
+    }
+
+    /// Ruling 16 of plan wrong-side-imports: the map has the `client.only` folders of each JS manifest; a Rust package
+    /// has none (ruling 15).
+    #[tokio::test]
+    async fn the_map_has_the_client_only_folders() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(app.join("packages/notes/client")).unwrap();
+        std::fs::write(
+            app.join("packages/notes/manifest.ts"),
+            "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, client: { only: ['client'] } }\n",
+        )
+        .unwrap();
+        // `fbclient` needs its peer `fbtest`, which has no client part.
+        std::fs::write(app.join("package.json"), r#"{"ferrobase": {"packages": ["fbtest", "fbclient"]}}"#).unwrap();
+        let rust = RustPackages::new(vec![
+            std::sync::Arc::new(ferrobase_pkg_fbtest::Fbtest::default()),
+            std::sync::Arc::new(ferrobase_pkg_fbtest::ClientProbe),
+        ])
+        .unwrap();
+        let loaded = App::load(&app, &[], rust).await.expect("app");
+        let folders: BTreeSet<(String, Vec<String>)> = loaded
+            .package_imports
+            .packages()
+            .iter()
+            .filter(|package| package.name != "fbtest")
+            .map(|package| (package.name.clone(), package.client_only.clone()))
+            .collect();
+        let expected: BTreeSet<(String, Vec<String>)> =
+            [("notes".to_string(), vec!["client".to_string()]), ("fbclient".to_string(), Vec::new())].into();
+        assert_eq!(folders, expected);
     }
 }

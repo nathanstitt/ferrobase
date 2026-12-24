@@ -1,7 +1,7 @@
 //! The compiled manifest (spec 5.1) and its validator (spec 5.3).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ferrobase_data::PackageName;
 
@@ -164,6 +164,10 @@ pub struct ClientParts {
     /// default: a default name would make a directory public in silence. A stored text of an older binary has none.
     #[serde(default)]
     pub public_routes: Option<String>,
+    /// The client-only folders (`client.only`), relative to the package, with no trailing `/`: server code may not import
+    /// a file in one. No key is no folder. A stored text of an older binary has none.
+    #[serde(default)]
+    pub only: Vec<String>,
 }
 
 /// One entry that a package gives to a slot.
@@ -341,14 +345,18 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     client.routes = ctx.path(&root, "client.routes", client.routes, "routes", true)?;
     client.help = ctx.path(&root, "client.help", client.help, "help", true)?;
     client.public_routes = ctx.path(&root, "client.publicRoutes", client.public_routes, "", true)?;
+    client.only = client_only_paths(&ctx, &root, &client.only)?;
     check_routes_apart_on_disk(&ctx, &root, &client)?;
+    let starts =
+        ServerStarts { schema: schema.as_deref(), seed: seed.as_deref(), server: server.as_deref(), migrations: migrations.as_deref() };
 
     let config = raw.config.unwrap_or_default();
     let secrets = raw.secrets.unwrap_or_default();
     check_settings(&ctx, &config, &secrets)?;
     let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
     let csp = check_csp(&ctx, raw.csp.unwrap_or_default())?;
-    check_client(&ctx, &client, &config)?;
+    check_client(&ctx, &client, &config, &starts)?;
+    check_client_only_on_disk(&ctx, &root, &client.only, &starts)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
     // The operator maximum (`--call-memory-max-mb`) is not known here: the package operation checks it.
     if raw.route_memory_mb == Some(0) {
@@ -944,11 +952,123 @@ fn check_routes_apart_on_disk(ctx: &Ctx, root: &Path, client: &ClientParts) -> C
     Ok(())
 }
 
-pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
+/// The most folders of `client.only` (ruling 11 of plan wrong-side-imports).
+const MAX_CLIENT_ONLY: usize = 16;
+
+/// The folder whose files are each server code (`roots` of the server build): no client-only folder is it, is inside it or
+/// holds it.
+const SERVER_FOLDER: &str = "server";
+
+/// The message of a client-only folder whose real directory clashes with another folder or a start of the server build.
+const CLIENT_ONLY_NOT_APART_ON_DISK: &str = "the real directory of this client-only folder (through a link inside the package) is, holds or is inside another client-only folder, server/ or a start of the server build";
+
+/// The starts of the server build of a JS package, relative to it: no client-only folder may hold one, or the server
+/// build would refuse its own start (ruling 11 of plan wrong-side-imports). A Rust package has none to give: its decl
+/// names no client-only folder.
+#[derive(Default)]
+pub(crate) struct ServerStarts<'a> {
+    pub(crate) schema: Option<&'a str>,
+    pub(crate) seed: Option<&'a str>,
+    pub(crate) server: Option<&'a str>,
+    /// The migrations folder: its data steps are starts.
+    pub(crate) migrations: Option<&'a str>,
+}
+
+fn check_client_only_count(ctx: &Ctx, only: &[String]) -> Checked<()> {
+    if only.len() > MAX_CLIENT_ONLY {
+        return Err(ctx.err("manifest_client", "client.only", format!("more than {MAX_CLIENT_ONLY} folders")));
+    }
+    Ok(())
+}
+
+/// The folders of `client.only` with the one trailing `/` dropped, each a directory inside the package (`check_path`).
+fn client_only_paths(ctx: &Ctx, root: &Path, only: &[String]) -> Checked<Vec<String>> {
+    check_client_only_count(ctx, only)?;
+    only.iter()
+        .enumerate()
+        .map(|(index, text)| ctx.check_path(root, &format!("client.only[{index}]"), text.strip_suffix('/').unwrap_or(text), true))
+        .collect()
+}
+
+/// The tests of `client.only` in `check_client`, on the real directories: a link inside the package can give one
+/// directory two names (`ui` → `server`).
+fn check_client_only_on_disk(ctx: &Ctx, root: &Path, only: &[String], starts: &ServerStarts) -> Checked<()> {
+    if only.is_empty() {
+        return Ok(());
+    }
+    // A start that is not on disk holds no file (`server/` need not exist); any other read error refuses (fail closed).
+    let real_start = |path: &str| match root.join(path).canonicalize() {
+        Ok(real) => Ok(Some(real)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ctx.err("manifest_path", "client.only", "a start of the server build cannot be read")),
+    };
+    let mut files = Vec::new();
+    for file in [starts.schema, starts.seed, starts.server].into_iter().flatten() {
+        files.extend(real_start(file)?);
+    }
+    let mut dirs = Vec::new();
+    for dir in [Some(SERVER_FOLDER), starts.migrations].into_iter().flatten() {
+        dirs.extend(real_start(dir)?);
+    }
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(only.len());
+    for (index, folder) in only.iter().enumerate() {
+        let field = format!("client.only[{index}]");
+        let real = root.join(folder).canonicalize().map_err(|_| ctx.err("manifest_path", &field, "the path cannot be read"))?;
+        let apart = |other: &PathBuf| !other.starts_with(&real) && !real.starts_with(other);
+        if !seen.iter().all(apart) || files.iter().any(|file| file.starts_with(&real)) || !dirs.iter().all(apart) {
+            return Err(ctx.err("manifest_client", &field, CLIENT_ONLY_NOT_APART_ON_DISK));
+        }
+        seen.push(real);
+    }
+    Ok(())
+}
+
+/// The text tests of `client.only` (ruling 11 of plan wrong-side-imports): no hidden part, no folder twice or inside
+/// another, none that is, holds or is inside `server/`, and none that holds a start of the server build.
+fn check_client_only(ctx: &Ctx, only: &[String], starts: &ServerStarts) -> Checked<()> {
+    let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
+    check_client_only_count(ctx, only)?;
+    let holds = |folder: &str, file: &str| file.split('/').collect::<Vec<_>>().starts_with(&folder.split('/').collect::<Vec<_>>());
+    for (index, folder) in only.iter().enumerate() {
+        let field = format!("client.only[{index}]");
+        if has_hidden_part(folder) {
+            return Err(fail(&field, "a path part must not start with . or be node_modules"));
+        }
+        if only[..index].contains(folder) {
+            return Err(fail(&field, "a folder is given two times"));
+        }
+        if only[..index].iter().any(|other| nested(other, folder)) {
+            return Err(fail(&field, "a folder is inside another folder of client.only, or holds one"));
+        }
+        if nested(folder, SERVER_FOLDER) {
+            return Err(fail(
+                &field,
+                "a client-only folder must not be server, be inside it or hold it: each file of server/ is server code",
+            ));
+        }
+        for (what, start) in
+            [("the schema file (schema)", starts.schema), ("the seed (seed)", starts.seed), ("the server entry (server)", starts.server)]
+        {
+            if start.is_some_and(|file| holds(folder, file)) {
+                return Err(fail(&field, &format!("a client-only folder must not hold {what}: the server build starts there")));
+            }
+        }
+        if starts.migrations.is_some_and(|migrations| nested(folder, migrations)) {
+            return Err(fail(
+                &field,
+                "a client-only folder must not be, hold or be inside the migrations folder (migrations): its data steps are server code",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>, starts: &ServerStarts) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
         return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
     }
+    check_client_only(ctx, &client.only, starts)?;
     for (field, path) in [("client.routes", &client.routes), ("client.publicRoutes", &client.public_routes), ("client.help", &client.help)]
     {
         if path.as_deref().is_some_and(has_hidden_part) {

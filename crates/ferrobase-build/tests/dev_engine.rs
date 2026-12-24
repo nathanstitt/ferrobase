@@ -1054,6 +1054,7 @@ fn linked_peer(root: &Path, outside: &Path) -> (ferrobase_build::CompileWatch, P
         required_peers: peers.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: Vec::new(),
         peer_sources: std::collections::BTreeMap::new(),
+        client_only: Vec::new(),
     };
     let imports = ferrobase_build::PackageImports::new(
         vec![importing("extra", serde_json::Value::Null, &["kit"]), importing("kit", serde_json::json!({"./ui/*": "./ui/*"}), &[])],

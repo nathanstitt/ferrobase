@@ -321,6 +321,7 @@ fn importing(
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
         peer_sources: sources.iter().map(|(peer, npm)| ((*peer).to_string(), (*npm).to_string())).collect(),
+        client_only: Vec::new(),
     }
 }
 

@@ -572,6 +572,7 @@ fn example_imports() -> ferrobase_build::PackageImports {
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: Vec::new(),
         peer_sources: Default::default(),
+        client_only: Vec::new(),
     };
     let notes_exports = ferrobase_build::parse_exports(&notes_json["exports"]).unwrap();
     let notes = package("notes", notes_json["name"].as_str(), notes_exports, &[]);
