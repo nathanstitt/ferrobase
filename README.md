@@ -5465,7 +5465,7 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 
 ### Limits and their flags
 
-Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`, `FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS` for `--call-wall-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
+Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows), and `--call-wall-limit-ms`, are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`, `FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS` for `--call-wall-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
 
 | Limit | Default | Flag |
 |---|---|---|
