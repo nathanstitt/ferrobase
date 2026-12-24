@@ -55,11 +55,14 @@ pub const DEFAULT_IDLE_RUNTIMES: usize = 2;
 /// The measurement of g105 (example `after_burst`, brokkr, 24 cores, 1-min load 17-30): 1,000 creates with two `after`
 /// hooks each (2,000 runs), a bundle of 582 KB with zod, 3 shared threads, a call limit of 3 s. With 2 idle runtimes,
 /// each of 1, 2, 4, 8 runs per thread and 192 (the old default) ended all 2,000 runs (0 failed, lost, dropped,
-/// abandoned) with only 200s, route probe p50 1-2 ms and max under 121 ms, settled in 0.5-1.1 s, 2 s of CPU. Settle of
-/// 2 per thread: 511 and 512 ms (load 22-23; 794 and 1,054 ms at load 30), 1 per thread 579 and 594, 4 per thread 550
-/// and 523, 8 per thread 500 and 517: 2, 4 and 8 are within 10 % of each other, so the smallest of them stays. With no idle runtime every value of 1 to 8
-/// per thread also ended all runs but took 41-53 s and 124-159 s of CPU (probe p50 54-106 ms), and 192 failed 474 and
-/// 470 runs.
+/// abandoned) with only 200s, route probe p50 1.0-2.1 ms and max under 121 ms, settled in 0.5-1.1 s, 2 s of CPU.
+/// Settle of 2 per thread: 511 and 512 ms (load 22-23; 794 and 1,054 ms at load 30), 1 per thread 579 and 594, 4 per
+/// thread 550 and 523, 8 per thread 500 and 517: 2, 4 and 8 are within 10 % of each other, so the smallest of them
+/// stays. With no idle runtime every value of 1 to 8 per thread also ended all runs but took 41-53 s and 124-159 s of
+/// CPU (probe p50 54-106 ms), and 192 failed 474 and 470 runs. With each hook adding 1 to a KV counter in a
+/// transaction, 2 per thread with 2 idle runtimes counted 2,000 runs that ended well in each of 3 rounds (load 19-27),
+/// 0 failed, lost, dropped, abandoned, only 200s, probe p50 1.2-1.6 ms and max under 107 ms; the write of each run made
+/// the settle 12-16 s.
 pub const AFTER_RUNS_PER_THREAD: usize = 2;
 /// The largest `--fetch-calls`.
 pub const MAX_FETCH_CALLS: usize = 1000;
