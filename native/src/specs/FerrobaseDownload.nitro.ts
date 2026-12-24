@@ -1,7 +1,8 @@
 import type { HybridObject } from 'react-native-nitro-modules'
 
 // The Nitro spec of FerrobaseDownload. nitrogen makes the C++, Kotlin and Swift specs from it (nitrogen/generated).
-// Add a value to apiVersion when the API changes, in the spec, in the Kotlin and Swift code and in src/index.ts.
+// Add a value to apiVersion when the API changes: in the spec, the Kotlin and Swift code, src/index.ts, and
+// DOWNLOAD_API_VERSION in client/src/files.native.ts.
 //
 // A download writes one file below the cache or the documents directory of the app. JS gives a file name and a
 // directory kind, never a path. A failed start rejects with the message `<Code>: <text>`. The codes:

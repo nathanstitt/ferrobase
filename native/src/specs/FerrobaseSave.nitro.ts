@@ -1,7 +1,8 @@
 import type { HybridObject } from 'react-native-nitro-modules'
 
 // The Nitro spec of FerrobaseSave. nitrogen makes the C++, Kotlin and Swift specs from it (nitrogen/generated).
-// Add a value to apiVersion when the API changes, in the spec, in the Kotlin and Swift code and in src/index.ts.
+// Add a value to apiVersion when the API changes: in the spec, the Kotlin and Swift code, src/index.ts, and
+// SAVE_API_VERSION in client/src/files.native.ts.
 //
 // A save shows the system save dialog for one file of the app. The user selects the place, and the file is copied
 // there. JS can give only a file below the cache or the documents directory of the app (S3). When the user cancels,
