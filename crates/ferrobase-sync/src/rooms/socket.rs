@@ -36,7 +36,7 @@ use crate::{
     server::{CLOSE_TRY_AGAIN, Connection, blocking, error},
     yjs_wire::{
         ChunkHeader, FrameKind, HEADER_BYTES, YjsFrame, chunk_ack_payload, decode_frame, encode_frame, error_payload, read_chunk_ack,
-        ulid_text,
+        read_state_reply, ulid_text,
     },
 };
 
@@ -106,7 +106,8 @@ struct Held {
     /// (ruling 48): they go last, so that the flag of the newest role is the one that the client keeps. A newer role
     /// replaces them: at most two frames.
     role: Vec<Vec<u8>>,
-    /// The `closed` of a recheck that came while the open runs: the open's answer is this `closed`, not its reply.
+    /// The `closed` of a recheck that came while the open runs: the open's answer is this `closed`, not its reply, when
+    /// the room no longer has the connection (else it is of an old entry, and is dropped).
     closed: Option<Vec<u8>>,
 }
 
@@ -155,6 +156,18 @@ pub(crate) fn coded(kind: FrameKind, document: [u8; 16], seq: u64, code: &str, m
 /// True for the payload of the `refused_read_only` error of ruling 48, which goes with the `state_reply` before it.
 fn is_refused_read_only(payload: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(payload).is_ok_and(|body| body["code"] == super::access::REFUSED_READ_ONLY)
+}
+
+/// True when the held role frame `frame` (a `state_reply` of a role change, or the `refused_read_only` error of ruling
+/// 48) agrees with `role`, the read-only flag and the stickiness of the connection in the room now (`None`: the room
+/// does not have it).
+fn agrees_with(frame: &[u8], role: Option<(bool, bool)>) -> bool {
+    let (Ok(decoded), Some((read_only, sticky))) = (decode_frame(frame), role) else { return false };
+    match decoded.kind {
+        FrameKind::StateReply => read_state_reply(&decoded.payload).is_ok_and(|reply| reply.read_only == read_only),
+        FrameKind::Error => sticky,
+        _ => true,
+    }
 }
 
 /// A transfer is due at this time: stalled (inbound) or with no `chunk_ack` (outbound). `due_ms` (the wake) and
@@ -237,27 +250,31 @@ impl ConnYjs {
         self.inbound.values().map(|inbound| inbound.reassembly.total_bytes()).fold(0, u64::saturating_add)
     }
 
-    /// Queues the next chunks of the sender of `document` that the window allows; forgets a sender that is done.
-    fn send_window(&mut self, document: [u8; 16]) {
-        let Some(outbound) = self.outbound.get_mut(&document) else { return };
+    /// Queues the next chunks of the sender of `document` that the window allows; forgets a sender that is done. True
+    /// when the sender is done: the `state_reply` went out whole.
+    fn send_window(&mut self, document: [u8; 16]) -> bool {
+        let Some(outbound) = self.outbound.get_mut(&document) else { return false };
         while let Some(frame) = outbound.sender.next_frame() {
             self.pending.push(encode_frame(&frame));
         }
-        if outbound.sender.is_done() {
-            self.outbound.remove(&document);
-            self.release_held(document);
+        if !outbound.sender.is_done() {
+            return false;
         }
+        self.outbound.remove(&document);
+        true
     }
 
     /// Queues the held frames of `document`: its `state_reply` went out whole. The merged awareness goes first (as few
-    /// frames as fit), then the `update` frames in order, then the newest role change.
-    fn release_held(&mut self, document: [u8; 16]) {
+    /// frames as fit), then the `update` frames in order, then the newest role change. `role` is the read-only flag and
+    /// the stickiness of the connection in the room now: a role frame that does not agree with it (of an old entry of
+    /// the document, before an open again) is dropped, so the flag that the client keeps is the room's.
+    fn release_held(&mut self, document: [u8; 16], role: Option<(bool, bool)>) {
         let Some(held) = self.held.remove(&document) else { return };
         for part in held.awareness.parts(MAX_FRAME_BYTES - HEADER_BYTES) {
             self.pending.push(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(part) }));
         }
         self.pending.extend(held.updates.into_iter().map(|(_, frame)| frame));
-        self.pending.extend(held.role);
+        self.pending.extend(held.role.into_iter().filter(|frame| agrees_with(frame, role)));
     }
 
     /// The held `update` frames of all documents.
@@ -474,6 +491,8 @@ impl Connection {
         let bits = frame.document;
         let work = async move {
             let result = hub.rooms().open(&conn, &document, &frame.payload, frame.seq).await;
+            #[cfg(feature = "test-support")]
+            hub.rooms().hold_open_answer().await;
             OpenDone { document: bits, id: document, result }
         };
         self.yjs.opens.push(work.boxed());
@@ -492,14 +511,20 @@ impl Connection {
     /// The answer of an open: the `state_reply` (whole, or the first chunks of the window), or a `closed` with the
     /// refusal. A refusal of a document that the connection had open removes it from the room.
     fn answer_open(&mut self, done: OpenDone) {
+        let closed = if done.result.is_ok() { self.yjs.held.get_mut(&done.document).and_then(|held| held.closed.take()) } else { None };
+        // A `closed` that came during the open. A recheck leaves the room before it sends one: when the room has the
+        // connection, the `closed` is of its old entry (before an open again) and is dropped. Else a recheck closed the
+        // document after the join and before this answer (spec 14.1): the client gets the `closed` in place of the reply,
+        // and the connection is not left in the room.
+        if let Some(closed) = closed
+            && !self.hub.rooms().is_member(self.id, &done.id)
+        {
+            self.yjs.forget(done.document);
+            self.hub.rooms().leave(self.id, &done.id);
+            self.yjs.pending.push(closed);
+            return;
+        }
         match done.result {
-            Ok(_) if self.yjs.held.get(&done.document).is_some_and(|held| held.closed.is_some()) => {
-                // A recheck closed the document after the join and before this answer (spec 14.1): the room has the
-                // connection no longer, and the client gets the `closed` in place of the reply.
-                let closed = self.yjs.held.get_mut(&done.document).and_then(|held| held.closed.take());
-                self.yjs.forget(done.document);
-                self.yjs.pending.extend(closed);
-            }
             Ok(Joined { seq, payload, awareness }) => {
                 self.yjs.open.insert(done.document, done.id);
                 self.yjs.outbound.remove(&done.document);
@@ -515,7 +540,7 @@ impl Connection {
                 }
                 self.send_state_reply(done.document, seq, payload);
                 if !self.yjs.outbound.contains_key(&done.document) {
-                    self.yjs.release_held(done.document);
+                    self.release_room_frames(done.document);
                 }
             }
             Err(refusal) => {
@@ -544,6 +569,7 @@ impl Connection {
             FrameKind::Close if opening => {
                 // The open's answer becomes this `closed` (`answer_open`): a `closed` before the reply would leave the
                 // client with a reply for a document that the room no longer has it in.
+                self.hub.rooms().count_held();
                 self.yjs.held.entry(decoded.document).or_default().closed = Some(frame);
                 return;
             }
@@ -599,7 +625,7 @@ impl Connection {
             Ok(sender) => {
                 let last = self.hub.rooms().now();
                 self.yjs.outbound.insert(document, Outbound { sender, last });
-                self.yjs.send_window(document);
+                self.send_window(document);
             }
             Err(_) => {
                 // A state that needs more than `u32::MAX` chunks: the decode limits keep a state far below it.
@@ -610,6 +636,19 @@ impl Connection {
                 self.yjs.pending.push(coded(FrameKind::Close, document, 0, refusal.code(), refusal.message()));
             }
         }
+    }
+
+    /// Queues the next chunks of the `state_reply` of `document`; after the last one, the frames that it held.
+    fn send_window(&mut self, document: [u8; 16]) {
+        if self.yjs.send_window(document) {
+            self.release_room_frames(document);
+        }
+    }
+
+    /// Queues the held frames of `document` (`ConnYjs::release_held`), with the role of the connection in the room now.
+    fn release_room_frames(&mut self, document: [u8; 16]) {
+        let role = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().role_of(self.id, id));
+        self.yjs.release_held(document, role);
     }
 
     /// A `chunk_ack` of a chunked `state_reply`: the window moves on.
@@ -625,7 +664,7 @@ impl Connection {
             acked
         });
         match acked {
-            Some(Ok(())) => self.yjs.send_window(frame.document),
+            Some(Ok(())) => self.send_window(frame.document),
             Some(Err(refused)) => {
                 let message = "the chunk_ack names a transfer or a chunk that the server did not send";
                 self.yjs.pending.push(coded(FrameKind::Error, frame.document, 0, refused.code(), message));

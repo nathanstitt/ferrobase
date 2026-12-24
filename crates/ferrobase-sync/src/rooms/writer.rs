@@ -305,26 +305,26 @@ impl Rooms {
                 let mut refused_conns = Vec::new();
                 for entry in batch.entries {
                     match entry.from {
-                        From::Client { conn, counter, user } => {
+                        From::Client { conn, joined, counter, user } => {
                             // Ruling 45: only a user whose rule refuses gets the lasting `not_allowed`; each other sender of
                             // the batch gets `storage` and sends its update again.
                             let code = if refused_users.as_ref().is_none_or(|refused| refused.contains(&user.id)) {
-                                if !refused_conns.contains(&conn) {
-                                    refused_conns.push(conn);
+                                if !refused_conns.contains(&(conn, joined)) {
+                                    refused_conns.push((conn, joined));
                                 }
                                 "not_allowed"
                             } else {
                                 "storage"
                             };
-                            self.send_to(room, conn, error_frame(&document, counter, code));
+                            self.send_to(room, conn, joined, error_frame(&document, counter, code));
                         }
                         From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_refusal(refusal))),
                     }
                 }
                 // Ruling 48: after its lasting `not_allowed`, each refused connection is read-only for the document until it
                 // opens it again.
-                for conn in refused_conns {
-                    self.refuse_for_good(room, &work, conn);
+                for (conn, joined) in refused_conns {
+                    self.refuse_for_good(room, &work, conn, joined);
                 }
             }
             Outcome::Failed(failure) => {
@@ -333,7 +333,9 @@ impl Rooms {
                 self.rebuild(room, &mut work);
                 for entry in batch.entries {
                     match entry.from {
-                        From::Client { conn, counter, .. } => self.send_to(room, conn, error_frame(&document, counter, "storage")),
+                        From::Client { conn, joined, counter, .. } => {
+                            self.send_to(room, conn, joined, error_frame(&document, counter, "storage"));
+                        }
                         From::Server(reply) | From::Restore(_, reply) => answer(reply, Err(ServerAppendError::of_store(&failure))),
                     }
                 }
@@ -378,21 +380,23 @@ impl Rooms {
     /// not send every update of the batch gets one `update` frame with the merged bytes and the document sequence.
     fn send_commit(&self, room: &Arc<Room>, batch: Batch, seq: u64, merged: &[u8]) {
         let document = room.document().clone();
-        let senders: Vec<Option<u64>> =
-            batch.entries.iter().map(|entry| if let From::Client { conn, .. } = entry.from { Some(conn) } else { None }).collect();
+        let senders: Vec<Option<(u64, u64)>> = batch
+            .entries
+            .iter()
+            .map(|entry| if let From::Client { conn, joined, .. } = entry.from { Some((conn, joined)) } else { None })
+            .collect();
         for entry in batch.entries {
             match entry.from {
-                From::Client { conn, counter, .. } => {
-                    self.send_to(room, conn, frame_for(&document, FrameKind::Ack, counter, ack_payload(seq).to_vec()));
+                From::Client { conn, joined, counter, .. } => {
+                    self.send_to(room, conn, joined, frame_for(&document, FrameKind::Ack, counter, ack_payload(seq).to_vec()));
                 }
                 From::Server(reply) | From::Restore(_, reply) => answer(reply, Ok(seq)),
             }
         }
         let Some(update) = frame_for(&document, FrameKind::Update, seq, merged.to_vec()) else { return };
-        let conns: Vec<_> = room.lock().conns.values().map(|member| member.conn.clone()).collect();
-        for conn in conns {
-            if senders.iter().any(|sender| *sender != Some(conn.id)) {
-                conn.send(update.clone());
+        for (conn, joined) in room.members() {
+            if senders.iter().any(|sender| *sender != Some((conn.id, joined))) {
+                room.deliver(&conn, joined, update.clone());
             }
         }
     }

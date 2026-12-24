@@ -40,8 +40,9 @@ pub(crate) type Reply = Option<oneshot::Sender<Result<u64, ServerAppendError>>>;
 
 /// Who sent one update of a batch.
 pub(crate) enum From {
-    /// A connection: its id, the client counter of the update, and its user.
-    Client { conn: u64, counter: u64, user: User },
+    /// A connection: its id, the number of its join, the client counter of the update, and its user. The answers go only
+    /// to the member of that join: a connection that opened the document again gets none for an update of its old join.
+    Client { conn: u64, joined: u64, counter: u64, user: User },
     /// Server code (`yjs.apply`).
     Server(Reply),
     /// A restore of the room, with its edit.
@@ -232,7 +233,7 @@ impl Rooms {
     /// reassembled from chunks (`chunked`). It runs on a blocking thread: the scan and the apply are CPU work, and the
     /// work lock orders it with the other changes of the room.
     pub(crate) fn client_update(&self, room: &Arc<Room>, conn_id: u64, counter: u64, update: Vec<u8>, chunked: bool) -> UpdateAnswer {
-        let (opened, user, first) = {
+        let (opened, user, first, joined) = {
             let mut inner = room.lock();
             let opened = inner.opened.clone();
             let Some(member) = inner.conns.get_mut(&conn_id) else { return UpdateAnswer::Refused("storage") };
@@ -246,7 +247,7 @@ impl Rooms {
             let first = std::mem::replace(&mut member.first_diff, false);
             let Some(user) = member.conn.user.clone() else { return UpdateAnswer::Refused("not_allowed") };
             let Some(opened) = opened else { return UpdateAnswer::Refused("storage") };
-            (opened, user, first)
+            (opened, user, first, member.joined)
         };
         if update.len() > self.limits().max_update_bytes && !(chunked && first) {
             return UpdateAnswer::Refused("update_too_large");
@@ -281,7 +282,7 @@ impl Rooms {
             self.rebuild(room, &mut work);
             return UpdateAnswer::Refused(code);
         }
-        self.join_batch(room, &mut work, Entry { update, from: From::Client { conn: conn_id, counter, user } });
+        self.join_batch(room, &mut work, Entry { update, from: From::Client { conn: conn_id, joined, counter, user } });
         UpdateAnswer::Accepted
     }
 
@@ -507,14 +508,14 @@ impl Rooms {
     /// lasting code of a first apply for each other refusal (ruling 37).
     fn refuse_again(&self, room: &Arc<Room>, entry: Entry, why: Why) {
         match entry.from {
-            From::Client { conn, counter, .. } => {
+            From::Client { conn, joined, counter, .. } => {
                 let code = match why {
                     Why::Pending => "storage",
                     Why::Invalid => "invalid_update",
                     Why::Protected => "protected_key",
                 };
                 tracing::debug!(code, "refused");
-                self.send_to(room, conn, error_frame(room.document(), counter, code));
+                self.send_to(room, conn, joined, error_frame(room.document(), counter, code));
             }
             From::Server(reply) | From::Restore(_, reply) => {
                 let refusal = match why {
@@ -543,12 +544,13 @@ impl Rooms {
         self.break_room(room);
     }
 
-    /// Sends `frame` to the connection `conn_id` of `room`, when it is still in the room.
-    pub(crate) fn send_to(&self, room: &Room, conn_id: u64, frame: Option<Vec<u8>>) {
+    /// Sends `frame` to the connection `conn_id` of `room`, when it is still in the room with the join `joined` (through
+    /// the hold of ruling 50).
+    pub(crate) fn send_to(&self, room: &Room, conn_id: u64, joined: u64, frame: Option<Vec<u8>>) {
         let Some(frame) = frame else { return };
-        let conn = room.lock().conns.get(&conn_id).map(|member| member.conn.clone());
+        let conn = room.lock().conns.get(&conn_id).filter(|member| member.joined == joined).map(|member| member.conn.clone());
         if let Some(conn) = conn {
-            conn.send(frame);
+            room.deliver(&conn, joined, frame);
         }
     }
 }

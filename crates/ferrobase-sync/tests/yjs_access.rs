@@ -14,12 +14,12 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrobase_data::yjs::{BatchSource, DocTarget, DocumentId};
+use ferrobase_data::yjs::{AppendBatch, BatchSource, DocTarget, DocumentId};
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
-    rooms::AppendOptions,
+    rooms::{AppendOptions, RecheckFault, Room, Rooms},
     test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
-    yjs_wire::{FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_state_reply, ulid_bytes},
+    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_state_reply, ulid_bytes},
 };
 use serde_json::{Value, json};
 
@@ -74,11 +74,24 @@ const WINDOW: Duration = Duration::from_millis(20);
 const A_ID: u64 = 7;
 const B_ID: u64 = 8;
 const PAD_ID: u64 = 99;
+/// The Yjs client id of the server code that writes a document of a test, and of the large document.
+const W_ID: u64 = 98;
+const BIG_ID: u64 = 97;
+
+/// The chunk size of the tests with a chunked `state_reply`: the document of `big_document` needs more than one window
+/// (8 chunks).
+const SMALL_CHUNKS: usize = 1_024;
 
 /// A server with the default Yjs limits and the window `WINDOW`, on a test clock, with the pad row.
 async fn server() -> (TestServer, TestClock) {
+    server_with(|_| {}).await
+}
+
+/// `server` with the limits that `tune` changes.
+async fn server_with(tune: impl FnOnce(&mut Limits)) -> (TestServer, TestClock) {
     let clock = TestClock::at(1_800_000_000_000);
-    let limits = Limits { yjs: YjsLimits { batch_window: WINDOW, ..YjsLimits::default() }, ..Limits::default() };
+    let mut limits = Limits { yjs: YjsLimits { batch_window: WINDOW, ..YjsLimits::default() }, ..Limits::default() };
+    tune(&mut limits);
     let config = HubConfig { limits, ..HubConfig::default() };
     let server = start_with_config_and_clock(SCHEMA, config, clock.clone()).await;
     let row = json!({"id": test_id("pad"), "body": document_of("pad")});
@@ -130,14 +143,65 @@ async fn link(server: &TestServer, collection: &str, name: &str, user: &str) -> 
 
 /// Deletes the row of `collection` that links `user` to the row `name`, and gives the sequence of the commit.
 async fn unlink(server: &TestServer, collection: &str, name: &str, user: &str) -> u64 {
-    let op = json!({"op": "delete", "collection": format!("notes/{collection}"), "id": link_id(collection, name, user)});
-    write(server, json!([op])).await
+    write(server, json!([unlink_op(collection, name, user)])).await
+}
+
+/// The delete of the row of `collection` that links `user` to the row `name`.
+fn unlink_op(collection: &str, name: &str, user: &str) -> Value {
+    json!({"op": "delete", "collection": format!("notes/{collection}"), "id": link_id(collection, name, user)})
 }
 
 /// Gives the row `name` of `docs` to `owner`: the update rule of the row changes.
 async fn give(server: &TestServer, name: &str, owner: &str) -> u64 {
-    let op = json!({"op": "update", "collection": "notes/docs", "id": test_id(name), "set": {"owner": test_id(owner)}});
-    write(server, json!([op])).await
+    write(server, json!([give_op(name, owner)])).await
+}
+
+/// The update that gives the row `name` of `docs` to `owner`.
+fn give_op(name: &str, owner: &str) -> Value {
+    json!({"op": "update", "collection": "notes/docs", "id": test_id(name), "set": {"owner": test_id(owner)}})
+}
+
+/// The room of the row `name`.
+fn room(server: &TestServer, name: &str) -> std::sync::Arc<Room> {
+    server.hub.rooms().room(&DocumentId::from(document_of(name))).expect("the room is loaded")
+}
+
+/// Waits until the end of the last batch of the room of the row `name` has started (its count drops under the work lock,
+/// before it sends its frames).
+async fn committed(rooms: &Rooms, name: &str) {
+    let document = DocumentId::from(document_of(name));
+    rooms.until("the batch ends", |rooms| rooms.room(&document).is_some_and(|room| room.uncommitted() == 0)).await;
+}
+
+/// Waits until the room of `document` has sent (or held) the frames of each batch whose end started before: a new
+/// connection joins the room under its work lock, which the end of a batch holds while it sends.
+async fn sent(server: &TestServer, document: &str) {
+    let mut probe = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut probe, document).await;
+}
+
+/// Puts 20,000 characters into the document of the row `name` as the server: its `state_reply` needs more than one
+/// window of chunks of `SMALL_CHUNKS`.
+fn big_document(server: &TestServer, name: &str) {
+    let batch = AppendBatch {
+        document: DocumentId::from(document_of(name)),
+        data: item(BIG_ID, 0, &"q".repeat(20_000)),
+        source: BatchSource::Server { notify_from: None },
+        expect_seq: None,
+        version: None,
+    };
+    server.database.yjs_append(vec![batch]).unwrap()[0].outcome.as_ref().unwrap();
+}
+
+/// A y-protocols awareness update of one entry (client id, clock, state JSON).
+fn awareness(id: u64, clock: u64, state: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    varuint(1, &mut out);
+    varuint(id, &mut out);
+    varuint(clock, &mut out);
+    varuint(u64::try_from(state.len()).unwrap(), &mut out);
+    out.extend_from_slice(state.as_bytes());
+    out
 }
 
 /// A lib0 unsigned varint.
@@ -186,6 +250,66 @@ async fn next_yjs(client: &mut Client) -> YjsFrame {
     }
 }
 
+/// The next JSON message other than a `commit`; a binary frame fails the test.
+async fn next_json(client: &mut Client) -> Value {
+    loop {
+        match client.next_frame().await {
+            Frame::Json(message) if message["t"] == "commit" => {}
+            Frame::Json(message) => return message,
+            Frame::Binary(frame) => panic!("expected a JSON message, got {frame:?}"),
+        }
+    }
+}
+
+/// A chunked `state_reply` that a client reads: its transfer, its count and the chunks read so far.
+struct Reply {
+    transfer: u32,
+    count: u32,
+    read: u32,
+}
+
+/// Reads one chunk of the `state_reply` of `reply`.
+async fn chunk(client: &mut Client, reply: &mut Reply) {
+    let chunk = next_yjs(client).await;
+    assert_eq!(chunk.kind, FrameKind::Chunk, "{chunk:?}");
+    let (header, _) = ChunkHeader::read(&chunk.payload).unwrap();
+    assert_eq!((header.inner, header.index), (FrameKind::StateReply, reply.read));
+    (reply.transfer, reply.count) = (header.transfer, header.count);
+    reply.read += 1;
+}
+
+/// Sends a `state_request` and reads the first window of its chunked `state_reply` (no `chunk_ack` yet).
+async fn first_window(client: &mut Client, document: &str) -> Reply {
+    client.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    let mut reply = Reply { transfer: 0, count: u32::MAX, read: 0 };
+    while reply.read < 8 && reply.read < reply.count {
+        chunk(client, &mut reply).await;
+    }
+    assert!(reply.count > 8, "the reply needs more than one window: {}", reply.count);
+    reply
+}
+
+/// The `chunk_ack` of the chunks of `reply` read so far.
+fn chunk_ack(document: &str, reply: &Reply) -> YjsFrame {
+    frame(FrameKind::ChunkAck, document, 0, chunk_ack_payload(reply.transfer, reply.read - 1).to_vec())
+}
+
+/// Acknowledges the chunks of `reply` and reads the rest of them, up to the last `chunk_ack`.
+async fn rest_of_reply(client: &mut Client, document: &str, mut reply: Reply) {
+    loop {
+        client.send_yjs(&chunk_ack(document, &reply)).await;
+        if reply.read == reply.count {
+            return;
+        }
+        for _ in 0..8 {
+            if reply.read == reply.count {
+                break;
+            }
+            chunk(client, &mut reply).await;
+        }
+    }
+}
+
 /// Opens `document` with the empty state vector and gives the read-only flag of its `state_reply`.
 async fn open(client: &mut Client, document: &str) -> bool {
     client.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
@@ -201,16 +325,23 @@ async fn client(server: &TestServer, user: &str) -> Client {
     client
 }
 
-/// The pad: server code writes it after a recheck, and each client reads up to its update.
+/// The pad: server code writes it after a recheck, and each client reads up to its update. A `Pad` of another row is
+/// server code that writes that document.
 struct Pad {
     target: DocTarget,
+    client: u64,
     clock: u64,
 }
 
 impl Pad {
     /// The pad of `server`.
     fn of(server: &TestServer) -> Pad {
-        Pad { target: server.database.yjs_target(&DocumentId::from(document_of("pad"))).unwrap(), clock: 0 }
+        Pad::on(server, "pad", PAD_ID)
+    }
+
+    /// Server code with the Yjs client id `client` that writes the document of the row `name`.
+    fn on(server: &TestServer, name: &str, client: u64) -> Pad {
+        Pad { target: server.database.yjs_target(&DocumentId::from(document_of(name))).unwrap(), client, clock: 0 }
     }
 
     /// Server code writes the pad: each client with the pad open gets one `update` of it, after each frame that a room
@@ -223,7 +354,7 @@ impl Pad {
             check_server_id: true,
             source: BatchSource::Server { notify_from: None },
         };
-        server.hub.rooms().server_append(&self.target, item(PAD_ID, self.clock, "p"), options).await.unwrap();
+        server.hub.rooms().server_append(&self.target, item(self.client, self.clock, "p"), options).await.unwrap();
         self.clock += 1;
     }
 }
@@ -517,4 +648,317 @@ async fn an_edit_right_gained_during_an_open_is_in_the_state_reply() {
     let reply = next_yjs(&mut bob).await;
     assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
     assert!(!read_state_reply(&reply.payload).unwrap().read_only, "the join read the rules again");
+}
+
+/// M7: a row deleted during an open, after the open read the rules and before the connection joined the room, refuses
+/// the open with `unknown_document` at the join.
+#[tokio::test]
+async fn a_row_deleted_during_an_open_is_unknown_document() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut alice = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    let gate = rooms.hold_next_join();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    gate.reached().await;
+    write(&server, json!([{"op": "delete", "collection": "notes/docs", "id": test_id("d1")}])).await;
+    gate.release();
+    let answer = next_yjs(&mut bob).await;
+    assert_eq!(code_of(&answer, FrameKind::Close, &document, 0), "unknown_document");
+}
+
+/// Ruling 50 (C1): after the commit that removes a read right, the room holds its frames until its recheck ends. The
+/// connection that lost the right gets `closed` and no update or awareness of a change after that commit; a connection
+/// that keeps the right gets them after the recheck, and the sender its `ack` (the pass twin).
+#[tokio::test]
+async fn a_lost_read_right_gets_nothing_of_a_later_change() {
+    let (server, clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut keeper = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    for client in [&mut alice, &mut keeper, &mut bob] {
+        open(client, &document).await;
+    }
+    let gate = rooms.hold_next_recheck();
+    let seq = server.write_full(json!([unlink_op("members", "d1", "bob")])).unwrap();
+    gate.reached().await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(11, 1, "{}"))).await;
+    send(&mut alice, &document, 1, item(A_ID, 0, "a")).await;
+    clock.advance(WINDOW);
+    committed(&rooms, "d1").await;
+    sent(&server, &document).await;
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the connection gets nothing of d1 while its recheck waits");
+    assert!(before_mark(&mut keeper).await.is_empty(), "the room holds its frames until the recheck ends");
+    assert!(before_mark(&mut alice).await.is_empty(), "the ack waits for the recheck too");
+    gate.release();
+    rooms.until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert_eq!(frames.len(), 1, "only the closed: {frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "not_allowed");
+    let frames = before_mark(&mut keeper).await;
+    let kinds: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.document)).collect();
+    assert_eq!(kinds, [(FrameKind::Awareness, bits(&document)), (FrameKind::Update, bits(&document))], "{frames:?}");
+    assert_eq!(ack(&mut alice, 1).await, 1);
+    assert!(before_mark(&mut alice).await.is_empty());
+}
+
+/// Ruling 50 with ruling 44: the frames that a room holds for a connection count against its queue bound
+/// (`commit_buffer`, 3 here). Over it the connection closes with `fell_behind` (1013). The twin: a connection that joined
+/// after the second update holds 2, and gets them in order after the recheck.
+#[tokio::test]
+async fn held_frames_over_the_queue_bound_close_with_fell_behind() {
+    let (server, _clock) = server_with(|limits| limits.commit_buffer = 3).await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let (mut pad, mut writer) = (Pad::of(&server), Pad::on(&server, "d1", W_ID));
+    let mut alice = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut bob, &document).await;
+    let gate = rooms.hold_next_recheck();
+    let seq = server.write_full(json!([link_op("editors", "d1", "carol")])).unwrap();
+    gate.reached().await;
+    writer.mark(&server).await;
+    writer.mark(&server).await;
+    committed(&rooms, "d1").await;
+    open(&mut alice, &document).await;
+    writer.mark(&server).await;
+    writer.mark(&server).await;
+    sent(&server, &document).await;
+    assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds 4 frames and fell behind");
+    gate.release();
+    rooms.until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut alice).await;
+    let seqs: Vec<_> = frames.iter().map(|frame| (frame.kind, frame.seq)).collect();
+    assert_eq!(seqs, [(FrameKind::Update, 3), (FrameKind::Update, 4)], "alice holds 2 and gets them: {frames:?}");
+}
+
+/// Ruling 50: the frames that a room holds for a join go only to that join. A connection that opens the document again
+/// during the hold gets none of the frames of its old join: its new reply holds their content.
+#[tokio::test]
+async fn held_frames_of_an_old_join_are_dropped() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let (mut pad, mut writer) = (Pad::of(&server), Pad::on(&server, "d1", W_ID));
+    let mut bob = client(&server, "bob").await;
+    open(&mut bob, &document).await;
+    let gate = rooms.hold_next_recheck();
+    let seq = server.write_full(json!([link_op("editors", "d1", "carol")])).unwrap();
+    gate.reached().await;
+    writer.mark(&server).await;
+    committed(&rooms, "d1").await;
+    bob.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+    assert!(open(&mut bob, &document).await, "bob opens the document again during the hold");
+    gate.release();
+    rooms.until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the update held for the old join is not sent");
+}
+
+/// I1: a recheck that fails closes each connection of the room with `closed` `storage` (fail closed). The pass twin: the
+/// same commit with no failure sends nothing. The commits link a user with no connection as an editor: no role changes.
+async fn a_failed_recheck_closes_each_connection(fault: RecheckFault) {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    open(&mut bob, &document).await;
+    link(&server, "editors", "d1", "carol").await;
+    pad.mark(&server).await;
+    for client in [&mut alice, &mut bob] {
+        assert!(before_mark(client).await.is_empty(), "a recheck that does not fail and finds the same rights sends nothing");
+    }
+    server.hub.rooms().fail_next_recheck(fault);
+    link(&server, "editors", "d1", "dave").await;
+    pad.mark(&server).await;
+    for client in [&mut alice, &mut bob] {
+        let frames = before_mark(client).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "storage");
+    }
+    assert_eq!(room(&server, "d1").connections(), 0, "each connection left the room");
+}
+
+/// I1: the read of the row fails.
+#[tokio::test]
+async fn a_recheck_whose_row_read_fails_closes_each_connection() {
+    a_failed_recheck_closes_each_connection(RecheckFault::Target).await;
+}
+
+/// I1: the rule check fails.
+#[tokio::test]
+async fn a_recheck_whose_rule_check_fails_closes_each_connection() {
+    a_failed_recheck_closes_each_connection(RecheckFault::Rights).await;
+}
+
+/// I1: the recheck panics.
+#[tokio::test]
+async fn a_recheck_that_panics_closes_each_connection() {
+    a_failed_recheck_closes_each_connection(RecheckFault::Panic).await;
+}
+
+/// I2: a `closed` of a recheck that comes while the `state_reply` goes as chunks ends the transfer: the client gets the
+/// `closed`, no more chunks after its `chunk_ack`, and not the update that the room sent during the reply.
+#[tokio::test]
+async fn a_closed_during_a_chunked_reply_ends_the_transfer() {
+    let (server, _clock) = server_with(|limits| limits.yjs.chunk_bytes = SMALL_CHUNKS).await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    big_document(&server, "d1");
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let (mut pad, mut writer) = (Pad::of(&server), Pad::on(&server, "d1", W_ID));
+    let mut bob = client(&server, "bob").await;
+    let reply = first_window(&mut bob, &document).await;
+    let held = rooms.held_frames();
+    writer.mark(&server).await;
+    rooms.until("bob holds the update", |rooms| rooms.held_frames() > held).await;
+    unlink(&server, "members", "d1", "bob").await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut bob).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Close, &document, 0), "not_allowed");
+    bob.send_yjs(&chunk_ack(&document, &reply)).await;
+    assert_eq!(next_json(&mut bob).await["code"], "invalid_message", "the document is not open: no more chunks");
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "no chunk and no update after the closed");
+}
+
+/// I2: a role change that comes while the `state_reply` goes as chunks comes after the last chunk.
+#[tokio::test]
+async fn a_role_change_during_a_chunked_reply_comes_after_the_last_chunk() {
+    let (server, _clock) = server_with(|limits| limits.yjs.chunk_bytes = SMALL_CHUNKS).await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    big_document(&server, "d1");
+    let document = document_of("d1");
+    let mut pad = Pad::of(&server);
+    let mut bob = client(&server, "bob").await;
+    let reply = first_window(&mut bob, &document).await;
+    give(&server, "d1", "bob").await;
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the role waits for the end of the reply");
+    rest_of_reply(&mut bob, &document, reply).await;
+    pad.mark(&server).await;
+    assert_role(&before_mark(&mut bob).await, &document, false);
+}
+
+/// I2: an update that the room sent before a `close` of the client, and that the connection reads after it, is dropped.
+#[tokio::test]
+async fn an_update_in_flight_at_a_close_is_dropped() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let (mut pad, mut writer) = (Pad::of(&server), Pad::on(&server, "d1", W_ID));
+    let mut bob = client(&server, "bob").await;
+    open(&mut bob, &document).await;
+    let held = server.hub.hold_frame_handles().await;
+    bob.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+    server.hub.until("the close waits", |hub| hub.frames_at_handle() == 1).await;
+    // The second write applies under the work lock after the first commit's broadcast: the first update is in bob's
+    // queue before the close is handled.
+    writer.mark(&server).await;
+    writer.mark(&server).await;
+    drop(held);
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the updates that came after the close are dropped");
+}
+
+/// I3: a `closed` of the old entry that the connection reads while it opens the document again is stale: the room has
+/// the connection, so the reply goes out and the `closed` is dropped.
+#[tokio::test]
+async fn a_stale_closed_does_not_replace_the_reply_of_an_open_again() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut bob = client(&server, "bob").await;
+    open(&mut bob, &document).await;
+    let held = server.hub.hold_frame_handles().await;
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    server.hub.until("the open again waits", |hub| hub.frames_at_handle() == 1).await;
+    // The recheck fails: its `closed` `storage` of the old entry waits in bob's queue.
+    rooms.fail_next_recheck(RecheckFault::Target);
+    link(&server, "editors", "d1", "carol").await;
+    drop(held);
+    let reply = next_yjs(&mut bob).await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "the closed of the old entry is stale: {reply:?}");
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty(), "the stale closed is dropped");
+    assert_eq!(room(&server, "d1").connections(), 1, "bob is in the room");
+}
+
+/// I3: a `closed` of a recheck that comes after the join and before the answer of the open replaces the reply, and the
+/// connection is not in the room.
+#[tokio::test]
+async fn a_closed_during_an_open_ends_the_open() {
+    let (server, _clock) = server().await;
+    insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    let mut pad = Pad::of(&server);
+    let mut alice = client(&server, "alice").await;
+    let mut bob = client(&server, "bob").await;
+    open(&mut alice, &document).await;
+    let gate = rooms.hold_next_open_answer();
+    bob.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    gate.reached().await;
+    let held = rooms.held_frames();
+    unlink(&server, "members", "d1", "bob").await;
+    rooms.until("bob holds the closed", |rooms| rooms.held_frames() > held).await;
+    gate.release();
+    let answer = next_yjs(&mut bob).await;
+    assert_eq!(code_of(&answer, FrameKind::Close, &document, 0), "not_allowed");
+    pad.mark(&server).await;
+    assert!(before_mark(&mut bob).await.is_empty());
+    assert_eq!(room(&server, "d1").connections(), 1, "only alice is in the room");
+}
+
+/// I4, the twin of W-noloop (ruling 37) with the recheck held: alice got `storage` for her update in a refused batch and
+/// sends it again; her edit right goes before the recheck of that commit runs, so the room takes the update and the
+/// store refuses it with the lasting `not_allowed`. She gets the read-only `state_reply` and `refused_read_only` after
+/// it (ruling 48), and no batch is left.
+#[tokio::test]
+async fn a_resent_update_that_the_store_refuses_before_the_recheck_is_not_allowed() {
+    let (server, clock, mut pad, mut alice, mut bob) = refused_batch().await;
+    let document = document_of("d1");
+    let rooms = server.hub.rooms().clone();
+    clock.advance(WINDOW);
+    assert_eq!(code_of(&next_yjs(&mut alice).await, FrameKind::Error, &document, 1), "storage");
+    pad.mark(&server).await;
+    assert_eq!(before_mark(&mut bob).await.len(), 3);
+    assert!(before_mark(&mut alice).await.is_empty());
+    let gate = rooms.hold_next_recheck();
+    let seq = server.write_full(json!([give_op("d1", "bob")])).unwrap();
+    gate.reached().await;
+    send(&mut alice, &document, 2, item(A_ID, 0, "a")).await;
+    clock.advance(WINDOW);
+    committed(&rooms, "d1").await;
+    sent(&server, &document).await;
+    pad.mark(&server).await;
+    assert!(before_mark(&mut alice).await.is_empty(), "the frames of the room wait for the recheck");
+    gate.release();
+    rooms.until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+    pad.mark(&server).await;
+    let frames = before_mark(&mut alice).await;
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_eq!(code_of(&frames[0], FrameKind::Error, &document, 2), "not_allowed");
+    assert_role(&frames[1..2], &document, true);
+    assert_eq!(code_of(&frames[2], FrameKind::Error, &document, 0), "refused_read_only");
+    assert!(before_mark(&mut bob).await.is_empty(), "bob stays read-only until he opens the document again");
+    assert_eq!(room(&server, "d1").uncommitted(), 0);
 }

@@ -1,17 +1,20 @@
 //! The access recompute of the rooms (spec 2d section 14.1; plan 2d-3 Task 12; ruling 48).
 //!
-//! - [`Rooms::on_commit`] runs on the writer thread of the database after each commit. It never waits: it queues the
-//!   collections of the commit for the recheck task, and counts the commit in the access epoch.
-//! - The recheck task takes the queued commits in order, one at a time. A room is checked when its row collection is in
-//!   the commit, or is in `Schema::dependents_of` or `Schema::update_dependents_of` of a collection of the commit. Each
-//!   check runs on a blocking thread, never on the writer thread and never in the task of a connection.
+//! - [`Rooms::on_commit`] runs on the writer thread of the database after each commit. It counts the commit in the
+//!   access epoch, finds the rooms that the commit affects, marks them so that their frames wait for their recheck
+//!   (ruling 50, [`Room::mark`]), and queues them for the recheck task. It never waits for a recheck, an apply or a join.
+//!   A room is affected when its row collection is in the commit, or is in `Schema::dependents_of` or
+//!   `Schema::update_dependents_of` of a collection of the commit.
+//! - The recheck task takes the queued entries in order, one at a time; the rooms of one entry are checked at the same
+//!   time, at most `PARALLEL_RECHECKS`. Each check runs on a blocking thread, never on the writer thread and never in
+//!   the task of a connection. At its end the held frames of the room go to the connections that are still in it.
 //! - For each connection of the room: a document whose row is gone closes with `closed` `unknown_document` and the room
 //!   parks; a lost read right closes it with `closed` `not_allowed`; a change between read-only and edit sends a new
-//!   `state_reply` with the new flag, the committed state vector and an empty diff (ruling 47). A check that fails
-//!   closes the document with its code (fail closed). Each close goes through [`Rooms::leave`], so the others get the
-//!   synthetic leave of its awareness ids.
+//!   `state_reply` with the new flag, the committed state vector and an empty diff (ruling 47). A check that fails, or
+//!   panics, closes the document with its code (`storage` for a panic: fail closed). Each close goes through
+//!   [`Rooms::leave`], so the others get the synthetic leave of its awareness ids.
 //! - An open reads the access epoch before it reads the rules. When a commit came before its join, the join reads the
-//!   rules again under the work lock, and queues a recheck of the room when one more came during that read.
+//!   row and the rules again under the work lock, and queues a recheck of the room when one more came during that read.
 //! - Ruling 48: after a lasting `not_allowed` on an update, the connection is read-only for the document until it opens
 //!   the document again: it gets the read-only `state_reply`, then a binary `error` `refused_read_only` (seq 0).
 use std::{
@@ -20,10 +23,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use ferrobase_data::{
-    CollectionName, Commit, Database,
-    yjs::{DocTarget, DocumentId},
-};
+use ferrobase_data::{CollectionName, Commit, Database, yjs::DocTarget};
+use futures_util::StreamExt as _;
 use tokio::sync::Notify;
 
 use super::{
@@ -56,11 +57,16 @@ fn role_frame(document: [u8; 16], work: &Work, read_only: bool) -> Vec<u8> {
 
 /// One entry of the queue of the recheck task.
 pub(crate) enum Recheck {
-    /// A commit: its sequence and the collections of its changes.
-    Commit { seq: u64, collections: BTreeSet<CollectionName> },
-    /// A room whose join read the rules before a commit that the recheck task did not check it for.
-    Room(DocumentId),
+    /// Commits that wait for the task: their highest sequence and access epoch, and the rooms that they marked.
+    Commit { seq: u64, epoch: u64, rooms: Vec<Arc<Room>> },
+    /// A room whose join read the rules before a commit that the recheck task did not check it for, marked at the access
+    /// epoch `epoch`.
+    Room { room: Arc<Room>, epoch: u64 },
 }
+
+/// The rooms of one entry that are checked at the same time, at most: a slow room (a large join encode that holds its
+/// work lock) does not keep the `closed` of the others back.
+const PARALLEL_RECHECKS: usize = 4;
 
 /// The recheck task: the queued entries in order, until the rooms go.
 pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
@@ -78,14 +84,18 @@ pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
 }
 
 impl Rooms {
-    /// The commit `commit` (spec 14.1): queues its collections for the recheck task. It runs on the writer thread of the
-    /// database, so it only queues and never waits.
+    /// The commit `commit` (spec 14.1): marks the rooms that it affects, so that their frames wait for their recheck
+    /// (ruling 50), and queues them for the recheck task. It runs on the writer thread of the database: it reads the
+    /// schema and the table of the rooms, and never waits for a recheck, an apply or a join.
     pub fn on_commit(&self, commit: &Commit) {
-        self.access_epoch.fetch_add(1, Ordering::SeqCst);
-        let collections = commit.changes.iter().map(|change| change.collection.clone());
+        let epoch = self.access_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let rooms = self.affected_rooms(commit);
+        for room in &rooms {
+            room.mark(epoch);
+        }
         let mut queue = locked(&self.rechecks);
-        // With no room and nothing queued there is nothing to check: an open that runs now reads the epoch.
-        if queue.is_empty() && self.count() == 0 {
+        // With no affected room and nothing queued there is nothing to check: an open that runs now reads the epoch.
+        if queue.is_empty() && rooms.is_empty() {
             drop(queue);
             self.rechecked_through.fetch_max(commit.seq, Ordering::SeqCst);
             self.notify_changed();
@@ -93,11 +103,16 @@ impl Rooms {
         }
         // Commits that wait for the task merge into one entry: the queue stays small, and each check reads the rules
         // and the rows as they are when it runs.
-        if let Some(Recheck::Commit { seq, collections: queued }) = queue.back_mut() {
+        if let Some(Recheck::Commit { seq, epoch: queued_epoch, rooms: queued }) = queue.back_mut() {
             *seq = (*seq).max(commit.seq);
-            queued.extend(collections);
+            *queued_epoch = (*queued_epoch).max(epoch);
+            for room in rooms {
+                if !queued.iter().any(|held| Arc::ptr_eq(held, &room)) {
+                    queued.push(room);
+                }
+            }
         } else {
-            queue.push_back(Recheck::Commit { seq: commit.seq, collections: collections.collect() });
+            queue.push_back(Recheck::Commit { seq: commit.seq, epoch, rooms });
         }
         drop(queue);
         self.recheck_wake.notify_one();
@@ -108,9 +123,11 @@ impl Rooms {
         self.access_epoch.load(Ordering::SeqCst)
     }
 
-    /// Queues a recheck of the room of `document`.
-    pub(crate) fn queue_room_recheck(&self, document: DocumentId) {
-        locked(&self.rechecks).push_back(Recheck::Room(document));
+    /// Marks `room` at the access epoch now and queues a recheck of it: its frames wait for that recheck (ruling 50).
+    pub(crate) fn queue_room_recheck(&self, room: &Arc<Room>) {
+        let epoch = self.access_epoch();
+        room.mark(epoch);
+        locked(&self.rechecks).push_back(Recheck::Room { room: room.clone(), epoch });
         self.recheck_wake.notify_one();
     }
 
@@ -122,50 +139,89 @@ impl Rooms {
 
     /// One entry of the queue.
     async fn recheck(self: &Arc<Self>, entry: Recheck) {
-        let (rooms, seq) = match entry {
-            Recheck::Commit { seq, collections } => (self.affected_rooms(&collections), Some(seq)),
-            Recheck::Room(document) => (self.room(&document).into_iter().collect(), None),
-        };
-        for room in rooms {
-            let held = self.clone();
-            if blocking(move || held.recheck_room(&room)).await.is_err() {
-                tracing::error!(code = "server_error", "the access recheck of a room failed");
+        #[cfg(feature = "test-support")]
+        {
+            let gate = locked(&self.hooks.held_recheck).take();
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
         }
+        let (rooms, epoch, seq) = match entry {
+            Recheck::Commit { seq, epoch, rooms } => (rooms, epoch, Some(seq)),
+            Recheck::Room { room, epoch } => (vec![room], epoch, None),
+        };
+        futures_util::stream::iter(rooms).for_each_concurrent(PARALLEL_RECHECKS, |room| self.clone().recheck_one(room, epoch)).await;
         if let Some(seq) = seq {
             self.rechecked_through.fetch_max(seq, Ordering::SeqCst);
         }
         self.notify_changed();
     }
 
-    /// The loaded rooms whose row collection is in `collections`, or reads one of them in its read rule or its update
-    /// rule.
-    fn affected_rooms(&self, collections: &BTreeSet<CollectionName>) -> Vec<Arc<Room>> {
-        let Ok(database) = self.database() else { return Vec::new() };
+    /// The recheck of `room` for the access epoch `epoch`, on a blocking thread; then its held frames go (ruling 50). A
+    /// recheck that panics closes each connection of the room with `storage` (fail closed).
+    async fn recheck_one(self: Arc<Self>, room: Arc<Room>, epoch: u64) {
+        let (rooms, checked) = (self.clone(), room.clone());
+        if blocking(move || rooms.recheck_room(&checked)).await.is_err() {
+            tracing::error!(code = "storage", "the access recheck of a room failed; each connection of the room is closed");
+            for (conn, joined) in room.members() {
+                self.close_member(&room, joined, &conn, OpenRefusal::Storage);
+            }
+        }
+        room.release(epoch);
+    }
+
+    /// The loaded rooms whose row collection is in a change of `commit`, or that read one of its collections in their
+    /// read rule or their update rule. With no database (it cannot occur once a room exists) each room is affected: its
+    /// recheck closes each connection (fail closed).
+    fn affected_rooms(&self, commit: &Commit) -> Vec<Arc<Room>> {
+        let rooms: Vec<Arc<Room>> = super::lock_table(&self.table).rooms.values().cloned().collect();
+        if rooms.is_empty() {
+            return rooms;
+        }
+        let Ok(database) = self.database() else {
+            tracing::error!(code = "storage", "the access recheck has no database; each room is checked");
+            return rooms;
+        };
         let schema = database.schema();
+        let collections: BTreeSet<CollectionName> = commit.changes.iter().map(|change| change.collection.clone()).collect();
         let mut affected = collections.clone();
-        for collection in collections {
+        for collection in &collections {
             affected.extend(schema.dependents_of(collection));
             affected.extend(schema.update_dependents_of(collection));
         }
-        let rooms: Vec<Arc<Room>> = super::lock_table(&self.table).rooms.values().cloned().collect();
         rooms.into_iter().filter(|room| room.opened().is_ok_and(|opened| affected.contains(&opened.target.collection))).collect()
     }
 
-    /// The recheck of each connection of `room`, on a blocking thread.
+    /// The recheck of each connection of `room`, on a blocking thread. A check that fails closes the connection with its
+    /// code (fail closed).
     fn recheck_room(&self, room: &Arc<Room>) {
-        let (Ok(database), Ok(_)) = (self.database(), room.opened()) else { return };
-        let members: Vec<(u64, RoomConn)> = room.lock().conns.values().map(|member| (member.joined, member.conn.clone())).collect();
+        let members = room.members();
         if members.is_empty() {
             return;
         }
-        let target = match database.yjs_target(room.document()) {
-            Ok(target) => target,
-            Err(failure) => {
-                // The row is gone (`unknown_document`), or the read failed: each connection is closed (fail closed), and
+        #[cfg(feature = "test-support")]
+        let fault = self.take_recheck_fault();
+        #[cfg(feature = "test-support")]
+        let (fail_target, fail_rights) = match fault {
+            Some(RecheckFault::Panic) => panic!("a test fault of the access recheck"),
+            _ => (fault == Some(RecheckFault::Target), fault == Some(RecheckFault::Rights)),
+        };
+        #[cfg(not(feature = "test-support"))]
+        let (fail_target, fail_rights) = (false, false);
+        let read = self.database().and_then(|database| {
+            let target = if fail_target {
+                Err(OpenRefusal::Storage)
+            } else {
+                database.yjs_target(room.document()).map_err(|failure| store_refusal(&failure))
+            };
+            target.map(|target| (database, target))
+        });
+        let (database, target) = match read {
+            Ok(read) => read,
+            Err(refusal) => {
+                // The row is gone (`unknown_document`), or a read failed: each connection is closed (fail closed), and
                 // opens again.
-                let refusal = store_refusal(&failure);
-                for (joined, conn) in &members {
+                for (conn, joined) in &members {
                     self.close_member(room, *joined, conn, refusal);
                 }
                 if refusal == OpenRefusal::UnknownDocument {
@@ -175,8 +231,9 @@ impl Rooms {
             }
         };
         let mut roles = Vec::new();
-        for (joined, conn) in members {
-            match self.checked_rights(&database, &conn, &target) {
+        for (conn, joined) in members {
+            let rights = if fail_rights { Err(OpenRefusal::Storage) } else { self.checked_rights(&database, &conn, &target) };
+            match rights {
                 Ok((true, writable)) => roles.push((conn.id, joined, writable && conn.may_write)),
                 Ok((false, _)) => self.close_member(room, joined, &conn, OpenRefusal::NotAllowed),
                 Err(refusal) => self.close_member(room, joined, &conn, refusal),
@@ -236,11 +293,11 @@ impl Rooms {
                 // may be the client's large diff through chunks (spec 12.4).
                 member.warned = false;
                 member.first_diff = true;
-                frames.push((member.conn.clone(), role_frame(document, &work, read_only)));
+                frames.push((member.conn.clone(), member.joined, role_frame(document, &work, read_only)));
             }
         }
-        for (conn, frame) in frames {
-            conn.send(frame);
+        for (conn, joined, frame) in frames {
+            room.deliver(&conn, joined, frame);
         }
         drop(work);
     }
@@ -267,14 +324,15 @@ impl Rooms {
         self.notify_changed();
     }
 
-    /// Ruling 48: the connection `conn_id` got a lasting `not_allowed` on an update of `room`; it is read-only for the
-    /// document until it opens it again. It gets the read-only `state_reply` (committed state vector, empty diff), then
-    /// `error` `refused_read_only` with seq 0, once. Called under the work lock, after the `not_allowed` frames.
-    pub(crate) fn refuse_for_good(&self, room: &Room, work: &Work, conn_id: u64) {
+    /// Ruling 48: the connection `conn_id` got a lasting `not_allowed` on an update of its join `joined` of `room`; it is
+    /// read-only for the document until it opens it again. It gets the read-only `state_reply` (committed state vector,
+    /// empty diff), then `error` `refused_read_only` with seq 0, once. Called under the work lock, after the `not_allowed`
+    /// frames. A connection that opened the document again since that update is left as it is.
+    pub(crate) fn refuse_for_good(&self, room: &Room, work: &Work, conn_id: u64, joined: u64) {
         let Some(document) = ulid_bytes(room.document()) else { return };
         let conn = {
             let mut inner = room.lock();
-            let Some(member) = inner.conns.get_mut(&conn_id) else { return };
+            let Some(member) = inner.conns.get_mut(&conn_id).filter(|member| member.joined == joined) else { return };
             if member.sticky {
                 return;
             }
@@ -284,8 +342,8 @@ impl Rooms {
             member.conn.clone()
         };
         tracing::debug!(code = REFUSED_READ_ONLY, "a connection is read-only until it opens the document again");
-        conn.send(role_frame(document, work, true));
-        conn.send(socket::coded(FrameKind::Error, document, 0, REFUSED_READ_ONLY, message_of(REFUSED_READ_ONLY)));
+        room.deliver(&conn, joined, role_frame(document, work, true));
+        room.deliver(&conn, joined, socket::coded(FrameKind::Error, document, 0, REFUSED_READ_ONLY, message_of(REFUSED_READ_ONLY)));
     }
 
     /// Counts the rule checks of a recheck (a test reading).
@@ -297,6 +355,18 @@ impl Rooms {
     }
 }
 
+/// A failure that a test makes in the next recheck of a room (`Rooms::fail_next_recheck`).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckFault {
+    /// The read of the row of the document fails with `storage`.
+    Target,
+    /// The rule check of each connection fails with `storage`.
+    Rights,
+    /// The recheck panics.
+    Panic,
+}
+
 #[cfg(feature = "test-support")]
 impl Rooms {
     /// The rule checks of the rechecks so far: one for each read rule and one for each update rule that a recheck (or the
@@ -304,6 +374,23 @@ impl Rooms {
     #[must_use]
     pub fn rechecks(&self) -> usize {
         self.hooks.checks.load(Ordering::SeqCst)
+    }
+
+    /// The next entry of the recheck task waits at the gate that this gives, before it checks a room (a test hook).
+    pub fn hold_next_recheck(&self) -> super::LoadGate {
+        let gate = super::LoadGate::new();
+        *locked(&self.hooks.held_recheck) = Some(gate.clone());
+        gate
+    }
+
+    /// The next recheck of a room with a connection fails with `fault` (a test hook).
+    pub fn fail_next_recheck(&self, fault: RecheckFault) {
+        *locked(&self.hooks.recheck_fault) = Some(fault);
+    }
+
+    /// The fault of `fail_next_recheck`, once.
+    fn take_recheck_fault(&self) -> Option<RecheckFault> {
+        locked(&self.hooks.recheck_fault).take()
     }
 }
 

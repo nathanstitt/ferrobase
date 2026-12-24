@@ -164,8 +164,11 @@ impl Rooms {
         let read_only = if seen == epoch {
             read_only
         } else {
+            // A commit came after the open read the row and the rules: both are read again. A row that went is
+            // `unknown_document`.
             let database = self.database()?;
-            match self.checked_rights(&database, &conn, &opened.target)? {
+            let target = database.yjs_target(room.document()).map_err(|failure| store_refusal(&failure))?;
+            match self.checked_rights(&database, &conn, &target)? {
                 (false, _) => return Err(OpenRefusal::NotAllowed),
                 (true, writable) => !(writable && conn.may_write),
             }
@@ -216,7 +219,7 @@ impl Rooms {
         room.lock().conns.insert(conn.id, Member { conn, joined, read_only, sticky: false, warned: false, first_diff: true });
         drop(awareness);
         if self.access_epoch() != seen {
-            self.queue_room_recheck(room.document().clone());
+            self.queue_room_recheck(room);
         }
         drop(work);
         Ok(Joined { seq, payload, awareness: snapshot })

@@ -29,6 +29,8 @@ use std::{
 use ferrobase_data::{Clock, Database, SystemClock, User, yjs::DocumentId};
 use tokio::sync::{Notify, mpsc};
 
+#[cfg(feature = "test-support")]
+pub use access::RecheckFault;
 pub(crate) use batch::UpdateAnswer;
 pub use room::{Room, RoomState};
 pub use writer::{AppendOptions, ServerAppendError};
@@ -131,9 +133,14 @@ impl RoomConn {
     /// `fell_behind`, and its client syncs again after it connects.
     pub(crate) fn send(&self, frame: Vec<u8>) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.out.try_send(frame) {
-            tracing::debug!(code = "fell_behind", "a connection did not read the frames of a room");
-            (self.closer.0)();
+            self.fell_behind();
         }
+    }
+
+    /// Closes the connection with `fell_behind`: the frames of a room for it fill its queue (ruling 44).
+    pub(crate) fn fell_behind(&self) {
+        tracing::debug!(code = "fell_behind", "a connection did not read the frames of a room");
+        (self.closer.0)();
     }
 }
 
@@ -179,6 +186,12 @@ struct Hooks {
     held_park: Mutex<Option<LoadGate>>,
     /// The rule checks of the access rechecks.
     checks: std::sync::atomic::AtomicUsize,
+    /// The gate that the next entry of the recheck task waits at (`hold_next_recheck`).
+    held_recheck: Mutex<Option<LoadGate>>,
+    /// The failure of the next recheck of a room (`fail_next_recheck`).
+    recheck_fault: Mutex<Option<access::RecheckFault>>,
+    /// The gate that the answer of the next open waits at, after the join (`hold_next_open_answer`).
+    held_open_answer: Mutex<Option<LoadGate>>,
     /// Woken at each change of the state of a room, for `until`.
     changed: Arc<tokio::sync::Notify>,
 }
@@ -363,8 +376,11 @@ impl Rooms {
     pub(crate) fn leave_member(&self, conn_id: u64, document: &DocumentId, joined: Option<u64>) -> bool {
         let mut table = lock_table(&self.table);
         let room = table.rooms.get(document).cloned();
+        // One inner lock from the check of the join to the remove: a join that replaces the member between them is not
+        // removed by the leave of an older check.
+        let mut inner = room.as_ref().map(|room| room.lock());
         if let Some(joined) = joined
-            && !room.as_ref().is_some_and(|room| room.lock().conns.get(&conn_id).is_some_and(|member| member.joined == joined))
+            && !inner.as_ref().is_some_and(|inner| inner.conns.get(&conn_id).is_some_and(|member| member.joined == joined))
         {
             return false;
         }
@@ -374,18 +390,33 @@ impl Rooms {
                 table.open_by.remove(&conn_id);
             }
         }
-        let Some(room) = room else { return true };
         let used = self.next_use(&mut table);
-        let mut inner = room.lock();
-        inner.conns.remove(&conn_id);
-        inner.last_use = used;
+        if let Some(inner) = inner.as_mut() {
+            inner.conns.remove(&conn_id);
+            inner.last_use = used;
+        }
         drop(inner);
         drop(table);
+        let Some(room) = room else { return true };
         // The synthetic leave (spec 12.5): for each way out (a `close`, the end of the socket with or without a close
         // frame, an access loss), after the connection left the room, so that it gets no frame of its own leave.
         room.leave_awareness(conn_id);
         self.idle_if_unused(&room);
         true
+    }
+
+    /// True when the room of `document` has the connection `conn_id`.
+    pub(crate) fn is_member(&self, conn_id: u64, document: &DocumentId) -> bool {
+        let table = lock_table(&self.table);
+        table.rooms.get(document).is_some_and(|room| room.lock().conns.contains_key(&conn_id))
+    }
+
+    /// The read-only flag and the stickiness (ruling 48) of the connection `conn_id` in the room of `document`, when the
+    /// room has it.
+    pub(crate) fn role_of(&self, conn_id: u64, document: &DocumentId) -> Option<(bool, bool)> {
+        let room = self.room(document)?;
+        let inner = room.lock();
+        inner.conns.get(&conn_id).map(|member| (member.read_only, member.sticky))
     }
 
     /// The number of a new join of a connection.
@@ -714,7 +745,8 @@ impl Rooms {
         }
     }
 
-    /// Counts a room frame that waits for the `state_reply` of its connection (a test reading).
+    /// Counts a room frame that waits for the `state_reply` of its connection, or a `closed` that waits for the answer of
+    /// an open (a test reading).
     pub(crate) fn count_held(&self) {
         #[cfg(feature = "test-support")]
         self.hooks.held_frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -807,6 +839,22 @@ impl Rooms {
         }
     }
 
+    /// The answer of the next open of a connection waits at the gate that this gives, after the join and before the
+    /// connection handles the answer (a test hook).
+    pub fn hold_next_open_answer(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_open_answer) = Some(gate.clone());
+        gate
+    }
+
+    /// Waits at the gate of `hold_next_open_answer`, once.
+    pub(crate) async fn hold_open_answer(&self) {
+        let gate = locked(&self.hooks.held_open_answer).take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+    }
+
     /// Turns the check of new blocks of the room's server id off or on (a test hook of W18).
     pub fn skip_blocks_check(&self, skip: bool) {
         self.hooks.skip_blocks.store(skip, std::sync::atomic::Ordering::SeqCst);
@@ -846,7 +894,8 @@ impl Rooms {
         self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The room frames so far that came to a connection before its `state_reply` went out whole.
+    /// The room frames so far that came to a connection before its `state_reply` went out whole, and the `closed` frames
+    /// that came during an open.
     #[must_use]
     pub fn held_frames(&self) -> usize {
         self.hooks.held_frames.load(std::sync::atomic::Ordering::SeqCst)

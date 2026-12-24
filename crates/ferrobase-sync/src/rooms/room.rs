@@ -11,6 +11,14 @@
 //! A room lock may be held while `RoomConn::send` calls the closer of a connection, which takes the hub's
 //! `connections` lock (and only that lock). So no code calls into the rooms while it holds `connections`: that would
 //! close a cycle (awareness → send → closer → `connections` against `connections` → leave → awareness).
+//!
+//! Ruling 50: the frames of a room to its connections (the updates and acks of the commits, the errors of the refused
+//! batches, the role changes and the awareness relays) go through [`Room::deliver`]. From a commit that needs an access
+//! recheck of the room ([`Room::mark`]) to the end of that recheck ([`Room::release`]), they wait in the hold of the
+//! room; at the end they go, in order, to each connection that is still in the room with the same join. So a connection
+//! that lost the read right gets no content of a change after the commit that removed it. The hold lock comes after the
+//! work lock and the awareness lock, and before the inner lock; it is never held with the lock of the table. A `closed`
+//! does not wait: the connection that it closes left the room, and gets none of the held frames.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -94,6 +102,19 @@ pub(crate) struct Inner {
     pub(crate) uncommitted: usize,
 }
 
+/// The frames of a room that wait for the end of its access recheck (ruling 50).
+#[derive(Default)]
+struct Hold {
+    /// The highest access epoch of a commit (or a join) that needs a recheck of the room.
+    wanted: u64,
+    /// The highest access epoch whose recheck of the room has ended.
+    checked: u64,
+    /// The frames that wait, in order: the connection, the number of its join, the frame.
+    frames: Vec<(RoomConn, u64, Vec<u8>)>,
+    /// The count of the frames that wait for each connection, bounded by its queue.
+    counts: HashMap<u64, usize>,
+}
+
 /// One room. Its inner lock is taken after the lock of the table of the rooms, never before it.
 pub struct Room {
     document: DocumentId,
@@ -106,6 +127,8 @@ pub struct Room {
     /// each relay and each leave sends under it, so that each connection gets the awareness updates in one order, and
     /// a join that takes the snapshot under it gets each later update and none that the snapshot holds.
     awareness: Mutex<Awareness>,
+    /// The frames that wait for the end of the access recheck of the room (ruling 50).
+    hold: Mutex<Hold>,
 }
 
 impl Room {
@@ -127,7 +150,60 @@ impl Room {
             work: Mutex::new(Work::default()),
             loaded: watch::Sender::new(false),
             awareness: Mutex::new(Awareness::new()),
+            hold: Mutex::new(Hold::default()),
         }
+    }
+
+    /// The hold lock of the room: after the work lock and the awareness lock, before the inner lock.
+    fn hold(&self) -> MutexGuard<'_, Hold> {
+        self.hold.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A commit (or a join) at the access epoch `epoch` needs a recheck of the room: its frames wait from now until the
+    /// recheck of that epoch ends (ruling 50).
+    pub(crate) fn mark(&self, epoch: u64) {
+        let mut hold = self.hold();
+        hold.wanted = hold.wanted.max(epoch);
+    }
+
+    /// Sends `frame` to the connection `conn` of the join `joined`, or keeps it in the hold while a recheck of the room
+    /// is due (ruling 50). A connection whose held frames fill its queue is closed with `fell_behind` (ruling 44).
+    pub(crate) fn deliver(&self, conn: &RoomConn, joined: u64, frame: Vec<u8>) {
+        let mut hold = self.hold();
+        // The send under the hold lock: a frame never passes the held frames of a release that runs.
+        if hold.checked >= hold.wanted {
+            conn.send(frame);
+            return;
+        }
+        let count = hold.counts.entry(conn.id).or_insert(0);
+        if *count >= conn.out.max_capacity() {
+            conn.fell_behind();
+            return;
+        }
+        *count = count.saturating_add(1);
+        hold.frames.push((conn.clone(), joined, frame));
+    }
+
+    /// The recheck of the access epoch `epoch` has ended. When no later recheck is due, the held frames go, in order, to
+    /// each connection that is still in the room with the same join; a connection that the recheck closed gets none.
+    pub(crate) fn release(&self, epoch: u64) {
+        let mut hold = self.hold();
+        hold.checked = hold.checked.max(epoch);
+        if hold.checked < hold.wanted {
+            return;
+        }
+        hold.counts.clear();
+        let frames = std::mem::take(&mut hold.frames);
+        if frames.is_empty() {
+            return;
+        }
+        let joins: HashMap<u64, u64> = self.lock().conns.values().map(|member| (member.conn.id, member.joined)).collect();
+        for (conn, joined, frame) in frames {
+            if joins.get(&conn.id) == Some(&joined) {
+                conn.send(frame);
+            }
+        }
+        drop(hold);
     }
 
     /// The awareness lock of the room: after the work lock, before the inner lock.
@@ -142,9 +218,15 @@ impl Room {
         Some(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(update) }))
     }
 
-    /// The connections of the room other than `conn_id`.
-    fn others(&self, conn_id: u64) -> Vec<RoomConn> {
-        self.lock().conns.values().filter(|member| member.conn.id != conn_id).map(|member| member.conn.clone()).collect()
+    /// The connections of the room other than `conn_id`, with the numbers of their joins.
+    fn others(&self, conn_id: u64) -> Vec<(RoomConn, u64)> {
+        let inner = self.lock();
+        inner.conns.values().filter(|member| member.conn.id != conn_id).map(|member| (member.conn.clone(), member.joined)).collect()
+    }
+
+    /// The connections of the room, with the numbers of their joins.
+    pub(crate) fn members(&self) -> Vec<(RoomConn, u64)> {
+        self.lock().conns.values().map(|member| (member.conn.clone(), member.joined)).collect()
     }
 
     /// An awareness update of the connection `from` (spec 12.5): the room takes the entries that `from` may change and
@@ -163,8 +245,8 @@ impl Room {
             return Ok(());
         }
         let Some(frame) = self.awareness_frame(sent) else { return Ok(()) };
-        for conn in self.others(from) {
-            conn.send(frame.clone());
+        for (conn, joined) in self.others(from) {
+            self.deliver(&conn, joined, frame.clone());
         }
         Ok(())
     }
@@ -175,8 +257,8 @@ impl Room {
         let mut awareness = self.awareness();
         let Some(leave) = awareness.leave(conn_id) else { return };
         let Some(frame) = self.awareness_frame(leave) else { return };
-        for conn in self.others(conn_id) {
-            conn.send(frame.clone());
+        for (conn, joined) in self.others(conn_id) {
+            self.deliver(&conn, joined, frame.clone());
         }
     }
 
