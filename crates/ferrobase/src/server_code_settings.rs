@@ -914,13 +914,15 @@ impl ServerCodeFlags {
             transaction_hook_limit: ms(self.transaction_hook_limit_ms, 5000),
             // Ruling 5 of lane hook-limit-cpu: the default follows the transaction limit for hooks, so that the worst hold
             // of the writer does not grow.
-            hook_wall_limit: ms(self.hook_wall_limit_ms.or(self.transaction_hook_limit_ms), 5000),
+            hook_wall_limit: self
+                .hook_wall_limit_ms
+                .map_or_else(|| ferrobase_data::hook_wall_default(ms(self.transaction_hook_limit_ms, 5000)), Duration::from_millis),
             guard_limit: ms(self.guard_limit_ms, 100),
             call_limit: ms(self.call_limit_ms, 10_000),
             // Ruling 16 of g88: the default is three call limits (saturating), as the wall backstop of the load limit.
             call_wall_limit: self
                 .call_wall_limit_ms
-                .map_or_else(|| ferrobase_js::call_backstop(ms(self.call_limit_ms, 10_000)), Duration::from_millis),
+                .map_or_else(|| ferrobase_data::call_backstop(ms(self.call_limit_ms, 10_000)), Duration::from_millis),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
             migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),

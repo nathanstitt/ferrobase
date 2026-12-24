@@ -374,6 +374,27 @@ impl RouteSettings {
     }
 }
 
+/// The end of a Rust function or a Rust rule at its wall limit ([`within_wall_limit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallLimitPassed;
+
+/// Runs `work` until the wall limit `limit` passes on `clock` (ruling 15 of g88: a Rust function and a Rust rule have no
+/// CPU meter). The end is read on `clock` when this starts. `serve` gives the clock of the system, so the end is the
+/// real time; a test gives a `TestClock` and moves it. At the limit `work` is dropped at its `.await`.
+pub(crate) async fn within_wall_limit<T>(
+    clock: Arc<dyn Clock>,
+    limit: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T, WallLimitPassed> {
+    let limit_ms = i64::try_from(limit.as_millis()).unwrap_or(i64::MAX);
+    let end = clock.sleep_until(clock.now_ms().saturating_add(limit_ms));
+    tokio::select! {
+        biased;
+        value = work => Ok(value),
+        () = end => Err(WallLimitPassed),
+    }
+}
+
 /// What the route router needs. `pool` gives the pool of now (`dev` changes it at a rebuild).
 pub struct RouteService {
     /// The pool of now; `None` when no backend runs.

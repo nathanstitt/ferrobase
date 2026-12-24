@@ -180,9 +180,9 @@ fn a_route_that_waits_past_the_wall_backstop_times_out_with_reason_call() {
 
 /// Ruling 15 of g88: a `stream` route keeps its wall limit `--route-stream-limit-ms`, not the wall backstop of the call
 /// limit: past the backstop it goes on and answers 200 when the test opens its gate; past its own limit it ends
-/// `timeout` with the reason `call`. Mutation: a `stream` route takes the wall backstop of the call limit → the first
-/// call ends at the wake of the limits, before the gate opens, 500 (a `stream` route counts no CPU time, so no turn
-/// checks the end; the wake comes before the open).
+/// `timeout` with the reason `call`. The test opens the first gate only after the limit of the call read the wake and
+/// stayed (`LIMIT_HELD_AFTER_WAKE`). Mutation: a `stream` route takes the wall backstop of the call limit → the wake ends
+/// the first call, the note never comes, and the wait fails at `HANG_GUARD`.
 #[test]
 fn a_stream_route_keeps_its_wall_limit() {
     run(|events| async move {
@@ -191,6 +191,9 @@ fn a_stream_route_keeps_its_wall_limit() {
         served.at_gate("k1").await;
         served.built.timer.advance(CALL_WALL_LIMIT * 2);
         served.built.pool.wake_limits_for_tests();
+        let pool = served.built.pool.clone();
+        let held = ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(ferrobase_js::LIMIT_HELD_AFTER_WAKE, 1));
+        guard("the limit of the stream call stays after the wake", held).await.unwrap();
         served.built.pool.open_for_tests("k1");
         assert_eq!(guard("the answer", answer).await.unwrap(), (200, "slow-stream".to_string()));
 

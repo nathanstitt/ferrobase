@@ -166,16 +166,9 @@ pub struct TopCall {
     pub listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
 }
 
-/// The wall backstop of a call limit, in call limits (ruling 14 of g88): the limit counts the CPU time of the call's own
-/// turns, and a call that waits off the CPU ends at this many limits of wall time.
-const CALL_BACKSTOP_LIMITS: u32 = 3;
-
-/// The wall backstop of the call limit `limit` (`TopCall::wall_limit`): three limits, or `Duration::MAX` when that does
-/// not fit.
-#[must_use]
-pub fn call_backstop(limit: Duration) -> Duration {
-    limit.saturating_mul(CALL_BACKSTOP_LIMITS)
-}
+/// The wall backstop of the call limit `limit` (`TopCall::wall_limit`): three limits. The one rule is in
+/// `ferrobase-data`, which the router reads too.
+pub use ferrobase_data::call_backstop;
 
 impl TopCall {
     /// The CPU budget of an attempt of the call (`CallStart::cpu`): `limit`, except for a `stream` route and a seed,
@@ -1324,6 +1317,12 @@ fn never_after(from: Instant) -> Instant {
     from
 }
 
+/// The note of the requests of the calls (`Pool::wait_for_requests_for_tests`) that a held limit of a call records when a
+/// wake of the test (`wake_limits`) found it not past its end: a test waits for it to know that the wake did not end the
+/// call.
+#[cfg(feature = "test-support")]
+pub const LIMIT_HELD_AFTER_WAKE: &str = "limit_held_after_wake";
+
 /// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
 /// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
 /// test (`wake_limits`) when the pool's timer is past `end`.
@@ -1344,6 +1343,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
+            let mut woken = false;
             loop {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
@@ -1351,7 +1351,12 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
                 if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
+                if woken {
+                    // The event that a test waits for to know that a wake did not end this limit.
+                    threads.note_for_tests(LIMIT_HELD_AFTER_WAKE, &shared.changes);
+                }
                 notified.await;
+                woken = true;
             }
         }
     }

@@ -190,12 +190,14 @@ async fn ready_tells_the_limits_of_the_server() {
     );
 }
 
-/// Ruling 16 of g88 (owner answer Q11): `ready.limits.callLimitMs` is the wall backstop of the call limit, the longest
-/// time that a call can take, with no change of the protocol version: by default three times the CPU limit of 10 s.
-/// The binary gives the hub `--call-wall-limit-ms` (`settings::the_ready_call_limit_of_serve_is_the_wall_backstop`).
-/// Mutation: the default stays the CPU limit → 10000.
+/// Ruling 16 of g88 (owner answer Q11): `ready.limits.callLimitMs` tells the hub's `Limits::call_limit`, with no change
+/// of the protocol version. Its default is the wall backstop of the default call limit of 10 s (30000, by the one rule
+/// `ferrobase_data::call_backstop`), and a hub with another value tells that value. That the binary gives the hub
+/// `--call-wall-limit-ms` is proved in `settings::the_ready_call_limit_of_serve_is_the_wall_backstop`. Mutation: the
+/// default stays the CPU limit → 10000; `ready` tells a fixed value → not 12345.
 #[tokio::test]
-async fn ready_limits_call_limit_ms_is_the_wall_backstop() {
+async fn ready_limits_call_limit_ms_tells_the_hub_limit_with_the_wall_backstop_as_default() {
+    assert_eq!(ferrobase_sync::limits::CALL_LIMIT, ferrobase_data::call_backstop(Duration::from_secs(10)));
     let server = serve(Limits::default()).await;
     let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["callLimitMs"], 30_000, "{ready}");

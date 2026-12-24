@@ -71,7 +71,7 @@ pub const MAX_CALLS_IN_FLIGHT: usize = 16;
 
 /// The longest time that a server function runs by default: the wall backstop of the call limit
 /// (`serverCode.callWallLimitMs`, ruling 16 of g88), three times the CPU limit of 10 seconds.
-pub const CALL_LIMIT: Duration = Duration::from_secs(30);
+pub const CALL_LIMIT: Duration = ferrobase_data::call_backstop(Duration::from_secs(10));
 
 /// The most channel subscriptions of one connection (`channels.maxSubscriptions`). A `chsub` beyond it gets
 /// `too_many_channels`.

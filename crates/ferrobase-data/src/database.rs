@@ -215,17 +215,18 @@ impl Clock for SystemClock {
 }
 
 /// A clock of tests (feature `test-support`) that moves only when the test moves it, in milliseconds since the Unix
-/// epoch. `advance` ends each `sleep_until` whose time it reaches.
+/// epoch. `advance` ends each `sleep_until` whose time it reaches. The clock counts the `sleep_until` futures that live,
+/// so that a test can wait until a limit on this clock is set before it moves the clock ([`TestClock::wait_for_sleepers`]).
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
-pub struct TestClock(Arc<tokio::sync::watch::Sender<i64>>);
+pub struct TestClock(Arc<tokio::sync::watch::Sender<i64>>, Arc<tokio::sync::watch::Sender<usize>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl TestClock {
     /// A clock at `ms`.
     #[must_use]
     pub fn at(ms: i64) -> TestClock {
-        TestClock(Arc::new(tokio::sync::watch::Sender::new(ms)))
+        TestClock(Arc::new(tokio::sync::watch::Sender::new(ms)), Arc::new(tokio::sync::watch::Sender::new(0)))
     }
 
     /// Moves the clock forward by `by`, and wakes each waiter whose time is reached.
@@ -236,6 +237,33 @@ impl TestClock {
     pub fn advance(&self, by: Duration) {
         let by = i64::try_from(by.as_millis()).expect("a test duration fits an i64 of milliseconds");
         self.0.send_modify(|now| *now += by);
+    }
+
+    /// Resolves when at least `count` futures of `sleep_until` of this clock live: each read the time when it was made,
+    /// so a move of the clock after this reaches them.
+    pub async fn wait_for_sleepers(&self, count: usize) {
+        let mut sleepers = self.1.subscribe();
+        // The sender lives as long as the clock.
+        let _ = sleepers.wait_for(|sleepers| *sleepers >= count).await;
+    }
+}
+
+/// One live future of `TestClock::sleep_until`: the drop takes it from the count.
+#[cfg(any(test, feature = "test-support"))]
+struct Sleeper(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Sleeper {
+    fn new(count: &Arc<tokio::sync::watch::Sender<usize>>) -> Sleeper {
+        count.send_modify(|count| *count += 1);
+        Sleeper(count.clone())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -254,7 +282,9 @@ impl Clock for TestClock {
 
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let mut now = self.0.subscribe();
+        let sleeper = Sleeper::new(&self.1);
         Box::pin(async move {
+            let _sleeper = sleeper;
             // The sender lives as long as the clock; a clock that is gone never reaches the time.
             if now.wait_for(|now| *now >= at_ms).await.is_err() {
                 std::future::pending::<()>().await;
