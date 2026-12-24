@@ -9,12 +9,13 @@
 //!
 //! An absent value is null, and so is an empty value or an empty part of N.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use calcard::common::IanaString;
 use calcard::vcard::{VCard, VCardEntry, VCardParameterName, VCardParameterValue, VCardProperty, VCardValue, VCardVersion};
 use serde_json::Value;
 
+use super::home::{MAX_MEMBERS, group_member_invalid};
 use super::scan::invalid_card;
 use crate::caldav::index::TEXT_CHARS;
 use crate::object::IndexValues;
@@ -128,10 +129,19 @@ pub(crate) fn is_group(card: &VCard) -> bool {
     })
 }
 
-/// The UIDs that the members of `card` name (`MEMBER` and `X-ADDRESSBOOKSERVER-MEMBER`; ruling 11): the value with no
-/// `urn:uuid:` (any case). Each UID once, in the order of the text.
-#[must_use]
-pub fn members_of(card: &VCard) -> Vec<String> {
+/// The UIDs that the members of a group card name (`MEMBER` and `X-ADDRESSBOOKSERVER-MEMBER`; ruling 11): the value
+/// with no `urn:uuid:` (any case). Each UID once, in the order of the text. A card that is not a group has no members
+/// to check: the list is empty. The work is linear in the count of properties (S3): a set finds a UID that came
+/// before, and the read stops at the first UID past [`MAX_MEMBERS`].
+///
+/// # Errors
+/// 403 `dav_group_member_invalid` for more than [`MAX_MEMBERS`] distinct UIDs (R-C5): the answer of a member that names
+/// no card.
+pub fn checked_members(card: &VCard) -> Result<Vec<String>, DavError> {
+    if !is_group(card) {
+        return Ok(Vec::new());
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out: Vec<String> = Vec::new();
     for entry in card.entries.iter().filter(|entry| entry.name == VCardProperty::Member || is_named(entry, APPLE_MEMBER)) {
         let value = entry.values.first().and_then(value_text).unwrap_or_default();
@@ -140,11 +150,14 @@ pub fn members_of(card: &VCard) -> Vec<String> {
             Some(prefix) if prefix.eq_ignore_ascii_case("urn:uuid:") => &value[9..],
             _ => value,
         };
-        if !out.iter().any(|seen| seen == uid) {
+        if seen.insert(uid.to_string()) {
+            if out.len() == MAX_MEMBERS {
+                return Err(group_member_invalid());
+            }
             out.push(uid.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 /// A text cut to `TEXT_CHARS` characters at a character boundary.

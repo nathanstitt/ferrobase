@@ -11,7 +11,8 @@ use ferrobase_pkg_dav::DavError;
 use ferrobase_pkg_dav::carddav::address_data::AddressDataRequest;
 use ferrobase_pkg_dav::carddav::codec::VCardCodec;
 use ferrobase_pkg_dav::carddav::convert::{asked_version, convert};
-use ferrobase_pkg_dav::carddav::index::index_of;
+use ferrobase_pkg_dav::carddav::home::MAX_MEMBERS;
+use ferrobase_pkg_dav::carddav::index::{checked_members, index_of};
 use ferrobase_pkg_dav::carddav::scan::scan;
 use ferrobase_pkg_dav::object::{CodecCtx, IndexValues, ObjectCodec};
 use serde_json::{Map, Value, json};
@@ -307,4 +308,70 @@ fn the_check_refuses_by_the_preconditions() {
         assert_eq!((refusal(&error).0, refusal(&error).1), (status, local), "{name}");
     }
     assert!(codec(&[VCardVersion::V4_0]).check(&fixture("put", "p01-new.vcf"), &ctx(None)).is_ok());
+}
+
+/// A card text of the kind line `kind` and one MEMBER line for each UID of `uids`.
+fn members_card(kind: &str, uids: impl Iterator<Item = String>) -> String {
+    let mut text = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:many@example.test\r\nFN:Many\r\n{kind}");
+    for uid in uids {
+        text.push_str(&format!("MEMBER:urn:uuid:{uid}\r\n"));
+    }
+    text.push_str("END:VCARD\r\n");
+    text
+}
+
+/// R-C5 and S3 (fix round 1): a group with `MAX_MEMBERS + 1` distinct members is 403 `dav_group_member_invalid`, the
+/// answer of a member that names no card. The twins: `MAX_MEMBERS` distinct members pass the count, a UID that comes two
+/// times counts one time, and a card that is not a group has no members to check.
+#[test]
+fn the_member_count_has_a_bound() {
+    let uid = |at: usize| format!("{at:08}-0000-4000-8000-000000000000");
+    let over = card(&members_card("KIND:group\r\n", (0..=MAX_MEMBERS).map(uid)));
+    let error = checked_members(&over).err().unwrap_or_else(|| panic!("MAX_MEMBERS + 1 members passed"));
+    assert_eq!(refusal(&error), (403, "need-privileges", "dav_group_member_invalid"));
+
+    let full = checked_members(&card(&members_card("KIND:group\r\n", (0..MAX_MEMBERS).map(uid))));
+    assert_eq!(full.map(|members| members.len()).ok(), Some(MAX_MEMBERS));
+    let twice = (0..MAX_MEMBERS).map(uid).chain(std::iter::once(uid(0)));
+    let twice = checked_members(&card(&members_card("KIND:group\r\n", twice)));
+    assert_eq!(twice.map(|members| members.len()).ok(), Some(MAX_MEMBERS), "a UID two times counts one time");
+    let apple = checked_members(&card(&members_card("X-ADDRESSBOOKSERVER-KIND:group\r\n", (0..2).map(uid))));
+    assert_eq!(apple.ok(), Some(vec![uid(0), uid(1)]), "the 3.0 kind is a group too");
+    let individual = checked_members(&card(&members_card("", (0..=MAX_MEMBERS).map(uid))));
+    assert_eq!(individual.ok(), Some(Vec::new()), "a card that is not a group");
+}
+
+/// S3 (fix round 1, minor 6): a built line with non-ASCII text folds at a character boundary: each physical line has
+/// at most 75 octets, and the unfolded line is the value.
+#[test]
+fn a_built_line_folds_at_a_character_boundary() {
+    let name = "é".repeat(100);
+    let values = values_of(&json!({ "uid": "fold@example.test", "fullName": name, "kind": "individual" }));
+    let built = both().build(&values, &ctx(None));
+    let physical: Vec<&str> = built.split("\r\n").filter(|line| !line.is_empty()).collect();
+    assert!(!physical.is_empty());
+    assert!(physical.iter().all(|line| line.len() <= 75), "{physical:#?}");
+    assert!(physical.iter().filter(|line| line.starts_with(' ')).count() >= 2, "the FN line is folded: {physical:#?}");
+    assert!(lines(&built).contains(&format!("FN:{name}")), "{built}");
+}
+
+/// A known gap of `calcard` (concern 3 of Task 3): a quoted `TYPE="home,pref"` loses `pref`, because the parser splits
+/// the quoted list and keeps only the known `VCardType` values (`vendor/calcard/src/vcard/parser.rs`), and `pref` is not
+/// one. So that EMAIL is not the chosen one, and the first EMAIL is. Index, merge and convert use the same parse, so
+/// they agree. The twin: `TYPE=pref` as its own parameter (the Apple form) is kept, and that EMAIL is chosen. When
+/// `calcard` keeps the quoted `pref`, this test fails: then change it to expect the second EMAIL.
+#[test]
+fn a_quoted_type_list_loses_pref() {
+    let text = |params: &str| {
+        format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:quoted@example.test\r\nFN:Quoted\r\nEMAIL:first@example.test\r\n\
+             EMAIL;{params}:second@example.test\r\nEND:VCARD\r\n"
+        )
+    };
+    let email = |params: &str| {
+        let index = index_of(&card(&text(params))).unwrap_or_else(|e| panic!("{params}: {e:?}"));
+        index.values.0.get("email").cloned()
+    };
+    assert_eq!(email("TYPE=\"home,pref\""), Some(json!("first@example.test")), "the gap: the quoted pref is lost");
+    assert_eq!(email("TYPE=home;TYPE=pref"), Some(json!("second@example.test")), "the twin");
 }

@@ -278,6 +278,17 @@ fn a_reader_cannot_write() {
     assert!(cards_of_uid(&dav, bob, "put-1@example.test").is_empty(), "no row");
     let answer = put(&client, &card(bob, &seeded.bob_book, "bob.vcf"), &fixture("p01-new.vcf"), &[]);
     assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+
+    // A MOVE out of `Shared` unbinds the card there: a reader cannot (fix round 1, minor 6). The twin: Bob moves his
+    // own card in his own book.
+    let destination = card(bob, &seeded.bob_book, "moved.vcf");
+    let source = card(bob, &seeded.shared_book, "shared-card.vcf");
+    let answer = client.send("MOVE", &source, &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    let shared = card_row(&dav, bob, &seeded.shared_card).unwrap_or_else(|| panic!("no shared card"));
+    assert_eq!(shared["book"], json!(seeded.shared_book), "the card did not move");
+    let answer = client.send("MOVE", &card(bob, &seeded.bob_book, "bob.vcf"), &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
 }
 
 /// V10 (spec 10.1, 16.2; ruling 7): a card that a web write made is listed as `<id>.vcf`, and GET gives the 4.0 card
@@ -391,6 +402,98 @@ fn group_members_must_be_readable_cards_of_the_book() {
         assert_eq!(row["vcf"], json!(String::from_utf8(bytes).unwrap_or_default()), "{file}");
         assert_eq!(row["kind"], json!("group"), "{file}");
     }
+
+    // A soft-deleted card is no member (fix round 1, minor 6): `zoe` was a member of the twins above.
+    let zoe = card(ann, &seeded.ann_book, "zoe.vcf");
+    let etag = get(&client, &zoe, &[]).header("etag").unwrap_or_default().to_string();
+    assert_eq!(client.send("DELETE", &zoe, &[("If-Match", &etag)], b"").status, 204);
+    let answer = put(&client, &card(ann, &seeded.ann_book, "deleted.vcf"), &fixture("g07-member-deleted.vcf"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(bodies.contains(&answer.xml()), "the same body: {}", shown(&answer));
+    assert!(cards_of_uid(&dav, ann, "group-7@example.test").is_empty(), "no row");
+}
+
+/// An edit for [`DavApp::start_edited`]: the read rule of `contacts/cards` hides each card whose full name is `Hidden`,
+/// from each user, as `dav_support::hide_titled` does for events.
+fn hide_named(app: &Path) {
+    let schema = app.join("packages/contacts/schema.ts");
+    let text = std::fs::read_to_string(&schema).unwrap_or_else(|e| panic!("{e}"));
+    let edits = [
+        ("import { and,", "import { and, isNull, ne,"),
+        (
+            "read: (card): RuleExpr =>\n            or(",
+            "read: (card): RuleExpr =>\n            and(or(isNull(card.full_name), ne(card.full_name, 'Hidden')), or(",
+        ),
+        ("\n            ),\n        create: (card)", "\n            )),\n        create: (card)"),
+    ];
+    let mut text = text;
+    for (from, to) in edits {
+        assert!(text.contains(from), "the schema has no {from}");
+        text = text.replacen(from, to, 1);
+    }
+    std::fs::write(&schema, text).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The answers of V12b in an app: Ann puts the card `Hidden`, then a group whose member is its UID, a group whose member
+/// names no card, and a card with the UID of `Hidden`.
+fn hidden_member_answers(dav: &DavApp) -> [DavAnswer; 4] {
+    let (ann, client) = (&dav.seeded.ann, dav.client(ANN));
+    let book = &dav.seeded.ann_book;
+    [
+        put(&client, &card(ann, book, "hidden.vcf"), &fixture("h03-hidden.vcf"), &[]),
+        put(&client, &card(ann, book, "group-hidden.vcf"), &fixture("g06-member-hidden.vcf"), &[]),
+        put(&client, &card(ann, book, "group-none.vcf"), &fixture("g03-member-none.vcf"), &[]),
+        put(&client, &card(ann, book, "seen.vcf"), &fixture("h04-hidden-uid.vcf"), &[]),
+    ]
+}
+
+/// V12b (ruling 11; S1, S5; fix round 1): the member read and the UID read are made as the user. A read rule hides the
+/// card `Hidden` of Ann's own book, so the book filter does not refuse it. A group whose member is its UID gets the
+/// same 403 body as a member that names no card, and a card with its UID is no conflict: it does not name the hidden
+/// href. The twin: with no rule edit, the same group is 201.
+#[test]
+fn a_hidden_card_of_the_same_book_is_no_member() {
+    let dav = DavApp::start_edited(hide_named, &[]);
+    let [hidden, group, none, seen] = hidden_member_answers(&dav);
+    assert_eq!(hidden.status, 201, "{}", shown(&hidden));
+    assert_eq!(group.status, 403, "{}", shown(&group));
+    assert_eq!(none.status, 403, "{}", shown(&none));
+    assert_eq!(group.xml(), none.xml(), "the same body as a member that names no card");
+    assert!(group.xml().contains("dav_group_member_invalid"), "{}", shown(&group));
+    assert_eq!(seen.status, 201, "a hidden card is no UID conflict: {}", shown(&seen));
+    assert!(!seen.xml().contains("hidden.vcf"), "{}", shown(&seen));
+
+    let twin = DavApp::start();
+    let [hidden, group, _, _] = hidden_member_answers(&twin);
+    assert_eq!(hidden.status, 201, "the twin: {}", shown(&hidden));
+    assert_eq!(group.status, 201, "the twin: {}", shown(&group));
+}
+
+/// Ruling 11 for MOVE (fix round 1): a MOVE of a group to a book that does not hold its members is 403
+/// `dav_group_member_invalid` and moves nothing. The twin: after copies of the two members to that book, the MOVE is
+/// 201.
+#[test]
+fn a_moved_group_needs_its_members_in_the_target() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let source = card(ann, &seeded.ann_book, "team.vcf");
+    let destination = card(ann, &seeded.shared_book, "team.vcf");
+    let answer = client.send("MOVE", &source, &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_group_member_invalid"), "{}", shown(&answer));
+    let team = card_row(&dav, ann, &seeded.ann_group).unwrap_or_else(|| panic!("no team"));
+    assert_eq!(team["book"], json!(seeded.ann_book), "the group did not move");
+
+    for name in ["card-pref.vcf", "zoe.vcf"] {
+        let to = card(ann, &seeded.shared_book, name);
+        let answer = client.send("COPY", &card(ann, &seeded.ann_book, name), &[("Destination", &to)], b"");
+        assert_eq!(answer.status, 201, "{name}: {}", shown(&answer));
+    }
+    let answer = client.send("MOVE", &source, &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+    let team = card_row(&dav, ann, &seeded.ann_group).unwrap_or_else(|| panic!("no team"));
+    assert_eq!(team["book"], json!(seeded.shared_book), "the group moved");
 }
 
 /// The `dav.hooks` entry of the copy of V13: it refuses a `beforeWrite` of an address book card with the full name
@@ -431,6 +534,14 @@ fn a_card_lock_and_the_hook_kind() {
     assert!(cards_of_uid(&dav, ann, "hook-1@example.test").is_empty(), "no row");
     let answer = put(&ann_client, &card(ann, &seeded.ann_book, "passed.vcf"), &fixture("p01-new.vcf"), &[]);
     assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+    // Each guard before the hook refuses alone (fix round 1): the rule check refuses a reader before the hook runs,
+    // and the first UID read refuses a conflict before the hook runs.
+    let answer = put(&bob_client, &card(bob, &seeded.shared_book, "refused.vcf"), &fixture("h01-refuse.vcf"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    let answer = put(&ann_client, &card(ann, &seeded.ann_book, "conflict.vcf"), &fixture("h02-refuse-conflict.vcf"), &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("no-uid-conflict"), "{}", shown(&answer));
 
     let rows: Vec<Value> = [("v13-busy", "Busy me"), ("v13-type", "Wrong type"), ("v13-key", "Wrong key")]
         .iter()

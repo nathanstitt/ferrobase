@@ -157,13 +157,21 @@ pub const MAX_MEMBERS: usize = 1_000;
 /// 403 `need-privileges` `dav_group_member_invalid` (ruling 11): a member of a group that does not name a live card of
 /// the same book that the user reads. A hidden card, a card of another book and a UID of no card get this one answer.
 #[must_use]
-pub(crate) fn group_member_invalid() -> DavError {
+pub fn group_member_invalid() -> DavError {
     DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: "dav_group_member_invalid" }
 }
 
 /// True when each UID of `uids` (at most [`MAX_MEMBERS`], each once) is the UID of a live card of `entry` in the book
-/// `book` that `data` reads (ruling 11, R-C5; S1: `data` is the handle of the user, so a hidden card is not found). The
-/// read is one `In` of at most `MAX_LITERALS` UIDs for each page, with no text column.
+/// `book` that `data` reads (ruling 11, R-C5; S1: `data` is the handle of the user, so a hidden card is not found).
+///
+/// The read is one `In` of at most `MAX_LITERALS` UIDs, in pages of rows. `PackageData` has no column projection, so
+/// each page reads the full rows, the raw text too, and the raw text is then dropped: a group of 1,000 members of large
+/// cards reads the text of each member card one time, in pages of at most `PAGE_BYTES`.
+///
+/// The UID check keeps one live card of a UID in a book, but the web app can write more. A read of a UID set is limited
+/// to one row for each UID of the set. When the read gives that many rows and a UID is not found yet, the next read
+/// asks only for the UIDs that are not found. Each such read finds at least one more UID, so a chunk takes at most
+/// `MAX_LITERALS` reads, and a UID is never refused because the rows of other UIDs filled the limit.
 ///
 /// # Errors
 /// 503 for a stopped read; 500 for a fault of the storage and for an entry with no UID column (the entry check refuses
@@ -171,16 +179,24 @@ pub(crate) fn group_member_invalid() -> DavError {
 pub(crate) fn members_readable(data: &PackageData, entry: &ObjectEntry, book: &str, uids: &[String]) -> Result<bool, DavError> {
     let column = entry.map.index.get("uid").ok_or_else(server_error)?;
     for chunk in uids.chunks(MAX_LITERALS) {
-        let literals = chunk.iter().map(|uid| Scalar::Text(uid.clone())).collect();
-        let mut filter = vec![eq(&entry.map.parent, book), Expr::In(field(column), literals)];
-        filter.extend(entry.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
-        // The UID check keeps one live card of a UID in a book; the bound of three rows for each UID still finds each
-        // UID when the web app wrote more.
-        let limit = chunk.len().saturating_mul(3);
-        let rows = bounded_without(data, &entry.map.collection, &Expr::And(filter), limit, Some(&entry.map.raw))?;
-        let found: BTreeSet<&str> = rows.iter().filter_map(|row| text_of(row, column)).collect();
-        if chunk.iter().any(|uid| !found.contains(uid.as_str())) {
-            return Ok(false);
+        let mut left: BTreeSet<&str> = chunk.iter().map(String::as_str).collect();
+        while !left.is_empty() {
+            let literals = left.iter().map(|uid| Scalar::Text((*uid).to_string())).collect();
+            let mut filter = vec![eq(&entry.map.parent, book), Expr::In(field(column), literals)];
+            filter.extend(entry.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
+            let limit = left.len();
+            let rows = bounded_without(data, &entry.map.collection, &Expr::And(filter), limit, Some(&entry.map.raw))?;
+            let before = left.len();
+            for row in &rows {
+                if let Some(uid) = text_of(row, column) {
+                    left.remove(uid);
+                }
+            }
+            // Fewer rows than the limit is the whole set: a UID that is left names no card that the user reads. A read
+            // that finds no new UID cannot find one later.
+            if rows.len() < limit || left.len() == before {
+                return Ok(left.is_empty());
+            }
         }
     }
     Ok(true)

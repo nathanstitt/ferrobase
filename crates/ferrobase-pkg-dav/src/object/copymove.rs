@@ -10,8 +10,9 @@
 //!   409 `no-uid-conflict` with the href of the source: the copy would have the UID of the source.
 //! - A MOVE updates `parent` and `href` of the row with the row version. The rule of the update as the user and
 //!   `can_create` of the row in the target calendar hold (403 `need-privileges`), the UID is free in the target calendar
-//!   (409 `no-uid-conflict`), the locks of the source, the target and the two calendars pass, the `beforeWrite` hook of
-//!   the target and the `beforeDelete` hook of a replaced row pass. The UID check runs again under the gate of the write
+//!   (409 `no-uid-conflict`), each member of a group card names a card of the target book that the user reads (403
+//!   `dav_group_member_invalid`; dav-4 ruling 11), the locks of the source, the target and the two calendars pass, the
+//!   `beforeWrite` hook of the target and the `beforeDelete` hook of a replaced row pass. The UID check runs again under the gate of the write
 //!   (S22). A stale row is read and checked again one time, then 409.
 //!
 //! With `Overwrite: F` a row at the target is 412; with `Overwrite: T` the row is removed in the same transaction, with
@@ -189,6 +190,7 @@ impl Mover<'_> {
                 return Err(uid_conflict(self.target, entry, place, &other));
             }
         }
+        self.check_members(row, &parent).await?;
         // The lock check (spec 13.4): the source and its calendar (an unbind), the target and its calendar (a bind).
         let mut writes = vec![lock::written(self.target.path, &source.resource)];
         writes.extend(lock::written_parent(self.target.path, &source.resource));
@@ -319,6 +321,34 @@ impl Mover<'_> {
                 tracing::warn!(event = "dav_move_index_kept", entry = %entry.name, row = %id, "a stored text gave no index: the MOVE keeps its columns");
                 Ok(None)
             }
+        }
+    }
+
+    /// 403 `dav_group_member_invalid` unless each member of a group card `row` names a live card of the target book
+    /// `parent` that the user reads (ruling 11, as for a PUT and a COPY). The members come from the stored text: the web
+    /// app has no index key for them. A row with no stored text has no members, and a stored text that does not parse
+    /// is not refused (a MOVE does not refuse a text that a PUT accepted; fix round 2 of dav-3).
+    async fn check_members(&self, row: &Row, parent: &str) -> Result<(), DavError> {
+        let Target { state, user, .. } = *self.target;
+        let entry = self.entry;
+        let raw = entry.raw_of(row);
+        if !entry.is_card() || raw.is_empty() {
+            return Ok(());
+        }
+        let text = raw.to_string();
+        let members = blocking(move || match crate::carddav::index::parse_card(&text) {
+            Ok(card) => crate::carddav::index::checked_members(&card),
+            Err(_) => Ok(Vec::new()),
+        })
+        .await?;
+        if members.is_empty() {
+            return Ok(());
+        }
+        let (data, read_entry, book) = (user_data(state, user)?, entry.clone(), parent.to_string());
+        if blocking(move || crate::carddav::home::members_readable(&data, &read_entry, &book, &members)).await? {
+            Ok(())
+        } else {
+            Err(crate::carddav::home::group_member_invalid())
         }
     }
 

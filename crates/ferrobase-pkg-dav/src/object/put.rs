@@ -37,8 +37,8 @@ use super::etag::etag_of;
 use super::mark::mark_of;
 use super::{CodecCtx, IndexValues, ObjectEntry, Parsed, PutOutcome, deleted_holders, rows_of_uid};
 use crate::caldav::home::CalendarRef;
-use crate::carddav::home::{BookRef, MAX_MEMBERS, group_member_invalid, members_readable};
-use crate::carddav::index::members_of;
+use crate::carddav::home::{BookRef, group_member_invalid, members_readable};
+use crate::carddav::index::checked_members;
 use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
@@ -133,7 +133,7 @@ pub(crate) struct Checked {
 
 /// The check of the codec of `entry` on `text` for a parent with the zone `zone` (spec 16.1 step 2), in
 /// `resolve::blocking`. The log lines of the check name `entry` and the row `row` (ruling 13). A card with more than
-/// [`MAX_MEMBERS`] members is refused here with the answer of a member that names no card (R-C5).
+/// [`crate::carddav::home::MAX_MEMBERS`] members is refused here with the answer of a member that names no card (R-C5).
 ///
 /// # Errors
 /// The precondition refusal of the text; 500 for a panic of the parse (S35: `resolve::blocking` maps it).
@@ -157,12 +157,9 @@ pub(crate) async fn check_text(
         // The mark reads the RRULE with `calcard` too (`normalize_rrule`), so it is made here (S35).
         let mark = mark_of(&values, &keys);
         let members = match &parsed {
-            Parsed::VCard(card) => members_of(card),
+            Parsed::VCard(card) => checked_members(card)?,
             Parsed::ICal(_) => Vec::new(),
         };
-        if members.len() > MAX_MEMBERS {
-            return Err(group_member_invalid());
-        }
         Ok(Checked { text, values, uid, zone, mark, members })
     })
     .await
