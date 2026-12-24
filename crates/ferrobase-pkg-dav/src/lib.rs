@@ -19,6 +19,7 @@ pub mod locks;
 pub mod mapping;
 pub mod methods;
 pub mod object;
+pub(crate) mod parent;
 pub mod path;
 pub mod principal_reports;
 pub mod privileges;

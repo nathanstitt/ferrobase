@@ -157,12 +157,12 @@ fn of_object(data: &PackageData, parent: &ObjectParent<'_>, entry: &ObjectEntry,
 /// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
 pub async fn privileges_of(state: &DavState, user: &VerifiedUser, resource: &Resource) -> Result<Privileges, DavError> {
     if let Resource::Calendar(calendar) = resource {
-        let data = crate::caldav::home::data_of(state, user)?;
+        let data = crate::parent::data_of(state, user)?;
         let calendar = calendar.as_ref().clone();
         return blocking(move || crate::caldav::props::privileges_of_calendar(&data, &calendar)).await;
     }
     if let Resource::CalObject(calendar, row) = resource {
-        let data = crate::caldav::home::data_of(state, user)?;
+        let data = crate::parent::data_of(state, user)?;
         let (calendar, row, now_ms) = (calendar.as_ref().clone(), row.clone(), state.clock.now_ms());
         return blocking(move || {
             let parent =
@@ -172,12 +172,12 @@ pub async fn privileges_of(state: &DavState, user: &VerifiedUser, resource: &Res
         .await;
     }
     if let Resource::Book(book) = resource {
-        let data = crate::caldav::home::data_of(state, user)?;
+        let data = crate::parent::data_of(state, user)?;
         let book = book.as_ref().clone();
         return blocking(move || crate::carddav::props::privileges_of_book(&data, &book)).await;
     }
     if let Resource::Card(book, row) = resource {
-        let data = crate::caldav::home::data_of(state, user)?;
+        let data = crate::parent::data_of(state, user)?;
         let (book, row, now_ms) = (book.as_ref().clone(), row.clone(), state.clock.now_ms());
         return blocking(move || {
             let parent = ObjectParent { collection: &book.entry.parent.collection, id: &book.parent_id, read_only: book.read_only };

@@ -3,28 +3,21 @@
 //! a calendar that does not exist. A calendar is in the home of its owner and of each user that a members row names;
 //! a soft-deleted calendar is in no home.
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ferrobase_auth::basic::VerifiedUser;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar, Value};
+use ferrobase_data::{Expr, Row, Value};
 use ferrobase_packages::package_data::PackageData;
 
-use crate::auth::server_error;
 use crate::caldav::entry::CalendarEntryTyped;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
+use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, in_home, owned_filter};
 use crate::path::DavPath;
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::state::DavState;
-
-/// The most rows of one page of a read of the home (plan ruling P7).
-const PAGE_ROWS: usize = 50;
-
-/// The most stored bytes of one page of a read of the home (plan ruling P7): 64 MiB.
-const PAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One calendar of the home of a user.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,100 +54,6 @@ impl CalendarRef {
     }
 }
 
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn after(id: &str) -> Expr {
-    Expr::Gt(field("id"), Box::new(Expr::Value(Scalar::Text(id.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
-}
-
-/// The data handle of `user`; none is a fault of the binary.
-pub(crate) fn data_of(state: &DavState, user: &VerifiedUser) -> Result<PackageData, DavError> {
-    state.cx.as_user(user.user()).ok_or_else(|| {
-        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
-        server_error()
-    })
-}
-
-/// The rows of `collection` that match `filter`, in id order, at most `limit`: pages of [`PAGE_ROWS`] rows and
-/// [`PAGE_BYTES`] bytes, each after the last id of the page before (P7). A longer list is cut, with a `warn` line
-/// `dav_list_cut`. A row larger than a page alone is left out, with a `warn` line `dav_row_too_large`.
-pub(crate) fn bounded(data: &PackageData, collection: &str, filter: &Expr, limit: usize) -> Result<Vec<Row>, DavError> {
-    bounded_without(data, collection, filter, limit, None)
-}
-
-/// [`bounded`], with the column `dropped` taken out of each row of a page before the next page is read: a list of objects
-/// keeps no texts (fix round 1, C1).
-pub(crate) fn bounded_without(
-    data: &PackageData,
-    collection: &str,
-    filter: &Expr,
-    limit: usize,
-    dropped: Option<&str>,
-) -> Result<Vec<Row>, DavError> {
-    let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(server_error)?;
-    let mut rows: Vec<Row> = Vec::new();
-    // The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page.
-    let mut from: Option<(String, bool)> = None;
-    loop {
-        let mut page_filter = vec![filter.clone()];
-        match &from {
-            Some((id, true)) => page_filter.push(Expr::Gte(field("id"), Box::new(Expr::Value(Scalar::Text(id.clone()))))),
-            Some((id, false)) => page_filter.push(after(id)),
-            None => {}
-        }
-        let want = PAGE_ROWS.min(limit.saturating_add(1).saturating_sub(rows.len())).max(1);
-        let page =
-            data.find_within(collection, Some(&Expr::And(page_filter)), &by_id(), want, max_bytes).map_err(|error| read_error(&error))?;
-        let count = page.rows.len();
-        let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
-        rows.extend(page.rows.into_iter().map(|mut row| {
-            if let Some(column) = dropped {
-                row.remove(column);
-            }
-            row
-        }));
-        if rows.len() > limit {
-            rows.truncate(limit);
-            tracing::warn!(event = "dav_list_cut", collection, limit, "a list of calendars or objects is cut at maxTreeItems");
-            return Ok(rows);
-        }
-        from = match (page.stop, last) {
-            (Some(stop), _) if count == 0 => {
-                tracing::warn!(event = "dav_row_too_large", collection, "a row is larger than a page of a list: it is left out");
-                Some((String::from(stop.next), false))
-            }
-            (Some(stop), _) => Some((String::from(stop.next), true)),
-            (None, Some(last)) if count == want => Some((last, false)),
-            _ => return Ok(rows),
-        };
-    }
-}
-
-/// True when the calendar row `row` of `entry` is in the home of `user`: it is live, and the user owns it or a members
-/// row that the user reads names the user.
-fn in_home(data: &PackageData, entry: &CalendarEntryTyped, user: &str, row: &Row) -> Result<bool, DavError> {
-    if !entry.parent_is_live(row) {
-        return Ok(false);
-    }
-    if text_of(row, &entry.parent.owner) == Some(user) {
-        return Ok(true);
-    }
-    let (Some(members), Some(id)) = (&entry.parent.members, text_of(row, "id")) else { return Ok(false) };
-    let filter = Expr::And(vec![eq(&members.parent, id), eq(&members.user, user)]);
-    let rows = data.find(&members.collection, Some(&filter), &by_id(), Some(1)).map_err(|error| read_error(&error))?;
-    Ok(!rows.is_empty())
-}
-
 /// The probe of plan ruling 10: true when the user cannot make an object in the calendar `id`.
 fn read_only(data: &PackageData, entry: &CalendarEntryTyped, id: &str) -> Result<bool, DavError> {
     Ok(!crate::files::allowed(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
@@ -163,7 +62,7 @@ fn read_only(data: &PackageData, entry: &CalendarEntryTyped, id: &str) -> Result
 /// The calendar `id` of `entry` when it is in the home of `user`.
 fn calendar_at(data: &PackageData, entry: &Arc<CalendarEntryTyped>, user: &str, id: &str) -> Result<Option<CalendarRef>, DavError> {
     let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { return Ok(None) };
-    if !in_home(data, entry, user, &row)? {
+    if !in_home(data, &entry.parent, user, &row)? {
         return Ok(None);
     }
     let read_only = read_only(data, entry, id)?;
@@ -282,23 +181,6 @@ pub(crate) fn stale_segment_keys(
     Ok(Some(keys))
 }
 
-/// The count of the live calendars that `user` owns in all the calendar entries `entries` (P12: the limit is per user),
-/// at most `limit + 1`. Two entries on one parent collection and owner column count its rows once.
-pub(crate) fn owned_count(data: &PackageData, entries: &[Arc<CalendarEntryTyped>], user: &str, limit: usize) -> Result<usize, DavError> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut count = 0usize;
-    for entry in entries {
-        if count > limit || !seen.insert((entry.parent.collection.as_str(), entry.parent.owner.as_str())) {
-            continue;
-        }
-        let mut filter = vec![eq(&entry.parent.owner, user)];
-        filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
-        // The ids only matter here; `bounded` reads in pages of 50, so the count of 1000 is 21 reads.
-        count += bounded(data, &entry.parent.collection, &Expr::And(filter), limit.saturating_add(1) - count)?.len();
-    }
-    Ok(count)
-}
-
 /// The value of the `order` column of a calendar, for the sort of the home: an integer, or a text; none sorts last.
 fn order_of(entry: &CalendarEntryTyped, row: &Row) -> (u8, i64, String) {
     match entry.parent.order.as_ref().and_then(|column| row.get(column)) {
@@ -325,24 +207,10 @@ pub async fn calendars_in(state: &DavState, user: &VerifiedUser, mapping: &Mappi
         let mut out: Vec<CalendarRef> = Vec::new();
         for entry in &entries {
             let left = limit.saturating_sub(out.len());
-            let mut filter = vec![eq(&entry.parent.owner, &own)];
-            filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
-            let mut owned = bounded(&data, &entry.parent.collection, &Expr::And(filter), left)?;
+            let mut owned = bounded(&data, &entry.parent.collection, &owned_filter(&entry.parent, &own), left)?;
             owned.sort_by(|a, b| order_of(entry, a).cmp(&order_of(entry, b)).then_with(|| text_of(a, "id").cmp(&text_of(b, "id"))));
             let mut rows = owned;
-            if let Some(members) = &entry.parent.members {
-                let left = left.saturating_sub(rows.len());
-                for member in bounded(&data, &members.collection, &eq(&members.user, &own), left)? {
-                    let Some(id) = text_of(&member, &members.parent) else { continue };
-                    if rows.iter().any(|row| text_of(row, "id") == Some(id)) {
-                        continue;
-                    }
-                    let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { continue };
-                    if entry.parent_is_live(&row) && text_of(&row, &entry.parent.owner) != Some(own.as_str()) {
-                        rows.push(row);
-                    }
-                }
-            }
+            add_shared(&data, &entry.parent, &own, left.saturating_sub(rows.len()), &mut rows)?;
             for row in rows {
                 let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
                 let read_only = read_only(&data, entry, &id)?;

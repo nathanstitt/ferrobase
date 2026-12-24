@@ -6,7 +6,6 @@ use ferrobase_data::{Row, Value};
 use ferrobase_packages::package_data::{DataOp, PackageData};
 use serde_json::json;
 
-use crate::caldav::home::data_of;
 use crate::carddav::entry::version_text;
 use crate::carddav::home::BookRef;
 use crate::dead_props::DeadProps;
@@ -15,6 +14,7 @@ use crate::files::allowed;
 use crate::hooks::{HookEvent, HookTarget, KIND_ADDRESSBOOKS, call_hook_on};
 use crate::methods::proppatch::{Outcome, all_good, answer, dead_outcome, display_text, name_of, need_privileges, protected, refusal_of};
 use crate::methods::{Target, lock};
+use crate::parent::data_of;
 use crate::privileges::Privileges;
 use crate::resolve::{blocking, text_of};
 use crate::xml::names::{NS_CALSERVER, NS_CARDDAV, NS_DAV, PropName};

@@ -32,13 +32,13 @@ use ferrobase_data::{Row, User, Value};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::caldav::filter::{Collation, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, MatchType, TextMatch, text_matches};
-use crate::caldav::home::data_of;
 use crate::caldav::query::{AnswerBody, Pages, response_of, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
 use crate::methods::lock::Walker;
 use crate::methods::report::unsupported;
+use crate::parent::data_of;
 use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, blocking, read_error, resolve, text_of};

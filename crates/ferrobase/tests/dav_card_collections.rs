@@ -248,6 +248,9 @@ fn extended_mkcol_makes_a_book() {
     let answer = mkcol_book(&client, &path, "<D:displayname>Again</D:displayname>");
     assert_eq!(answer.status, 405, "{}", shown(&answer));
     assert!(books_named(&dav, "Again").is_empty());
+    // S7: the segment is a private property of Ann. Bob's path with that segment names no book.
+    let answer = propfind(&dav.client(BOB), &format!("/dav/card/{}/contacts/{SEGMENT}/", seeded.bob), "0", "<D:displayname/>");
+    assert_eq!(answer.status, 404, "the segment of Ann is not Bob's: {}", shown(&answer));
 
     let plain_home = client.send("MKCOL", &format!("/dav/card/{ann}/"), &[], b"");
     let plain_book = client.send("MKCOL", &format!("/dav/card/{ann}/contacts/seg-plain/"), &[], b"");
@@ -337,11 +340,14 @@ fn a_reader_sees_read_only() {
 }
 
 /// Spec 13.2: Bob, a reader of `Shared`, cannot DELETE it (403 `need-privileges`, the row stays); Ann's DELETE is 204 and
-/// sets `deleted_at` on the row; the path is then 404.
+/// sets `deleted_at` on the row; the path is then 404. The card of the book stays as a row (a soft delete), but its path
+/// is 404 too; the twin: before the DELETE it is 200.
 #[test]
 fn a_book_delete_marks_the_row() {
     let dav = DavApp::start();
     let seeded = &dav.seeded;
+    let card = format!("{}shared-card.vcf", book_path(&seeded.ann, &seeded.shared_book));
+    assert_eq!(dav.client(ANN).send("OPTIONS", &card, &[], b"").status, 200, "the twin: the card of the live book");
     let answer = dav.client(BOB).send("DELETE", &book_path(&seeded.bob, &seeded.shared_book), &[], b"");
     assert_eq!(answer.status, 403, "{}", shown(&answer));
     assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
@@ -353,6 +359,11 @@ fn a_book_delete_marks_the_row() {
     let deleted = row(&dav, &seeded.ann, "contacts/books", &seeded.shared_book).unwrap_or_default();
     assert!(deleted["deleted_at"].is_i64(), "{deleted}");
     assert_eq!(propfind(&ann, &path, "0", "<D:displayname/>").status, 404);
+    assert!(row(&dav, &seeded.ann, "contacts/cards", &seeded.shared_card).is_some(), "a soft delete keeps the card row");
+    let answer = ann.send("OPTIONS", &card, &[], b"");
+    assert_eq!(answer.status, 404, "the card of a deleted book: {}", shown(&answer));
+    let answer = propfind(&ann, &card, "0", "<D:getetag/>");
+    assert_eq!(answer.status, 404, "the card of a deleted book: {}", shown(&answer));
 }
 
 /// The `dav_mapping_invalid` lines of `lines`.

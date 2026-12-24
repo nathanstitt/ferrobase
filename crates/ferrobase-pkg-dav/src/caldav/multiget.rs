@@ -29,13 +29,14 @@ use axum::response::Response;
 use ferrobase_data::{Expr, Scalar};
 
 use super::calendar_data::data_request_of;
-use super::home::{CalendarRef, data_of};
+use super::home::CalendarRef;
 use super::query::{AnswerBody, Asked, Budget, By, Pages, live_in, response_of, row_propstats, split_data, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
 use crate::methods::lock::Walker;
 use crate::object::{ObjectEntry, PAGE_ROWS};
+use crate::parent::data_of;
 use crate::path::DavPath;
 use crate::resolve::Resource;
 use crate::xml::names::NS_DAV;

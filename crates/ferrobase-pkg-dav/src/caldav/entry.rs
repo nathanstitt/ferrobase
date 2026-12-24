@@ -10,7 +10,10 @@ use ferrobase_data::schema::Collection;
 use ferrobase_data::{FieldType, PackageName, Row, Value};
 use serde_json::Value as Json;
 
-use crate::mapping::{CalendarEntry, FieldKind, FieldWant, Reader, USERS, first_fault, target, text_at};
+use crate::mapping::{
+    CalendarEntry, DATE, FieldKind, RELATION, Reader, TEXT, first_fault, has_index, parent_fault, parent_members_fault, target, text_at,
+    want,
+};
 
 /// A key of the index of a calendar object (spec 9.2). dav-4 adds the keys of a contact to an enum of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -150,6 +153,14 @@ pub struct ParentMap {
     pub deleted_at: Option<String>,
 }
 
+impl ParentMap {
+    /// True when `row` of the parent collection is not soft-deleted.
+    #[must_use]
+    pub fn is_live(&self, row: &Row) -> bool {
+        self.deleted_at.as_ref().is_none_or(|column| matches!(row.get(column), None | Some(Value::Null)))
+    }
+}
+
 /// The members collection of a calendar entry: a row names a calendar and a user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentMembers {
@@ -210,7 +221,7 @@ impl CalendarEntryTyped {
     /// True when `row` of the parent collection is not soft-deleted.
     #[must_use]
     pub fn parent_is_live(&self, row: &Row) -> bool {
-        self.parent.deleted_at.as_ref().is_none_or(|column| matches!(row.get(column), None | Some(Value::Null)))
+        self.parent.is_live(row)
     }
 
     /// The columns of the parent collection that `dav` writes: a hook cannot set them (spec 9.5).
@@ -309,68 +320,6 @@ fn parse(entry: &CalendarEntry) -> Result<CalendarEntryTyped, (String, String)> 
     })
 }
 
-pub(crate) const fn want(key: &'static str, kinds: &'static [FieldKind], required: bool) -> FieldWant {
-    FieldWant { key, kinds, required }
-}
-
-pub(crate) const RELATION: &[FieldKind] = &[FieldKind::Relation];
-pub(crate) const TEXT: &[FieldKind] = &[FieldKind::Text];
-pub(crate) const DATE: &[FieldKind] = &[FieldKind::Date];
-const ORDER: &[FieldKind] = &[FieldKind::Int, FieldKind::Text];
-
-/// The first fault of the parent collection `def` of `entry`: the kind of each column, and `owner` a relation to `users`.
-fn parent_fault(def: &Collection, entry: &CalendarEntryTyped) -> Option<(&'static str, String)> {
-    let parent = &entry.parent;
-    // The first item is the scope of `first_fault`; the parent collection has no scope column, so the owner (a relation
-    // that the home reads by user) is the first item, and it leads an index.
-    let wants = [
-        (want("parent.owner", RELATION, true), Some(parent.owner.as_str())),
-        (want("parent.name", TEXT, false), parent.name.as_deref()),
-        (want("parent.description", TEXT, false), parent.description.as_deref()),
-        (want("parent.color", TEXT, false), parent.color.as_deref()),
-        (want("parent.timezone", TEXT, false), parent.timezone.as_deref()),
-        (want("parent.order", ORDER, false), parent.order.as_deref()),
-        (want("parent.deletedAt", DATE, false), parent.deleted_at.as_deref()),
-    ];
-    if let Some(fault) = first_fault(def, &wants) {
-        return Some(fault);
-    }
-    if target(def, &parent.owner).as_deref() != Some(USERS) {
-        return Some(("parent.owner", format!("names the field {}, which is not a relation to {USERS}", parent.owner)));
-    }
-    None
-}
-
-/// The first fault of the members collection `def`: `user` a relation to `users` that leads an index (the home reads the
-/// members of one user), `parent` a relation to the parent collection, `color` a text.
-pub(crate) fn members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Option<(&'static str, String)> {
-    let wants = [
-        (want("members.user", RELATION, true), Some(members.user.as_str())),
-        (want("members.parent", RELATION, true), Some(members.parent.as_str())),
-        (want("members.color", TEXT, false), members.color.as_deref()),
-    ];
-    if let Some(fault) = first_fault(def, &wants) {
-        return Some(fault);
-    }
-    if target(def, &members.parent).as_deref() != Some(parent) {
-        return Some(("members.parent", format!("names the field {}, which is not a relation to {parent}", members.parent)));
-    }
-    if target(def, &members.user).as_deref() != Some(USERS) {
-        return Some(("members.user", format!("names the field {}, which is not a relation to {USERS}", members.user)));
-    }
-    None
-}
-
-/// True when `def` has an index whose fields are `fields` in their order, or (with `unique`) a unique index of these
-/// fields in any order.
-pub(crate) fn has_index(def: &Collection, fields: [&str; 2], unique: bool) -> bool {
-    def.indexes.iter().any(|index| {
-        let leads = index.fields.len() >= 2 && index.fields[0] == fields[0] && index.fields[1] == fields[1];
-        let same = index.fields.len() == 2 && fields.iter().all(|field| index.fields.iter().any(|own| own == field));
-        if unique { index.unique && same } else { leads }
-    })
-}
-
 /// The first fault of the objects collection `def` (spec 9.6): each column has its kind, `parent` leads an index and is a
 /// relation to the parent collection, `href` has a unique index on (parent, href), `uid` has an index on (parent, uid),
 /// and an enum `component` has each component of the entry.
@@ -417,11 +366,11 @@ fn schema_fault(
     objects: &Collection,
     entry: &CalendarEntryTyped,
 ) -> Option<(&'static str, String)> {
-    if let Some(fault) = parent_fault(parent, entry) {
+    if let Some(fault) = parent_fault(parent, &entry.parent) {
         return Some(fault);
     }
     if let (Some(def), Some(map)) = (members, &entry.parent.members)
-        && let Some(fault) = members_fault(def, &entry.parent.collection, map)
+        && let Some(fault) = parent_members_fault(def, &entry.parent.collection, map)
     {
         return Some(fault);
     }
@@ -668,11 +617,15 @@ mod tests {
             ("deleted_at", FieldType::Text, "parent.deletedAt"),
         ];
         for (column, field_type, key) in cases {
-            assert_eq!(key_of(parent_fault(&parent_with(column, field_type.clone()), &entry)), Some(key), "{column}: {field_type:?}");
+            assert_eq!(
+                key_of(parent_fault(&parent_with(column, field_type.clone()), &entry.parent)),
+                Some(key),
+                "{column}: {field_type:?}"
+            );
         }
-        assert_eq!(parent_fault(&parent_with("sort", FieldType::Text), &entry), None, "order may be a text");
+        assert_eq!(parent_fault(&parent_with("sort", FieldType::Text), &entry.parent), None, "order may be a text");
         let members_map = entry.parent.members.clone().unwrap();
-        assert_eq!(members_fault(&members(), "calendar/calendars", &members_map), None, "the twin");
+        assert_eq!(parent_members_fault(&members(), "calendar/calendars", &members_map), None, "the twin");
         let members_with = |column: &str, field_type: FieldType, indexes: &[(&[&str], bool)]| {
             let mut def = members();
             def.fields.insert(column.to_string(), field(field_type));
@@ -688,7 +641,7 @@ mod tests {
             (members_with("user", relation("users"), &[(&["calendar", "user"], true)]), "members.user"),
         ];
         for (index, (def, key)) in cases.iter().enumerate() {
-            assert_eq!(key_of(members_fault(def, "calendar/calendars", &members_map)), Some(*key), "case {index}");
+            assert_eq!(key_of(parent_members_fault(def, "calendar/calendars", &members_map)), Some(*key), "case {index}");
         }
     }
 

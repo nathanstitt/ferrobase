@@ -144,7 +144,7 @@ pub async fn calendar_text(target: &Target<'_>, calendar: &CalendarRef, row: &Ro
     if row.contains_key(&entry.map.raw) {
         return object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), row).await;
     }
-    let data = crate::caldav::home::data_of(target.state, target.user)?;
+    let data = crate::parent::data_of(target.state, target.user)?;
     let (read, parent, id) = (entry.clone(), calendar.parent_id.clone(), text_of(row, "id").unwrap_or_default().to_string());
     let full = blocking(move || super::object_by_id(&data, &read, &parent, &id)).await?.ok_or_else(crate::resolve::not_found)?;
     object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), &full).await

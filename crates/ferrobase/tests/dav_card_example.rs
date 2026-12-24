@@ -312,3 +312,37 @@ fn a_member_cannot_change_the_row_of_another_member() {
     let row = rows.iter().find(|row| row["id"] == test_id("carl-shared").as_str()).unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!(row["role"], "reader", "{row}");
 }
+
+/// The delete rule of `contacts/cards`, for four roles on cards of `Shared`: the owner Ann and a `writer` member delete
+/// a card; Bob as a `reader` member and Carl, who is no member, cannot, and the card stays. Bob reads the card, so his
+/// refusal is `rule_denied`. Carl cannot read it: his refusal is the same answer as the delete of an id that no row has
+/// (no existence oracle).
+#[test]
+fn only_the_owner_and_a_writer_delete_a_card() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let insert = |key: &str| json!([{ "op": "insert", "collection": "contacts/cards", "row": new_card(&seeded.shared_book, key) }]);
+    for key in ["del-owner", "del-writer", "del-reader", "del-outside"] {
+        assert_eq!(write_error(&dav, &seeded.ann, insert(key)), Value::Null, "{key}");
+    }
+    let delete = |key: &str| json!([{ "op": "delete", "collection": "contacts/cards", "id": test_id(key) }]);
+    let cards = || ids(&dav.sync_rows(&seeded.ann, "contacts/cards"));
+
+    assert_eq!(write_error(&dav, &seeded.bob, delete("del-reader"))["code"], "rule_denied", "a reader deletes a card");
+    assert!(cards().contains(&test_id("del-reader")), "a reader: the card stays");
+    let hidden = write_error(&dav, &seeded.carl, delete("del-outside"));
+    assert_ne!(hidden, Value::Null, "no member deletes a card");
+    // The answer names the id of the write: with the ids swapped, the two answers are the same.
+    let missing = write_error(&dav, &seeded.carl, delete("no-card")).to_string().replace(&test_id("no-card"), &test_id("del-outside"));
+    assert_eq!(hidden.to_string(), missing, "a hidden row and a missing row get the same answer");
+    assert!(cards().contains(&test_id("del-outside")), "no member: the card stays");
+
+    assert_eq!(write_error(&dav, &seeded.ann, delete("del-owner")), Value::Null, "the owner deletes a card");
+    let role = json!([{ "op": "update", "collection": "contacts/members", "id": membership("shared-bob"), "set": { "role": "writer" } }]);
+    assert_eq!(write_error(&dav, &seeded.ann, role), Value::Null);
+    assert_eq!(write_error(&dav, &seeded.bob, delete("del-writer")), Value::Null, "a writer deletes a card");
+    let left = cards();
+    assert!(!left.is_empty(), "{left:?}");
+    assert!(!left.contains(&test_id("del-owner")) && !left.contains(&test_id("del-writer")), "{left:?}");
+    assert!(left.contains(&test_id("del-reader")) && left.contains(&test_id("del-outside")), "{left:?}");
+}

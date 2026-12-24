@@ -6,15 +6,15 @@
 use std::sync::Arc;
 
 use ferrobase_auth::basic::VerifiedUser;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar};
+use ferrobase_data::{Expr, Row};
 use ferrobase_packages::package_data::PackageData;
 
-use crate::caldav::home::{bounded, bounded_without, data_of};
 use crate::carddav::entry::BookEntryTyped;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
+use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, in_home, owned_filter};
 use crate::path::DavPath;
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::state::DavState;
@@ -46,33 +46,6 @@ impl BookRef {
     }
 }
 
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
-}
-
-/// True when the book row `row` of `entry` is in the home of `user`: it is live, and the user owns it or a members row
-/// that the user reads names the user.
-fn in_home(data: &PackageData, entry: &BookEntryTyped, user: &str, row: &Row) -> Result<bool, DavError> {
-    if !entry.parent_is_live(row) {
-        return Ok(false);
-    }
-    if text_of(row, &entry.parent.owner) == Some(user) {
-        return Ok(true);
-    }
-    let (Some(members), Some(id)) = (&entry.parent.members, text_of(row, "id")) else { return Ok(false) };
-    let filter = Expr::And(vec![eq(&members.parent, id), eq(&members.user, user)]);
-    let rows = data.find(&members.collection, Some(&filter), &by_id(), Some(1)).map_err(|error| read_error(&error))?;
-    Ok(!rows.is_empty())
-}
-
 /// The probe of dav-3 ruling 10: true when the user cannot make a card in the book `id`.
 fn read_only(data: &PackageData, entry: &BookEntryTyped, id: &str) -> Result<bool, DavError> {
     Ok(!crate::files::allowed(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
@@ -81,7 +54,7 @@ fn read_only(data: &PackageData, entry: &BookEntryTyped, id: &str) -> Result<boo
 /// The book `id` of `entry` when it is in the home of `user`.
 fn book_at(data: &PackageData, entry: &Arc<BookEntryTyped>, user: &str, id: &str) -> Result<Option<BookRef>, DavError> {
     let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { return Ok(None) };
-    if !in_home(data, entry, user, &row)? {
+    if !in_home(data, &entry.parent, user, &row)? {
         return Ok(None);
     }
     let read_only = read_only(data, entry, id)?;
@@ -195,22 +168,6 @@ pub(crate) fn stale_segment_keys(
     Ok(Some(keys))
 }
 
-/// The count of the live books that `user` owns in all the address-book entries `entries` (R-C4: the limit is per
-/// user), at most `limit + 1`. Two entries on one parent collection and owner column count its rows once.
-pub(crate) fn owned_count(data: &PackageData, entries: &[Arc<BookEntryTyped>], user: &str, limit: usize) -> Result<usize, DavError> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut count = 0usize;
-    for entry in entries {
-        if count > limit || !seen.insert((entry.parent.collection.as_str(), entry.parent.owner.as_str())) {
-            continue;
-        }
-        let mut filter = vec![eq(&entry.parent.owner, user)];
-        filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
-        count += bounded(data, &entry.parent.collection, &Expr::And(filter), limit.saturating_add(1) - count)?.len();
-    }
-    Ok(count)
-}
-
 /// The books of `user` in the home, read with the entries of `mapping` (S24: the mapping of the request): for each entry
 /// in mapping order, the live books that the user owns (by id), then the live books of other users that a members row
 /// names for the user (in the order of the members rows). At most `maxTreeItems` books: a longer list is cut, with a
@@ -228,22 +185,8 @@ pub async fn books_in(state: &DavState, user: &VerifiedUser, mapping: &Mapping) 
         let mut out: Vec<BookRef> = Vec::new();
         for entry in &entries {
             let left = limit.saturating_sub(out.len());
-            let mut filter = vec![eq(&entry.parent.owner, &own)];
-            filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
-            let mut rows = bounded(&data, &entry.parent.collection, &Expr::And(filter), left)?;
-            if let Some(members) = &entry.parent.members {
-                let left = left.saturating_sub(rows.len());
-                for member in bounded(&data, &members.collection, &eq(&members.user, &own), left)? {
-                    let Some(id) = text_of(&member, &members.parent) else { continue };
-                    if rows.iter().any(|row| text_of(row, "id") == Some(id)) {
-                        continue;
-                    }
-                    let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { continue };
-                    if entry.parent_is_live(&row) && text_of(&row, &entry.parent.owner) != Some(own.as_str()) {
-                        rows.push(row);
-                    }
-                }
-            }
+            let mut rows = bounded(&data, &entry.parent.collection, &owned_filter(&entry.parent, &own), left)?;
+            add_shared(&data, &entry.parent, &own, left.saturating_sub(rows.len()), &mut rows)?;
             for row in rows {
                 let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
                 let read_only = read_only(&data, entry, &id)?;

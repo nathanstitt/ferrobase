@@ -27,13 +27,14 @@ use ferrobase_packages::package_data::PackageChanges;
 use rusqlite::OptionalExtension as _;
 
 use crate::auth::server_error;
-use crate::caldav::home::{CalendarRef, data_of};
+use crate::caldav::home::CalendarRef;
 use crate::caldav::query::{Asked, Budget, By, Pages, live_in, response_of, row_propstats, split_data};
 use crate::error::{DavError, Precondition};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
 use crate::methods::lock::Walker;
 use crate::object::{ObjectEntry, PAGE_ROWS};
+use crate::parent::data_of;
 use crate::path::{DavPath, Href};
 use crate::resolve::{Reread, Resource, blocking, read_error, reread, text_of};
 use crate::state::DavState;

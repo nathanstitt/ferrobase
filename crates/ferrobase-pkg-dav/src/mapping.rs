@@ -17,7 +17,7 @@ use ferrobase_packages::rust_package::{PackageContext, PackagePool, PoolKey};
 use serde_json::Value;
 
 use crate::auth::server_error;
-use crate::caldav::entry::{CalendarEntryTyped, check_calendar_entry};
+use crate::caldav::entry::{CalendarEntryTyped, ParentMap, ParentMembers, check_calendar_entry};
 use crate::carddav::entry::{BookEntryTyped, check_book_entry};
 use crate::error::DavError;
 use crate::registries::{ADDRESSBOOKS, CALENDARS, FILES};
@@ -278,6 +278,74 @@ pub(crate) fn target(def: &Collection, column: &str) -> Option<String> {
         Some(FieldType::Relation { target, .. }) => Some(target.to_string()),
         _ => None,
     }
+}
+
+/// The want of the key `key` of an object entry (a calendar or an address-book entry).
+pub(crate) const fn want(key: &'static str, kinds: &'static [FieldKind], required: bool) -> FieldWant {
+    FieldWant { key, kinds, required }
+}
+
+/// A relation column.
+pub(crate) const RELATION: &[FieldKind] = &[FieldKind::Relation];
+/// A text column.
+pub(crate) const TEXT: &[FieldKind] = &[FieldKind::Text];
+/// A date column.
+pub(crate) const DATE: &[FieldKind] = &[FieldKind::Date];
+/// The column of an order: an integer or a text.
+const ORDER: &[FieldKind] = &[FieldKind::Int, FieldKind::Text];
+
+/// The first fault of the parent collection `def` of an object entry whose parent is `parent`: the kind of each column,
+/// and `owner` a relation to `users`. A column that the entry does not map (an address book has no color, zone or
+/// order) is not checked.
+pub(crate) fn parent_fault(def: &Collection, parent: &ParentMap) -> Option<(&'static str, String)> {
+    // The first item is the scope of `first_fault`; the parent collection has no scope column, so the owner (a relation
+    // that the home reads by user) is the first item, and it leads an index.
+    let wants = [
+        (want("parent.owner", RELATION, true), Some(parent.owner.as_str())),
+        (want("parent.name", TEXT, false), parent.name.as_deref()),
+        (want("parent.description", TEXT, false), parent.description.as_deref()),
+        (want("parent.color", TEXT, false), parent.color.as_deref()),
+        (want("parent.timezone", TEXT, false), parent.timezone.as_deref()),
+        (want("parent.order", ORDER, false), parent.order.as_deref()),
+        (want("parent.deletedAt", DATE, false), parent.deleted_at.as_deref()),
+    ];
+    if let Some(fault) = first_fault(def, &wants) {
+        return Some(fault);
+    }
+    if target(def, &parent.owner).as_deref() != Some(USERS) {
+        return Some(("parent.owner", format!("names the field {}, which is not a relation to {USERS}", parent.owner)));
+    }
+    None
+}
+
+/// The first fault of the members collection `def` of an object entry: `user` a relation to `users` that leads an index
+/// (the home reads the members of one user), `parent` a relation to the parent collection `parent`, `color` a text.
+pub(crate) fn parent_members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Option<(&'static str, String)> {
+    let wants = [
+        (want("members.user", RELATION, true), Some(members.user.as_str())),
+        (want("members.parent", RELATION, true), Some(members.parent.as_str())),
+        (want("members.color", TEXT, false), members.color.as_deref()),
+    ];
+    if let Some(fault) = first_fault(def, &wants) {
+        return Some(fault);
+    }
+    if target(def, &members.parent).as_deref() != Some(parent) {
+        return Some(("members.parent", format!("names the field {}, which is not a relation to {parent}", members.parent)));
+    }
+    if target(def, &members.user).as_deref() != Some(USERS) {
+        return Some(("members.user", format!("names the field {}, which is not a relation to {USERS}", members.user)));
+    }
+    None
+}
+
+/// True when `def` has an index whose fields are `fields` in their order, or (with `unique`) a unique index of these
+/// fields in any order.
+pub(crate) fn has_index(def: &Collection, fields: [&str; 2], unique: bool) -> bool {
+    def.indexes.iter().any(|index| {
+        let leads = index.fields.len() >= 2 && index.fields[0] == fields[0] && index.fields[1] == fields[1];
+        let same = index.fields.len() == 2 && fields.iter().all(|field| index.fields.iter().any(|own| own == field));
+        if unique { index.unique && same } else { leads }
+    })
 }
 
 impl Reader<'_> {
