@@ -492,8 +492,15 @@ async fn d7_remove_during_check() {
     mail.advance(PENDING_EVERY);
     mail.dns.hold();
     let domains = mail.domains.clone();
-    let checks = ferrobase_spawn::spawn(async move { domains.check_due().await });
-    guarded(mail.dns.in_flight_at_least(4)).await;
+    let mut checks = ferrobase_spawn::spawn(async move { domains.check_due().await });
+    let in_flight = guarded(async {
+        tokio::select! {
+            () = mail.dns.in_flight_at_least(4) => true,
+            _ = &mut checks => false,
+        }
+    })
+    .await;
+    assert!(in_flight, "the checks ended before their 4 lookups were in flight");
     mail.remove("a", DOMAIN).await.unwrap();
     mail.remove("a", "other.example").await.unwrap();
     mail.add("b", "other.example").await.unwrap();
@@ -596,9 +603,43 @@ async fn d9_tls_name_of_the_mail_host() {
     mail.remove("a", DOMAIN).await.unwrap();
     assert!(!stored(&mail).contains(host), "the remove releases it");
 
+    // A demotion by the checks again (review M3): the third "no" releases the name, the second does not.
     mail.verified("a", DOMAIN).await;
+    mail.dns.set_mx(DOMAIN, Lookup::NoRecords);
+    for n in 1..=DEMOTE_AFTER {
+        assert!(stored(&mail).contains(host), "before the check {n} the name is held");
+        mail.advance(VERIFIED_EVERY);
+        assert_eq!(mail.domains.check_due().await, 1);
+    }
+    assert_eq!(mail.row(DOMAIN).await.map(|row| row.1), Some(NameState::Pending));
+    assert!(!stored(&mail).contains(host), "the demotion releases the name");
+
+    mail.prove(DOMAIN, "a");
+    assert_eq!(mail.verify("a", DOMAIN).await.unwrap()["proved"], true);
+    assert!(stored(&mail).contains(host), "the twin: a new proof asks for it again");
     tls.end().await;
     let again = RouterTls::start(&mail.settings, &mail.world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap();
     assert!(stored(&mail).contains(host), "the restart keeps the name of a verified domain");
     again.end().await;
+}
+
+/// D10 (review M6): the checks again skip the domains of a hidden, an archived and a purging org: no DNS place is
+/// spent on a domain that cannot route. The twin: after `org unhide` the domain of the org is checked again.
+#[tokio::test]
+async fn d10_checks_skip_orgs_with_no_name() {
+    let mail = Mail::start("", "").await;
+    for (slug, n) in [("h", 1), ("r", 2), ("p", 3)] {
+        mail.world.ready(slug, n).await;
+        mail.add(slug, &format!("{slug}.example")).await.unwrap();
+    }
+    mail.run(AdminOp::OrgHide { slug: "h".into() }).await.unwrap();
+    mail.run(AdminOp::OrgDelete { slug: "r".into() }).await.unwrap();
+    mail.world.store.change_org("p", OrgChange::Status(OrgStatus::Purging), "purging", NOW_MS, None).await.unwrap();
+    mail.advance(PENDING_EVERY);
+    assert_eq!(mail.domains.check_due().await, 0, "no check for a hidden, an archived or a purging org");
+    assert_eq!(mail.dns.asked(), 0);
+
+    mail.run(AdminOp::OrgUnhide { slug: "h".into() }).await.unwrap();
+    assert_eq!(mail.domains.check_due().await, 1, "the twin: a shown org is checked");
+    assert_eq!(mail.dns.asked(), 2);
 }

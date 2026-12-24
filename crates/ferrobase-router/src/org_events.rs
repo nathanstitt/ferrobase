@@ -12,13 +12,21 @@
 //!   another org. A claim of an org that is hidden, archived or purging is refused.
 //! - A `Release` removes a row only when the org of the event holds it.
 //! - At most [`MAX_PER_WINDOW`] events of one org in [`RATE_WINDOW`] on the router's timer; the rest of an answer is
-//!   dropped with one `warn`. An answer with `dropped` (the queue of the shard was full) gives one `warn`.
+//!   dropped with a `warn`. An answer with `dropped` (the queue of the shard was full) gives a `warn`. Each of the two
+//!   warns comes at most one time for each org in [`RATE_WINDOW`].
+//! - The next poll of an org starts [`POLL_GAP`] or more after the start of the last one: a shard that answers at once
+//!   does not make the router poll in a hot loop.
+//! - At most one check that a claim started runs for each org (two lookups); a further claim adds its `pending` row,
+//!   and the check loop checks it later.
 //! - An answer is at most 1 MiB (the client of the shard refuses a larger one; one `warn`, and its events are lost).
+//! - A claim whose task stops at a close after the commit of its row loses its event and its refresh. This is safe: a
+//!   claim never verifies, so the row is `pending` and does not route; the next refresh or the next start reads the
+//!   table and the TLS names again from the store.
 //! - No log line holds the text of an event: only its org, its known kind and the code of a refusal.
 //!
 //! Each change takes the org lock of the org (checklist 1), through [`Hostnames`] and [`MailDomains`].
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -28,7 +36,7 @@ use ferrobase_sync::time::Timer;
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    hostnames::Hostnames,
+    hostnames::{ClaimCheck, Hostnames},
     mail_domains::MailDomains,
     store::StoreError,
     supervise::{ShardHandle, client::ShardRefusal},
@@ -43,6 +51,10 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// The wait on the router's timer after a failed poll, before the next one.
 pub const POLL_RETRY: Duration = Duration::from_secs(5);
 
+/// The least time between the starts of two polls of one org, on the router's timer: a shard that answers at once
+/// does not make the router poll in a hot loop.
+pub const POLL_GAP: Duration = Duration::from_secs(1);
+
 /// The kind of the events of a custom host name.
 pub const KIND_HOSTNAME: &str = "hostname";
 
@@ -54,17 +66,74 @@ pub struct OrgEvents {
     timer: Arc<dyn Timer>,
     hostnames: Hostnames,
     domains: MailDomains,
-    /// The times of the events of each org (by slug) that were taken in the last [`RATE_WINDOW`].
-    rate: Mutex<HashMap<String, VecDeque<i64>>>,
+    /// The rate state of each org (by slug).
+    rate: Mutex<HashMap<String, OrgRate>>,
+    /// The orgs (by slug) with a check in flight that a claim started.
+    checking: Arc<Mutex<HashSet<String>>>,
     /// The count of the answers of the polls that were handled (also a failed poll).
     answers: watch::Sender<u64>,
     /// The count of the polls that run now.
     running: watch::Sender<usize>,
+    /// The count of the waits of [`POLL_GAP`] that started.
+    gaps: watch::Sender<u64>,
+    /// The count of the claims whose check did not start, as a check of the same org ran.
+    skipped: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for OrgEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrgEvents").field("running", &*self.running.borrow()).finish_non_exhaustive()
+    }
+}
+
+/// The rate state of one org: the times of the events taken in the last [`RATE_WINDOW`], and the times of the last
+/// warns.
+#[derive(Debug, Default)]
+struct OrgRate {
+    times: VecDeque<i64>,
+    over_warned: Option<i64>,
+    dropped_warned: Option<i64>,
+}
+
+/// The warns of one answer that are due.
+#[derive(Debug, Clone, Copy)]
+struct Warns {
+    over: bool,
+    dropped: bool,
+}
+
+/// True when no warn of its kind came in the last `window` before `now`; then `last` becomes `now`.
+fn due(last: &mut Option<i64>, now: i64, window: i64) -> bool {
+    if last.is_some_and(|at| now.saturating_sub(at) < window) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// A row that a claim added, to check.
+enum Check {
+    Hostname(ClaimCheck),
+    MailDomain(ClaimCheck),
+}
+
+/// The place of the one claim check of an org: its drop (also at an abort) frees the place.
+struct CheckGuard {
+    checking: Arc<Mutex<HashSet<String>>>,
+    slug: String,
+}
+
+impl CheckGuard {
+    /// The place of `slug`, or `None` when a check of `slug` holds it.
+    fn take(checking: &Arc<Mutex<HashSet<String>>>, slug: &str) -> Option<CheckGuard> {
+        let inserted = checking.lock().unwrap_or_else(PoisonError::into_inner).insert(slug.to_owned());
+        inserted.then(|| CheckGuard { checking: Arc::clone(checking), slug: slug.to_owned() })
+    }
+}
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        self.checking.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.slug);
     }
 }
 
@@ -124,8 +193,11 @@ impl OrgEvents {
             hostnames,
             domains,
             rate: Mutex::new(HashMap::new()),
+            checking: Arc::new(Mutex::new(HashSet::new())),
             answers: watch::Sender::new(0),
             running: watch::Sender::new(0),
+            gaps: watch::Sender::new(0),
+            skipped: watch::Sender::new(0),
         })
     }
 
@@ -155,6 +227,22 @@ impl OrgEvents {
         *self.running.borrow()
     }
 
+    /// The count of the waits of [`POLL_GAP`] that started. A wait starts before the count of the answers goes up, so
+    /// a test that sees a new answer and a new wait can move the clock by [`POLL_GAP`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn gap_count(&self) -> u64 {
+        *self.gaps.borrow()
+    }
+
+    /// Ends when at least `n` claims did not start their check, as a check of the same org ran.
+    #[cfg(feature = "test-support")]
+    pub async fn skipped_checks(&self, n: u64) {
+        let mut skipped = self.skipped.subscribe();
+        // The sender lives in `self`.
+        let _ = skipped.wait_for(|count| *count >= n).await;
+    }
+
     /// Ends when at most `n` polls run.
     #[cfg(feature = "test-support")]
     pub async fn running_at_most(&self, n: usize) {
@@ -166,7 +254,9 @@ impl OrgEvents {
     /// The loop of the poll of `slug`.
     async fn run(&self, slug: &str, handle: &ShardHandle) {
         let client = handle.client(Arc::clone(&self.timer));
+        let gap = i64::try_from(POLL_GAP.as_millis()).unwrap_or(i64::MAX);
         loop {
+            let started = self.timer.now_ms();
             let answer = tokio::select! {
                 biased;
                 _ = handle.ended() => return,
@@ -186,8 +276,17 @@ impl OrgEvents {
                     true
                 }
             };
-            // The wait is on the timer before the count goes up: a test that sees the count can move the clock.
-            let wait = failed.then(|| self.timer.sleep(POLL_RETRY));
+            // The wait is on the timer before the count goes up: a test that sees the count can move the clock. A failed
+            // poll waits POLL_RETRY; else the next poll starts POLL_GAP or more after the start of this one.
+            let left = started.saturating_add(gap).saturating_sub(self.timer.now_ms());
+            let wait = if failed {
+                Some(self.timer.sleep(POLL_RETRY))
+            } else if left > 0 {
+                self.gaps.send_modify(|count| *count += 1);
+                Some(self.timer.sleep(Duration::from_millis(u64::try_from(left).unwrap_or(0))))
+            } else {
+                None
+            };
             self.answers.send_modify(|count| *count += 1);
             if let Some(wait) = wait {
                 tokio::select! {
@@ -202,16 +301,17 @@ impl OrgEvents {
     /// The events of one answer of `slug`: the rate limit, then each event in order. The checks that the claims start
     /// run at once (at most 8 lookups at once), and the answer ends after them.
     async fn apply(&self, slug: &str, answer: EventsAnswer) {
-        if answer.dropped {
+        let (taken, over, warn) = self.admit(slug, answer.events, answer.dropped);
+        if warn.dropped {
             tracing::warn!(org = %slug, "the shard dropped events of the org (its queue was full); the names of those events did not change");
         }
-        let (taken, over) = self.admit(slug, answer.events);
-        if over > 0 {
-            tracing::warn!(org = %slug, dropped = over, "the org sent more than 60 events in a minute; the router drops the rest");
+        if warn.over {
+            tracing::warn!(org = %slug, dropped = over, "the org sent more than 60 events in a minute; the router drops the rest (one warn in a minute)");
         }
         let mut checks = Vec::new();
         for event in taken {
-            checks.extend(self.apply_one(slug, event).await);
+            let Some(check) = self.apply_one(slug, event).await else { continue };
+            checks.extend(self.start_check(slug, check));
         }
         for check in checks {
             // A check that stopped has its own line.
@@ -219,52 +319,69 @@ impl OrgEvents {
         }
     }
 
-    /// The events of `events` that the rate limit of `slug` takes now, and the count of the rest.
-    fn admit(&self, slug: &str, events: Vec<OrgEvent>) -> (Vec<OrgEvent>, usize) {
+    /// Starts the check of a row that a claim of `slug` added, when no check that a claim of `slug` started runs (review
+    /// M5: at most two lookups in flight for the claims of one org). Else the row stays `pending`, and the check loop
+    /// checks it later.
+    fn start_check(&self, slug: &str, check: Check) -> Option<JoinHandle<()>> {
+        let guard = CheckGuard::take(&self.checking, slug);
+        let Some(guard) = guard else {
+            self.skipped.send_modify(|count| *count += 1);
+            return None;
+        };
+        let (hostnames, domains) = (self.hostnames.clone(), self.domains.clone());
+        Some(ferrobase_spawn::spawn(async move {
+            let _guard = guard;
+            match check {
+                Check::Hostname(check) => hostnames.check_claimed(check).await,
+                Check::MailDomain(check) => domains.check_claimed(check).await,
+            }
+        }))
+    }
+
+    /// The events of `events` that the rate limit of `slug` takes now, the count of the rest, and the warns that are
+    /// due: at most one warn of each kind for each org in [`RATE_WINDOW`] (`dropped` is the mark of the answer).
+    fn admit(&self, slug: &str, events: Vec<OrgEvent>, dropped: bool) -> (Vec<OrgEvent>, usize, Warns) {
         let now = self.timer.now_ms();
         let window = i64::try_from(RATE_WINDOW.as_millis()).unwrap_or(i64::MAX);
         let mut rate = self.rate.lock().unwrap_or_else(PoisonError::into_inner);
-        let times = rate.entry(slug.to_owned()).or_default();
-        while times.front().is_some_and(|at| now.saturating_sub(*at) >= window) {
-            times.pop_front();
+        let org = rate.entry(slug.to_owned()).or_default();
+        while org.times.front().is_some_and(|at| now.saturating_sub(*at) >= window) {
+            org.times.pop_front();
         }
         let mut taken = Vec::new();
         let mut over = 0;
         for event in events {
-            if times.len() < MAX_PER_WINDOW {
-                times.push_back(now);
+            if org.times.len() < MAX_PER_WINDOW {
+                org.times.push_back(now);
                 taken.push(event);
             } else {
                 over += 1;
             }
         }
-        if times.is_empty() {
+        let warns = Warns {
+            over: over > 0 && due(&mut org.over_warned, now, window),
+            dropped: dropped && due(&mut org.dropped_warned, now, window),
+        };
+        let quiet = |at: Option<i64>| at.is_none_or(|at| now.saturating_sub(at) >= window);
+        if org.times.is_empty() && quiet(org.over_warned) && quiet(org.dropped_warned) {
             rate.remove(slug);
         }
-        (taken, over)
+        (taken, over, warns)
     }
 
-    /// One event of `slug`; a claim that added a row gives the task of its check.
-    async fn apply_one(&self, slug: &str, event: OrgEvent) -> Option<JoinHandle<()>> {
+    /// One event of `slug`; a claim that added a row gives the row to check.
+    async fn apply_one(&self, slug: &str, event: OrgEvent) -> Option<Check> {
         match event {
             OrgEvent::Claim { kind, value } => match kind.as_str() {
                 KIND_HOSTNAME => match self.hostnames.claim(slug, &value).await {
-                    Ok(Some(check)) => {
-                        let hostnames = self.hostnames.clone();
-                        Some(ferrobase_spawn::spawn(async move { hostnames.check_claimed(check).await }))
-                    }
-                    Ok(None) => None,
+                    Ok(check) => check.map(Check::Hostname),
                     Err(code) => {
                         tracing::warn!(org = %slug, kind = KIND_HOSTNAME, code, "a claim of the org is refused; nothing changed");
                         None
                     }
                 },
                 KIND_MAIL_DOMAIN => match self.domains.claim(slug, &value).await {
-                    Ok(Some(check)) => {
-                        let domains = self.domains.clone();
-                        Some(ferrobase_spawn::spawn(async move { domains.check_claimed(check).await }))
-                    }
-                    Ok(None) => None,
+                    Ok(check) => check.map(Check::MailDomain),
                     Err(code) => {
                         tracing::warn!(org = %slug, kind = KIND_MAIL_DOMAIN, code, "a claim of the org is refused; nothing changed");
                         None

@@ -64,6 +64,10 @@ pub struct FakeState {
     /// The number of the last poll of the events of each org: an older poll that still waits (its client went away)
     /// answers with no event, so the events go to the newest poll only.
     pub event_poll_numbers: BTreeMap<String, u64>,
+    /// When set, `GET /org/events` answers at once, also with no event (a shard that does not wait).
+    pub events_at_once: bool,
+    /// When set, each answer of `GET /org/events` has `dropped: true`.
+    pub events_always_dropped: bool,
     /// When set, each answer of the config socket has a body of this many bytes of JSON text.
     pub answer_bytes: Option<usize>,
     /// The HTTP socket: the request line (`GET /x HTTP/1.1`) of each request that came, in order.
@@ -339,9 +343,9 @@ async fn events(org: Option<String>, shared: &Shared) -> Result<Response<Full<By
             if state.event_poll_numbers.get(&org) != Some(&number) {
                 return Ok(json(StatusCode::OK, &EventsAnswer { events: Vec::new(), dropped: false }, state.answer_bytes));
             }
-            let dropped = state.events_dropped.remove(&org);
+            let dropped = state.events_dropped.remove(&org) || state.events_always_dropped;
             let events = state.events.remove(&org).unwrap_or_default();
-            if dropped || !events.is_empty() {
+            if dropped || !events.is_empty() || state.events_at_once {
                 return Ok(json(StatusCode::OK, &EventsAnswer { events, dropped }, state.answer_bytes));
             }
         }

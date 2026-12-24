@@ -456,7 +456,7 @@ impl MailDomains {
     }
 
     /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, [`ROWS_AT_ONCE`] at a
-    /// time. Gives the count of rows that it checked.
+    /// time; a row of an org with no name ([`has_name`]) is not checked. Gives the count of rows that it checked.
     pub async fn check_due(&self) -> usize {
         if let Err(error) = self.reload_table().await {
             tracing::error!(error = %error, "the store cannot read the mail domains; the table of the MX route did not change");
@@ -485,7 +485,8 @@ impl MailDomains {
                 let every = if row.state == NameState::Pending { PENDING_EVERY } else { VERIFIED_EVERY };
                 now.saturating_sub(row.checked_at.unwrap_or(row.added_at)) >= millis(every)
             })
-            .filter_map(|row| orgs.get(&row.org).filter(|org| !org.purged).cloned().map(|org| (row, org)))
+            // A domain of an org with no name (hidden, archived, purging, purged) cannot route: no DNS place for it.
+            .filter_map(|row| orgs.get(&row.org).filter(|org| has_name(org)).cloned().map(|org| (row, org)))
             .collect();
         let count = due.len();
         let mut running = std::collections::VecDeque::new();

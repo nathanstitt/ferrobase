@@ -9,10 +9,11 @@
 //! passes.
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use ferrobase_data::Clock as _;
 use ferrobase_router::{
     admin::AdminOp,
     dns::Lookup,
-    org_events::{MAX_PER_WINDOW, POLL_RETRY, RATE_WINDOW},
+    org_events::{MAX_PER_WINDOW, POLL_GAP, POLL_RETRY, RATE_WINDOW},
     store::NameState,
     supervise::client::MAX_ANSWER,
 };
@@ -66,10 +67,18 @@ impl Mail {
         attached
     }
 
-    /// Pushes `events` to the queue of `slug` in `shard`, and waits until the router handled the answer `n`.
+    /// Pushes `events` to the queue of `slug` in `shard`, and waits until the router handled the answer `n`. When the
+    /// router then waits [`POLL_GAP`] before its next poll, the clock of the events moves by it. Then it waits for the
+    /// next poll at the fake, so that a count of the polls that the test reads later is stable. Not for an answer that
+    /// fails (its next poll waits [`POLL_RETRY`]).
     async fn push(&self, shard: &Attached, slug: &str, events: Vec<OrgEvent>, n: u64) {
+        let (gaps, polls) = (self.events.gap_count(), shard.fake.event_polls());
         shard.fake.push_events(slug, events);
         came(self.events.answers(n), "the router handled the answer").await;
+        if self.events.gap_count() > gaps {
+            self.events_clock.advance(POLL_GAP);
+        }
+        came(shard.fake.event_polls_came(polls + 1), "the next poll").await;
     }
 
     /// The state of the host name row `name` and the slug of its org.
@@ -150,7 +159,8 @@ async fn e3_claim_cannot_verify_or_take() {
     mail.push(&shard, "a", names, 2).await;
     let held: BTreeSet<String> =
         mail.world.store.hostnames_of(&mail.org("a").await.id).await.unwrap().into_iter().map(|row| row.name).collect();
-    assert_eq!(held.len(), 5, "{held:?}");
+    let first_five: BTreeSet<String> = (1..=5).map(|n| format!("n{n}.example")).collect();
+    assert_eq!(held, first_five);
 
     // A hidden org: its claims are refused.
     mail.run(AdminOp::OrgHide { slug: "a".into() }).await.unwrap();
@@ -186,33 +196,91 @@ async fn e4_release_only_own() {
 }
 
 /// E5 (ruling 14, checklist 19): at most 60 events of one org in a minute on the router's clock: the 61st is dropped
-/// with one `warn`; 1 ms before the minute ends an event is still dropped, at its end one passes. An answer with
-/// `dropped` gives one `warn`.
+/// with one `warn`; 1 ms before the minute ends an event is still dropped (with no second `warn` in the minute of the
+/// first), at its end one passes. After the minute a new excess has a `warn` again. An answer with `dropped` gives
+/// one `warn`.
 #[tokio::test]
 async fn e5_rate() {
     let capture = Capturing::start();
     let mail = Mail::start("", "domainsPerOrg = 100\n").await;
     let shard = mail.open("a", 1, 0).await;
     assert_eq!(MAX_PER_WINDOW, 60);
+    let start = mail.events_clock.now_ms();
     let events: Vec<OrgEvent> = (1..=61).map(|n| claim("mail-domain", &format!("n{n}.example"))).collect();
     mail.push(&shard, "a", events, 1).await;
-    let held = mail.rows_of("a").await;
-    assert_eq!(held.len(), 60, "{held:?}");
-    assert!(!held.contains("n61.example"), "the 61st is dropped");
+    let first_sixty: BTreeSet<String> = (1..=60).map(|n| format!("n{n}.example")).collect();
+    assert_eq!(mail.rows_of("a").await, first_sixty, "the 61st is dropped");
     assert_eq!(warns_with(&capture, "60 events").len(), 1, "{:?}", warns(&capture));
 
-    mail.events_clock.advance(RATE_WINDOW - Duration::from_millis(1));
+    let window = i64::try_from(RATE_WINDOW.as_millis()).unwrap();
+    mail.events_clock.set(start + window - 1);
     mail.push(&shard, "a", vec![claim("mail-domain", "late.example")], 2).await;
     assert_eq!(mail.row("late.example").await, None, "1 ms before the minute ends");
-    assert_eq!(warns_with(&capture, "60 events").len(), 2);
+    assert_eq!(warns_with(&capture, "60 events").len(), 1, "one warn in the minute: {:?}", warns(&capture));
     mail.events_clock.advance(Duration::from_millis(1));
     mail.push(&shard, "a", vec![claim("mail-domain", "late.example")], 3).await;
     assert_eq!(mail.row("late.example").await.map(|row| row.1), Some(NameState::Pending), "the minute ended");
+    let releases: Vec<OrgEvent> = (1..=61).map(|n| release("mail-domain", &format!("x{n}.example"))).collect();
+    mail.push(&shard, "a", releases, 4).await;
+    assert_eq!(warns_with(&capture, "60 events").len(), 2, "the twin: a new minute has a warn: {:?}", warns(&capture));
 
     let before = warns(&capture).len();
     shard.fake.push_dropped("a");
-    came(mail.events.answers(4), "the router handled the answer").await;
+    came(mail.events.answers(5), "the router handled the answer").await;
     assert_eq!(warns(&capture).len() - before, 1, "dropped: one warn: {:?}", warns(&capture));
+}
+
+/// E9 (review I1): a shard that answers each poll at once (here with `dropped: true` each time) does not make the
+/// router poll in a hot loop: at least 1 s on the router's clock between the starts of two polls of one org, and one
+/// `dropped` warn in a minute. The twin: after the minute, one more warn.
+#[tokio::test]
+async fn e9_a_shard_that_answers_at_once() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    let dropped_warns = || warns_with(&capture, "dropped events").len();
+    {
+        let mut state = shard.fake.state();
+        state.events_at_once = true;
+        state.events_always_dropped = true;
+    }
+    // Wakes the poll that waits.
+    shard.fake.push_dropped("a");
+    came(mail.events.answers(1), "the router handled the answer").await;
+    assert_eq!(mail.events.gap_count(), 1, "the router waits before its next poll");
+    assert_eq!(shard.fake.event_polls(), 1, "no second poll before the clock moves");
+    mail.events_clock.advance(POLL_GAP - Duration::from_millis(1));
+    assert_eq!(shard.fake.event_polls(), 1, "1 ms before the gap ends");
+    for n in 2..=5 {
+        mail.events_clock.advance(Duration::from_millis(if n == 2 { 1 } else { 1000 }));
+        came(mail.events.answers(n), "the next poll after the gap").await;
+        assert_eq!(shard.fake.event_polls(), usize::try_from(n).unwrap(), "one poll for each gap");
+    }
+    assert_eq!(dropped_warns(), 1, "one dropped warn in a minute: {:?}", warns(&capture));
+    mail.events_clock.advance(RATE_WINDOW);
+    came(mail.events.answers(6), "the poll after the minute").await;
+    assert_eq!(dropped_warns(), 2, "the twin: a new minute has a warn: {:?}", warns(&capture));
+}
+
+/// E10 (review M5): at most one check that a claim started runs for each org: a second claim while the check of the
+/// first waits for the DNS adds its `pending` row and starts no lookup; the check loop checks it later. The twin: the
+/// first claim's check makes its two lookups.
+#[tokio::test]
+async fn e10_one_claim_check_for_each_org() {
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    mail.dns.hold();
+    shard.fake.push_events("a", vec![claim("mail-domain", "one.example"), claim("mail-domain", "two.example")]);
+    let skipped = tokio::select! {
+        () = mail.events.skipped_checks(1) => true,
+        () = mail.dns.in_flight_at_least(3) => false,
+    };
+    assert!(skipped, "a second claim started a check while the check of the first ran");
+    assert_eq!((mail.dns.in_flight(), mail.dns.asked()), (2, 2), "the twin: the first check makes its two lookups");
+    mail.dns.release();
+    came(mail.events.answers(1), "the router handled the answer").await;
+    assert_eq!(mail.row("two.example").await, Some(("a".to_owned(), NameState::Pending, 0)));
+    assert_eq!(mail.dns.asked(), 2, "no lookup for the second claim");
 }
 
 /// E6 (checklist 22): the poll is owned by the open: after the close of the org its task ends and the fake shard sees
@@ -227,7 +295,8 @@ async fn e6_poll_ends_at_close() {
 
     // An answer over 1 MiB.
     shard.fake.state().answer_bytes = Some(MAX_ANSWER + 1);
-    mail.push(&shard, "a", vec![claim("hostname", SHOP)], 1).await;
+    shard.fake.push_events("a", vec![claim("hostname", SHOP)]);
+    came(mail.events.answers(1), "the router handled the answer").await;
     assert_eq!(mail.host_row(SHOP).await, None, "the answer is refused");
     assert_eq!(warns_with(&capture, "1 MiB").len(), 1, "{:?}", warns(&capture));
     shard.fake.state().answer_bytes = None;
