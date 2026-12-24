@@ -2646,6 +2646,7 @@ dependencies = [
  "clap",
  "ferrobase-config",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-log",
  "ferrobase-router",
  "ferrobase-shard-protocol",
