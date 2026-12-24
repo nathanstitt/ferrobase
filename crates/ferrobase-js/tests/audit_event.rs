@@ -237,8 +237,7 @@ async fn the_event_of_a_route_records_its_caller() {
         RouteLookup::Found(found) => found,
         other => panic!("GET /event finds no route: {other:?}"),
     };
-    let user =
-        User { id: test_id("alice").into(), role: "member".into(), session: SessionValues { kind: SessionKindValue::User, mfa: false } };
+    let user = User { id: test_id("alice").into(), role: "member".into(), session: SessionValues::of(SessionKindValue::User, false) };
     let caller = RouteIdentity { user, scopes: None, mark: None, session: None, recheck: None };
     let request = RouteRequest {
         matched,
@@ -249,6 +248,7 @@ async fn the_event_of_a_route_records_its_caller() {
         client: None,
         body: None,
         request_id: "request-1".to_string(),
+        session_slot: None,
     };
     let answer = tokio::time::timeout(HANG_GUARD, server.pool.route(request, limits())).await.expect("the route answers");
     let RouteResponse::Head { status, body, .. } = answer else { panic!("an error answer") };

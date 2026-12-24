@@ -391,7 +391,7 @@ fn the_manager_branch_binds_its_values_and_is_absent_with_no_roles() {
 
 /// `who` with the role `role` in a session of `kind`.
 fn of_kind(who: &str, role: &str, kind: SessionKindValue) -> User {
-    User { id: test_id(who).into(), role: role.into(), session: SessionValues { kind, mfa: false } }
+    User { id: test_id(who).into(), role: role.into(), session: SessionValues::of(kind, false) }
 }
 
 /// The label of an audit row: `<op>:<record>`, or `<op>:<kind>` for an event with no record.

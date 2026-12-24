@@ -196,6 +196,7 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let pool = self.pool.clone();
         let answer = self
@@ -209,7 +210,7 @@ impl Server {
 }
 
 fn of_kind(name: &str, role: &str, kind: SessionKindValue) -> User {
-    User { id: test_id(name).into(), role: role.to_string(), session: SessionValues { kind, mfa: false } }
+    User { id: test_id(name).into(), role: role.to_string(), session: SessionValues::of(kind, false) }
 }
 
 /// A caller of a sign-in session, with no recheck.
