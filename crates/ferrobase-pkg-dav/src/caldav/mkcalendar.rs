@@ -4,7 +4,8 @@
 //! entry of the mapping whose parent collection the user may create in: the `<entry>` segment of the path must name it
 //! (else 403). The row has a new ULID; the client's segment of the path is a private property of the user, so that the
 //! resolver finds the calendar at it. The steps from the privilege probe to the commit are the shared flow
-//! [`make_parent`] (with the extended MKCOL of an address book): one transaction makes one row for one segment (S23).
+//! `parent::make_parent`, a private item of the crate (with the extended MKCOL of an address book): one transaction
+//! makes one row for one segment (S23).
 
 use axum::body::Body;
 use axum::http::HeaderMap;

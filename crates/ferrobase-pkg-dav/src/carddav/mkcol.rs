@@ -2,8 +2,8 @@
 //! no MKADDRESSBOOK: a body whose resource types are `collection` and `addressbook` makes a book. A new book is a parent
 //! row that the act-as-user handle inserts, with `owner` the user and the mapped properties of the body; each other
 //! property of the body is a dead property of the user. The steps from the privilege probe to the commit are the shared
-//! flow [`make_parent`] (with MKCALENDAR): the first entry that the user may create in, the limit of R-C4 under the gate,
-//! and one transaction that makes one row for one segment (S23).
+//! flow `parent::make_parent`, a private item of the crate (with MKCALENDAR): the first entry that the user may create
+//! in, the limit of R-C4 under the gate, and one transaction that makes one row for one segment (S23).
 
 use axum::body::Body;
 use axum::http::HeaderMap;
