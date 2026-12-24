@@ -1,10 +1,14 @@
 //! The real-clock burst of `after` hooks of G105: a database whose commits go to a pool with the binary's defaults, a
 //! burst of creates that each fire two empty `after` hooks, and probes of a public route while the runs drain.
 //!
-//! No `#[test]` calls `run_burst`: its numbers depend on the speed of the machine, so it runs only as the example of
-//! the measurements (ruling 5 of the plan of G105). The cargo form of the bar is the deterministic test
-//! `a_route_starts_before_queued_after_loads_and_no_run_is_lost` of `ferrobase-js`. The example compiles this file
-//! with `#[path]`, so it uses only crates that the example reaches: no `crate::common`.
+//! Also the real-clock burst of transactions of G107 (`run_tx_burst`): route calls at one time on one shared thread,
+//! each with one small `db.transaction`.
+//!
+//! No `#[test]` calls `run_burst` or `run_tx_burst`: their numbers depend on the speed of the machine, so they run only
+//! as the example of the measurements (ruling 5 of the plan of G105). The cargo forms of the bars are the deterministic
+//! tests `a_route_starts_before_queued_after_loads_and_no_run_is_lost` and
+//! `twenty_transactions_behind_gated_loads_get_no_refusal` of `ferrobase-js`. The example compiles this file with
+//! `#[path]`, so it uses only crates that the example reaches: no `crate::common`.
 use std::{
     collections::BTreeMap,
     sync::{
@@ -14,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ferrobase::ServerCodeFlags;
+use ferrobase::{ServerCodeFlags, ServerCodeSettings};
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageName, Schema, User, Value};
 use ferrobase_js::{Bundle, Pool, RouteLimits, RouteLookup, RouteRequest, RouteResponse};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -130,37 +134,54 @@ fn create(collection: &CollectionName, index: usize) -> (User, Vec<Op>) {
     (user, vec![Op::Insert { collection: collection.clone(), row }])
 }
 
+/// A pool with the settings of some flags over a database of the schema of the burst, with the transaction limit of
+/// those settings.
+struct Server {
+    settings: ServerCodeSettings,
+    pool: Arc<Pool>,
+    db: Arc<Database>,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    /// The server of the bundle `code` of the package `burst` with the settings of `flags`; `label` names the bundle.
+    fn start(flags: &ServerCodeFlags, code: String, label: &str) -> Server {
+        let settings = flags.settings().unwrap_or_else(|error| panic!("the server code settings: {error}"));
+        let schema = Schema::from_compiled(&package(), SCHEMA).unwrap_or_else(|error| panic!("the schema: {error}"));
+        let bundle = Bundle::single(package(), code, None, label);
+        let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool_of(&[])).unwrap_or_else(|error| panic!("the pool: {error}"));
+        let dir = ferrobase_testlog::private_tempdir();
+        let options = Options {
+            durability: Durability::Off,
+            hook_limits: settings.hooks(),
+            on_commit: Box::new(pool.after_listener()),
+            ..Options::default()
+        };
+        let mut ddl = Vec::new();
+        for name in schema.collections.keys() {
+            ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).unwrap_or_else(|error| panic!("the DDL: {error}")));
+        }
+        let ddl = ddl.join("\n");
+        let db = Database::open(&dir.path().join("data"), schema, options).unwrap_or_else(|error| panic!("the database: {error}"));
+        match db.with_writer(move |conn| conn.execute_batch(&ddl)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("the tables: {error}"),
+            Err(error) => panic!("the writer: {error}"),
+        }
+        let db = Arc::new(db);
+        pool.attach(db.clone());
+        Server { settings, pool, db, _dir: dir }
+    }
+}
+
 /// Runs the burst `burst` on the real clock and gives its outcome.
 ///
 /// # Panics
 ///
 /// A step of the set-up fails, a write fails, or the pool does not settle in `HANG_GUARD` (with its counts).
 pub fn run_burst(burst: &Burst) -> BurstOutcome {
-    let settings = burst.flags.settings().unwrap_or_else(|error| panic!("the server code settings: {error}"));
     let events = ferrobase_testlog::Capturing::start();
-    let schema = Schema::from_compiled(&package(), SCHEMA).unwrap_or_else(|error| panic!("the schema: {error}"));
-    let bundle = Bundle::single(package(), code(), None, "after-burst");
-    let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool_of(&[])).unwrap_or_else(|error| panic!("the pool: {error}"));
-    let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_limits: settings.hooks(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
-    let mut ddl = Vec::new();
-    for name in schema.collections.keys() {
-        ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).unwrap_or_else(|error| panic!("the DDL: {error}")));
-    }
-    let ddl = ddl.join("\n");
-    let db = Database::open(&dir.path().join("data"), schema, options).unwrap_or_else(|error| panic!("the database: {error}"));
-    match db.with_writer(move |conn| conn.execute_batch(&ddl)) {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => panic!("the tables: {error}"),
-        Err(error) => panic!("the writer: {error}"),
-    }
-    let db = Arc::new(db);
-    pool.attach(db.clone());
+    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, code(), "after-burst");
     let dispatch = events.dispatch().clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -235,4 +256,105 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
         settle_ms,
         cpu_s,
     }
+}
+
+/// The functions of the bundle of the burst of transactions: each load runs their definitions (about 600 KB of text),
+/// as the bundle of the report of G107.
+pub const TX_PARTS: usize = 4500;
+
+/// One burst of transactions: `calls` calls of `POST /tx` at one time, on a pool with the settings of `flags`.
+pub struct TxBurst {
+    pub calls: usize,
+    pub flags: ServerCodeFlags,
+}
+
+/// What a burst of transactions did: the count of each status of `POST /tx` (200; 409 `transaction_closed`; 408
+/// `hook_timeout`; 500 any other error), the KV counter `n` after the calls, and the abandoned threads.
+#[derive(Debug)]
+pub struct TxOutcome {
+    pub statuses: BTreeMap<u16, usize>,
+    pub counter: i64,
+    pub abandoned: usize,
+}
+
+/// The code of the burst of transactions: `TX_PARTS` functions that each load defines, the public route `POST /tx`,
+/// which adds 1 to the KV key `n` in one `db.transaction` and maps a refusal to a status (ruling R20).
+fn tx_code() -> String {
+    let mut code = String::from("import { routes, kv } from 'ferrobase:server'\nconst parts = {}\n");
+    for index in 0..TX_PARTS {
+        code.push_str(&format!(
+            "parts.p{index} = () => {{ const list = [{index}, {}, {}]; return list.map(x => x * {index}).filter(x => x > {index}).join('-{index}') }}\n",
+            index + 1,
+            index + 2
+        ));
+    }
+    code.push_str(
+        "routes.post('/tx', async (_request, ctx) => {
+    try {
+        await ctx.admin.db.transaction(async () => { const n = (await kv.get('n')) ?? 0; await kv.set('n', n + 1) })
+        return new Response(String(Object.keys(parts).length))
+    } catch (error) {
+        const code = error?.code
+        return new Response(code ?? 'error', { status: code === 'transaction_closed' ? 409 : code === 'hook_timeout' ? 408 : 500 })
+    }
+}, { public: true })
+",
+    );
+    code
+}
+
+/// One call of `POST /tx`: its status.
+async fn tx_call(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> u16 {
+    let matched = match pool.find_route("burst", "POST", "/tx") {
+        RouteLookup::Found(found) => found,
+        other => panic!("POST /tx of burst finds no route: {other:?}"),
+    };
+    let request = RouteRequest {
+        matched,
+        method: "POST".to_string(),
+        url: "https://burst.test/tx".to_string(),
+        headers: Vec::new(),
+        caller: None,
+        client: None,
+        body: None,
+        request_id: format!("burst-tx-{index}"),
+    };
+    match pool.route(request, limits).await {
+        RouteResponse::Head { status, .. } | RouteResponse::Error { status, .. } => status,
+    }
+}
+
+/// Runs the burst of transactions `burst` on the real clock and gives its outcome.
+///
+/// # Panics
+///
+/// A step of the set-up fails, the calls do not end in `HANG_GUARD`, or the KV counter cannot be read.
+pub fn run_tx_burst(burst: &TxBurst) -> TxOutcome {
+    let Server { settings, pool, db, _dir } = Server::start(&burst.flags, tx_code(), "tx-burst");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("the runtime: {error}"));
+    let limits = RouteLimits { call: settings.call_limit, stream_call: settings.route_stream_limit, wait: settings.route_wait };
+    let taken = runtime.block_on(async {
+        let calls = (0..burst.calls).map(|index| tx_call(&pool, limits, index));
+        match tokio::time::timeout(HANG_GUARD, futures_util::future::join_all(calls)).await {
+            Ok(taken) => taken,
+            Err(_) => panic!("the calls of POST /tx did not end in {HANG_GUARD:?}"),
+        }
+    });
+    let mut statuses = BTreeMap::new();
+    for status in taken {
+        *statuses.entry(status).or_insert(0) += 1;
+    }
+    let counter = db
+        .read_for_tests(|conn| {
+            let mut statement = conn.prepare("SELECT value FROM _kv WHERE package = 'burst' AND key = 'n'")?;
+            let values: Vec<String> = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            Ok(values.into_iter().next())
+        })
+        .unwrap_or_else(|error| panic!("the read of the KV counter: {error}"));
+    let counter = counter.map_or(0, |text| text.parse().unwrap_or_else(|error| panic!("the KV counter {text}: {error}")));
+    TxOutcome { statuses, counter, abandoned: pool.counts().abandoned }
 }
