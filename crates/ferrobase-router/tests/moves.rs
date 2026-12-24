@@ -29,7 +29,7 @@ use ferrobase_router::{
     supervise::{ShardHandle, Shards, client::CALL_LIMIT},
     test_support::{FakeShard, OpenCheck},
 };
-use ferrobase_shard_protocol::{OPEN_PATH, OpenBody, SNAPSHOT_PATH};
+use ferrobase_shard_protocol::{CLOSE_PATH, OPEN_PATH, OpenBody, SNAPSHOT_PATH};
 use ferrobase_sync::{
     test_support::{HANG_GUARD, TestClock},
     time::Timer,
@@ -134,18 +134,22 @@ impl World {
         let root = parent.path().join("root");
         let app = parent.path().join("app");
         std::fs::create_dir(&app).unwrap();
+        let other_app = parent.path().join("other-app");
+        std::fs::create_dir(&other_app).unwrap();
         let body = FAKE.replace("FAKE_ID", FAKE_ID);
         let bin = fake_bin(parent.path(), "ferrobase", &body);
         let clock = TestClock::at(1_000_000);
         let timer: Arc<dyn Timer> = Arc::new(clock.clone());
         let text = format!(
             "[router]\nbaseDomain = \"example.test\"\npublicScheme = \"http\"\npublicPort = 8080\nferrobaseBin = \"{}\"\n\n\
-             [router.http]\nbind = \"127.0.0.1:0\"\n\n[router.moves]\n{moves}\n\n[apps]\none = \"{}\"\n\n\
+             [router.http]\nbind = \"127.0.0.1:0\"\n\n[router.moves]\n{moves}\n\n[apps]\none = \"{}\"\ntwo = \"{}\"\n\n\
              [plans.shared]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"5\" }}\n\n\
              [plans.bigger]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"50\" }}\n\n\
+             [plans.solo]\nshared = false\nset = {{ \"files.maxUploadMb\" = \"5\" }}\n\n\
              [shards]\n{shards}\n",
             bin.display(),
             app.display(),
+            other_app.display(),
         );
         let settings = Arc::new(RouterSettings::parse(root.clone(), &text).unwrap());
         std::fs::create_dir(&root).unwrap();
@@ -200,7 +204,12 @@ impl World {
 
     /// Makes the org `slug` of `plan`, `active`, with a valid build: the key `key_for(n)` and the hash of its org files.
     async fn ready(&self, slug: &str, plan: &str, n: u8) {
-        let new = NewOrg { slug: slug.into(), plan: plan.into(), app: "one".into(), hidden: false };
+        self.ready_in(slug, plan, "one", n).await;
+    }
+
+    /// [`World::ready`] of the app `app`.
+    async fn ready_in(&self, slug: &str, plan: &str, app: &str, n: u8) {
+        let new = NewOrg { slug: slug.into(), plan: plan.into(), app: app.into(), hidden: false };
         self.store.create_org(new, self.clock.now_ms()).await.unwrap();
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
@@ -393,6 +402,35 @@ async fn v1_a_named_shard() {
     assert_eq!(world.started(), 2, "no new shard");
 }
 
+/// V1 (ruling 24 (d)): a named shard that runs but cannot take the org is refused before the row and before
+/// read-only: the shard of one other org (a plan that does not share) and a shard of another app (another key). The
+/// twin: a shared shard of the key of the org takes it.
+#[tokio::test]
+async fn v1_a_named_shard_of_another_key_or_org() {
+    let world = World::start("cap = 2\n", "").await;
+    for (n, slug) in ["a", "b", "c"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+        world.open(slug).await;
+    }
+    world.ready("solo", "solo", 4).await;
+    world.open("solo").await;
+    world.ready_in("other", "shared", "two", 5).await;
+    world.open("other").await;
+    let (s0, s1, solo, other) = (world.shard(0).await, world.shard(1).await, world.shard(2).await, world.shard(3).await);
+    assert_eq!(solo.fake.state().opens.iter().map(|open| open.org.clone()).collect::<Vec<_>>(), ["solo"]);
+    assert_eq!(other.fake.state().opens.iter().map(|open| open.org.clone()).collect::<Vec<_>>(), ["other"]);
+    for refused in [&solo, &other] {
+        let moved = world.lifecycle.move_org("a", Target::Shard(refused.handle.name.clone())).await;
+        assert_eq!(moved, Err(MoveError::WrongShard), "{} cannot take the org", refused.handle.name);
+    }
+    assert_eq!(s0.fake.state().read_only, Vec::<(String, bool)>::new(), "no read-only for a refused target");
+    assert_eq!(world.operations("a").await, Vec::<(String, String, bool)>::new(), "no row for a refused target");
+    assert_eq!(world.open_in("a"), Some(s0.handle.generation));
+    assert_eq!(world.violations(), Vec::<String>::new());
+    assert_eq!(world.lifecycle.move_org("a", Target::Shard(s1.handle.name.clone())).await, Ok(MoveOutcome::Done), "the twin");
+    assert_eq!(world.open_in("a"), Some(s1.handle.generation));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // V2 a failed snapshot keeps the org in its shard.
 
@@ -556,6 +594,88 @@ async fn v_a_failed_target_open_opens_the_org_again() {
     assert_eq!(world.violations(), Vec::<String>::new());
 }
 
+/// A failed open in T and a failed second open: the move gives `Unavailable`, the org is closed and the row ends
+/// `failed` (9a; 9b restores the snapshot here). Each open came only after S answered the close (checklist 2). The
+/// twin is `v_a_failed_target_open_opens_the_org_again`.
+#[tokio::test]
+async fn v_both_opens_fail() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    s0.fake.state().refuse_open.insert("a".to_string(), (500, "open_failed".to_string()));
+    for _ in 0..2 {
+        world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    }
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Unavailable));
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the org is closed");
+    assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
+    let journal = world.journal_of("a");
+    let closed = at(&journal, "s0 closed a");
+    // The first line is the open before the move.
+    let later: Vec<usize> = journal.iter().enumerate().skip(1).filter(|(_, line)| line.ends_with(" open a")).map(|(i, _)| i).collect();
+    assert!(!later.is_empty(), "the move tried to open the org: {journal:?}");
+    assert!(later.iter().all(|i| *i > closed), "each open came after the close answered: {journal:?}");
+    assert!(world.lifecycle.shard_list().into_iter().all(|shard| !shard.orgs.contains("a")), "no shard holds the org");
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// A close that S refuses with a code (checklist 2): S holds the org, so no target opens; the route is closed and the
+/// row ends `failed`. The twin is `v3_the_target_opens_after_the_close_answered`.
+#[tokio::test]
+async fn v_a_refused_close_keeps_the_org_in_the_source() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    s0.fake.state().refuse.insert(CLOSE_PATH.to_string(), (500, "stop_failed".to_string()));
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::CloseRefused("stop_failed".to_string())));
+    assert_eq!(world.started(), 1, "no target");
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+    let held: BTreeSet<String> = world.lifecycle.shard_list().into_iter().flat_map(|shard| shard.orgs).collect();
+    assert_eq!(held, BTreeSet::from(["a".to_string()]), "the source holds the org");
+    assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// A failed snapshot, and read-only that does not go off: the org is closed in S, so that its next open is writable;
+/// the move gives `ReadOnlyStuck` and the row ends `failed`. The twin is `v2_kept_old`.
+#[tokio::test]
+async fn v_read_only_that_does_not_go_off_closes_the_org() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    {
+        let mut state = s0.fake.state();
+        state.refuse_snapshot.insert("a".to_string(), (500, "snapshot_failed".to_string()));
+        state.refuse_read_only_off = Some((500, "read_only_failed".to_string()));
+    }
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::ReadOnlyStuck));
+    assert_eq!(s0.fake.state().read_only, [("a".to_string(), true), ("a".to_string(), false)]);
+    assert_eq!(s0.fake.state().closes.iter().map(|close| close.org.clone()).collect::<Vec<_>>(), ["a"], "the org is closed in S");
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+    assert_eq!(world.started(), 1, "no target");
+    assert_eq!(world.operations("a").await, [op("move", "failed", true)]);
+}
+
+/// An org with an operation with no end is not moved: no read-only and no row. The twin: after the end of that
+/// operation, the move runs.
+#[tokio::test]
+async fn v_an_org_with_an_open_operation_is_busy() {
+    let world = World::start("cap = 3\n", "").await;
+    world.ready("a", "shared", 1).await;
+    world.open("a").await;
+    let s0 = world.shard(0).await;
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    let id = world.store.start_operation(&row.id, "package", world.clock.now_ms()).await.unwrap();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Err(MoveError::Busy));
+    assert_eq!(s0.fake.state().read_only, Vec::<(String, bool)>::new(), "no read-only");
+    assert_eq!(world.operations("a").await, [op("package", "started", false)], "no move row");
+    world.store.end_operation(id, "done", world.clock.now_ms(), None).await.unwrap();
+    assert_eq!(world.lifecycle.move_org("a", Target::Placement).await, Ok(MoveOutcome::Done), "the twin");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // V9 the drain of a shard.
 
@@ -595,6 +715,57 @@ async fn v9_drain() {
         assert_eq!(world.open_in(slug), Some(s1.handle.generation), "{slug}");
     }
     assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// V9 (ruling 26): a drain whose move of one org fails: that org stays, the shard is not stopped and still gets no new
+/// org. The twin is `v9_drain`.
+#[tokio::test]
+async fn v9_a_drain_where_one_move_fails() {
+    let world = World::start("cap = 3\n", "").await;
+    for (n, slug) in ["a", "b", "c"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+    }
+    world.open("a").await;
+    world.open("b").await;
+    let s0 = world.shard(0).await;
+    s0.fake.state().refuse_snapshot.insert("b".to_string(), (500, "snapshot_failed".to_string()));
+    let outcome = guarded(world.lifecycle.drain_shard(&s0.handle.name)).await.unwrap();
+    assert_eq!(outcome, DrainOutcome { moved: vec!["a".into()], stayed: vec!["b".into()], stopped: false });
+    assert!(!s0.handle.has_ended(), "the shard that holds an org runs");
+    assert_eq!(world.open_in("b"), Some(s0.handle.generation), "the org that stayed is open in its shard");
+    let s1 = world.shard(1).await;
+    assert_eq!(world.open("c").await, s1.handle.generation, "the shard that drains gets no new org");
+    let opened: Vec<String> = s0.fake.state().opens.iter().map(|open| open.org.clone()).collect();
+    assert_eq!(opened, ["a", "b"]);
+}
+
+/// M1 (ruling 26): the drain runs on its own task: an admin client that goes away (its op is dropped) while the first
+/// move runs does not stop the drain; each org moves, and the shard stops.
+#[tokio::test]
+async fn v9_a_drain_goes_on_when_its_client_goes_away() {
+    let world = World::start("cap = 3\n", "").await;
+    for (n, slug) in ["a", "b"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+        world.open(slug).await;
+    }
+    let s0 = world.shard(0).await;
+    let gate = Arc::new(Semaphore::new(0));
+    world.template().open_gate = Some(Arc::clone(&gate));
+    let admin = Arc::new(
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap(),
+    );
+    let mut client = {
+        let (admin, name) = (Arc::clone(&admin), s0.handle.name.clone());
+        ferrobase_spawn::spawn(async move { admin.run(AdminOp::ShardDrain { name }).await })
+    };
+    let s1 = until(&mut client, world.shard(1)).await.expect("the first move starts a target");
+    assert!(until(&mut client, s1.fake.opens_came(1)).await.is_some(), "the first move opens in the target");
+    client.abort();
+    gate.add_permits(16);
+    guarded(s0.handle.ended()).await;
+    for slug in ["a", "b"] {
+        assert_eq!(world.open_in(slug), Some(s1.handle.generation), "{slug}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -661,5 +832,46 @@ async fn v11_concurrency() {
     }
     for slug in ["a", "b", "c"] {
         assert_eq!(world.open_in(slug), Some(s1.handle.generation), "{slug}");
+    }
+}
+
+/// M2 (ruling 27): only a move takes a place of the moves: `org plan --now` of a closed org builds and opens it while
+/// two moves run, and does not wait. The twin of the wait is `v11_concurrency`.
+#[tokio::test]
+async fn v11_a_plan_change_of_a_closed_org_takes_no_place() {
+    let world = World::start("cap = 3\n", "").await;
+    for (n, slug) in ["a", "b", "d"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+    }
+    world.open("a").await;
+    world.open("b").await;
+    let s0 = world.shard(0).await;
+    let gate = Arc::new(Semaphore::new(0));
+    world.template().open_gate = Some(Arc::clone(&gate));
+    let mut events = world.lifecycle.events();
+    let mut first = world.spawn_move("a", Target::Placement);
+    let s1 = until(&mut first, world.shard(1)).await.expect("the first move starts a target");
+    assert!(until(&mut first, s1.fake.opens_came(1)).await.is_some(), "the first move opens in the target");
+    let mut second = world.spawn_move("b", Target::Placement);
+    assert!(until(&mut second, s1.fake.opens_came(2)).await.is_some(), "the second move opens in the target");
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    let mut plan =
+        ferrobase_spawn::spawn(async move { admin.run(AdminOp::OrgPlan { slug: "d".into(), plan: "bigger".into(), now: true }).await });
+    let picked = |event: &LifeEvent| matches!(event, LifeEvent::MoveWaits { slug } | LifeEvent::MoveRuns { slug } if slug == "d");
+    let ended = guarded(async {
+        tokio::select! {
+            biased;
+            value = &mut plan => Ok(value.unwrap()),
+            event = life_event(&mut events, picked) => Err(event),
+        }
+    })
+    .await;
+    assert_eq!(ended.as_ref().err(), None, "the plan change of a closed org takes no place of the moves");
+    assert!(matches!(ended, Ok(Ok(_))), "the plan change ended while two moves run: {ended:?}");
+    assert_eq!(world.open_in("d"), Some(s0.handle.generation));
+    gate.add_permits(16);
+    for task in [first, second] {
+        assert_eq!(joined(task).await, Ok(MoveOutcome::Done));
     }
 }

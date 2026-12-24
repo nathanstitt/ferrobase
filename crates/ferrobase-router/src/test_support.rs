@@ -87,8 +87,13 @@ pub struct FakeState {
     /// When set, each `POST /org/read-only` that turns the mode on waits for one permit of this gate after it was
     /// recorded in `read_only`, before its answer.
     pub read_only_gate: Option<Arc<Semaphore>>,
+    /// When set, each `POST /org/read-only` that turns the mode off gets this refusal (status, code) after it was
+    /// recorded in `read_only`.
+    pub refuse_read_only_off: Option<(u16, String)>,
     /// Each `POST /org/snapshot` that came: the org and the directory.
     pub snapshots: Vec<(String, PathBuf)>,
+    /// A refusal of the snapshot of one org, by org name: the status and the code (after it was recorded).
+    pub refuse_snapshot: BTreeMap<String, (u16, String)>,
     /// The name of this fake in the shared journal.
     pub label: String,
     /// A journal that more fakes share: each fake writes `<label> <step> <org>` for each read-only (`read_only_on`,
@@ -751,13 +756,16 @@ async fn read_only(org: Option<String>, body: &[u8], shared: &Shared) -> Result<
     let (Some(org), Ok(set)) = (org, serde_json::from_slice::<ReadOnlyBody>(body)) else {
         return refused(400, "invalid_request", bytes);
     };
-    let gate = {
+    let (gate, refusal) = {
         let mut state = lock(shared);
         state.note(if set.on { "read_only_on" } else { "read_only_off" }, &org);
         state.read_only.push((org, set.on));
-        state.read_only_gate.clone().filter(|_| set.on)
+        (state.read_only_gate.clone().filter(|_| set.on), state.refuse_read_only_off.clone().filter(|_| !set.on))
     };
     shared.came.send_modify(|came| came.read_onlys += 1);
+    if let Some((status, code)) = refusal {
+        return refused(status, &code, bytes);
+    }
     pass(gate).await;
     Ok(json(StatusCode::OK, &ReadOnlyAnswer { read_only: set.on, seq: set.on.then_some(42) }, bytes))
 }
@@ -811,8 +819,12 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
                 return refused(400, "invalid_request", bytes);
             };
             state.note("snapshot", &org);
+            let refusal = state.refuse_snapshot.get(&org).cloned();
             state.snapshots.push((org, snapshot.dir));
             shared.came.send_modify(|came| came.snapshots += 1);
+            if let Some((status, code)) = refusal {
+                return refused(status, &code, bytes);
+            }
             Ok(json(StatusCode::OK, &SnapshotAnswer { seq: 42, files: vec!["data.sqlite".to_string()] }, bytes))
         }
         (Method::POST, CONTROL_PATH) => {

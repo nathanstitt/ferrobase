@@ -1040,14 +1040,24 @@ impl Inner {
     /// of a move, with the build of the new plan before the open; the target may be the same shard. A closed org builds
     /// and opens.
     async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
-        // The place of a move comes before the org lock, as for each move (ruling 27).
-        let _place = self.move_place(slug).await;
         let entry = self.entry(slug);
-        let _org = entry.lock.lock().await;
+        let mut org = entry.lock.lock().await;
         // The close would leave the directory with the slot, and the open could not run (M3).
         if self.halted() {
             return Err(HookError("the root helper is lost or recovers; try the plan change again later".to_string()));
         }
+        let mut place = None;
+        if self.open_now(&entry).is_some() {
+            // Only a move takes a place of the moves, and the place comes before the org lock (ruling 27): the lock is
+            // given back for the wait, and the org is checked again under it.
+            drop(org);
+            place = self.move_place(slug).await;
+            org = entry.lock.lock().await;
+            if self.halted() {
+                return Err(HookError("the root helper is lost or recovers; try the plan change again later".to_string()));
+            }
+        }
+        let (_place, _org) = (place, org);
         if self.open_now(&entry).is_some() {
             return match self.move_locked(&entry, moves::Dest::Any).await {
                 Ok(MoveOutcome::Done) => Ok(()),

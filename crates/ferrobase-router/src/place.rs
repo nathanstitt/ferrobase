@@ -301,10 +301,30 @@ impl Placement {
     /// True when a shard named `name` runs and does not drain: the named target of a move.
     #[must_use]
     pub fn runs(&self, name: &str) -> bool {
+        self.named(name, |_| true)
+    }
+
+    /// True when the running shard `name` (not ending, not draining) can take the org `row` of a plan that shares or not
+    /// (`shared`): the key of the org, a shard of the same kind (for a plan that does not share, the shard of this org),
+    /// and room (9-3 ruling 24 (d)). The open checks it again in [`Placement::shard_for_in`].
+    #[must_use]
+    pub fn fits(&self, name: &str, row: &OrgRow, shared: bool) -> bool {
+        let Ok(key) = self.key_of(row) else { return false };
+        self.named(name, |placed| {
+            placed.handle.key == key
+                && placed.shared == shared
+                && (shared || placed.solo_for.as_deref() == Some(row.slug.as_str()))
+                && !placed.full
+                && placed.orgs.len() < placed.handle.cap
+        })
+    }
+
+    /// True when the running shard `name` (not ending, not draining) passes `check`.
+    fn named(&self, name: &str, check: impl Fn(&Placed) -> bool) -> bool {
         lock(&self.inner.state)
             .live
             .values()
-            .any(|placed| placed.handle.name == name && !placed.ending && !placed.draining && !placed.handle.has_ended())
+            .any(|placed| placed.handle.name == name && !placed.ending && !placed.draining && !placed.handle.has_ended() && check(placed))
     }
 
     /// The shard `generation` when it runs and holds no org: it leaves the table, so no org goes there again, and the

@@ -4,7 +4,8 @@
 //! this order:
 //!
 //! 1. The org must be open in its shard S (ruling 26: a closed org is never moved; its next open places it). A named
-//!    target must be another shard that runs and does not drain.
+//!    target must be another shard that runs, does not drain and can take the org (its key, its kind of shard, room),
+//!    and the org must have no operation with no end.
 //! 2. The `move` row of the operation is written (checklist 23: before read-only goes on).
 //! 3. The route becomes `Moving`: each new request waits for the end of the move, as for an open (ruling 25).
 //! 4. `POST /org/read-only {on: true}` and `POST /org/snapshot` into `orgs/<slug>/tmp/move/` on S. A failure of one
@@ -20,13 +21,16 @@
 //! Part 2 of the moves (plan 9-3, Task 9b) adds the snapshot directory below `control/deploy/`, the restore of the
 //! snapshot before the second open (and an org that stays `Unavailable` when that open fails), and the resolution of a
 //! cut move at the start of the router.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Closed, DRAIN, Entry, Inner, LifeEvent, Lifecycle, OpenOrg, Opener, Route, end_kind};
-use crate::{place::ShardChoice, supervise::ShardRefusal};
+use crate::{
+    place::ShardChoice,
+    supervise::{ShardHandle, ShardRefusal},
+};
 
 /// The longest wait for the end of a source shard that did not answer the close of a move (checklist 2).
 pub const END_WAIT: Duration = Duration::from_secs(30);
@@ -117,6 +121,10 @@ pub enum MoveError {
     /// No shard with the name of the target runs, or it drains.
     #[error("no shard with this name runs, or it drains")]
     UnknownShard,
+    /// The named shard runs, but it cannot take the org: another key (app or binary), a shard of one org of another
+    /// plan kind, or no room.
+    #[error("the named shard cannot take this org: another key, a shard of one other org, or no room")]
+    WrongShard,
     /// The org has an operation with no end.
     #[error("an operation of the org has no end")]
     Busy,
@@ -150,6 +158,7 @@ impl MoveError {
             MoveError::Halted => "halted",
             MoveError::SameShard => "same_shard",
             MoveError::UnknownShard => "unknown_shard",
+            MoveError::WrongShard => "wrong_shard",
             MoveError::Busy => "busy",
             MoveError::Store(_) => "store",
             MoveError::CloseRefused(_) => "close_refused",
@@ -164,7 +173,7 @@ impl MoveError {
     #[must_use]
     pub fn status(&self) -> u16 {
         match self {
-            MoveError::NotOpen | MoveError::Busy => 409,
+            MoveError::NotOpen | MoveError::Busy | MoveError::WrongShard => 409,
             MoveError::SameShard => 400,
             MoveError::UnknownShard => 404,
             MoveError::Store(_) => 500,
@@ -204,13 +213,22 @@ impl Lifecycle {
 
     /// `shard drain <name>` (ruling 26): from now on the shard gets no new org; each org that it holds moves to another
     /// shard of its key, one at a time; a closed org that it still holds is closed there. When it holds no org at the
-    /// end, it is stopped. An org that stays keeps the shard running, and the shard keeps draining.
+    /// end, it is stopped. An org that stays keeps the shard running, and the shard keeps draining. The drain runs on its
+    /// own task: a caller that goes away does not stop it between two orgs.
     ///
     /// # Errors
     ///
     /// [`MoveError::UnknownShard`] when no running shard has the name.
     pub async fn drain_shard(&self, name: &str) -> Result<DrainOutcome, MoveError> {
         let Some((handle, orgs)) = self.inner.placement.drain(name) else { return Err(MoveError::UnknownShard) };
+        let lifecycle = self.clone();
+        let task = ferrobase_spawn::spawn(async move { lifecycle.drain_orgs(handle, orgs).await });
+        task.await.map_err(|error| MoveError::Stopped(error.to_string()))
+    }
+
+    /// The moves of the orgs `orgs` of the draining shard `handle`, then its stop when it holds no org.
+    async fn drain_orgs(&self, handle: ShardHandle, orgs: BTreeSet<String>) -> DrainOutcome {
+        let name = handle.name.as_str();
         tracing::info!(shard = %name, orgs = orgs.len(), "the shard drains: its orgs move to other shards");
         let mut moved = Vec::new();
         for slug in orgs {
@@ -238,7 +256,7 @@ impl Lifecycle {
         } else {
             tracing::warn!(shard = %name, stayed = ?stayed, "the shard did not drain: orgs stay in it");
         }
-        Ok(DrainOutcome { moved, stayed, stopped })
+        DrainOutcome { moved, stayed, stopped }
     }
 }
 
@@ -297,6 +315,13 @@ impl Inner {
             Ok(None) => return Err(MoveError::NotOpen),
             Err(error) => return Err(MoveError::Store(error.code().to_string())),
         };
+        // A named shard must take the org (its key, its kind of shard, room) before the row and before read-only.
+        if let ShardChoice::Named(name) = &choice {
+            let shared = self.settings.plans.get(&row.plan).map(|plan| plan.shared);
+            if !shared.is_some_and(|shared| self.placement.fits(name, &row, shared)) {
+                return Err(MoveError::WrongShard);
+            }
+        }
         match self.store.has_open_operation(&row.id).await {
             Ok(false) => {}
             Ok(true) => return Err(MoveError::Busy),
