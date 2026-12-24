@@ -53,7 +53,7 @@ const CPU_MS: (u64, u64) = (1_000, 3_600_000);
 /// The range of `convert.timeoutMs`: one second to one hour.
 const TIMEOUT_MS: (u64, u64) = (1_000, 3_600_000);
 
-/// What the command line gives for the keys of [`KEYS`]: a flag that is not given is `None`, and the layers decide.
+/// What the command line gives for the keys of `KEYS`: a flag that is not given is `None`, and the layers decide.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct ConvertGiven {
     /// The most conversions that run at the same time, each in its own process (1 to 64, default 2).

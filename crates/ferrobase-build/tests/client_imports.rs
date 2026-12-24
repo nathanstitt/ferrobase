@@ -117,6 +117,7 @@ fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPacka
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,
@@ -320,6 +321,7 @@ fn importing(
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
         peer_sources: sources.iter().map(|(peer, npm)| ((*peer).to_string(), (*npm).to_string())).collect(),
+        client_only: Vec::new(),
     }
 }
 
@@ -346,7 +348,7 @@ fn peers(root: &Path, notes_exports: serde_json::Value, extra_route: &str) -> (V
         importing(root, "lone", "@t/lone", json!(null), &[], &[], &[]),
         importing(root, "notes", "@t/notes", notes_exports, &[], &[], &[]),
     ];
-    (client, PackageImports::new(map, BTreeMap::new()).unwrap())
+    (client, PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap())
 }
 
 /// A route that imports each name of `imports` (`(name, specifier)`) and returns them.
@@ -492,7 +494,7 @@ async fn a_package_cannot_reach_another_package_by_its_name() {
             importing(root, "extra", "@acme/extra", json!(null), &["notes"], &[], &[]),
             importing(root, "notes", "@acme/notes", json!(null), &[], &[], &[]),
         ];
-        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap();
         let errors = refused_with(mode, root, packages, imports, "MARKER_NOTES_INDEX").await;
         assert_first(mode, &errors, "package_export_missing", &["packages/extra/routes/index.tsx", "@acme/notes/routes/index"]);
     }
@@ -621,7 +623,7 @@ async fn a_self_import_reads_a_file_under_a_null_key() {
         );
         let exports = json!({"./client/*": "./client/*", "./client/internal/*": null});
         let map = vec![importing(root, "core", "@t/core", exports, &[], &[], &[])];
-        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap();
         let text = built_with(mode, root, vec![package(root, "core", false, &[])], imports).await;
         assert!(text.contains("MARKER_OWN_INTERNAL"), "{mode:?}");
     }
@@ -699,7 +701,7 @@ async fn a_package_imports_its_own_files_by_its_npm_name() {
             );
             write(&core, "routes/index.tsx", "import emoji from '../lib/emoji'\nexport default function Index() { return emoji }\n");
             let map = vec![importing(root, "core", "@t/core", json!(null), &[], &[], &[])];
-            let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+            let imports = PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap();
             let text = built_with(mode, root, vec![package(root, "core", false, &[])], imports).await;
             assert!(text.contains("MARKER_PARSE"), "{mode:?} linked {linked}");
             assert_asset_url(mode, &text, "logo");
@@ -1097,7 +1099,7 @@ async fn a_package_that_the_map_lacks_is_refused() {
         write(root, "packages/notes/ui/card.tsx", "export default 'MARKER_CARD'\n");
         let (client, _) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("card", "@t/notes/ui/card")]));
         let map = vec![importing(root, "notes", "@t/notes", json!({"./ui/*": "./ui/*"}), &[], &[], &[])];
-        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let imports = PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap();
         let errors = refused_with(mode, root, client, imports, "MARKER_CARD").await;
         assert_first(mode, &errors, "package_not_a_peer", &["packages/extra/routes/index.tsx", "@t/notes/ui/card"]);
     }
@@ -1138,7 +1140,7 @@ fn optional_cal(root: &Path, route: &str, installed: bool, source: bool, shell: 
         map.push(importing(root, "cal", "@t/cal", json!({"./api": "./api"}), &[], &[], &[]));
     }
     let shell = shell.iter().map(|(name, npm)| ((*name).to_string(), (*npm).to_string())).collect();
-    (client, PackageImports::new(map, shell).unwrap())
+    (client, PackageImports::new(map, shell, Vec::new()).unwrap())
 }
 
 /// Spec 14.4.4: an absent optional peer is `undefined`, and nothing of it is in the output.
@@ -1211,7 +1213,8 @@ async fn the_refusals_of_an_optional_client_import() {
         let root = &fixture.root;
         let (client, _) = peers(root, json!(null), &route_of(&[("x", "@t/cal/api?optional")]));
         let map = vec![importing(root, "cal", "@t/cal", json!({"./api": "./api"}), &[], &[], &[])];
-        let errors = refused_with(mode, root, client, PackageImports::new(map, BTreeMap::new()).unwrap(), "MARKER_CAL_API").await;
+        let errors =
+            refused_with(mode, root, client, PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap(), "MARKER_CAL_API").await;
         assert_first(mode, &errors, "package_import_unknown", &["packages/extra/routes/index.tsx", "@t/cal/api?optional"]);
 
         // A relative path, and a link into another package, with `?optional`.
@@ -2416,7 +2419,7 @@ fn outside_peer(root: &Path, outside: &Path, home: PeerHome, a_route: &str, extr
         ..importing(root, "extra", "@t/a", json!({"./*": "./*"}), &[], &[], &[])
     };
     let map = vec![a_map, importing(root, "extra", "@t/extra", json!(null), &["a"], &[], &[])];
-    (client, PackageImports::new(map, BTreeMap::new()).unwrap())
+    (client, PackageImports::new(map, BTreeMap::new(), Vec::new()).unwrap())
 }
 
 const A_PLAIN_ROUTE: &str = "export default function A() { return 'MARKER_A_INDEX' }\n";

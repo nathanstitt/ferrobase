@@ -44,7 +44,9 @@ async fn serve() -> (TestServer, TestClock) {
         package: PackageName::parse("notes").unwrap(),
         collection: "memo".to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: None,
+        readers: ferrobase_data::AuditReaders::Rule,
     };
     assert!(server.database.install_audit(vec![memo], 1).unwrap());
     (server, clock)

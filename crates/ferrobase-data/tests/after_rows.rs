@@ -515,10 +515,8 @@ fn an_impersonation_write_stores_its_mark_on_the_after_row() {
     )]);
     db.set_after_hooks(Arc::new(AfterSet::new(hooks)), 1);
     let alice = ferrobase_data::test_user(crate::auth_fixture::id("alice").as_str(), "member");
-    let acting = User {
-        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
-        ..alice.clone()
-    };
+    let acting =
+        User { session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false), ..alice.clone() };
     let note = |short: &str, owner: &User| {
         let row = crate::auth_fixture::row(&[
             ("id", crate::auth_fixture::text(&crate::auth_fixture::id(short))),
@@ -570,7 +568,11 @@ fn the_payload_has_record_old_user_authority_origin_seq_chain_depth() {
     let expected = json!({
         "record": serde_json::to_value(&record).unwrap(),
         "old": serde_json::to_value(&old).unwrap(),
-        "user": { "id": user.id.as_str(), "role": "member", "session": { "kind": user.session.kind.as_str(), "mfa": false } },
+        "user": {
+            "id": user.id.as_str(),
+            "role": "member",
+            "session": { "kind": user.session.kind.as_str(), "mfa": false, "package": null, "reason": null },
+        },
         "authority": "user",
         "origin": "client",
         "seq": seq,
@@ -605,7 +607,7 @@ fn the_payload_has_no_token_of_the_user() {
             ["record", "user", "authority", "origin", "seq", "chain", "depth", "request_id", "hook"].into_iter().collect();
         assert_eq!(keys(payload), top);
         assert_eq!(keys(&payload["user"]), ["id", "role", "session"].into_iter().collect());
-        assert_eq!(keys(&payload["user"]["session"]), ["kind", "mfa"].into_iter().collect());
+        assert_eq!(keys(&payload["user"]["session"]), ["kind", "mfa", "package", "reason"].into_iter().collect());
         assert!(!payload.to_string().contains(key.as_str()), "the write key of the client is in the payload");
     }
 }

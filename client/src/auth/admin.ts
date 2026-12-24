@@ -5,6 +5,8 @@
 import { FerrobaseError } from '../protocol.ts'
 import type {
     AdminUserPage,
+    DeleteOptions,
+    DeleteResult,
     EventFilter,
     EventPage,
     InviteArgs,
@@ -33,6 +35,20 @@ function fieldOf(body: unknown, name: string): Record<string, unknown> {
     const field = isObject(body) ? body[name] : undefined
     if (!isObject(field)) throw malformed(name)
     return field
+}
+
+function isCounts(value: unknown): value is Record<string, number> {
+    return isObject(value) && Object.values(value).every((count) => typeof count === 'number')
+}
+
+/** The answer of R44 or R57, checked. */
+export function deleteResultOf(body: unknown): DeleteResult {
+    if (!isObject(body) || !isCounts(body.reassigned) || !isObject(body.packages) || typeof body.dryRun !== 'boolean') {
+        throw malformed('delete result')
+    }
+    const packages = body.packages
+    if (!Object.values(packages).every(isCounts)) throw malformed('delete result')
+    return { reassigned: body.reassigned, packages: packages as Record<string, Record<string, number>>, dryRun: body.dryRun }
 }
 
 /**
@@ -67,10 +83,18 @@ export interface AdminHelpers {
     revokeInvite(id: string): Promise<void>
     /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. An enable, a role change or a superuser
      * grant runs the app's seat rule: `seat_refused` (402, with the app's message) or `seat_check_failed` (503) (see
-     * `SEAT_CODES`). */
-    update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
-    /** R44: deletes a user, with a fresh proof. */
-    remove(id: string): Promise<void>
+     * `SEAT_CODES`). `{ demoPackage }` alone sets the demo marker of the user to a package name, or clears it with `null`
+     * (a superuser and a fresh proof; `invalid_target` for a superuser, a manager or a user of the first role). A role change
+     * or a superuser grant of a user with the marker to one of those is `demo_user_role` (409). */
+    update(
+        id: string,
+        patch:
+            | { name?: string; role?: string; disabled?: boolean; superuser?: boolean; demoPackage?: never }
+            | { demoPackage: string | null; name?: never; role?: never; disabled?: never; superuser?: never },
+    ): Promise<UserView>
+    /** R44: deletes a user, with a fresh proof. `transferTo` (a user id) gets the rows that the packages declare;
+     * with none, the rows stay. */
+    remove(id: string, options?: DeleteOptions & { transferTo?: string }): Promise<DeleteResult>
     /** R45: a password reset token of a user, with a fresh proof. */
     passwordResetLink(id: string, options?: SendMail): Promise<IssuedReset>
     /** R46: the MFA reset of a user, with a fresh proof; each session of the user ends. */
@@ -79,7 +103,7 @@ export interface AdminHelpers {
     signOut(id: string): Promise<void>
     /**
      * R48: a page of the events of the auth event log, newest first. A superuser reads each event; a manager reads the
-     * manager view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * manager view: the events about the own user and about each user who is not a superuser, of any role, of the kinds
      * that a manager may read. Each other caller gets `forbidden`.
      */
     events(filter?: EventFilter): Promise<EventPage>
@@ -135,8 +159,10 @@ export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>
         async update(id, patch) {
             return fieldOf(await authed({ method: 'PATCH', path: user(id), body: patch }), 'user') as unknown as UserView
         },
-        async remove(id) {
-            await authed({ method: 'DELETE', path: user(id) })
+        async remove(id, options = {}) {
+            const query = { transferTo: options.transferTo, dryRun: options.dryRun === undefined ? undefined : String(options.dryRun) }
+            const body = options.options === undefined ? undefined : { options: options.options }
+            return deleteResultOf(await authed({ method: 'DELETE', path: withQuery(user(id), query), body }))
         },
         async passwordResetLink(id, options = {}) {
             return fieldOf(await authed({ method: 'POST', path: `${user(id)}/password-reset`, body: options }), 'reset') as unknown as IssuedReset

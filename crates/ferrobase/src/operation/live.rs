@@ -809,9 +809,15 @@ impl Operations {
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let operator = context.live.current().operator.clone();
-        let app = crate::app::App::load_in(&app_dir, &data, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
-            .await
-            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+        let app = crate::app::App::load_in(
+            &app_dir,
+            &data,
+            &crate::core_package::ManagerRoles::of(&dir.auth),
+            self.parts.rust_packages.clone(),
+            &operator,
+        )
+        .await
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
         let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
@@ -1185,6 +1191,8 @@ impl Operations {
                 Ok(())
             }
         };
+        // R19: after the commit, only the JS packages of the new set keep their package sessions.
+        let installed = planned.new_app.js_package_names();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -1310,6 +1318,22 @@ impl Operations {
                 Some(step_error("writer", "migrate", &error.to_string()))
             }
         };
+        // R19: the commit stands, so the JS packages of the new set become the set of the auth service, and an
+        // uninstalled package ends its live sessions. The hold has no `Auth`, so this comes as soon as the hold ends; a
+        // start of the old pool between the swap and here is ended by it, and one after it is refused in its write. A
+        // failure leaves the sessions for the sweep of the next start, and the operation is done with errors.
+        let committed = {
+            let auth = context.auth.clone();
+            match blocking(move || auth.set_installed_packages(&installed)).await {
+                Ok(Ok(_)) => committed,
+                Ok(Err(error)) | Err(error) => {
+                    tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");
+                    let message =
+                        format!("the change is in force, and the sessions of its removed packages did not end: {}", error.message);
+                    committed.or_else(|| Some(step_error("sessions_not_ended", "swap", &message)))
+                }
+            }
+        };
         loaded.site.own_dir(ops_dir.to_path_buf());
         if let Some(cron) = &context.cron {
             cron.pool_replaced();
@@ -1342,11 +1366,13 @@ impl Operations {
         let server_entries = backend::server_entries_of(app);
         let client_packages = app.client_packages();
         let package_imports = app.package_imports();
+        let build_identity = app.build_identity();
         let inputs = crate::ota::NativeBuildInputs {
             data: &self.parts.data,
             server_entries: &server_entries,
             client_packages: &client_packages,
             package_imports: &package_imports,
+            build_identity: &build_identity,
             schema_version: &native.schema_version,
         };
         crate::ota::build_native_for(&app.dir, &native.build, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))

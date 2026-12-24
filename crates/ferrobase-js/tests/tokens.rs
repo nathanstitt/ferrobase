@@ -15,6 +15,9 @@ use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema, TestClock};
+use ferrobase_js::package_sessions::{
+    AppSessions, EnsureRequest, MailCodeRequest, RouteClient, RouteSessionSlot, SessionsFuture, SessionsRefusal, StartRequest,
+};
 use ferrobase_js::{
     ByteSource, Pool, PoolSettings, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, TokenKey, digit_of, make_code,
 };
@@ -96,9 +99,14 @@ fn server(code: &str) -> Server {
 
 /// A server of `code` (after the prelude of this file) over a database on a `TestClock`, with `key` attached.
 fn server_with(code: &str, key: Option<Arc<dyn TokenKey>>) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{code}")), key, settings())
+}
+
+/// A server of `bundle` with the pool settings `settings` over a database on a `TestClock`, with `key` attached.
+fn server_of(bundle: ferrobase_js::Bundle, key: Option<Arc<dyn TokenKey>>, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -173,6 +181,13 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: Some(RouteSessionSlot::new(RouteClient {
+                ip: std::net::IpAddr::from([192, 0, 2, 7]),
+                user_agent: String::new(),
+                browser: false,
+                start_method: matches!(method, "POST" | "PUT" | "PATCH" | "DELETE"),
+                origin_allowed: false,
+            })),
         }
     }
 
@@ -945,4 +960,303 @@ fn a_to_json_of_the_app_cannot_rewrite_a_request() {
     );
     let out = server.run("j", &json!({}));
     assert_eq!(out, json!({ "subject": "user-1", "data": { "list": [1, 2] }, "redeemed": "user-2" }));
+}
+
+/// A sessions service of a test: each check passes (the normal form is the lower case), each code mail is recorded with
+/// its code in place, and the calls are counted.
+#[derive(Default)]
+struct RecordingSessions {
+    checks: std::sync::Mutex<Vec<String>>,
+    /// (to, text) of each code mail.
+    mails: std::sync::Mutex<Vec<(String, String)>>,
+    failed: std::sync::atomic::AtomicUsize,
+    proof_checks: std::sync::atomic::AtomicUsize,
+    /// The starts that reached the service.
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl RecordingSessions {
+    fn mails(&self) -> Vec<(String, String)> {
+        self.mails.lock().unwrap().clone()
+    }
+
+    /// The code of the last mail: the digits in its text.
+    fn last_code(&self) -> String {
+        let (_, text) = self.mails().pop().expect("a code mail");
+        text.chars().filter(char::is_ascii_digit).collect()
+    }
+}
+
+fn unavailable() -> SessionsRefusal {
+    SessionsRefusal { code: "unavailable_here", status: 400, message: "not in this test".to_string() }
+}
+
+impl AppSessions for RecordingSessions {
+    fn code_check(&self, _package: &PackageName, _ip: std::net::IpAddr, email: &str) -> Result<String, SessionsRefusal> {
+        self.checks.lock().unwrap().push(email.to_string());
+        Ok(email.to_lowercase())
+    }
+
+    fn send_code(&self, request: MailCodeRequest) -> SessionsFuture {
+        let mail = (request.email.clone(), request.mail.text.replace("{code}", request.code.as_str()));
+        self.mails.lock().unwrap().push(mail);
+        Box::pin(std::future::ready(Ok(json!({}))))
+    }
+
+    fn ensure(&self, _request: EnsureRequest) -> SessionsFuture {
+        Box::pin(std::future::ready(Err(unavailable())))
+    }
+
+    fn start_check(&self, _reason: &str, _ttl_ms: Option<i64>) -> Result<(), SessionsRefusal> {
+        Ok(())
+    }
+
+    /// Each start passes, with the session `s<n>`.
+    fn start(&self, _request: StartRequest) -> SessionsFuture {
+        let n = self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(json!({ "session": { "id": format!("s{n}") } }))))
+    }
+
+    fn end_started(&self, _session: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+
+    fn failed_proof(&self, _ip: std::net::IpAddr) {
+        self.failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn proof_check(&self, _ip: std::net::IpAddr) -> Result<(), SessionsRefusal> {
+        self.proof_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A server of `code` with a [`RecordingSessions`] attached.
+fn server_with_sessions(code: &str) -> (Server, Arc<RecordingSessions>) {
+    let server = server(code);
+    let sessions = Arc::new(RecordingSessions::default());
+    server.pool.attach_sessions(sessions.clone());
+    (server, sessions)
+}
+
+/// The Rust half checks the options of an email-proof code again (a raw request past the JS half): a text with no
+/// `{code}` or with two, any HTML (also null), a `{code}` in a URL or after `x`, a ttl over 15 minutes, another proof, a proof with no mail and a mail with no
+/// proof are `invalid_request`; nothing is stored and no mail is sent. The twin: a good request stores one row and mails
+/// one code, and its answer has the id only.
+#[test]
+fn codes_mail_checks_the_text_again() {
+    let (server, sessions) = server_with_sessions(
+        r"
+        routes.get('/raw', async () => {
+            const base = { op: 'code.issue', name: 'codes.issue', view: 'ctx', as: null, purpose: 'signin', subject: 'Ann@Example.com', ttl: 600000, digits: 6, proof: 'email' }
+            const cases = [
+                { mail: { subject: 's', text: 'no place' } },
+                { mail: { subject: 's', text: '{code} {code}' } },
+                { mail: { subject: 's', text: '{code}', html: '<img src=\x22https://evil.example/{code}\x22>' } },
+                { mail: { subject: 's', text: '{code}', html: null } },
+                { mail: { subject: 's', text: 'https://evil.example/?c={code}' } },
+                { mail: { subject: 's', text: 'x{code}' } },
+                { mail: { subject: 'a\nb', text: '{code}' } },
+                { ttl: 900001, mail: { subject: 's', text: '{code}' } },
+                { proof: 'phone', mail: { subject: 's', text: '{code}' } },
+                { mail: null },
+                { proof: null, mail: { subject: 's', text: '{code}' } },
+            ]
+            const out = []
+            for (const each of cases) {
+                const answer = JSON.parse(await __test.request(JSON.stringify({ ...base, ...each })))
+                out.push(answer.error === undefined ? 'stored' : answer.error.code)
+            }
+            const good = JSON.parse(await __test.request(JSON.stringify({ ...base, mail: { subject: 's', text: 'Code: {code}' } })))
+            out.push(Object.keys(good).join(','))
+            return Response.json(out)
+        }, { public: true })
+        ",
+    );
+    let out = server.body(server.route(server.request("GET", "/raw")));
+    let mut expected = vec![json!("invalid_request"); 11];
+    expected.push(json!("id"));
+    assert_eq!(out, Json::Array(expected));
+    assert_eq!(server.code_rows().len(), 1, "only the good request stored a code");
+    assert_eq!(server.code_rows()[0].subject, "ann@example.com", "the normal form of the service is stored");
+    let mails = sessions.mails();
+    assert_eq!(mails.len(), 1, "only the good request mailed a code: {mails:?}");
+    assert_eq!(mails[0].0, "ann@example.com");
+    assert!(mails[0].1.starts_with("Code: ") && mails[0].1.len() == 12, "{mails:?}");
+    assert_eq!(sessions.checks.lock().unwrap().len(), 1, "a refused request reached no check of the service");
+}
+
+/// An email-proof code is not part of a record write, and needs a route call and a sessions service: in a transaction
+/// and in a hook it is `unavailable_here` (as each code), in a job (no route call) too, and with no service attached too.
+/// No row is stored and no mail is sent. The twin: the same issue in a route call is stored and mailed.
+#[test]
+fn codes_mail_is_refused_in_a_transaction_and_a_hook() {
+    let code = r"
+        const attempt = async (call) => {
+            try { await call(); return 'worked' } catch (error) { return error.code }
+        }
+        const issue = () => codes.issue({ purpose: 'signin', subject: 'ann@example.com', ttl: 600000, proof: 'email', mail: { subject: 's', text: '{code}' } })
+        hooks.before('notes/notes', 'create', async () => { throw reject('seen', await attempt(issue)) })
+        routes.get('/tx', async (_request, ctx) => {
+            let inside = null
+            await ctx.admin.db.transaction(async () => { inside = await attempt(issue) })
+            return Response.json(inside)
+        }, { public: true })
+        routes.get('/hook', async (_request, ctx) => {
+            try { await ctx.admin.db.create('notes/notes', { title: 't' }); return Response.json('created') } catch (error) { return Response.json(error.message) }
+        }, { public: true })
+        routes.get('/issue', async () => Response.json(await attempt(issue)), { public: true })
+        jobs.define('job', async () => attempt(issue))
+    ";
+    // With no sessions service attached: `unavailable_here`, no row.
+    let bare = server(code);
+    assert_eq!(bare.body(bare.route(bare.request("GET", "/issue"))), "unavailable_here");
+    assert!(bare.code_rows().is_empty());
+    let (server, sessions) = server_with_sessions(code);
+    assert_eq!(server.body(server.route(server.request("GET", "/tx"))), "unavailable_here");
+    let hook = server.body(server.route(server.request("GET", "/hook")));
+    assert!(hook.as_str().unwrap().contains("unavailable_here"), "{hook}");
+    assert_eq!(server.run("job", &json!({})), "unavailable_here", "a job is not a route call");
+    assert!(server.code_rows().is_empty());
+    assert!(sessions.mails().is_empty());
+    assert_eq!(server.body(server.route(server.request("GET", "/issue"))), "worked", "the twin: a route call");
+    assert_eq!((server.code_rows().len(), sessions.mails().len()), (1, 1));
+}
+
+/// The email proof does not cross (R7): a redeem fills the slot of its own route call only. Request 2 of the same client
+/// sees no proof; a `hooks.after` run of a write of the redeeming call sees none; an rpc call that redeems gets no slot.
+/// A redeem of a code with no proof leaves the slot empty. The twin: the redeeming call itself sees the proof.
+#[test]
+fn the_proof_does_not_cross() {
+    let (server, sessions) = server_with_sessions(
+        r"
+        import { rpc } from 'ferrobase:server'
+        const issue = () => codes.issue({ purpose: 'signin', subject: 'ann@example.com', ttl: 600000, proof: 'email', mail: { subject: 's', text: '{code}' } })
+        routes.post('/issue', async () => Response.json(await issue()), { public: true })
+        routes.post('/plain', async () => Response.json(await codes.issue({ purpose: 'signin', subject: 'ann@example.com', ttl: 600000 })), { public: true })
+        const redeem = async (ctx, write) => {
+            await codes.redeem({ id: ctx.params.id, code: ctx.params.code, purpose: 'signin' })
+            const proof = await __test.proof()
+            if (write) await ctx.admin.db.create('notes/notes', { title: 'after' })
+            return Response.json(proof)
+        }
+        routes.get('/redeem/:id/:code', async (_request, ctx) => redeem(ctx, false), { public: true })
+        routes.get('/redeem-write/:id/:code', async (_request, ctx) => redeem(ctx, true), { public: true })
+        routes.get('/proof', async () => Response.json(await __test.proof()), { public: true })
+        hooks.after('notes/notes', 'create', async () => { __test.mark(`after-proof:${JSON.stringify(await __test.proof())}`) })
+        rpc.define('notes.redeem', async (args) => {
+            await codes.redeem({ id: args.id, code: args.code, purpose: 'signin' })
+            return await __test.proof()
+        })
+        ",
+    );
+    let issued = server.body(server.route(server.request("POST", "/issue")));
+    let id = issued["id"].as_str().unwrap().to_string();
+    let seen = server.body(server.route(server.request("GET", &format!("/redeem-write/{id}/{}", sessions.last_code()))));
+    assert_eq!(seen, json!({ "package": "notes", "email": "ann@example.com" }), "the redeeming call sees its proof");
+    assert_eq!(server.body(server.route(server.request("GET", "/proof"))), Json::Null, "request 2 sees no proof");
+    server.pool.wait_for_requests_containing_for_tests("mark:after-proof:", 1);
+    let after: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|seen| seen.starts_with("mark:after-proof:")).collect();
+    assert_eq!(after, vec!["mark:after-proof:null".to_string()], "an after run sees no proof");
+    // An rpc call has no slot.
+    let issued = server.body(server.route(server.request("POST", "/issue")));
+    let id = issued["id"].as_str().unwrap().to_string();
+    let found = server.pool.find_function("notes.redeem").expect("the function");
+    let identity = ferrobase_js::RouteIdentity {
+        user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
+        scopes: None,
+        mark: None,
+        session: None,
+        recheck: None,
+    };
+    let request = ferrobase_js::rpc::RpcRequest {
+        args: json!({ "id": id, "code": sessions.last_code() }),
+        call_id: "call-1".to_string(),
+        request_id: "request-2".to_string(),
+        identity,
+        client: None,
+    };
+    let pool = server.pool.clone();
+    let limits = RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    };
+    let answer = server
+        .runtime
+        .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits)).await.expect("the call answers") })
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert_eq!(answer.value, Json::Null, "an rpc call that redeems keeps no proof");
+    assert!(server.code_rows().iter().filter(|row| row.used_at.is_some()).count() == 2, "the rpc redeem used its code");
+    // A code with no proof leaves the slot empty.
+    let plain = server.body(server.route(server.request("POST", "/plain")));
+    let path = format!("/redeem/{}/{}", plain["id"].as_str().unwrap(), plain["code"].as_str().unwrap());
+    assert_eq!(server.body(server.route(server.request("GET", &path))), Json::Null, "a code with no proof proves nothing");
+}
+
+/// In a route call, each redeem checks class T first (decision D9), and only a wrong code of an email-proof code counts
+/// as a failure there. A redeem outside a route call (a job) checks nothing.
+#[test]
+fn a_redeem_in_a_route_checks_class_t_and_counts_only_a_failed_proof() {
+    let (server, sessions) = server_with_sessions(
+        r"
+        routes.post('/issue', async () => Response.json(await codes.issue({ purpose: 'signin', subject: 'ann@example.com', ttl: 600000, proof: 'email', mail: { subject: 's', text: '{code}' } })), { public: true })
+        routes.post('/plain', async () => Response.json(await codes.issue({ purpose: 'signin', subject: 'ann@example.com', ttl: 600000 })), { public: true })
+        routes.get('/redeem/:id/:code', async (_request, ctx) => {
+            try { return Response.json(await codes.redeem({ id: ctx.params.id, code: ctx.params.code, purpose: 'signin' })) } catch (error) { return Response.json(error.code) }
+        }, { public: true })
+        jobs.define('redeem', async ({ payload }) => {
+            try { return await codes.redeem(payload) } catch (error) { return error.code }
+        })
+        ",
+    );
+    let count = |counter: &std::sync::atomic::AtomicUsize| counter.load(std::sync::atomic::Ordering::SeqCst);
+    // Each code is 111111, so 000000 is a wrong code.
+    server.pool.script_code_bytes_for_tests(&[1; 12]);
+    let proof = server.body(server.route(server.request("POST", "/issue")));
+    let plain = server.body(server.route(server.request("POST", "/plain")));
+    assert_eq!((sessions.last_code().as_str(), plain["code"].as_str()), ("111111", Some("111111")));
+    let wrong = |id: &Json| format!("/redeem/{}/000000", id.as_str().unwrap());
+    assert_eq!(server.body(server.route(server.request("GET", &wrong(&proof["id"])))), "invalid_code");
+    assert_eq!((count(&sessions.proof_checks), count(&sessions.failed)), (1, 1), "a wrong proof code counts");
+    assert_eq!(server.body(server.route(server.request("GET", &wrong(&plain["id"])))), "invalid_code");
+    assert_eq!((count(&sessions.proof_checks), count(&sessions.failed)), (2, 1), "a wrong plain code is checked, not counted");
+    let job = server.run("redeem", &json!({ "id": proof["id"], "code": "000000", "purpose": "signin" }));
+    assert_eq!(job, "invalid_code");
+    assert_eq!(count(&sessions.failed), 1, "a job is not a route call: it counts nothing");
+}
+
+/// R11: an `after` run and a job have no `ctx.auth`; a `ctx.auth` that a route call kept in a module variable is
+/// `unavailable_here` there (one shared thread that keeps an idle runtime, so the next call can find the variable). The
+/// twin: the route call itself starts. Only that start reaches the service.
+#[test]
+fn start_is_refused_in_an_after_run_and_a_job() {
+    let code = r"
+        let kept = null
+        const attempt = async (auth) => {
+            try { await auth.sessions.start('u1', { reason: 'r' }); return 'started' } catch (error) { return error.code }
+        }
+        const seen = async (ctx) => `${typeof ctx.auth}:${kept === null ? 'none' : await attempt(kept)}`
+        routes.get('/keep', async (_request, ctx) => {
+            kept = ctx.auth
+            await ctx.admin.db.create('notes/notes', { title: 'kept' })
+            return Response.json('kept')
+        }, { public: true })
+        routes.post('/start', async (_request, ctx) => Response.json(await attempt(ctx.auth)), { public: true })
+        hooks.after('notes/notes', 'create', async (ctx) => { __test.mark(`after:${await seen(ctx)}`) })
+        jobs.define('job', async (ctx) => seen(ctx))
+    ";
+    let bundle = bundle(&format!("{PRELUDE}{code}"));
+    let server = server_of(bundle, Some(Arc::new(FixedKey)), PoolSettings { idle_runtimes: 1, ..shared_settings(1, 1) });
+    let sessions = Arc::new(RecordingSessions::default());
+    server.pool.attach_sessions(sessions.clone());
+    assert_eq!(server.body(server.route(server.request("GET", "/keep"))), "kept");
+    server.pool.wait_for_requests_containing_for_tests("mark:after:", 1);
+    let after: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|seen| seen.starts_with("mark:after:")).collect();
+    assert_eq!(after, vec!["mark:after:undefined:unavailable_here".to_string()], "an after run");
+    assert_eq!(server.run("job", &json!({})), "undefined:unavailable_here", "a job");
+    assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 0, "no start reached the service");
+    assert_eq!(server.body(server.route(server.request("POST", "/start"))), "started", "the twin: a route call");
+    assert_eq!(sessions.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

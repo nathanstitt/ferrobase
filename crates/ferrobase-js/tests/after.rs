@@ -282,6 +282,35 @@ async fn an_after_hook_runs_after_the_commit_with_record_user_and_seq() {
     assert!(server.after_rows().is_empty(), "a done run deletes its row");
 }
 
+/// Merge item M1: a write by a package session (kind `package`, with its package and reason) stores a run that runs,
+/// and the hook sees the package and the reason of the session. Mutation: the writer stores only `kind` and `mfa`, or
+/// the runner does not know the kind `package` → the run fails closed as `after_hook_invalid` and no author is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_run_of_a_write_by_a_package_session_runs() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ user }) => {
+    const { kind, mfa, package: from, reason } = user.session
+    await db.create('notes/authors', { name: `${kind}:${mfa}:${from}:${reason}`, user: user.id })
+})
+",
+    );
+    let mut user = alice();
+    user.session = ferrobase_data::SessionValues {
+        kind: ferrobase_data::SessionKindValue::Package,
+        mfa: false,
+        package: Some("demo".to_string()),
+        reason: Some("share link".to_string()),
+    };
+    server.write(&user, vec![insert_note("n1", "first", "alice")]).unwrap();
+    server.settle().await;
+    let events = server.events.all();
+    assert!(!format!("{events:?}").contains("after_hook_invalid"), "{events:?}");
+    assert_eq!(server.names(), ["package:false:demo:share link"], "{:?} {events:?}", server.after_rows());
+    assert!(server.after_rows().is_empty(), "a done run deletes its row");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_write_result_does_not_wait_for_the_after_hook() {
     let server = server(
@@ -1144,8 +1173,7 @@ async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() 
                CREATE TABLE _changes (n INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, kind TEXT NOT NULL) STRICT;";
     server.db.with_writer(move |conn| conn.execute_batch(ddl)).unwrap().unwrap();
     server.db.guard_auth(GUARD).unwrap();
-    let acting =
-        User { session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false }, ..alice() };
+    let acting = User { session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false), ..alice() };
     let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
     let ops = vec![insert_note("n1", "first", "alice")];
     let session = server.pool.session(&ops).unwrap_or_else(|_| panic!("no session"));

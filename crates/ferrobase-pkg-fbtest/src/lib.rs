@@ -29,17 +29,18 @@ use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ferrobase_data::WriteError;
+use ferrobase_data::{OffboardCounts, OffboardError, WriteError};
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::SupervisorEvent;
 use ferrobase_packages::itip::ItipReceiver;
 use ferrobase_packages::manifest::ConfigType;
+use ferrobase_packages::offboard::OffboardContext;
 use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::peer_handles::PackageHandles;
 use ferrobase_packages::rust::{
-    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
-    SettingsDecl, WrappedTable,
+    AuditDecl, AuditReaders, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl,
+    PackageDecl, SettingsDecl, WrappedTable,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
 use ferrobase_packages::shared_path::SharedPath;
@@ -126,7 +127,7 @@ pub const DECL: PackageDecl = PackageDecl {
     client: None,
     wrapped_tables: &[SEALED],
     // The audit log tests change the title of an item (`crates/ferrobase/tests/audit.rs`).
-    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None }],
+    audit: &[AuditDecl { collection: "items", fields: &["title"], redact: &[], parent: None, readers: AuditReaders::Rule }],
 };
 
 /// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`
@@ -289,6 +290,7 @@ pub const CLIENT_PROBE_DECL: PackageDecl = PackageDecl {
     client: Some(ClientDecl {
         npm: "@ferrobase/fbclient-client",
         routes: Some("routes"),
+        public_routes: None,
         help: Some("help"),
         nav: Some(NavDecl { label: "Test", icon: "flask", order: 99 }),
         settings: &[SettingsDecl { id: "main", label: "Main", component: "settings/main" }],
@@ -461,6 +463,28 @@ impl RustPackage for Fbtest {
             .map(str::to_owned)
             .into_iter()
             .collect()
+    }
+
+    fn offboard_before(&self, cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(offboard_counts(cx, "before"))
+    }
+
+    fn offboard(&self, cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(offboard_counts(cx, "main"))
+    }
+}
+
+/// The option of a user delete that makes each offboard step of fbtest give one count (plan offboard, Task 4).
+pub const OFFBOARD_COUNTS_OPTION: &str = "fbtestCounts";
+
+/// The counts of an offboard step of fbtest: `{ <key>: 1 }` when the delete has the option [`OFFBOARD_COUNTS_OPTION`]
+/// `true`, so that a test of the binary sees that the server runs the steps of a started package. With no such option
+/// the step does nothing, as the default step: the other tests that delete a user with fbtest installed see no count.
+fn offboard_counts(cx: &OffboardContext<'_, '_>, key: &str) -> OffboardCounts {
+    if cx.options().get(OFFBOARD_COUNTS_OPTION) == Some(&Value::Bool(true)) {
+        OffboardCounts::from([(key.to_string(), 1)])
+    } else {
+        OffboardCounts::new()
     }
 }
 
@@ -644,7 +668,8 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
             name: Some(name.clone()),
             username: None,
             superuser: false,
-            password: Zeroizing::new("seed-password".to_string()),
+            demo: false,
+            password: Some(Zeroizing::new("seed-password".to_string())),
         };
         cx.create_user(args)
             .await

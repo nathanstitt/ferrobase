@@ -76,13 +76,15 @@ pub(crate) fn source_text(source: WriteSource) -> &'static str {
     }
 }
 
-/// The user of the context of an `after` run: the same four values as `lease::user_value` of the JS runtime (the id,
-/// the role, and the kind and `mfa` of the session). Never a credential, a token or a secret of the session.
+/// The user of the context of an `after` run: the same values as `lease::user_value` of the JS runtime (the id, the
+/// role, and the kind, `mfa`, `package` and `reason` of the session). Never a credential, a token or a secret of the
+/// session.
 fn user_value(user: &crate::scalar::User) -> Json {
+    let session = &user.session;
     json!({
         "id": user.id.as_str(),
         "role": user.role,
-        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+        "session": { "kind": session.kind.as_str(), "mfa": session.mfa, "package": session.package, "reason": session.reason },
     })
 }
 
@@ -234,5 +236,25 @@ mod tests {
         assert_eq!(source_text(WriteSource::Client), "client");
         assert_eq!(source_text(WriteSource::Server), "server");
         assert_eq!(source_text(WriteSource::Hook), "hook");
+    }
+
+    /// The stored user has the values of `lease::user_value` of the JS runtime (merge item M1), which the runner checks
+    /// again: exactly `id`, `role` and `session` (`kind`, `mfa`, `package`, `reason`). A user of a package session keeps
+    /// its package and its reason.
+    #[test]
+    fn the_stored_user_has_the_values_of_the_js_runtime() {
+        use crate::scalar::{SessionKindValue, SessionValues, test_user};
+        let user = super::user_value(&test_user("alice", "member"));
+        let session = serde_json::json!({ "kind": "user", "mfa": false, "package": null, "reason": null });
+        assert_eq!(user, serde_json::json!({ "id": "alice", "role": "member", "session": session }));
+        let mut packaged = test_user("bob", "member");
+        packaged.session = SessionValues {
+            kind: SessionKindValue::Package,
+            mfa: false,
+            package: Some("demo".to_string()),
+            reason: Some("share link".to_string()),
+        };
+        let session = serde_json::json!({ "kind": "package", "mfa": false, "package": "demo", "reason": "share link" });
+        assert_eq!(super::user_value(&packaged), serde_json::json!({ "id": "bob", "role": "member", "session": session }));
     }
 }

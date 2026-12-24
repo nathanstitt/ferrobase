@@ -213,11 +213,16 @@ export interface ReadyUser {
     role: string
 }
 
-/** The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. */
+/**
+ * The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. `package` and
+ * `reason` are those of a session of kind `package`; null for each other kind.
+ */
 export interface ReadyAuth {
-    kind: 'user' | 'api_token' | 'impersonation'
+    kind: 'user' | 'api_token' | 'impersonation' | 'package'
     mfa: boolean
     scopes: string[] | null
+    package: string | null
+    reason: string | null
 }
 
 export interface ErrorBody {
@@ -465,8 +470,16 @@ export class FerrobaseError extends Error {
     readonly reason?: string
     /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
     readonly seq?: number
+    /** The `detail` object of an auth route's error answer, when it has one: for example `{ package, reason, message }`
+     * of an `offboard_refused`. */
+    readonly detail?: Record<string, unknown>
 
-    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string; seq?: number }) {
+    constructor(
+        code: string,
+        message: string,
+        limit?: ErrorLimit,
+        detail?: { field?: string; reason?: string; seq?: number; detail?: Record<string, unknown> }
+    ) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
@@ -481,6 +494,9 @@ export class FerrobaseError extends Error {
         }
         if (detail?.seq !== undefined) {
             this.seq = detail.seq
+        }
+        if (detail?.detail !== undefined) {
+            this.detail = detail.detail
         }
     }
 }
@@ -752,7 +768,11 @@ function parseReadyUser(value: unknown): ReadyUser | null {
     return { id: value.id, role: value.role }
 }
 
-const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation'])
+const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'package'])
+
+function isTextOrNull(value: unknown): value is string | null {
+    return value === null || typeof value === 'string'
+}
 
 function isSessionKind(value: unknown): value is ReadyAuth['kind'] {
     return SESSION_KINDS.has(value)
@@ -766,7 +786,10 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
     if (scopes !== null && !isStrings(scopes)) {
         return null
     }
-    return { kind: value.kind, mfa: value.mfa, scopes }
+    if (!isTextOrNull(value.package) || !isTextOrNull(value.reason)) {
+        return null
+    }
+    return { kind: value.kind, mfa: value.mfa, scopes, package: value.package, reason: value.reason }
 }
 
 function parseLimits(value: unknown): WireLimits | null {

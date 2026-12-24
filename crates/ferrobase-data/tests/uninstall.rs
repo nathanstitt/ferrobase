@@ -29,7 +29,7 @@ const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
     CREATE TABLE "_marks" ("seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL,
         "user" TEXT NOT NULL, "at" INTEGER NOT NULL) STRICT;
-    CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;
+    CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT, "package" TEXT) STRICT;
 "#;
 
 const GUARD: AuthGuard = AuthGuard {

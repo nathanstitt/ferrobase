@@ -236,7 +236,7 @@ impl Live {
         Arc::new(move || live.current().pool.clone())
     }
 
-    /// The pool of the current generation as a weak [`PoolSource`]: the Rust packages and the claimed paths reach the pool of
+    /// The pool of the current generation as a weak [`PoolSource`](ferrobase_packages::rust_package::PoolSource): the Rust packages and the claimed paths reach the pool of
     /// the live generation, not the pool of the start (row 55 of the pre-flight), and the source does not keep `serve` alive.
     pub(crate) fn weak_pool_source(self: &Arc<Self>) -> ferrobase_packages::rust_package::PoolSource {
         let live = Arc::downgrade(self);
@@ -297,6 +297,14 @@ impl ServerCode for LiveCode {
     fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
         match self.0.upgrade() {
             Some(live) => live.current().pool.seat_session(),
+            None => Err(Busy),
+        }
+    }
+
+    /// The offboard session of the pool of the current generation. A server that stops is busy: the delete is refused.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.offboard_session(),
             None => Err(Busy),
         }
     }

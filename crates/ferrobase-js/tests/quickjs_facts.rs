@@ -324,7 +324,8 @@ const SEED_CLOCK_MODULE: &str = include_str!("../../../client/src/seed-clock.js"
 const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
 
 /// Sets the global that the product's runtime module takes at its load: `__ferrobaseNative` (the shared natives), where
-/// `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module gives at its load) do nothing.
+/// `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module gives at its load) do nothing,
+/// and `buildJson` is the text of `BuildIdentity::unknown()`.
 /// Gives the natives of one package, which the test stages in `ferrobase:runtime` for the instance of `ferrobase:server`:
 /// `register` pushes the collection of each registration to `table` and returns its index, and `request`, `requestBytes`
 /// and `log` do nothing.
@@ -345,6 +346,8 @@ fn set_server_natives<'js>(ctx: &Ctx<'js>, table: &Rc<RefCell<Vec<String>>>) -> 
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
     natives.set("setEntry", Function::new(ctx.clone(), |_entry: Function<'_>| {}).unwrap()).unwrap();
+    // The module parses the build identity at its load, as `set_natives` gives it.
+    natives.set("buildJson", ferrobase_data::BuildIdentity::unknown().to_json()).unwrap();
     natives
         .set(
             "setViewGetters",

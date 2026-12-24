@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
-use ferrobase_data::{Clock, CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_data::{Clock, CollectionName, Database, OffboardCounts, OffboardError, PackageName, User, WriteError};
 use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ use ferrobase_listen::{Accept, ConnThrottle, Handler, ListenError, ListenLimits,
 use crate::supervisor::{NoSupervisor, Supervisor};
 
 use crate::manifest::ManifestError;
+use crate::offboard::OffboardContext;
 use crate::package_auth::{BearerCaller, PackageAuth};
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_convert::PackageConvert;
@@ -400,7 +401,7 @@ pub struct SeedContext {
     files: Option<PackageFiles>,
     /// Set by the run when the seed ends.
     ended: Arc<AtomicBool>,
-    /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
+    /// One sender for each clone: the run's [`SeedEnd::wait_stopped`] ends when the last clone drops. It never sends.
     _live: mpsc::Sender<()>,
 }
 
@@ -643,6 +644,36 @@ pub trait RustPackage: Send + Sync + 'static {
     fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
         PackageHandles::default()
     }
+
+    /// The `before` offboard step of a user delete (plan offboard, ruling C3): it runs in the transaction of the delete,
+    /// before the core rewrites the declared reassign fields, so it sees the rows as they were. The rules of
+    /// [`RustPackage::offboard`] apply. The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`RustPackage::offboard`].
+    fn offboard_before(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(OffboardCounts::new())
+    }
+
+    /// The main offboard step of a user delete (plan offboard, D3): it runs in the transaction of the delete, after the
+    /// core reassign and before the users row changes, for an active package that started. The steps of all packages run
+    /// in package-name order. It gives counts for the answer of the delete (at most 32 keys `^[a-z][a-zA-Z0-9_]{0,31}$`;
+    /// core checks them). The default does nothing.
+    ///
+    /// The step runs on the writer thread. It must use only `cx` for data: each other handle (`PackageData`, `PackageDb`,
+    /// `Database`, `PackageContext::system`) sends a command to the writer and waits for it, so the call waits for itself
+    /// and the writer stops forever. It must cause no effect outside the transaction (a mail, a request, a file): a dry
+    /// run and a failed delete roll the transaction back.
+    ///
+    /// # Errors
+    ///
+    /// [`OffboardError::Refused`] refuses the delete (`offboard_refused` with the code and the message);
+    /// [`OffboardError::Failed`] fails it (`offboard_failed`; the cause goes to the log only). Each refused read or write
+    /// of `cx` also fails the delete. Nothing of the delete commits.
+    fn offboard(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(OffboardCounts::new())
+    }
 }
 
 /// The line that opens the module augmentation of a registry types text.
@@ -805,7 +836,7 @@ impl PackageContext {
     #[must_use]
     pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
         let may_write = caller.scopes().is_none_or(|scopes| scopes.write);
-        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write)
+        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write, caller.scopes().is_some())
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the

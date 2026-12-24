@@ -90,6 +90,13 @@ name = "listener_frame_cost"
 path = "examples/listener_frame_cost.rs"
 required-features = ["test-support"]
 
+# The release measurement of `ctx.db.read` through the real API (plan user-sql-read, Task 13). It measures; no test
+# asserts it. It uses `Database::read_once_for_tests`, which needs the feature `test-support`.
+[[example]]
+name = "user_read_e2e"
+path = "examples/user_read_e2e.rs"
+required-features = ["test-support"]
+
 # A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
 # `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. The
 # project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact F48). The only other unsafe of the

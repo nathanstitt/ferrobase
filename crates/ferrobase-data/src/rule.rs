@@ -14,7 +14,7 @@ use crate::{
     wire::{self, Json},
 };
 
-/// The most `exists` nodes that one rule can have, as [`RuleTree::exists_count`] counts them: an `exists` with a join step
+/// The most `exists` nodes that one rule can have, as `RuleTree::exists_count` counts them: an `exists` with a join step
 /// (`_through`) counts 2. The limit bounds the tables that one rule reads for each row (ruling 49 of plan mail-2).
 pub const MAX_EXISTS: usize = 8;
 

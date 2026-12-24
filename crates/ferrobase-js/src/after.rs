@@ -57,9 +57,15 @@ fn known_source(text: &str) -> bool {
 
 /// True for a text of the kind of a session (`SessionKindValue::as_str`).
 fn known_session_kind(text: &str) -> bool {
-    [SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server]
-        .into_iter()
-        .any(|kind| kind.as_str() == text)
+    [
+        SessionKindValue::User,
+        SessionKindValue::ApiToken,
+        SessionKindValue::Impersonation,
+        SessionKindValue::Package,
+        SessionKindValue::Server,
+    ]
+    .into_iter()
+    .any(|kind| kind.as_str() == text)
 }
 
 /// The operation of the text `text`; `None` for a text that no operation has.
@@ -68,14 +74,19 @@ fn operation_of(text: &str) -> Option<Operation> {
 }
 
 /// True for the stored `user` of a context: `null`, or an object of exactly `id` (a text), `role` (a text or `null`)
-/// and `session` (`kind`, a known text, and `mfa`, a boolean): the values of `lease::user_value`.
+/// and `session` (exactly `kind`, a known text, `mfa`, a boolean, and `package` and `reason`, each a text or `null`):
+/// the values of `lease::user_value`.
 fn user_ok(user: &Value) -> bool {
     let Some(user) = user.as_object() else { return user.is_null() };
     let keys: std::collections::BTreeSet<&str> = user.keys().map(String::as_str).collect();
+    let text_or_null = |value: Option<&Value>| value.is_some_and(|value| value.is_string() || value.is_null());
     let session_ok = user.get("session").and_then(Value::as_object).is_some_and(|session| {
-        session.len() == 2
+        let keys: std::collections::BTreeSet<&str> = session.keys().map(String::as_str).collect();
+        keys == ["kind", "mfa", "package", "reason"].into_iter().collect()
             && session.get("kind").and_then(Value::as_str).is_some_and(known_session_kind)
             && session.get("mfa").is_some_and(Value::is_boolean)
+            && text_or_null(session.get("package"))
+            && text_or_null(session.get("reason"))
     });
     keys == ["id", "role", "session"].into_iter().collect()
         && user.get("id").is_some_and(Value::is_string)
@@ -243,16 +254,54 @@ mod tests {
             assert!(super::known_source(text), "{text}");
         }
         assert!(!super::known_authority("admin") && !super::known_source("cli"), "an unknown text is refused");
-        for kind in [SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server] {
+        let kinds = [
+            SessionKindValue::User,
+            SessionKindValue::ApiToken,
+            SessionKindValue::Impersonation,
+            SessionKindValue::Package,
+            SessionKindValue::Server,
+        ];
+        for kind in kinds {
             assert!(super::known_session_kind(kind.as_str()), "{}", kind.as_str());
         }
+        assert_eq!(kinds.map(SessionKindValue::as_str), ["user", "api_token", "impersonation", "package", "server"]);
         assert!(!super::known_session_kind("root"));
         let user = crate::lease::user_value(&test_user(test_id("alice"), "member"));
-        assert_eq!(user, serde_json::json!({ "id": test_id("alice"), "role": "member", "session": { "kind": "user", "mfa": false } }));
+        let session = serde_json::json!({ "kind": "user", "mfa": false, "package": null, "reason": null });
+        assert_eq!(user, serde_json::json!({ "id": test_id("alice"), "role": "member", "session": session }));
         assert!(super::user_ok(&user), "the user of the runtime passes the check of the runner");
         assert!(super::user_ok(&serde_json::Value::Null));
-        let token = serde_json::json!({ "id": "u", "role": "member", "session": { "kind": "user", "mfa": false }, "token": "t" });
+        let token = serde_json::json!({ "id": "u", "role": "member", "session": session, "token": "t" });
         assert!(!super::user_ok(&token), "a user with another key is refused");
+    }
+
+    /// Merge item M1: a user of a package session (kind `package`, with its package and reason) passes the check of the
+    /// runner, and a session with a missing key, another key or a value of the wrong type is refused.
+    #[test]
+    fn the_user_of_a_package_session_passes_and_a_wrong_session_fails_closed() {
+        let mut alice = test_user(test_id("alice"), "member");
+        alice.session = ferrobase_data::SessionValues {
+            kind: SessionKindValue::Package,
+            mfa: false,
+            package: Some("demo".to_string()),
+            reason: Some("share link".to_string()),
+        };
+        let user = crate::lease::user_value(&alice);
+        let session = serde_json::json!({ "kind": "package", "mfa": false, "package": "demo", "reason": "share link" });
+        assert_eq!(user, serde_json::json!({ "id": test_id("alice"), "role": "member", "session": session }));
+        assert!(super::user_ok(&user));
+        let with_session = |session: serde_json::Value| serde_json::json!({ "id": "u", "role": null, "session": session });
+        let refused = [
+            serde_json::json!({ "kind": "package", "mfa": false }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": "demo" }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": "demo", "reason": null, "token": "t" }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": 1, "reason": null }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": null, "reason": true }),
+            serde_json::json!({ "kind": "root", "mfa": false, "package": null, "reason": null }),
+        ];
+        for session in refused {
+            assert!(!super::user_ok(&with_session(session.clone())), "{session}");
+        }
     }
 
     /// The name of a row: a collection, a known operation and an ordinal; each other text fails closed.

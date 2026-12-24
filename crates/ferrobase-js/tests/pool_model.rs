@@ -814,3 +814,126 @@ async fn the_lock_order_holds_with_client_writes_and_job_transactions_at_one_tim
     assert!(results.iter().all(|result| result.is_ok() || matches!(result, Err(WriteError::Busy))), "{results:?}");
     assert_eq!(server.note_count(), committed_writes + committed_jobs);
 }
+
+/// The next number of a fixed sequence (splitmix64): the cases of a model test are random, and the same at each run.
+fn next_random(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut mixed = *seed;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+/// A number of the fixed sequence below `bound`.
+fn random_below(seed: &mut u64, bound: usize) -> usize {
+    let below = next_random(seed) % u64::try_from(bound.max(1)).unwrap_or(u64::MAX);
+    usize::try_from(below).unwrap_or(0)
+}
+
+/// One call of the model of the memory of the calls: a route call of a package, with its gate, or a job.
+enum Weighed {
+    Route { gate: String, memory: usize, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse> },
+    Job(Receiver<Option<Result<String, ferrobase_js::CallError>>>),
+}
+
+/// Ruling 16 of user-sql-read: the memory of the calls of a shared thread never passes the memory of the thread. Each
+/// case gives three packages a random route memory (16 to 152 MiB, in steps of 4 MiB, so some are not a whole count of
+/// places, and some are above the thread) on one thread of 8 places of 16 MiB. The odd cases give the thread 8 MiB
+/// more (136 MiB), which is not a whole count of places: the pool cuts a route memory to the 8 whole places. Each
+/// case starts 12 calls of random packages and jobs (16 MiB) that wait at their gates. When the pool settles, the
+/// calls in their JS (their requests `wait:<gate>`) hold at most the memory of the thread. Then the gates open in a
+/// random order; each call ends, and the peak of the memory limits of the runtimes of the thread stays at most the
+/// memory of the thread.
+///
+/// Mutation: a call takes one place whatever its memory (`call::places_of` gives 1) → 8 calls are in their JS at once,
+/// above 128 MiB.
+#[test]
+fn the_memory_of_the_calls_of_a_thread_never_passes_the_memory_of_the_thread() {
+    const PLACES: usize = 8;
+    const PACKAGES: [&str; 3] = ["notes", "crm", "docs"];
+    let mut seed = 0x5eed_u64;
+    for case in 0..8 {
+        let thread_memory = PLACES * CALL_MEMORY + if case % 2 == 1 { CALL_MEMORY / 2 } else { 0 };
+        let asked: Vec<usize> = (0..PACKAGES.len()).map(|_| (4 + random_below(&mut seed, 35)) * 4 * 1024 * 1024).collect();
+        let packages: Vec<(&str, Option<usize>)> = PACKAGES.iter().zip(&asked).map(|(name, memory)| (*name, Some(*memory))).collect();
+        let settings = PoolSettings { idle_runtimes: 0, shared_thread_memory_bytes: thread_memory, ..support::shared_settings(1, PLACES) };
+        let routes = support::RoutePool::start_with(&packages, settings, "");
+        let pool = &routes.pool;
+        // The memory that each call gets: the pool cuts a route memory above the whole places of the thread.
+        let bundle = pool.current_bundle();
+        let memories: Vec<usize> = PACKAGES
+            .iter()
+            .map(|name| *bundle.route_memory.get(&ferrobase_data::PackageName::parse(name).unwrap()).expect("a route memory"))
+            .collect();
+        assert!(memories.iter().all(|memory| *memory <= PLACES * CALL_MEMORY), "case {case}: {asked:?} gave {memories:?}");
+        let mut calls = Vec::new();
+        for index in 0..12 {
+            let pick = random_below(&mut seed, PACKAGES.len() + 1);
+            let call = match PACKAGES.get(pick) {
+                Some(package) => {
+                    let gate = format!("g{index}");
+                    let call = routes.spawn_route(package, &format!("/big/{gate}"));
+                    Weighed::Route { gate, memory: memories[pick], call }
+                }
+                None => Weighed::Job(support::spawn_job(&routes.runtime, pool, "hold", support::HOUR)),
+            };
+            calls.push(call);
+        }
+        let total = calls.len();
+        support::wait_for(pool, move |counts| counts.shared_calls + counts.waiting_calls == total);
+        let placed = pool.counts().shared_calls;
+        assert!(placed > 0, "case {case}: no call has a place");
+        pool.wait_for_requests_containing_for_tests("wait:", placed);
+        let seen = pool.requests_for_tests();
+        let in_js: usize = calls
+            .iter()
+            .map(|call| match call {
+                Weighed::Route { gate, memory, .. } => {
+                    if seen.contains(&format!("wait:{gate}")) {
+                        *memory
+                    } else {
+                        0
+                    }
+                }
+                Weighed::Job(_) => 0,
+            })
+            .sum::<usize>()
+            + seen.iter().filter(|text| *text == "wait:job").count() * CALL_MEMORY;
+        assert!(in_js <= thread_memory, "case {case} ({memories:?}): the calls in their JS hold {in_js} bytes, above {thread_memory}");
+        let mut gates: Vec<String> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Weighed::Route { gate, .. } => Some(gate.clone()),
+                Weighed::Job(_) => None,
+            })
+            .chain(["job".to_string()])
+            .collect();
+        let largest = calls
+            .iter()
+            .map(|call| match call {
+                Weighed::Route { memory, .. } => *memory,
+                Weighed::Job(_) => CALL_MEMORY,
+            })
+            .max()
+            .unwrap_or(0);
+        while !gates.is_empty() {
+            let at = random_below(&mut seed, gates.len());
+            pool.open_for_tests(&gates.swap_remove(at));
+        }
+        for call in calls {
+            match call {
+                Weighed::Route { call, .. } => assert_eq!(routes.status(call), 200, "case {case}"),
+                Weighed::Job(job) => assert_eq!(support::job_result(&job, "a job"), Ok("\"held\"".to_string()), "case {case}"),
+            }
+        }
+        let peaks = pool.memory_peaks_of_shared_for_tests();
+        assert_eq!(peaks.len(), 1, "case {case}");
+        assert!(
+            peaks[0] <= thread_memory,
+            "case {case} ({memories:?}): the runtimes of the thread held {} bytes, above {thread_memory}",
+            peaks[0]
+        );
+        // Each call held its runtime: the peak counts the largest of them at least.
+        assert!(peaks[0] >= largest, "case {case}: the peak {} is below the largest call, {largest} bytes", peaks[0]);
+    }
+}

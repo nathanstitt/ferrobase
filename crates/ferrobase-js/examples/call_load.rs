@@ -229,6 +229,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         clock: None,
         permits: None,
         turn_limit: None,
+        memory_bytes: None,
     };
     if thread.begin(call).is_err() {
         eprintln!("the runtime thread ended");

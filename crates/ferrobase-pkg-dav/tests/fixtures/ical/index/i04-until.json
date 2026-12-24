@@ -1,0 +1,17 @@
+{
+  "uid": "i4-until@example.test",
+  "component": "VEVENT",
+  "summary": "Stand-up",
+  "description": null,
+  "location": null,
+  "start": 1767618000000,
+  "end": 1767619800000,
+  "allDay": false,
+  "tz": "America/New_York",
+  "rrule": "FREQ=DAILY;UNTIL=20260109T130000Z",
+  "recurrenceEnd": 1767965400000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

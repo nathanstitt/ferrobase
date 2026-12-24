@@ -125,7 +125,7 @@ impl Auth {
 
     /// R8 (spec 19.3): the first factor of the caller's user, and for a user with a complete TOTP enrolment the second
     /// factor too, set `proved_at` of the caller's session; a proof with the second factor also sets `mfa_at`, so that
-    /// R27 and R28 take it (review 24, item 2). The second factor is checked by [`check_second_factor`] in the write:
+    /// R27 and R28 take it (review 24, item 2). The second factor is checked by `check_second_factor` in the write:
     /// a used recovery code writes `mfa.recovery_used` and sends the notice mail; a wrong code counts in the user's
     /// counter in the database (review 25, items 1 and 4). Class A counts a failure by the account name and by the
     /// client address, and a failure is the event `sign_in.failed`. An impersonation session and an API token cannot

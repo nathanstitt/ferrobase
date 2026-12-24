@@ -196,13 +196,17 @@ fn assert_no_machine_path(client: &ClientApp, what: &str, text: &str) {
 }
 
 async fn client_packages(app: &Path) -> Vec<ClientPackage> {
-    App::load(app, &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap().client_packages()
+    App::load(app, &ferrobase::core_package::ManagerRoles::NONE, ferrobase::rust_packages::compiled_in().unwrap())
+        .await
+        .unwrap()
+        .client_packages()
 }
 
 /// The watch of a dev engine of `app`, as the binary gives it: the client packages and the map of the imports between
 /// packages (the example's `drive` imports an entry of `notes`).
 async fn watch_of(app: &Path) -> CompileWatch {
-    let loaded = App::load(app, &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap();
+    let rust = ferrobase::rust_packages::compiled_in().unwrap();
+    let loaded = App::load(app, &ferrobase::core_package::ManagerRoles::NONE, rust).await.unwrap();
     CompileWatch::default().with_client_packages(loaded.client_packages()).with_package_imports(loaded.package_imports())
 }
 

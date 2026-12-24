@@ -25,12 +25,14 @@ use axum::routing::any;
 use bytes::Bytes;
 use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::http::address::{client_address, limit_key};
-use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, USER_AGENT_CHARS, forwarded_for};
+use ferrobase_auth::http::session_routes::refresh_cookie;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName, SessionKindValue};
+use ferrobase_js::package_sessions::{AppSessions, RouteClient, RouteSessionSlot};
 use ferrobase_js::{
     ADDRESS_HEADERS, BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, ClientAddress, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits,
     RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
@@ -114,7 +116,7 @@ pub trait RouteCaller: Send + Sync {
     /// The caller of the bearer `token`.
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>>;
 
-    /// The full identity of the bearer `token`, with its binding (the v1 data API, [`api_caller`]): a [`RouteIdentity`]
+    /// The full identity of the bearer `token`, with its binding (the v1 data API, `api_caller`): a [`RouteIdentity`]
     /// has no binding. The default refuses each bearer (`invalid_token`, 401).
     fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
         Box::pin(async { Err(invalid_token()) })
@@ -282,7 +284,16 @@ pub(crate) fn binding_recheck_of(authenticator: Arc<dyn Authenticator>, binding:
 /// The identity of a route caller from the identity of the authenticator.
 pub(crate) fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
     let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    RouteIdentity { user: identity.user, scopes, mark: identity.mark, recheck }
+    let session = session_of(&identity.binding);
+    RouteIdentity { user: identity.user, scopes, mark: identity.mark, session, recheck }
+}
+
+/// The id of the session row of `binding`; `None` for an API token.
+pub(crate) fn session_of(binding: &Binding) -> Option<String> {
+    match binding {
+        Binding::Session(id) => Some(id.clone()),
+        Binding::ApiToken(_) => None,
+    }
 }
 
 /// The caller of a token as it is now. Each refusal of the authenticator (an ended session, a disabled user, an actor who
@@ -415,6 +426,8 @@ pub struct RouteService {
     rust: RoutesSource,
     /// The count of the request ids that a route gives to the pool.
     next_request: AtomicU64,
+    /// True for an `Origin` that may start a browser session (the rule of the auth guard; default: none).
+    origins: Box<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl RouteService {
@@ -437,7 +450,17 @@ impl RouteService {
             buffered: AtomicU64::new(0),
             rust: Arc::new(RustRoutes::default),
             next_request: AtomicU64::new(1),
+            origins: Box::new(|_| false),
         }
+    }
+
+    /// The service with the rule of the allowed origins of the server: a route request whose `Origin` it allows (and whose
+    /// `Sec-Fetch-Site` is absent, `same-origin` or `none`) may start a browser session. The default allows none, so a
+    /// browser start is `origin_refused`.
+    #[must_use]
+    pub fn with_origins(mut self, origins: Box<dyn Fn(&str) -> bool + Send + Sync>) -> RouteService {
+        self.origins = origins;
+        self
     }
 
     /// The service with the Rust packages of `rust` (the default has none): a request to `/api/<package>/` of one of them
@@ -964,6 +987,96 @@ fn finish_unread_body(service: &Arc<RouteService>, body: Option<Body>, response:
     }
 }
 
+/// The client of a route request, as the auth routes read it: `ip`, the client address that [`admit_request`] gave
+/// (through the trusted proxies of the caller of `service`), the user agent cut to [`USER_AGENT_CHARS`] characters with
+/// no control character, whether the request comes from a browser (an `Origin`, a `Sec-Fetch-Site` or a
+/// `Sec-Fetch-Mode`), whether its method may start a session, and whether its origin may start a browser session
+/// ([`origin_allowed`]).
+fn route_client(service: &RouteService, method: &Method, headers: &HeaderMap, ip: IpAddr) -> RouteClient {
+    let user_agent = headers.get(axum::http::header::USER_AGENT).map_or_else(String::new, |value| {
+        String::from_utf8_lossy(value.as_bytes()).chars().filter(|c| !c.is_control()).take(USER_AGENT_CHARS).collect()
+    });
+    // A browser sends the fetch metadata headers also when it sends no `Origin` (a same-origin GET): each marks one.
+    let browser = [ORIGIN, HeaderName::from_static("sec-fetch-site"), HeaderName::from_static("sec-fetch-mode")]
+        .iter()
+        .any(|name| headers.contains_key(name));
+    RouteClient {
+        ip,
+        user_agent,
+        browser,
+        start_method: [Method::POST, Method::PUT, Method::PATCH, Method::DELETE].contains(method),
+        origin_allowed: origin_allowed(headers, service.origins.as_ref()),
+    }
+}
+
+/// The check of the auth guard for a request with a method other than GET: one `Origin` that `origins` allows, and at
+/// most one `Sec-Fetch-Site`, which is `same-origin` or `none`. A second value of either header fails, as in the guard.
+fn origin_allowed(headers: &HeaderMap, origins: &(dyn Fn(&str) -> bool + Send + Sync)) -> bool {
+    let site = HeaderName::from_static("sec-fetch-site");
+    let mut origin_values = headers.get_all(ORIGIN).iter();
+    let mut site_values = headers.get_all(&site).iter();
+    let (Some(origin), None) = (origin_values.next(), origin_values.next()) else { return false };
+    let site_allowed = match (site_values.next(), site_values.next()) {
+        (None, _) => true,
+        (Some(site), None) => matches!(site.as_bytes(), b"same-origin" | b"none"),
+        (Some(_), Some(_)) => false,
+    };
+    site_allowed && origin.to_str().is_ok_and(origins)
+}
+
+/// The session slot of a route request on the HTTP side: when the answer goes out, it closes the slot and gives the
+/// refresh cookie of a session that the answer carries, or ends the session that it does not carry. When the request is
+/// dropped before its answer (the client went away), the drop closes the slot and ends the session.
+struct SessionClose {
+    slot: Arc<RouteSessionSlot>,
+    sessions: Option<Arc<dyn AppSessions>>,
+    closed: bool,
+}
+
+impl SessionClose {
+    /// Closes the slot after the answer `answer`. A head of 200 to 499 carries the session: the `Set-Cookie` of a browser
+    /// start, or none for another client. An error, a head of 500 or more, or a cookie that is no header value ends the
+    /// session (reason `route_failed`) before the answer goes out.
+    async fn close(mut self, answer: &RouteResponse) -> Option<HeaderValue> {
+        self.closed = true;
+        let started = self.slot.close()?;
+        let carried = matches!(answer, RouteResponse::Head { status, .. } if (200..500).contains(status));
+        if carried {
+            match started.cookie.as_deref().map(|token| refresh_cookie(token, started.idle_days)) {
+                None => return None,
+                Some(Some(mut cookie)) => {
+                    cookie.set_sensitive(true);
+                    return Some(cookie);
+                }
+                Some(None) => tracing::error!("the refresh cookie of a route start is not a header value: the session ends"),
+            }
+        }
+        match &self.sessions {
+            Some(sessions) => sessions.end_started(started.id).await,
+            None => tracing::error!("a route started a session with no sessions service to end it"),
+        }
+        None
+    }
+}
+
+impl Drop for SessionClose {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let Some(started) = self.slot.close() else { return };
+        match (&self.sessions, tokio::runtime::Handle::try_current()) {
+            (Some(sessions), Ok(handle)) => {
+                ferrobase_log::spawn_on(&handle, sessions.end_started(started.id));
+            }
+            (None, _) => {
+                tracing::warn!("a dropped route request started a session, and no sessions service ends it: it ends at its limits");
+            }
+            (Some(_), Err(_)) => tracing::warn!("a dropped route request started a session, and no runtime ends it: it ends at its limits"),
+        }
+    }
+}
+
 async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
@@ -1008,6 +1121,8 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         Err(refusal) => return *refusal,
     };
     let path_and_query = parts.uri.path_and_query().map_or(parts.uri.path(), |path| path.as_str());
+    let slot = RouteSessionSlot::new(route_client(service, &parts.method, &parts.headers, client));
+    let session = SessionClose { slot: slot.clone(), sessions: pool.sessions(), closed: false };
     let route = RouteRequest {
         matched,
         method: parts.method.as_str().to_string(),
@@ -1017,10 +1132,18 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         client: Some(client_of(client)),
         body: taken.body,
         request_id: service.request_id("route"),
+        session_slot: Some(slot),
     };
     // The bytes of the body count against the cap until the call has its place.
     let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;
-    answer_of(answer, parts.method == Method::HEAD)
+    let cookie = session.close(&answer).await;
+    let mut response = answer_of(answer, parts.method == Method::HEAD);
+    // Only Rust writes the refresh cookie: `header_of` drops a route's own cookie of that name, and this one is the
+    // cookie of the start of this call.
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// The HTTP answer of a route answer.
@@ -1178,7 +1301,7 @@ mod tests {
                 None => (SessionKind::User, Binding::Session(format!("s-{token}"))),
                 Some(_) => (SessionKind::ApiToken, Binding::ApiToken(format!("t-{token}"))),
             };
-            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
             Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None })
         }
 

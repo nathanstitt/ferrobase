@@ -148,9 +148,14 @@ fn server(body: &str) -> Server {
 /// The server with the pool `settings` and the database `options`; the commits of the database store the `after` runs
 /// of the pool, which `settle` runs. The pool and the writer get one held timer.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{body}")), settings, options)
+}
+
+/// The server of the bundle `bundle`, as `server_with`.
+fn server_of(bundle: ferrobase_js::Bundle, settings: PoolSettings, options: Options) -> Server {
     events::start();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -279,6 +284,53 @@ fn json(text: &str) -> serde_json::Value {
 
 fn text(value: &str) -> Value {
     Value::Text(value.to_string())
+}
+
+/// The body of the answer of the public route `GET path` of `notes` on `server`; an error answer fails the test.
+fn route_body(server: &Server, path: &str) -> String {
+    let matched = match server.pool.find_route("notes", "GET", path) {
+        ferrobase_js::RouteLookup::Found(found) => found,
+        other => panic!("GET {path} finds no route: {other:?}"),
+    };
+    let request = ferrobase_js::RouteRequest {
+        matched,
+        method: "GET".to_string(),
+        url: format!("https://app.test{path}"),
+        headers: Vec::new(),
+        caller: None,
+        client: None,
+        body: None,
+        request_id: "request-1".to_string(),
+        session_slot: None,
+    };
+    let limits =
+        ferrobase_js::RouteLimits { call: support::HOUR, call_wall: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
+    let pool = server.pool.clone();
+    let answer = tokio_runtime().block_on(async move {
+        tokio::time::timeout(support::HANG_GUARD, pool.route(request, limits)).await.expect("an answer in HANG_GUARD")
+    });
+    match answer {
+        ferrobase_js::RouteResponse::Head { status: 200, body: ferrobase_js::RouteResponseBody::Bytes(bytes), .. } => {
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        ferrobase_js::RouteResponse::Head { status, .. } => panic!("GET {path}: status {status} or a body that is not bytes"),
+        ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("GET {path}: {status} {code}: {message}"),
+    }
+}
+
+/// Ruling 17 of user-sql-read: the primitives know the memory limit of their call. A route of a package with
+/// `routeMemoryMb: 32` has 32 MiB; a job of the same package has the memory of a call on a shared thread (16 MiB).
+#[test]
+fn outside_has_the_memory_of_the_call() {
+    let memory = "const memory = async () => JSON.parse(await __test.request(JSON.stringify({ op: 'test.memory' }))).memoryBytes
+import { routes } from 'ferrobase:server'
+routes.get('/memory', async () => new Response(String(await memory())), { public: true })
+jobs.define('memory', memory)";
+    let mut bundle = bundle(&format!("{PRELUDE}{memory}"));
+    bundle.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let server = server_of(bundle, settings(), options());
+    assert_eq!(route_body(&server, "/memory"), (32 * 1024 * 1024).to_string(), "a route of a package with routeMemoryMb: 32");
+    assert_eq!(server.run("memory", "null"), Ok(support::CALL_MEMORY.to_string()), "a job");
 }
 
 #[test]

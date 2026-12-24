@@ -11,10 +11,13 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderValue};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, Value, WriteError, test_id};
+use ferrobase_data::{
+    AuditQuery, AuditReaders, AuditRegistration, NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, User, Value, WriteError,
+    test_id,
+};
 use ferrobase_js::{PackageSecretError, PackageSecrets, ScopeNeed};
 use ferrobase_packages::package_auth::{BearerCaller, BearerRefusal, PackageAuth};
-use ferrobase_packages::package_data::{DataError, DataOp, DataParts};
+use ferrobase_packages::package_data::{AuditEventInput, DataError, DataOp, DataParts, PackageData};
 use ferrobase_packages::rust_package::PackageContext;
 use zeroize::Zeroizing;
 
@@ -181,4 +184,111 @@ async fn an_expired_token_is_401_token_expired() {
     auth.clock().advance(Duration::from_secs(24 * 60 * 60));
     let refusal = caller(&cx, &token, ScopeNeed::Read).await.expect_err("an expired token");
     assert_eq!((refusal.status(), refusal.code()), (401, "token_expired"));
+}
+
+/// The records of the rows of a page of `data.audit_log`, or the code of its refusal.
+async fn audit_records(data: PackageData) -> Result<Vec<String>, String> {
+    let page = ferrobase_spawn::spawn_blocking(move || data.audit_log(&AuditQuery::default())).await.expect("the read ends");
+    page.map(|page| page.rows.iter().filter_map(|row| row.record.clone()).collect()).map_err(|error| error.code().to_string())
+}
+
+/// F5: `PackageData::audit_log` on a real auth service (`demo/notes` registered with `readers: 'managers'`): the handle of
+/// full authority reads each row; a user handle reads as the users row of its user (a manager reads, a member is
+/// `forbidden`, the role that the code gives `as_user` does not count); a route caller with a session reads as its user,
+/// and a route caller with an API token is `forbidden`, also when its user is a manager.
+#[tokio::test]
+async fn the_audit_log_of_a_handle() {
+    let notes = AuditRegistration {
+        package: PackageName::parse("demo").expect("a name"),
+        collection: "notes".to_string(),
+        fields: vec!["title".to_string()],
+        redact: Vec::new(),
+        parent: None,
+        readers: AuditReaders::Managers,
+    };
+    let patch =
+        SettingsPatch::default().set("auth.roles", "owner,admin,member").set("auth.managerRoles", "admin").audit_registered(vec![notes]);
+    let auth = TestAuth::start(patch).await;
+    let cx = context(&auth);
+    let (admin, member) = (auth.make_user("admin").await, auth.make_user("member").await);
+    let session = caller(&cx, &auth.sign_in(&admin).await.access_token, ScopeNeed::Read).await.expect("a caller of a sign-in");
+    write_note(&cx, &session, "n1").await;
+    let written = vec![test_id("n1")];
+
+    assert_eq!(audit_records(cx.system().expect("the system handle")).await, Ok(written.clone()));
+    let as_user = |id: &str, role: &str| cx.as_user(User::server(id.into(), role.to_string())).expect("a user handle");
+    assert_eq!(audit_records(as_user(&admin.id, "member")).await, Ok(written.clone()), "a manager");
+    assert_eq!(audit_records(as_user(&member.id, "admin")).await, Err("forbidden".to_string()), "a member");
+    assert_eq!(audit_records(cx.as_caller(&session).expect("a handle")).await, Ok(written), "a caller of a sign-in");
+    let token = auth.api_token(&admin, &["read"]).await;
+    let token = caller(&cx, &token, ScopeNeed::Read).await.expect("a token caller");
+    assert_eq!(audit_records(cx.as_caller(&token).expect("a handle")).await, Err("forbidden".to_string()), "an API token");
+}
+
+/// One event row of the audit log: (kind, actor_kind, actor, collection, package).
+type EventRow = (String, String, Option<String>, Option<String>, Option<String>);
+
+/// The event `kind` of `demo` through `data`, with no collection and the detail `{}`; `Ok` or the code of the refusal.
+async fn audit_event(data: PackageData, kind: &str, collection: Option<&str>) -> Result<(), String> {
+    let input =
+        AuditEventInput { kind: kind.to_string(), collection: collection.map(str::to_string), record: None, detail: serde_json::json!({}) };
+    let written = ferrobase_spawn::spawn_blocking(move || data.audit_event(input)).await.expect("the write ends");
+    written.map_err(|error| error.code().to_string())
+}
+
+/// F6: `PackageData::audit_event` on a real auth service. The package of the row is the package of the handle. A system
+/// handle records `system`, a user handle its user, `with_actor` the named user; an actor that is no enabled user is
+/// `unknown_actor`; a collection of another package and a bad kind are `audit_event`; a token that cannot write is
+/// `insufficient_scope`. A manager (the real `is_manager`: `admin` is in `auth.managerRoles` and `auth.roles`) reads the
+/// events with no collection; a member does not.
+#[tokio::test]
+async fn the_audit_events_of_a_handle() {
+    let patch = SettingsPatch::default().set("auth.roles", "owner,admin,member").set("auth.managerRoles", "admin");
+    let auth = TestAuth::start(patch).await;
+    let cx = context(&auth);
+    let (admin, member) = (auth.make_user("admin").await, auth.make_user("member").await);
+    let system = || cx.system().expect("the system handle");
+    let as_user = |id: &str, role: &str| cx.as_user(User::server(id.into(), role.to_string())).expect("a user handle");
+
+    assert_eq!(audit_event(system(), "by.system", None).await, Ok(()));
+    assert_eq!(audit_event(as_user(&member.id, "member"), "by.user", None).await, Ok(()));
+    assert_eq!(audit_event(system().with_actor(&admin.id), "by.name", Some("notes")).await, Ok(()));
+    assert_eq!(audit_event(system().with_actor(&test_id("nobody")), "by.nobody", None).await, Err("unknown_actor".to_string()));
+    assert_eq!(audit_event(system(), "by.other", Some("other/things")).await, Err("audit_event".to_string()));
+    assert_eq!(audit_event(system(), "Bad", None).await, Err("audit_event".to_string()));
+    let read = auth.api_token(&member, &["read"]).await;
+    let reader = caller(&cx, &read, ScopeNeed::Read).await.expect("a read-only token");
+    assert_eq!(audit_event(cx.as_caller(&reader).expect("a handle"), "by.token", None).await, Err("insufficient_scope".to_string()));
+
+    let data = system();
+    let page = ferrobase_spawn::spawn_blocking(move || data.audit_log(&AuditQuery::default())).await.expect("the read ends").unwrap();
+    let mut rows: Vec<EventRow> = page
+        .rows
+        .iter()
+        .map(|row| {
+            (row.kind.clone().unwrap_or_default(), row.actor_kind.clone(), row.actor.clone(), row.collection.clone(), row.package.clone())
+        })
+        .collect();
+    rows.sort();
+    let demo = Some("demo".to_string());
+    assert_eq!(
+        rows,
+        [
+            ("by.name".to_string(), "user".to_string(), Some(admin.id.clone()), Some("demo/notes".to_string()), demo.clone()),
+            ("by.system".to_string(), "system".to_string(), None, None, demo.clone()),
+            ("by.user".to_string(), "user".to_string(), Some(member.id.clone()), None, demo),
+        ]
+    );
+
+    let kinds = |data: PackageData| async move {
+        let page = ferrobase_spawn::spawn_blocking(move || data.audit_log(&AuditQuery::default())).await.expect("the read ends");
+        page.map(|page| {
+            let mut kinds: Vec<String> = page.rows.iter().filter_map(|row| row.kind.clone()).collect();
+            kinds.sort();
+            kinds
+        })
+        .map_err(|error| error.code().to_string())
+    };
+    assert_eq!(kinds(as_user(&admin.id, "member")).await, Ok(vec!["by.system".to_string(), "by.user".to_string()]), "a manager");
+    assert_eq!(kinds(as_user(&member.id, "admin")).await, Err("forbidden".to_string()), "a member");
 }

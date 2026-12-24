@@ -178,7 +178,7 @@ export async function fakeAuth(user: string, url = 'https://queue.test'): Promis
         accessToken: fakeToken(user),
         expiresAt: Number.MAX_SAFE_INTEGER,
         user: { id: user, name: user, email: null, username: null, role: 'member', superuser: false, emailVerified: false },
-        session: { id: `session-${user}`, kind: 'user', mfa: false, provedAt: 0 },
+        session: { id: `session-${user}`, kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
     }
     const respond = async () => new Response(JSON.stringify(answer), { status: 200, headers: { 'content-type': 'application/json' } })
     const auth = createAuth({ url, fetch: respond as unknown as typeof fetch, storage: memoryStorage(), plainStorage: memoryStorage() })

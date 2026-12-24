@@ -20,7 +20,7 @@
 //! Names, not hashes: on an encrypted target the pool name is a MAC of the hash that nobody can turn back, so each kept
 //! hash is mapped to its pool name and the pool is compared by names. Memory is bounded: a set is held as its id, its
 //! owner and the entry of its `blobs.txt`; a list is read line by line, the names go to sorted runs of at most
-//! [`RUN_NAMES`] names, the runs are merged with at most [`MERGE_FAN_IN`] files open (a heap of byte arrays, no text for a
+//! `RUN_NAMES` names, the runs are merged with at most `MERGE_FAN_IN` files open (a heap of byte arrays, no text for a
 //! line), and the walk holds one page of the pool (at most 1 000 names) and one line of the merged file. Disk is bounded by
 //! twice the kept lists (65 bytes a blob). Each request has the deadline of its target.
 

@@ -1,0 +1,198 @@
+import { c as _c } from "react/compiler-runtime";
+import { helpLinkTarget, isApplePlatform, resolveHelpImage, substituteHelpTokens, translateShortcutGlyphs } from '@ferrobase/client/packages';
+import type { HelpModule, PackageHelpTopic } from 'ferrobase:packages';
+import { Link } from 'one';
+import { use } from 'react';
+import { Image, type ImageSourcePropType, Platform, StyleSheet, Text, View } from 'react-native';
+import { serverUrl } from './auth';
+import { useDb } from './db';
+
+// The server's host for `{{server-host}}`: the page's own host on the web, the server's host on native.
+const serverHost = new URL(serverUrl).host;
+const apple = isApplePlatform(Platform.OS, globalThis.navigator?.userAgent ?? null);
+
+// The module of each topic, loaded one time: `use` needs the same promise at each render of a topic.
+const loaded = new WeakMap<PackageHelpTopic, Promise<HelpModule>>();
+function loadTopic(topic: PackageHelpTopic): Promise<HelpModule> {
+  let module = loaded.get(topic);
+  if (module === undefined) {
+    module = topic.load();
+    loaded.set(topic, module);
+  }
+  return module;
+}
+const IMAGE = /!\[[^\]]*\]\(([^)\s]+)[^)]*\)/g;
+const LINK = /(?<!!)\[([^\]]*)\]\(([^)\s]+)\)/g;
+interface HelpLinkItem {
+  readonly id: string;
+  readonly label: string;
+  readonly href: string;
+}
+
+/** The `help://` links of a body, each with the page of its topic. */
+function helpLinks(body: string): HelpLinkItem[] {
+  const links: HelpLinkItem[] = [];
+  for (const [, label = '', href = ''] of body.matchAll(LINK)) {
+    const id = helpLinkTarget(href);
+    if (id === null) continue;
+    const [name, topic] = id.split(':');
+    links.push({
+      id,
+      label,
+      href: `/help/${name}/${topic}`
+    });
+  }
+  return links;
+}
+
+// A web build gives an image as a URL, a native build as an asset id.
+function imageSource(asset: string | number): ImageSourcePropType {
+  return typeof asset === 'number' ? asset : {
+    uri: asset
+  };
+}
+function HelpImage(t0) {
+  const $ = _c(3);
+  const {
+    source,
+    index
+  } = t0;
+  const t1 = `help-image-${index}`;
+  let t2;
+  if ($[0] !== source || $[1] !== t1) {
+    t2 = <Image testID={t1} source={source} style={styles.image} />;
+    $[0] = source;
+    $[1] = t1;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  return t2;
+}
+function HelpLink(t0) {
+  const $ = _c(6);
+  const {
+    link
+  } = t0;
+  const t1 = `help-link-${link.id}`;
+  let t2;
+  if ($[0] !== link.label) {
+    t2 = <Text style={styles.link}>{link.label}</Text>;
+    $[0] = link.label;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  let t3;
+  if ($[2] !== link.href || $[3] !== t1 || $[4] !== t2) {
+    t3 = <Link href={link.href} testID={t1}>{t2}</Link>;
+    $[2] = link.href;
+    $[3] = t1;
+    $[4] = t2;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  return t3;
+}
+
+/** The body of `topic`: the text with its tokens and glyphs, its images, and its links to other topics. */
+export function HelpView(t0) {
+  const $ = _c(19);
+  const {
+    topic
+  } = t0;
+  let t1;
+  if ($[0] !== topic) {
+    t1 = loadTopic(topic);
+    $[0] = topic;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const module = use(t1);
+  const t2 = useDb();
+  let t3;
+  if ($[2] !== t2) {
+    t3 = t2.loadHelpValues();
+    $[2] = t2;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  const values = use(t3);
+  let body;
+  let images;
+  let t4;
+  if ($[4] !== module.default || $[5] !== module.images || $[6] !== values.tokens) {
+    body = translateShortcutGlyphs(substituteHelpTokens(module.default, {
+      serverHost,
+      tokens: values.tokens
+    }), apple);
+    images = [...body.matchAll(IMAGE)].map((t5, index) => {
+      const [, t6] = t5;
+      const ref = t6 === undefined ? "" : t6;
+      return <HelpImage key={`${index}:${ref}`} index={index} source={imageSource(resolveHelpImage(module.images, ref, "light"))} />;
+    });
+    t4 = helpLinks(body).map(_temp);
+    $[4] = module.default;
+    $[5] = module.images;
+    $[6] = values.tokens;
+    $[7] = body;
+    $[8] = images;
+    $[9] = t4;
+  } else {
+    body = $[7];
+    images = $[8];
+    t4 = $[9];
+  }
+  const links = t4;
+  let t5;
+  if ($[10] !== topic.title) {
+    t5 = <Text style={styles.title} testID="help-title">{topic.title}</Text>;
+    $[10] = topic.title;
+    $[11] = t5;
+  } else {
+    t5 = $[11];
+  }
+  let t6;
+  if ($[12] !== body) {
+    t6 = <Text testID="help-body">{body}</Text>;
+    $[12] = body;
+    $[13] = t6;
+  } else {
+    t6 = $[13];
+  }
+  let t7;
+  if ($[14] !== images || $[15] !== links || $[16] !== t5 || $[17] !== t6) {
+    t7 = <View style={styles.view}>{t5}{t6}{images}{links}</View>;
+    $[14] = images;
+    $[15] = links;
+    $[16] = t5;
+    $[17] = t6;
+    $[18] = t7;
+  } else {
+    t7 = $[18];
+  }
+  return t7;
+}
+function _temp(link, index_0) {
+  return <HelpLink key={`${index_0}:${link.id}`} link={link} />;
+}
+const styles = StyleSheet.create({
+  view: {
+    padding: 16,
+    gap: 12
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: '600'
+  },
+  image: {
+    width: 64,
+    height: 64
+  },
+  link: {
+    textDecorationLine: 'underline'
+  }
+});

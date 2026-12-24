@@ -1,0 +1,12 @@
+{
+    "name": "after-user-fixture",
+    "private": true,
+    "type": "module",
+    "ferrobase": {
+        "auth": {
+            "roles": ["owner", "admin", "member", "guest"],
+            "managerRoles": ["owner", "admin"],
+            "firstRole": "owner"
+        }
+    }
+}

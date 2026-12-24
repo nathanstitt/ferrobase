@@ -1,89 +1,160 @@
 import { c as _c } from "react/compiler-runtime";
-import { findSettingsScreen } from '@ferrobase/client/packages';
-import packages from 'ferrobase:packages';
 import { useParams } from 'one';
-import { type ComponentType, type LazyExoticComponent, lazy, Suspense } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
-type SettingsScreen = NonNullable<ReturnType<typeof findSettingsScreen>>;
+import { useState } from 'react';
+import { type LayoutChangeEvent, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
-// The lazy component of each settings screen, made one time: a new `lazy` at a render would load and suspend again.
-const screens = new WeakMap<SettingsScreen, LazyExoticComponent<ComponentType>>();
-function lazyScreen(screen: SettingsScreen): LazyExoticComponent<ComponentType> {
-  let component = screens.get(screen);
-  if (component === undefined) {
-    component = lazy(screen.load);
-    screens.set(screen, component);
+// A form that a page of another site shows in a frame (`/forms-embed.js`). The server lets only the origins that the
+// frame function of the package `notes` gives frame this page. The page runs signed out (no cookie crosses sites), and
+// it has no link into the rest of the app and no sign-in: the frame policy holds only for the document that the server
+// sent, not for a page that the frame opens after it.
+
+/**
+ * The origin of the page that framed this one: a message goes to that origin only, never to `'*'`. The browser's
+ * `location.ancestorOrigins` comes first (Chromium and WebKit), then the referrer. Null when the page is not in a frame,
+ * or when neither is there: then the page sends no message. Firefox has no `ancestorOrigins`, so a host that sends no
+ * referrer gets no messages in Firefox.
+ */
+function parentOrigin(): string | null {
+  const parent = globalThis.parent;
+  if (parent === undefined || parent === globalThis.window) return null;
+  const ancestor = globalThis.location?.ancestorOrigins?.[0];
+  if (ancestor !== undefined && ancestor !== 'null') return ancestor;
+  const referrer = globalThis.document?.referrer ?? '';
+  if (referrer === '') return null;
+  try {
+    return new URL(referrer).origin;
+  } catch {
+    return null;
   }
-  return component;
 }
-function MissingScreen() {
-  const $ = _c(1);
+function tellParent(message: Record<string, unknown>) {
+  const origin = parentOrigin();
+  if (origin !== null) globalThis.parent.postMessage(message, origin);
+}
+function useEmbedForm(token) {
+  const $ = _c(6);
+  const [name, setName] = useState("");
+  const [sent, setSent] = useState(false);
+  const onLayout = _temp;
+  let t0;
+  if ($[0] !== token) {
+    t0 = () => {
+      setSent(true);
+      tellParent({
+        type: "ferrobase-form-submitted",
+        token
+      });
+    };
+    $[0] = token;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const submit = t0;
+  let t1;
+  if ($[2] !== name || $[3] !== sent || $[4] !== submit) {
+    t1 = {
+      name,
+      setName,
+      sent,
+      submit,
+      onLayout
+    };
+    $[2] = name;
+    $[3] = sent;
+    $[4] = submit;
+    $[5] = t1;
+  } else {
+    t1 = $[5];
+  }
+  return t1;
+}
+function _temp(event) {
+  tellParent({
+    type: "ferrobase-form-height",
+    height: Math.ceil(event.nativeEvent.layout.height)
+  });
+}
+export default function EmbedFormPage() {
+  const $ = _c(14);
+  const params = useParams();
+  const {
+    name,
+    setName,
+    sent,
+    submit,
+    onLayout
+  } = useEmbedForm(params.token ?? "");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={styles.screen} testID="settings-missing"><Text>No settings screen has this name.</Text></View>;
+    t0 = <Text style={styles.title}>Tell us your name</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  return t0;
-}
-
-// A settings screen of a package, loaded only when it opens (its code is a lazy import of `ferrobase:packages`).
-// The param is `id`, not `screen`: React Navigation reserves the params `screen` and `params` for nested navigators,
-// and a link to `[screen]` lost its value (`/settings/notes/undefined`).
-export default function SettingsScreenPage() {
-  const $ = _c(8);
-  const params = useParams();
-  let t0;
   let t1;
-  if ($[0] !== params.id || $[1] !== params.package) {
-    t1 = Symbol.for("react.early_return_sentinel");
-    bb0: {
-      const screen = findSettingsScreen(packages, params.package ?? "", params.id ?? "");
-      if (screen === undefined) {
-        let t2;
-        if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-          t2 = <MissingScreen />;
-          $[4] = t2;
-        } else {
-          t2 = $[4];
-        }
-        t1 = t2;
-        break bb0;
-      }
-      t0 = lazyScreen(screen);
-    }
-    $[0] = params.id;
-    $[1] = params.package;
-    $[2] = t0;
+  if ($[1] !== name || $[2] !== setName) {
+    t1 = <TextInput testID="embed-name" style={styles.input} value={name} onChangeText={setName} placeholder="Name" />;
+    $[1] = name;
+    $[2] = setName;
     $[3] = t1;
   } else {
-    t0 = $[2];
     t1 = $[3];
   }
-  if (t1 !== Symbol.for("react.early_return_sentinel")) {
-    return t1;
-  }
-  const Screen = t0;
   let t2;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text style={styles.screen}>Loading</Text>;
-    $[5] = t2;
+  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Send</Text>;
+    $[4] = t2;
   } else {
-    t2 = $[5];
+    t2 = $[4];
   }
   let t3;
-  if ($[6] !== Screen) {
-    t3 = <Suspense fallback={t2}><Screen /></Suspense>;
-    $[6] = Screen;
-    $[7] = t3;
+  if ($[5] !== submit) {
+    t3 = <Pressable testID="embed-submit" role="button" style={styles.button} onPress={submit}>{t2}</Pressable>;
+    $[5] = submit;
+    $[6] = t3;
   } else {
-    t3 = $[7];
+    t3 = $[6];
   }
-  return t3;
+  const t4 = sent ? "Sent" : "";
+  let t5;
+  if ($[7] !== t4) {
+    t5 = <Text testID="embed-sent">{t4}</Text>;
+    $[7] = t4;
+    $[8] = t5;
+  } else {
+    t5 = $[8];
+  }
+  let t6;
+  if ($[9] !== onLayout || $[10] !== t1 || $[11] !== t3 || $[12] !== t5) {
+    t6 = <View style={styles.form} testID="embed-form" onLayout={onLayout}>{t0}{t1}{t3}{t5}</View>;
+    $[9] = onLayout;
+    $[10] = t1;
+    $[11] = t3;
+    $[12] = t5;
+    $[13] = t6;
+  } else {
+    t6 = $[13];
+  }
+  return t6;
 }
 const styles = StyleSheet.create({
-  screen: {
-    padding: 16
+  form: {
+    padding: 16,
+    gap: 12
+  },
+  title: {
+    fontSize: 18
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: '#888',
+    padding: 8
+  },
+  button: {
+    padding: 8,
+    borderWidth: 1,
+    borderColor: '#888',
+    alignSelf: 'flex-start'
   }
 });

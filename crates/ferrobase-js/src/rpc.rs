@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
 use crate::route_call::{
-    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report, session_input,
 };
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
@@ -246,7 +246,10 @@ impl Pool {
         if self.is_retired() {
             return Err(refusal("pool_retired", "this generation of the server code has ended; send the call again"));
         }
-        let Some(place) = self.route_place(limits.wait, generation, false).await else {
+        // A function reads with `ctx.db.read` as a route does, so it has the route memory of its package in the generation
+        // that `found` held (`routeMemoryMb`, ruling 16 of user-sql-read).
+        let memory = self.route_memory_of(generation, entry.index);
+        let Some(place) = self.route_place(limits.wait, generation, false, memory).await else {
             return Err(refusal("server_busy", "the server is busy; send the call again"));
         };
         // The place keeps the thread of the generation from here on.
@@ -257,6 +260,7 @@ impl Pool {
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
+            "session": session_input(&user),
             "call": { "id": call_id },
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
@@ -310,6 +314,7 @@ mod tests {
                 user: ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member"),
                 scopes: None,
                 mark: None,
+                session: None,
                 recheck: None,
             },
             client: Some(ClientAddress { address, network: ipnet::IpNet::new(address, 32).unwrap() }),

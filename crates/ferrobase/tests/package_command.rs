@@ -67,7 +67,10 @@ fn a_lost_package_stops_the_start() {
     drop(start_app(app.path(), data.path()));
     let before = ledger(data.path());
     assert!(before.iter().any(|(package, _, _)| package == "notes"), "{before:?}");
-    assert_eq!(updated(data.path()).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["crm", "dav", "drive", "notes"]);
+    assert_eq!(
+        updated(data.path()).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        ["calendar", "crm", "dav", "drive", "notes"]
+    );
 
     // A pending migration, so that the ledger can show a migration that ran before the check.
     std::fs::write(app.path().join("packages/notes/migrations/0006_probe.sql"), PROBE).unwrap();
@@ -92,15 +95,16 @@ fn list_after_a_start() {
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let first = updated(data.path());
-    // `drive` needs the Rust package `dav`: the start installs it too.
-    assert_eq!(first.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["dav", "drive", "notes"], "{first:?}");
+    // `calendar` and `drive` need the Rust package `dav`: the start installs it too. The rows are in name order.
+    assert_eq!(first.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["calendar", "dav", "drive", "notes"], "{first:?}");
 
     let listed = run(&["package", "list", "--data", text(data.path()), "--json"]);
     listed.assert_code(0);
     let value = listed.json();
     let packages = value["packages"].as_array().unwrap();
-    let names: Vec<_> = packages.iter().map(|package| package["name"].clone()).collect();
-    assert_eq!(names, [json!("dav"), json!("drive"), json!("notes")], "{value}");
+    let names: std::collections::BTreeSet<&str> = packages.iter().filter_map(|package| package["name"].as_str()).collect();
+    let expected: std::collections::BTreeSet<&str> = ["calendar", "dav", "drive", "notes"].into();
+    assert_eq!(names, expected, "{value}");
     let notes = packages.iter().find(|package| package["name"] == "notes").unwrap_or_else(|| panic!("{value}"));
     assert_eq!(
         (notes["name"].clone(), notes["kind"].clone(), notes["origin"].clone(), notes["source"].clone(), notes["grants"].clone()),
@@ -156,10 +160,11 @@ fn check_prints_the_order() {
     ok.assert_code(0);
     assert_eq!(
         ok.json(),
-        // The package `drive` of the example needs the Rust package `dav` and the package `notes`, so the order has
-        // `dav` first and `drive` after `notes`.
-        json!({"status": "ok", "order": ["dav", "notes", "crm", "drive"], "packages": [
+        // The packages `calendar` and `drive` of the example need the Rust package `dav`, and `drive` needs the package
+        // `notes`, so the order has `dav` first and `drive` after `notes`.
+        json!({"status": "ok", "order": ["dav", "calendar", "notes", "crm", "drive"], "packages": [
             {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
+            {"name": "calendar", "kind": "js", "source": {"local": "packages/calendar"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
             {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
             {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
@@ -182,7 +187,7 @@ fn check_prints_the_order() {
     plain.assert_code(0);
     assert_eq!(
         plain.stdout,
-        "order: dav, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
+        "order: dav, calendar, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ncalendar  js  {\"local\":\"packages/calendar\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
     );
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);

@@ -1,0 +1,17 @@
+{
+    "uid": "b04-todo@example.test",
+    "component": "VTODO",
+    "summary": "Send the report",
+    "description": null,
+    "location": null,
+    "start": 1778846400000,
+    "end": 1778846400000,
+    "allDay": false,
+    "tz": null,
+    "rrule": null,
+    "recurrenceEnd": null,
+    "status": "NEEDS-ACTION",
+    "due": 1778846400000,
+    "transp": null,
+    "organizer": null
+}

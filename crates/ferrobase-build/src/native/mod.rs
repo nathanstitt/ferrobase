@@ -186,7 +186,7 @@ pub enum NativeFingerprint {
     Given(String),
     /// The build computes the value after the bundle (`serve --native`): for iOS
     /// [`crate::update_fingerprint`] with the bundle's link set, so no `ios/one-link-set.json` is read; for Android
-    /// [`crate::fingerprint`]. Both with [`BYTECODE_VERSION`].
+    /// [`crate::fingerprint`](fn@crate::fingerprint). Both with [`BYTECODE_VERSION`].
     OfApp,
 }
 
@@ -285,8 +285,8 @@ impl Findings {
     fn take_error(&self) -> Option<BuildError> {
         let mut refused = take(&self.refused);
         refused.sort();
-        if let Some((importer, import, chain)) = refused.into_iter().next() {
-            return Some(BuildError::ServerCodeImported { importer, import, chain });
+        if let Some((importer, import, chain, hint)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import, chain, hint });
         }
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
@@ -456,8 +456,14 @@ impl NativePlugin {
     /// `importer_id` `None`, no chain), a virtual module, or a file whose name the map gives.
     fn refuse_as(&self, importer: String, importer_id: Option<&str>, specifier: &str, target: Option<&str>) -> anyhow::Error {
         let chain = importer_id.map_or_else(Vec::new, |id| self.chain_to(id, specifier, target));
-        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string(), chain: chain.clone() };
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string(), chain));
+        let hint = crate::web::refused_hint(&self.server_code, target);
+        let error = BuildError::ServerCodeImported {
+            importer: importer.clone(),
+            import: specifier.to_string(),
+            chain: chain.clone(),
+            hint: hint.clone(),
+        };
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string(), chain, hint));
         anyhow::anyhow!(error)
     }
 
@@ -1870,7 +1876,9 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, options.watch.package_imports())?));
+    let build = options.watch.build_identity();
+    let entry_code =
+        Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, &build, options.watch.package_imports())?));
     let worklets_version = worklets_version(app)?;
     let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;

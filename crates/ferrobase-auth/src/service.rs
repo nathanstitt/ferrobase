@@ -154,12 +154,16 @@ pub struct UserView {
 pub struct SessionView {
     /// The session id.
     pub id: String,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
     /// The time of the last proof of identity, in milliseconds.
     pub proved_at: i64,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// A session answer (spec 12): the access token, and the refresh token for the route to put in the body or the cookie.
@@ -216,8 +220,8 @@ impl fmt::Debug for PendingAnswer {
 /// The result of a first factor: a session, or a pending step when a second factor is necessary (Task 25).
 #[derive(Debug, Clone)]
 pub enum SignedIn {
-    /// A session.
-    Session(SessionAnswer),
+    /// A session (boxed: it is much larger than a pending step).
+    Session(Box<SessionAnswer>),
     /// A pending step.
     Pending(PendingAnswer),
 }
@@ -336,9 +340,15 @@ pub struct Auth {
     secrets: Secrets,
     /// The ops of another part of the server, set once at its start (1e-6 ruling 21).
     extra_ops: std::sync::OnceLock<Arc<dyn crate::control::ExtraOps>>,
+    /// Where the offboard steps of a user delete come from (plan offboard, F6, F7). A new generation of server code or a
+    /// new start of the packages sets it again. `None`: no user delete runs (`offboard_unavailable`).
+    offboard: RwLock<Option<Arc<dyn ferrobase_data::OffboardSource>>>,
     /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
     /// ([`Auth::supervise`]). Empty when unset.
     held_keys: std::sync::OnceLock<BTreeSet<String>>,
+    /// The installed JS packages (R19): a package start or ensure of another package is refused inside its write. `None`
+    /// until the server sets it at its start, so each start is refused until then (fail closed).
+    pub(crate) installed_packages: Mutex<Option<BTreeSet<String>>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -380,6 +390,9 @@ pub struct Auth {
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
+    /// The count of the ends of sessions (`after_end`), for a test that waits for an end that it cannot hold.
+    #[cfg(feature = "test-support")]
+    pub(crate) session_ends: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for Auth {
@@ -547,7 +560,9 @@ impl Auth {
             outbox: Arc::default(),
             secrets,
             extra_ops: std::sync::OnceLock::new(),
+            offboard: RwLock::new(None),
             held_keys: std::sync::OnceLock::new(),
+            installed_packages: Mutex::default(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -574,11 +589,23 @@ impl Auth {
             otp_steps: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            session_ends: tokio::sync::watch::Sender::new(0),
         });
+        // The reader of a user of the record audit log has the one rule of the reader of the auth event log.
+        auth.db.attach_audit_reader(crate::events_read::audit_reader_check(auth.settings.clone()));
         crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
         auth.start_timers()?;
         Ok(auth)
+    }
+
+    /// A watch that moves after each commit that ended sessions, once their ids are in the ended-session set (a test
+    /// reads the rows again at each move).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn session_ends_for_tests(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.session_ends.subscribe()
     }
 
     /// The reports of the three timers of [`Auth::open`]: the trim, the write of `last_used_at`, and the reload of
@@ -748,6 +775,36 @@ impl Auth {
     /// The extra ops, if a hook was set.
     pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
         self.extra_ops.get()
+    }
+
+    /// Sets where the offboard steps of a user delete come from (plan offboard, F6). A later call replaces the source: a
+    /// new generation of server code or a new start of the packages gives a new one.
+    pub fn set_offboard(&self, source: Arc<dyn ferrobase_data::OffboardSource>) {
+        *self.offboard.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// Removes the source of the offboard steps, so that each user delete is `offboard_unavailable`. Only in a build with
+    /// the feature `test-support`: a server never goes back to no source.
+    #[cfg(feature = "test-support")]
+    pub fn clear_offboard(&self) {
+        *self.offboard.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The offboard steps of one user delete. The lock ends before the source makes the plan: the plan can wait for a
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// `offboard_unavailable` (503) with no source (F7: the CLI with no server), `server_busy` (503) when no runtime of the
+    /// server code is free in time (F2).
+    pub(crate) fn offboard_plan(&self) -> AuthResult<ferrobase_data::OffboardPlan> {
+        let source = self.offboard.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let source = source.ok_or_else(|| {
+            AuthError::new("offboard_unavailable", 503, "start the server: a user delete runs the offboard of the packages")
+        })?;
+        source.plan().map_err(|ferrobase_data::Busy| {
+            AuthError::new("server_busy", 503, "no runtime of the server code is free for the offboard; send the request again")
+        })
     }
 
     /// Makes the service the auth of an org of a shard (plan 9-1, ruling 3), once (a second call is ignored and gives
@@ -950,7 +1007,7 @@ impl Auth {
         std::mem::take(&mut *self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Notes one database step of R23 for [`Auth::take_otp_steps`]; nothing outside the tests.
+    /// Notes one database step of R23 for `Auth::take_otp_steps`; nothing outside the tests.
     pub(crate) fn otp_step(&self, step: &'static str) {
         #[cfg(feature = "test-support")]
         self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner).push(step);
@@ -1117,7 +1174,7 @@ impl Auth {
         }
     }
 
-    /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
+    /// Ends when each job of `Auth::after_commit` that was queued so far has ended: the mails of the flows, and the
     /// lookup of R13. It waits for an event, not for a time.
     pub async fn mails_settled(&self) {
         self.outbox.lookups_settled().await;

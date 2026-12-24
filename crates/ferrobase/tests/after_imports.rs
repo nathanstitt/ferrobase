@@ -95,10 +95,11 @@ fn peer_map(app: &Path) -> ferrobase_build::PackageImports {
         required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
         optional_peers: Vec::new(),
         peer_sources: std::collections::BTreeMap::new(),
+        client_only: Vec::new(),
     };
     let lib = package("lib", Some("@t/lib"), json!({".": "./server/handlers.ts", "./server/*": "./server/*"}), &[]);
     let notes = package("notes", None, json!({}), &["lib"]);
-    ferrobase_build::PackageImports::new(vec![lib, notes], std::collections::BTreeMap::new()).unwrap()
+    ferrobase_build::PackageImports::new(vec![lib, notes], std::collections::BTreeMap::new(), Vec::new()).unwrap()
 }
 
 /// Writes the server code of the peer test: the entry module of `notes` and the handler file of `lib`.

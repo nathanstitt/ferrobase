@@ -1,0 +1,17 @@
+{
+  "uid": "i6-created@example.test",
+  "component": "VTODO",
+  "summary": "Some day",
+  "description": null,
+  "location": null,
+  "start": 1772359200000,
+  "end": 1772359200000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

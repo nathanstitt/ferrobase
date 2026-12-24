@@ -2,6 +2,8 @@
 //! and a DAV client with Basic. Each `tests/dav_*.rs` file declares `mod common;` and `mod dav_support;`.
 //!
 //! Secrets: no password and no `Authorization` header goes into a panic message, a `Debug` output or the log of a test.
+pub mod report;
+
 use std::{collections::BTreeMap, io::Read as _, path::Path};
 
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
@@ -30,21 +32,82 @@ pub struct Seeded {
     pub shared_folder: String,
     /// The file `Documents/Shared/a.txt`.
     pub file_a: String,
+    /// Ann's calendar `Work` (Europe/Berlin).
+    pub work: String,
+    /// Ann's calendar `Home`, with a `reader` membership of Bob.
+    pub home: String,
+    /// Bob's calendar `Bob`, with a `writer` membership of Ann.
+    pub bob_cal: String,
+    /// The weekly Berlin series of `Work`, with an EXDATE, a moved and a cancelled instance.
+    pub series: String,
+    /// The all-day event of `Work` on 2026-05-01.
+    pub allday: String,
+    /// The weekly New York series of `Home` that crosses 2026-03-08.
+    pub dst_series: String,
+    /// The VTODO of `Work`, with a DUE.
+    pub todo: String,
 }
 
 impl Seeded {
-    /// The ids of the seed of `drive` in the environment [`SEED_ENV`].
+    /// The ids of the seeds of `drive` and `calendar` in the environment [`SEED_ENV`].
     pub fn ids() -> Seeded {
-        let row = |key: &str| seed_row_id("drive", SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key}"));
+        let row = |package: &str, key: &str| {
+            seed_row_id(package, SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key} of {package}"))
+        };
         Seeded {
             ann: seed_user_id("ann@example.test"),
             bob: seed_user_id("bob@example.test"),
             carl: seed_user_id("carl@example.test"),
-            ann_root: row("documents"),
-            shared_folder: row("shared"),
-            file_a: row("a.txt"),
+            ann_root: row("drive", "documents"),
+            shared_folder: row("drive", "shared"),
+            file_a: row("drive", "a.txt"),
+            work: row("calendar", "work"),
+            home: row("calendar", "home"),
+            bob_cal: row("calendar", "bob_cal"),
+            series: row("calendar", "series"),
+            allday: row("calendar", "allday"),
+            dst_series: row("calendar", "dst_series"),
+            todo: row("calendar", "todo"),
         }
     }
+}
+
+/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
+fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+    let file = app.join(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{path} has no {from}");
+    std::fs::write(&file, text.replace(from, to)).unwrap();
+}
+
+/// An edit for [`DavApp::start_edited`]: the read rule of `calendar/events` hides each event whose title is `Hidden`,
+/// from each user.
+pub fn hide_titled(app: &Path) {
+    replace_in(app, "packages/calendar/schema.ts", "import { and,", "import { and, isNull, ne,");
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "read: (event): RuleExpr =>\n            or(",
+        "read: (event): RuleExpr =>\n            and(or(isNull(event.title), ne(event.title, 'Hidden')), or(",
+    );
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "\n            ),\n        create: (event)",
+        "\n            )),\n        create: (event)",
+    );
+}
+
+/// An edit for [`DavApp::start_edited`]: the `read` hook of the calendar entry throws for each event whose title is
+/// `Throws` (a failed hook, S33), and gives no change for each other event.
+pub fn read_hook_throws(app: &Path) {
+    let file = app.join("packages/calendar/server/index.ts");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let hook = "\nregistries.provide('dav.hooks', async (input) => {\n\
+        if (input.event === 'read' && input.row?.title === 'Throws') throw new Error('the hook fails')\n\
+        return { ok: true }\n\
+    })\n";
+    std::fs::write(&file, old + hook).unwrap();
 }
 
 /// A seeded copy of the example app and a running `serve` (port 0) on it.

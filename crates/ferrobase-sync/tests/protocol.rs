@@ -917,11 +917,13 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     assert_eq!(with_role, vec![&json!(test_id("alice"))], "{snapshot}");
 }
 
-/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c.
+/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c and the demo marker
+/// `demo_package` of section 22b (null: not a demo user).
 fn own_users_row(id: &str, role: &str) -> Value {
     json!({
         "id": id, "name": "", "role": role, "email": null, "username": null,
-        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "_version": 1
+        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "demo_package": null,
+        "_version": 1
     })
 }
 
