@@ -26,6 +26,7 @@ use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::inbound::{InboundOutcome, StoredCopy, receive};
 use ferrobase_pkg_mailproto::instance::MailInstance;
 use ferrobase_pkg_mailproto::model::Verdict;
+use ferrobase_pkg_mailproto::push_batch::DrainPause;
 use ferrobase_pkg_mailproto::route::Recipient;
 use ferrobase_pkg_mailproto::smtp::Envelope;
 use ferrobase_pkg_mailproto::store::deliver::CopyOutcome;
@@ -921,4 +922,121 @@ async fn the_stop_ends_a_running_hook() {
     let (second, tasks) = fx.h.restart(&inst, tasks).await;
     gate.wait_dropped().await;
     stop(&second, tasks).await;
+}
+
+/// Waits until `count` drains of `pause` reached its pause point.
+async fn wait_drains(pause: &DrainPause, count: usize) {
+    let mut entered = pause.entered();
+    tokio::time::timeout(HANG_GUARD, entered.wait_for(|entered| *entered >= count))
+        .await
+        .expect("the drain at the pause point in the hang guard")
+        .expect("the pause is there");
+}
+
+/// Re-review R1: a hold whose time came does not end the wait of the task. The drain delete of a parked push row fails
+/// (read-only mode), so the row is held for 1 min, and no pass reads it again. 2 min later a `delivered` row fails its
+/// delete: the wait is the rest of that row's hold (1 min), not 0, and the stale hold is gone.
+#[tokio::test]
+async fn a_stale_hold_does_not_end_the_wait() {
+    let fx = fixture(MailHarness::with_registry(&[("notifyBatch", "1h")], DELIVERED_CODE).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    one(&deliver(&inst, vec![ann()], "r1-a", "First").await);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.pending(&fx.ann), 1, "the push row is batched and parked");
+    one(&deliver(&inst, vec![ann()], "r1-b", "Second").await);
+    fx.h.database().enter_read_only().await.expect("the read-only mode");
+    assert_eq!(inst.push_batch.drain(&inst).await, 1, "the push goes; its delete fails");
+    assert_eq!(inst.after_commit.held_rows().len(), 1, "the parked row is held");
+
+    fx.h.clock().set(T0 + 2 * MINUTE);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.next_wait(&inst).await, Duration::from_millis(60_000), "the rest of the live hold");
+    assert_eq!(inst.after_commit.held_rows().len(), 2, "the delivered and the push row of r1-b; no stale hold");
+}
+
+/// Re-review R2 (security C27): a drain that fails gives its entries back, and then at most 100 entries of a user keep
+/// their text. 100 entries are taken by a drain that waits at its pause point; 100 more come in; the reads of the drain
+/// fail; the join has 200 entries with 100 texts. A second failed drain keeps the cap.
+#[tokio::test]
+async fn a_failed_drain_keeps_the_text_cap() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    for n in 0..100 {
+        deliver(&inst, vec![ann()], &format!("r2-a-{n}"), "Many").await;
+    }
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.texts(&fx.ann), 100);
+    let pause = inst.push_batch.pause_drains();
+    let held = Arc::clone(&inst);
+    let drain = ferrobase_spawn::spawn(async move { held.push_batch.drain(&held).await });
+    wait_drains(&pause, 1).await;
+    inst.push_batch.resume_drains();
+    for n in 0..100 {
+        deliver(&inst, vec![ann()], &format!("r2-b-{n}"), "More").await;
+    }
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.push_batch.texts(&fx.ann), 100, "the adds after the take count their text from 0");
+    fx.h.database().script_reads_for_tests(&[true]);
+    pause.release();
+    assert_eq!(tokio::time::timeout(HANG_GUARD, drain).await.expect("the drain in the hang guard").expect("no panic"), 0);
+    assert_eq!((inst.push_batch.pending(&fx.ann), inst.push_batch.texts(&fx.ann)), (200, 100));
+
+    fx.h.database().script_reads_for_tests(&[true]);
+    assert_eq!(inst.push_batch.drain(&inst).await, 0);
+    assert_eq!((inst.push_batch.pending(&fx.ann), inst.push_batch.texts(&fx.ann)), (200, 100));
+}
+
+/// Re-review R3: a read error of the message is a retry: `attempts` 1, `next_at` 1 min later, and the wait of the task
+/// is that minute (no spin); a second pass at the same clock makes no call. When the read works again 1 min later, the
+/// entry gets its call. The twin: a row whose read still fails after 24 h is dropped.
+#[tokio::test]
+async fn a_read_error_of_the_message_is_a_retry() {
+    let fx = fixture(MailHarness::with_registry(&[("notifyBatch", "1h")], DELIVERED_CODE).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let m1 = one(&deliver(&inst, vec![ann()], "r3-a", "Read").await);
+    inst.after_commit.set_read_fault(true);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.counts().borrow().retried, 2, "the delivered and the push row");
+    let rows = rows_of(&fx.h, &m1);
+    assert!(rows.iter().all(|row| (row.attempts, row.next_at) == (1, T0 + MINUTE)), "{rows:?}");
+    assert_eq!(inst.after_commit.next_wait(&inst).await, Duration::from_millis(60_000));
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.counts().borrow().retried, 2, "no row is due at the same clock");
+
+    inst.after_commit.set_read_fault(false);
+    fx.h.clock().set(T0 + MINUTE);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.delivered_calls().len(), 1, "the call after the retry delay");
+
+    let m2 = one(&deliver(&inst, vec![ann()], "r3-b", "Drop").await);
+    inst.after_commit.set_read_fault(true);
+    fx.h.clock().set(T0 + MINUTE + DAY + 1);
+    inst.after_commit.run_due(&inst).await;
+    assert_eq!(inst.after_commit.counts().borrow().dropped, 2, "the delivered and the push row of r3-b");
+    assert!(rows_of(&fx.h, &m2).is_empty(), "{:?}", rows_of(&fx.h, &m2));
+}
+
+/// Re-review R5: a drain whose future is dropped after its take (the stop of a `0s` batch) gives its entries back, so
+/// the next drain sends them.
+#[tokio::test]
+async fn a_dropped_drain_gives_its_entries_back() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    one(&deliver(&inst, vec![ann()], "r5", "Dropped").await);
+    inst.after_commit.run_due(&inst).await;
+    let pause = inst.push_batch.pause_drains();
+    let held = Arc::clone(&inst);
+    let drain = ferrobase_spawn::spawn(async move { held.push_batch.drain(&held).await });
+    wait_drains(&pause, 1).await;
+    assert_eq!(inst.push_batch.pending(&fx.ann), 0, "taken");
+    drain.abort();
+    assert!(tokio::time::timeout(HANG_GUARD, drain).await.expect("the end in the hang guard").is_err(), "cancelled");
+    assert_eq!(inst.push_batch.pending(&fx.ann), 1, "given back");
+    inst.push_batch.resume_drains();
+    assert_eq!(inst.push_batch.drain(&inst).await, 1);
+    assert_eq!(fx.h.push().requests().len(), 1);
 }

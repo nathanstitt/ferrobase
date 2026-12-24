@@ -236,7 +236,11 @@ pub struct AfterCommitRunner {
     /// The crash seam of the tests: the task does not start and `wake` does nothing. Always false without the feature
     /// `test-support`.
     paused: AtomicBool,
-    /// The rows whose last write failed, with the time (ms) before which no pass runs them.
+    /// The read seam of the tests: each read of the message of a row fails. Always false without the feature
+    /// `test-support`.
+    read_fault: AtomicBool,
+    /// The rows whose last write failed, with the time (ms) before which no pass runs them. A hold whose time came goes
+    /// at the next wait of the task, and a delete of its row ends it, so the map holds at most the rows whose hold runs.
     held: Mutex<BTreeMap<String, i64>>,
     /// The answers of each `mailproto.delivered` call (feature `test-support`).
     #[cfg(feature = "test-support")]
@@ -250,6 +254,7 @@ impl Default for AfterCommitRunner {
             gate: tokio::sync::Mutex::new(()),
             counts: watch::Sender::new(RunnerCounts::default()),
             paused: AtomicBool::new(false),
+            read_fault: AtomicBool::new(false),
             held: Mutex::default(),
             #[cfg(feature = "test-support")]
             delivered: Mutex::default(),
@@ -307,6 +312,19 @@ impl AfterCommitRunner {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
+    /// Turns the read seam on or off (feature `test-support`): when on, each read of the message of a row fails.
+    #[cfg(feature = "test-support")]
+    pub fn set_read_fault(&self, fault: bool) {
+        self.read_fault.store(fault, Ordering::Relaxed);
+    }
+
+    /// The ids of the held rows (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn held_rows(&self) -> Vec<String> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect()
+    }
+
     /// The task of `inst`: at its start it runs the rows that remain (the push rows go into the batch again), then it
     /// runs the due rows at each wake, until `stop`. With `notifyBatch = 0s` it drains the push batch after each pass.
     pub fn start(inst: &Arc<MailInstance>, stop: watch::Receiver<bool>) -> JoinHandle<()> {
@@ -348,9 +366,19 @@ impl AfterCommitRunner {
 
     /// The time from `now` to the end of the first hold; `None` when no row is held.
     fn held_wait(&self, now: i64) -> Option<Duration> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        // A hold whose time came ends here: its row can be one that no pass reads again (a parked or deleted row).
+        held.retain(|_, until| *until > now);
         let first = held.values().min()?;
         Some(Duration::from_millis(u64::try_from(first.saturating_sub(now)).unwrap_or(0)))
+    }
+
+    /// Ends the holds of the rows `ids` (they were deleted).
+    fn release(&self, ids: &[String]) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            held.remove(id);
+        }
     }
 
     /// What the runner did (feature `test-support`): a test waits on it.
@@ -661,9 +689,10 @@ pub(crate) async fn delete_rows(inst: &Arc<MailInstance>, ids: Vec<String>) -> b
         return true;
     }
     let db = inst.cx.db().clone();
+    let deleted = ids.clone();
     let written = ferrobase_spawn::spawn_blocking(move || {
         db.write(move |tx| {
-            for id in &ids {
+            for id in &deleted {
                 tx.execute(DELETE_ROW, [id])?;
             }
             Ok(())
@@ -671,7 +700,9 @@ pub(crate) async fn delete_rows(inst: &Arc<MailInstance>, ids: Vec<String>) -> b
     })
     .await;
     let ok = matches!(written, Ok(Ok(())));
-    if !ok {
+    if ok {
+        inst.after_commit.release(&ids);
+    } else {
         tracing::warn!(event = "mail_after_commit_failed", code = "delete", "rows of after-commit work were not deleted; they run again");
     }
     ok
@@ -679,6 +710,9 @@ pub(crate) async fn delete_rows(inst: &Arc<MailInstance>, ids: Vec<String>) -> b
 
 /// The index row of `message` (a whole row, ruling 30); `None` when it is gone; `Err` with a code when the read failed.
 async fn read_message(inst: &Arc<MailInstance>, message: &str) -> Result<Option<ferrobase_data::Row>, String> {
+    if inst.after_commit.read_fault.load(Ordering::Relaxed) {
+        return Err("read_fault".to_string());
+    }
     let Some(data) = inst.cx.system() else { return Err("no_data".to_string()) };
     let id = message.to_string();
     match ferrobase_spawn::spawn_blocking(move || data.get(MESSAGES, &id)).await {
@@ -769,7 +803,7 @@ async fn hook(inst: &Arc<MailInstance>, pending: &Pending) -> End {
 }
 
 /// Ends a task at its drop (an abort after the end of the task does nothing).
-struct AbortOnDrop(tokio::task::AbortHandle);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

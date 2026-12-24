@@ -19,7 +19,7 @@ use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_packages::package_handles::PushRequest;
 use tokio::sync::watch;
 
-use crate::after_commit::delete_rows;
+use crate::after_commit::{AbortOnDrop, delete_rows};
 use crate::instance::MailInstance;
 use crate::rows::{FOLDERS, MESSAGES, STATES, eq, text};
 
@@ -60,6 +60,8 @@ impl std::fmt::Debug for Entry {
 #[derive(Default)]
 struct Held {
     users: BTreeMap<String, Vec<Entry>>,
+    /// The number of entries of each user in `users` that keep their text (at most [`MAX_TEXT_ENTRIES`]).
+    texts: BTreeMap<String, usize>,
     /// The rows of the entries in `users`, and of the entries that a drain took and did not delete yet.
     rows: BTreeSet<String>,
 }
@@ -68,6 +70,47 @@ struct Held {
 #[derive(Default)]
 pub struct PushBatch {
     held: Mutex<Held>,
+    /// The pause point of each drain after its take (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pause: Mutex<Option<Arc<DrainPause>>>,
+}
+
+/// A pause point of the drains of a batch (feature `test-support`): each drain counts itself in `entered` after its
+/// take, then waits for `release`.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct DrainPause {
+    entered: watch::Sender<usize>,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "test-support")]
+impl DrainPause {
+    /// The number of drains that reached the pause point.
+    #[must_use]
+    pub fn entered(&self) -> watch::Receiver<usize> {
+        self.entered.subscribe()
+    }
+
+    /// Lets one drain at the pause point go on.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// Gives the taken entries back when the drain does not reach its end: its future was dropped (the stop) or a part of
+/// it failed. Their ids are still in `rows`.
+struct DrainGuard<'a> {
+    batch: &'a PushBatch,
+    kept: Option<Taken>,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(kept) = self.kept.take() {
+            self.batch.give_back(kept);
+        }
+    }
 }
 
 /// Counts only: no sender and no subject (security C50).
@@ -97,13 +140,17 @@ impl PushBatch {
 
     /// Adds the entry of the row `row` for `user`. A row that the batch or a drain holds already changes nothing.
     pub fn add(&self, row: &str, user: &str, sender: &str, subject: &str, mailbox: &str, message: &str) {
-        let mut held = self.lock();
+        let mut guard = self.lock();
+        let held = &mut *guard;
         if !held.rows.insert(row.to_string()) {
             return;
         }
-        let entries = held.users.entry(user.to_string()).or_default();
-        let with_text = entries.iter().filter(|entry| entry.text.is_some()).count() < MAX_TEXT_ENTRIES;
-        entries.push(Entry {
+        let texts = held.texts.entry(user.to_string()).or_default();
+        let with_text = *texts < MAX_TEXT_ENTRIES;
+        if with_text {
+            *texts += 1;
+        }
+        held.users.entry(user.to_string()).or_default().push(Entry {
             row: row.to_string(),
             mailbox: mailbox.to_string(),
             message: message.to_string(),
@@ -138,49 +185,64 @@ impl PushBatch {
     /// or held, so no pass adds them again before the next start or the end of the hold).
     pub async fn drain(&self, inst: &Arc<MailInstance>) -> usize {
         // The rows stay in `rows` while the drain runs: a pass that reads one of them does not add it again.
-        let taken = std::mem::take(&mut self.lock().users);
+        let taken = {
+            let mut held = self.lock();
+            held.texts.clear();
+            std::mem::take(&mut held.users)
+        };
         if taken.is_empty() {
             return 0;
         }
         let rows: Vec<String> = taken.values().flatten().map(|entry| entry.row.clone()).collect();
-        let Some(data) = inst.cx.system() else {
-            self.give_back(taken);
-            return 0;
-        };
-        let kept = taken.clone();
+        // Until the delete ends, a drain that stops gives its entries back (a push can then go again: at least once).
+        let mut guard = DrainGuard { batch: self, kept: Some(taken.clone()) };
+        #[cfg(feature = "test-support")]
+        self.pause_point().await;
+        let Some(data) = inst.cx.system() else { return 0 };
         let decided = match ferrobase_spawn::spawn_blocking(move || decide(&data, taken)).await {
             Ok(Ok(decided)) => decided,
-            Ok(Err((taken, code))) => {
+            Ok(Err(code)) => {
                 tracing::warn!(event = "mail_push_failed", code = code.as_str(), "the state rows of the push batch cannot be read");
-                self.give_back(taken);
                 return 0;
             }
             Err(_) => {
                 tracing::warn!(event = "mail_push_failed", code = "task_failed", "the state rows of the push batch cannot be read");
-                self.give_back(kept);
                 return 0;
             }
         };
         let mut sent = 0;
         for user in decided {
             let Some(request) = request_of(&user) else { continue };
-            let Some(push) = inst.cx.push() else {
+            let Some(push) = inst.cx.push().cloned() else {
                 tracing::debug!(event = "mail_push_skipped", code = "no_push", "the context has no push service");
                 continue;
             };
-            match push.send(request).await {
-                Ok(_) => sent += 1,
-                Err(refusal) => tracing::warn!(
+            // Its own task, so a panic of the push service is caught; the guard ends the task when the drain stops.
+            let task = ferrobase_spawn::spawn(async move { push.send(request).await });
+            let _abort = AbortOnDrop(task.abort_handle());
+            match task.await {
+                Ok(Ok(_)) => sent += 1,
+                Ok(Err(refusal)) => tracing::warn!(
                     event = "mail_push_failed",
                     code = refusal.code,
                     user = user.user.as_str(),
                     "a push of new mail was refused"
                 ),
+                Err(_) => {
+                    tracing::warn!(
+                        event = "mail_push_failed",
+                        code = "task_failed",
+                        user = user.user.as_str(),
+                        "a push of new mail failed"
+                    );
+                }
             }
         }
         // A failed delete leaves the rows: the next start loads them again (at least once). Until then the runner holds
         // them, so a row whose park failed too is not added again at once.
-        if !delete_rows(inst, rows.clone()).await {
+        let deleted = delete_rows(inst, rows.clone()).await;
+        guard.kept = None;
+        if !deleted {
             let now = inst.cx.clock().now_ms();
             inst.after_commit.hold(&rows, now.saturating_add(DELETE_HOLD_MS));
         }
@@ -191,14 +253,51 @@ impl PushBatch {
         sent
     }
 
-    /// Puts `taken` back into the batch, before the entries that came after the take (a drain that could not read).
-    /// Its rows are still in `rows`.
+    /// Puts `taken` back into the batch, before the entries that came after the take (a drain that did not end). Its
+    /// rows are still in `rows`. After the join, only the first [`MAX_TEXT_ENTRIES`] entries of a user with text keep
+    /// it (security C27): the adds after the take counted their text from 0.
     fn give_back(&self, taken: Taken) {
-        let mut held = self.lock();
+        let mut guard = self.lock();
+        let held = &mut *guard;
         for (user, mut entries) in taken {
-            let list = held.users.entry(user).or_default();
+            let list = held.users.entry(user.clone()).or_default();
             entries.append(list);
+            let mut texts = 0;
+            for entry in &mut entries {
+                if entry.text.is_some() {
+                    if texts < MAX_TEXT_ENTRIES {
+                        texts += 1;
+                    } else {
+                        entry.text = None;
+                    }
+                }
+            }
             *list = entries;
+            held.texts.insert(user, texts);
+        }
+    }
+
+    /// Sets the pause point of each later drain (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub fn pause_drains(&self) -> Arc<DrainPause> {
+        let pause = Arc::new(DrainPause { entered: watch::Sender::new(0), release: tokio::sync::Notify::new() });
+        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    /// Ends the pause point of later drains (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub fn resume_drains(&self) {
+        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The pause point of a drain after its take (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    async fn pause_point(&self) {
+        let pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(pause) = pause {
+            pause.entered.send_modify(|entered| *entered += 1);
+            pause.release.notified().await;
         }
     }
 }
@@ -229,12 +328,10 @@ fn request_of(decided: &Decided) -> Option<PushRequest> {
 /// The entries that a drain took, by user.
 type Taken = BTreeMap<String, Vec<Entry>>;
 
-/// Blocking. Decides the kept entries of `taken`; on a read error gives `taken` back with the code.
-fn decide(data: &PackageData, taken: Taken) -> Result<Vec<Decided>, (Taken, String)> {
-    match decide_rows(data, &taken) {
-        Ok(decided) => Ok(decided),
-        Err(error) => Err((taken, error.code().to_string())),
-    }
+/// Blocking. Decides the kept entries of `taken`; on a read error gives the code (the guard of the drain gives the
+/// entries back).
+fn decide(data: &PackageData, taken: Taken) -> Result<Vec<Decided>, String> {
+    decide_rows(data, &taken).map_err(|error| error.code().to_string())
 }
 
 /// Blocking. The kept entries of each user of `taken`: the one state row of each message is read one time.
