@@ -446,6 +446,9 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 ///   that `is_manager` of auth accepts): `(<collection> IS ? AND (? IN (SELECT value FROM json_each(?))))`, with the role
 ///   of the user and the JSON list of the roles bound. It reads no record, so it covers a deleted record with no parent.
 ///   An empty list gives no such branch.
+/// - When the set has manager roles: `((<op> COLLATE BINARY IS ?) AND (<collection> IS NULL) AND (? IN (SELECT value FROM
+///   json_each(?))))`, with `event`, the role and the list bound: each manager reads each event of a package that names no
+///   collection. An empty list gives no such branch.
 ///
 /// The record branch and the parent branch also have `(<op> COLLATE BINARY IS NOT ?)` with `event` bound
 /// ([`not_event`]): the readers of a record do not read an event that names it. The superuser branch and the manager
@@ -465,6 +468,14 @@ pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
         branches.push(superuser);
     }
     let managers = manager_list(context.schema.audit().managers());
+    // An event of a package with no collection: each manager reads it. An event of a `managers` collection is read through
+    // the manager branch of its collection below; an event of a `rule` collection passes no record or parent branch
+    // (`not_event`), so only a superuser reads it.
+    if let Some(list) = &managers {
+        branches.push(
+            joined(vec![only_event(context.columns), no_collection(context.columns), manager_sql(context.user, list)], " AND ").wrapped(),
+        );
+    }
     for (collection, entry) in context.schema.audit().iter() {
         // A package registers only its own collections, so `audit` is never in the set; if it were, its branch would
         // compile this rule again without end. It gives no branch.
@@ -517,6 +528,18 @@ pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
 fn not_event(columns: &Columns<'_>) -> Sql {
     let op = columns.field("op");
     Sql::new(format!("({} COLLATE BINARY IS NOT ?)", op.text), [op.params, vec![Scalar::Text(AUDIT_EVENT_OP.to_string())]].concat())
+}
+
+/// `(<op> COLLATE BINARY IS ?)` with `event` bound: the row is an event of a package.
+fn only_event(columns: &Columns<'_>) -> Sql {
+    let op = columns.field("op");
+    Sql::new(format!("({} COLLATE BINARY IS ?)", op.text), [op.params, vec![Scalar::Text(AUDIT_EVENT_OP.to_string())]].concat())
+}
+
+/// `(<collection> IS NULL)`: the event names no collection.
+fn no_collection(columns: &Columns<'_>) -> Sql {
+    let collection = columns.field("collection");
+    Sql::new(format!("({} IS NULL)", collection.text), collection.params)
 }
 
 /// The roles of a manager as one JSON list for a bound `json_each`; `None` for no role (no manager branch).

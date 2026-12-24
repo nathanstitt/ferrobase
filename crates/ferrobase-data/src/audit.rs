@@ -182,6 +182,134 @@ pub fn is_audit(name: &CollectionName) -> bool {
     name.package().is_none() && name.short() == AUDIT_COLLECTION
 }
 
+/// The code of a refused event of a package (`audit_event`): a bad kind, detail, collection or record, or too many events
+/// in one commit.
+pub const AUDIT_EVENT: &str = "audit_event";
+
+/// The most events in one commit.
+pub const MAX_AUDIT_EVENTS: usize = 64;
+
+/// The most bytes of the JSON text of the detail of an event.
+pub const MAX_EVENT_DETAIL_BYTES: usize = 1024;
+
+/// The most bytes of the record id of an event.
+pub const MAX_EVENT_RECORD_BYTES: usize = 255;
+
+/// One event of a package for the audit log: a row with `op = 'event'` that the commit of its write writes, with the
+/// `_seq`, the time and the actor of that commit, `changes` and `parent` null. Only server code makes one
+/// ([`AuditEvent::new`]): `db.audit.event` of JS, `PackageData::audit_event` of Rust. No client message reaches it.
+///
+/// The fields are private: each value passed the checks of [`AuditEvent::new`], and the writer checks the collection
+/// against its own schema when the event joins a commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEvent {
+    kind: String,
+    collection: Option<CollectionName>,
+    record: Option<String>,
+    detail: serde_json::Value,
+    package: PackageName,
+}
+
+impl AuditEvent {
+    /// The event `kind` of the package `package` (the package of the calling server code, never a value of the caller),
+    /// with `detail`, and with the collection and the record that it is about.
+    ///
+    /// - `kind` matches `^[a-z][a-z0-9_.-]{0,63}$`.
+    /// - `detail` is a JSON object whose text is at most [`MAX_EVENT_DETAIL_BYTES`] bytes.
+    /// - `collection` is the short name of a collection of `package` (or its full address `<package>/<short>`); it is
+    ///   stored as its address. An address of another package, and a collection of a built-in package, are refused.
+    /// - `record` is 1 to [`MAX_EVENT_RECORD_BYTES`] bytes, and needs `collection`.
+    ///
+    /// # Errors
+    ///
+    /// `audit_event` ([`WriteError::AuditEvent`]) for the first check that fails.
+    pub fn new(
+        package: &PackageName,
+        kind: &str,
+        collection: Option<&str>,
+        record: Option<&str>,
+        detail: serde_json::Value,
+    ) -> Result<AuditEvent, WriteError> {
+        let refuse = |reason: String| Err(WriteError::AuditEvent(reason));
+        if !is_event_kind(kind) {
+            return refuse(format!("the kind {kind:?} of an event does not match ^[a-z][a-z0-9_.-]{{0,63}}$"));
+        }
+        if !detail.is_object() {
+            return refuse("the detail of an event is a JSON object".to_string());
+        }
+        let bytes = detail.to_string().len();
+        if bytes > MAX_EVENT_DETAIL_BYTES {
+            return refuse(format!("the detail of an event is {bytes} bytes of JSON; the most is {MAX_EVENT_DETAIL_BYTES}"));
+        }
+        let collection = collection.map(|text| event_collection(package, text)).transpose()?;
+        if let Some(record) = record {
+            if record.is_empty() || record.len() > MAX_EVENT_RECORD_BYTES {
+                return refuse(format!("the record of an event is 1 to {MAX_EVENT_RECORD_BYTES} bytes"));
+            }
+            if collection.is_none() {
+                return refuse("the record of an event needs its collection".to_string());
+            }
+        }
+        Ok(AuditEvent { kind: kind.to_string(), collection, record: record.map(str::to_string), detail, package: package.clone() })
+    }
+
+    /// The kind.
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// The collection that the event is about, as its address.
+    #[must_use]
+    pub fn collection(&self) -> Option<&CollectionName> {
+        self.collection.as_ref()
+    }
+
+    /// The record that the event is about.
+    #[must_use]
+    pub fn record(&self) -> Option<&str> {
+        self.record.as_deref()
+    }
+
+    /// The detail: a JSON object.
+    #[must_use]
+    pub fn detail(&self) -> &serde_json::Value {
+        &self.detail
+    }
+
+    /// The package of the server code that made the event.
+    #[must_use]
+    pub fn package(&self) -> &PackageName {
+        &self.package
+    }
+
+    /// The check of the writer, against its own schema: the collection of the event is a collection of the schema.
+    pub(crate) fn check_in(&self, schema: &Schema) -> Result<(), WriteError> {
+        match &self.collection {
+            Some(collection) if !schema.collections.contains_key(collection) => {
+                Err(WriteError::AuditEvent(format!("the package {} has no collection {collection}", self.package)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The collection of an event of `package` from the text that server code gave: a short name of `package`, or its full
+/// address. The address of a collection of another package is refused, and so is each collection of a built-in package:
+/// an event names only its own package's collections.
+fn event_collection(package: &PackageName, text: &str) -> Result<CollectionName, WriteError> {
+    let refuse = |reason: String| WriteError::AuditEvent(reason);
+    if package.is_builtin() {
+        return Err(refuse(format!("an event of the built-in package names no collection; it named {text:?}")));
+    }
+    let parsed = if text.contains('/') { CollectionName::parse(text) } else { CollectionName::new(package, text) };
+    let collection = parsed.map_err(|_| refuse(format!("{text:?} is not the name of a collection of the package {package}")))?;
+    if collection.package() != Some(package) {
+        return Err(refuse(format!("an event of the package {package} cannot name {collection}, a collection of another package")));
+    }
+    Ok(collection)
+}
+
 /// The code of a refused write of `audit` (design 4.4): only the core writes the audit log. The whole write rolls back.
 pub const AUDIT_READ_ONLY: &str = "audit_read_only";
 
@@ -292,7 +420,9 @@ const TRIM_AGE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
 
 /// The page of the per-record cap (design 6): at most `?3` rows after the watermark (`?1`, `?2`), in the order of
 /// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read; an event row can have
-/// null in either, and the cap skips it (it is not a row of a record). The table is a constant.
+/// null in either, and the cap skips it (it is not a row of a record). An event that names a record has both, and it
+/// counts in the one cap of that record with its record rows (controller ruling): many events of one record push out the
+/// oldest rows of its history. The table is a constant.
 const CAP_PAGE: &str = "SELECT \"_seq\", rowid, \"collection\", \"record\" FROM \"audit\"
     WHERE \"_seq\" > ?1 OR (\"_seq\" = ?1 AND rowid > ?2) ORDER BY \"_seq\", rowid LIMIT ?3";
 
@@ -429,6 +559,13 @@ pub const MAX_VALUE_BYTES: usize = 1024;
 const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"parent\", \"actor_kind\", \"actor\", \
                       \"changes\", \"_seq\", \"_version\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
                       coalesce((SELECT \"version\" FROM \"_tombstones\" WHERE \"collection\" = ?11 AND \"id\" = ?1), 0) + 1)";
+
+/// The statement that writes one event row, as [`INSERT`] writes a record row: `op` is `?3` (`event`, bound), `parent`
+/// and `changes` stay null, and `kind`, `detail` and `package` are the values of the event. The tables are constants.
+const INSERT_EVENT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"actor_kind\", \"actor\", \
+                            \"kind\", \"detail\", \"package\", \"_seq\", \"_version\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+                            ?10, ?11, coalesce((SELECT \"version\" FROM \"_tombstones\" WHERE \"collection\" = ?12 AND \"id\" = ?1), 0) \
+                            + 1)";
 
 /// What the audit log records of one registered collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,6 +819,9 @@ pub(crate) struct AuditCommit<'a> {
     pub(crate) actor: &'a AuditActor,
     pub(crate) seed: Option<&'a SeedSource>,
     pub(crate) next_id: &'a AtomicU64,
+    /// The events of the commit (`Batch::events`), each checked when it joined the commit; empty for each commit path
+    /// that has none.
+    pub(crate) events: &'a [AuditEvent],
 }
 
 /// One audit row before its insert.
@@ -694,18 +834,15 @@ struct AuditRow {
 }
 
 /// Writes the audit rows of the commit at the time `at` in the open transaction on `conn`: one row for each record
-/// of a registered collection that the transaction left changed in a registered field, with the `_seq` of the commit
-/// `seq`. The inserts run under the raw mark of the capture, so no hook sees them as record changes; they reach the
-/// subscribers with the commit.
+/// of a registered collection that the transaction left changed in a registered field, and one row for each event of the
+/// commit (`AuditCommit::events`), with the `_seq` of the commit `seq`. The inserts run under the raw mark of the
+/// capture, so no hook sees them as record changes; they reach the subscribers with the commit.
 ///
 /// # Errors
 ///
 /// `storage` when an insert fails or a value does not convert to JSON text; `storage` with `audit_unrecordable` when a
 /// changed row of a registered collection cannot be read (`capture::audit_changes`).
 pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
-    if feed.audit.is_empty() {
-        return Ok(());
-    }
     let mut rows = Vec::new();
     for (collection, entry) in feed.audit.iter() {
         for change in crate::capture::audit_changes(feed, commit.schema, collection)? {
@@ -714,22 +851,59 @@ pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit
             }
         }
     }
-    if rows.is_empty() {
+    if rows.is_empty() && commit.events.is_empty() {
         return Ok(());
     }
     let _raw = feed.capture.raw_mark();
-    // Only this fixed insert runs while the pass lives. It is prepared once for the rows of the commit and never cached:
-    // a cached statement keeps the pass that it was prepared with, and later code that prepares the same text would find
-    // it and pass the authorizer.
+    // Only these two fixed inserts run while the pass lives. Each is prepared once for the rows of the commit and never
+    // cached: a cached statement keeps the pass that it was prepared with, and later code that prepares the same text
+    // would find it and pass the authorizer.
     let _pass = AuditPass::enter();
-    let mut insert = conn.prepare(INSERT).map_err(|e| write_storage(format!("the audit insert cannot be prepared: {e}")))?;
     let (kind, actor) = (commit.actor.kind.as_str(), commit.actor.user.as_deref());
-    for row in rows {
+    if !rows.is_empty() {
+        let mut insert = conn.prepare(INSERT).map_err(|e| write_storage(format!("the audit insert cannot be prepared: {e}")))?;
+        for row in rows {
+            let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
+            let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
+            let params = rusqlite::params![
+                id,
+                at,
+                row.op.as_str(),
+                row.collection,
+                row.record,
+                row.parent,
+                kind,
+                actor,
+                changes,
+                seq,
+                AUDIT_COLLECTION
+            ];
+            insert.execute(params).map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+        }
+    }
+    if commit.events.is_empty() {
+        return Ok(());
+    }
+    let mut insert = conn.prepare(INSERT_EVENT).map_err(|e| write_storage(format!("the audit event insert cannot be prepared: {e}")))?;
+    for event in commit.events {
         let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
-        let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
-        let params =
-            rusqlite::params![id, at, row.op.as_str(), row.collection, row.record, row.parent, kind, actor, changes, seq, AUDIT_COLLECTION];
-        insert.execute(params).map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+        let collection = event.collection.as_ref().map(ToString::to_string);
+        let detail = event.detail.to_string();
+        let params = rusqlite::params![
+            id,
+            at,
+            AUDIT_EVENT_OP,
+            collection,
+            event.record,
+            kind,
+            actor,
+            event.kind,
+            detail,
+            event.package.as_str(),
+            seq,
+            AUDIT_COLLECTION
+        ];
+        insert.execute(params).map_err(|e| write_storage(format!("the audit event {} of {}: {e}", event.kind, event.package)))?;
     }
     Ok(())
 }

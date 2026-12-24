@@ -2200,6 +2200,16 @@ function makeView(P, view, as, prefix, actor = null) {
             return { rows: page.rows, next: page.next }
         })
     }
+    // `db.audit.event(event)` (audit design 12): the global `db`, `ctx.admin.db` (each also with `withActor`) and the handle
+    // of a transaction, never with `as`. Outside a transaction it is a commit of its own; in one it joins that commit. The
+    // package of the row is the package of this module: Rust takes it from the natives, never from the event. Rust checks
+    // each value again.
+    const events = (view === 'global' || view === 'admin' || view === 'tx') && as === null
+    const event = async (fields) => {
+        checkScope(name('audit.event'), view)
+        if (!isPlainObject(fields)) throw typeError(name('audit.event'), 'the event must be a plain object: { kind, collection, record, detail }')
+        await request('audit.event', 'auditEvent', { event: plainValue(fields, 'event') })
+    }
     if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
     }
@@ -2216,6 +2226,11 @@ function makeView(P, view, as, prefix, actor = null) {
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
+    if (events) {
+        const audit = {}
+        defineValue(audit, 'event', inCallOnly(name('audit.event'), event))
+        defineValue(guarded, 'audit', ObjectFreeze(audit))
+    }
     return ObjectFreeze(guarded)
 }
 
@@ -2363,6 +2378,11 @@ function stubDb(why) {
             throw unavailable(name, why)
         })
     }
+    const audit = {}
+    defineValue(audit, 'event', () => {
+        throw unavailable('db.audit.event', why)
+    })
+    defineValue(stub, 'audit', ObjectFreeze(audit))
     return ObjectFreeze(stub)
 }
 

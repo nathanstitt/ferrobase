@@ -98,6 +98,20 @@ pub enum DataOp {
     },
 }
 
+/// An event of the audit log of a Rust package ([`PackageData::audit_event`]). The package of the row is the package of
+/// the handle, never a value of the input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEventInput {
+    /// `^[a-z][a-z0-9_.-]{0,63}$`.
+    pub kind: String,
+    /// The short name of a collection of the package (or its address), stored as its address; `None`: no collection.
+    pub collection: Option<String>,
+    /// The id of the record that the event is about (1 to 255 bytes); it needs `collection`.
+    pub record: Option<String>,
+    /// A JSON object of at most 1024 bytes of JSON text.
+    pub detail: serde_json::Value,
+}
+
 /// A refusal of a read, a write or a check (ruling 7).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DataError {
@@ -164,6 +178,13 @@ pub enum DataError {
     /// answer is 403.
     #[error("the token of this caller may not write")]
     Scope,
+    /// An event of the audit log was refused ([`PackageData::audit_event`]): a bad kind, detail, collection or record
+    /// (`audit_event`). Nothing was written.
+    #[error("{message}")]
+    AuditEvent {
+        /// What is wrong.
+        message: String,
+    },
     /// A read of the audit log was refused ([`PackageData::audit_log`]): `audit_query`, `audit_cursor` or `forbidden`.
     #[error("{message}")]
     Audit {
@@ -195,6 +216,7 @@ impl DataError {
             DataError::AuditReadOnly => "audit_read_only",
             DataError::Scope => "insufficient_scope",
             DataError::Audit { code, .. } => code,
+            DataError::AuditEvent { .. } => ferrobase_data::AUDIT_EVENT,
         }
     }
 }
@@ -224,6 +246,7 @@ fn write_error(error: WriteError) -> DataError {
         "read_only" => DataError::ReadOnly,
         "unknown_actor" => DataError::UnknownActor,
         "audit_read_only" => DataError::AuditReadOnly,
+        ferrobase_data::AUDIT_EVENT => DataError::AuditEvent { message: error.to_string() },
         _ => DataError::Storage(error.to_string()),
     }
 }
@@ -487,6 +510,29 @@ impl PackageData {
             }
         };
         page.map_err(audit_error)
+    }
+
+    /// Writes `event` as a row of the audit log (`op` `event`) in a commit of its own (a `PackageData` has no open
+    /// transaction), with the package of the handle and the actor of the handle: the user that [`PackageData::with_actor`]
+    /// named, else the user of a user handle, else `system`. The impersonation mark of a caller handle goes with the
+    /// commit. A superuser reads each event; a manager reads an event with no collection or of a collection registered
+    /// with `readers: managers`; the readers of a record never read an event.
+    ///
+    /// # Errors
+    /// `AuditEvent` (`audit_event`: a bad kind, detail, collection or record; a collection of another package), `Scope`
+    /// (a caller whose token cannot write), `UnknownActor`, `ReadOnly`, `Busy`, `Storage`. Nothing is written.
+    pub fn audit_event(&self, event: AuditEventInput) -> Result<(), DataError> {
+        if !self.may_write {
+            return Err(DataError::Scope);
+        }
+        let AuditEventInput { kind, collection, record, detail } = event;
+        let event = ferrobase_data::AuditEvent::new(&self.reach.package, &kind, collection.as_deref(), record.as_deref(), detail)
+            .map_err(write_error)?;
+        let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let request_id = format!("{}:{number}", self.reach.package);
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
+        self.database().write_events(origin, vec![event], None).map(|_| ()).map_err(write_error)
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2

@@ -371,11 +371,11 @@ fn cut_to(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-/// True when the transaction commits: it has a net change of its records, it added a job (spec 10.4; plan 2, E10), or it
-/// wrote KV (ruling 20). A mark of a seeded row alone is no commit of this kind: the transaction ends, with its mark kept and no
-/// stamp (`tx.rs`).
+/// True when the transaction commits: it has a net change of its records, it added a job (spec 10.4; plan 2, E10), it
+/// wrote KV (ruling 20), or it has an event of a package for the audit log (`Batch::events`). A mark of a seeded row alone
+/// is no commit of this kind: the transaction ends, with its mark kept and no stamp (`tx.rs`).
 pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
-    crate::capture::has_net_change(feed) || batch.jobs_added > 0 || batch.kv_written > 0
+    crate::capture::has_net_change(feed) || batch.jobs_added > 0 || batch.kv_written > 0 || !batch.events.is_empty()
 }
 
 /// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a

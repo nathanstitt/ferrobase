@@ -383,8 +383,7 @@ fn the_manager_branch_binds_its_values_and_is_absent_with_no_roles() {
     let (sql, params) = rule.to_sql(&schema, &name("audit"), &ann());
     assert!(!sql.contains("admin") && !sql.contains("boss"), "{sql}");
     assert!(params.contains(&ferrobase_data::Scalar::Text(r#"["admin","boss"]"#.into())), "{params:?}");
-    assert_eq!(sql.matches("json_each(?)").count(), 2, "shared and sealed only: {sql}");
-
+    assert_eq!(sql.matches("json_each(?)").count(), 3, "shared, sealed and the events with no collection: {sql}");
     let schema = schema_with(managed(&[]));
     let (sql, _) = rule.to_sql(&schema, &name("audit"), &ann());
     assert!(!sql.contains("json_each"), "{sql}");

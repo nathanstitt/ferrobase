@@ -742,6 +742,18 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             }
             Request::AuditLog { authority, query: crate::audit_log::query_of(message.get("query"), &name)? }
         }
+        // `db.audit.event(event)`: on the global `db`, `ctx.admin.db` (each also with `withActor`) and the handle of a
+        // transaction; never with `as`. The package is the package of the request, never a text of it; Rust checks each
+        // value again (`AuditEvent::new`), and the writer checks the collection against its schema.
+        "auditEvent" => {
+            if !matches!(view, View::Global | View::Admin | View::Transaction) || named.is_some() {
+                return Err(unavailable(
+                    &name,
+                    "an event is written by db, ctx.admin.db, db.withActor(userId) and the handle of a transaction",
+                ));
+            }
+            Request::Data(TxRequest::AuditEvent(event_of(&message, package, &name)?))
+        }
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     let addressed = match &request {
@@ -823,8 +835,8 @@ fn caller_check(request: &mut Request, caller: &User) {
 /// that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
     let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
-    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, a
-    // KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
+    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, an
+    // event of the audit log, a KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
     // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
     // nothing.
     // A read of the audit log reads the caller again too, as `ctx.auth.events` does: a caller whose session ended reads
@@ -839,6 +851,7 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }
                     | TxRequest::Enqueue(_)
+                    | TxRequest::AuditEvent(_)
                     | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
@@ -943,6 +956,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             if matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
                 return Err(unavailable(&name, "a transaction of ctx.db has no sql: it acts for the caller"));
             }
+            if matches!(parsed.request, Request::Data(TxRequest::AuditEvent(_))) {
+                return Err(unavailable(&name, "a transaction of ctx.db acts for the caller: write an event with ctx.admin.db"));
+            }
             let named = parsed.named.as_ref().map(|user| &user.id);
             if let Some(authority) = authority_of(&mut parsed.request) {
                 if named != Some(&caller.id) {
@@ -966,6 +982,29 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             Ok(())
         }
     }
+}
+
+/// The event of a request `{ op: 'auditEvent', event: { kind, collection, record, detail } }` of the package `package`.
+/// A field other than these four, and a value of the wrong type, are refused with `audit_event`, as each bad value is;
+/// `AuditEvent::new` checks the values.
+fn event_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<ferrobase_data::AuditEvent, DbError> {
+    let refuse = |why: String| error(ferrobase_data::AUDIT_EVENT, format!("{name}: {why}"));
+    let Some(Value::Object(event)) = message.get("event") else {
+        return Err(refuse("the event is an object: { kind, collection, record, detail }".to_string()));
+    };
+    if let Some(other) = event.keys().find(|key| !matches!(key.as_str(), "kind" | "collection" | "record" | "detail")) {
+        return Err(refuse(format!("an event has no field {other:?}")));
+    }
+    let text = |key: &str| match event.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(refuse(format!("the {key} of an event is text"))),
+    };
+    let kind = text("kind")?.unwrap_or_default();
+    let (collection, record) = (text("collection")?, text("record")?);
+    let detail = event.get("detail").cloned().unwrap_or(Value::Null);
+    ferrobase_data::AuditEvent::new(package, kind, collection, record, detail)
+        .map_err(|refusal| DbError { message: format!("{name}: {refusal}"), ..DbError::from(&refusal) })
 }
 
 fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<Option<String>, DbError> {
@@ -1884,6 +1923,19 @@ async fn outside_request(
             .await;
             drop(claim);
             answered
+        }
+        TxRequest::AuditEvent(event) => {
+            // A commit of its own, with the claim of the request, as a record write has. In a job run it has no key: a run
+            // again writes it again; an event in `db.transaction` of a job run is written once, with the key of the
+            // transaction.
+            let origin = write_origin(outside, actor);
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            let written =
+                blocking(move || database.write_events(origin, vec![event], Some(held)).map_err(|cause| DbError::from(&cause))).await;
+            drop(claim);
+            // `serve_outside` records the number of the commit for a call of `rpc.define`.
+            written.map(TxReply::Committed)
         }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
         // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.

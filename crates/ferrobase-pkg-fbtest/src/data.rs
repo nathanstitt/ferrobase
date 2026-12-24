@@ -38,6 +38,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::AuditReadOnly => "audit_read_only",
         DataError::Scope => "scope",
         DataError::Audit { .. } => "audit",
+        DataError::AuditEvent { .. } => "audit_event",
     }
 }
 
@@ -53,7 +54,7 @@ fn refused(error: &DataError) -> Response {
         | DataError::AuditReadOnly
         | DataError::Audit { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
-        DataError::Validation { .. } | DataError::UnknownActor => StatusCode::BAD_REQUEST,
+        DataError::Validation { .. } | DataError::UnknownActor | DataError::AuditEvent { .. } => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

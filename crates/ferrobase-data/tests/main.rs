@@ -33,6 +33,7 @@ mod aggregate;
 mod aggregate_differential;
 mod audit;
 mod audit_drop;
+mod audit_event;
 mod audit_guard;
 mod audit_log;
 mod audit_read;

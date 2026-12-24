@@ -328,7 +328,41 @@ declare module 'ferrobase:server' {
         auditLog(query?: AuditQuery | null): Promise<AuditPage>
     }
 
-    export interface Db extends Tx, AuditDb {
+    /** An event of the code for the audit log (`db.audit.event`). */
+    export interface AuditEvent {
+        /** `^[a-z][a-z0-9_.-]{0,63}$`, for example `invoice.sent`. */
+        readonly kind: string
+        /**
+         * The short name of a collection of this package (or its address `<package>/<short>`), stored as its address. A
+         * collection of another package is refused. An event of a collection that is registered with `readers: 'managers'`
+         * is read by each manager; an event of another registered collection only by a superuser.
+         */
+        readonly collection?: string | null
+        /** The id of the record that the event is about: 1 to 255 bytes. It needs `collection`. */
+        readonly record?: string | null
+        /** A JSON object of at most 1024 bytes of JSON text. */
+        readonly detail: { readonly [key: string]: unknown }
+    }
+
+    /** The write of an event of the audit log. Only the `db` of full authority and its transaction have it. */
+    export interface AuditEventDb {
+        readonly audit: {
+            /**
+             * Writes `event` as a row of the audit log (`op` `event`), with the package of this code, the time, the commit
+             * number and the actor of its commit: the caller, the user of `withActor(userId)`, `job` for a job or a cron
+             * run, else `system`. Outside a transaction it is a commit of its own; on the handle of a transaction it joins
+             * that commit, and a rollback leaves no row. The promise settles when the row is written (outside a
+             * transaction) or when the event joined the transaction. A superuser reads each event; a manager reads an event
+             * with no collection or of a `readers: 'managers'` collection; the readers of a record never read an event.
+             * In a job run, an event outside `db.transaction` has no write key: a run again writes it again. Codes:
+             * `audit_event` (a bad kind, detail, collection or record, or more than 64 events in one commit),
+             * `unknown_actor`, `unavailable_here`. A value that is not a plain object throws a `TypeError`.
+             */
+            event(event: AuditEvent): Promise<void>
+        }
+    }
+
+    export interface Db extends Tx, AuditDb, AuditEventDb {
         /**
          * The same API with the rules of `user` on every read and write, `read` outside a transaction, and the read of the
          * audit log as `user`. It has no `sql`.
@@ -338,7 +372,7 @@ declare module 'ferrobase:server' {
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
          */
-        transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
+        transaction<T>(run: (tx: Tx & AuditEventDb) => Promise<T>, options?: WriteOptions): Promise<T>
     }
     /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
     export interface AdminDb extends Db {

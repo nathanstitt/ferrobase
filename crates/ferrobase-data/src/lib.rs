@@ -62,7 +62,10 @@ pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
-pub use audit::{AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditReaders, AuditRegistration, AuditRegistrationError, AuditSet};
+pub use audit::{
+    AUDIT_EVENT, AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditEvent, AuditReaders, AuditRegistration,
+    AuditRegistrationError, AuditSet,
+};
 pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery, AuditReader, AuditReaderCheck, AuditRow};
 pub use authority::{Authority, CheckOperation};
 pub use cron::CronRow;
