@@ -195,7 +195,7 @@ fn binding(package: &PackageName) -> String {
 /// The field names of each collection of a compiled schema, in its order: `(collection, fields)`.
 fn field_order(compiled: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     // The workspace builds serde_json with `preserve_order`: an object keeps the order of its keys.
-    let json: serde_json::Value = serde_json::from_str(compiled).context("a compiled schema is not JSON")?;
+    let json: serde_json::Value = ferrobase_json::from_str(compiled).context("a compiled schema is not JSON")?;
     let collections = json.get("collections").and_then(serde_json::Value::as_object).context("a compiled schema has no collections")?;
     Ok(collections
         .iter()

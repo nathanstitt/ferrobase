@@ -1273,7 +1273,7 @@ impl Operations {
             Err(ferrobase_data::OperationError::Work(text)) => {
                 step_line(id, "migrate", "failed");
                 self.after_failure(context, &pool, &stopped).await;
-                let error = serde_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
+                let error = ferrobase_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
                 return (OpState::Failed, Some(error));
             }
             Err(ferrobase_data::OperationError::Writer(error)) => {

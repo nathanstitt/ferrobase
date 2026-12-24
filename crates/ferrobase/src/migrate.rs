@@ -833,7 +833,7 @@ pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Re
         bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
     };
     let stdout = if pretty {
-        let value: Value = serde_json::from_str(&text).context("the compiled schema is not JSON")?;
+        let value: Value = ferrobase_json::from_str(&text).context("the compiled schema is not JSON")?;
         format!("{}\n", serde_json::to_string_pretty(&value)?)
     } else {
         format!("{}\n", text.trim_end())

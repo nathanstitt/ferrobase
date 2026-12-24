@@ -99,7 +99,7 @@ pub fn rows_json(rows: &[PackageRow], states: &[PackageState], source: &str) -> 
     let mut packages = Vec::with_capacity(rows.len());
     for row in rows {
         let parse = |column: &str, text: &str| {
-            serde_json::from_str::<Value>(text).with_context(|| format!("the column {column} of the package {} is not JSON", row.name))
+            ferrobase_json::from_str::<Value>(text).with_context(|| format!("the column {column} of the package {} is not JSON", row.name))
         };
         let state = states.iter().find(|state| state.package == row.name);
         let manifest = parse("manifest", &row.manifest)?;
