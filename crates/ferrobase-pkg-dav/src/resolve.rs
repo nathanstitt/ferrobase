@@ -101,12 +101,11 @@ pub(crate) fn not_found() -> DavError {
     DavError::Status { status: 404, precondition: None, code: "not_found" }
 }
 
-/// The refusal of a read of a data handle: 503 for a stopped read, a write whose guarded rows changed in each attempt
-/// (`write_conflict`: a DAV client sends a 503 again) or a write in read-only mode (the fallback of `write_refusal`),
-/// else 500.
+/// The refusal of a read of a data handle: 503 for a stopped read or a write in read-only mode (the fallback of
+/// `write_refusal`, which maps `write_conflict` itself), else 500.
 pub(crate) fn read_error(error: &DataError) -> DavError {
     match error {
-        DataError::Busy | DataError::WriteConflict => return DavError::Busy { retry_after: 1 },
+        DataError::Busy => return DavError::Busy { retry_after: 1 },
         DataError::ReadOnly => return DavError::ReadOnly,
         _ => {}
     }
@@ -648,5 +647,19 @@ mod tests {
         let retry = response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok());
         assert_eq!(retry, Some(ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS.to_string().as_str()));
         assert_eq!(crate::files::write_refusal(&DataError::ReadOnly), DavError::ReadOnly);
+    }
+
+    /// Plan dav-4, Task 3e (condition c): a write whose guarded row changed in each attempt of the server
+    /// (`write_conflict`) is 503 with `Retry-After: 1`: a DAV client sends a 503 again, and takes a 409 of a PUT as final.
+    /// The twin: `conflict` stays 409 with no `Retry-After`.
+    #[test]
+    fn a_write_conflict_is_503_with_retry_after_1() {
+        let response = crate::files::write_refusal(&DataError::WriteConflict).into_response();
+        assert_eq!(response.status(), 503);
+        let retry = response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok());
+        assert_eq!(retry, Some("1"));
+        let twin = crate::files::write_refusal(&DataError::Conflict).into_response();
+        assert_eq!(twin.status(), 409);
+        assert_eq!(twin.headers().get(axum::http::header::RETRY_AFTER), None);
     }
 }

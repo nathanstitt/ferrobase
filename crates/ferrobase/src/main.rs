@@ -308,8 +308,8 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_hold_job_ends: bool,
-        /// A test setting (feature `test-support`): the first user's write whose guards ran waits after its guards, until a
-        /// line on stdin.
+        /// A test setting (feature `test-support`): after a line `arm` on stdin, the next user's write whose guards ran
+        /// waits after its guards, until another line.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_hold_after_guards: bool,

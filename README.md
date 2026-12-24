@@ -1575,7 +1575,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
-| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
+| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused`, `write_conflict` (a row that a guard read changed in each attempt; nothing was written, so send the write again) |
 | 413 | `too_large` (for `POST files` with `limit`, the most bytes) |
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
@@ -2339,6 +2339,15 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - A guard can run on the writer thread (inside a transaction). Read only through `data` (a reader); do not wait for a write or for a lock that a write holds.
 - Before the transaction, a guard (JS or Rust) checks the op against the last commit plus the earlier ops of its batch, not against the state that the writer will see. So the server records the version (`_version`) of each row that an op acts on when a guard covers that op. The writer compares these versions with the rows in its transaction before the first op. When a row changed, the writer runs nothing and refuses the write with `write_conflict`. The server then runs the guards again on the new state and sends the write again, at most 3 attempts in all. After the third conflict the caller gets `write_conflict`, which is not stored with the write key, so the same write can go again. Example: one write sets the text of a card to a group text with a bad member, and at the same time another write sets its `kind` to `group`. Each passes its guard on the last commit; the second to reach the writer gets `write_conflict`, its guards run again on the row that the first write left, and the member check refuses it.
 - Each attempt runs the guards again, so their log lines can come one time for each attempt. A guard cannot use KV or enqueue a job, so a retry repeats no other effect.
+- After the third conflict, each surface gives `write_conflict` as a temporary answer. The server did not run the write, so the caller can send it again:
+  - The sync connection: `write_conflict` is a transient code of the client. The offline queue keeps the write and sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. An optimistic change stays on the screen, and the app gets no error. A write with no queue goes again up to 5 times, as after `server_busy`.
+  - The HTTP data API: 409 with the code `write_conflict`. The code tells it from `conflict`, which is final.
+  - A route or a function: see the next item.
+  - DAV: 503 with `Retry-After: 1`. A DAV client sends a 503 again, but it takes a 409 of a PUT as a final error.
+- Server code gets the same retries in the server: a write of `ctx.db` in a route, a write of `db.as(user)` in a job or in an `after` hook, and the write of a function's caller. After the third conflict the call throws `write_conflict`, and the code can catch it. If the code does not catch it:
+  - A route answers 409 with the code `write_conflict`. A function call gives `write_conflict` to the client.
+  - In a job, the throw is a failed run. The job runs again by its retry rule (`--job-attempts`, `--job-retry-base-ms`). The write key of the run does not hold the conflict, so the next run sends the write again.
+  - A write inside a transaction (`tx.as(user)`, and the `db.as(user)` of a `before` or `beforeCommit` hook) runs its guards in the writer. It never gets `write_conflict`.
 - The check covers only the rows that the ops write. A guard that reads other rows (for example, "at most one pinned note for each user", where two writes pin two notes) can still pass two writes that together break the rule. Put a rule that needs consistency across rows in a `beforeCommit` hook or in a transaction (`tx.as(user)`): there the writer runs one write at a time.
 
 **Changes.** `changes()` gives the handle for sync tokens.
@@ -3875,7 +3884,7 @@ await queue.whenIdle()
 ```
 
 - `status().entries` counts a write from its creation, before it is stored on the device. A reload or a closed tab before the store step ends loses that write. An app that shows "saved" waits for the write's `stored` (for a collection write, its transaction settles then), as the example's `queue-saving` count does.
-- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `write_conflict`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
 - `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
 - `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
 - `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
@@ -3912,7 +3921,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
 | `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
-| `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `storage`, `hook_timeout`, `server_busy`, `write_conflict` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
 | No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |

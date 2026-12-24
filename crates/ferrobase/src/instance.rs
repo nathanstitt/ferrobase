@@ -373,27 +373,40 @@ impl Instance {
         let (kill_writer, hold_job_ends) = (kill_writer && port.is_some(), hold_job_ends && port.is_some());
         #[cfg(feature = "test-support")]
         if hold_after_guards && port.is_some() {
-            // The first line arms the hold (the writes of the setup of a test run before it), the second one lets the
-            // held write go on. A database that has gone ends the seam.
+            // A line `arm` holds the next user's write after its guards (the writes of the setup of a test run before
+            // it). Each other line lets the oldest held write go on. An arm before the release of the write before it
+            // holds the next attempt of that write (plan dav-4, Task 3e). The end of stdin, or a database that has gone,
+            // ends the seam and lets each held write go on.
             let held = Arc::downgrade(&database);
             ferrobase_log::spawn(async move {
                 let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut releases: std::collections::VecDeque<std::sync::mpsc::Sender<()>> = std::collections::VecDeque::new();
                 let mut line = String::new();
-                let _ = tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await;
-                let Some(ferrobase_data::GuardHold { reached, release }) =
-                    held.upgrade().map(|database| database.hold_after_guards_for_tests(1))
-                else {
-                    return;
-                };
-                tracing::info!(event = "guards_armed", "the next write after its guards waits (--test-hold-after-guards)");
-                ferrobase_log::spawn_blocking(move || {
-                    if reached.recv().is_ok() {
-                        tracing::info!(event = "guards_held", "a write waits after its guards (--test-hold-after-guards)");
+                loop {
+                    line.clear();
+                    match tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
                     }
-                });
-                line.clear();
-                let _ = tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await;
-                let _ = release.send(());
+                    if line.trim() != "arm" {
+                        if let Some(release) = releases.pop_front() {
+                            let _ = release.send(());
+                        }
+                        continue;
+                    }
+                    let Some(ferrobase_data::GuardHold { reached, release }) =
+                        held.upgrade().map(|database| database.hold_after_guards_for_tests(1))
+                    else {
+                        return;
+                    };
+                    tracing::info!(event = "guards_armed", "the next write after its guards waits (--test-hold-after-guards)");
+                    ferrobase_log::spawn_blocking(move || {
+                        if reached.recv().is_ok() {
+                            tracing::info!(event = "guards_held", "a write waits after its guards (--test-hold-after-guards)");
+                        }
+                    });
+                    releases.push_back(release);
+                }
             });
         }
         #[cfg(feature = "test-support")]

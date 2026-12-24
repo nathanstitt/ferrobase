@@ -498,7 +498,9 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
         "insufficient_scope" => app(403),
         "not_found" => app(404),
-        "conflict" => app(409),
+        // `write_conflict` (plan dav-4, Task 3e): a row that a guard read changed in each attempt of a `ctx.db` write.
+        // Nothing was written; the code tells it from `conflict`, so the client can send the request again.
+        "conflict" | "write_conflict" => app(409),
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
         "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),

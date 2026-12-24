@@ -675,15 +675,66 @@ fn race(dav: &DavApp, log: &dav_support::ServerLog, stdin: &mut std::process::Ch
     use std::io::Write as _;
     let ann = &dav.seeded.ann;
     let [first, second] = sets;
-    writeln!(stdin).unwrap();
+    writeln!(stdin, "arm").unwrap();
     log.first_of(&["guards_armed"]);
     std::thread::scope(|scope| {
         let w1 = ferrobase_log::spawn_scoped(scope, || dav.sync_write(ann, json!([card_update(key, first)])));
         log.first_of(&["guards_held"]);
         let w2 = dav.sync_write(ann, json!([card_update(key, second)]));
-        writeln!(stdin).unwrap();
+        writeln!(stdin, "release").unwrap();
         [w1.join().unwrap(), w2]
     })
+}
+
+/// The answer of a PUT of `p02-changed.vcf` over Ann's card `new.vcf` (made by a PUT of `p01-new.vcf`) whose row changes
+/// after the guards of each of the first `conflicts` attempts of the write: a web update of the card (`note`) between the
+/// hold after the guards and the writer. Before the release of attempt `n`, the test arms the hold of attempt `n + 1`.
+fn put_with_conflicts(conflicts: usize) -> (DavApp, DavAnswer) {
+    use std::io::Write as _;
+    let (dav, log, mut stdin) = DavApp::start_held_guards();
+    let (ann, client) = (dav.seeded.ann.clone(), dav.client(ANN));
+    let path = card(&ann, &dav.seeded.ann_book, "new.vcf");
+    let made = put(&client, &path, &fixture("p01-new.vcf"), &[]);
+    assert_eq!(made.status, 201, "{}", shown(&made));
+    let id = card_named(&dav, &ann, &dav.seeded.ann_book, "new.vcf").unwrap_or_else(|| panic!("no row"))["id"].clone();
+    if conflicts > 0 {
+        writeln!(stdin, "arm").unwrap();
+        log.first_of(&["guards_armed"]);
+    }
+    let answer = std::thread::scope(|scope| {
+        let changed = ferrobase_log::spawn_scoped(scope, || put(&client, &path, &fixture("p02-changed.vcf"), &[]));
+        for number in 0..conflicts {
+            log.first_of(&["guards_held"]);
+            let op = json!({ "op": "update", "collection": "contacts/cards", "id": id, "set": { "note": format!("between {number}") } });
+            web_write(&dav, &ann, json!([op]));
+            if number + 1 < conflicts {
+                writeln!(stdin, "arm").unwrap();
+                log.first_of(&["guards_armed"]);
+            }
+            writeln!(stdin, "release").unwrap();
+        }
+        changed.join().unwrap()
+    });
+    (dav, answer)
+}
+
+/// Plan dav-4, Task 3e (choice 3, condition c): a card PUT whose row changes after the guards of each of its 3 attempts
+/// is 503 with `Retry-After: 1`, because a DAV client sends a 503 again and takes a 409 of a PUT as final. Nothing of
+/// the PUT is stored. The twin: with 2 conflicts, attempt 3 stores the PUT (204).
+#[test]
+fn a_card_put_whose_row_changes_in_each_attempt_is_503_with_retry_after() {
+    let (dav, answer) = put_with_conflicts(3);
+    assert_eq!(answer.status, 503, "{}", shown(&answer));
+    assert_eq!(answer.header("retry-after"), Some("1"));
+    let ann = &dav.seeded.ann;
+    let row = card_named(&dav, ann, &dav.seeded.ann_book, "new.vcf").unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&row["full_name"], &row["note"]), (&json!("Pia Put"), &json!("between 2")), "the PUT stored nothing");
+
+    let (dav, answer) = put_with_conflicts(2);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let ann = &dav.seeded.ann;
+    let row = card_named(&dav, ann, &dav.seeded.ann_book, "new.vcf").unwrap_or_else(|| panic!("no row"));
+    assert_eq!(row["full_name"], "Pia Changed", "the twin is stored after its retries");
 }
 
 /// V12g (plan dav-4, Task 3d; S2): two writes of one card that come at the same time cannot make a bad group. W1 sets

@@ -102,6 +102,9 @@ pub(crate) fn refusal(status: u16, code: &'static str) -> DavError {
     DavError::Status { status, precondition: None, code }
 }
 
+/// The seconds of `Retry-After` of a write whose guarded rows changed in each attempt of the server.
+const WRITE_CONFLICT_RETRY_AFTER: u64 = 1;
+
 /// The refusal of a write of a data handle that is not `Stale` (the caller judges a stale row itself).
 pub(crate) fn write_refusal(error: &DataError) -> DavError {
     match error {
@@ -114,6 +117,9 @@ pub(crate) fn write_refusal(error: &DataError) -> DavError {
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),
         DataError::NotFound => refusal(404, "not_found"),
+        // A row that a guard read changed in each attempt of the server (`write_conflict`, plan dav-4, Task 3e): nothing
+        // was written. 503 with `Retry-After`, because a DAV client sends a 503 again and takes a 409 of a PUT as final.
+        DataError::WriteConflict => DavError::Busy { retry_after: WRITE_CONFLICT_RETRY_AFTER },
         error => read_error(error),
     }
 }

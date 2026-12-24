@@ -20,8 +20,9 @@ export const STALLED_AFTER = 3
 /** The longest wait of a queued write after `rate_limited` answers in a row (the wait doubles from `RATE_RETRY_MS`). */
 export const RATE_RETRY_MAX_MS = 30_000
 // `server_error` is not here (a ruling for the merge with 3a): a hook that throws throws again, so the write is refused
-// and kept in the refused list, where the app can send it again.
-export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_timeout', 'server_busy'])
+// and kept in the refused list, where the app can send it again. `write_conflict` (Ferrobase plan dav-4, Task 3e): a row
+// that a guard read changed in each attempt of the server; the server ran nothing and did not keep it with the key.
+export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_timeout', 'server_busy', 'write_conflict'])
 
 /** The frame limit before the first `ready` (the core does not import connection.ts). */
 const FIRST_MAX_FRAME_BYTES = 1_048_576

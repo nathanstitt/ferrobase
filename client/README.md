@@ -77,7 +77,7 @@ try {
 }
 ```
 
-The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+The client sends a write again, with its key, after `server_busy`, after `hook_timeout` and after `write_conflict` (a row that a guard read changed in each attempt of the server, so the server did not run the write): up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. A queued write goes again with no such limit, and its optimistic change stays on the screen with no error (main README, "Offline writes"). It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
 
 ## Server functions: `call()`
 
