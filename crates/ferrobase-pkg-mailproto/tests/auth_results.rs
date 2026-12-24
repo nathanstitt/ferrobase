@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_pkg_mailproto::auth_results::{
-    AUTH_DEADLINE, Aligned, ArcResult, AuthResult, AuthResults, DkimResult, DmarcCause, DmarcPolicy, DmarcResult, IprevResult,
-    MAX_DKIM_CHECKED, MAX_PVALUE, SpfResult,
+    AUTH_DEADLINE, Aligned, ArcResult, AuthCheck, AuthResult, AuthResults, DkimResult, DmarcCause, DmarcPolicy, DmarcResult, DnsBridge,
+    IprevResult, MAX_DKIM_CHECKED, MAX_PVALUE, SpfResult,
 };
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
@@ -287,6 +287,44 @@ async fn arc_results() {
     table["fail"] = json!({ "arc._domainkey.list.test": "failed" });
     let (results, _) = check(&table, &raw, &envelope(GOOD, "ann@a.test")).await;
     assert_eq!(results.arc, ArcResult { result: AuthResult::TempError, sealers: Vec::new() }, "a failed key lookup: {results:?}");
+}
+
+/// Task 8 fix round 1 (the order of the ARC sealers, for the override of the DMARC action): a chain of two sets, the
+/// older by `evil.test` (`i=1`) and the newer by `list.test` (`i=2`), gives the sealers newest first. The twin: the
+/// other order of sealing gives the other order.
+#[tokio::test]
+async fn arc_sealers_are_newest_first() {
+    let mut table = table();
+    table["txt"]["arc._domainkey.evil.test"] = json!([rsa_record("rsa2048")]);
+    for (order, expected) in
+        [(["evil.test", "list.test"], ["list.test", "evil.test"]), (["list.test", "evil.test"], ["evil.test", "list.test"])]
+    {
+        let mut raw = signed(BODY);
+        for sealer in order {
+            raw = sealed_after_check(&table, &raw, sealer).await;
+        }
+        let (results, _) = check(&table, &raw, &envelope(GOOD, "ann@a.test")).await;
+        let sealers = expected.iter().map(|sealer| (*sealer).to_string()).collect();
+        assert_eq!(results.arc, ArcResult { result: AuthResult::Pass, sealers }, "sealed in the order {order:?}: {results:?}");
+    }
+}
+
+/// `raw` with one ARC set of `sealer` (selector `arc`, the `rsa2048` key) on top, sealed after an ARC check of `raw`
+/// from the DNS of `table`, so that a set after the first has `cv=pass`.
+async fn sealed_after_check(table: &Value, raw: &str, sealer: &str) -> String {
+    let dns = Arc::new(FakeDns::from_json(table).expect("the table"));
+    let mut bridge = DnsBridge::new(dns as Arc<dyn Dns>).expect("a bridge");
+    bridge.prepare(GOOD.parse().expect("an address"), "mx.b.test", "ann@a.test", "a.test", raw.as_bytes()).await;
+    let message = AuthenticatedMessage::parse(raw.as_bytes()).expect("a message");
+    let arc = bridge.resolver().verify_arc(bridge.parameters(AuthCheck::Arc, &message)).await;
+    let results = AuthenticationResults::new(sealer);
+    let set = ArcSealer::from_key(rsa("rsa2048"))
+        .domain(sealer)
+        .selector("arc")
+        .headers(SIGNED)
+        .seal(&message, &results, &arc)
+        .expect("an ARC set");
+    format!("{}{raw}", set.to_header())
 }
 
 /// A5 (RFC 8601 2.7.3): the PTR name `mx.b.test` whose A record is the client is `pass` with the name; a PTR name whose

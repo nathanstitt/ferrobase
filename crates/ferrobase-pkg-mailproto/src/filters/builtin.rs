@@ -1,5 +1,5 @@
 //! The built-in filter (spec 14.1 step 1; plan mail-3 rulings 14, 15, 28): the heuristics with their fixed scores, the
-//! DNSBL score and the DMARC action, then the thresholds. It does no I/O.
+//! DNSBL score and the DMARC action. It does no I/O and applies no threshold (the chain does, at its end).
 //!
 //! The scores are constants of this file: they need tuning with real mail, and a change is one commit (ruling 14).
 
@@ -10,7 +10,7 @@ use crate::model::Verdict;
 use crate::settings::{DmarcAction, DnsblAction, MailSettings};
 use crate::store::parse::{ParsedMessage, a_label};
 
-use super::{FilterInput, FilterResult, apply_thresholds};
+use super::{FilterInput, FilterResult};
 
 /// The most reason codes of a result (spec 14.1). The later reasons are not kept; their scores count.
 pub const MAX_REASONS: usize = 16;
@@ -51,15 +51,17 @@ pub const TWO_DOMAINS_TEXT: &str = "Multiple From domains";
 /// The longest DNS name that the reply text of a DMARC refusal names.
 const MAX_REPLY_DOMAIN: usize = 253;
 
-/// The result of the built-in filter for `input`: the heuristics of ruling 14, the DNSBL score, the DMARC action of
-/// ruling 15 (with the ARC override) and the thresholds ([`apply_thresholds`]). The DMARC action reads the cause of
-/// ruling 28: `two_domains` is always a refusal, and `from` and `internal` are a fail with the kept policy. A
+/// The result of the built-in filter for `input`: the score of the heuristics of ruling 14 and of the DNSBL, and the
+/// action verdict of the DMARC action of ruling 15 (with the ARC override). It applies no threshold: the chain applies
+/// them one time, after its last step ([`super::apply_thresholds`]; fix round 1, I1). The DMARC action reads the cause
+/// of ruling 28: `two_domains` is always a refusal, and `from` and `internal` are a fail with the kept policy. A
 /// `temperror` or a `permerror` with no cause has no DMARC action (security C41, pre-flight F12).
 #[must_use]
 pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> FilterResult {
     let parsed = input.parsed;
     let mut result = FilterResult {
         verdict: Verdict::Accept,
+        action: Verdict::Accept,
         score: 0.0,
         reasons: Vec::new(),
         smtp_code: None,
@@ -71,7 +73,7 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
         (NO_MESSAGE_ID, parsed.message_id.is_none()),
         (OWN_DOMAIN_DMARC_FAIL, from_is_ours(parsed, input.our_domains) && dmarc_failed(input.auth)),
         (DISPLAY_NAME_ADDRESS, display_name_address(parsed)),
-        (EXECUTABLE_ATTACHMENT, parsed.parts.iter().filter_map(|part| part.name.as_deref()).any(is_executable_name)),
+        (EXECUTABLE_ATTACHMENT, parsed.file_names.iter().any(|name| is_executable_name(name))),
         (MANY_RECIPIENTS, parsed.to_addresses.len().saturating_add(parsed.cc_addresses.len()) > MAX_RECIPIENTS),
         (IP_LINK_ONLY, is_ip_link_only(&parsed.body_text)),
     ];
@@ -90,15 +92,16 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
     match dmarc_action(&mut result.auth, settings) {
         Action::None => {}
         Action::Junk(reason) => {
-            add(&mut result, reason, 0.0);
+            add_action_reason(&mut result, reason);
+            result.action = Verdict::Junk;
             result.verdict = Verdict::Junk;
         }
         Action::Reject(text) => {
-            add(&mut result, DMARC_REJECT, 0.0);
-            result.reject(&text);
+            add_action_reason(&mut result, DMARC_REJECT);
+            result.reject_action(&text);
         }
     }
-    apply_thresholds(result, settings)
+    result
 }
 
 /// Adds `score` to the score of `result`, and `reason` to its reasons while it has fewer than [`MAX_REASONS`].
@@ -107,6 +110,13 @@ fn add(result: &mut FilterResult, reason: &str, score: f64) {
     if result.reasons.len() < MAX_REASONS {
         result.reasons.push(reason.to_string());
     }
+}
+
+/// Adds the reason of an action. It always has a place (review M1): with [`MAX_REASONS`] reasons already, the last
+/// score reason goes, so the index row always shows why the action was taken.
+fn add_action_reason(result: &mut FilterResult, reason: &str) {
+    result.reasons.truncate(MAX_REASONS.saturating_sub(1));
+    result.reasons.push(reason.to_string());
 }
 
 /// The DMARC action of one message (ruling 15).
@@ -137,7 +147,8 @@ fn dmarc_action(auth: &mut AuthResults, settings: &MailSettings) -> Action {
     if auth.dmarc.cause == Some(DmarcCause::TwoDomains) {
         return Action::Reject(TWO_DOMAINS_TEXT.to_string());
     }
-    if !counts_as_fail(auth) {
+    // With `p=none` there is no action, so there is also no override to record (review M4).
+    if !counts_as_fail(auth) || auth.dmarc.policy == DmarcPolicy::None {
         return Action::None;
     }
     if arc_trusted(auth, &settings.arc_trusted_sealers) {

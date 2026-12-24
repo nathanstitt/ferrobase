@@ -143,6 +143,11 @@ pub struct ParsedMessage {
     pub snippet: String,
     /// A part with disposition `attachment`, or a named part that is not `text/*` (ruling 16).
     pub has_attachments: bool,
+    /// Each file name of each entry of the part list: the `filename` of Content-Disposition and the `name` of
+    /// Content-Type (both, when both are given), decoded (RFC 2231, RFC 2047). A name above [`MAX_ID_BYTES`] keeps its
+    /// last bytes, so its extension stays. The built-in filter reads them (ruling 14, `executable_attachment`); a client
+    /// can show and save either name.
+    pub file_names: Vec<String>,
     /// The number of `Received` headers of the message.
     pub received_count: usize,
     /// The first `text/calendar` part of the message, with its method.
@@ -185,6 +190,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         calendar_part(part, limits.max_text_bytes)
     });
     let has_attachments = walked.iter().any(|item| is_attachment(&item.entry));
+    let file_names = walked.iter().flat_map(|item| item.names.iter().cloned()).collect();
     let html_part = entry_id(html);
     let mut parts: Vec<PartEntry> = walked.into_iter().map(|item| item.entry).collect();
     if parts.is_empty() {
@@ -219,6 +225,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         html_part,
         other_parts,
         has_attachments,
+        file_names,
         received_count: headers.all(HeaderName::Received).count(),
         calendar,
         parse_ok: true,
@@ -369,6 +376,8 @@ fn display_name(name: &str) -> String {
 /// One entry of the part list, with the part that it came from.
 struct Walked {
     entry: PartEntry,
+    /// The file names of the part ([`ParsedMessage::file_names`]).
+    names: Vec<String>,
     part: PartId,
     /// The part is inside a `message/rfc822` part of the message.
     in_message: bool,
@@ -398,13 +407,27 @@ fn walk<'m>(raw: &[u8], root: MessagePart<'m>, max_parts: usize) -> Vec<Walked> 
         let Some(entry) = entry(raw, part, id.clone()) else {
             continue;
         };
-        out.push(Walked { entry, part: part.id(), in_message });
+        out.push(Walked { entry, names: file_names(part), part: part.id(), in_message });
         if let Some(nested) = part.nested() {
             let inner = nested.root_part();
             stack.push((inner, slot(id, inner), true));
         }
     }
     out
+}
+
+/// The file names of `part`: the `filename` of Content-Disposition and the `name` of Content-Type, each one not empty,
+/// each cut to its last [`MAX_ID_BYTES`] bytes (the extension is at the end).
+fn file_names(part: MessagePart<'_>) -> Vec<String> {
+    let disposition = part.content_disposition().and_then(|disposition| disposition.attribute("filename"));
+    let content_type = part.content_type().and_then(|content_type| content_type.attribute("name"));
+    [disposition, content_type].into_iter().flatten().filter(|name| !name.is_empty()).map(|name| cut_front(name, MAX_ID_BYTES)).collect()
+}
+
+/// The last at most `max` bytes of the text, from a character boundary.
+fn cut_front(text: &str, max: usize) -> String {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max));
+    text.get(start..).unwrap_or_default().to_string()
 }
 
 /// The id of a part that is the root of a message: the prefix itself for a multipart, else `<prefix>.1` (or `1` at the
@@ -492,6 +515,7 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
         other_parts: Vec::new(),
         snippet: String::new(),
         has_attachments: false,
+        file_names: Vec::new(),
         received_count: 0,
         calendar: None,
         parse_ok: false,

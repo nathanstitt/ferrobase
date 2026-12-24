@@ -48,9 +48,14 @@ pub struct FilterInput<'a> {
 /// The result of the chain, or of the steps so far.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilterResult {
-    /// The verdict.
+    /// The verdict. At the end of the chain, the final verdict: the stronger of [`FilterResult::action`] and the
+    /// thresholds of the score ([`apply_thresholds`]). Before that (the result of [`builtin::score_message`] and of
+    /// each step), the same as `action`.
     pub verdict: Verdict,
-    /// The score.
+    /// The action verdict: the verdict that a step gave by a rule, not by the score (the DMARC action, `two_domains`;
+    /// from Task 9 a virus or a `tempfail`; from Task 10 the verdict of a filter). The score never lowers it.
+    pub action: Verdict,
+    /// The score. A later step can replace it (rspamd, a registry entry); the thresholds read it at the end.
     pub score: f64,
     /// The reason codes, at most [`builtin::MAX_REASONS`], in the order of the steps.
     pub reasons: Vec<String>,
@@ -65,16 +70,33 @@ pub struct FilterResult {
 }
 
 impl FilterResult {
-    /// A `reject` with the code [`REJECT_CODE`] and the reply text `text`.
-    fn reject(&mut self, text: &str) {
+    /// The action `reject` with the code [`REJECT_CODE`] and the reply text `text`.
+    fn reject_action(&mut self, text: &str) {
+        self.action = Verdict::Reject;
         self.verdict = Verdict::Reject;
         self.smtp_code = Some(REJECT_CODE.to_string());
         self.smtp_text = Some(text.to_string());
     }
 
-    /// True when no later step runs (ruling 16): a `reject` or a `tempfail`.
-    fn ends_chain(&self) -> bool {
-        matches!(self.verdict, Verdict::Reject | Verdict::Tempfail)
+    /// True when no later step runs (ruling 16, fix round 1): a `tempfail` action, and on port 25 a `reject` action.
+    /// On the webhook path the message is stored (as `junk`), so a `reject` action does not end the chain: ClamAV
+    /// scans the copy, and a virus is stored as `virus`. A score above `rejectScore` never ends the chain: a later step
+    /// can replace the score.
+    fn ends_chain(&self, path: InboundPath) -> bool {
+        match self.action {
+            Verdict::Tempfail => true,
+            Verdict::Reject => path == InboundPath::Smtp,
+            _ => false,
+        }
+    }
+}
+
+/// The order of the verdicts that the thresholds can give: `accept` < `junk` < `reject`.
+fn rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Accept => 0,
+        Verdict::Junk => 1,
+        _ => 2,
     }
 }
 
@@ -102,15 +124,16 @@ impl Step {
     }
 }
 
-/// The chain of spec 14.1; each step can end it. The built-in filter runs first; its `reject` ends the chain, so no
-/// later step is called (ruling 16). After the last step the thresholds apply ([`apply_thresholds`]). On the webhook
-/// path a `reject` or a `tempfail` becomes `junk` (ruling 17): the provider accepted the message already, and the
-/// sender cannot get the reply.
+/// The chain of spec 14.1; each step can end it. The built-in filter runs first. On port 25 its `reject` action ends
+/// the chain, so no later step is called (ruling 16); on the webhook path the later steps still run (fix round 1, I2).
+/// After the last step the thresholds apply, one time ([`apply_thresholds`]). On the webhook path a `reject` or a
+/// `tempfail` becomes `junk` (ruling 17): the provider accepted the message already, and the sender cannot get the
+/// reply.
 pub async fn run_chain(inst: &MailInstance, input: &FilterInput<'_>, path: InboundPath) -> FilterResult {
     let settings = &inst.settings;
     let mut result = builtin::score_message(input, settings);
     for step in LATER_STEPS {
-        if result.ends_chain() {
+        if result.ends_chain(path) {
             break;
         }
         inst.note_filter_step();
@@ -120,18 +143,34 @@ pub async fn run_chain(inst: &MailInstance, input: &FilterInput<'_>, path: Inbou
     on_path(result, path)
 }
 
-/// The thresholds of spec 14.1: a score above `rejectScore` is `reject`, a score above `junkScore` is `junk`. They only
-/// raise a verdict: a `junk` stays `junk` with a low score (a DMARC action), and a `reject`, `tempfail`, `discard` or
-/// `virus` of a step does not change (ruling 16).
+/// The final verdict (spec 14.1, ruling 14, fix round 1 I1): the stronger of the action and the verdict of the score,
+/// where a score above `rejectScore` is `reject` and a score above `junkScore` is `junk` (a strict "above"). The score
+/// never lowers an action: a `tempfail`, `discard` or `virus` action is the final verdict (ruling 16). A `reject` of the
+/// score gets the code [`REJECT_CODE`] and [`SCORE_REJECT_TEXT`]; a `reject` action keeps its own text.
 #[must_use]
 pub fn apply_thresholds(mut result: FilterResult, settings: &MailSettings) -> FilterResult {
-    if !matches!(result.verdict, Verdict::Accept | Verdict::Junk) {
+    if matches!(result.action, Verdict::Tempfail | Verdict::Discard | Verdict::Virus) {
+        result.verdict = result.action;
         return result;
     }
-    if result.score > settings.reject_score {
-        result.reject(SCORE_REJECT_TEXT);
+    let by_score = if result.score > settings.reject_score {
+        Verdict::Reject
     } else if result.score > settings.junk_score {
-        result.verdict = Verdict::Junk;
+        Verdict::Junk
+    } else {
+        Verdict::Accept
+    };
+    result.verdict = if rank(by_score) > rank(result.action) { by_score } else { result.action };
+    match (result.verdict, result.action) {
+        (Verdict::Reject, Verdict::Reject) => {}
+        (Verdict::Reject, _) => {
+            result.smtp_code = Some(REJECT_CODE.to_string());
+            result.smtp_text = Some(SCORE_REJECT_TEXT.to_string());
+        }
+        _ => {
+            result.smtp_code = None;
+            result.smtp_text = None;
+        }
     }
     result
 }
@@ -139,7 +178,7 @@ pub fn apply_thresholds(mut result: FilterResult, settings: &MailSettings) -> Fi
 /// `result` for the path of the message: on the webhook path a `reject` or a `tempfail` is `junk`, with no SMTP code
 /// (ruling 17).
 fn on_path(mut result: FilterResult, path: InboundPath) -> FilterResult {
-    if path == InboundPath::Webhook && result.ends_chain() {
+    if path == InboundPath::Webhook && matches!(result.verdict, Verdict::Reject | Verdict::Tempfail) {
         result.verdict = Verdict::Junk;
         result.smtp_code = None;
         result.smtp_text = None;

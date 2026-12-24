@@ -14,7 +14,7 @@ use ferrobase_pkg_mailproto::auth_results::{
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
 use ferrobase_pkg_mailproto::filters::builtin::{MAX_REASONS, SCORES, score_message};
-use ferrobase_pkg_mailproto::filters::{FilterInput, FilterResult, InboundPath, run_chain};
+use ferrobase_pkg_mailproto::filters::{FilterInput, FilterResult, InboundPath, SCORE_REJECT_TEXT, apply_thresholds, run_chain};
 use ferrobase_pkg_mailproto::instance::MailInstance;
 use ferrobase_pkg_mailproto::model::Verdict;
 use ferrobase_pkg_mailproto::settings::MailSettings;
@@ -106,6 +106,11 @@ fn score(raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, settings: &MailSet
     let ours = ours();
     let input = FilterInput { envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     score_message(&input, settings)
+}
+
+/// [`score`] with the thresholds of the end of the chain.
+fn finished(raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, settings: &MailSettings) -> FilterResult {
+    apply_thresholds(score(raw, auth, dnsbl, settings), settings)
 }
 
 /// The DNSBL result of the zones `zones`.
@@ -224,35 +229,86 @@ fn each_heuristic_scores() {
 /// B2: the thresholds are strict "above": a sum of 6 is `accept`, 6.5 is `junk`, 15 is `junk`, 15.5 is `reject` with
 /// the code `5.7.1`. The sums come from the heuristics and the DNSBL score; the settings `junkScore` and
 /// `rejectScore` move the thresholds.
+///
+/// The built-in filter gives the raw score and applies no threshold (fix round 1, I1): the thresholds apply once, at the
+/// end of the chain ([`apply_thresholds`]).
 #[test]
 fn the_thresholds() {
     // `own_domain_dmarc_fail` (5) and `no_date` (1): 6.
     let own = String::from_utf8(fixture("own-domain.eml")).expect("UTF-8").replacen("Date: Wed, 23 Dec 2026 10:00:00 +0000\n", "", 1);
     let auth = failing("a.test", DmarcPolicy::None);
-    let six = score(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[]));
+    let six = finished(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[]));
     assert_eq!((six.verdict, six.score), (Verdict::Accept, 6.0), "{six:?}");
 
     let half = settings(&[("dnsbl.action", "score"), ("dnsbl.score", "0.5")]);
-    let junk = score(own.as_bytes(), &auth, &listed(&["bl.test"]), &half);
-    assert_eq!((junk.verdict, junk.score), (Verdict::Junk, 6.5), "{junk:?}");
+    let junk = finished(own.as_bytes(), &auth, &listed(&["bl.test"]), &half);
+    assert_eq!((junk.verdict, junk.action, junk.score), (Verdict::Junk, Verdict::Accept, 6.5), "{junk:?}");
     assert_eq!((junk.smtp_code.as_deref(), junk.smtp_text.as_deref()), (None, None), "{junk:?}");
 
     let clean = fixture("clean.eml");
     let pass = passing("b.test");
     for (dnsbl_score, verdict) in [("6", Verdict::Accept), ("6.5", Verdict::Junk), ("15", Verdict::Junk), ("15.5", Verdict::Reject)] {
         let settings = settings(&[("dnsbl.action", "score"), ("dnsbl.score", dnsbl_score)]);
-        let result = score(&clean, &pass, &listed(&["bl.test"]), &settings);
+        let built_in = score(&clean, &pass, &listed(&["bl.test"]), &settings);
+        assert_eq!((built_in.verdict, built_in.action), (Verdict::Accept, Verdict::Accept), "no threshold yet: {built_in:?}");
+        assert_eq!(built_in.smtp_code, None, "{dnsbl_score}: {built_in:?}");
+        let result = apply_thresholds(built_in, &settings);
         assert_eq!(result.verdict, verdict, "{dnsbl_score}: {result:?}");
         let code = (verdict == Verdict::Reject).then_some("5.7.1");
         assert_eq!(result.smtp_code.as_deref(), code, "{dnsbl_score}: {result:?}");
-        assert_eq!(result.smtp_text.is_some(), code.is_some(), "{dnsbl_score}: {result:?}");
+        let text = code.map(|_| SCORE_REJECT_TEXT);
+        assert_eq!(result.smtp_text.as_deref(), text, "{dnsbl_score}: {result:?}");
     }
 
     // The settings move the thresholds: 6 is above a junkScore of 5.5 and above a rejectScore of 5.9.
-    let result = score(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[("junkScore", "5.5")]));
+    let result = finished(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[("junkScore", "5.5")]));
     assert_eq!(result.verdict, Verdict::Junk, "{result:?}");
-    let result = score(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[("rejectScore", "5.9")]));
+    let result = finished(own.as_bytes(), &auth, &DnsblResult::default(), &settings(&[("rejectScore", "5.9")]));
     assert_eq!((result.verdict, result.smtp_code.as_deref()), (Verdict::Reject, Some("5.7.1")), "{result:?}");
+}
+
+/// Fix round 1, I1: a later step that replaces the score (rspamd, Task 9) decides with the new score, and an action
+/// stays. A built-in score of 16 replaced by 2 is `accept`; a DMARC `junk` replaced by a score of 0 stays `junk`; a
+/// DMARC `reject` with a score of 0 stays `reject` with its own text.
+#[test]
+fn a_later_score_replaces_the_built_in_score() {
+    let settings = settings(&[("dnsbl.action", "score"), ("dnsbl.score", "16")]);
+    let clean = fixture("clean.eml");
+    let mut result = score(&clean, &passing("b.test"), &listed(&["bl.test"]), &settings);
+    assert_eq!((result.action, result.score), (Verdict::Accept, 16.0), "{result:?}");
+    result.score = 2.0;
+    let result = apply_thresholds(result, &settings);
+    assert_eq!((result.verdict, result.smtp_code.as_deref()), (Verdict::Accept, None), "{result:?}");
+
+    let mut result = score(&clean, &failing("b.test", DmarcPolicy::Quarantine), &DnsblResult::default(), &settings);
+    assert_eq!(result.action, Verdict::Junk, "{result:?}");
+    result.score = 0.0;
+    let result = apply_thresholds(result, &settings);
+    assert_eq!(result.verdict, Verdict::Junk, "the action stays: {result:?}");
+
+    let mut result = score(&clean, &failing("b.test", DmarcPolicy::Reject), &DnsblResult::default(), &settings);
+    result.score = 0.0;
+    let result = apply_thresholds(result, &settings);
+    assert_eq!((result.verdict, result.smtp_code.as_deref()), (Verdict::Reject, Some("5.7.1")), "{result:?}");
+    assert_eq!(result.smtp_text.as_deref(), Some("DMARC policy of b.test rejects the message"), "{result:?}");
+}
+
+/// Fix round 1, I1: a score above `rejectScore` with no action does not end the chain at the built-in filter (a later
+/// step can still change the score); the final verdict is `reject` after the last step.
+#[tokio::test]
+async fn a_score_reject_does_not_end_the_chain() {
+    let (h, inst) = instance(&[("dnsbl.action", "score"), ("dnsbl.score", "16")]).await;
+    let steps = inst.filter_steps();
+    let raw = fixture("clean.eml");
+    let result = chain_with(&inst, &raw, &passing("b.test"), &listed(&["bl.test"]), InboundPath::Smtp).await;
+    assert_eq!(*steps.borrow(), 3, "ClamAV, rspamd and the registry run");
+    assert_eq!(
+        (result.verdict, result.action, result.smtp_code.as_deref()),
+        (Verdict::Reject, Verdict::Accept, Some("5.7.1")),
+        "{result:?}"
+    );
+    assert_eq!(result.smtp_text.as_deref(), Some(SCORE_REJECT_TEXT), "{result:?}");
+    drop(h);
 }
 
 /// B3: the DMARC action (ruling 15, 28; pre-flight F12; security C41).
@@ -264,7 +320,7 @@ fn the_dmarc_action() {
     let junk = settings(&[("dmarcReject", "junk")]);
     let text = "DMARC policy of b.test rejects the message";
     let refused = |result: &FilterResult, case: &str, reply: &str| {
-        assert_eq!(result.verdict, Verdict::Reject, "{case}: {result:?}");
+        assert_eq!((result.verdict, result.action), (Verdict::Reject, Verdict::Reject), "{case}: {result:?}");
         assert_eq!(result.smtp_code.as_deref(), Some("5.7.1"), "{case}: {result:?}");
         assert_eq!(result.smtp_text.as_deref(), Some(reply), "{case}: {result:?}");
         assert_eq!(reasons(result), ["dmarc_reject"], "{case}: {result:?}");
@@ -368,6 +424,12 @@ async fn arc_override() {
         assert_eq!(result.auth.dmarc.r#override, None, "{case}: {result:?}");
     }
 
+    // Fix round 1 (review M4): with `p=none` there is no action to turn off, so no override is written.
+    let mut quiet = with_arc(AuthResult::Pass, &["list.test"]);
+    quiet.dmarc.policy = DmarcPolicy::None;
+    let result = score(&raw, &quiet, &none, &trusted);
+    assert_eq!((result.verdict, result.auth.dmarc.r#override), (Verdict::Accept, None), "p=none: {result:?}");
+
     let mut two = with_arc(AuthResult::Pass, &["list.test"]);
     two.dmarc.result = AuthResult::PermError;
     two.dmarc.cause = Some(DmarcCause::TwoDomains);
@@ -395,27 +457,71 @@ fn executable_names() {
         let result = score(&with_attachment(name), &pass, &none, &settings);
         assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{name}: {result:?}");
     }
+
+    // Fix round 1 (review M2, M3): each name field of the part counts (the `filename` of Content-Disposition and the
+    // `name` of Content-Type), RFC 2231 names are read decoded, a white space at the end does not hide the extension,
+    // and a name longer than the index cap keeps its extension.
+    let long = format!("{}.exe", "a".repeat(2_000));
+    let cases = [
+        ("name=\"a.exe\"".to_string(), "filename=\"a.txt\"".to_string(), true),
+        ("name=\"a.txt\"".to_string(), "filename=\"a.exe\"".to_string(), true),
+        ("name=\"a.txt\"".to_string(), "filename=\"a.exe \"".to_string(), true),
+        ("name=\"a.txt\"".to_string(), "filename*=UTF-8''report%2Eexe".to_string(), true),
+        ("name=\"a.txt\"".to_string(), "filename*0=\"rep\"; filename*1=\"ort.s\"; filename*2=\"cr\"".to_string(), true),
+        ("name=\"a.txt\"".to_string(), format!("filename=\"{long}\""), true),
+        ("name=\"a.txt\"".to_string(), "filename=\"b.pdf\"".to_string(), false),
+        ("name*=UTF-8''a.txt".to_string(), "filename*0=\"a.ex\"; filename*1=\"e.txt\"".to_string(), false),
+    ];
+    for (type_params, disposition_params, counts) in cases {
+        let raw = with_name_fields(&type_params, &disposition_params);
+        let result = score(&raw, &pass, &none, &settings);
+        let case = format!("{type_params} / {}", disposition_params.get(..80).unwrap_or(&disposition_params));
+        assert_eq!(result.reasons.contains(&"executable_attachment".to_string()), counts, "{case}: {result:?}");
+    }
 }
 
-/// B6: a message that trips each heuristic, with 20 DNSBL zones, keeps the first 16 reasons in order; the score counts
-/// each one.
+/// A message from `b.test` with one attachment whose Content-Type has the parameters `type_params` and whose
+/// Content-Disposition has the parameters `disposition_params`.
+fn with_name_fields(type_params: &str, disposition_params: &str) -> Vec<u8> {
+    String::from_utf8(fixture("executable.eml"))
+        .expect("UTF-8")
+        .replacen("application/octet-stream; name=\"invoice.exe\"", &format!("application/octet-stream; {type_params}"), 1)
+        .replacen("attachment; filename=\"invoice.exe\"", &format!("attachment; {disposition_params}"), 1)
+        .into_bytes()
+}
+
+/// B6: a message that trips each heuristic, with 20 DNSBL zones, keeps 16 reasons in order; the score counts each one.
+/// The reason of the DMARC action always has its place (fix round 1, review M1): it is the last of the 16. The twin
+/// with no action keeps 16 reasons with no DMARC reason.
 #[test]
 fn reasons_are_capped() {
+    assert_eq!(MAX_REASONS, 16);
     let zones: Vec<String> = (1..=20).map(|n| format!("bl{n}.test")).collect();
     let zone_names: Vec<&str> = zones.iter().map(String::as_str).collect();
     let settings = settings(&[("dnsbl.action", "score"), ("dnsbl.score", "1")]);
-    let result = score(&fixture("all.eml"), &failing("a.test", DmarcPolicy::Reject), &listed(&zone_names), &settings);
-    assert_eq!(result.reasons.len(), MAX_REASONS, "{result:?}");
-    assert_eq!(MAX_REASONS, 16);
-    let mut expected: Vec<String> = RULING_14.iter().map(|(name, _)| (*name).to_string()).collect();
-    expected.extend(zones.iter().take(MAX_REASONS - RULING_14.len()).map(|zone| format!("dnsbl:{zone}")));
-    assert_eq!(result.reasons, expected, "{result:?}");
-    assert_eq!(result.score, 18.0 + 20.0, "{result:?}");
-    assert_eq!(result.verdict, Verdict::Reject, "{result:?}");
+    let heuristics: Vec<String> = RULING_14.iter().map(|(name, _)| (*name).to_string()).collect();
+    let dnsbl = |count: usize| zones.iter().take(count).map(|zone| format!("dnsbl:{zone}")).collect::<Vec<_>>();
+
+    for (policy, action_reason) in
+        [(DmarcPolicy::Reject, Some("dmarc_reject")), (DmarcPolicy::Quarantine, Some("dmarc_quarantine")), (DmarcPolicy::None, None)]
+    {
+        let result = score(&fixture("all.eml"), &failing("a.test", policy), &listed(&zone_names), &settings);
+        let mut expected = heuristics.clone();
+        let room = MAX_REASONS - RULING_14.len() - usize::from(action_reason.is_some());
+        expected.extend(dnsbl(room));
+        expected.extend(action_reason.map(str::to_string));
+        assert_eq!(result.reasons, expected, "p={}: {result:?}", policy.as_str());
+        assert_eq!(result.score, 18.0 + 20.0, "{result:?}");
+    }
+    let result = finished(&fixture("all.eml"), &failing("a.test", DmarcPolicy::None), &listed(&zone_names), &settings);
+    assert_eq!((result.verdict, result.action), (Verdict::Reject, Verdict::Accept), "the score refuses at the end: {result:?}");
 }
 
-/// B7: a `reject` of the built-in filter ends the chain: no later step (ClamAV, rspamd, the registry) starts. The twin:
-/// an accepted message starts each of the three steps.
+/// B7: on port 25 a `reject` action of the built-in filter ends the chain: no later step (ClamAV, rspamd, the registry)
+/// starts. The twin: an accepted message starts each of the three steps.
+///
+/// Fix round 1, I2: on the webhook path the message is stored, so a built-in `reject` does not end the chain: the
+/// later steps run (ClamAV scans the junk copy) and the copy is `junk`.
 #[tokio::test]
 async fn a_reject_ends_the_chain() {
     let (h, inst) = instance(&[]).await;
@@ -428,6 +534,14 @@ async fn a_reject_ends_the_chain() {
     let result = chain(&inst, &raw, &passing("b.test"), InboundPath::Smtp).await;
     assert_eq!(result.verdict, Verdict::Accept, "{result:?}");
     assert_eq!(*steps.borrow(), 3, "the twin: ClamAV, rspamd and the registry");
+
+    let two = auth("b.test", AuthResult::PermError, DmarcPolicy::None, Some(DmarcCause::TwoDomains));
+    for (auth, case) in [(failing("b.test", DmarcPolicy::Reject), "p=reject"), (two, "two_domains")] {
+        let before = *steps.borrow();
+        let result = chain(&inst, &raw, &auth, InboundPath::Webhook).await;
+        assert_eq!((result.verdict, result.smtp_code.as_deref()), (Verdict::Junk, None), "{case}: {result:?}");
+        assert_eq!(*steps.borrow() - before, 3, "{case}: the later steps run on the webhook path");
+    }
     drop(h);
 }
 
@@ -457,21 +571,25 @@ fn from_domains_are_a_labels() {
     assert_eq!(parsed.from_domains, ["xn--bcher-kva.test", "b.test"], "{parsed:?}");
 }
 
-/// A harness and an instance with `more` settings (on the harness: the chain reads `inst.settings`).
+/// A harness and an instance with the settings of [`settings`] and `more` (the chain reads `inst.settings`; the harness
+/// reads its setting values as JSON, so a number text such as `16` would not be a text there).
 async fn instance(more: &[(&str, &str)]) -> (MailHarness, Arc<MailInstance>) {
-    let h = MailHarness::start(more).await;
+    let h = MailHarness::start(&[]).await;
     let dns = Arc::new(FakeDns::from_json(&json!({})).expect("an empty table"));
-    let settings = MailSettings::from_context(h.cx()).expect("the settings");
-    let inst = MailInstance::new(Arc::clone(h.cx()), settings, dns as Arc<dyn Dns>);
+    let inst = MailInstance::new(Arc::clone(h.cx()), settings(more), dns as Arc<dyn Dns>);
     (h, inst)
 }
 
 /// The chain for `raw` with `auth` on `path`, with no DNSBL listing.
 async fn chain(inst: &MailInstance, raw: &[u8], auth: &AuthResults, path: InboundPath) -> FilterResult {
+    chain_with(inst, raw, auth, &DnsblResult::default(), path).await
+}
+
+/// The chain for `raw` with `auth` and `dnsbl` on `path`.
+async fn chain_with(inst: &MailInstance, raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, path: InboundPath) -> FilterResult {
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = ours();
-    let dnsbl = DnsblResult::default();
-    let input = FilterInput { envelope: &envelope, raw, parsed: &parsed, auth, dnsbl: &dnsbl, our_domains: &ours };
+    let input = FilterInput { envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
 }
