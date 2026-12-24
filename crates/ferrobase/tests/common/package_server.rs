@@ -80,5 +80,14 @@ pub async fn built_bundle(app: &Path) -> Bundle {
     // The server code of a test app is the app's own: it gets each capability.
     let grants = ferrobase_data::PackageGrants::app_code(packages.iter().map(|entry| entry.package.clone()));
     let route_memory = Default::default();
-    Bundle { modules, packages, access: PackageAccess::new(access), grants, build_id: "built".to_string(), step_modules, route_memory }
+    Bundle {
+        modules,
+        packages,
+        access: PackageAccess::new(access),
+        grants,
+        build_id: "built".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
+        step_modules,
+        route_memory,
+    }
 }

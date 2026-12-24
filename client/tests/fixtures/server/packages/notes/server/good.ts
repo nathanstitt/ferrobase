@@ -37,6 +37,7 @@ import {
     type UserReadDb,
     type Where,
     authorize,
+    build,
     can,
     channels,
     convert,
@@ -64,6 +65,11 @@ import { fields } from './ferrobase-fields.ts'
 
 const note = fields['notes/notes']
 const author = fields['notes/authors']
+
+// The build identity: the commit of the app and the version of a package of the build.
+const appCommit: string | null = build.app.commit
+const notesVersion: string | undefined = build.packages['notes']?.version
+log.info('notes.build', 'the build', { appCommit, notesVersion })
 
 // The records of each address.
 const stored: Rec<'notes/notes'> = {

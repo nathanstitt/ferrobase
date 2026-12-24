@@ -903,6 +903,7 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
             access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
             grants: ferrobase_data::PackageGrants::app_code(names.clone()),
             build_id: "route-memory".to_string(),
+            build: ferrobase_data::BuildIdentity::unknown(),
             step_modules: Default::default(),
             route_memory: names
                 .iter()

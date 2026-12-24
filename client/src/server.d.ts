@@ -16,6 +16,7 @@
 
 declare module 'ferrobase:server' {
     import type { EventFilter, EventPage } from '@ferrobase/client/auth/events'
+    import type { BuildIdentity } from '@ferrobase/client/build-identity'
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
@@ -1447,6 +1448,12 @@ declare module 'ferrobase:server' {
      * then the ids are random (spec section 11.4).
      */
     export function newId(): string
+
+    /**
+     * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What
+     * build.json holds"). Frozen; it works at load too.
+     */
+    export const build: BuildIdentity
 
     // Only the declarations above with `export` are the module's exports.
     export {}

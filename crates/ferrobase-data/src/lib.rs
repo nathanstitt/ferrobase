@@ -10,6 +10,7 @@ pub mod audit;
 pub mod audit_read;
 mod authority;
 pub mod authorizer;
+mod build_identity;
 mod capture;
 pub mod connection;
 mod cron;
@@ -68,6 +69,7 @@ pub use audit::{
 };
 pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery, AuditReader, AuditReaderCheck, AuditRow};
 pub use authority::{Authority, CheckOperation};
+pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
 pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,

@@ -27,6 +27,7 @@
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
 // - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
 // - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
@@ -44,6 +45,8 @@ const ReflectDeleteProperty = Reflect.deleteProperty
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf
 const ObjectFreeze = Object.freeze
+const ObjectCreate = Object.create
+const ObjectKeys = Object.keys
 const StringConstructor = String
 const StringFromCharCode = String.fromCharCode
 const JSONStringify = JSON.stringify
@@ -59,6 +62,32 @@ const Uint8ArrayConstructor = Uint8Array
 const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
+
+/**
+ * The build identity of the bundle (`native.buildJson`, the JSON text of `BuildIdentity`) as one deep-frozen object.
+ * `packages` has no prototype, so a package name such as `__proto__` or `constructor` is only a key. Each package gets this
+ * one object (`bind`): no package can change what another one reads.
+ */
+function freezeBuild(parsed) {
+    const packages = ObjectCreate(null)
+    const names = ObjectKeys(parsed.packages)
+    for (let i = 0; i < names.length; i++) {
+        const entry = parsed.packages[names[i]]
+        packages[names[i]] = ObjectFreeze({ version: entry.version, commit: entry.commit })
+    }
+    return ObjectFreeze({
+        app: ObjectFreeze({ commit: parsed.app.commit, builtAt: parsed.app.builtAt }),
+        server: ObjectFreeze({ version: parsed.server.version }),
+        packages: ObjectFreeze(packages),
+    })
+}
+
+// `set_natives` always gives the text. A host without it is a fault of the glue: the load fails here and says so, and
+// never gives server code a made-up identity.
+if (typeof native.buildJson !== 'string') {
+    throw new ErrorConstructor('ferrobase:runtime: the natives have no buildJson (the JSON text of the build identity)')
+}
+const buildIdentity = freezeBuild(JSONParse(native.buildJson))
 
 /** `fn` as a function that takes its receiver as the first argument. */
 const uncurry = (fn) => (self, ...args) => ReflectApply(fn, self, args)
@@ -2783,6 +2812,7 @@ export function bind() {
         reject,
         newId,
         log: logOf(P),
+        build: buildIdentity,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
         __registerSeed: (run) => registerSeed(P, run),
     })

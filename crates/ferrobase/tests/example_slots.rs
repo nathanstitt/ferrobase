@@ -83,7 +83,12 @@ async fn slot_of_the_example_runs() {
         .await
         .unwrap();
     let mounts = ferrobase_build::package_mounts(Path::new(EXAMPLE)).unwrap();
-    let code = ferrobase_build::packages_module_for_tests(&app.client_packages(), &BTreeMap::new(), &mounts);
+    let code = ferrobase_build::packages_module_for_tests(
+        &app.client_packages(),
+        &BTreeMap::new(),
+        &mounts,
+        &ferrobase_data::BuildIdentity::unknown(),
+    );
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
     let results = context.with(|ctx| -> Value {

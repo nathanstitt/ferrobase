@@ -945,7 +945,17 @@ fn read_server_bundle(
     }
     // `load_build` sets the route memory from the manifests of the app.
     let route_memory = std::collections::BTreeMap::new();
-    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules, route_memory })
+    Ok(Bundle {
+        modules,
+        packages,
+        access,
+        grants,
+        build_id: manifest.build_id.clone(),
+        // The identity of the build, not of this load: the server agrees with the client that it serves (ruling 11).
+        build: manifest.build.clone(),
+        step_modules,
+        route_memory,
+    })
 }
 
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
@@ -1691,11 +1701,15 @@ async fn start(
     let native = &settings.native;
     let (server_entries, client_packages) = (backend::server_entries_of(&inputs.app), inputs.app.client_packages());
     let package_imports = inputs.app.package_imports();
+    // The identity of the bundle that server code runs: `App.build` for a build at start, the `build` of `build.json`
+    // for `--prebuilt`. So the native client, the web client and the server code of one start agree (ruling 11).
+    let build_identity = inputs.bundle.build.clone();
     let build_inputs = ota::NativeBuildInputs {
         data,
         server_entries: &server_entries,
         client_packages: &client_packages,
         package_imports: &package_imports,
+        build_identity: &build_identity,
         schema_version: &schema_version,
     };
     let released = ota::release_at_start(&inputs.app.dir, build_inputs, native, now).await?;

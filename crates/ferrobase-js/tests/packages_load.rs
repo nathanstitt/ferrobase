@@ -43,6 +43,7 @@ fn bundle_of(names: &[&str], entries: &[&str], module_order: &[usize], extra: &[
         access: PackageAccess::new(names.iter().map(|package| (name(package), Default::default())).collect()),
         grants: Default::default(),
         build_id: "packages".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
         route_memory: Default::default(),
     }
@@ -70,6 +71,21 @@ fn eval(runtime: &RuntimeThread, script: &str) -> String {
         Ok(value) => value,
         Err(error) => panic!("the script {script:?} failed: {error}"),
     }
+}
+
+/// G85, ruling 10: the instance of each package gives the one frozen identity of the bundle, not a copy.
+#[test]
+fn each_package_sees_the_one_frozen_identity() {
+    const A1: &str = "import { build } from 'ferrobase:server'\nglobalThis.a1 = build\n";
+    const A2: &str = "import { build } from 'ferrobase:server'\nglobalThis.a2 = build\n";
+    let mut identity = ferrobase_data::BuildIdentity::unknown();
+    identity.app.commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+    for package in ["notes", "crm"] {
+        identity.packages.insert(package.to_string(), ferrobase_data::PackageBuild { commit: None, version: "1.0.0".to_string() });
+    }
+    let bundle = Bundle { build: identity, ..bundle_of(&["notes", "crm"], &[A1, A2], &[0, 1], &[]) };
+    let (runtime, _raw) = start(&bundle).unwrap();
+    assert_eq!(eval(&runtime, "String(globalThis.a1 === globalThis.a2)"), "true");
 }
 
 /// R1: the raw table has four registrations; the first two have `notes`, the last two `crm` (the bundle order), whatever

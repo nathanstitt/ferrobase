@@ -602,7 +602,29 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 
 ### What `build.json` holds
 
-`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (4), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ], "stepModules": [ { "file": "server/steps/<package>/<stem>.js", "key": "<package>/<stem>", "package": "<package>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, `stepModules` has the stored module of each data step that can have a `down` (one module with no chunk, and no source map), and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1, 2 or 3 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
+`build.json` is the manifest of the output. Its fields, in this order: `build` (the build identity, below), `buildId`, `clientBuildId` (the id of the client part only, below), `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (5), `inputs` (only for `build --data`: the package set and the schema inputs of the data directory; the build ids do not cover it; absent for other builds), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ], "stepModules": [ { "file": "server/steps/<package>/<stem>.js", "key": "<package>/<stem>", "package": "<package>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, `stepModules` has the stored module of each data step that can have a `down` (one module with no chunk, and no source map), and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options, public values, commits and `SOURCE_DATE_EPOCH` give the same bytes and the same `buildId`, on any machine. The commits are the commit of the app and the commit of each package. For a package directory, that is the HEAD of its repository, also when the directory is a link to another repository. For an npm package, it is the `gitHead` of its `package.json`. `FERROBASE_BUILD_COMMIT` sets only `app.commit`. The `clientBuildId` is the same hash without the server bundle: a change of server code alone keeps it. A web client reads it from the page and sends it in `hello`, so a swap of server code only does not close the client. A `build.json` of `formatVersion` 1 to 4 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
+
+`build` is the build identity: `{ "app": { "builtAt": <ms since 1970 or null>, "commit": <hex or null> }, "packages": { "<package>": { "commit": <hex or null>, "version": "<version>" } }, "server": { "version": "<version of ferrobase>" } }`. `packages` has every package of the built set. A commit is 40 or 64 lower-case hex characters. The client code gets the same value from `ferrobase:packages` (see "The module `ferrobase:packages`"). The `buildId` covers the identity, also when no code imports it. Thus a new commit gives a new `buildId`. The `clientBuildId` covers the identity only through the client files. When client code imports `ferrobase:packages`, a new commit or a new package changes those files and the `clientBuildId`, and the open web clients reload after the deploy. When no client code imports it, the client files and the `clientBuildId` stay the same, and a current client stays open (for example after an install of a package with server code only).
+
+Each command that loads the app (`build`, `build-native`, `serve`, `dev`, `types`, `seed`, `migrate` and the others) computes the identity one time for that load. The client builds, the server bundle and `build.json` of one load hold the same value. The values:
+
+- `app.commit`: the value of the environment variable `FERROBASE_BUILD_COMMIT`, when it is set. The value must be exactly 40 or 64 lower-case hex characters. When the variable is not set, `app.commit` is the HEAD commit of the git repository that holds the app directory. The variable does not change the commit of a package.
+- `app.builtAt`: the value of the environment variable `SOURCE_DATE_EPOCH` × 1000 when it is set. It must be 1 to 12 digits, from 0 to 253402300799 (9999-12-31). Else it is `null`.
+- A bad value of one of the two variables stops each command that loads the app, with `invalid_build_commit` or `invalid_source_date_epoch` (see "Error codes"). An empty value is a bad value. Only the process environment gives the two variables: `.env` files and the env file of the supervisor do not, also for `build --data` and `serve`.
+- The HEAD commit: the binary reads the files of `.git` itself, with no `git` program. It finds the first `.git` in the directory or in a parent directory. That `.git` is a directory, or a file `gitdir: <path>` (a worktree, with its `commondir`). The binary reads `HEAD`. A detached `HEAD` is its commit. A `ref: refs/…` goes to the loose ref file, else to its line in `packed-refs`. The binary reads no `GIT_DIR` or other git variable. These give `null`, with no error and no warning:
+  - a `.git` that is a link;
+  - a ref that is a `ref:` again, or a bad ref name;
+  - a file that is too large (64 KiB; `packed-refs` 16 MiB);
+  - a file that is not a regular file, or a file name that is a link;
+  - any other problem.
+
+  The binary does not follow a link in the last part of a path. It follows a link in a directory part, for example a `.git/refs` that is a link. The result is always 40 or 64 hex characters or `null`.
+- `packages[<name>].commit`: for a package of the app or of the operator (a directory), the HEAD commit of the repository that holds its directory, after the binary follows links. Thus a `packages/<name>` that is a link to another repository gets the commit of that repository. For an npm package, the `gitHead` field of its `package.json` when it is 40 or 64 lower-case hex characters, else `null`. For a Rust package of the binary, `null`.
+- `server.version`: the version of the `ferrobase` binary.
+
+`serve --prebuilt` gives server code the `build` of `build.json`, not a value of its own process. Thus the server code always has the identity of the client that the server serves. The native bundles that `serve --prebuilt --native` builds get the same value. The stored module of a data step (its `down`) gets the `build` of the server that runs it. It does not get the `build` of the older build that stored it. `ferrobase dev` reads the identity again at each load of the app (the start, and each change of a manifest or a package), not at each commit: a new commit shows after the next load.
+
+The build reads no clock. To get `builtAt`, set `SOURCE_DATE_EPOCH` in CI, for example `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`. A new commit gives a new `buildId`.
 
 ### Env values
 
@@ -721,7 +743,7 @@ Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a b
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`build`, `buildId`, `clientBuildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
 - Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`. A failed build also gives what it found before the error: the warnings (`warning:` lines on stderr, and `warnings` in the JSON when there are some), and, when React Compiler ran before the error, the React Compiler lines on stderr and `reactCompiler` in the JSON. For example, a syntax error gives the `syntax_error` error, the `react_compiler_failed` warning of that file, and the report of the other files.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
 - A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below. A file that React Compiler cannot compile is a warning (`react_compiler_failed`), not an error: the exit code stays `0`.
@@ -784,6 +806,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `public_file_error`, `route_chunk_missing`, `no_entry_chunk`, `bundler_setup_failed`, `web_build_failed` | `public/` files; the output of Rolldown. |
 | `output_not_a_build`, `output_dir_invalid`, `source_maps_dir_invalid` | The output or source map directory is refused; the message names the path that is not part of a build. |
 | `output_older_format` | The output directory holds a build of an older format (its `build.json` has a lower `formatVersion`). The build does not replace it. Delete the directory and build again, or choose another directory. |
+| `invalid_build_commit`, `invalid_source_date_epoch` | The process environment has a bad `FERROBASE_BUILD_COMMIT` (not 40 or 64 lower-case hex characters) or a bad `SOURCE_DATE_EPOCH` (not whole seconds from 0 to 253402300799). Each command that loads the app stops. The message names the variable and the rule, not the value (see "What `build.json` holds"). |
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
@@ -2876,6 +2899,17 @@ The build gives the virtual module `ferrobase:packages`. Its export `packages` (
 - The import of a settings component and of a route of an operator package uses the name `ferrobase:packages/file/<package>/<path>`. It holds no path of this machine. In web, native and dev builds, this name gives the file of that package. A name that the route table does not mount is refused.
 - A settings `component` that does not resolve is `settings_component_missing`.
 - Server code that imports `ferrobase:packages` fails the server bundle.
+
+The export `build` is the build identity, the same value as `build` of `build.json` (see "What `build.json` holds"). Web, native and dev builds all export it. The object and each object in it are frozen. `packages` of `build` has every package of the built set, not only the packages of the list `packages`. It has no prototype: read it with `Object.hasOwn` or `?.`. The type is `BuildIdentity`, from `ferrobase:packages` or from `@ferrobase/client/build-identity`.
+
+```ts
+import { build } from 'ferrobase:packages'
+// { app: { commit: 'a1b2…' | null, builtAt: 1700000000000 | null },
+//   server: { version: '0.1.0' },
+//   packages: { notes: { version: '1.0.0', commit: null } } }
+```
+
+In dev, a full build reads the identity again. A new commit shows after the next load of the app, not at the commit.
 
 The type of a settings component is the app's. The app adds it to the interface `ClientTypes`:
 
@@ -5521,7 +5555,19 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The exports of `ferrobase:server`
 
-`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. Of the other exports, only `build` works at load.
+
+`build` is a value, not a function: the identity of the build that holds the code (see "What build.json holds"). It has the same values as `build` of `ferrobase:packages` in the client of the same build: `app.commit`, `app.builtAt`, `server.version`, and `packages[<name>].version` and `.commit`. It is frozen at each level, and each package gets the same object. A write to it in a module throws a `TypeError`. No package can change the value that another package reads.
+
+```ts
+import { build, routes } from 'ferrobase:server'
+
+// `build` works at load: this read runs while the entry loads.
+const commit = build.app.commit
+
+// `public: true`: a client with no session can read the version too.
+routes.get('/version', () => Response.json({ commit, notes: build.packages['notes']?.version ?? null }), { public: true })
+```
 
 ```ts
 import { hooks, reject } from 'ferrobase:server'
