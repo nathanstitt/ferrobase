@@ -598,8 +598,13 @@ pub(crate) async fn prop_values_with(
     let dav = crate::xml::names::NS_DAV;
     let wants_text = matches!(request, PropRequest::AllProp { .. }) || names_it(dav, "getetag") || names_it(dav, "getcontentlength");
     let object = match (resource, known) {
-        (Resource::CalObject(..), Text::Known(etag, length)) if wants_text => Some((etag, length)),
-        (Resource::CalObject(..), Text::Failed) => None,
+        (Resource::CalObject(..) | Resource::Card(..), Text::Known(etag, length)) if wants_text => Some((etag, length)),
+        (Resource::CalObject(..) | Resource::Card(..), Text::Failed) => None,
+        (Resource::Card(book, row), Text::Unknown) if wants_text => match crate::object::get::book_text(target, book, row).await {
+            Ok(text) => Some((text.etag, text.bytes.len())),
+            Err(error) if no_text_of_one(&error) => None,
+            Err(error) => return Err(error),
+        },
         // A text that this one object cannot give (a failed or refusing `read` hook, S33; a row that went away or is
         // too large since the listing) leaves the two properties out (404), not the answer of the other members; each
         // of these has its own log line. A stopped read or a fault of the storage (503, 500) fails the request.

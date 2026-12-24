@@ -1,0 +1,449 @@
+//! PUT, GET, DELETE, COPY, MOVE and LOCK of cards (plan dav-4, Task 3, V2, V7-V13; DAV spec sections 9.5, 15, 16.1-16.4;
+//! plan rulings 3-7 and 11, O1, R-C5, R-C10; plan dav-3 rulings 9, FR-2, S22). Each `.vcf` input is a file in
+//! `crates/ferrobase-pkg-dav/tests/fixtures/vcard/put/` or a seed card of `example/packages/contacts/seed-assets/`.
+//!
+//! Test rules: no sleep, no poll, no time bound. No password and no `Authorization` header goes into a failure message:
+//! each assert names a status, a header of the answer or a body of the answer.
+#![cfg(unix)]
+use crate::dav_support;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use dav_support::{DavAnswer, DavApp, DavClient};
+use ferrobase_pkg_dav::object::etag::etag_of;
+use ferrobase_sync::test_support::test_id;
+use serde_json::{Value, json};
+
+const ANN: &str = "ann@example.test";
+const BOB: &str = "bob@example.test";
+
+/// The bytes of the fixture `name` of the card PUT tests.
+fn fixture(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-dav/tests/fixtures/vcard/put").join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The bytes of the seed card `name` as the seed stores them (CRLF).
+fn seed_card(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/packages/contacts/seed-assets").join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
+}
+
+/// The status and the body of an answer, for a failure message.
+fn shown(answer: &DavAnswer) -> String {
+    format!("{} {}", answer.status, answer.xml())
+}
+
+/// The path of the card `name` in the book `book` of the home of `user`.
+fn card(user: &str, book: &str, name: &str) -> String {
+    format!("/dav/card/{user}/contacts/{book}/{name}")
+}
+
+/// The path of the book `book` of the home of `user`.
+fn book(user: &str, book: &str) -> String {
+    format!("/dav/card/{user}/contacts/{book}/")
+}
+
+/// A `PUT` of `body` as `text/vcard` with the more headers `headers`.
+fn put(client: &DavClient, path: &str, body: &[u8], headers: &[(&str, &str)]) -> DavAnswer {
+    let mut all = vec![("Content-Type", "text/vcard; charset=utf-8")];
+    all.extend_from_slice(headers);
+    client.send("PUT", path, &all, body)
+}
+
+/// A `GET` of `path` with the more headers `headers`.
+fn get(client: &DavClient, path: &str, headers: &[(&str, &str)]) -> DavAnswer {
+    client.send("GET", path, headers, b"")
+}
+
+/// The unfolded content lines of a body.
+fn lines(answer: &DavAnswer) -> Vec<String> {
+    let text = String::from_utf8_lossy(&answer.body).into_owned();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split("\r\n").filter(|line| !line.is_empty()) {
+        match (line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')), out.last_mut()) {
+            (Some(rest), Some(last)) => last.push_str(rest),
+            _ => out.push(line.to_string()),
+        }
+    }
+    out
+}
+
+/// The cards that a sync read of `user` gives (also the soft-deleted ones).
+fn cards(dav: &DavApp, user: &str) -> Vec<Value> {
+    dav.sync_rows(user, "contacts/cards")
+}
+
+/// The card of the book `book` whose `dav_name` is `name`, as `user` reads it.
+fn card_named(dav: &DavApp, user: &str, book: &str, name: &str) -> Option<Value> {
+    cards(dav, user).into_iter().find(|row| row["book"] == book && row["dav_name"] == name)
+}
+
+/// The card `id`, as `user` reads it.
+fn card_row(dav: &DavApp, user: &str, id: &str) -> Option<Value> {
+    cards(dav, user).into_iter().find(|row| row["id"] == id)
+}
+
+/// The cards of `user` whose UID is `uid`.
+fn cards_of_uid(dav: &DavApp, user: &str, uid: &str) -> Vec<Value> {
+    cards(dav, user).into_iter().filter(|row| row["uid"] == uid).collect()
+}
+
+/// A web write of `ops` by `user`, which must pass.
+fn web_write(dav: &DavApp, user: &str, ops: Value) {
+    let answer = dav.sync_write(user, ops);
+    assert!(answer["error"].is_null(), "the web write failed: {answer}");
+}
+
+/// The text of the file `path` of `app` with `text` added to its end.
+fn append_to(app: &Path, path: &str, text: &str) {
+    let file = app.join(path);
+    let old = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, old + text).unwrap();
+}
+
+/// A `LOCK` of `path` with an exclusive write lock.
+fn lock(client: &DavClient, path: &str) -> DavAnswer {
+    let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>\
+                <D:locktype><D:write/></D:locktype><D:owner><D:href>mailto:x@example.test</D:href></D:owner></D:lockinfo>";
+    client.send("LOCK", path, &[("Content-Type", "application/xml; charset=utf-8"), ("Depth", "0")], body.as_bytes())
+}
+
+/// The hrefs of the responses of a multistatus, as a set.
+fn hrefs(xml: &str) -> BTreeSet<String> {
+    xml.split("<D:response>")
+        .skip(1)
+        .filter_map(|part| part.strip_prefix("<D:href>")?.split("</D:href>").next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A new web card of `book` with the test id of `key` and the full name `name`.
+fn web_card(book: &str, key: &str, name: &str) -> Value {
+    json!({
+        "id": test_id(key), "book": book, "uid": format!("{key}@example.test"), "full_name": name,
+        "email": format!("{key}@example.test"), "kind": "individual",
+    })
+}
+
+/// V2 (spec 15, 16.1; ruling 4; Review Focus 5): each precondition of a card PUT refuses with its status and its CardDAV
+/// element, and no row is written. The twin: a good card at the same name is 201.
+#[test]
+fn each_precondition_refuses_and_writes_nothing() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = card(ann, &seeded.ann_book, "v2.vcf");
+    let mut wrong = Vec::new();
+    let mut judge = |case: &str, answer: DavAnswer, status: u16, element: &str| {
+        if answer.status != status || !answer.xml().contains(&format!("CARD:{element}")) {
+            wrong.push(format!("{case}: {}", shown(&answer)));
+        }
+    };
+    for (name, status, element) in [
+        ("p03-no-uid.vcf", 400, "valid-address-data"),
+        ("p04-vcalendar.vcf", 400, "valid-address-data"),
+        ("p08-two-cards.vcf", 400, "valid-address-data"),
+        ("p07-3.0-no-fn.vcf", 400, "valid-address-data"),
+        ("p06-version-2.1.vcf", 415, "supported-address-data"),
+    ] {
+        judge(name, put(&client, &path, &fixture(name), &[]), status, element);
+    }
+    for kind in ["text/x-vcard", "text/plain", "text/calendar"] {
+        let answer = client.send("PUT", &path, &[("Content-Type", kind)], &fixture("p01-new.vcf"));
+        judge(kind, answer, 415, "supported-address-data");
+    }
+    judge("not UTF-8", put(&client, &path, &[0xff, 0xfe, 0x00], &[]), 400, "valid-address-data");
+    judge("over maxObjectBytes", put(&client, &path, &vec![b'x'; 10_485_761], &[]), 413, "max-resource-size");
+    let conflict = put(&client, &path, &fixture("p05-conflict.vcf"), &[]);
+    let href = format!("<D:href>{}</D:href>", card(ann, &seeded.ann_book, "card-pref.vcf"));
+    let conflict_xml = conflict.xml();
+    judge("p05-conflict.vcf", conflict, 409, "no-uid-conflict");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(conflict_xml.contains(&href), "the conflict names the href: {conflict_xml}");
+    assert!(card_named(&dav, ann, &seeded.ann_book, "v2.vcf").is_none(), "no row is made");
+    assert_eq!(cards_of_uid(&dav, ann, "7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11").len(), 1, "no second row of the UID");
+
+    let answer = put(&client, &path, &fixture("p01-new.vcf"), &[]);
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+    assert!(card_named(&dav, ann, &seeded.ann_book, "v2.vcf").is_some());
+}
+
+/// V7 (spec 16.3, 16.4; ruling 6; Review Focus 2): a web edit of the main email of the seed card with three emails and a
+/// PHOTO. GET gives the card with the `pref` email changed, the other two emails and the PHOTO kept, and a new ETag; a
+/// PUT with the old ETag is 412 and changes nothing; a PUT with the new ETag is 204.
+#[test]
+fn a_web_edit_of_the_email_and_an_old_etag() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = card(ann, &seeded.ann_book, "card-pref.vcf");
+    let first = get(&client, &path, &[]);
+    assert_eq!(first.status, 200, "{}", shown(&first));
+    let stored = seed_card("card-pref.vcf");
+    assert_eq!(first.body, stored, "the stored bytes");
+    let old = first.header("etag").unwrap_or_default().to_string();
+    assert_eq!(old, etag_of(&stored));
+
+    let set = json!({ "email": "petra.new@example.test" });
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "contacts/cards", "id": seeded.card_pref, "set": set }]));
+    let merged = get(&client, &path, &[]);
+    assert_eq!(merged.status, 200, "{}", shown(&merged));
+    let text = lines(&merged);
+    for line in ["EMAIL;PREF=1;TYPE=home:petra.new@example.test", "EMAIL;TYPE=work:petra.work@example.test", "EMAIL:petra.old@example.test"]
+    {
+        assert!(text.iter().any(|have| have == line), "{line}: {text:?}");
+    }
+    assert!(text.iter().any(|line| line.starts_with("PHOTO:data:image/gif;base64,")), "{text:?}");
+    assert!(!text.iter().any(|line| line.contains("Petra@Example.test")), "{text:?}");
+    let new = merged.header("etag").unwrap_or_default().to_string();
+    assert_eq!(new, etag_of(&merged.body), "the ETag of the merged text");
+    assert_ne!(new, old);
+
+    let changed = fixture("p05-conflict.vcf");
+    let answer = put(&client, &path, &changed, &[("If-Match", &old)]);
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let row = card_row(&dav, ann, &seeded.card_pref).unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&row["email"], &row["full_name"]), (&json!("petra.new@example.test"), &json!("Petra Prefer")), "nothing changed");
+    let answer = put(&client, &path, &changed, &[("If-Match", &new)]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(get(&client, &path, &[]).body, changed, "the client's bytes");
+}
+
+/// V8 (spec 15, 16.1, 16.2; ruling 5, O1): a PUT stores the bytes and the index; GET gives the bytes with `text/vcard`;
+/// `Accept: text/vcard; version=3.0` on the 4.0 card gives a 3.0 card with the same ETag, and `version=4.0` on the 3.0
+/// Apple card a 4.0 card with the ETag of its plain GET.
+#[test]
+fn put_and_get_bytes() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = card(ann, &seeded.ann_book, "new.vcf");
+    let bytes = fixture("p01-new.vcf");
+    let answer = put(&client, &path, &bytes, &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let etag = etag_of(&bytes);
+    assert_eq!(answer.header("etag"), Some(etag.as_str()));
+    let row = card_named(&dav, ann, &seeded.ann_book, "new.vcf").unwrap_or_else(|| panic!("no row"));
+    assert_eq!(row["vcf"], json!(String::from_utf8(bytes.clone()).unwrap_or_default()), "byte for byte");
+    let index = json!({
+        "uid": row["uid"], "full_name": row["full_name"], "given_name": row["given_name"], "family_name": row["family_name"],
+        "email": row["email"], "phone": row["phone"], "org": row["org"], "kind": row["kind"],
+    });
+    assert_eq!(
+        index,
+        json!({
+            "uid": "put-1@example.test", "full_name": "Pia Put", "given_name": "Pia", "family_name": "Put",
+            "email": "pia@example.test", "phone": "+1 555 0101", "org": null, "kind": "individual",
+        })
+    );
+    assert!(row["vcf_mark"].as_str().is_some_and(|mark| mark.len() == 32), "{row}");
+
+    let plain = get(&client, &path, &[]);
+    assert_eq!((plain.status, &plain.body), (200, &bytes), "{}", shown(&plain));
+    assert_eq!(plain.header("etag"), Some(etag.as_str()));
+    assert!(plain.header("content-type").is_some_and(|kind| kind.starts_with("text/vcard")), "{:?}", plain.header("content-type"));
+
+    let three = get(&client, &path, &[("Accept", "text/vcard; version=3.0")]);
+    assert_eq!(three.status, 200, "{}", shown(&three));
+    let text = lines(&three);
+    assert!(text.iter().any(|line| line == "VERSION:3.0"), "{text:?}");
+    assert!(text.iter().any(|line| line == "FN:Pia Put"), "{text:?}");
+    assert!(text.iter().any(|line| line == "X-FERROBASE-TEST:kept as sent"), "{text:?}");
+    assert_eq!(three.header("etag"), Some(etag.as_str()), "O1: the ETag of the stored version");
+    assert_eq!(three.header("content-length").and_then(|length| length.parse::<usize>().ok()), Some(three.body.len()));
+
+    let apple = card(ann, &seeded.ann_book, "apple-card.vcf");
+    let stored = get(&client, &apple, &[]);
+    assert_eq!(stored.body, seed_card("apple-card.vcf"), "a GET with no version gives the stored 3.0 bytes");
+    let four = get(&client, &apple, &[("Accept", "text/vcard; version=4.0")]);
+    assert_eq!(four.status, 200, "{}", shown(&four));
+    let text = lines(&four);
+    assert!(text.iter().any(|line| line == "VERSION:4.0"), "{text:?}");
+    assert_eq!(four.header("etag"), stored.header("etag"), "O1");
+}
+
+/// V9 (spec 12; Review Focus 3): Bob, a `reader` of Ann's book `Shared`, cannot PUT a card there (403
+/// `need-privileges`), and no row is made. The twin: Bob's PUT to his own book is 201.
+#[test]
+fn a_reader_cannot_write() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (bob, client) = (&seeded.bob, dav.client(BOB));
+    let answer = put(&client, &card(bob, &seeded.shared_book, "bob.vcf"), &fixture("p01-new.vcf"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    assert!(cards_of_uid(&dav, bob, "put-1@example.test").is_empty(), "no row");
+    let answer = put(&client, &card(bob, &seeded.bob_book, "bob.vcf"), &fixture("p01-new.vcf"), &[]);
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+}
+
+/// V10 (spec 10.1, 16.2; ruling 7): a card that a web write made is listed as `<id>.vcf`, and GET gives the 4.0 card
+/// built from its index, with its `REV` from the `updated` column; a second GET gives the same bytes.
+#[test]
+fn a_web_made_card_is_built() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let row = web_card(&seeded.ann_book, "v10-web", "Web Card");
+    web_write(&dav, ann, json!([{ "op": "insert", "collection": "contacts/cards", "row": row }]));
+    let id = test_id("v10-web");
+    let href = card(ann, &seeded.ann_book, &format!("{id}.vcf"));
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+    let listing = client.send("PROPFIND", &book(ann, &seeded.ann_book), &[("Depth", "1")], body.as_bytes());
+    assert_eq!(listing.status, 207, "{}", shown(&listing));
+    let listed = hrefs(&listing.xml());
+    assert!(listed.contains(&href) && listed.contains(&card(ann, &seeded.ann_book, "card-pref.vcf")), "{listed:?}");
+
+    let answer = get(&client, &href, &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let updated = card_row(&dav, ann, &id).and_then(|row| row["updated"].as_i64()).unwrap_or_else(|| panic!("no updated"));
+    let stamp = time::OffsetDateTime::from_unix_timestamp(updated / 1000).unwrap_or_else(|e| panic!("{e}"));
+    let rev = format!(
+        "REV:{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        stamp.year(),
+        u8::from(stamp.month()),
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second()
+    );
+    let text = lines(&answer);
+    let expected = [
+        "BEGIN:VCARD",
+        "VERSION:4.0",
+        "PRODID:-//Ferrobase//DAV 1//EN",
+        "UID:v10-web@example.test",
+        "FN:Web Card",
+        "N:;;;;",
+        "EMAIL:v10-web@example.test",
+        rev.as_str(),
+        "END:VCARD",
+    ];
+    assert_eq!(text, expected, "the built card");
+    assert_eq!(answer.header("etag"), Some(etag_of(&answer.body).as_str()));
+    assert_eq!(get(&client, &href, &[]).body, answer.body, "the build is fixed");
+}
+
+/// V11 (spec 13.2, 16.1; Review Focus 3): a MOVE of a card from `Ann` to `Shared` changes its `book`; a COPY makes a
+/// second row in the other book; a DELETE with an old `If-Match` is 412 and with the current one 204, and the name is
+/// free then.
+#[test]
+fn move_between_books_and_delete() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let destination = card(ann, &seeded.shared_book, "zoe.vcf");
+    let answer = client.send("MOVE", &card(ann, &seeded.ann_book, "zoe.vcf"), &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let moved = card_row(&dav, ann, &seeded.zoe_card).unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&moved["book"], &moved["dav_name"]), (&json!(seeded.shared_book), &json!("zoe.vcf")));
+    assert_eq!(get(&client, &card(ann, &seeded.ann_book, "zoe.vcf"), &[]).status, 404, "the source is gone");
+
+    let copy_to = card(ann, &seeded.shared_book, "copy.vcf");
+    let answer = client.send("COPY", &card(ann, &seeded.ann_book, "card-pref.vcf"), &[("Destination", &copy_to)], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let copied = card_named(&dav, ann, &seeded.shared_book, "copy.vcf").unwrap_or_else(|| panic!("no copy"));
+    assert_eq!(copied["uid"], json!("7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11"));
+    let answer =
+        client.send("COPY", &card(ann, &seeded.ann_book, "card-pref.vcf"), &[("Destination", &card(ann, &seeded.ann_book, "c.vcf"))], b"");
+    assert_eq!(answer.status, 409, "a copy into its own book has its UID: {}", shown(&answer));
+
+    let etag = get(&client, &destination, &[]).header("etag").unwrap_or_default().to_string();
+    let answer = client.send("DELETE", &destination, &[("If-Match", "\"00000000000000000000000000000000\"")], b"");
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let answer = client.send("DELETE", &destination, &[("If-Match", &etag)], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(get(&client, &destination, &[]).status, 404);
+    let deleted = card_row(&dav, ann, &seeded.zoe_card).unwrap_or_else(|| panic!("the soft-deleted row"));
+    assert!(deleted["deleted_at"].is_i64() && deleted["dav_name"].is_null(), "{deleted}");
+}
+
+/// V12 (ruling 11, R-C5; S1): a group whose member is a card of another book that Ann reads, a card of Bob's book that
+/// Ann cannot read, or a UID of no card: each 403 `need-privileges` `dav_group_member_invalid` with the same body, and
+/// no row. The twin: a group of two cards of `Ann`, in the 4.0 form and in the 3.0 form, is 201 with its bytes stored.
+#[test]
+fn group_members_must_be_readable_cards_of_the_book() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = card(ann, &seeded.ann_book, "group.vcf");
+    let mut bodies = BTreeSet::new();
+    // The hidden card of Bob is first: with no book filter, only the read as Ann refuses it, and the card of `Shared`
+    // after it then passes.
+    for name in ["g02-member-bob.vcf", "g01-member-shared.vcf", "g03-member-none.vcf"] {
+        let answer = put(&client, &path, &fixture(name), &[]);
+        assert_eq!(answer.status, 403, "{name}: {}", shown(&answer));
+        let xml = answer.xml();
+        assert!(xml.contains("need-privileges") && xml.contains("dav_group_member_invalid"), "{name}: {xml}");
+        bodies.insert(xml);
+    }
+    assert_eq!(bodies.len(), 1, "one body for each refusal: {bodies:#?}");
+    assert!(cards_of_uid(&dav, ann, "group-1@example.test").is_empty(), "no row");
+
+    for (name, file) in [("four.vcf", "g04-members-4.0.vcf"), ("three.vcf", "g05-members-3.0.vcf")] {
+        let bytes = fixture(file);
+        let answer = put(&client, &card(ann, &seeded.ann_book, name), &bytes, &[]);
+        assert_eq!(answer.status, 201, "{file}: {}", shown(&answer));
+        let row = card_named(&dav, ann, &seeded.ann_book, name).unwrap_or_else(|| panic!("no row of {file}"));
+        assert_eq!(row["vcf"], json!(String::from_utf8(bytes).unwrap_or_default()), "{file}");
+        assert_eq!(row["kind"], json!("group"), "{file}");
+    }
+}
+
+/// The `dav.hooks` entry of the copy of V13: it refuses a `beforeWrite` of an address book card with the full name
+/// `Refuse me`; its `read` hook gives the full name `Busy` for the card `Busy me`, a `kind` of a wrong value for the card
+/// `Wrong type` and a calendar key for the card `Wrong key`.
+const CARD_HOOK: &str = "\nregistries.provide('dav.hooks', async (input) => {\n\
+    if (input.kind !== 'addressbooks') return { ok: true }\n\
+    if (input.event === 'beforeWrite' && input.index?.fullName === 'Refuse me') return { refuse: { status: 409, reason: 'no' } }\n\
+    if (input.event !== 'read') return { ok: true }\n\
+    if (input.row?.full_name === 'Busy me') return { ok: true, index: { fullName: 'Busy' } }\n\
+    if (input.row?.full_name === 'Wrong type') return { ok: true, index: { kind: 'robot' } }\n\
+    if (input.row?.full_name === 'Wrong key') return { ok: true, index: { summary: 'x' } }\n\
+    return { ok: true }\n\
+})\n";
+
+/// V13 (R-C10, FR-2; spec 9.5; S8): LOCK of a card needs the card write privilege: Ann locks her card, Bob (a reader)
+/// cannot lock a card of `Shared`, and Bob locks his own card; a LOCK of a missing card is 409 `dav_lock_no_object`. The
+/// `beforeWrite` and `read` hooks of a card get `kind: addressbooks`: the hook refuses the card `Refuse me` (the twin
+/// passes), and its `read` index with a card key is taken, while a wrong value or a key of a calendar is 500.
+#[test]
+fn a_card_lock_and_the_hook_kind() {
+    let dav = DavApp::start_edited(|app| append_to(app, "packages/contacts/server/index.ts", CARD_HOOK), &[]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    let answer = lock(&ann_client, &card(ann, &seeded.ann_book, "card-pref.vcf"));
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let answer = lock(&bob_client, &card(bob, &seeded.shared_book, "shared-card.vcf"));
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    let answer = lock(&bob_client, &card(bob, &seeded.bob_book, "bob-card.vcf"));
+    assert_eq!(answer.status, 200, "the twin: {}", shown(&answer));
+    let answer = lock(&ann_client, &card(ann, &seeded.ann_book, "none.vcf"));
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_lock_no_object"), "{}", shown(&answer));
+
+    let answer = put(&ann_client, &card(ann, &seeded.ann_book, "refused.vcf"), &fixture("h01-refuse.vcf"), &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(cards_of_uid(&dav, ann, "hook-1@example.test").is_empty(), "no row");
+    let answer = put(&ann_client, &card(ann, &seeded.ann_book, "passed.vcf"), &fixture("p01-new.vcf"), &[]);
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+
+    let rows: Vec<Value> = [("v13-busy", "Busy me"), ("v13-type", "Wrong type"), ("v13-key", "Wrong key")]
+        .iter()
+        .map(|(key, name)| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&seeded.ann_book, key, name) }))
+        .collect();
+    web_write(&dav, ann, Value::Array(rows));
+    let busy = get(&ann_client, &card(ann, &seeded.ann_book, &format!("{}.vcf", test_id("v13-busy"))), &[]);
+    assert_eq!(busy.status, 200, "{}", shown(&busy));
+    let text = lines(&busy);
+    assert!(text.iter().any(|line| line == "FN:Busy") && !text.iter().any(|line| line == "FN:Busy me"), "{text:?}");
+    for key in ["v13-type", "v13-key"] {
+        let failed = get(&ann_client, &card(ann, &seeded.ann_book, &format!("{}.vcf", test_id(key))), &[]);
+        assert_eq!(failed.status, 500, "{key}: {}", shown(&failed));
+        assert!(failed.xml().contains("dav_hook_failed") && !failed.xml().contains("VCARD"), "{key}: {}", shown(&failed));
+    }
+}

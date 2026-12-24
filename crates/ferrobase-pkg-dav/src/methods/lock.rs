@@ -361,6 +361,9 @@ pub(crate) async fn etag_pair(
         Resource::CalObject(calendar, row) if if_names_tag(headers) => {
             Some((lock_path(path), crate::object::get::calendar_text(target, calendar, row).await?.etag))
         }
+        Resource::Card(book, row) if if_names_tag(headers) => {
+            Some((lock_path(path), crate::object::get::book_text(target, book, row).await?.etag))
+        }
         _ => None,
     })
 }
@@ -495,18 +498,19 @@ fn answer(target: &Target<'_>, lock: &Lock, status: StatusCode, new: bool) -> Re
 /// The answer of a `LOCK` of the resource of `target` with the request `headers` and `body`.
 ///
 /// # Errors
-/// 405 for a path that is not a file path, a calendar or a calendar object; 400 for a bad `Depth`, a bad body, an owner
-/// over 4 KiB or a refresh with no token; 409 for a missing parent and a missing calendar object; 403 `need-privileges`
-/// for a user with no write privilege on the resource (a calendar object: the update or delete rule of its own row, as
-/// PUT and DELETE judge it); 412 for a refresh of no lock of the user;
+/// 405 for a path that is not a file path, a calendar, an address book, a calendar object or a card; 400 for a bad
+/// `Depth`, a bad body, an owner over 4 KiB or a refresh with no token; 409 for a missing parent and a missing calendar
+/// object or card; 403 `need-privileges` for a user with no write privilege on the resource (an object: the update or
+/// delete rule of its own row, as PUT and DELETE judge it); 412 for a refresh of no lock of the user;
 /// 423 `no-conflicting-lock`; 503 `dav_user_locks_full` and `dav_locks_full`; the refusals of the PUT of a new name.
 pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
     match (path, resource) {
         (DavPath::Files { .. } | DavPath::Calendar { .. } | DavPath::Book { .. }, _) => {}
         // An empty object is not a valid calendar text: a LOCK of a new name makes no row and no lock (fix round 2).
-        (DavPath::CalObject { .. }, Resource::Missing { .. }) => return Err(refusal(409, "dav_lock_no_object")),
-        (DavPath::CalObject { .. }, _) => {}
+        // A card the same (R-C10).
+        (DavPath::CalObject { .. } | DavPath::Card { .. }, Resource::Missing { .. }) => return Err(refusal(409, "dav_lock_no_object")),
+        (DavPath::CalObject { .. } | DavPath::Card { .. }, _) => {}
         _ => return Err(refusal(405, "dav_not_lockable")),
     }
     let depth = depth_of(headers)?;

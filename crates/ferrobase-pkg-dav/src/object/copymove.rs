@@ -1,8 +1,9 @@
-//! `COPY` and `MOVE` of a calendar object (spec 14.4, 16.1; RFC 4918 sections 9.8 and 9.9; ruling 9).
+//! `COPY` and `MOVE` of a calendar object or a card (spec 14.4, 16.1; RFC 4918 sections 9.8 and 9.9; ruling 9). The
+//! words "calendar" and "object" below apply to an address book and a card too.
 //!
-//! The target is an object path of the same user and the same entry: a path of another entry or outside the calendars is
-//! 502 `dav_cross_entry`, a path of another user 403 `dav_bad_destination`, the path of the source 403 `dav_same_target`,
-//! and a path whose calendar the user cannot read or that is missing 409 `dav_parent_missing`.
+//! The target is an object path of the same user and the same entry: a path of another entry or outside the parents of
+//! the entry is 502 `dav_cross_entry`, a path of another user 403 `dav_bad_destination`, the path of the source 403
+//! `dav_same_target`, and a path whose calendar the user cannot read or that is missing 409 `dav_parent_missing`.
 //!
 //! - A COPY is a PUT of the stored text of the source into the target calendar ([`super::put`]): the check of the codec,
 //!   the UID check, the locks, the rule, the `beforeWrite` hook and the write. A COPY into the calendar of the source is
@@ -30,7 +31,7 @@ use super::{CodecCtx, IndexValues, ObjectEntry, PutOutcome, deleted_holders};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, KIND_CALENDARS, call_hook};
+use crate::hooks::{HookEvent, call_hook};
 use crate::locks::{LockTarget, lock_path};
 use crate::methods::{Target, lock};
 use crate::path::DavPath;
@@ -46,7 +47,7 @@ fn parent_missing() -> DavError {
     refusal(409, "dav_parent_missing")
 }
 
-/// The answer of a COPY (`moved` false) or a MOVE of the calendar object of `target` to `destination`.
+/// The answer of a COPY (`moved` false) or a MOVE of the calendar object or the card of `target` to `destination`.
 ///
 /// # Errors
 /// As the module says; 503 and 500 for the reads and the writes.
@@ -58,11 +59,15 @@ pub async fn copy_or_move(
     moved: bool,
 ) -> Result<Response, DavError> {
     let source = Place::of(target.path, target.resource)?;
-    let entry = ObjectEntry::of_calendar(&source.calendar().entry);
-    let (
+    let entry = source.entry();
+    let ((
         DavPath::CalObject { user: own, entry: name, parent: segment, href },
         DavPath::CalObject { parent: source_segment, href: source_href, .. },
-    ) = (&destination, target.path)
+    )
+    | (
+        DavPath::Card { user: own, entry: name, parent: segment, href },
+        DavPath::Card { parent: source_segment, href: source_href, .. },
+    )) = (&destination, target.path)
     else {
         return Err(cross_entry());
     };
@@ -105,22 +110,22 @@ async fn copy_object(
 ) -> Result<PutOutcome, DavError> {
     let row = source.row().ok_or_else(crate::resolve::not_found)?;
     let mut place = place_of(target, destination).await?;
-    if place.calendar().parent_id == source.calendar().parent_id {
+    if place.parent_id() == source.parent_id() {
         return Err(uid_conflict(target, entry, source, row));
     }
     // The text of GET (spec 16.2, 16.3): the stored text, or the text built or merged from the values of the web app.
-    let text = super::get::calendar_text(target, source.calendar(), row).await?.bytes;
-    let raw = String::from_utf8(text).map_err(|_| crate::caldav::series::invalid_data())?;
+    let text = source.text(target, row).await?.bytes;
+    let raw = String::from_utf8(text).map_err(|_| entry.invalid_data())?;
     let new_id = new_row_id(target.state)?;
-    let mut checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
+    let mut checked = check_text(target, entry, place.zone(), raw, &new_id).await?;
     let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id: new_id.clone() };
     for attempt in 0..2 {
         if attempt > 0 {
             place = place_of(target, destination).await?;
             // As in `put_object`: the index read the zone of the calendar, and a zone that changed since gives another
             // index (final review B, minor 2).
-            if place.calendar().zone() != checked.zone {
-                checked = check_text(target, entry, place.calendar(), checked.text.clone(), &new_id).await?;
+            if place.zone() != checked.zone {
+                checked = check_text(target, entry, place.zone(), checked.text.clone(), &new_id).await?;
             }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
@@ -176,7 +181,7 @@ impl Mover<'_> {
         let uid = text_of(row, uid_column).unwrap_or_default().to_string();
         let mut own = vec![id.clone()];
         own.extend(existing.map(id_of).transpose()?);
-        let parent = place.calendar().parent_id.clone();
+        let parent = place.parent_id().to_string();
         if !uid.is_empty() {
             let (data, read_entry, read_parent, read_uid, read_own) =
                 (user_data(state, user)?, entry.clone(), parent.clone(), uid.clone(), own.clone());
@@ -213,7 +218,7 @@ impl Mover<'_> {
         let shown: Map<String, Json> =
             set.iter().map(|(column, value)| (column.clone(), serde_json::to_value(value).unwrap_or(Json::Null))).collect();
         let input = json!({
-            "kind": KIND_CALENDARS,
+            "kind": entry.hook_kind(),
             "entry": entry.name,
             "user": user.id.as_str(),
             "resource": id,
@@ -288,8 +293,9 @@ impl Mover<'_> {
     async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<(IndexValues, String)>, DavError> {
         let entry = self.entry;
         let raw = entry.raw_of(row);
-        let zone = place.calendar().zone();
-        if zone == source.calendar().zone() || raw.is_empty() {
+        // A card has no zone, so a MOVE of a card keeps its index columns.
+        let zone = place.zone();
+        if zone == source.zone() || raw.is_empty() {
             return Ok(None);
         }
         // The mark reads the RRULE with `calcard` (`normalize_rrule`): it runs in `resolve::blocking` (S35).

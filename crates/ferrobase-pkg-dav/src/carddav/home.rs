@@ -3,15 +3,18 @@
 //! hides is missing, the same as a book that does not exist. A book is in the home of its owner and of each user that a
 //! members row names; a soft-deleted book is in no home.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ferrobase_auth::basic::VerifiedUser;
-use ferrobase_data::{Expr, Row};
+use ferrobase_data::expr::MAX_LITERALS;
+use ferrobase_data::{Expr, Row, Scalar};
 use ferrobase_packages::package_data::PackageData;
 
+use crate::auth::server_error;
 use crate::carddav::entry::BookEntryTyped;
 use crate::dead_props::DeadProps;
-use crate::error::DavError;
+use crate::error::{DavError, Precondition};
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
 use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, in_home, owned_filter};
@@ -146,6 +149,41 @@ pub(crate) async fn cards_in(state: &DavState, user: &VerifiedUser, book: &BookR
             (path, Resource::Card(Box::new(book.clone()), row))
         })
         .collect())
+}
+
+/// The most members of one group card (R-C5): a group with more is refused as a group with a member that names no card.
+pub const MAX_MEMBERS: usize = 1_000;
+
+/// 403 `need-privileges` `dav_group_member_invalid` (ruling 11): a member of a group that does not name a live card of
+/// the same book that the user reads. A hidden card, a card of another book and a UID of no card get this one answer.
+#[must_use]
+pub(crate) fn group_member_invalid() -> DavError {
+    DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: "dav_group_member_invalid" }
+}
+
+/// True when each UID of `uids` (at most [`MAX_MEMBERS`], each once) is the UID of a live card of `entry` in the book
+/// `book` that `data` reads (ruling 11, R-C5; S1: `data` is the handle of the user, so a hidden card is not found). The
+/// read is one `In` of at most `MAX_LITERALS` UIDs for each page, with no text column.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage and for an entry with no UID column (the entry check refuses
+/// it).
+pub(crate) fn members_readable(data: &PackageData, entry: &ObjectEntry, book: &str, uids: &[String]) -> Result<bool, DavError> {
+    let column = entry.map.index.get("uid").ok_or_else(server_error)?;
+    for chunk in uids.chunks(MAX_LITERALS) {
+        let literals = chunk.iter().map(|uid| Scalar::Text(uid.clone())).collect();
+        let mut filter = vec![eq(&entry.map.parent, book), Expr::In(field(column), literals)];
+        filter.extend(entry.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
+        // The UID check keeps one live card of a UID in a book; the bound of three rows for each UID still finds each
+        // UID when the web app wrote more.
+        let limit = chunk.len().saturating_mul(3);
+        let rows = bounded_without(data, &entry.map.collection, &Expr::And(filter), limit, Some(&entry.map.raw))?;
+        let found: BTreeSet<&str> = rows.iter().filter_map(|row| text_of(row, column)).collect();
+        if chunk.iter().any(|uid| !found.contains(uid.as_str())) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The keys of `user` whose private segment of `entry` is `segment` and whose row is not a book of the home now (gone,

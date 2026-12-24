@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Example//Test//EN
+UID:put-1@example.test
+FN:Pia Changed
+N:Put;Pia;;;
+EMAIL;PREF=1:pia@example.test
+END:VCARD

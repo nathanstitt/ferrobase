@@ -100,7 +100,7 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
         ("PUT" | "MKCOL" | "LOCK", DavPath::Files { .. })
             | ("MKCALENDAR" | "MKCOL", DavPath::Calendar { .. })
             | ("MKCOL", DavPath::Book { .. })
-            | ("PUT" | "LOCK", DavPath::CalObject { .. })
+            | ("PUT" | "LOCK", DavPath::CalObject { .. } | DavPath::Card { .. })
     );
     if matches!(resource, Resource::Missing { .. }) && !makes {
         return Err(not_found());
@@ -118,7 +118,9 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
         "PROPPATCH" => proppatch(&target, &parts.headers, body).await,
         "GET" => get(&target, &parts.headers, false).await,
         "HEAD" => get(&target, &parts.headers, true).await,
-        "PUT" if matches!(dav_path, DavPath::CalObject { .. }) => crate::object::put::put(&target, &parts.headers, body).await,
+        "PUT" if matches!(dav_path, DavPath::CalObject { .. } | DavPath::Card { .. }) => {
+            crate::object::put::put(&target, &parts.headers, body).await
+        }
         "PUT" => put_file(&target, &parts.headers, body).await,
         "DELETE" => delete(&target, &parts.headers).await,
         "MKCOL" => mkcol(&target, &parts.headers, body).await,

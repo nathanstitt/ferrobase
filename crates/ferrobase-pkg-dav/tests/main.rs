@@ -6,6 +6,7 @@ mod cal_filter;
 mod cal_index;
 mod cal_scan;
 mod calcard_gaps;
+mod card_codec;
 mod dead_props;
 mod decl;
 mod locks;

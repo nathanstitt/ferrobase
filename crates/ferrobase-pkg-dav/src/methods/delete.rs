@@ -91,7 +91,7 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     if let Resource::Book(book) = target.resource {
         return delete_book(target, headers, book).await;
     }
-    if let Resource::CalObject(..) = target.resource {
+    if let Resource::CalObject(..) | Resource::Card(..) = target.resource {
         return crate::object::delete::delete(target, headers).await;
     }
     let (entry, row, folder) = match target.resource {

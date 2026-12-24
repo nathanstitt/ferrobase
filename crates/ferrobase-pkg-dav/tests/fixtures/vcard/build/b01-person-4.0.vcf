@@ -1,0 +1,13 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//DAV 1//EN
+UID:web-1@example.test
+FN:Ann\; Example
+N:Example;Ann;;;
+EMAIL:ann@example.test
+TEL:+1 555 0100
+ORG:Example\, Inc.
+TITLE:Lead
+NOTE:Line 1\nLine 2
+REV:20260101T000000Z
+END:VCARD

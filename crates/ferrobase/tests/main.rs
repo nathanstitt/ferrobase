@@ -74,6 +74,7 @@ mod dav_cal_query;
 mod dav_cal_sync;
 mod dav_card_collections;
 mod dav_card_example;
+mod dav_card_objects;
 mod dav_copymove;
 mod dav_example;
 mod dav_files;

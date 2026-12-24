@@ -18,14 +18,15 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use calcard::icalendar::ICalendar;
+use calcard::vcard::VCard;
 use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, PackageName, Row, Scalar};
 use ferrobase_packages::package_data::PackageData;
 
-use crate::DavError;
 use crate::auth::server_error;
 use crate::caldav::entry::{CalendarEntryTyped, ObjectMap};
 use crate::carddav::entry::BookEntryTyped;
 use crate::resolve::{read_error, text_of};
+use crate::{DavError, Precondition};
 
 pub use delete::delete_object;
 pub use put::put_object;
@@ -80,11 +81,13 @@ pub struct CodecCtx {
     pub subject: (String, String),
 }
 
-/// The parsed text of `check` (for iCalendar a `calcard::icalendar::ICalendar`).
+/// The parsed text of `check`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
     /// An iCalendar text.
     ICal(ICalendar),
+    /// A vCard text.
+    VCard(VCard),
 }
 
 /// The outcome of a PUT.
@@ -158,15 +161,46 @@ impl ObjectEntry {
                 modified: objects.modified.clone(),
                 index: objects.index.iter().map(|(key, column)| (key.spec_key(), column.clone())).collect(),
             },
-            codec: Arc::new(crate::carddav::codec::VCardCodec),
+            codec: Arc::new(crate::carddav::codec::VCardCodec { versions: entry.versions.clone() }),
             components: Vec::new(),
         }
+    }
+
+    /// True for an entry of cards (vCard texts).
+    #[must_use]
+    pub fn is_card(&self) -> bool {
+        self.codec.extension() == "vcf"
     }
 
     /// The `kind` of the input of a hook of the entry (spec 9.5): `addressbooks` for vCard texts, else `calendars`.
     #[must_use]
     pub fn hook_kind(&self) -> &'static str {
-        if self.codec.extension() == "vcf" { crate::hooks::KIND_ADDRESSBOOKS } else { crate::hooks::KIND_CALENDARS }
+        if self.is_card() { crate::hooks::KIND_ADDRESSBOOKS } else { crate::hooks::KIND_CALENDARS }
+    }
+
+    /// The precondition `local` in the namespace of the entry: CardDAV for cards, else CalDAV.
+    fn precondition(&self, local: &'static str) -> Precondition {
+        if self.is_card() { Precondition::carddav(local) } else { Precondition::caldav(local) }
+    }
+
+    /// 415 `supported-calendar-data` or `supported-address-data` (`dav_unsupported_type`): a `Content-Type` that is not
+    /// the type of the entry's texts.
+    #[must_use]
+    pub fn unsupported_type(&self) -> DavError {
+        let local = if self.is_card() { "supported-address-data" } else { "supported-calendar-data" };
+        DavError::Status { status: 415, precondition: Some(self.precondition(local)), code: "dav_unsupported_type" }
+    }
+
+    /// 413 `max-resource-size` in the namespace of the entry.
+    #[must_use]
+    pub fn too_large(&self) -> DavError {
+        DavError::Status { status: 413, precondition: Some(self.precondition("max-resource-size")), code: "dav_too_large" }
+    }
+
+    /// 400 `valid-calendar-data` or `valid-address-data`: a body that is not a text of the entry (not UTF-8).
+    #[must_use]
+    pub fn invalid_data(&self) -> DavError {
+        if self.is_card() { crate::carddav::scan::invalid_card() } else { crate::caldav::series::invalid_data() }
     }
 
     /// The spec keys that the entry maps: the keys of the mark (ruling 6).
