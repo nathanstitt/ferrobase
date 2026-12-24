@@ -320,6 +320,8 @@ pub struct DnsBridge {
     deadline: Option<tokio::time::Instant>,
     /// [`DnsBridge::from_policy`].
     from_policy: DmarcPolicy,
+    /// [`DnsBridge::set_from_domains`].
+    from_domains: Vec<String>,
 }
 
 impl std::fmt::Debug for DnsBridge {
@@ -350,6 +352,7 @@ impl DnsBridge {
             count: PrepareCount::default(),
             deadline: None,
             from_policy: DmarcPolicy::None,
+            from_domains: Vec::new(),
         })
     }
 
@@ -416,7 +419,7 @@ impl DnsBridge {
             let domain = a_label(mail_from_domain);
             if domain != from {
                 self.target = Target::Dmarc;
-                self.walk_dmarc(&domain).await;
+                self.walk_dmarc(&domain, false).await;
             }
             self.target = Target::Spf;
             self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
@@ -433,7 +436,7 @@ impl DnsBridge {
             let domain = a_label(&signature.d);
             if can_pass && domain != from {
                 self.target = Target::Dmarc;
-                self.walk_dmarc(&domain).await;
+                self.walk_dmarc(&domain, false).await;
             }
         }
 
@@ -558,9 +561,11 @@ impl DnsBridge {
         }
     }
 
-    /// The DMARC policy of the From domain of the last [`DnsBridge::prepare`], from its DMARC tree walk, as
-    /// `verify_dmarc` of `mail-auth` selects it (`p=`, `sp=` or `np=`, lowered by `t=y`). `none` when the walk found no
-    /// record or stopped at an error, and before `prepare`. No lookup.
+    /// The DMARC policy of the From domains of the last [`DnsBridge::prepare`]: the strongest policy (`reject` over
+    /// `quarantine` over `none`) of the index domain and of each domain of [`DnsBridge::set_from_domains`]. The
+    /// policy of one domain is the one that `verify_dmarc` of `mail-auth` selects from its DMARC tree walk (`p=`, `sp=`
+    /// or `np=`, lowered by `t=y`); a name of the walk that cannot exist counts as no record, so the walk goes on to
+    /// the parents. `none` when no walk found a record (or each stopped at an error), and before `prepare`. No lookup.
     ///
     /// [`AuthResults::check`] gives this policy with a [`DmarcCause`]: when `mail-auth` reads another From domain than
     /// the index, its own DMARC output has no policy of the index domain.
@@ -569,24 +574,53 @@ impl DnsBridge {
         self.from_policy
     }
 
-    /// The DMARC tree walk of the From domain `from` (A-label form) and its A records, and the policy of
-    /// [`DnsBridge::from_policy`]. Gives the organizational domain of `from` (`None` when DMARC does not apply).
+    /// The domains of all `From` fields of the one parse ([`ParsedMessage::from_domains`]). [`DnsBridge::prepare`]
+    /// looks up the DMARC policy of each one first, with the index domain, for [`DnsBridge::from_policy`].
+    pub fn set_from_domains(&mut self, domains: &[String]) {
+        self.from_domains = domains.iter().map(|domain| a_label(domain)).collect();
+    }
+
+    /// The DMARC tree walk of the From domain `from` (A-label form) and its A records, then the policy walk of each
+    /// other From domain, and the policy of [`DnsBridge::from_policy`]. Gives the organizational domain of `from`
+    /// (`None` when DMARC does not apply).
     async fn walk_from(&mut self, from: &str) -> Option<String> {
-        let walk = self.walk_dmarc(from).await;
-        // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
-        self.fill_a(from).await;
-        let exists = match self.dmarc.ipv4.map.get(&fqdn(from)) {
+        let walk = self.walk_dmarc(from, false).await;
+        let org = walk.as_deref().and_then(|walk| organizational_domain(walk, from));
+        let mut policy = self.domain_policy(from, walk).await;
+        for domain in self.from_domains.clone() {
+            if domain != from {
+                policy = policy.max(self.domain_policy(&domain, None).await);
+            }
+        }
+        self.from_policy = policy;
+        org
+    }
+
+    /// The DMARC policy of `domain` (A-label form), from `walk` (the walk of `mail-auth`), or, when that is `None`,
+    /// from a policy walk that counts a name that cannot exist as no record. Looks up the A records of `domain` (the
+    /// `np` policy, DMARCbis: `mail-auth` asks them for the From domain); a domain that cannot exist does not exist.
+    async fn domain_policy(&mut self, domain: &str, walk: Option<Vec<(String, Arc<DmarcRecord>)>>) -> DmarcPolicy {
+        let walk = match walk {
+            Some(walk) => Some(walk),
+            None => self.walk_dmarc(domain, true).await,
+        };
+        self.target = Target::Dmarc;
+        self.fill_a(domain).await;
+        let key = fqdn(domain);
+        let exists = match self.dmarc.ipv4.map.get(&key) {
             Some(Ok(_)) => Some(true),
             Some(Err(negative)) => Some(negative.code != ResponseCode::NXDomain),
+            None if !can_exist(&key) => Some(false),
             None => None,
         };
-        self.from_policy = walk.as_deref().map_or(DmarcPolicy::None, |walk| policy_of(walk, from, exists));
-        walk.and_then(|walk| organizational_domain(&walk, from))
+        walk.as_deref().map_or(DmarcPolicy::None, |walk| policy_of(walk, domain, exists))
     }
 
     /// The DMARC tree walk of `domain` as `mail-auth` does it (into the DMARC caches): the records found, from the
-    /// longest name, or `None` when the walk stops at an error (the check then gives that error).
-    async fn walk_dmarc(&mut self, domain: &str) -> Option<Vec<(String, Arc<DmarcRecord>)>> {
+    /// longest name, or `None` when the walk stops at an error (the check then gives that error). With `skip_bad`, a
+    /// name that cannot exist (`Error::Parse`, no lookup) is no record and the walk goes on: the policy walk of
+    /// [`DnsBridge::from_policy`], so that a sender cannot hide the policy of a parent behind a bad label.
+    async fn walk_dmarc(&mut self, domain: &str, skip_bad: bool) -> Option<Vec<(String, Arc<DmarcRecord>)>> {
         self.target = Target::Dmarc;
         let mut found = Vec::new();
         for name in dmarc_walk(domain) {
@@ -599,6 +633,7 @@ impl DnsBridge {
                     }
                 }
                 TxtRecord::Error(Error::Dns(mail_auth::DnsError::RecordNotFound(_) | mail_auth::DnsError::InvalidRecordType)) => {}
+                TxtRecord::Error(Error::Parse) if skip_bad => {}
                 _ => return None,
             }
         }
@@ -1003,7 +1038,8 @@ pub struct DkimResult {
 }
 
 /// The DMARC policy that applies to the From domain (`p=`, `sp=` or `np=`, lowered by `t=y`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The order is the strength: `none` < `quarantine` < `reject`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DmarcPolicy {
     /// `none`, or no record.
@@ -1053,13 +1089,18 @@ pub enum DmarcOverride {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DmarcCause {
-    /// `mail-auth` read another From domain than the index, or none: the From fields have two domains, a mailbox
+    /// `mail-auth` read another From domain than the index, or none, and the From fields have one domain: a mailbox
     /// that it refuses (a local part with a special, a domain with a last dot, a mailbox with no address), an IDN that
     /// it maps in another way, or a From that the index does not see (after the header limit). The result is
     /// `permerror`.
     From,
     /// A step of the checks did not end (a panic in `mail-auth`, a stop of the runtime). The result is `temperror`.
     Internal,
+    /// The `From` fields of the one parse have more than one domain ([`ParsedMessage::from_domains`]), in one field or
+    /// in two. The result is `permerror`, and the policy is the strongest policy of those domains. The DMARC action
+    /// rejects it (ruling 28).
+    #[serde(rename = "two_domains")]
+    TwoDomains,
 }
 
 /// The DMARC result of the From domain of the index (ruling 28).
@@ -1151,6 +1192,7 @@ impl AuthResults {
         if let Some(deadline) = deadline {
             bridge.set_deadline(deadline);
         }
+        bridge.set_from_domains(&parsed.from_domains);
 
         let bytes = raw.clone();
         let Ok(header_end) = ferrobase_spawn::spawn_blocking(move || header_section_len(&bytes)).await else {
@@ -1168,6 +1210,7 @@ impl AuthResults {
             helo: envelope.helo.clone(),
             mail_from: envelope.mail_from.clone(),
             from_domain: from_domain.clone(),
+            two_domains: parsed.from_domains.len() > 1,
         };
         // The checks read only the filled caches: a miss fails at once (the resolver has no name server), so the
         // blocking thread does not wait on the network.
@@ -1269,6 +1312,8 @@ struct CheckInput {
     mail_from: String,
     /// The From domain of the index (ruling 28).
     from_domain: String,
+    /// The `From` fields of the one parse have more than one domain ([`DmarcCause::TwoDomains`]).
+    two_domains: bool,
 }
 
 /// The length of the header section of `raw` as the parse of `mail-auth` finds it (its body offset): the header
@@ -1309,7 +1354,11 @@ async fn verify(bridge: &DnsBridge, input: &CheckInput) -> AuthResults {
     AuthResults {
         spf: SpfResult { result: spf_result(spf.result()), domain: spf.domain().to_string() },
         dkim: dkim_results(&outputs),
-        dmarc: dmarc_result(&dmarc, &input.from_domain, bridge.from_policy()),
+        dmarc: if input.two_domains {
+            two_domains(&input.from_domain, bridge.from_policy())
+        } else {
+            dmarc_result(&dmarc, &input.from_domain, bridge.from_policy())
+        },
         arc: arc_result(&arc),
         iprev: IprevResult {
             result: iprev_result(iprev.result()),
@@ -1396,6 +1445,20 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolic
     result
 }
 
+/// The DMARC result of a From of more than one domain (ruling 28): `permerror` with the cause
+/// [`DmarcCause::TwoDomains`] and `policy`, the strongest policy of those domains. The result of `mail-auth` is not
+/// read: it is of one domain at most.
+fn two_domains(from_domain: &str, policy: DmarcPolicy) -> DmarcResult {
+    DmarcResult {
+        result: AuthResult::PermError,
+        policy,
+        domain: from_domain.to_string(),
+        aligned: Aligned::None,
+        cause: Some(DmarcCause::TwoDomains),
+        r#override: None,
+    }
+}
+
 /// The policy of `mail-auth` as a [`DmarcPolicy`]; no `p=` is `none`.
 fn dmarc_policy(policy: Policy) -> DmarcPolicy {
     match policy {
@@ -1467,26 +1530,38 @@ fn is_token(text: &str) -> bool {
 }
 
 /// A property value of the header: `text` as it is when it is a token of at most [`MAX_PVALUE`] octets, else a quoted
-/// string (RFC 5322 3.2.4) with each `"` and `\` escaped and each control character removed. A quoted string is cut
-/// after the last character (with its escape) that keeps it, with its quotes, at most [`MAX_PVALUE`] octets.
+/// string (RFC 5322 3.2.4) with each `"` and `\` escaped and each control character removed. A quoted string over
+/// [`MAX_PVALUE`] octets is cut after the last character (with its escape) that keeps it, with `...` and its quotes,
+/// at most [`MAX_PVALUE`] octets; the `...` shows the cut.
 fn pvalue(text: &str) -> String {
     if is_token(text) && text.len() <= MAX_PVALUE {
         return text.to_string();
     }
-    let mut quoted = String::from("\"");
-    for ch in text.chars().filter(|ch| !ch.is_control()) {
-        let escape = matches!(ch, '"' | '\\');
-        if quoted.len() + usize::from(escape) + ch.len_utf8() + 1 > MAX_PVALUE {
-            break;
+    let quote = |limit: usize| {
+        let mut quoted = String::from("\"");
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            let escape = matches!(ch, '"' | '\\');
+            if quoted.len() + usize::from(escape) + ch.len_utf8() + 1 > limit {
+                return (quoted, true);
+            }
+            if escape {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
         }
-        if escape {
-            quoted.push('\\');
-        }
-        quoted.push(ch);
+        (quoted, false)
+    };
+    let (mut quoted, cut) = quote(MAX_PVALUE);
+    if cut {
+        (quoted, _) = quote(MAX_PVALUE - CUT_MARK.len());
+        quoted.push_str(CUT_MARK);
     }
     quoted.push('"');
     quoted
 }
+
+/// The end of a cut value of [`pvalue`].
+const CUT_MARK: &str = "...";
 
 /// `text` with no control character and no white space (the `authserv-id`).
 fn clean(text: &str) -> String {

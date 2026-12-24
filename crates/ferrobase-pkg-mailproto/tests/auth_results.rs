@@ -84,6 +84,7 @@ fn table() -> Value {
             "a.test": ["v=spf1 ip4:192.0.2.1 -all"],
             "sel._domainkey.a.test": [rsa_record("rsa2048")],
             "_dmarc.a.test": ["v=DMARC1; p=reject"],
+            "_dmarc.v.test": ["v=DMARC1; p=none; sp=quarantine"],
             "arc._domainkey.list.test": [rsa_record("rsa2048")],
         },
         "ptr": { GOOD: ["mx.b.test"] },
@@ -348,6 +349,7 @@ async fn the_header_has_our_id_first() {
     let most = "\tdkim=fail header.d= header.s=;".len() + 2 * MAX_PVALUE;
     assert!((most - 1..=most).contains(&line.len()), "{} octets: {line}", line.len());
     assert!(header.lines().all(|line| line.len() <= 998), "{header}");
+    assert_eq!(line.matches("...\"").count(), 2, "each cut value ends with `...`: {line}");
     let mut full = results.clone();
     full.dkim = vec![dkim(AuthResult::Fail, &"d".repeat(MAX_PVALUE), "sel")];
     assert!(full.header("mx.a.test").contains(&format!("header.d={} ", "d".repeat(MAX_PVALUE))), "the twin");
@@ -437,8 +439,9 @@ async fn dmarc_of(raw: &str, client: &str) -> (ParsedMessage, AuthResults) {
 
 /// A9 (ruling 28, B8, security C17, C49): a `From` of `a.test` (`p=reject`) after more than 256 KiB of other fields is
 /// not in the index, and DMARC is `permerror`, never the `pass` or `fail` that `mail-auth` reads; `sender_verified` is
-/// false. Two `From` fields of two domains are `permerror`. The twin: the same messages with no padding give the
-/// results of A3.
+/// false. Two `From` domains (in two fields or in one) are `permerror` with the cause `two_domains` and the strongest
+/// policy. A From that `mail-auth` refuses keeps the policy of the index domain, also when a name of its walk cannot
+/// exist. The twin: the same messages with no padding give the results of A3.
 #[tokio::test]
 async fn the_from_of_the_index_is_the_from_of_dmarc() {
     let line = format!("X-Pad: {}\r\n", "p".repeat(90));
@@ -458,15 +461,32 @@ async fn the_from_of_the_index_is_the_from_of_dmarc() {
         assert!(!results.sender_verified(""), "{results:?}");
     }
 
-    let two = BODY.replacen("From: Ann <ann@a.test>\r\n", "From: Ann <ann@a.test>\r\nFrom: Eve <eve@evil.test>\r\n", 1);
-    let (_, results) = dmarc_of(&signed(&two), GOOD).await;
-    // The index keeps the last From field (`evil.test`, with no record).
-    assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::None, "evil.test"), "two From fields: {results:?}");
-    assert!(!results.sender_verified("a.test"), "{results:?}");
+    // Two domains, in two From fields or in one, in each order: the cause `two_domains` and the strongest policy
+    // (`p=reject` of `a.test`; `evil.test` has no record). The index keeps one of the addresses.
+    let fields = BODY.replacen("From: Ann <ann@a.test>\r\n", "From: Ann <ann@a.test>\r\nFrom: Eve <eve@evil.test>\r\n", 1);
+    let reversed = BODY.replacen("From: Ann <ann@a.test>\r\n", "From: Eve <eve@evil.test>\r\nFrom: Ann <ann@a.test>\r\n", 1);
+    for (raw, case) in [
+        (signed(&fields), "two fields"),
+        (signed(&reversed), "two fields, reversed"),
+        (BODY.replacen("Ann <ann@a.test>", "ann@a.test, eve@evil.test", 1), "one field"),
+        (BODY.replacen("Ann <ann@a.test>", "eve@evil.test, ann@a.test", 1), "one field, reversed"),
+    ] {
+        let (parsed, results) = dmarc_of(&raw, GOOD).await;
+        let mut domains = parsed.from_domains.clone();
+        domains.sort();
+        assert_eq!(domains, ["a.test", "evil.test"], "{case}: {parsed:?}");
+        let domain = parsed.from_address.rsplit_once('@').map_or_else(String::new, |(_, domain)| domain.to_string());
+        let expected = DmarcResult {
+            cause: Some(DmarcCause::TwoDomains),
+            ..dmarc(AuthResult::PermError, DmarcPolicy::Reject, &domain, Aligned::None)
+        };
+        assert_eq!(results.dmarc, expected, "{case}: {results:?}");
+        assert!(!results.sender_verified(&domain), "{case}: {results:?}");
+    }
 
     // A From of one domain that `mail-auth` refuses and the index keeps: the result keeps the policy of the index
     // domain (`p=reject`) and the cause, so the DMARC action can treat it as a fail.
-    for from in ["Ann <a;b@a.test>", "ann@a.test.", "Ann <ann@a.test>, <bob>", "ann@a.test, bob@b.test"] {
+    for from in ["Ann <a;b@a.test>", "ann@a.test.", "Ann <ann@a.test>, <bob>"] {
         let raw = BODY.replacen("Ann <ann@a.test>", from, 1);
         let (parsed, results) = dmarc_of(&raw, OTHER).await;
         assert!(parsed.from_address.contains("@a.test"), "{from}: {:?}", parsed.from_address);
@@ -480,6 +500,17 @@ async fn the_from_of_the_index_is_the_from_of_dmarc() {
     assert!(parsed.from_address.ends_with("a.test"), "{:?}", parsed.from_address);
     assert_eq!(results.dmarc.result, AuthResult::PermError, "{results:?}");
     assert_eq!(results.dmarc.cause, Some(DmarcCause::From), "{results:?}");
+
+    // A subdomain of `v.test` (`p=none; sp=quarantine`) whose name cannot exist (a label of 64 octets, a `!`): the
+    // policy walk goes on to `v.test`, so the policy is its `sp=`, never `none`.
+    let long = format!("ann@{}.v.test", "l".repeat(64));
+    for from in [long.as_str(), "ann@b!c.v.test"] {
+        let raw = BODY.replacen("ann@a.test", from, 1);
+        let (parsed, results) = dmarc_of(&raw, OTHER).await;
+        assert_eq!(parsed.from_address, from, "{from}");
+        assert_eq!(results.dmarc.cause, Some(DmarcCause::From), "{from}: {results:?}");
+        assert_eq!(results.dmarc.policy, DmarcPolicy::Quarantine, "{from}: {results:?}");
+    }
 }
 
 /// The DMARC result of a From that `mail-auth` reads in another way than the index: `permerror`, with the cause and

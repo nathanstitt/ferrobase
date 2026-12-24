@@ -8,7 +8,7 @@
 //! it are then in the decoded bytes, not in the raw input (plan B6). The parser here does not open such a part
 //! (`max_encoded_nesting(0)`): it is one leaf entry whose range is its encoded body in the raw input.
 
-use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, PartFlags, PartId, Source};
+use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, MessageRef, PartFlags, PartId, Source};
 
 use crate::http::html::html_text;
 
@@ -39,6 +39,10 @@ pub const SNIPPET_CHARS: usize = 200;
 
 /// The most addresses of `to_addresses` and of `cc_addresses`.
 pub const MAX_LIST_ADDRESSES: usize = 1_000;
+
+/// The most domains of [`ParsedMessage::from_domains`]: two show a From of two domains, and the auth checks look up
+/// the DMARC policy of each one (ruling 28), so a sender cannot add lookups with more.
+pub const MAX_FROM_DOMAINS: usize = 4;
 
 /// The type of a part that the parser could not read: the whole input, or the bytes after the part limit.
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -110,6 +114,9 @@ pub struct ParsedMessage {
     pub from_name: String,
     /// The address of the first `From` mailbox, lower case.
     pub from_address: String,
+    /// The different domains of the mailboxes of all `From` fields, in order, lower case with no last dot, at most
+    /// [`MAX_FROM_DOMAINS`]. More than one is the DMARC cause `two_domains` (ruling 28).
+    pub from_domains: Vec<String>,
     /// The first `Reply-To` address, lower case.
     pub reply_to: String,
     /// The display form of `To`, at most [`MAX_ADDRESS_TEXT_CHARS`].
@@ -198,6 +205,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         subject,
         from_name: from.and_then(|mailbox| mailbox.name()).map_or_default(|name| cut_chars(name, MAX_SUBJECT_CHARS)),
         from_address: from.and_then(|mailbox| mailbox.address()).map_or_default(address_key),
+        from_domains: from_domains(root),
         reply_to: root.reply_to().and_then(|list| list.first()).and_then(|mailbox| mailbox.address()).map_or_default(address_key),
         to_text: root.to().map_or_default(display_text),
         cc_text: root.cc().map_or_default(display_text),
@@ -293,6 +301,23 @@ fn cut_bytes(text: &str, max: usize) -> String {
 /// [`MAX_ID_BYTES`].
 fn address_key(address: &str) -> String {
     cut_bytes(&address.to_lowercase(), MAX_ID_BYTES)
+}
+
+/// The different domains of the mailboxes of all `From` fields of `root` ([`ParsedMessage::from_domains`]).
+fn from_domains(root: MessageRef<'_>) -> Vec<String> {
+    let mut domains: Vec<String> = Vec::new();
+    for list in root.all_from() {
+        for address in list.mailboxes().filter_map(|mailbox| mailbox.address()) {
+            let Some((_, domain)) = address.rsplit_once('@') else {
+                continue;
+            };
+            let domain = address_key(domain.strip_suffix('.').unwrap_or(domain));
+            if domains.len() < MAX_FROM_DOMAINS && !domains.contains(&domain) {
+                domains.push(domain);
+            }
+        }
+    }
+    domains
 }
 
 /// The addresses of a list, lower case.
@@ -445,6 +470,7 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
         thread_key: String::new(),
         from_name: String::new(),
         from_address: String::new(),
+        from_domains: Vec::new(),
         reply_to: String::new(),
         to_text: String::new(),
         cc_text: String::new(),
