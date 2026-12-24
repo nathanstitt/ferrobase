@@ -32,6 +32,7 @@ pub mod manage;
 pub mod mfa;
 pub mod names;
 pub mod oidc;
+pub mod operator;
 pub mod ops;
 pub mod otp;
 pub mod password;

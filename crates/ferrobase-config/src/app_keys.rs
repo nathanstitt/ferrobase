@@ -1,4 +1,5 @@
-//! The one list of the top keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`, `seed`),
+//! The one list of the top keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`, `seed`,
+//! `operator`, `api`),
 //! the settings of the packages (`pkg`), the packages that come from a source (`packages`), the build's options
 //! (`reactCompiler`, `nativeAppName`, `nativeFiles`), the bundle id of `dev` on iOS (`iosBundleId`), the packages
 //! that the shell imports with `?optional` (`optionalPackages`) and the shell route directories where the routes of
@@ -34,6 +35,10 @@ pub enum AppKey {
     /// `packageRoutes`: the shell route directories below which the routes of the packages mount (`dir`) and their
     /// public routes (`publicDir`).
     PackageRoutes,
+    /// `operator`: the groups of the operator functions of each role (`operator.permissions`).
+    Operator,
+    /// `api`: the settings of the API (`api.tokenStepUp`).
+    Api,
 }
 
 /// `"ferrobase"` in `package.json` is not an object.
@@ -42,7 +47,7 @@ pub struct NotAnObject;
 
 impl AppKey {
     /// Each key, in the order of the docs.
-    pub const ALL: [AppKey; 11] = [
+    pub const ALL: [AppKey; 13] = [
         AppKey::Auth,
         AppKey::Http,
         AppKey::Seed,
@@ -54,6 +59,8 @@ impl AppKey {
         AppKey::IosBundleId,
         AppKey::OptionalPackages,
         AppKey::PackageRoutes,
+        AppKey::Operator,
+        AppKey::Api,
     ];
 
     /// The name of the key in `package.json`.
@@ -71,6 +78,8 @@ impl AppKey {
             AppKey::IosBundleId => "iosBundleId",
             AppKey::OptionalPackages => "optionalPackages",
             AppKey::PackageRoutes => "packageRoutes",
+            AppKey::Operator => "operator",
+            AppKey::Api => "api",
         }
     }
 
@@ -164,6 +173,8 @@ mod tests {
             "iosBundleId",
             "optionalPackages",
             "packageRoutes",
+            "operator",
+            "api",
         ]
         .into();
         assert_eq!(names, expected);

@@ -1,0 +1,219 @@
+//! The operator groups of the operator functions of an app (plan G16 PR 2, rulings 4 to 6).
+//!
+//! An operator function needs one group. The key `operator.permissions` gives each role of `auth.roles` its groups. A
+//! superuser holds each group. The CLI, the server and a package hold no group here: the control socket has its own
+//! rule. The key `api.tokenStepUp` says if an API token needs a step-up grant to make a change.
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::service::{Actor, Auth};
+
+/// The section of a `settings:` or `secrets:` group: each section (`*`), or one section by name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Section {
+    /// `*`: each section.
+    All,
+    /// One section: `backup`, `upgrades`, `packages`, `auth`, `mail`, `api`, or `pkg.<name>` for the keys of a package.
+    Named(String),
+}
+
+/// The sections that are not of a package.
+const SECTIONS: [&str; 6] = ["backup", "upgrades", "packages", "auth", "mail", "api"];
+
+impl Section {
+    fn parse(text: &str) -> Option<Section> {
+        if text == "*" {
+            return Some(Section::All);
+        }
+        let known =
+            SECTIONS.contains(&text) || text.strip_prefix("pkg.").is_some_and(|name| ferrobase_data::PackageName::parse(name).is_ok());
+        known.then(|| Section::Named(text.to_string()))
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Section::All => "*",
+            Section::Named(name) => name,
+        }
+    }
+}
+
+/// An operator group: the right to call the operator functions of one area.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OperatorGroup {
+    /// `packages`: the package operations.
+    Packages,
+    /// `grants`: the grants of the packages.
+    Grants,
+    /// `backups`: the backups.
+    Backups,
+    /// `restore`: a restore from a backup.
+    Restore,
+    /// `settings:<section>`: the settings of a section that are not secrets.
+    Settings(Section),
+    /// `secrets:<section>`: the secrets of a section.
+    Secrets(Section),
+    /// `mfa`: the org setting `requireMfa`.
+    Mfa,
+}
+
+impl OperatorGroup {
+    /// The group of `text`, or `None` for a text that is not a group. A package name of a `pkg.<name>` section is
+    /// checked for its form only, not against the installed packages, so a typo gives a group that holds nothing.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<OperatorGroup> {
+        match text {
+            "packages" => Some(OperatorGroup::Packages),
+            "grants" => Some(OperatorGroup::Grants),
+            "backups" => Some(OperatorGroup::Backups),
+            "restore" => Some(OperatorGroup::Restore),
+            "mfa" => Some(OperatorGroup::Mfa),
+            _ => {
+                let (family, section) = text.split_once(':')?;
+                let section = Section::parse(section)?;
+                match family {
+                    "settings" => Some(OperatorGroup::Settings(section)),
+                    "secrets" => Some(OperatorGroup::Secrets(section)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The name of the group, as [`OperatorGroup::parse`] reads it.
+    #[must_use]
+    pub fn name(&self) -> String {
+        match self {
+            OperatorGroup::Settings(section) => format!("settings:{}", section.name()),
+            OperatorGroup::Secrets(section) => format!("secrets:{}", section.name()),
+            other => other.family().to_string(),
+        }
+    }
+
+    /// The family of the group: its name before the `:`. An event kind of an operator function has the family, not
+    /// the section (`operator.settings.<fn>`).
+    #[must_use]
+    pub fn family(&self) -> &'static str {
+        match self {
+            OperatorGroup::Packages => "packages",
+            OperatorGroup::Grants => "grants",
+            OperatorGroup::Backups => "backups",
+            OperatorGroup::Restore => "restore",
+            OperatorGroup::Settings(_) => "settings",
+            OperatorGroup::Secrets(_) => "secrets",
+            OperatorGroup::Mfa => "mfa",
+        }
+    }
+}
+
+/// The groups that an actor holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupSet(BTreeSet<OperatorGroup>);
+
+impl GroupSet {
+    /// Each group: the groups of a superuser.
+    #[must_use]
+    pub fn all() -> GroupSet {
+        GroupSet(BTreeSet::from([
+            OperatorGroup::Packages,
+            OperatorGroup::Grants,
+            OperatorGroup::Backups,
+            OperatorGroup::Restore,
+            OperatorGroup::Settings(Section::All),
+            OperatorGroup::Secrets(Section::All),
+            OperatorGroup::Mfa,
+        ]))
+    }
+
+    /// True when the set holds `group`: the set has it, or the group is of one section and the set has its family
+    /// with `*`. No other group holds another, so `settings:*` is not held by `settings:backup`.
+    #[must_use]
+    pub fn holds(&self, group: &OperatorGroup) -> bool {
+        if self.0.contains(group) {
+            return true;
+        }
+        match group {
+            OperatorGroup::Settings(Section::Named(_)) => self.0.contains(&OperatorGroup::Settings(Section::All)),
+            OperatorGroup::Secrets(Section::Named(_)) => self.0.contains(&OperatorGroup::Secrets(Section::All)),
+            _ => false,
+        }
+    }
+
+    /// True when the set holds at least one group.
+    #[must_use]
+    pub fn holds_any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// True when the set holds a group of `family` (such as `settings`), of any section.
+    #[must_use]
+    pub fn holds_family(&self, family: &str) -> bool {
+        self.0.iter().any(|group| group.family() == family)
+    }
+
+    /// The name of each group of the set.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.0.iter().map(OperatorGroup::name).collect()
+    }
+
+    /// The groups of the set for a read of the events of the groups: the names of the groups of one section (and of
+    /// the groups with no section), and a prefix (`settings:`, `secrets:`) for each family with `*`.
+    #[must_use]
+    pub fn exact_and_prefixes(&self) -> (Vec<String>, Vec<String>) {
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for group in &self.0 {
+            match group {
+                OperatorGroup::Settings(Section::All) | OperatorGroup::Secrets(Section::All) => {
+                    prefixes.push(format!("{}:", group.family()));
+                }
+                other => exact.push(other.name()),
+            }
+        }
+        (exact, prefixes)
+    }
+
+    pub(crate) fn insert(&mut self, group: OperatorGroup) -> bool {
+        self.0.insert(group)
+    }
+}
+
+/// The groups of each role (`operator.permissions`). It has no stored source: no screen can raise its own rights.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorPermissions(BTreeMap<String, GroupSet>);
+
+impl OperatorPermissions {
+    pub(crate) fn new(roles: BTreeMap<String, GroupSet>) -> OperatorPermissions {
+        OperatorPermissions(roles)
+    }
+
+    /// The groups of `role`; none for a role that the key does not name.
+    #[must_use]
+    pub fn of_role(&self, role: &str) -> GroupSet {
+        self.0.get(role).cloned().unwrap_or_default()
+    }
+}
+
+/// `api.tokenStepUp`: if an API token needs a step-up grant to make an operator change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TokenStepUp {
+    /// `required` (the default): a change with a token needs a grant.
+    #[default]
+    Required,
+    /// `off`: an `admin` token whose user holds the group makes a change with no grant. A session still needs its
+    /// step-up.
+    Off,
+}
+
+impl Auth {
+    /// The groups of `actor`: each group for a superuser, the groups of its role for another user, and none for each
+    /// other actor. The caller reads the actor from the users row for each request, so a change of role applies at once.
+    #[must_use]
+    pub fn operator_groups(&self, actor: &Actor) -> GroupSet {
+        match actor {
+            Actor::User { superuser: true, .. } => GroupSet::all(),
+            Actor::User { role, .. } => self.settings.operator_permissions.of_role(role),
+            Actor::Cli { .. } | Actor::System | Actor::Package { .. } => GroupSet::default(),
+        }
+    }
+}
