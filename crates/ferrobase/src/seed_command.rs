@@ -265,7 +265,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     let timer = crate::hook_timer(&settings);
     // The command is one start with no server: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(&inputs.app), inputs.package_config.clone(), &counts)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;

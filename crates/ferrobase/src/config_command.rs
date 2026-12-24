@@ -18,7 +18,6 @@ use zeroize::Zeroizing;
 
 use crate::{
     AuthStart, ServerCodeFlags, ServerCodeSettings,
-    app::Package,
     auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
     backup_settings::BackupSettings,
     build_command::{json_line, printable_lines},
@@ -362,27 +361,8 @@ async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &R
     None
 }
 
-/// The installed set of the app (`--app`, else the current directory) with the operator packages of the data directory, as
-/// a start loads it: a default that follows the packages (the idle runtimes of a `listen` grant, ruling 20 of plan 3c-2)
-/// is shown as the pool of `serve` takes it. A set that does not load gives no package and a warning: `serve` refuses it.
-async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
-    let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
-    let load = async {
-        let rust = crate::rust_packages::compiled_in()?;
-        let data = common.data.clone();
-        // A read that makes no file (spec ruling 38).
-        let operator = ferrobase_log::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
-        crate::app::installed_set(&dir, &mut BTreeSet::new(), &rust, &operator, Some(&common.data)).await
-    };
-    load.await.unwrap_or_else(|error: anyhow::Error| {
-        tracing::warn!("the defaults that follow the packages are shown for no package, as the app does not load: {error:#}");
-        Vec::new()
-    })
-}
-
 async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
-    let packages = installed_packages(common).await;
-    match entries(common, registry, &packages) {
+    match entries(common, registry) {
         Ok(mut entries) => {
             let unread = apply_stored(&mut entries, common, registry).await;
             // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
@@ -432,7 +412,7 @@ fn failure(error: &anyhow::Error, json: bool) -> Outcome {
 struct Defaults {
     serve: ServeValues,
     code: ServerCodeSettings,
-    /// The settings of the pool of the installed set (`ServerCodeSettings::pool_of`).
+    /// The settings of the pool (`ServerCodeSettings::pool`).
     pool: ferrobase_js::PoolSettings,
     auth: AuthSettings,
     files: FileSettings,
@@ -445,7 +425,7 @@ struct Defaults {
     backup_dir: std::path::PathBuf,
 }
 
-fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Entry>> {
     let mut flags = Vec::new();
     flags.extend(common.public_url.clone().map(|url| ("http.publicUrl".to_string(), url)));
     let start = AuthStart { flags, env_file: common.env_file.clone(), config: common.config.clone(), ..AuthStart::default() };
@@ -461,7 +441,7 @@ fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> 
     let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
     let tls = TlsSettings::resolve(&layers, registry)?;
     let backup_dir = BackupSettings::default_dir(&common.data);
-    let pool = code.pool_of(packages);
+    let pool = code.pool();
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
@@ -604,8 +584,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
         "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
-        // A JS package with a `listen` grant raises the default (ruling 20 of plan 3c-2).
-        "serverCode.sharedIdleRuntimes" => derived(json!(pool.idle_runtimes)),
+        "serverCode.sharedIdleRuntimes" => plain(json!(code.shared_idle_runtimes)),
         "serverCode.runtimeLoadLimitMs" => plain(millis(code.runtime_load_limit)),
         "serverCode.hookLimitMs" => plain(millis(code.hook_limit)),
         "serverCode.beforeCommitLimitMs" => plain(millis(code.before_commit_limit)),

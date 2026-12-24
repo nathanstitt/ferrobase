@@ -486,6 +486,14 @@ export default defineSeed(async (ctx) => {
 
 `startServer({ app, env })` passes `env` as `--env` (without it: the setting `seed.env`, else `test`). An app that has a seed starts with the seeded rows of that environment, which the server restores from a snapshot after the first start. The ids are the same at each run and on each machine, so a test can write them as literals.
 
+Three options set the server code of the test server. If you do not give them, the defaults are those of `serve`:
+
+- `sharedIdleRuntimes`: the idle runtimes that each shared thread keeps (`FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` of the child). A whole number of 0 or more.
+- `afterHookConcurrency`: the `after` runs at one time (`FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` of the child). A whole number of 1 or more.
+- `alwaysReuseRuntimes: true`: starts the server with `--always-reuse-runtimes`, so each shared thread gives the runtime of each clean call to the next call. A fault that depends on module state then shows at once.
+
+`startServer` throws before it starts the child when a number is not valid.
+
 A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
 
 ```ts

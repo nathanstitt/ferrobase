@@ -172,8 +172,8 @@ interface Launched {
  * The child, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr; a ready
  * line with bad listeners rejects, and the child gets SIGTERM.
  */
-function launch(binary: string, args: string[]): Promise<Launched> {
-    const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+function launch(binary: string, args: string[], env?: Record<string, string>): Promise<Launched> {
+    const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env: env === undefined ? process.env : { ...process.env, ...env } })
     running.add(child)
     const exited = new Promise<Exit>((resolveExit) => {
         child.once('close', (code, signal) => {
@@ -256,6 +256,26 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
     }
 }
 
+/** `value` when it is a whole number of `least` or more; else an `Error` that names the option `name`. */
+function wholeNumber(name: string, value: number, least: number): string {
+    if (!Number.isSafeInteger(value) || value < least) {
+        throw new Error(`startServer: ${name} must be a whole number of ${least} or more`)
+    }
+    return String(value)
+}
+
+/** The env of the child for the server-code options of `startServer`. */
+function serverCodeEnv(options: { sharedIdleRuntimes?: number; afterHookConcurrency?: number }): Record<string, string> {
+    const env: Record<string, string> = {}
+    if (options.sharedIdleRuntimes !== undefined) {
+        env.FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES = wholeNumber('sharedIdleRuntimes', options.sharedIdleRuntimes, 0)
+    }
+    if (options.afterHookConcurrency !== undefined) {
+        env.FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY = wholeNumber('afterHookConcurrency', options.afterHookConcurrency, 1)
+    }
+    return env
+}
+
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
     const response = await fetch(new URL(path, url), {
@@ -274,15 +294,29 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
  * (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded rows of that
  * environment. `trustProxy` (`--trusted-proxy 127.0.0.1/32`) makes the loopback address a trusted proxy: the server then
  * reads `X-Forwarded-For` of the test's own requests, so that `fetchFrom` can set the client address of a request.
+ * `sharedIdleRuntimes` and `afterHookConcurrency` go to the child as `FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` and
+ * `FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` (test-server reads them as `serve` does; left out: the defaults of
+ * `serve`). `alwaysReuseRuntimes` adds `--always-reuse-runtimes`. A number that is not valid throws before the spawn.
  */
-export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string; trustProxy?: boolean }): Promise<TestServer> {
+export async function startServer(options: {
+    app: string
+    prebuilt?: string
+    env?: string
+    binary?: string
+    trustProxy?: boolean
+    sharedIdleRuntimes?: number
+    afterHookConcurrency?: number
+    alwaysReuseRuntimes?: boolean
+}): Promise<TestServer> {
+    const childEnv = serverCodeEnv(options)
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
     const trustProxy = options.trustProxy === true
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
     if (trustProxy) args.push('--trusted-proxy', '127.0.0.1/32')
-    const { child, url, listeners, seed, exited, stderr } = await launch(binary, args)
+    if (options.alwaysReuseRuntimes === true) args.push('--always-reuse-runtimes')
+    const { child, url, listeners, seed, exited, stderr } = await launch(binary, args, childEnv)
     return {
         url,
         listeners,

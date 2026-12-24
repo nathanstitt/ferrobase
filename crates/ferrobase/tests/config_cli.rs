@@ -339,11 +339,11 @@ fn key_line(output: &std::process::Output, key: &str) -> String {
     found.unwrap_or_else(|| panic!("no line of {key}: {stdout}")).to_string()
 }
 
-/// Ruling 20 of plan 3c-2: `show` gives the value of `serverCode.sharedIdleRuntimes` that the pool of `serve` takes. It is
-/// 1 for an app with a JS package that has a `listen` grant and no given value, and a given value wins. The twin: an app
-/// with no such package shows 0.
+/// Owner ruling 2 of g105: `show` gives the value of `serverCode.sharedIdleRuntimes` that the pool of `serve` takes. It is
+/// a plain default of 2, for an app with a JS package that has a `listen` grant and for an app with none (the listener
+/// rule of plan 3c-2 is gone). A given value, also 0, wins.
 #[test]
-fn x12_the_idle_runtimes_follow_a_listen_grant() {
+fn x12_the_idle_runtimes_default_is_two_with_or_without_a_listen_grant() {
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages/notes");
@@ -361,10 +361,11 @@ fn x12_the_idle_runtimes_follow_a_listen_grant() {
     std::fs::create_dir_all(&data).unwrap();
     let key = "serverCode.sharedIdleRuntimes";
     let shown = |app: &Path| key_line(&show_with(&data, &["--app", app.to_str().unwrap()], &[]), key);
-    assert_eq!(shown(&listening), format!("{key} = <derived: 1>  # the default"));
-    assert_eq!(shown(&plain), format!("{key} = <derived: 0>  # the default"), "the twin: no listen grant");
+    assert_eq!(shown(&listening), format!("{key} = 2  # the default"));
+    assert_eq!(shown(&plain), format!("{key} = 2  # the default"), "the twin: no listen grant, the same default");
     let path = config(&data, "[serverCode]\nsharedIdleRuntimes = 0\n");
     assert_eq!(shown(&listening), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
+    assert_eq!(shown(&plain), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
 }
 
 /// Ruling 5 of lane hook-limit-cpu: `show` gives the wall limit for hooks that `serve` takes. With no value it follows

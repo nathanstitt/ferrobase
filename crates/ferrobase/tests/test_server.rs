@@ -303,6 +303,34 @@ fn test_server_takes_always_reuse_runtimes() {
     }
 }
 
+/// The value of the field `name` of the event line `line` (`name=value`, a whole token).
+fn field_of<'a>(line: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    line.split_whitespace().find_map(|token| token.strip_prefix(&prefix)).unwrap_or_else(|| panic!("no {name}: {line}"))
+}
+
+/// Owner ruling 2 and controller ruling 1 of g105: with no env, `test-server` takes the defaults of `serve`, 2 idle
+/// runtimes on each shared thread and 2 `after` runs for each shared thread. The twin: the env values win, as in `serve`.
+#[test]
+fn test_server_takes_the_defaults_of_serve_for_idle_runtimes_and_after_runs() {
+    let harness = harness();
+    let given =
+        [("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES", "3"), ("FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY", "5")];
+    for (env, by_default) in [(&[("RUST_LOG", "info")][..], true), (&given[..], false)] {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, &[], stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        let threads: usize = field_of(line, "shared_threads").parse().unwrap();
+        let (idle, after) = if by_default { ("2".to_string(), (2 * threads).to_string()) } else { ("3".to_string(), "5".to_string()) };
+        assert_eq!(field_of(line, "shared_idle_runtimes"), idle, "{env:?}: {line}");
+        assert_eq!(field_of(line, "after_hook_concurrency"), after, "{env:?}: {line}");
+    }
+}
+
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777

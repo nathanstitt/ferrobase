@@ -5733,9 +5733,9 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
 | Most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
-| Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
+| Idle runtimes kept on a shared thread | 2 | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
-| `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
+| `after` runs at one time | 2 for each shared thread, at most half of the places of the shared threads, at least 1 | `--after-hook-concurrency` |
 | Load of the bundle in one runtime: the CPU time of the runtime thread from the start of the entry module of the first package. A load also ends at a wall backstop of two times the limit, from the same point | 5 s | `--runtime-load-limit-ms` |
 | CPU time of the `before` hooks of one record | 100 ms | `--hook-limit-ms` |
 | CPU time of the `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
@@ -5908,7 +5908,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 | `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
 | `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
 
-A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. When an app has a package with the `listen` grant, the default of `--shared-idle-runtimes` is 1, not 0: with no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. A value that you give wins. A grant change or a package operation that gives the `listen` grant takes this default at the next start of the pool.
+A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. With no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. The default of `--shared-idle-runtimes` is 2 for each app, with or without the `listen` grant.
 
 **A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends, at most `listeners.callLimitMs` later. A restart of `ferrobase dev` is a swap, and it waits at most 15 s for the calls that run. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
 
@@ -6063,8 +6063,8 @@ What an app author can see differently on the two kinds:
 
 | Subject | In a guard or a hook (write runtime) | In an `after` hook, a job (a call runtime on a shared thread) |
 |---|---|---|
-| Module state | Lasts between the calls of the runtime (a cache) | Empty at each call |
-| Cost of a call | No load | A new runtime and one load of the bundle |
+| Module state | Lasts between the calls of the runtime (a cache) | A cache that can be empty at any call: an idle runtime that a call gets keeps the state of an earlier call (`--shared-idle-runtimes`, 2 by default) |
+| Cost of a call | No load | An idle runtime when one is free, else a new runtime and one load of the bundle |
 | A loop of other code | Never holds this call | Holds this call up to the turn limit |
 | The memory limit | 128 MiB for the runtime; the limit of other code never ends this call | 16 MiB for this call; the limit of other code never ends this call |
 | JS with no `await` | Up to the hook limits (100 ms) | Up to the turn limit (1 s), inside the call limit (10 s) |

@@ -148,7 +148,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["sync.maxConnections"], "10000");
     assert_eq!(set["routes.calls"], "2", "half of the 4 places of one shared thread");
     assert_eq!(set["serverCode.jobConcurrency"], "4");
-    assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("1"), "pinned (ruling R-5-1)");
+    assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("2"), "pinned to the core's default (g105)");
     assert!(set.keys().all(|key| !key.starts_with("shard.")), "no shard.* key: {set:?}");
 
     // The keys are those of the plan, the public URL, the prefixes and the ceilings: no more.
@@ -186,6 +186,17 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["routes.calls"], "4", "half of the 8 places of two shared threads");
     assert_eq!(set["serverCode.jobConcurrency"], "8");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4");
+
+    // Two shared threads of 128 places: the route calls are half of the places, the `after` runs two for each thread
+    // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
+    let sizes = "[plans.basic]\n\n[shards]\nset = { \"shard.org.sharedThreads\" = \"2\", \"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let (_parent, root, settings) = world("", sizes);
+    private_file(&root.join("operator.env"), "");
+    let plan = settings.plans["basic"].clone();
+    let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
+    assert_eq!(set["routes.calls"], "128", "half of the 256 places of two shared threads");
+    assert_eq!(set["serverCode.afterHookConcurrency"], "4", "two for each shared thread");
+    assert_eq!(set["serverCode.sharedIdleRuntimes"], "2");
 }
 
 /// O2b (R-11-3): each S3 group gets its prefix when the plan or the env sources select S3 for it or give a key of it,
@@ -256,14 +267,8 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     assert_eq!(defaults.keys().copied().collect::<BTreeSet<_>>(), CEILINGS.iter().map(|(key, _)| *key).collect());
     let idle = CEILINGS.iter().filter(|(_, ceiling)| *ceiling == Ceiling::IdleRuntimes).map(|(key, _)| *key).collect::<Vec<_>>();
     assert_eq!(idle, vec!["serverCode.sharedIdleRuntimes"]);
+    // Each default, the pinned idle runtimes too, is the core's (g105: the core's default is 2 with or without a listener).
     for (key, value) in &defaults {
-        if idle.contains(key) {
-            // `config show` with no app gives 0 (no JS listener); the pinned value is the core's default for an app with
-            // a listener (`IDLE_RUNTIMES_WITH_LISTENERS`), which a package with a `listen` grant needs (ruling R-5-1).
-            assert_eq!(core.get(*key).map(String::as_str), Some("0"), "the default of {key} with no listener");
-            assert_eq!(value, "1", "the default of {key}");
-            continue;
-        }
         assert_eq!(Some(value), core.get(*key), "the default of {key}");
     }
     assert!(CEILINGS.iter().any(|(_, ceiling)| *ceiling == Ceiling::RouteCalls), "a derived default is checked too");

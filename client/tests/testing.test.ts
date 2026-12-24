@@ -230,6 +230,44 @@ it('the option binary wins over FERROBASE_BIN', async () => {
     await server.stop()
 })
 
+/** A stub of the binary that writes the two server-code variables and its arguments to `out`, then acts as `readyStub`. */
+function recordingStub(name: string, out: string): string {
+    const stub = join(root, name)
+    const record = `echo "$FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES $FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY $*" > '${out}'`
+    writeFileSync(stub, `#!/bin/sh\n${record}\necho '{"event":"ready","url":"http://127.0.0.1:1"}'\ncat > /dev/null\n`)
+    chmodSync(stub, 0o755)
+    return stub
+}
+
+// G105: `sharedIdleRuntimes` and `afterHookConcurrency` reach the child as the env of `serve`'s keys, which test-server
+// reads; `alwaysReuseRuntimes` adds the flag of test-server.
+it('the server-code options reach the child as its env and its flag', async () => {
+    const out = join(root, 'server-code-options.txt')
+    const binary = recordingStub('server-code-server.sh', out)
+    const server = await startServer({ app, binary, sharedIdleRuntimes: 3, afterHookConcurrency: 5, alwaysReuseRuntimes: true })
+    await server.stop()
+    expect(readFileSync(out, 'utf8').trim()).toBe(`3 5 test-server --app ${app} --always-reuse-runtimes`)
+})
+
+// Review Focus 4 of g105: a bad number is refused before the spawn (the stub writes nothing). The twin: the good values
+// above start the child.
+it('a bad server-code option is refused before the spawn', async () => {
+    const cases = [
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: -1 } },
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: 1.5 } },
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: Number.NaN } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: 0 } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: 1.5 } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: Number.POSITIVE_INFINITY } },
+    ]
+    for (const [index, { name, given }] of cases.entries()) {
+        const out = join(root, `refused-option-${index}.txt`)
+        const binary = recordingStub(`refused-option-${index}.sh`, out)
+        await expect(startServer({ app, binary, ...given }), JSON.stringify(given)).rejects.toThrow(new RegExp(`startServer: ${name} must be`))
+        expect(readdirSync(root), JSON.stringify(given)).not.toContain(`refused-option-${index}.txt`)
+    }
+})
+
 it('signIn gives a fetch that reaches a private route as that user', async () => {
     const server = await start()
     expect((await server.fetch('/api/notes/whoami')).status).toBe(401)

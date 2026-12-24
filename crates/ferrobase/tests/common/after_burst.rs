@@ -149,7 +149,7 @@ impl Server {
         let settings = flags.settings().unwrap_or_else(|error| panic!("the server code settings: {error}"));
         let schema = Schema::from_compiled(&package(), SCHEMA).unwrap_or_else(|error| panic!("the schema: {error}"));
         let bundle = Bundle::single(package(), code, None, label);
-        let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool_of(&[])).unwrap_or_else(|error| panic!("the pool: {error}"));
+        let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool()).unwrap_or_else(|error| panic!("the pool: {error}"));
         let dir = ferrobase_testlog::private_tempdir();
         let options = Options {
             durability: Durability::Off,
