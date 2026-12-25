@@ -715,6 +715,129 @@ fn pipe_to_propagates_errors_and_an_abort_signal() {
     );
 }
 
+/// The functions of the tests of `CompressionStream`: `compressed(format, chunks)` gives the base64 of the output.
+const COMPRESS: &str = "const compressed = async (format, chunks) => {
+    const source = new ReadableStream({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close() } })
+    const parts = await drain(source.pipeThrough(new CompressionStream(format)))
+    let binary = ''
+    for (const part of parts) for (const byte of part) binary += String.fromCharCode(byte)
+    return btoa(binary)
+}
+const line = new TextEncoder().encode('the quick brown fox jumps over the lazy dog. '.repeat(228).slice(0, 10240))
+";
+
+/// The bytes of the base64 text of a result, decompressed by `decoder`.
+fn inflated(text: &serde_json::Value, decoder: impl for<'a> FnOnce(&'a [u8]) -> Box<dyn std::io::Read + 'a>) -> (usize, Vec<u8>) {
+    let compressed = data_encoding::BASE64.decode(text.as_str().unwrap_or_else(|| panic!("not a text: {text}")).as_bytes()).unwrap();
+    let mut all = Vec::new();
+    std::io::Read::read_to_end(&mut decoder(&compressed), &mut all).unwrap();
+    (compressed.len(), all)
+}
+
+/// The line of `COMPRESS`, `times` times.
+fn lines(times: usize) -> Vec<u8> {
+    "the quick brown fox jumps over the lazy dog. ".repeat(228).as_bytes()[..10240].repeat(times)
+}
+
+#[test]
+fn compression_stream_deflate_raw_round_trips() {
+    let got = run(&format!("{COMPRESS}jobs.define('raw', () => attempt(() => compressed('deflate-raw', Array(20).fill(line))))\n"), "raw");
+    let (length, all) = inflated(&got["ok"], |bytes| Box::new(flate2::read::DeflateDecoder::new(bytes)));
+    assert!(all == lines(20), "the inflated bytes are the input");
+    assert!(length < all.len() * 3 / 10, "{length} bytes of {}", all.len());
+}
+
+#[test]
+fn deflate_and_gzip_have_their_headers() {
+    let got = run(
+        &format!(
+            "{COMPRESS}jobs.define('both', () => attempt(async () => [await compressed('deflate', [line]), await compressed('gzip', [line])]))\n"
+        ),
+        "both",
+    );
+    let head = |text: &serde_json::Value| data_encoding::BASE64.decode(text.as_str().unwrap().as_bytes()).unwrap()[..2].to_vec();
+    assert_eq!(head(&got["ok"][0])[0], 0x78, "{got}");
+    assert_eq!(head(&got["ok"][1]), [0x1f, 0x8b], "{got}");
+    assert!(inflated(&got["ok"][0], |bytes| Box::new(flate2::read::ZlibDecoder::new(bytes))).1 == lines(1));
+    assert!(inflated(&got["ok"][1], |bytes| Box::new(flate2::read::GzDecoder::new(bytes))).1 == lines(1));
+}
+
+#[test]
+fn an_unknown_format_is_a_type_error() {
+    let got = run(
+        "jobs.define('format', () => attempt(async () => {
+    return [await failure(async () => new CompressionStream('br')), await failure(async () => new CompressionStream()),
+        Object.prototype.toString.call(new CompressionStream('gzip')), typeof DecompressionStream]
+}))
+",
+        "format",
+    );
+    assert_eq!(got["ok"][0]["name"], "TypeError", "{got}");
+    assert_eq!(got["ok"][1]["name"], "TypeError", "{got}");
+    assert_eq!(got["ok"][2], "[object CompressionStream]", "{got}");
+    assert_eq!(got["ok"][3], "undefined", "{got}");
+}
+
+#[test]
+fn a_chunk_over_64_kib_is_compressed_in_pieces() {
+    let server = server(&format!(
+        "{COMPRESS}jobs.define('large', () => attempt(async () => {{
+    const large = new Uint8Array(1024 * 1024)
+    for (let i = 0; i < large.length; i++) large[i] = i % 251
+    return compressed('gzip', [large])
+}}))
+"
+    ));
+    let runtime = tokio_runtime();
+    let got = result(&server.job(&runtime, "large"), "large");
+    let (_, all) = inflated(&got["ok"], |bytes| Box::new(flate2::read::GzDecoder::new(bytes)));
+    let expected: Vec<u8> = (0..=250u8).cycle().take(1024 * 1024).collect();
+    assert!(all == expected, "the inflated bytes are the input");
+    let (_, pieces) = server.pool.compressors_for_tests();
+    assert!(pieces >= 16, "{pieces} pieces");
+}
+
+#[test]
+fn the_seventeenth_compressor_is_limit_exceeded() {
+    let got = run(
+        "jobs.define('many', () => attempt(async () => {
+    const open = []
+    for (let i = 0; i < 16; i++) open.push(new CompressionStream('gzip'))
+    const refused = await failure(async () => new CompressionStream('gzip'))
+    await open[0].writable.abort()
+    new CompressionStream('gzip')
+    return refused
+}))
+",
+        "many",
+    );
+    assert_eq!(got["ok"]["code"], "limit_exceeded", "{got}");
+}
+
+/// A cancel, an abort and a chunk that is no bytes free a compressor at once; the end of the call frees the rest.
+#[test]
+fn the_compressors_of_a_call_are_freed_at_its_end() {
+    let server = server(
+        "jobs.define('held', () => attempt(async () => {
+    const kept = new CompressionStream('gzip')
+    await new CompressionStream('gzip').writable.abort('no')
+    await new CompressionStream('deflate').readable.cancel('no')
+    const text = new ReadableStream({ start(c) { c.enqueue('text'); c.close() } })
+    const refused = await failure(() => drain(text.pipeThrough(new CompressionStream('deflate-raw'))))
+    await __test.wait('held')
+    return refused.name
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "held");
+    server.pool.wait_for_request_for_tests("wait:held");
+    assert_eq!(server.pool.compressors_for_tests().0, 1, "only the kept one is open");
+    server.pool.open_for_tests("held");
+    assert_eq!(result(&job, "held"), ok(serde_json::json!("TypeError")));
+    assert_eq!(server.pool.compressors_for_tests().0, 0);
+}
+
 /// B5: `Headers` is case insensitive, joins repeated values with a comma and a space, keeps `set-cookie` apart, iterates
 /// in the order of the names, checks names and values, and has the guard of its owner.
 #[test]

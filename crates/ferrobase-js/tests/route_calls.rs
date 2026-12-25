@@ -674,6 +674,39 @@ fn a_route_body_from_pipe_through_streams_out() {
     assert_eq!((status, body.as_slice()), (200, b"ONE TWO".as_slice()));
 }
 
+/// G65: a gzip body streams out while the request body streams in, and the head comes before the last chunk is fed.
+#[test]
+fn a_route_streams_a_gzip_body_with_back_pressure() {
+    let server = server(
+        "routes.post('/gzip', async (request) => new Response(request.body.pipeThrough(new CompressionStream('gzip'))), { stream: true })",
+    );
+    let (feeder, chunks) = tokio::sync::mpsc::channel(8);
+    let body = RouteBody { chunks, limit: 1024 * 1024 };
+    let request = server.request("POST", "/gzip", Some(alice()), Some(body));
+    let call = server.spawn_route(request);
+    let chunk = |n: u8| Bytes::from(vec![n; 64 * 1024]);
+    server.runtime.block_on(async {
+        for n in 0..4 {
+            feeder.send(Ok(chunk(n))).await.unwrap();
+        }
+    });
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("the head came").unwrap() });
+    let RouteResponse::Head { status, body: RouteResponseBody::Stream(mut out), .. } = answer else { panic!("not a stream head") };
+    assert_eq!(status, 200);
+    let mut compressed = Vec::new();
+    server.runtime.block_on(async {
+        feeder.send(Ok(chunk(4))).await.unwrap();
+        drop(feeder);
+        while let Some(piece) = tokio::time::timeout(HANG_GUARD, out.recv()).await.expect("the body goes on") {
+            compressed.extend_from_slice(&piece.expect("a whole body"));
+        }
+    });
+    let mut all = Vec::new();
+    io::Read::read_to_end(&mut flate2::read::GzDecoder::new(compressed.as_slice()), &mut all).unwrap();
+    let expected: Vec<u8> = (0..5).flat_map(|n| vec![n; 64 * 1024]).collect();
+    assert!(all == expected, "the body inflates to the bytes of the request");
+}
+
 /// R11.
 #[test]
 fn a_body_over_its_limit_gives_413() {

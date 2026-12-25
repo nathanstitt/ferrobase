@@ -2306,6 +2306,7 @@ dependencies = [
  "ferrobase-log",
  "ferrobase-migrate",
  "ferrobase-testlog",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.13.0",

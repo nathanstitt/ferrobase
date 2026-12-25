@@ -677,6 +677,83 @@ class TransformStream {
 
 defineTag(TransformStream.prototype, 'TransformStream')
 
+// `CompressionStream` (G65): a transform stream whose compressor is in Rust (`compress.rs`), reached through
+// `native.compress`. One native call takes at most `BODY_CHUNK_BYTES`, so that the limits of the turn and of the call
+// apply between pieces. `DecompressionStream` is not here: it needs a limit on what a few bytes can make.
+
+const compressionStates = new WeakMapConstructor()
+const NO_BYTES = new Uint8ArrayConstructor(0)
+
+/** The error of a refusal of `native.compress`. */
+function compressionError(code, format) {
+    if (code === 'format') return typeError('CompressionStream', `the format ${format} is not one of deflate-raw, deflate, gzip`)
+    if (code === 'load') return unavailable('CompressionStream', 'a compressor is of one call, and no call runs while the entry module loads')
+    if (code === 'limit' || code === 'memory') return new FerrobaseError('limit_exceeded', 'a call has at most 16 compressors open at one time')
+    if (code === 'handle') return typeError('CompressionStream', 'the compressor is closed, or it is of another call')
+    return typeError('CompressionStream', 'the chunk could not be compressed')
+}
+
+/** `native.compress`: a handle for a format, the output `ArrayBuffer` of a piece, or nothing for a release. */
+function compressNative(target, piece, finish) {
+    const result = native.compress(target, piece, finish)
+    if (typeof result === 'string') throw compressionError(result, target)
+    return result
+}
+
+function enqueueOutput(state, buffer) {
+    const output = new Uint8ArrayConstructor(buffer)
+    if (TypedArrayLength(output) > 0) transformEnqueue(state, output)
+}
+
+/** The transform stream of the compressor `handle`. Each way that it can end frees the compressor. */
+function compressionTransform(handle) {
+    const release = () => {
+        compressNative(handle, undefined, undefined)
+    }
+    return new TransformStream({
+        __proto__: null,
+        transform(chunk, controller) {
+            const state = WeakMapGet(transformControllerStates, controller)
+            try {
+                const bytes = asBytes(chunk)
+                if (bytes === undefined) throw typeError('CompressionStream', 'a chunk must be a buffer or a view of bytes')
+                const length = TypedArrayLength(bytes)
+                for (let at = 0; at < length; at += BODY_CHUNK_BYTES) {
+                    const end = at + BODY_CHUNK_BYTES < length ? at + BODY_CHUNK_BYTES : length
+                    enqueueOutput(state, compressNative(handle, TypedArraySubarray(bytes, at, end), false))
+                }
+            } catch (error) {
+                release()
+                throw error
+            }
+        },
+        flush(controller) {
+            enqueueOutput(WeakMapGet(transformControllerStates, controller), compressNative(handle, NO_BYTES, true))
+        },
+        cancel: release,
+    })
+}
+
+class CompressionStream {
+    constructor(format) {
+        if (arguments.length === 0) throw missingArguments('CompressionStream', 1, 0)
+        const transform = compressionTransform(compressNative(StringConstructor(format), undefined, undefined))
+        markPlatform(this)
+        WeakMapSet(compressionStates, this, WeakMapGet(transformStates, transform))
+    }
+
+    get readable() {
+        return receiverState(compressionStates, this, 'CompressionStream.readable', 'CompressionStream').readable
+    }
+
+    get writable() {
+        return receiverState(compressionStates, this, 'CompressionStream.writable', 'CompressionStream').writable
+    }
+}
+
+defineTag(CompressionStream.prototype, 'CompressionStream')
+
+defineGlobal('CompressionStream', CompressionStream)
 defineGlobal('WritableStream', WritableStream)
 defineGlobal('WritableStreamDefaultWriter', WritableStreamDefaultWriter)
 defineGlobal('WritableStreamDefaultController', WritableStreamDefaultController)

@@ -83,6 +83,8 @@ pub struct EngineCounts {
     full_logged: AtomicBool,
     /// Wakes the futures of [`EngineCounts::full`].
     full: tokio::sync::Notify,
+    /// The compressors of `CompressionStream` in the runtimes of this start, for the tests.
+    pub(crate) compressors: Arc<crate::compress::CompressorCounts>,
     /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
     #[cfg(feature = "test-support")]
     interrupt_polls: AtomicU64,
@@ -100,6 +102,7 @@ impl EngineCounts {
             kept: AtomicUsize::new(0),
             full_logged: AtomicBool::new(false),
             full: tokio::sync::Notify::new(),
+            compressors: Arc::default(),
             #[cfg(feature = "test-support")]
             interrupt_polls: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
@@ -1369,6 +1372,8 @@ pub(crate) struct State {
     ids: RefCell<ferrobase_data::UlidMaker>,
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
     keys: RefCell<crate::web_crypto::KeyTable>,
+    /// The compressors of `CompressionStream`, each of one call: freed at its end, and with the runtime.
+    compressors: RefCell<crate::compress::Compressors>,
     control: Arc<Control>,
     /// The settings of the packages (`config.get`): the pool's, one value for the pool's life.
     package_config: Arc<PackageConfig>,
@@ -1486,6 +1491,7 @@ impl State {
             clock: RefCell::default(),
             ids: RefCell::default(),
             keys: RefCell::default(),
+            compressors: RefCell::default(),
             control,
             package_config,
             seed,
@@ -1783,6 +1789,58 @@ impl State {
         Ok(pair)
     }
 
+    /// The native `compress(target, view, finish)` of `CompressionStream` (`compress.rs`). A format as `target` opens a
+    /// compressor and gives its handle. A handle with a view gives the output of that piece as an `ArrayBuffer`; a
+    /// handle with no view frees the compressor. A refusal is the word of `Refusal::code` (or `load`, `memory`) as a
+    /// text. It is synchronous: a piece is at most `CHUNK_BYTES`.
+    fn compress<'js>(&self, ctx: &Ctx<'js>, target: &Value<'js>, view: &Value<'js>, finish: &Value<'js>) -> rquickjs::Result<Value<'js>> {
+        let refuse =
+            |code: &'static str| -> rquickjs::Result<Value<'js>> { Ok(rquickjs::String::from_str(ctx.clone(), code)?.into_value()) };
+        let Some(call) = self.call.get().filter(|_| !self.open.get()) else {
+            return refuse("load");
+        };
+        let counts = &self.control.counts.compressors;
+        if let Some(format) = target.as_string() {
+            let format = format.to_string()?;
+            let opened = self.compressors.borrow_mut().open(call, &format, counts);
+            let handle = match opened {
+                Ok(handle) => handle,
+                Err(refusal) => return refuse(refusal.code()),
+            };
+            // The state of zlib is outside the memory of JS: it counts in the bytes that Rust holds for the call.
+            if !self.control.queue_answer(call, crate::compress::COMPRESSOR_BYTES) {
+                self.compressors.borrow_mut().release(call, handle);
+                return refuse("memory");
+            }
+            // A runtime does not open 2^31 compressors in its life.
+            return i32::try_from(handle).map_or_else(|_| refuse("limit"), |handle| Ok(Value::new_int(ctx.clone(), handle)));
+        }
+        let Some(handle) = target.as_int().and_then(|handle| u32::try_from(handle).ok()) else {
+            return refuse("handle");
+        };
+        let input = self.bytes_of("compress", ctx, view)?;
+        let (output, freed) = {
+            let mut compressors = self.compressors.borrow_mut();
+            let before = compressors.len();
+            let output = match input {
+                Some(input) => compressors.push(call, handle, &input, finish.as_bool() == Some(true)).map(Some),
+                None => {
+                    compressors.release(call, handle);
+                    Ok(None)
+                }
+            };
+            (output, before - compressors.len())
+        };
+        if freed > 0 {
+            self.control.took_answer(call, crate::compress::COMPRESSOR_BYTES);
+        }
+        match output {
+            Ok(Some(output)) => Ok(ArrayBuffer::new(ctx.clone(), output)?.into_value()),
+            Ok(None) => Ok(Value::new_undefined(ctx.clone())),
+            Err(refusal) => refuse(refusal.code()),
+        }
+    }
+
     /// The body of `request` and `request_bytes`.
     fn send_request<'js>(
         &self,
@@ -1844,8 +1902,9 @@ impl State {
         self.requests.borrow_mut().remove(&(call, request))
     }
 
-    /// Drops the open requests of the call `call`: no JS that awaits them runs again.
+    /// Drops the open requests of the call `call`: no JS that awaits them runs again. Its compressors go with them.
     pub(crate) fn drop_requests(&self, call: u64) {
+        self.compressors.borrow_mut().end_call(call);
         let dropped: Vec<_> = {
             let mut requests = self.requests.borrow_mut();
             let keys: Vec<(u64, u64)> = requests.range((call, 0)..=(call, u64::MAX)).map(|(key, _)| *key).collect();
@@ -2041,6 +2100,13 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
                 subtle.subtle(&ctx, &op, json, &view, (slot, generation))
             },
         )?,
+    )?;
+    let compress = state.clone();
+    natives.set(
+        "compress",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: Value<'js>, view: Value<'js>, finish: Value<'js>| {
+            compress.compress(&ctx, &target, &view, &finish)
+        })?,
     )?;
     let entry = state.clone();
     natives.set(

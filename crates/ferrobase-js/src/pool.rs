@@ -1233,6 +1233,13 @@ impl Pool {
         }
     }
 
+    /// The compressors of `CompressionStream` of the runtimes of this pool's start: (open now, pieces compressed).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn compressors_for_tests(&self) -> (usize, usize) {
+        self.settings.counts.compressors.read()
+    }
+
     /// The text of each request of the shared calls so far.
     #[cfg(feature = "test-support")]
     #[must_use]

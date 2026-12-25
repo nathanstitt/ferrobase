@@ -29,6 +29,7 @@
 // - newId(): a ULID that Rust makes; the ids of one runtime go up.
 // - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
+// - compress(target, view, finish): the compressors of `CompressionStream` (`State::compress` of `runtime.rs`).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
 // The functions of `ctx.clock` of a seed (plan seed dates, ruling 9). The module `ferrobase:seed-clock` is the file

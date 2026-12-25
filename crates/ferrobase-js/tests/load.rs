@@ -616,6 +616,7 @@ const GLOBALS: &[&str] = &[
     "BigUint64Array",
     "Blob",
     "Boolean",
+    "CompressionStream",
     "CryptoKey",
     "DOMException",
     "DataView",

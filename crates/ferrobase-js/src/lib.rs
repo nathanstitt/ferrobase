@@ -33,6 +33,7 @@ mod bundle;
 mod bytes;
 mod call;
 pub mod channels;
+mod compress;
 pub mod convert;
 mod cron;
 mod egress;
