@@ -653,6 +653,7 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
 }
 
 /// The memory limit of a runtime as the bound of the reads of its calls (`ReadShape::memory_bytes`); `None` for 0.
+/// A pool never gives `None`: `Pool::start` refuses a memory limit of 0.
 pub(crate) fn read_memory(memory_bytes: usize) -> Option<NonZeroU64> {
     NonZeroU64::new(u64::try_from(memory_bytes).unwrap_or(u64::MAX))
 }

@@ -30,6 +30,11 @@ const SCHEMA: &str = r#"{
             "fields": { "seen": { "type": "text", "required": true } },
             "indexes": [],
             "rules": { "read": {}, "create": {} }
+        },
+        "links": {
+            "fields": { "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": false } },
+            "indexes": [{ "fields": ["note"], "unique": false }],
+            "rules": { "read": {}, "create": {} }
         }
     }
 }"#;
@@ -71,10 +76,15 @@ struct Server {
 /// The server of the tests: a pool whose shared calls and write runtimes have `support::CALL_MEMORY` (16 MiB), on a
 /// database in a private temporary directory.
 fn server(body: &str) -> Server {
+    server_with_runtime_memory(support::CALL_MEMORY, body)
+}
+
+/// [`server`] whose write runtimes have `runtime_memory` bytes; the shared calls keep `support::CALL_MEMORY`.
+fn server_with_runtime_memory(runtime_memory: usize, body: &str) -> Server {
     events::start();
     let timer = TestTimer::held();
     let settings = PoolSettings {
-        runtime: RuntimeSettings { memory_bytes: support::CALL_MEMORY, ..RuntimeSettings::default() },
+        runtime: RuntimeSettings { memory_bytes: runtime_memory, ..RuntimeSettings::default() },
         write_runtimes: 2,
         server_sessions: 1,
         shared_threads: 1,
@@ -243,6 +253,62 @@ jobs.define('mark', async () => {{
     let message = given.get(2).and_then(Json::as_str).unwrap_or_default();
     assert_eq!(given.get(..2), Some(&[json!("rejected"), json!("result_too_large")][..]), "{ran:?}");
     assert!(message.contains("the default read bound") && !message.contains("maxBytes"), "{message}");
+}
+
+/// g123 Task 8: each read is bounded by the memory of the runtime that does it. The write runtimes have 64 MiB (bound
+/// 16 MiB) and the shared calls 16 MiB (bound 4 MiB): a find of 10 rows of 1 MiB is read by a `before` hook, and in a
+/// call it is `result_too_large`.
+#[test]
+fn a_hook_and_a_call_are_each_bounded_by_the_memory_of_their_own_runtime() {
+    let id = test_id("m1");
+    let server = server_with_runtime_memory(
+        4 * support::CALL_MEMORY,
+        &format!(
+            "hooks.before('notes/marks', 'create', async ({{ record, db }}) => {{
+    try {{ record.seen = String((await db.find('notes/notes', {{ limit: 10 }})).length) }} catch (e) {{ record.seen = e.code }}
+}})
+jobs.define('mark', async () => {{
+    await db.transaction((tx) => tx.create('notes/marks', {{ id: '{id}', seen: 'none' }}))
+    return (await db.get('notes/marks', '{id}')).seen
+}})
+jobs.define('call', async () => {{
+    try {{ await db.find('notes/notes', {{ limit: 10 }}) }} catch (e) {{ return e.code }}
+    return 'no error'
+}})
+"
+        ),
+    );
+    seed_large_notes(&server);
+    assert_eq!(server.ran("mark"), Ok(json!("10")));
+    assert_eq!(server.ran("call"), Ok(json!("result_too_large")));
+}
+
+/// g123 Task 8: with `expand`, the related rows are bounded by an eighth of the call memory (2 MiB here). The 3 links
+/// are small, and their 3 notes of 1 MiB pass it: a catchable `result_too_large` that names the path, not an
+/// out of memory, and the next job runs on the same shared thread.
+#[test]
+fn a_find_whose_expanded_rows_pass_an_eighth_of_the_call_memory_is_result_too_large() {
+    let server = server(
+        "jobs.define('expand', async () => {
+    try { await db.find('notes/links', { expand: ['note'] }) } catch (e) { return [e.code, e.message.includes('expand path \"note\"')] }
+    return 'no error'
+})
+jobs.define('links', async () => (await db.find('notes/links')).length)
+",
+    );
+    let body = "x".repeat(BODY_BYTES);
+    let links = CollectionName::parse("notes/links").unwrap();
+    let ops = (0..3).flat_map(|index| {
+        let row: Row = [
+            ("id".to_string(), Value::Text(test_id(&format!("l{index}")))),
+            ("note".to_string(), Value::Text(test_id(&format!("n{index}")))),
+        ]
+        .into();
+        [note(index, &body), Op::Insert { collection: links.clone(), row }]
+    });
+    server.db.write_as(&Authority::Full, ops.collect()).unwrap();
+    assert_eq!(server.ran("expand"), Ok(json!(["result_too_large", true])));
+    assert_eq!(server.ran("links"), Ok(json!(3)), "the next job runs");
 }
 
 /// g123 Task 7: the same 100 rows of 1 MiB. A find with `maxBytes` of 4 MiB stops before it copies the fifth row and

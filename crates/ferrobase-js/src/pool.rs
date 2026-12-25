@@ -229,6 +229,14 @@ impl PoolSettings {
         if self.listener_calls == 0 {
             return Some("listener_calls is 0: no call of a listener could ever get a place".to_string());
         }
+        // QuickJS takes a limit of 0 as no limit, and `read_memory` then gives the reads no default byte bound.
+        for (name, bytes) in
+            [("runtime.memory_bytes", self.runtime.memory_bytes), ("shared_call_memory_bytes", self.shared_call_memory_bytes)]
+        {
+            if bytes == 0 {
+                return Some(format!("{name} is 0: it would give the code no memory limit and its reads no byte bound"));
+            }
+        }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
                 "shared_thread_memory_bytes ({}) is below shared_call_memory_bytes ({}): a shared thread has no place for a call",
