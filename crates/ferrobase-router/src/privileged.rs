@@ -1068,6 +1068,12 @@ mod tests {
     async fn a_sealed_answer_with_a_token_key_in_its_inputs_is_refused() {
         let twin = sealed_answer(r#"{"app":"[1]"}"#).await;
         assert!(matches!(twin, Ok(Answer::Sealed { .. })), "the twin passes: {twin:?}");
+        // A key that only looks like the token (a space at its end) is an ordinary key, kept as it is.
+        let near = sealed_answer(r#"{"$serde_json::private::RawValue ":"[1]"}"#).await;
+        assert!(
+            matches!(&near, Ok(Answer::Sealed { inputs, .. }) if *inputs == serde_json::json!({"$serde_json::private::RawValue ": "[1]"})),
+            "a near-miss key passes unchanged: {near:?}"
+        );
         let answer = sealed_answer(r#"{"$serde_json::private::RawValue":"[1]"}"#).await;
         assert!(
             matches!(&answer, Err(PrivError::Lost(message)) if message.contains("reserved")),

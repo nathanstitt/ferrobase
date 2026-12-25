@@ -140,6 +140,13 @@ async fn call_data_with_a_token_key_is_usage() {
     assert_eq!(ran.code, 9, "the twin is sent: {}", ran.stderr);
     let requests = server.requests();
     assert_eq!(serde_json::from_slice::<Value>(&requests[0].body).ok(), Some(json!({"a": "$serde_json::private::RawValue"})));
+
+    // A key that only looks like the token (a space at its end) is an ordinary key, sent as it is.
+    let server = FakeServer::start(vec![Reply::Cut]).await;
+    let ran = run_on(&server, &["call", "rmt.touch", "--data", r#"{"a":{"$serde_json::private::RawValue ":"[1]"}}"#, "--json"]).await;
+    assert_eq!(ran.code, 9, "the near-miss key is sent: {}", ran.stderr);
+    let requests = server.requests();
+    assert_eq!(serde_json::from_slice::<Value>(&requests[0].body).ok(), Some(json!({"a": {"$serde_json::private::RawValue ": "[1]"}})));
 }
 
 /// The names of the files in `dir`.
