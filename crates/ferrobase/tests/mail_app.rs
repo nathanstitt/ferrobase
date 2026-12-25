@@ -896,3 +896,13 @@ async fn the_byte_budget_comes_back_after_an_error() {
     assert!(send(&capture, with_binary(700_000)).await.is_ok());
     assert_eq!(capture.service.budget_free_kib(), full, "the capture transport gives its part back too");
 }
+
+/// `mail.limits()` gives the resolved `mail.packageSendsPerMinute`: the derived default and a set value.
+#[tokio::test]
+async fn the_limits_give_the_package_rate() {
+    let derived = scene(&MailSettings::default());
+    assert_eq!(AppMail::limits(&*derived.service).package_sends_per_minute, 30, "half of the default total of 60");
+    let set = scene(&MailSettings { sends_per_minute: 60, package_sends_per_minute: Some(7), ..MailSettings::default() });
+    let limits = AppMail::limits(&*set.service);
+    assert_eq!((limits.sends_per_minute, limits.package_sends_per_minute), (60, 7));
+}

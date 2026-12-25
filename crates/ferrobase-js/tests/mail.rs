@@ -91,6 +91,8 @@ impl AppMail for RecordingMail {
             max_message_bytes: 2000,
             // mail.sendsPerMinute
             sends_per_minute: 9,
+            // mail.packageSendsPerMinute
+            package_sends_per_minute: 4,
         }
     }
 }
@@ -342,7 +344,7 @@ async fn limits_gives_the_settings() {
     let server = server(code);
     assert_eq!(
         server.json("j", "{}").await,
-        json!({ "maxRecipients": 7, "maxAttachments": 3, "maxAttachmentBytes": 1000, "maxMessageBytes": 2000, "sendsPerMinute": 9 })
+        json!({ "maxRecipients": 7, "maxAttachments": 3, "maxAttachmentBytes": 1000, "maxMessageBytes": 2000, "sendsPerMinute": 9, "packageSendsPerMinute": 4 })
     );
     assert!(server.mail.recorded().is_empty(), "a read of the limits sends no mail");
     let twin = server_with(code, false);

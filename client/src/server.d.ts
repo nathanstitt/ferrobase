@@ -1200,6 +1200,8 @@ declare module 'ferrobase:server' {
         readonly maxMessageBytes: number
         /** The most `mail.send` calls of the server in one minute. */
         readonly sendsPerMinute: number
+        /** The most `mail.send` calls of one package in one minute (the resolved `mail.packageSendsPerMinute`). */
+        readonly packageSendsPerMinute: number
     }
 
     /**

@@ -754,6 +754,7 @@ impl AppMail for MailService {
             max_attachment_bytes: settings.max_attachment_bytes,
             max_message_bytes: settings.max_message_bytes,
             sends_per_minute: settings.sends_per_minute,
+            package_sends_per_minute: settings.package_limit(),
         }
     }
 }

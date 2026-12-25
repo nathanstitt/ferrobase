@@ -872,12 +872,21 @@ fn holds_an_at_sign(word: &str) -> bool {
     word.contains(['@', '\u{ff20}']) || word.contains("%40")
 }
 
-/// The reply text of a refused recipient as the log holds it (ruling C21, final fix M3): each control or other hidden
-/// character (`hidden_in_header`) becomes a space, each word that holds an at sign (`holds_an_at_sign`) becomes
+/// The reply text of a refused recipient as the log holds it (ruling C21, final fix M3): each control character
+/// becomes a space, each other hidden character (`hidden_in_header`) is deleted, each word that holds an at sign (`holds_an_at_sign`) becomes
 /// `<address>`, and the text is cut to `MAX_LOGGED_REPLY` bytes at a character edge. The words are replaced before the
 /// cut, so no part of an address is left. A server text that names an address with no at sign keeps it.
 pub(crate) fn logged_reply(text: &str) -> String {
-    let plain: String = text.chars().map(|c| if crate::message::hidden_in_header(c) { ' ' } else { c }).collect();
+    // A control character (a tab, a line break) is a space; another hidden character is deleted, so a zero-width or bidi
+    // character inside an address cannot split it into words that the address rule misses.
+    let plain: String = text
+        .chars()
+        .filter_map(|c| match (c.is_control(), crate::message::hidden_in_header(c)) {
+            (true, _) => Some(' '),
+            (false, true) => None,
+            (false, false) => Some(c),
+        })
+        .collect();
     let words: Vec<&str> = plain.split_whitespace().map(|word| if holds_an_at_sign(word) { "<address>" } else { word }).collect();
     let mut logged = words.join(" ");
     if logged.len() > MAX_LOGGED_REPLY {
@@ -927,7 +936,14 @@ mod tests {
     /// an address.
     #[test]
     fn the_logged_reply_drops_hidden_characters_and_other_at_signs() {
-        assert_eq!(logged_reply("a\u{202e}b\u{200b}c\u{ad}d"), "a b c d");
+        // A control character is a space; another hidden character is deleted, so it cannot split an address.
+        assert_eq!(logged_reply("a\u{202e}b\u{200b}c\u{ad}d\te\u{7}f"), "abcd e f");
+        assert_eq!(logged_reply("550 ann\u{200b}@b.example unknown"), "550 <address> unknown");
+        assert_eq!(logged_reply("550 a\u{202e}nn@b.example unknown"), "550 <address> unknown");
+        for (reply, part) in [("550 <ann\u{200b}@b.example>", "ann"), ("550 <a\u{202e}nn@b.example>", "nn")] {
+            let logged = logged_reply(reply);
+            assert!(!logged.contains(part) && !logged.contains("b.example"), "{logged}");
+        }
         assert_eq!(logged_reply("550 ann\u{ff20}b.example unknown"), "550 <address> unknown");
         assert_eq!(logged_reply("550 ann%40b.example x%4Fy"), "550 <address> x%4Fy");
         // The twins: a plain text keeps its words.

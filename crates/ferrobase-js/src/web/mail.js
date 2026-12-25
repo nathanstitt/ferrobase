@@ -430,5 +430,6 @@ async function readMailLimits(P) {
         maxAttachmentBytes: answer.maxAttachmentBytes,
         maxMessageBytes: answer.maxMessageBytes,
         sendsPerMinute: answer.sendsPerMinute,
+        packageSendsPerMinute: answer.packageSendsPerMinute,
     }
 }

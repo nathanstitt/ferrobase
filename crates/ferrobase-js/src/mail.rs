@@ -248,6 +248,8 @@ pub struct AppMailLimits {
     pub max_message_bytes: u64,
     /// `mail.sendsPerMinute`: the most mails of server code in one minute.
     pub sends_per_minute: u32,
+    /// `mail.packageSendsPerMinute` (the resolved value): the most mails of one package in one minute.
+    pub package_sends_per_minute: u32,
 }
 
 /// The answer of a mail that the service did not send.
@@ -783,6 +785,7 @@ pub(crate) fn limits_answer(context: &SideContext) -> String {
         "maxAttachmentBytes": limits.max_attachment_bytes,
         "maxMessageBytes": limits.max_message_bytes,
         "sendsPerMinute": limits.sends_per_minute,
+        "packageSendsPerMinute": limits.package_sends_per_minute,
     })
     .to_string()
 }

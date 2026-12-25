@@ -4786,9 +4786,9 @@ export async function report(pdf: Uint8Array): Promise<readonly string[]> {
 - `recipients` is the number of recipients: `to`, `cc` and `bcc`.
 - `refused` is the list of the addresses that the SMTP server refused. The server took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later. A 5xx refusal is permanent: a new send to that address fails again.
 - When the SMTP server refuses each recipient, no recipient gets the mail, and the call throws (`mail_refused` or `mail_deferred`, see the table).
-- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each hidden character of the reply is replaced by a space, and each word that holds `@`, `＠` (U+FF20) or `%40` is replaced by `<address>`.
+- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each control character of the reply is replaced by a space, each other hidden character is removed, and each word that holds `@`, `＠` (U+FF20) or `%40` is replaced by `<address>`.
 
-**`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute }`. It throws `unavailable_here` in the places where `mail.send` throws it.
+**`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute, packageSendsPerMinute }`. `packageSendsPerMinute` is the value that the server uses, also when it is the derived default. It throws `unavailable_here` in the places where `mail.send` throws it.
 
 **Other rules.**
 
