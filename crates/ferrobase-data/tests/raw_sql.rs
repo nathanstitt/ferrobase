@@ -2,6 +2,7 @@
 //! their bounds, the progress handler, and the capture of raw changes for the change feed. A test that needs time
 //! uses a `SteppingTimer`: each read of the time moves it one minute, so no real time passes and a statement that
 //! never ends is stopped by the reads of its progress handler.
+use crate::auth_fixture;
 use crate::events;
 use crate::scripted;
 use crate::support;
@@ -1328,4 +1329,54 @@ fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
     assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_audit", &[]), vec![row_of(&[("n", 0.into())])]);
     assert_eq!(fx.commits().len(), 1);
+}
+
+/// `maxBytes` of a text field binds raw SQL too, by the `CHECK` of its column: a raw statement of server code, and a
+/// write inside the auth scope to an extra field of `users`, as the auth crate writes. Both pass the authorizer of the
+/// auth guard at the limit, so it does not refuse the `octet_length` of the `CHECK`.
+#[test]
+fn a_raw_write_above_the_max_bytes_of_a_text_field_fails_and_keeps_the_value() {
+    let mut schema = auth_fixture::schema();
+    for (collection, field) in [(auth_fixture::notes(), "body"), (auth_fixture::users(), "nick")] {
+        let limited = ferrobase_data::Field {
+            field_type: ferrobase_data::FieldType::Text,
+            required: false,
+            default: None,
+            read: None,
+            write: None,
+            max_bytes: Some(10),
+        };
+        schema.collections.get_mut(&collection).expect("in the fixture").fields.insert(field.into(), limited);
+    }
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = auth_fixture::open_with(dir.path(), true, schema);
+    let note = auth_fixture::row(&[("id", text(&test_id("n1"))), ("title", text("t")), ("owner", text(&test_id("alice")))]);
+    db.system_write(vec![auth_fixture::insert_user("alice", &[])], |_| Ok(())).unwrap();
+    db.system_write(vec![Op::Insert { collection: auth_fixture::notes(), row: note }], |_| Ok(())).unwrap();
+    // Ten bytes; and six characters of two bytes each, and three of four bytes each, which are twelve.
+    let (fits, too_long) = ("0123456789", ["0123456789x".to_string(), "é".repeat(6), "😀".repeat(3)]);
+
+    for (update, read) in [
+        ("UPDATE demo_notes SET body = ?", "SELECT body AS v FROM demo_notes"),
+        ("UPDATE users SET nick = ?", "SELECT nick AS v FROM users"),
+    ] {
+        db.sql(origin(), update, &[SqlValue::Text(fits.into())]).unwrap_or_else(|e| panic!("{update}: {e:?}"));
+        for value in &too_long {
+            let error = db.sql(origin(), update, &[SqlValue::Text(value.clone())]).expect_err(update);
+            assert_eq!(error.code, "invalid_row", "{update}: {}", error.message);
+        }
+        assert_eq!(db.sql(origin(), read, &[]).unwrap(), vec![row_of(&[("v", fits.into())])], "{update}");
+    }
+
+    let set_nick = |value: String| {
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET nick = ?1", [value])?;
+            Ok(())
+        })
+    };
+    set_nick("abcdefghij".into()).expect("at the limit, in the auth scope");
+    let error = set_nick("abcdefghijk".into()).expect_err("above the limit, in the auth scope");
+    assert!(format!("{error:?}").contains("ck_users_nick"), "{error:?}");
+    let nick = db.sql(origin(), "SELECT nick AS v FROM users", &[]).unwrap();
+    assert_eq!(nick, vec![row_of(&[("v", "abcdefghij".into())])]);
 }

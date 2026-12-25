@@ -46,6 +46,7 @@ mod primitives;
 mod pure;
 mod push;
 mod quickjs_facts;
+mod read_fields;
 mod reads_of_a_user;
 mod registries_call;
 mod registries_catalogue;

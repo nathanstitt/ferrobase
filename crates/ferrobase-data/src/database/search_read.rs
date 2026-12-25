@@ -533,7 +533,7 @@ mod tests {
             .with_reader(|conn| {
                 let (rows, _) = with_budget(conn, 20_000, |conn| {
                     let mut rows = Vec::new();
-                    super::super::each_row(conn, &notes(), read.definition, &text, &params, |row| {
+                    super::super::each_row(conn, &notes(), &condition, &text, &params, |row| {
                         rows.push(row);
                         Ok(())
                     })?;

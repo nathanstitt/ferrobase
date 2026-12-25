@@ -178,7 +178,9 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
         // A file id is a ULID of 26 characters; there is no foreign key, as a file is not a row of a collection.
         FieldType::File(_) => Some(format!("length({column}) = 26")),
-        FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
+        // `maxBytes` counts bytes; `length` of a text counts characters. The limit is a validated integer of the schema.
+        FieldType::Text => field.max_bytes.map(|max| format!("octet_length({column}) <= {max}")),
+        FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {
         sql.push_str(&format!(" CONSTRAINT {} CHECK ({check})", ident(&check_name(table, name))));

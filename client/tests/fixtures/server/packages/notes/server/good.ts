@@ -125,6 +125,27 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
         { delete: 'notes/authors', id: authorId },
     ])
     const page = await db.find('notes/notes', { where: gt(note.id, last), orderBy: [{ field: 'id', direction: 'asc' }], limit: 100 })
+    // `fields`: the record has `id`, `_version` and the named fields only. `id` and `_version` can be named.
+    const titles = await db.find('notes/notes', { fields: ['title'], where: eq(note.private, false), orderBy: [{ field: 'count', direction: 'desc' }] })
+    const title: string = titles[0]!.title
+    const version: number = titles[0]!._version
+    const bare = await db.get('notes/notes', id, { fields: [] })
+    const bareId: string | undefined = bare?.id
+    const named = await db.get('notes/notes', id, { fields: ['id', '_version', 'count'] })
+    const counted: number | undefined = named?.count
+    const linked = await db.find('notes/notes', { fields: ['title'], expand: ['owner', { path: 'author', fields: ['name'] }] })
+    const linkedExpand: Record<string, unknown> | undefined = linked[0]?.expand
+    const small: Rec<'notes/notes'>[] = await db.find('notes/notes', { maxBytes: 1_000_000 })
+    // `maxBytes` with `fields`: the bound counts only the selected columns. `maxBytes: undefined` with `expand` is allowed.
+    const smallTitles = await db.find('notes/notes', { fields: ['title'], maxBytes: 4 << 20, limit: 100 })
+    const smallTitle: string | undefined = smallTitles[0]?.title
+    const unbounded = await db.find('notes/notes', { expand: ['author'], maxBytes: undefined })
+    // A list typed as an array of names (not a tuple): each named field is optional, `id` and `_version` are not.
+    const narrow: ('title' | 'count')[] = ['title']
+    const loose = await db.find('notes/notes', { fields: narrow })
+    const looseCount: number | undefined = loose[0]!.count
+    const looseId: string = loose[0]!.id
+    const looseVersion: number = loose[0]!._version
 
     // 6.4
     const number: number = await db.transaction(async (tx) => {

@@ -7,15 +7,16 @@
 //! `db.transaction`); `as` is the user of `db.as(user)`, or null. The host does not trust the view: it decides what a
 //! request may do from the scope of the call that it serves. A view name can only narrow it (a request of the global
 //! `db` is refused in a hook).
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession,
-    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece,
-    QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue,
-    WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, FindQuery,
+    HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName,
+    Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User,
+    UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -153,7 +154,8 @@ pub(crate) struct Outside {
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The memory limit of the runtime of the call: the route memory of its package for a route call or an `rpc.define`
     /// call of a package with `routeMemoryMb`, else the memory of a call on a shared thread
-    /// (`PoolSettings::shared_call_memory_bytes`). It is the cap of a `read.all` of the call (ruling 17 of user-sql-read).
+    /// (`PoolSettings::shared_call_memory_bytes`). It is the cap of a `read.all` of the call (ruling 17 of user-sql-read),
+    /// and the call memory that bounds each `get` and `find` (`ReadShape::memory_bytes`, owner answer O3).
     pub(crate) memory_bytes: usize,
 }
 
@@ -431,26 +433,83 @@ fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError>
     }
 }
 
-/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
-/// plan depends on the schema and the paths only, never on a user or a row).
-fn expand_of(
-    value: Option<&Value>,
-    schema: Option<&Schema>,
-    collection: &CollectionName,
-    name: &str,
-) -> Result<Option<ExpandPlan>, DbError> {
-    let paths = match value {
-        None | Some(Value::Null) => return Ok(None),
+/// A list of field names (`fields` of `db.get` and `db.find`, and of an expand item); `None` when it is not given. The
+/// JS half checks the type first; a list that is not of strings still comes here from a request that skipped the JS
+/// half, so it is `invalid_request` (the second layer), never ignored. The data core checks each name against the schema.
+fn fields_of(value: Option<&Value>, name: &str) -> Result<Option<Vec<String>>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "an expand path is text")))
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid_read(name, "fields: each entry is a field name")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(invalid_read(name, "fields must be a list of field names")),
+    }
+}
+
+/// One item of `expand`: a path, or an object with exactly the keys `path` and `fields` (ruling R5). Any other form is
+/// `invalid_request`, as `fields_of`: an unknown key is refused, never ignored.
+fn expand_item(item: &Value, name: &str) -> Result<(String, Option<Vec<String>>), DbError> {
+    const WHY: &str = "expand: each item is a path or an object { path, fields }";
+    match item {
+        Value::String(path) => Ok((path.clone(), None)),
+        Value::Object(object) => {
+            if object.len() != 2 || !object.contains_key("path") || !object.contains_key("fields") {
+                return Err(invalid_read(name, WHY));
+            }
+            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| invalid_read(name, WHY))?;
+            let Some(fields) = fields_of(object.get("fields"), name)? else {
+                return Err(invalid_read(name, WHY));
+            };
+            Ok((path.to_string(), Some(fields)))
+        }
+        _ => Err(invalid_read(name, WHY)),
+    }
+}
+
+/// The expand plan of a find, and the field list of each path that has one (`ReadShape::expand_fields`).
+type ExpandOption = (Option<ExpandPlan>, Vec<(String, Vec<String>)>);
+
+/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
+/// plan depends on the schema and the paths only, never on a user or a row), and the field list of each path that has
+/// one. The plan and the lists come from the same items, so each path of a list is a node of the plan. A path with a
+/// list that is given more than once (also once as a text) is refused (ruling R5).
+fn expand_of(value: Option<&Value>, schema: Option<&Schema>, collection: &CollectionName, name: &str) -> Result<ExpandOption, DbError> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok((None, Vec::new())),
+        Some(Value::Array(items)) => items.iter().map(|item| expand_item(item, name)).collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(invalid(name, "expand is a list of paths")),
     };
+    let paths: Vec<String> = items.iter().map(|(path, _)| path.clone()).collect();
+    let mut lists = Vec::new();
+    for (path, fields) in items {
+        let Some(fields) = fields else { continue };
+        if paths.iter().filter(|other| **other == path).count() > 1 {
+            return Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::PathTwice { path })));
+        }
+        lists.push((path, fields));
+    }
     let Some(schema) = schema else {
         return Err(unavailable(name, "the database is not attached to the pool"));
     };
-    schema.expand_plan(collection, &paths).map(Some).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))
+    let plan = schema.expand_plan(collection, &paths).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))?;
+    Ok((Some(plan), lists))
+}
+
+/// `maxBytes` of `db.find`, or `None` when it is not given. The JS half checks that it is a finite number; the data
+/// core's range is an integer from 1 to 2^53 - 1 (ruling R10), so a fraction, a negative number, 0 or a larger number
+/// is `invalid_request`.
+fn max_bytes_of(value: Option<&Value>, name: &str) -> Result<Option<u64>, DbError> {
+    let max = ferrobase_data::MAX_INT.unsigned_abs();
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(bytes) if (1..=max).contains(&bytes) => Ok(Some(bytes)),
+            _ => Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::MaxBytesRange { max }))),
+        },
+        Some(_) => Err(invalid(name, "maxBytes is a number")),
+    }
 }
 
 /// The group fields and the measures of `db.aggregate`, in the JSON shape of the `agg` frame. The data core checks the
@@ -593,8 +652,20 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
     })
 }
 
-/// Parses one request of the package `package`, which can address what `access` says.
-fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
+/// The memory limit of a runtime as the bound of the reads of its calls (`ReadShape::memory_bytes`); `None` for 0.
+/// A pool never gives `None`: `Pool::start` refuses a memory limit of 0.
+pub(crate) fn read_memory(memory_bytes: usize) -> Option<NonZeroU64> {
+    NonZeroU64::new(u64::try_from(memory_bytes).unwrap_or(u64::MAX))
+}
+
+/// Parses one request of the package `package`, which can address what `access` says. `memory_bytes` is the memory limit
+/// of the call that sends it: it bounds each `get` and `find` (owner answer O3).
+fn parse(
+    text: &str,
+    schema: Option<&Schema>,
+    (package, access): (&PackageName, &Arc<PackageAccess>),
+    memory_bytes: Option<NonZeroU64>,
+) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
         ferrobase_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
@@ -631,16 +702,26 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             authority,
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
+            fields: fields_of(message.get("fields"), &name)?,
+            memory_bytes,
         }),
         "find" => {
             let collection = collection_of(&message, &name)?;
+            let (expand, expand_fields) = expand_of(message.get("expand"), schema, &collection, &name)?;
+            let shape = ReadShape {
+                fields: fields_of(message.get("fields"), &name)?,
+                expand_fields,
+                max_bytes: max_bytes_of(message.get("maxBytes"), &name)?,
+                memory_bytes,
+            };
             Request::Data(TxRequest::Find {
                 authority,
                 filter: filter_of(message.get("where"), &name)?,
                 order: order_of(message.get("orderBy"), &name)?,
                 limit: limit_of(message.get("limit"), &name)?,
-                expand: expand_of(message.get("expand"), schema, &collection, &name)?,
+                expand,
                 collection,
+                shape,
             })
         }
         "aggregate" => Request::Data(TxRequest::Aggregate {
@@ -1378,7 +1459,7 @@ pub(crate) fn secret_in_lease(
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
-    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, who.0, who.1).ok()? else { return None };
+    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, (who.0, who.1), None).ok()? else { return None };
     let answer = match (scope, &secret) {
         (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, who.0, &name, &secret),
         (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
@@ -1394,14 +1475,16 @@ pub(crate) fn secret_in_lease(
 
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
 /// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
-/// global `db`, a `tx` request and the begin or end of a transaction are refused.
+/// global `db`, a `tx` request and the begin or end of a transaction are refused. `memory_bytes` is the memory limit of
+/// the runtime of the call (`RuntimeSettings::memory_bytes`): it bounds each read (owner answer O3).
 pub(crate) fn hook_request(
     scope: &CallScope,
     request: &str,
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
+    memory_bytes: Option<NonZeroU64>,
 ) -> Result<TxRequest, String> {
-    let parsed = match parse(request, schema, who.0, who.1) {
+    let parsed = match parse(request, schema, (who.0, who.1), memory_bytes) {
         Ok(parsed) => parsed,
         // A seat rule learns nothing from a request, not even why its form is wrong.
         Err(_) if matches!(scope, CallScope::Seat) => return Err(error_text(&unavailable("a request", SEAT_IS_PURE))),
@@ -1445,11 +1528,11 @@ pub(crate) fn hook_request(
         (CallScope::Guard { .. } | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a guard or a hook cannot open or end a transaction"))
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, .. })) => {
-            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, fields, memory_bytes, .. })) => {
+            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id, fields, memory_bytes })
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, .. })) => {
-            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, shape, .. })) => {
+            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand, shape })
         }
         (CallScope::Guard { .. }, _, Request::Data(TxRequest::Kv(_))) => {
             refuse(unavailable(name, "a guard reads the request; it cannot read or change KV"))
@@ -1495,7 +1578,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         return answer;
     }
     let schema = outside.database.schema();
-    let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
+    let ruled = match parse(request, Some(&schema), (&outside.package, &outside.access), read_memory(outside.memory_bytes)) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
                 .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
@@ -1954,18 +2037,19 @@ async fn outside_request(
 ) -> TxReply {
     let database = outside.database.clone();
     let answer = match request {
-        TxRequest::Get { authority, collection, id } => {
-            blocking(move || database.get_record(&authority, &collection, &id).map(TxReply::Record).map_err(|cause| DbError::from(&cause)))
-                .await
-        }
-        TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+        TxRequest::Get { authority, collection, id, fields, memory_bytes } => {
             blocking(move || {
-                match &expand {
-                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
-                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
-                }
-                .map(TxReply::Records)
-                .map_err(|cause| DbError::from(&cause))
+                database
+                    .get_record_shaped(&authority, &collection, &id, fields.as_deref(), memory_bytes)
+                    .map(TxReply::Record)
+                    .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Find { authority, collection, filter, order, limit, expand, shape } => {
+            blocking(move || {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                database.find_records_shaped(&authority, &collection, &query).map(TxReply::Records).map_err(|cause| DbError::from(&cause))
             })
             .await
         }
@@ -2475,7 +2559,7 @@ mod tests {
         let access = Arc::new(PackageAccess::new(Default::default()));
         let grants = PackageGrants::default();
         let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
-        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants)).unwrap_err();
+        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants), None).unwrap_err();
         serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
     }
 
@@ -2501,17 +2585,17 @@ mod tests {
                 .to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
-            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants)) else {
+            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants), None) else {
                 panic!("a publish in a lease must be refused")
             };
             assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
             assert!(refusal.contains("beforeCommit"), "{refusal}");
         }
         let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
-        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants), None).is_ok());
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
-        assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&guard, &get, None, (&package, &access, &grants), None).is_ok());
     }
 
     /// R5 of G118: `records` is a required boolean of a `write` message, so that a write with no flag fails closed and is
@@ -2527,7 +2611,7 @@ mod tests {
             if let Some(records) = records {
                 message["records"] = records;
             }
-            hook_request(&CallScope::Hook, &message.to_string(), None, (&package, &access, &grants))
+            hook_request(&CallScope::Hook, &message.to_string(), None, (&package, &access, &grants), None)
         };
         for records in [None, Some(Value::Null), Some(json!("false")), Some(json!(0))] {
             let Err(refusal) = write(records.clone()) else { panic!("a write with records {records:?} must be refused") };

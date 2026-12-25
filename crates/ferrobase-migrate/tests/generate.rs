@@ -304,6 +304,42 @@ fn a_type_change_rebuilds_the_table_with_a_cast() {
 }
 
 #[test]
+fn a_new_max_bytes_of_a_text_field_rebuilds_the_table_and_copies_the_column() {
+    let old = notes(r#""body": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""body": {"type": "text", "required": false, "maxBytes": 10}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, body) VALUES ('06E31000000000000000000000', 'ab');");
+    let m = migration(&conn, &new, &[]);
+    let starting = |start: &str| m.up.iter().filter(|statement| statement.starts_with(start)).collect::<Vec<_>>();
+    let (created, copies) = (starting("CREATE TABLE"), starting("INSERT INTO"));
+    assert_eq!((created.len(), copies.len()), (1, 1), "{:?}", m.up);
+    assert!(created[0].contains(r#"CHECK (octet_length("body") <= 10)"#), "{}", created[0]);
+    assert!(copies[0].contains(r#""body""#) && !copies[0].contains("CAST"), "{}", copies[0]);
+    assert!(starting("ALTER TABLE").iter().all(|statement| statement.contains("RENAME")), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT body FROM notes_notes"), [[text("ab")]]);
+    // The column with its CHECK is still read as text: taking the limit away needs no decision.
+    let back = migration(&conn, &old, &[]);
+    apply(&conn, &back.up).expect("the limit taken away");
+    assert_shape(&conn, &old);
+}
+
+#[test]
+fn a_new_text_field_with_max_bytes_is_added_in_place_with_its_check() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": false, "maxBytes": 10}}"#), "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(
+        m.up,
+        [r#"ALTER TABLE "notes_notes" ADD COLUMN "body" TEXT CONSTRAINT "ck_notes_notes_body" CHECK (octet_length("body") <= 10);"#]
+    );
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    down_case(&conn, &m, &old);
+}
+
+#[test]
 fn a_field_that_becomes_required_is_backfilled() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = notes(TITLE, "");

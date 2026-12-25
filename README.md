@@ -3602,7 +3602,7 @@ notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C69636500
 - An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, also in an update. The new row shows the defaults at once.
 - `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
 - To read related rows with a list (joins, includes, `expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows".
-- A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
+- A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, a `text` above its `maxBytes`, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
 A hook of the server code gets its row type from `ferrobase types`: see "Server code".
 
@@ -4439,7 +4439,7 @@ const byOwner = createCollection(
 ### Rules and limits
 
 - **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
-- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
+- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time. This rule applies to the authority of a user only (an `agg` frame, `POST records/aggregate`, `db.as(user).aggregate`, `ctx.db` of a route): server code with full authority (`db.aggregate`, `tx.aggregate`, `ctx.admin.db.aggregate`, and `ctx.db.aggregate` of a hook: `before`, `beforeCommit`, `offboard`) can group by and measure such a field, because no rule applies to it.
 - A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
 - A text group field (text, enum, relation) groups by bytes, as filters and orders compare text: "Foo" and "foo" are two groups.
 - `key` is reserved: a group field or a measure cannot be named `key`.
@@ -4759,6 +4759,15 @@ Limits that an app can see:
 - `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
 - `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
 - A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
+
+## The size limit of a text
+
+`text({ maxBytes: 10_000 })` sets the most bytes that the text of a field can have. It is an integer from 1 to 2^53 - 1. With no `maxBytes`, the field has no limit of its own.
+
+- **The count is UTF-8 bytes, not characters.** `é` is 2 bytes and most emoji are 4 bytes or more. A limit of characters in the user interface is the job of the app. A lone surrogate counts 3 bytes, the bytes of U+FFFD: when server code writes such a text, the server stores U+FFFD for it. The server refuses a client write that holds a lone surrogate, as a whole frame (`invalid_message`).
+- **Each write is checked.** A text above the limit is `invalid_row`. The client refuses it before it sends the write. The server checks each write again, also a write of server code. The database has a `CHECK`, which also binds raw SQL.
+- **A `default`** above the limit is refused when the server loads the schema.
+- **Migrations.** A migration that lowers the limit, or adds one, fails when a stored text is above it, and rolls back. No text is cut. A down migration back to a lower limit fails in the same way.
 
 ## Files
 
@@ -6065,6 +6074,47 @@ export async function mayDelete(user: User, id: string): Promise<boolean> {
     if (stored === null) return false
     await authorize(user, 'read', 'notes/notes', stored)
     return can(user, 'delete', 'notes/notes', stored)
+}
+```
+
+`fields` makes a read return less data. `db.get(collection, id, { fields })` and `db.find(collection, { fields, ... })` give each record with only `id`, `_version` and the fields in the list. The TypeScript type of the record has only those keys. An empty list gives `id` and `_version`. `where` and `orderBy` can use fields that are not in the list. An item of `expand` is a path, which gives the full related records, or `{ path, fields }`, which gives only those fields of the related records. A field rule applies as in a read with no list: a field that the reader cannot see is not in the record. These lists are not correct and give `invalid_request`: a name that the collection does not have, a name two times, and a path with a field list that is two times in `expand`. `id` and `_version` are always in the record, so you can put them in the list, and they change nothing. An entry that is not a text throws `TypeError`.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function titles(): Promise<string[]> {
+    const notes = await db.find('notes/notes', {
+        fields: ['title'],
+        where: { private: { _eq: false } },
+        orderBy: [{ field: 'count', direction: 'desc' }],
+        expand: [{ path: 'author', fields: ['name'] }],
+    })
+    return notes.map((note) => note.title)
+}
+```
+
+`maxBytes` sets the most bytes that `db.find` can read. It is an integer from 1 to 2^53 - 1, and at most the memory limit of the call. A value that is not a finite number throws `TypeError`. A finite number that is not an integer, or that is out of this range, is `invalid_request`. A value above the memory limit of the call is also `invalid_request`, and its message gives the limit. The bound counts the stored bytes of the columns that the read selects: the fields of `fields` (all the fields with no list), `id`, `_version`, and the fields that a field read rule reads. A text or a blob counts its length in bytes, a number counts 8, and null counts 0. The read measures each row before it copies the row. When the next row does not fit, the read gives no rows and throws `result_too_large`. You can catch this error. Its message gives the bound and the stored bytes of the next row, but not the id of the row. A row that the read rule hides from the reader is not measured. A text field has a size limit only when it has `maxBytes` (see "The size limit of a text"), so use `fields` to read only the small fields. `limit` keeps its function: a read that stops at `limit` before a row that does not fit is no error. With no `limit`, the read checks the bytes at each row and the count of 10,000 rows at the end. So a find of more than 10,000 rows can throw `result_too_large` and not `too_many_rows`. `maxBytes` and `expand` cannot be used together: TypeScript refuses them, and at run time they throw `TypeError`.
+
+**The default byte bound.** Each `db.get` and `db.find` of server code has a byte bound, also with no `maxBytes`: a quarter of the memory limit of the call. The memory limit is 16 MiB for a call on a shared thread (`--shared-call-memory-mb`), so the default bound is 4 MiB. A route call and an `rpc.define` call of a package with `routeMemoryMb` use that memory. A guard, a hook and a data step use the memory of a write runtime (`--runtime-memory-mb`, 128 MiB). The bound counts the stored bytes, as `maxBytes` does. A read above it throws `result_too_large`, which you can catch. Its message gives the default bound, for example `the rows pass the default read bound 4194304 (call memory / 4)`. The message gives `maxBytes` only when the read has a `maxBytes`. The bound is a quarter because the call holds the answer as JSON text and as JS strings at the same time, and a JS string can take 2 bytes for each UTF-8 byte of a text. Thus a read of large rows does not use all the memory of the call (`out_of_memory`, which you cannot catch). A `maxBytes` can be larger than the default bound, up to the memory limit of the call. A read with a larger bound can end the call with `out_of_memory`.
+
+**The default bound of `expand`.** A find with `expand` has no `maxBytes`. Its root rows have a bound of an eighth of the memory limit of the call. Its related rows (all the paths together, counted as JSON) have a bound of an eighth of the memory limit, and at most 16 MiB. When the root rows pass their bound, the find throws `result_too_large`, and its message gives `call memory / 8`. When the related rows of a path pass their bound, the find also throws `result_too_large`, and its message gives the path and the bound. A path with more than 10,000 related rows throws `too_many_rows`, with the path in the message. A back path with a parent that has more than 1,000 children that the reader can read also throws `too_many_rows`, with the path in the message: each list has all the readable children. You can catch these errors. The find never leaves out the related rows of a path because of their size or their count. An `expand` key is absent in only these cases:
+
+- A forward path: the link is null, or the reader cannot read the related record. The two cases look the same.
+- Any path, with `db.as(user)` and `ctx.db` of a user: the path goes to a collection whose read rule has `exists` (a dependent collection). This is a rule of authorization: the find gives no key for the path, and for each path below it, in every record.
+
+A back path whose parent has no readable child gives an empty list, never an absent key.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function recentTitles(): Promise<string[]> {
+    try {
+        const notes = await db.find('notes/notes', { fields: ['title'], maxBytes: 4 << 20, limit: 100 })
+        return notes.map((note) => note.title)
+    } catch (error) {
+        if ((error as { code?: string }).code === 'result_too_large') return []
+        throw error
+    }
 }
 ```
 

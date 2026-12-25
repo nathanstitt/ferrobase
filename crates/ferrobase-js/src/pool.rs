@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply,
-    TxRequest, TxServer, User, WriteError, write_error,
+    Authority, Busy, Database, DbError, FindQuery, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
+    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
+    TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::auth_events::AppAuthEvents;
@@ -234,6 +234,14 @@ impl PoolSettings {
         if self.listener_calls == 0 {
             return Some("listener_calls is 0: no call of a listener could ever get a place".to_string());
         }
+        // QuickJS takes a limit of 0 as no limit, and `read_memory` then gives the reads no default byte bound.
+        for (name, bytes) in
+            [("runtime.memory_bytes", self.runtime.memory_bytes), ("shared_call_memory_bytes", self.shared_call_memory_bytes)]
+        {
+            if bytes == 0 {
+                return Some(format!("{name} is 0: it would give the code no memory limit and its reads no byte bound"));
+            }
+        }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
                 "shared_thread_memory_bytes ({}) is below shared_call_memory_bytes ({}): a shared thread has no place for a call",
@@ -450,8 +458,8 @@ pub(crate) struct Shared {
     /// generation here (`Pool::route_memory_of`), and `Pool::kept_for_tests` counts those that live. A swap drops the
     /// entries of generations that are gone.
     generations: Mutex<Vec<Weak<Generation>>>,
-    /// The limits of a write runtime.
-    runtime: RuntimeSettings,
+    /// The limits of a write runtime. Its memory limit also bounds the reads of a lease (`Lease::serve`).
+    pub(crate) runtime: RuntimeSettings,
     /// The settings of the packages: each runtime that restarts reads them (`config.get`).
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool: each runtime that restarts gets it.
@@ -2497,16 +2505,15 @@ impl TxServer for Reader<'_> {
         // The guard reads as the user of the write, whatever authority the request names.
         let authority = Authority::User(self.user.clone());
         match request {
-            TxRequest::Get { collection, id, .. } => match database.get_record(&authority, &collection, &id) {
-                Ok(record) => TxReply::Record(record),
-                Err(error) => TxReply::Failed(DbError::from(&error)),
-            },
-            TxRequest::Find { collection, filter, order, limit, expand, .. } => {
-                let found = match &expand {
-                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
-                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
-                };
-                match found {
+            TxRequest::Get { collection, id, fields, memory_bytes, .. } => {
+                match database.get_record_shaped(&authority, &collection, &id, fields.as_deref(), memory_bytes) {
+                    Ok(record) => TxReply::Record(record),
+                    Err(error) => TxReply::Failed(DbError::from(&error)),
+                }
+            }
+            TxRequest::Find { collection, filter, order, limit, expand, shape, .. } => {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                match database.find_records_shaped(&authority, &collection, &query) {
                     Ok(records) => TxReply::Records(records),
                     Err(error) => TxReply::Failed(DbError::from(&error)),
                 }

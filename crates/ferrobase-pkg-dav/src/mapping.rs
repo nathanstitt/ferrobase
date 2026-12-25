@@ -659,7 +659,7 @@ mod tests {
     use ferrobase_data::{Field, FileOptions, Index, OnDelete, Rules};
 
     fn field(field_type: FieldType) -> Field {
-        Field { field_type, required: false, default: None, read: None, write: None }
+        Field { field_type, required: false, default: None, read: None, write: None, max_bytes: None }
     }
 
     fn relation(target: &str) -> FieldType {
