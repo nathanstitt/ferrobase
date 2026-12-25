@@ -569,6 +569,10 @@ enum Command {
         /// Print the report as one JSON document.
         #[arg(long)]
         json: bool,
+        /// A test setting (feature `test-support`): no hook limit, call limit or turn limit of the seed comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
     },
 }
 
@@ -2208,7 +2212,7 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
-        Command::Seed { data, app, env, production_seed, seed_limit_ms, json } => {
+        Command::Seed { data, app, env, production_seed, seed_limit_ms, json, .. } => {
             let limit = seed_limit_ms.map(std::time::Duration::from_millis);
             ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
         }

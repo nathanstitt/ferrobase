@@ -465,6 +465,42 @@ fn a_failed_new_directory_stays_empty() {
     assert!(!data.path().join("seed-run").exists(), "no scratch directory");
 }
 
+/// The fixture `before` hook of `demo/notes` with a loop of 2,000,000 steps: its CPU time is far above a record limit of
+/// 1 ms on any machine (a forced slow hook, as a slow CPU clock under load makes it).
+fn with_slow_before_hook(app: &Path) {
+    let server = std::fs::read_to_string(app.join(DEMO_SERVER)).unwrap();
+    let stamp = "    record.stamp = Date.now()\n";
+    let slow = "    let sum = 0\n    for (let step = 0; step < 2_000_000; step++) sum += step\n    record.stamp = Date.now() + (sum < 0 ? 1 : 0)\n";
+    assert!(server.contains(stamp));
+    std::fs::write(app.join(DEMO_SERVER), server.replace(stamp, slow)).unwrap();
+}
+
+/// The record limit of 1 ms, through the environment of the process.
+const RECORD_LIMIT_1_MS: (&str, &str) = ("FERROBASE_SERVER_CODE_HOOK_LIMIT_MS", "1");
+
+/// The seam of the seed harnesses (g105 Task 9): with no seam, a hook past its record limit fails the seed
+/// (`hook_timeout`); with `--test-held-limits`, no hook limit comes by the clock, on a fresh run and on an in-place run, so
+/// that a test that is not about time does not depend on the speed of the machine.
+#[test]
+fn held_limits_hold_the_hook_limits_of_a_seed() {
+    let app = fixture_app();
+    with_slow_before_hook(app.path());
+    let data = ferrobase_testlog::private_tempdir();
+    let output = run(seed_cli(app.path(), data.path(), "test", &[]).env(RECORD_LIMIT_1_MS.0, RECORD_LIMIT_1_MS.1));
+    assert!(!output.status.success(), "the slow hook passed its record limit: {}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("hook_timeout"), "{}", stderr_of(&output));
+
+    let held = || {
+        let mut command = seed_cli(app.path(), data.path(), "test", &["--test-held-limits"]);
+        command.env(RECORD_LIMIT_1_MS.0, RECORD_LIMIT_1_MS.1);
+        command
+    };
+    let fresh = report_of(&run(&mut held()));
+    assert_eq!((fresh["run"].as_i64(), fresh["state"].as_str()), (Some(1), Some("done")), "{fresh}");
+    let in_place = report_of(&run(&mut held()));
+    assert_eq!((in_place["run"].as_i64(), in_place["state"].as_str()), (Some(2), Some("done")), "{in_place}");
+}
+
 /// With no public URL the run stops with a message that names the setting and the ways that `seed` can get it. `seed` has
 /// no `--public-url` flag, so the message does not tell the operator to give one. The twin is `seed_a_new_data_directory`
 /// (the variable gives it).
