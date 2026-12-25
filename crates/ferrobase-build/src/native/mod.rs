@@ -5,7 +5,9 @@
 //! (`crate::react_compiler`; not on a module that the build reads as Flow), as in the web build. Then
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
-//! run-time path for most core components), then strips Flow types from React Native's source, then
+//! run-time path for most core components), then strips Flow types (from React Native's source, a
+//! file with a `@flow` comment, and a script of `node_modules` whose Flow parse finds Flow types; a
+//! plain script of `node_modules` instead loses its class fields with no value, as under Metro's Babel), then
 //! runs the Reanimated worklets transform (only when the app has `react-native-worklets`; on app code and
 //! on each package that ships worklets, not on React, React Native or a Flow spec), and in the final
 //! chunk (`render_chunk`) it lowers async functions and generators, because Hermes has no async
@@ -66,6 +68,7 @@ pub(crate) mod link_set;
 pub(crate) mod maps;
 pub(crate) mod one_members;
 pub(crate) mod output;
+pub(crate) mod precheck;
 pub(crate) mod resolve;
 pub(crate) mod swc;
 pub(crate) mod update;
@@ -86,6 +89,7 @@ pub use output::{
     Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
     read_native_manifest, read_native_manifest_allowing,
 };
+use precheck::ScriptText;
 pub use update::{
     UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash,
     check_update_fields, update_id, update_id_of, update_manifest, update_manifest_json,
@@ -394,7 +398,7 @@ struct NativePlugin {
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
     /// The package roots of the app, for the source test (`react_compiler::is_source`) that picks the modules that get
-    /// the dev footer. Empty when there is no footer.
+    /// the dev footer and the modules that keep their class fields (`untyped_fields`).
     sources: BTreeMap<PathBuf, String>,
     /// In dev mode with Fast Refresh: the `runtime.js` that the native preamble imports. `None`: no preamble, no footer.
     refresh_runtime: Option<PathBuf>,
@@ -1308,16 +1312,18 @@ impl NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
+        let is_source = crate::react_compiler::is_source(&self.app, &self.sources, args.id);
         // With maps (dev mode, stage 3) the steps also give the joined map of React Compiler and the SWC steps; the
         // text is the same. One's dependency patches give no map: they change files of `node_modules` only.
+        let (step, worklets) = (self.react_compiler.as_deref(), self.worklets_version.as_deref());
         let transformed = if self.maps {
-            match source_transforms_mapped(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+            match source_transforms_mapped(step, args.id, code, worklets, is_source, file) {
                 Ok(Some(stepped)) => Some(stepped),
                 Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
                 Err(error) => return Err(self.fail(file(), error)),
             }
         } else {
-            match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+            match source_transforms(step, args.id, code, worklets, is_source, file) {
                 Ok(Some(code)) => Some(Stepped { code, map: None }),
                 Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
                 Err(error) => return Err(self.fail(file(), error)),
@@ -1325,7 +1331,7 @@ impl NativePlugin {
         };
         // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
         // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
-        let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
+        let footer = self.refresh_runtime.is_some() && is_source;
         let map = |map: Option<maps::Map>| map.map_or(HookTransformOutputMap::Omitted, Into::into);
         Ok(match (transformed, footer) {
             (Some(stepped), false) => Some(HookTransformOutput { code: Some(stepped.code), map: map(stepped.map), ..Default::default() }),
@@ -1417,12 +1423,8 @@ fn plugin(
     link_scan: Option<Arc<link_set::LinkScan>>,
 ) -> Result<NativePlugin, BuildError> {
     let app = inputs.app;
-    // Only the dev footer reads the package roots of the app.
-    let sources = if inputs.refresh_runtime.is_some() {
-        crate::react_compiler::source_packages(app, &inputs.options.watch.client_packages())?
-    } else {
-        BTreeMap::new()
-    };
+    // The dev footer and the class-field rule (package source keeps its fields) read the package roots of the app.
+    let sources = crate::react_compiler::source_packages(app, &inputs.options.watch.client_packages())?;
     Ok(NativePlugin {
         sources,
         refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
@@ -1475,15 +1477,17 @@ fn plugin(
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
 /// or `None` when none changed it: React Compiler (`step`, when the setting is on; see [`compile`] for the
-/// `'worklet'` directives that it reads), then [`module_transforms`] on the compiler's output.
+/// `'worklet'` directives that it reads), then [`module_transforms`] on the compiler's output. `is_source`: the module
+/// is app or package source (`react_compiler::is_source`), which keeps its class fields ([`untyped_fields`]).
 ///
 /// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
 /// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
-/// build reads as Flow ([`is_flow_module`]: the Flow strip's test, `@flow` anywhere in a `.js` file, or a spec that is
-/// not TypeScript), because the compiler's parser refuses Flow; the report counts such a module of app or package
-/// source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
-/// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
-/// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
+/// build reads as Flow ([`reads_as_flow`]: the Flow strip's test, `@flow` anywhere in a `.js` file, a spec that is
+/// not TypeScript, or a client package's companion under `node_modules` whose Flow parse finds Flow), because the
+/// compiler's parser refuses Flow; the report counts such a module of app or package source as a Flow file. A spec
+/// in TypeScript is read; the compiler keeps the props interface and the `codegenNativeComponent` call, which are
+/// outside each function, so the codegen reads them after it. One's patches and uniwind's edits are for files of
+/// `node_modules`, which the compiler never reads.
 ///
 /// # Errors
 ///
@@ -1493,12 +1497,13 @@ pub(crate) fn source_transforms(
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
+    is_source: bool,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
     let file = std::cell::LazyCell::new(file);
     let compiled = compile(step, id, code, worklets_version, || file.clone())?;
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
-    match module_transforms(id, code, worklets_version, || file.clone())? {
+    match module_transforms(id, code, worklets_version, is_source, || file.clone())? {
         Some(code) => Ok(Some(code)),
         None => Ok(compiled.map(|module| module.code)),
     }
@@ -1522,10 +1527,12 @@ pub(crate) fn compile(
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
-    file: impl FnOnce() -> String,
+    file: impl Fn() -> String,
 ) -> Result<Option<crate::react_compiler::Module>, BuildError> {
     let Some(step) = step else { return Ok(None) };
-    if is_flow_module(id, code) {
+    // Only source that the compiler reads gets the parse here (a client package's companion under `node_modules`):
+    // the other files of `node_modules` get their decision once, in `module_transforms`.
+    if is_flow_module(id, code) || (step.wants(id, code) && swc::needs_flow_strip_by_parse(id, &ScriptText::new(code), &file)?) {
         step.flow(id);
         return Ok(None);
     }
@@ -1535,7 +1542,7 @@ pub(crate) fn compile(
 /// React Compiler on the module `id`, with a `'worklet'` directive in each function of an auto-worklet position
 /// first when the build writes them ([`Build::worklet_directives`](crate::react_compiler::Build::worklet_directives))
 /// and the worklets transform reads the module after the compiler (see [`compile`]). The native build and the web
-/// build share it; only the native build skips a Flow module before it.
+/// build share it; each skips a Flow module before it ([`compile`], [`web_transforms`]).
 ///
 /// # Errors
 ///
@@ -1556,39 +1563,70 @@ pub(crate) fn compile_marked(
 }
 
 /// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
-/// `None` when none changed it: React Compiler (`step`, when the setting is on) with the `'worklet'` directives
-/// ([`compile_marked`]), then the worklets transform for the web (`swc::web_worklets`) when `worklets_version` is
-/// given and the gate takes the module (`swc::needs_worklets`, as in the native build). With `maps`, the map of the
-/// compiler joined with the map of the worklets transform. The web build has no codegen and no Flow strip: a module
-/// that the gate takes and SWC cannot read fails. Each error of an SWC step is a [`BuildError::WebTransform`].
+/// `None` when none changed it: the Flow strip for a module with a `@flow` comment or a script of `node_modules` whose
+/// Flow parse finds Flow (`swc::needs_flow_strip_on_web`), which React Compiler then skips (`Step::flow`), or else
+/// React Compiler (`step`, when the setting is on) with the `'worklet'` directives ([`compile_marked`]) and the
+/// class-field rule of Metro's Babel on a script of `node_modules` that is not app or package source (`is_source`;
+/// `swc::strip_untyped_fields`); then the worklets
+/// transform for the web (`swc::web_worklets`) when `worklets_version` is given and the gate takes the module
+/// (`swc::needs_worklets`, as in the native build). With `maps`, the join of the maps of the steps. The web build has
+/// no codegen; a module of app source with types and no `@flow` comment that the gate takes fails, as SWC cannot read
+/// it. Each error of an SWC step is a [`BuildError::WebTransform`].
 ///
 /// # Errors
 ///
-/// A [`BuildError::WebTransform`] of the directive step or of the worklets transform, a module of Reanimated or
-/// worklets in an app with no `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
+/// A [`BuildError::WebTransform`] of the Flow strip (also type arguments in a Flow file with no `@flow` comment), of
+/// the directive step or of the worklets transform, a module of Reanimated or worklets in an app with no
+/// `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
 pub(crate) fn web_transforms(
     app: &Path,
     step: Option<&Step>,
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
+    is_source: bool,
     maps: bool,
 ) -> Result<Option<Stepped>, BuildError> {
     let file = || display(app, Path::new(id));
     if worklets_version.is_none() && is_worklets_package_code(id) {
         return Err(on_web(worklets_missing(app, file())));
     }
-    let compiled = match step {
-        Some(step) => compile_marked(step, id, code, worklets_version, file).map_err(on_web)?,
-        None => None,
+    let script = ScriptText::new(code);
+    let flow = swc::needs_flow_strip_on_web(id, &script, file).map_err(on_web)?;
+    let first = if flow {
+        if let Some(step) = step {
+            step.flow(id);
+        }
+        Some(strip_flow_for_web(&file(), code, maps).map_err(on_web)?)
+    } else {
+        // React Compiler, then the field rule on its text, in the order of the native build.
+        let compiled = match step {
+            Some(step) => compile_marked(step, id, code, worklets_version, file)
+                .map_err(on_web)?
+                .map(|module| Stepped { code: module.code, map: module.map }),
+            None => None,
+        };
+        // The pre-check of the Flow decision serves the field rule too, unless React Compiler changed the text.
+        let fields = match &compiled {
+            _ if is_source => Ok(None),
+            Some(compiled) => swc::strip_untyped_fields(id, &file(), &ScriptText::new(&compiled.code), maps),
+            None => swc::strip_untyped_fields(id, &file(), &script, maps),
+        }
+        .map_err(on_web)?;
+        then(compiled, fields)
     };
-    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let code = first.as_ref().map_or(code, |stepped| stepped.code.as_str());
     let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
-        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+        return Ok(first);
     };
     let stepped = swc::web_worklets(&file(), code, version, maps).map_err(on_web)?;
-    let compiler_map = compiled.and_then(|module| module.map);
-    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+    let first_map = first.and_then(|first| first.map);
+    Ok(Some(Stepped { map: maps::join(first_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
+/// The Flow strip of the web build, with its map when `maps` is on.
+fn strip_flow_for_web(file: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    if maps { swc::strip_flow_mapped(file, code) } else { swc::strip_flow(file, code).map(|code| Stepped { code, map: None }) }
 }
 
 /// The `version` of the app's `react-native-worklets` for the web build: as [`worklets_version`], with the web
@@ -1610,15 +1648,33 @@ fn on_web(error: BuildError) -> BuildError {
     }
 }
 
-/// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not
-/// TypeScript (the codegen parses it as Flow, also with no `@flow` comment).
+/// Whether the native build reads the module `id` as Flow by its name or a comment: the Flow strip's test, or a spec
+/// that is not TypeScript (the codegen parses it as Flow, also with no `@flow` comment). [`reads_as_flow`] adds the
+/// Flow parse of a script of `node_modules`.
 fn is_flow_module(id: &str, code: &str) -> bool {
     swc::needs_flow_strip(id, code) || (swc::is_codegen_spec(id, code) && swc::is_flow_spec(id))
 }
 
+/// Whether the module `id` (`file` as the app shows it) is in the scope of the Oxc pre-check: a plain script of
+/// `node_modules` that [`is_flow_module`] does not take. For the corpus test.
+pub(crate) fn is_precheck_scope(id: &str, code: &str, file: &str) -> bool {
+    swc::is_node_modules_script(file) && !is_flow_module(id, code)
+}
+
+/// Whether the native build reads the module `id` as Flow: [`is_flow_module`], or a script of `node_modules` whose Flow
+/// parse finds Flow (`swc::needs_flow_strip_by_parse`). `file` names the module in an error.
+///
+/// # Errors
+///
+/// The error of `swc::needs_flow_strip_by_parse`.
+fn reads_as_flow(id: &str, script: &ScriptText<'_>, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    Ok(is_flow_module(id, script.code()) || swc::needs_flow_strip_by_parse(id, script, file)?)
+}
+
 /// The SWC transforms that the native build runs on the module `id` (after One's patches and React
-/// Compiler), or `None` when none applies: the view-config codegen of a spec, the Flow strip, the worklets
-/// transform when `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+/// Compiler), or `None` when none applies: the class-field rule of Metro's Babel on a script of `node_modules` that
+/// is not Flow ([`untyped_fields`]), the view-config codegen of a spec, the Flow strip, the worklets transform when
+/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
 ///
 /// # Errors
 ///
@@ -1627,17 +1683,60 @@ pub(crate) fn module_transforms(
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
+    is_source: bool,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
+    module_transforms_of(id, &ScriptText::new(code), worklets_version, is_source, file)
+}
+
+/// [`module_transforms`] on `script`, whose Oxc pre-check serves both the Flow decision and the class-field rule
+/// (`ScriptText::without_precheck` gives the SWC path alone, for the tests).
+///
+/// # Errors
+///
+/// As [`module_transforms`].
+pub(crate) fn module_transforms_of(
+    id: &str,
+    script: &ScriptText<'_>,
+    worklets_version: Option<&str>,
+    is_source: bool,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let code = script.code();
+    let file = std::cell::LazyCell::new(file);
     let is_spec = swc::is_codegen_spec(id, code);
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
-    let flow = is_flow_module(id, code);
+    let flow = reads_as_flow(id, script, || file.clone())?;
+    let fields = untyped_fields(id, &file, script, flow || is_source, false)?;
+    let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
-        return Ok(None);
+        return Ok(fields.map(|fields| fields.code));
     }
-    native_transforms(&file(), code, is_spec, flow, worklets).map(Some)
+    native_transforms(&file, code, is_spec, flow, worklets).map(Some)
+}
+
+/// The class-field rule of Metro's Babel on a script of `node_modules` that the Flow strip does not take and that is
+/// not app or package source (`swc::strip_untyped_fields`; a Flow file gets the rule in the strip, and package source
+/// installed in `node_modules`, a client package's companion, keeps its standard fields). The native build runs it
+/// after React Compiler and before its SWC steps; the web build also runs it after React Compiler. `None`: no field to
+/// remove, or `skip` (the module is Flow or source).
+///
+/// # Errors
+///
+/// The error of `swc::strip_untyped_fields`.
+fn untyped_fields(id: &str, file: &str, script: &ScriptText<'_>, skip: bool, maps: bool) -> Result<Option<Stepped>, BuildError> {
+    if skip { Ok(None) } else { swc::strip_untyped_fields(id, file, script, maps) }
+}
+
+/// `first`, then `second` on its text: the text of the last step that ran, with the join of the maps.
+fn then(first: Option<Stepped>, second: Option<Stepped>) -> Option<Stepped> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(Stepped { map: maps::join(first.map.as_ref(), second.map.as_ref()), code: second.code }),
+        (first, None) => first,
+        (None, second) => second,
+    }
 }
 
 /// Whether the module `id` gets the worklets pass (when the app has `react-native-worklets`): the gate
@@ -1650,7 +1749,8 @@ fn needs_worklets(id: &str, code: &str, is_spec: bool, flow: bool) -> bool {
 /// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip, then the
 /// worklets transform (with the plugin version). A Flow spec gets the codegen and the strip in one
 /// pass (`swc::codegen_and_strip_flow`) and no worklets transform. After the strip, the worklets step reads
-/// a `.js` Flow file as ES and JSX: no types are left. `file` is the module as the app shows it.
+/// a `.js` Flow file as ES and JSX: no types are left. `flow` is the decision of [`reads_as_flow`], which also takes a
+/// script of `node_modules` with no `@flow` comment whose Flow parse finds Flow. `file` is the module as the app shows it.
 pub(crate) fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
     match (is_spec, flow, worklets) {
         (true, true, _) => swc::codegen_and_strip_flow(file, code),
@@ -1701,20 +1801,23 @@ fn source_transforms_mapped(
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
+    is_source: bool,
     file: impl FnOnce() -> String,
 ) -> Result<Option<Stepped>, BuildError> {
     let file = std::cell::LazyCell::new(file);
-    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?.map(|module| Stepped { code: module.code, map: module.map });
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     let is_spec = swc::is_codegen_spec(id, code);
-    let flow = is_flow_module(id, code);
+    let script = ScriptText::new(code);
+    let flow = reads_as_flow(id, &script, || file.clone())?;
+    let fields = untyped_fields(id, &file, &script, flow || is_source, true)?;
+    let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
-        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+        return Ok(then(compiled, fields));
     }
     let stepped = native_transforms_mapped(&file, code, is_spec, flow, worklets)?;
-    let compiler_map = compiled.and_then(|module| module.map);
-    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+    Ok(then(then(compiled, fields), Some(stepped)))
 }
 
 /// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
@@ -2082,18 +2185,68 @@ mod tests {
         assert!(error.contains("ios") && error.contains("android"), "{error}");
     }
 
-    /// G41 scope: a plain `.js` file outside React Native with no `@flow` comment is not Flow, so a field with no value
-    /// stays (the class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field.
+    /// G41 scope: a plain `.js` file of the app with no `@flow` comment is not Flow, so a field with no value stays (the
+    /// class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field. (A plain
+    /// script of `node_modules` loses it too: `untyped_fields`.) The app file keeps its bytes also when the source test
+    /// does not take it (`is_source` false): the path scope of the rule leaves it out.
     #[test]
     fn a_field_with_no_value_stays_in_a_file_that_is_not_flow() {
         let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        let id = "/a/node_modules/other/x.js";
+        let id = "/a/app/x.js";
         let code = "class A { x }\nexport default A;\n";
-        let kept = module_transforms(id, code, None, || id.to_string()).unwrap().unwrap_or_else(|| code.to_string());
+        let file = || display(Path::new("/a"), Path::new(id));
+        assert_eq!(module_transforms(id, code, None, false, file).unwrap(), None);
+        let kept = module_transforms(id, code, None, true, file).unwrap().unwrap_or_else(|| code.to_string());
         assert!(compact(&kept).contains("classA{x"), "{kept}");
         let flow = format!("// @flow\n{code}");
-        let stripped = module_transforms(id, &flow, None, || id.to_string()).unwrap().unwrap_or(flow);
+        let stripped = module_transforms(id, &flow, None, true, file).unwrap().unwrap_or(flow);
         assert!(compact(&stripped).contains("classA{}"), "{stripped}");
+    }
+
+    /// A client package's companion under `node_modules` is source that React Compiler reads. A companion script with
+    /// Flow and no `@flow` comment is Flow to the build (the Flow parse), so the compiler does not read it (its parser
+    /// would refuse the types, a `react_compiler_failed` warning): the report counts a Flow file, and the strip runs.
+    #[test]
+    fn a_flow_companion_with_no_flow_comment_is_not_compiled() {
+        use crate::react_compiler::{Build, CompileWatch, Step};
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let companion = app.join("node_modules/@acme/notes-client");
+        std::fs::create_dir_all(companion.join("routes")).unwrap();
+        std::fs::write(app.join("package.json"), "{\"name\": \"t\"}").unwrap();
+        std::fs::write(companion.join("package.json"), "{\"name\": \"@acme/notes-client\"}").unwrap();
+        let package = crate::ClientPackage {
+            name: "notes".into(),
+            version: "1.0.0".into(),
+            dir: companion.clone(),
+            companion: Some("@acme/notes-client".into()),
+            companion_missing: None,
+            routes: Some("routes".into()),
+            public_routes: None,
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: std::collections::BTreeMap::new(),
+            slots: Vec::new(),
+            help_tokens: std::collections::BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let watch = CompileWatch::new().with_client_packages(vec![package]);
+        let step = Step::new(&app, false, Build::Native, None).unwrap().watched(&watch);
+        let id = companion.join("routes/index.js").display().to_string();
+        let code =
+            "export default function Index(props: { label: string }): string {\n  const text = props.label + ' x';\n  return text;\n}\n";
+        assert!(step.wants(&id, code), "the test needs a companion file that the compiler reads");
+        let out = source_transforms(Some(&step), &id, code, None, true, || display(&app, Path::new(&id))).unwrap();
+        let out = out.expect("the companion is stripped");
+        assert!(!out.contains(": string") && out.contains("function Index(props)"), "{out}");
+        let (report, _) = step.finish();
+        assert_eq!((report.flow_files, report.failed_files, report.compiled_files + report.unchanged_files), (1, 0, 0), "{report:?}");
     }
 
     #[test]

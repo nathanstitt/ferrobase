@@ -182,7 +182,7 @@ pub(crate) struct OneEntryPlugin {
     /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
-    /// picks the modules that get the dev footer.
+    /// picks the modules that get the dev footer and the modules that keep their class fields.
     sources: BTreeMap<PathBuf, String>,
     /// With Fast Refresh: the `runtime.js` of `react-refresh` (`preamble::refresh_runtime`), which the refresh script
     /// holds. `None`: no footer.
@@ -1231,6 +1231,7 @@ impl OneEntryPlugin {
             args.id,
             code,
             self.worklets_version.as_deref(),
+            is_source(&self.app, &self.sources, args.id),
             self.maps,
         );
         let output = match transformed {

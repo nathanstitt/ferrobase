@@ -159,6 +159,12 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("files.maxUploadMb", Ceiling::Fixed("100")),
     ("files.uploads", Ceiling::Fixed("64")),
     ("files.uploadsPerUser", Ceiling::Fixed("8")),
+    ("mail.maxAttachmentBytes", Ceiling::Fixed("10485760")),
+    ("mail.maxAttachments", Ceiling::Fixed("10")),
+    ("mail.maxMessageBytes", Ceiling::Fixed("20971520")),
+    ("mail.maxRecipients", Ceiling::Fixed("50")),
+    // The core derives it from `mail.sendsPerMinute` (half, at least 1); the router pins that key at 60, so 30.
+    ("mail.packageSendsPerMinute", Ceiling::Fixed("30")),
     ("mail.sendsPerMinute", Ceiling::Fixed("60")),
     ("mail.smtp.pool", Ceiling::Fixed("2")),
     ("push.sendsPerMinute", Ceiling::Fixed("600")),

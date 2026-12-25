@@ -1328,10 +1328,13 @@ impl Control for Running {
 }
 
 /// A mail as `/_test/mail` gives it: `{to, kind, subject, text, html, link, replyTo}` (`html`, `link` and `replyTo` are null
-/// when the mail has none). `kind` is the name of the kind of the capture file (`invite`, `email_change`, `app`, ...).
+/// when the mail has none). `kind` is the name of the kind of the capture file (`invite`, `email_change`, `app`, ...). A
+/// mail of server code also has the fields of its capture line that it has, in camelCase: `replyToName`, `fromName`,
+/// `recipients` (`{to, cc?, bcc?}` of `{address, name?}`; a bcc recipient is only here), `headers` and `attachments`
+/// (`{name, type, bytes, sha256}`, never the content).
 fn mail_json(mail: Mail) -> serde_json::Value {
     let kind = serde_json::to_value(mail.kind).unwrap_or(serde_json::Value::Null);
-    json!({
+    let mut value = json!({
         "to": mail.to,
         "kind": kind,
         "subject": mail.subject,
@@ -1339,7 +1342,20 @@ fn mail_json(mail: Mail) -> serde_json::Value {
         "html": mail.html,
         "link": mail.link,
         "replyTo": mail.reply_to,
-    })
+    });
+    let extra = [
+        ("replyToName", mail.reply_to_name.map(serde_json::Value::String)),
+        ("fromName", mail.from_name.map(serde_json::Value::String)),
+        ("recipients", mail.recipients.and_then(|recipients| serde_json::to_value(recipients).ok())),
+        ("headers", (!mail.headers.is_empty()).then(|| json!(mail.headers))),
+        ("attachments", (!mail.attachments.is_empty()).then(|| serde_json::to_value(mail.attachments).ok()).flatten()),
+    ];
+    for (key, field) in extra {
+        if let Some(field) = field {
+            value[key] = field;
+        }
+    }
+    value
 }
 
 /// The refusal of a route whose instance has closed (a reset or the stop runs).
