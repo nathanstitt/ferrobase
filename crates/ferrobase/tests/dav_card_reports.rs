@@ -601,13 +601,13 @@ fn a_card_that_the_read_hook_refuses_does_not_move_the_ctag() {
     assert_eq!(as_user_step(&client, &path, "the twin: an add of a card that the hook passes", true, passed), want);
 }
 
-/// P14 (Task 4b fix rounds 2 and 3, M2): one request checks at most 50 rows that the `read` hook refuses; a refused row
+/// P14 (Task 4b fix rounds 2 to 4, M2): one request checks at most 50 rows that the `read` hook refuses; a refused row
 /// is hidden, and a row past the bound is not checked and never counted. In a new book with a passed web card, the ctag
 /// stays that of the passed card over one commit of 10 refused cards. Over 120 refused cards in 12 commits, a sync from
 /// the token of the passed card ends in 3 requests with no 503: two cut pages (207 with the 507 of the request URI) at
 /// the last commit checked whole, then a whole answer. The `sync-token` property is then past the bound, and the whole
-/// token stays at the token of the request: it never goes back. No answer names a refused card. Then a commit of 51
-/// refused cards, which no request can check whole, gives a cut page before it, and then 503 with `Retry-After`.
+/// token gets past the last commit of the page. No answer names a refused card. Then a commit of 51 refused cards is
+/// the first commit of the next page: it is checked whole, and the answer is a whole 207.
 #[test]
 fn the_read_hook_refusals_are_bounded() {
     let dav = DavApp::start_edited(card_hook_refuses, &[]);
@@ -643,18 +643,62 @@ fn the_read_hook_refusals_are_bounded() {
     let first = step(&passed.1, true);
     let second = step(&first, true);
     assert_ne!(second, first, "the second request gets further");
-    // The whole answer: the property is past the bound (the book row), and the token never goes back below the request.
+    // The whole answer: the property is past the bound (the book row), and the token gets past each commit of the page.
     let third = step(&second, false);
     assert_eq!(values(&client, &path), empty, "the passed card is past the bound");
-    assert_eq!(third, second, "the token of the request");
+    assert_ne!(third, second, "the third request gets further");
     assert_eq!(step(&third, false), third, "the sync is done");
 
-    // A commit of 51 refused cards: the request after its token checks no commit whole.
+    // A commit of 51 refused cards: the first commit of a page is checked whole, past the bound.
     web_write(&dav, ann, refused(120, 171));
-    let fourth = step(&third, true);
-    let answer = report(&client, &path, Some(&fourth));
-    assert_eq!(answer.status, 503, "51 refusals in one commit: {}", shown(&answer));
+    let fourth = step(&third, false);
+    assert_ne!(fourth, third, "the request gets past the commit of 51 refused cards");
+    assert_eq!(step(&fourth, false), fourth, "the sync is done");
+}
+
+/// P15 (Task 4b fix round 4): with `maxTreeItems=60`, the first commit of a sync page is checked whole past the bound
+/// of the hook refusals only when it has at most 60 events. A commit of 60 refused cards gives a whole 207 with no
+/// member (the twin). Then a commit of 61 refused cards: a cut 207 past the commit of 60, and then 503 with
+/// `Retry-After`, which names no card.
+#[test]
+fn a_first_commit_above_max_tree_items_is_503() {
+    let dav = DavApp::start_edited(card_hook_refuses, &["pkg.dav.maxTreeItems=60"]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let new_book = test_id("p15-book");
+    let row = json!({ "id": new_book, "owner": ann, "name": "P15" });
+    web_write(&dav, ann, json!([{ "op": "insert", "collection": "contacts/books", "row": row }]));
+    let path = book(ann, &new_book);
+    let insert = |key: &str, name: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&new_book, key, name) });
+    web_write(&dav, ann, json!([insert("p15-passed", "Lunch")]));
+    let passed = values(&client, &path);
+    let refused = |from: usize, to: usize| Value::Array((from..to).map(|n| insert(&format!("p15-r{n}"), "Refused")).collect());
+
+    // Each 207: no member, and no refused card; `cut` is the 507 of the request URI.
+    let step = |token: &str, cut: bool| {
+        let answer = report(&client, &path, Some(token));
+        assert_eq!(answer.status, 207, "{}", shown(&answer));
+        let xml = answer.xml();
+        assert_eq!(xml.contains("HTTP/1.1 507 "), cut, "{}", shown(&answer));
+        assert!(!xml.contains("p15-r") && !xml.contains("Refused"), "{}", shown(&answer));
+        let members = responses_with_status(&answer);
+        assert!(members.keys().all(|href| *href == path), "{members:?}");
+        token_of(&xml)
+    };
+
+    web_write(&dav, ann, refused(0, 60));
+    let token = step(&passed.1, false);
+    assert_eq!(token, values(&client, &path).1, "the twin: a whole answer has the token of the property");
+
+    // The page from `token` holds the commit of 60 (checked whole) and the commit of 61: it is cut after the first. The
+    // page after it starts with the commit of 61, which is above `maxTreeItems`.
+    web_write(&dav, ann, refused(60, 121));
+    let cut = step(&token, true);
+    assert_ne!(cut, token, "the cut page gets past the commit of 60");
+    let answer = report(&client, &path, Some(&cut));
+    assert_eq!(answer.status, 503, "61 refused cards in one commit: {}", shown(&answer));
     assert_eq!(answer.header("Retry-After"), Some("30"), "{}", shown(&answer));
+    assert!(!answer.xml().contains("p15-r"), "{}", shown(&answer));
 }
 
 /// The hrefs of the responses of `answer` whose `address-data` is a 404 propstat (the short form of ruling T9c-A).

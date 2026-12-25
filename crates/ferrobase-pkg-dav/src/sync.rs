@@ -474,7 +474,8 @@ fn changes_after(
 /// # Errors
 /// The refusals of [`sync_collection`]; 500 for a fault of a hook call. Past the bound of the hook refusals
 /// (`crate::seen::HOOK_REFUSALS`) the page ends at the last commit that was checked whole, and a row that is not checked
-/// is never counted (Task 4b fix round 3); 503 `busy` with `Retry-After` when no commit was checked whole.
+/// is never counted (Task 4b fix round 3). The first commit of the page is checked whole past that bound, when it has at
+/// most `maxTreeItems` events (fix round 4); 503 `busy` with `Retry-After` when no commit was checked whole.
 async fn read_page(
     state: &DavState,
     user: &VerifiedUser,
@@ -491,6 +492,15 @@ async fn read_page(
     let mut checker = Checker::new(state, user, kind, scope);
     let mut seen: Vec<bool> = Vec::with_capacity(read.events.len());
     let mut bounded = false;
+    // The first commit of the page is checked whole, past the bound of the hook refusals, so that each page gets past
+    // at least one commit (Task 4b fix round 4). Its bound is `maxTreeItems`: a larger one is checked in the bound.
+    let first = first_commit(&read.events);
+    if first <= most {
+        for group in read.events[..first].to_vec().chunks(PAGE_ROWS) {
+            let flags = checker.whole_flags(group).await?;
+            seen.extend(flags.into_iter().map(|flag| flag == Flag::Seen));
+        }
+    }
     loop {
         while seen.len() < read.events.len() {
             let end = seen.len().saturating_add(PAGE_ROWS).min(read.events.len());
@@ -498,7 +508,8 @@ async fn read_page(
             let flags = checker.flags(&group, false).await?;
             // A row past the bound of the hook refusals (a work bound of one request) is not checked, and it is never
             // counted as seen or as hidden. The page ends at the last commit that was checked whole: a cut page, so the
-            // client asks again and gets further (Task 4b fix round 3). With no such commit, the sync fails closed.
+            // client asks again and gets further (Task 4b fix round 3). With no such commit (a first commit of more than
+            // `maxTreeItems` events), the sync fails closed.
             if let Some(offset) = flags.iter().position(|flag| *flag == Flag::Unchecked) {
                 let Some(keep) = bound_cut(&read.events, seen.len().saturating_add(offset), read.horizon) else {
                     tracing::warn!(event = "dav_sync_hook_bound", "a sync can check no commit in the bound of the read hook refusals");
@@ -529,6 +540,11 @@ async fn read_page(
     read.events.truncate(keep);
     read.more = more;
     Ok(read)
+}
+
+/// The number of the events of the first commit of `events` (0 with no event).
+fn first_commit(events: &[Event]) -> usize {
+    events.first().map_or(0, |first| events.iter().take_while(|event| event.1 == first.1).count())
 }
 
 /// The end of a page whose event `unchecked` was not checked (the bound of the hook refusals; Task 4b fix round 3): the
@@ -576,10 +592,13 @@ fn seen_cut(events: &[Event], seen: &[bool], cap: usize, floor: Option<u64>, mor
 
 /// The number of the token of a whole sync answer (spec 17.2, 17.3): the number of the `sync-token` property (`user`), at
 /// most the newest number that the change read began at (`newest`), so that a commit during the read comes again at the
-/// next sync. It is never below the number of the token of the request (`from`): past the bound of the hook refusals
-/// the property can be lower (Task 4b fix round 3), and a token that goes back would read the same pages again.
-fn whole_seq(user: u64, newest: u64, from: u64) -> u64 {
-    user.min(newest).max(from)
+/// next sync. Past the bound of the hook refusals the property can be below the number of the token of the request
+/// (`from`; Task 4b fix rounds 3 and 4). Then the token is the number of the last event of the page (`last`; each event
+/// of a whole page was checked, as for the token of a cut page), at least `from` and at most `newest`: a token that goes
+/// back, or that stays at `from`, would read the same commits again.
+fn whole_seq(user: u64, newest: u64, from: u64, last: u64) -> u64 {
+    let user = user.min(newest);
+    if user >= from { user } else { last.max(from).min(newest) }
 }
 
 /// Spec 17.2: the members since `token` (or all, with no token), the new token, and `truncated` when a limit cut it.
@@ -666,7 +685,8 @@ async fn answer_seq(
         return Ok(read.page_seq());
     }
     let (_, seq) = user_seq(state, user, kind, scope, parents).await?;
-    Ok(whole_seq(seq, read.newest, read.from))
+    let last = read.events.last().map_or(read.from, |event| event.1);
+    Ok(whole_seq(seq, read.newest, read.from, last))
 }
 
 /// The `getctag` and the `sync-token` property of the folder `folder` of `entry` for the user of `target` (spec 17.3;
@@ -1121,9 +1141,19 @@ mod tests {
 
     #[test]
     fn a_whole_answer_has_at_most_the_newest_number() {
-        assert_eq!(whole_seq(7, 9, 0), 7);
-        assert_eq!(whole_seq(9, 7, 0), 7);
-        assert_eq!(whole_seq(3, 9, 5), 5, "never below the token of the request");
+        assert_eq!(whole_seq(7, 9, 0, 8), 7, "the property, not the last event");
+        assert_eq!(whole_seq(9, 7, 0, 7), 7);
+        assert_eq!(whole_seq(3, 9, 5, 5), 5, "never below the token of the request");
+        assert_eq!(whole_seq(3, 9, 5, 8), 8, "past the bound: the last event, so the next sync gets further");
+        assert_eq!(whole_seq(3, 7, 5, 8), 7, "at most the newest number");
+    }
+
+    /// The first commit of a page is its events up to the first event of another commit (Task 4b fix round 4).
+    #[test]
+    fn the_first_commit_of_a_page() {
+        assert_eq!(first_commit(&events(&[("a", 4), ("b", 4), ("c", 5)])), 2);
+        assert_eq!(first_commit(&events(&[("a", 4)])), 1);
+        assert_eq!(first_commit(&[]), 0);
     }
 
     /// A listing writes only the names that the table does not keep (Task 4b fix round 1, I3).

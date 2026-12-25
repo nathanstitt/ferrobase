@@ -300,6 +300,20 @@ impl<'a> Checker<'a> {
         Ok(flags)
     }
 
+    /// As [`Checker::flags`] with no bound of the hook refusals: each event of `group` is checked (Task 4b fix round 4,
+    /// for the first commit of a sync page, at most `maxTreeItems` events). Its refusals are taken from those left.
+    ///
+    /// # Errors
+    /// As [`Checker::flags`].
+    pub(crate) async fn whole_flags(&mut self, group: &[Event]) -> Result<Vec<Flag>, DavError> {
+        let left = self.refusals;
+        self.refusals = usize::MAX;
+        let flags = self.flags(group, false).await;
+        let used = usize::MAX - self.refusals;
+        self.refusals = left.saturating_sub(used);
+        flags
+    }
+
     /// The flag of the readable object row `row`: the `read` hook decides (S33), while refusals are left.
     async fn hook_flag(&mut self, row: &Row) -> Result<Flag, DavError> {
         let ScopeKind::Objects(entry, mapping) = self.kind else { return Ok(Flag::Seen) };
