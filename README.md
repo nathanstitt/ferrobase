@@ -2058,7 +2058,7 @@ export default defineSeed(async (ctx) => {
 })
 ```
 
-`defineSeed` returns its argument and gives the types. The default export must be a function. `seed.ts` does no work at its top level. A value that a module reads at its top level (`Date`, `Math.random`) is not from the seed source, so it is not the same at each run. The seed module, and each module that only it imports, loads only in the runtimes of a seed run (`ferrobase seed`, and the seed of `dev` and `test-server`). The other runtimes of the server do not load it, so its size is not in their memory. A hook, a job or another registration in a module that only the seed imports exists only in the runtimes of a seed run. An error from the load of the seed shows at a seed run, not at `build` or `serve`.
+`defineSeed` returns its argument and gives the types. The default export must be a function. `seed.ts` does no work at its top level. A value that a module reads at its top level (`Date`, `Math.random`) is not from the seed source, so it is not the same at each run. The seed module, and each module that only it imports, loads only in the runtimes of a seed run (`ferrobase seed`, and the seed of `dev` and `test-server`). The other runtimes of the server do not load it, so its size is not in their JS memory. A hook, a job or another registration in a module that only the seed imports exists only in the runtimes of a seed run. An error from the load of the seed shows at a seed run, not at `build` or `serve`.
 
 ### The context
 
