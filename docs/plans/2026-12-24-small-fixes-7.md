@@ -821,6 +821,12 @@ Rule (owner): a `db.transaction` in a job run is keyed by its place (fixed hash)
 
 - [ ] Red tests: `a_job_loop_cut_at_its_limit_and_run_again_deletes_every_row` (20,000 rows; the loop "read what remains, delete it in a transaction" is cut at its time limit by a test seam, not a sleep; after the run again, 0 rows remain), `a_rerun_that_writes_the_same_ops_does_not_write_twice` (the stored answer comes back; one commit), `a_rerun_with_some_same_and_some_new_transactions` (same ones replay, the first new one diverges, `job_replay_diverged` logged once, all new work committed). Implement; green; README rule; commit.
 
+### Task 36: G131 (security, low) a refresh that returns another user is never used (owner add)
+
+**Files:** `client/src/auth/index.ts` (~630 `bearerForSignOut`, and the refresh path it and every request use), client tests beside the existing auth tests (grep `bearerForSignOut`, `refresh` in client/tests), README (the web auth / sign-out part) and client/README.md if it lists auth errors.
+
+Rule (owner): fix it in the refresh path, not per call. Each refresh knows the user it was started for. If the new token's user is not that user, the client uses the token for no pending request (sign-out, any write, any read); each pending request fails with the named error `user_changed`; the client then acts as signed out for that user (the existing sign-out event). For `signOut`/`signOutAll` the result says that the user's sessions on this browser are already gone and nothing was sent. Red tests: `a_sign_out_after_a_refresh_that_returns_another_user_sends_no_sign_out` (no /sign-out or /sign-out-all request), `a_pending_write_after_a_refresh_to_another_user_fails_with_user_changed` (not sent). README line. Name `user_changed` is the owner's.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
