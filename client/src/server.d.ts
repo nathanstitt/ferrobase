@@ -1607,6 +1607,14 @@ declare module 'ferrobase:server' {
     export function newId(): string
 
     /**
+     * The size in bytes (UTF-8) of the JSON of `record[field]`, for a row that a hook got or any other object. A `json`
+     * field of a hook row that no code read or set is measured by its stored text, with no parse; each other value by
+     * `JSON.stringify`. A field that the record does not have is 0. Throws a `TypeError` for a `record` that is not an
+     * object or a `field` that is not a string.
+     */
+    export function jsonBytes(record: object, field: string): number
+
+    /**
      * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What
      * build.json holds"). Frozen; it works at load too.
      */

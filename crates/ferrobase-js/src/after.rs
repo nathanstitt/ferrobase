@@ -19,10 +19,11 @@ use std::time::Duration;
 use ferrobase_data::{
     CollectionName, Commit, HookAuthority, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue, WriteSource,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use tracing::Instrument;
 
+use crate::hook_input::{Part, context_text};
 use crate::pool::{Generation, Shared};
 use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end};
@@ -555,15 +556,14 @@ pub(crate) fn stack_of(error: &CallError) -> &str {
 /// The context of the run as JSON text: `record`, `old` (for an update), `user`, `authority`, `origin` and `seq` (spec
 /// 9.4); the engine adds `db`.
 fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
-    let mut context = Map::new();
-    context.insert("record".to_string(), serde_json::to_value(&run.record)?);
+    let mut context = vec![("record", Part::Row(Some(&run.record)))];
     if run.operation == Operation::Update {
-        context.insert("old".to_string(), run.old.as_ref().map_or(Ok(Value::Null), serde_json::to_value)?);
+        context.push(("old", Part::Row(run.old.as_ref())));
     }
     let user = run.user.as_ref().map_or(Value::Null, crate::lease::user_value);
-    context.insert("user".to_string(), user);
-    context.insert("authority".to_string(), Value::String(crate::lease::authority_text(run.authority)?.to_string()));
-    context.insert("origin".to_string(), Value::String(crate::lease::source_text(run.source)?.to_string()));
-    context.insert("seq".to_string(), json!(run.seq));
-    serde_json::to_string(&Value::Object(context))
+    context.push(("user", Part::Value(user)));
+    context.push(("authority", Part::Value(Value::String(crate::lease::authority_text(run.authority)?.to_string()))));
+    context.push(("origin", Part::Value(Value::String(crate::lease::source_text(run.source)?.to_string()))));
+    context.push(("seq", Part::Value(json!(run.seq))));
+    context_text(&context)
 }

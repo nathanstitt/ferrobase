@@ -29,6 +29,7 @@ use ferrobase_data::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::hook_input::{Part, context_text};
 use crate::pool::{Generation, Shared};
 #[cfg(not(feature = "test-support"))]
 use crate::primitives::error_text;
@@ -628,10 +629,6 @@ pub(crate) fn user_value(user: &User) -> Value {
     })
 }
 
-fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
-    row.map_or(Ok(Value::Null), serde_json::to_value)
-}
-
 /// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
 /// in the runtime. `user` is the caller of the write (null only for a write that no user caused), `authority` says
 /// how the write ran, and `origin` where it came from (the source of the origin of the call).
@@ -639,46 +636,36 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
     if let HookInput::Seat(input) = &call.input {
         return seat_text(input);
     }
-    let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
-    let mut context = Map::new();
-    context.insert("authority".to_string(), Value::String(authority_text(call.authority)?.to_string()));
-    context.insert("origin".to_string(), Value::String(source_text(call.origin.source)?.to_string()));
+    let caller = || call.origin.caller.as_ref().map_or(Value::Null, user_value);
+    let mut context = vec![
+        ("authority", Part::Value(Value::String(authority_text(call.authority)?.to_string()))),
+        ("origin", Part::Value(Value::String(source_text(call.origin.source)?.to_string()))),
+    ];
     match &call.input {
         HookInput::Guard { user, values, old } => {
-            context.insert("user".to_string(), user_value(user));
+            context.push(("user", Part::Value(user_value(user))));
             if let Some(values) = values {
-                context.insert("values".to_string(), serde_json::to_value(values)?);
+                context.push(("values", Part::Row(Some(values))));
             }
             if call.operation != Some(Operation::Create) {
-                context.insert("old".to_string(), row_value(old.as_ref())?);
+                context.push(("old", Part::Row(old.as_ref())));
             }
         }
         HookInput::Before { record, old } => {
-            context.insert("record".to_string(), serde_json::to_value(record)?);
+            context.push(("record", Part::Row(Some(record))));
             if call.operation == Some(Operation::Update) {
-                context.insert("old".to_string(), row_value(old.as_ref())?);
+                context.push(("old", Part::Row(old.as_ref())));
             }
-            context.insert("user".to_string(), caller);
+            context.push(("user", Part::Value(caller())));
         }
         HookInput::BeforeCommit { changes } => {
-            let changes = changes
-                .iter()
-                .map(|change| -> Result<Value, serde_json::Error> {
-                    Ok(json!({
-                        "operation": change.operation.as_str(),
-                        "id": change.id.as_str(),
-                        "record": row_value(change.record.as_ref())?,
-                        "old": row_value(change.old.as_ref())?,
-                    }))
-                })
-                .collect::<Result<Vec<Value>, serde_json::Error>>()?;
-            context.insert("changes".to_string(), Value::Array(changes));
-            context.insert("user".to_string(), caller);
+            context.push(("changes", Part::Changes(changes)));
+            context.push(("user", Part::Value(caller())));
         }
         HookInput::Offboard { input, .. } => return offboard_text(input),
         HookInput::Seat(_) => {}
     }
-    serde_json::to_string(&Value::Object(context))
+    context_text(&context)
 }
 
 /// The context of an offboard hook as JSON text (`client/src/server.d.ts`, `OffboardContext`): the leaver as the row was

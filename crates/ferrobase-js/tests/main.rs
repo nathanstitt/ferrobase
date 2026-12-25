@@ -18,6 +18,7 @@ mod facts_3b;
 mod fetch;
 mod files;
 mod hook_cpu;
+mod hook_json_text;
 mod job_keys;
 mod jobs;
 mod js_bytes;

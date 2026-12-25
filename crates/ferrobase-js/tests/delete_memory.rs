@@ -312,19 +312,16 @@ fn an_rpc_batch_delete_of_large_json_rows_adds_little_heap() {
 }
 
 #[test]
-#[ignore = "Task 7 (G120): the input of the after hook is parsed json, so each run is out_of_memory; Task 7 removes this"]
 fn a_job_batch_delete_with_an_after_hook_adds_little_heap() {
     job_batch(true);
 }
 
 #[test]
-#[ignore = "Task 7 (G120): the input of the after hook is parsed json, so each run is out_of_memory; Task 7 removes this"]
 fn a_job_cascade_delete_with_an_after_hook_adds_little_heap() {
     job_cascade(true);
 }
 
 #[test]
-#[ignore = "Task 7 (G120): the input of the after hook is parsed json, so each run is out_of_memory; Task 7 removes this"]
 fn an_rpc_batch_delete_with_an_after_hook_adds_little_heap() {
     rpc_batch(true);
 }

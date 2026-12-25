@@ -1,0 +1,236 @@
+//! G120: a `json` field comes to server hooks as its text and is parsed at its first read.
+//!
+//! Test rules: no sleep, no poll, no random input. A test with a 20 ms hook limit reads no json value in its hook, so
+//! the margin is large; a case that reads is tested by what it stores (ruling R38). The limits count CPU time, so the
+//! pool and the database get `SystemTimer`.
+use crate::data_support;
+use crate::support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookLimits, HookTimer, Op, Options, Origin, PackageName, Row, RowId, Schema,
+    ServerCode, SystemTimer, User, Value, WriteError, Written, test_id,
+};
+use ferrobase_js::{Pool, PoolSettings};
+use support::{CALL_MEMORY, HANG_GUARD, alice, bundle};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "data": { "type": "json", "required": false },
+                "actions": { "type": "json", "required": false },
+                "count": { "type": "int", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "marks": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const LIMIT: Duration = Duration::from_millis(20);
+const HALF_MIB: usize = 512 * 1024;
+const MIB: usize = 1024 * 1024;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+fn marks() -> CollectionName {
+    CollectionName::parse("notes/marks").unwrap()
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+/// `[{},{},...]` of at least `bytes` bytes.
+fn objects(bytes: usize) -> String {
+    let mut json = String::from("[{}");
+    while json.len() < bytes {
+        json.push_str(",{}");
+    }
+    json.push(']');
+    json
+}
+
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+}
+
+/// A server of `code` with the hook limits `limits` for the pool and the database.
+fn server(code: &str, limits: HookLimits) -> Server {
+    let settings = PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        after_calls: 8,
+        guard_limits: limits,
+        ..PoolSettings::default()
+    };
+    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
+    let code = format!("import {{ hooks, db }} from 'ferrobase:server'\n{code}");
+    let pool = Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings, timer.clone())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    let dir = ferrobase_testlog::private_tempdir();
+    let options = Options {
+        durability: Durability::Off,
+        hook_limits: limits,
+        hook_timer: timer,
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    Server { _dir: dir, db, pool }
+}
+
+impl Server {
+    /// A client write, as the sync server makes it: the session, the `old` rows, the guards, then the write.
+    fn write(&self, user: &User, op: Op) -> Result<Written, WriteError> {
+        let ops = vec![op];
+        let mut session = self.pool.session(&ops).map_err(|_| WriteError::Busy)?;
+        let origin = Origin::client("hook-json-text-test".to_string(), user.clone());
+        if let Some(session) = session.as_mut() {
+            let ids: Vec<(CollectionName, RowId)> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Update { collection, id, .. } | Op::Delete { collection, id } => Some((collection.clone(), id.clone())),
+                    Op::Insert { .. } => None,
+                })
+                .collect();
+            let old = if ids.is_empty() { vec![None] } else { self.db.stored_rows(user, &ids).unwrap() };
+            self.pool.guard(session.as_mut(), user, &origin, &ops, &old)?;
+        }
+        self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
+    }
+
+    fn rename(&self, id: &str, title: &str) -> Result<Written, WriteError> {
+        let set: Row = [("title".to_string(), text(title))].into();
+        self.write(&alice(), Op::Update { collection: notes(), id: RowId::from(test_id(id)), set })
+    }
+
+    /// The row `id` with no hook (a system write), and the text of its `data` column written by raw SQL.
+    fn seed(&self, id: &str, data: &str) {
+        let row: Row = [("id".to_string(), text(&test_id(id)))].into();
+        self.db.system_write(vec![Op::Insert { collection: notes(), row }], |_| Ok(())).unwrap();
+        let (id, data) = (test_id(id), data.to_string());
+        self.db.with_writer(move |conn| conn.execute("UPDATE notes_notes SET data = ?1 WHERE id = ?2", [data, id])).unwrap().unwrap();
+    }
+
+    fn row(&self, id: &str) -> Row {
+        self.db.get_record(&Authority::Full, &notes(), &RowId::from(test_id(id))).unwrap().expect("the row")
+    }
+
+    fn title(&self, id: &str) -> Value {
+        self.row(id)["title"].clone()
+    }
+}
+
+#[test]
+fn a_before_commit_hook_passes_a_rename_beside_512_kb_of_objects_at_20_ms() {
+    let server = server("hooks.beforeCommit('notes/notes', () => {})\n", HookLimits { commit: LIMIT, ..HookLimits::default() });
+    server.seed("n1", &objects(HALF_MIB));
+    server.rename("n1", "renamed").unwrap();
+    assert_eq!(server.title("n1"), text("renamed"));
+}
+
+#[test]
+fn a_guard_passes_an_update_beside_1_mib_of_objects_at_20_ms() {
+    let server = server("hooks.guard('notes/notes', 'update', () => {})\n", HookLimits { guard: LIMIT, ..HookLimits::default() });
+    server.seed("n1", &objects(MIB));
+    server.rename("n1", "renamed").unwrap();
+    assert_eq!(server.title("n1"), text("renamed"));
+}
+
+#[test]
+fn a_json_field_is_parsed_once_and_old_is_its_own_copy() {
+    let server = server(
+        "hooks.before('notes/notes', 'update', ({ record, old }) => {
+    record.title = String(record.data === record.data) + ':' + String(record.data !== old.data)
+})
+",
+        HookLimits::default(),
+    );
+    server.seed("n1", r#"{"a":[1]}"#);
+    server.rename("n1", "renamed").unwrap();
+    assert_eq!(server.title("n1"), text("true:true"));
+}
+
+#[test]
+fn json_bytes_gives_the_size_with_no_read() {
+    let server = server(
+        "import { jsonBytes } from 'ferrobase:server'
+hooks.before('notes/notes', 'update', ({ record, old }) => {
+    if (record.title === 'read') record.count = jsonBytes(record, 'data')
+    if (record.title === 'set') {
+        record.data = { b: 2 }
+        record.count = jsonBytes(record, 'data')
+        record.title = jsonBytes(old, 'data') + ':' + jsonBytes({ x: [1] }, 'x')
+    }
+})
+",
+        HookLimits::default(),
+    );
+    // Raw SQL keeps the spaces, which `JSON.stringify` of the value would not have.
+    let stored = r#"{ "a" : "é" }"#;
+    server.seed("n1", stored);
+    server.rename("n1", "read").unwrap();
+    assert_eq!(server.row("n1")["count"], Value::Int(i64::try_from(stored.len()).unwrap()));
+    server.seed("n2", stored);
+    server.rename("n2", "set").unwrap();
+    assert_eq!(server.row("n2")["count"], Value::Int(7));
+    assert_eq!(server.title("n2"), text(&format!("{}:3", stored.len())));
+}
+
+#[test]
+fn json_bytes_checks_its_arguments() {
+    let server = server(
+        "import { jsonBytes } from 'ferrobase:server'
+const thrown =(run) => { try { run(); return 'none' } catch (error) { return error.constructor.name } }
+hooks.before('notes/notes', 'update', ({ record }) => {
+    record.title = [thrown(() => jsonBytes(null, 'data')), thrown(() => jsonBytes(record, 1)), jsonBytes(record, 'missing')].join(':')
+})
+",
+        HookLimits::default(),
+    );
+    server.seed("n1", "[]");
+    server.rename("n1", "renamed").unwrap();
+    assert_eq!(server.title("n1"), text("TypeError:TypeError:0"));
+}
+
+#[tokio::test]
+async fn an_after_hook_of_a_row_with_512_kb_of_objects_runs() {
+    let server = server(
+        "hooks.after('notes/notes', 'update', async ({ record }) => {
+    await db.create('notes/marks', { title: record.title })
+})
+",
+        HookLimits::default(),
+    );
+    server.seed("n1", &objects(HALF_MIB));
+    server.rename("n1", "renamed").unwrap();
+    tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+    let marks = server.db.find_records(&Authority::Full, &marks(), None, &[], None).unwrap();
+    assert_eq!(marks.len(), 1);
+}

@@ -27,6 +27,7 @@
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
 // - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
 // - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - utf8Length(text): the bytes of the UTF-8 of `text`, with no copy in JS (`jsonBytes` and the size checks).
 // - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
@@ -1812,6 +1813,73 @@ function writeValue(name, record) {
     return out
 }
 
+// The state of each `json` field of a hook row, by its getter, so that `jsonBytes` can take the size of a field that no
+// code read.
+const lazyFields = new WeakMap()
+const LazyFieldGet = uncurry(WeakMap.prototype.get)
+const LazyFieldSet = uncurry(WeakMap.prototype.set)
+
+/** The `json` field `key` of a hook row as an accessor: `text` is parsed at the first read, and each read gives one value. */
+function lazyField(record, key, text) {
+    const field = { __proto__: null, text, read: false, value: undefined }
+    const get = () => {
+        if (!field.read) {
+            field.value = JSONParse(field.text)
+            field.read = true
+        }
+        return field.value
+    }
+    // As a write of a data property: a frozen record refuses it, and an object that inherits the record gets its own.
+    function set(value) {
+        if (this !== record) return defineValue(this, key, value)
+        if (ObjectIsFrozen(record)) throw new TypeErrorConstructor(`'${key}' is read-only`)
+        field.value = value
+        field.read = true
+    }
+    LazyFieldSet(lazyFields, get, field)
+    ReflectDefineProperty(record, key, { __proto__: null, get, set, enumerable: true, configurable: true })
+}
+
+/** A row of a hook input: each `{ t: i }` (no other value of a row is an object) is the field of the text `texts[i]`. */
+function hookRecord(wire, texts) {
+    if (!isPlainObject(wire)) return
+    const keys = ObjectKeys(wire)
+    for (let i = 0; i < keys.length; i++) {
+        const value = wire[keys[i]]
+        if (value !== null && typeof value === 'object') lazyField(wire, keys[i], texts[value.t])
+    }
+}
+
+/** The rows of the context of a `guard`, `before`, `beforeCommit` or `after` call (`hook_input.rs`). */
+function hookRows(context) {
+    const texts = context.texts
+    if (texts === undefined) return
+    ReflectDeleteProperty(context, 'texts')
+    hookRecord(context.record, texts)
+    hookRecord(context.old, texts)
+    hookRecord(context.values, texts)
+    const changes = context.changes
+    if (!ArrayIsArray(changes)) return
+    for (let i = 0; i < changes.length; i++) {
+        hookRecord(changes[i].record, texts)
+        hookRecord(changes[i].old, texts)
+    }
+}
+
+/**
+ * The UTF-8 bytes of the JSON of `record[field]`: of a `json` field of a hook row that no code read or set, those of its
+ * text, with no parse; of each other value, those of `JSON.stringify`. A field that the record does not have is 0.
+ */
+function jsonBytes(record, field) {
+    if (record === null || typeof record !== 'object') throw typeError('jsonBytes', 'the record must be an object')
+    if (typeof field !== 'string') throw typeError('jsonBytes', 'the field must be a string')
+    const property = ReflectGetOwnPropertyDescriptor(record, field)
+    if (property === undefined) return 0
+    const lazy = property.get === undefined ? undefined : LazyFieldGet(lazyFields, property.get)
+    const text = lazy !== undefined && !lazy.read ? lazy.text : JSONStringify(record[field])
+    return text === undefined ? 0 : native.utf8Length(text)
+}
+
 function collectionArg(name, collection) {
     if (typeof collection !== 'string') throw typeError(name, 'the collection must be a string')
     return collection
@@ -2862,6 +2930,7 @@ async function runCall(kind, index, input) {
     const context = JSONParse(input)
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
+    if (kind === 'guard' || kind === 'before' || kind === 'beforeCommit' || kind === 'after') hookRows(context)
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
@@ -3013,6 +3082,7 @@ export function bind() {
         auth: authApiOf(P),
         reject,
         newId,
+        jsonBytes,
         log: logOf(P),
         build: buildIdentity,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),

@@ -40,6 +40,7 @@ mod engine;
 mod error;
 mod fetch;
 mod files;
+mod hook_input;
 mod jobs;
 mod lease;
 pub mod listener_call;
