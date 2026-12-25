@@ -935,6 +935,12 @@ async fn the_chain_passes_the_packages_module() {
     for mode in WITH_DEV {
         let fixture = app(mode);
         let root = &fixture.root;
+        // The native fixture's app/packages.tsx also imports ferrobase:packages. Its chain is as short as the chain of
+        // app/index.tsx, so the build order would choose the route of the chain.
+        let other_importer = root.join("app/packages.tsx");
+        if other_importer.exists() {
+            std::fs::remove_file(other_importer).unwrap();
+        }
         write(
             root,
             "app/index.tsx",
