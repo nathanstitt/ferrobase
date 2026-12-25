@@ -776,4 +776,27 @@ Code reading on this branch (to be confirmed by the test):
 - [ ] **Step 2:** If a test is red on this branch, find each copy of the old rows held as a parsed value and fix it at the source. A copy in hook rows belongs to Task 7: then Task 9 says so, and Task 7 turns the test green in its own run.
 - [ ] **Step 3:** Run the new tests, `reassign_memory`, fmt and workspace clippy. Commit.
 
-Task 3 adds a README section "What bounds the memory of one write": request size, batch op count, cascade size and capture bytes, with the facts above. A cascade bound is an open item for the coordinator (proposal P1 in the ledger); no fix without a ruling.
+Task 3 adds a README section "What bounds the memory of one write": request size, batch op count, cascade size and capture bytes, with the facts above, and the cap of Task 10.
+
+### Task 10: a cap on the change bytes of one transaction, `writes.maxChangeBytes` (P1, accepted by the coordinator 2026-12-24)
+
+Approved names: config key `writes.maxChangeBytes`, default 256 MiB (268435456), and the error code `write_too_large`, with the count and the cap in its detail. No `writes.*` setting exists yet: ruling R45 makes `writes` a new key family, with the CLI flag `--writes-max-change-bytes` and the env name in the pattern of the other settings (`server_code_settings.rs`, `config_command.rs`), shown by `config` like `routes.bodyLimitMb`.
+
+Behavior:
+- The capture counts the stored bytes of the old and new values of each change it records (text and blob lengths, 8 for a number, 0 for null), for the whole transaction, raw SQL and foreign-key actions included.
+- Over the cap, the writer stops after that statement and rolls the whole transaction back. The preupdate hook cannot fail a statement, so it sets a mark that the writer reads after each statement (and before the commit).
+- A client write gets the error answer: HTTP 413 with code `write_too_large`, and the sync error code `write_too_large`. The client does not retry it (check `client/src` retry lists).
+- Server JS gets a catchable `FerrobaseError` with code `write_too_large` and the count and cap in its detail. A job fails with that code unless its code catches it.
+- A start-time check refuses a value under 1 MiB (1048576), with an error that names the key and the minimum.
+
+- [ ] **Step 1: Write the tests (red first),** each with a test cap set small (for example 2 MiB) through the test settings:
+  - a cascade delete whose children are over the cap: rolled back (parent and children still there), `write_too_large` with count and cap;
+  - a server-JS batch over the cap: caught in JS, the code and the detail checked, nothing stored; and a job that does not catch it fails with that code;
+  - a raw SQL delete over the cap: rolled back, `write_too_large`;
+  - a client write over the cap: HTTP 413 and the sync error code; the client does not retry (a client test in `client/src` if the retry rule is there);
+  - one write just under the cap: it commits;
+  - start: a value under 1 MiB is refused; 1 MiB is accepted; `config` shows the key and the default.
+- [ ] **Step 2:** Build it. No new process-wide state: the cap is part of the database options, the count is per transaction.
+- [ ] **Step 3:** Run the new tests, `reassign_memory`, `delete_memory`, fmt and workspace clippy. Commit.
+
+Task 3: the README states the cap, its default, its minimum, what it counts, the error on each surface, and that it bounds a cascade.
