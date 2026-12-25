@@ -3,7 +3,7 @@
 
   assert-log.py wait <file> <after line> <regex> <pid> [<stop regex>] [--guard=<seconds>]
       Waits until a line after line number <after line> (counted from 1) of a file that a process <pid> writes
-      matches <regex>, and prints its line number (exit 0). The wait is on events (kqueue: the file grows, the
+      matches <regex>, and prints its line number (exit 0). The wait is on events (lib/watch.py: the file grows, the
       process ends); exit 1 when the process ends first, exit 2 when a line matches the stop regex first, exit 5
       ("log file missing" on stderr) when the file cannot be opened. With no
       guard there is no time limit. --guard is a hang guard for a wait on a reader that can lose a line (the live
@@ -49,9 +49,13 @@ Checks:
 import json
 import os
 import re
-import select
 import sys
 import time
+
+# `python3 -I` has no script directory in sys.path. No bytecode file in the source tree.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import watch  # noqa: E402
 
 TAG = re.compile(r'(\[fixture[a-z-]*\] |Q6 )')
 
@@ -83,17 +87,14 @@ def wait_for(path, pids, test, guard=None):
         fd = os.open(path, os.O_RDONLY)
     except OSError as error:
         raise NoFile(error.strerror) from error
-    queue = select.kqueue()
+    events = None
     try:
-        queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                                     select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
+        events = watch.Watch()
+        events.file(fd)
         ended = None
         deadline = None if guard is None else time.monotonic() + guard
         for pid in pids:
-            try:
-                queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                             select.KQ_NOTE_EXIT)], 0)
-            except ProcessLookupError:
+            if not events.process(pid):
                 ended = pid
         while True:
             result = test(read_lines(path))
@@ -103,20 +104,20 @@ def wait_for(path, pids, test, guard=None):
                 return None, ended
             # Blocks until the file grows or a process ends; with a guard, at most until the guard's end.
             if guard is None:
-                events = queue.control(None, 4)
+                ends = events.wait()
             else:
                 left = deadline - time.monotonic()
-                events = queue.control(None, 4, left) if left > 0 else []
-                if not events:
+                ends = events.wait(left) if left > 0 else None
+                if ends is None:
                     if test(read_lines(path)) is None:
                         raise HangGuard()
                     continue
-            for event in events:
-                if event.filter == select.KQ_FILTER_PROC:
-                    ended = event.ident
+            for pid in ends:
+                ended = pid
     finally:
         os.close(fd)
-        queue.close()
+        if events:
+            events.close()
 
 
 # The exit of `wait` when a line matches the stop pattern before a line matches the pattern.

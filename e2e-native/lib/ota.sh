@@ -507,33 +507,63 @@ except urllib.error.HTTPError as error:
     error.read()' "$url" > /dev/null 2>&1 || true
 }
 
+# ota_hang_wait <wait log> <regex>: waits for a line of <regex> from the launched app; a failed check names why none
+# came.
+ota_hang_wait() {
+    local status=0
+    # The app's process ends with no such line (a crash of H), or a fatal line comes: the wait ends on that line.
+    log_wait_line "$1" "$2" "FATAL|$(app_ended_pattern)" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        1) record FAIL "$STEP: the reader of the device log ended before the line [fixture] hang" ;;
+        2) record FAIL "$STEP: the line [fixture] hang did not come: the app's process ended first: $(tail -1 "$1.wait-err")" ;;
+        4) record FAIL "$STEP: the line [fixture] hang did not come, and no end of the app's process either: $(tail -1 "$1.wait-err")" ;;
+        *) record FAIL "$STEP: the wait for the line [fixture] hang failed (exit $status): $(tail -1 "$1.wait-err")" ;;
+    esac
+    return 1
+}
+
 # H hangs before the root layout: the runner starts the app with no link, waits for the line `[fixture] hang` (an
 # event of a reader of the live device log, lib/<platform>.sh), and ends the app. The next start finds the launch of H
 # not proved: the launcher refuses H and starts E.
+#
+# H hangs in the first launch or in the second, and the client's own lines say which. When its fetch of H ends before
+# the start gate, it reloads (`reload`) and H hangs in that launch. When the fetch ends after the gate (a slow host), it
+# only stages H (`state staged`, with no `reload` before it), and H starts at the next launch.
 ota_killed_step() {
     ota_begin ota-killed
     ota_cmd "ota publish --bundle H" publish --data "$RUN/data-1" --bundle "${DIR[H]}"
-    app_stop > /dev/null 2>&1 || true
-    # Before the reader of the live log starts: the wait for the hang line must not hold the gate's wait.
-    device_gate "$STEP launch"
-    local wait_log="$RUN/steps/ota-killed.wait.log" status=0
-    if log_wait_start "$wait_log"; then
-        if app_launch; then
-            # The app's process ends with no hang line (a crash of H), or a fatal line comes: the wait ends on that line.
-            log_wait_line "$wait_log" '^.*\[fixture\] hang$' "FATAL|$(app_ended_pattern)" || status=$?
-            case "$status" in
-                0) ;;
-                1) record FAIL "$STEP: the reader of the device log ended before the line [fixture] hang" ;;
-                2) record FAIL "$STEP: the line [fixture] hang did not come: the app's process ended first: $(tail -1 "$wait_log.wait-err")" ;;
-                4) record FAIL "$STEP: the line [fixture] hang did not come, and no end of the app's process either: $(tail -1 "$wait_log.wait-err")" ;;
-                *) record FAIL "$STEP: the wait for the line [fixture] hang failed (exit $status): $(tail -1 "$wait_log.wait-err")" ;;
-            esac
-        else
-            record FAIL "$STEP: the app did not start"
+    local hang='^.*\[fixture\] hang$' reload='^.*\[fixture-ota\] reload$'
+    local staged="^.*\\[fixture-ota\\] state staged updateId=${ID[H]}( |\$)"
+    local launch wait_log pattern first
+    for launch in 1 2; do
+        app_stop > /dev/null 2>&1 || true
+        # Before the reader of the live log starts: the wait for the hang line must not hold the gate's wait.
+        device_gate "$STEP launch"
+        wait_log="$RUN/steps/ota-killed.wait-$launch.log"
+        pattern="$hang"
+        [ "$launch" != 1 ] || pattern="$hang|$reload|$staged"
+        if ! log_wait_start "$wait_log"; then
+            record FAIL "$STEP: the reader of the live device log did not start: $(tail -1 "$wait_log.wait-err")"
+            break
         fi
-    else
-        record FAIL "$STEP: the reader of the live device log did not start: $(tail -1 "$wait_log.wait-err")"
-    fi
+        if ! app_launch; then
+            record FAIL "$STEP: the app did not start"
+            break
+        fi
+        ota_hang_wait "$wait_log" "$pattern" || break
+        # The line on which the wait ended: the first one of the pattern after the reader's marker.
+        first=$(tail -n "+$((LOG_WAIT_AFTER + 1))" "$wait_log" | grep -E -m1 "$pattern" || true)
+        case "$first" in
+            *'[fixture] hang') break ;;
+            *'[fixture-ota] reload')
+                ota_hang_wait "$wait_log" "$hang" || true
+                break
+                ;;
+        esac
+        # Staged: a new reader for the next launch.
+        log_wait_stop
+    done
     app_stop > /dev/null 2>&1 || true
     log_wait_stop
     # E and S1 are still the last current pair: the refusal of H follows the pair rule (final review, S1).
