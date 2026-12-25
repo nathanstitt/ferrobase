@@ -2,7 +2,8 @@
 //! started and of the orgs that each holds.
 //!
 //! The shard key is `(app, binary)`: the canonical path of the app directory of the org (`app_dirs[row.app]`), and the
-//! SHA-256 of the `ferrobase` binary that the router read at its start. An org of a shared plan goes to the shard of its
+//! SHA-256 of the binary of the org (`orgs.binary`, a file of `bin/`, plan 9-3 ruling 29), or of the `ferrobase` binary
+//! that the router read at its start when the org has none. An org of a shared plan goes to the shard of its
 //! key with the fewest orgs below its cap; when none has room, a new shard starts (one start at a time for each key). An
 //! org of a plan that does not share gets a shard of its own (cap 1). The decision is made at each open and is never
 //! stored (ruling 9).
@@ -22,6 +23,7 @@ use std::{
 use ferrobase_sync::time::Timer;
 
 use crate::{
+    binaries::BinaryHash,
     settings::{PlanSettings, RouterSettings},
     store::OrgRow,
     supervise::{ShardHandle, ShardKey, Shards, SuperviseError},
@@ -391,14 +393,16 @@ impl Placement {
         Some(Duration::from_millis(u64::try_from(until.saturating_sub(now)).unwrap_or(0)))
     }
 
-    /// The shard key of the org `row` (ruling 44).
+    /// The shard key of the org `row` (ruling 44): its app, and its binary (`orgs.binary`, 9-3 ruling 29) or the default
+    /// binary.
     ///
     /// # Errors
     ///
     /// [`PlaceError::UnknownApp`].
     pub fn key_of(&self, row: &OrgRow) -> Result<ShardKey, PlaceError> {
         let app = self.inner.apps.get(&row.app).ok_or_else(|| PlaceError::UnknownApp(row.app.clone()))?;
-        Ok(ShardKey { app: app.clone(), binary: self.inner.binary })
+        let binary = row.binary.as_deref().and_then(binary_key).unwrap_or(self.inner.binary);
+        Ok(ShardKey { app: app.clone(), binary })
     }
 
     /// The shard for the org `row` of the plan `plan` (ruling 8): the shared shard of its key with the fewest orgs below
@@ -444,7 +448,9 @@ impl Placement {
             return Ok(handle);
         }
         let cap = if plan.shared { self.inner.cap } else { 1 };
-        let handle = match self.inner.shards.start(&key, cap).await {
+        // A key of another binary than the default one starts `bin/ferrobase-<hex>` (9-3 ruling 29).
+        let file = (key.binary != self.inner.binary).then(|| BinaryHash::of_bytes(&key.binary));
+        let handle = match self.inner.shards.start_with(&key, cap, file).await {
             Ok(handle) => handle,
             Err(error) => return Err(self.start_error(&key, slug, error)),
         };

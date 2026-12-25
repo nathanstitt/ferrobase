@@ -9,6 +9,7 @@
 //! passes. Sets are compared as sets.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,23 +18,37 @@ use std::{
 use ferrobase_router::{
     binaries::{BinaryHash, MAX_BINARIES},
     forms::{Layout, SpawnForm, child_spec},
+    lifecycle::{MoveOutcome, RouteState, Target},
     privileged::{Direct, Privileged, sha256_file},
+    rollout::{RolloutStart, Rollouts},
+    store::{RolloutOrgState, RolloutState},
     uids::{UidMap, UidRange},
 };
 use ferrobase_sync::{test_support::TestClock, time::Timer};
 use serde_json::{Value, json};
+use sha2::Digest as _;
+use tokio::sync::Semaphore;
 
 use crate::{
-    common::{copy_bin, fake_bin, private_dir},
+    common::{copy_bin, fake_bin, mode_of, private_dir},
     helper::{Running, SHARD, code, shard_form},
+    moves::{FAKE, FAKE_ID, World, guarded as moves_guarded, joined, op, until},
+    org_ops::{Mode as OrgOpsMode, runtime, wait_stopped_children},
 };
+
+/// The position of `line` in `lines`.
+fn at(lines: &[String], line: &str) -> usize {
+    lines.iter().position(|one| one == line).unwrap_or_else(|| panic!("no step {line:?} in {lines:?}"))
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The binaries of `bin/` (U1-U3).
 
 /// A script with the body `body` in the directory `stage` (outside `bin/`), and its hash.
 pub(crate) fn staged(stage: &Path, body: &str) -> (PathBuf, BinaryHash) {
-    let name = format!("stage-{}", body.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
+    // A short name from the bytes of the body: a long body (a whole fake) is no file name.
+    let digest: String = sha2::Sha256::digest(body.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    let name = format!("stage-{digest}");
     let path = fake_bin(stage, &name, body);
     let hash = BinaryHash::parse(&sha256_file(&path).unwrap()).unwrap();
     (path, hash)
@@ -254,4 +269,396 @@ fn u3_form_with_binary() {
     let mut bad = text.clone();
     bad["binary"] = json!("../../etc/passwd");
     assert!(serde_json::from_value::<SpawnForm>(bad).is_err(), "a binary that is no hash does not parse");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The rollouts (U4-U9): the world of `tests/moves.rs` (`Direct` mode, fake shards on a `TestClock`).
+
+/// The first line of a new binary that fails the start of each shard (its builds pass).
+const FAILS_AT_START: &str = "if [ \"$1\" = shard ]; then exit 3; fi\n";
+
+/// A world of `tests/moves.rs` with its rollouts.
+struct Rolling {
+    world: World,
+    rollouts: Rollouts,
+}
+
+impl Rolling {
+    /// The world with the lines `moves` of `[router.moves]`; `cap = 3`.
+    async fn start(moves: &str) -> Rolling {
+        Rolling::of(World::start("cap = 3\n", moves).await)
+    }
+
+    /// The rollouts of `world`.
+    fn of(world: World) -> Rolling {
+        let rollouts = Rollouts::new(
+            world.store.clone(),
+            world.lifecycle.clone(),
+            Arc::clone(&world.privileged),
+            Arc::clone(&world.settings),
+            Arc::clone(&world.timer),
+        );
+        Rolling { world, rollouts }
+    }
+
+    /// Puts a fake `ferrobase` with the first lines `head` and the label `label` into `bin/` (mode 0700, `Direct`
+    /// mode), and gives its hash.
+    fn binary(&self, head: &str, label: &str) -> BinaryHash {
+        put_fake_binary(&self.world.root, head, label)
+    }
+
+    /// Starts a rollout of `binary` over `orgs` with `parallel`.
+    async fn start_rollout(&self, binary: &BinaryHash, parallel: u32, orgs: &[&str]) -> Result<i64, String> {
+        let start = RolloutStart {
+            binary: binary.as_str().to_string(),
+            parallel: Some(parallel),
+            orgs: Some(orgs.iter().map(|slug| (*slug).to_string()).collect()),
+        };
+        self.rollouts.start(start).await.map_err(|error| error.code().to_string())
+    }
+
+    /// The binary of the org `slug`.
+    async fn binary_of(&self, slug: &str) -> Option<String> {
+        self.world.store.org_by_slug(slug).await.unwrap().unwrap().binary
+    }
+
+    /// The state of each org of the rollout `id`, by slug.
+    async fn org_states(&self, id: i64) -> BTreeMap<String, RolloutOrgState> {
+        let mut states = BTreeMap::new();
+        for row in self.world.store.rollout_orgs(id).await.unwrap() {
+            let slug = self.world.store.orgs().await.unwrap().into_iter().find(|org| org.id == row.org).unwrap().slug;
+            states.insert(slug, row.state);
+        }
+        states
+    }
+
+    /// The run of the rollout on its own task.
+    fn spawn_run(&self) -> tokio::task::JoinHandle<()> {
+        let rollouts = self.rollouts.clone();
+        ferrobase_spawn::spawn(async move { rollouts.run_until_idle().await })
+    }
+}
+
+/// Puts a fake `ferrobase` (the `FAKE` of `tests/moves.rs`) with the first lines `head` and the label `label` into
+/// `<root>/bin/` with the name of its hash and the mode 0700.
+fn put_fake_binary(root: &Path, head: &str, label: &str) -> BinaryHash {
+    let stage = root.parent().unwrap().join(format!("stage-{label}"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let body = format!("# {label}\n{head}{}", FAKE.replace("FAKE_ID", FAKE_ID));
+    put_binary(&root.join("bin"), &stage, &body, "700")
+}
+
+/// The pairs `(slug, route is Moving)`: no org of a halted rollout stays `Moving`.
+fn moving(world: &World, slugs: &[&str]) -> Vec<String> {
+    slugs.iter().filter(|slug| matches!(world.lifecycle.route_state(slug), RouteState::Moving)).map(|slug| (*slug).to_string()).collect()
+}
+
+/// U4 (ruling 30, checklist 6): two open orgs with `parallel` 1: one move at a time, each to a shard of the new key;
+/// `orgs.binary` of an org changes after its move is done and before the next move begins. The refusals of the start
+/// (an empty org list, a parallel above `router.moves.concurrency`) write no row; their twins start.
+#[tokio::test]
+async fn u4_rollout_moves_open_orgs() {
+    let rolling = Rolling::start("concurrency = 1").await;
+    let world = &rolling.world;
+    for (n, slug) in ["a", "b"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+        world.open(slug).await;
+    }
+    let s0 = world.shard(0).await;
+    let new = rolling.binary("", "new");
+    assert_eq!(rolling.start_rollout(&new, 1, &[]).await, Err("empty_orgs".to_string()), "an empty org list");
+    assert_eq!(rolling.start_rollout(&new, 2, &["a", "b"]).await, Err("invalid_parallel".to_string()), "parallel above concurrency");
+    assert!(world.store.rollouts().await.unwrap().is_empty(), "the refused starts wrote no row");
+
+    let gate = Arc::new(Semaphore::new(0));
+    s0.fake.state().read_only_gate = Some(Arc::clone(&gate));
+    let id = rolling.start_rollout(&new, 1, &["a", "b"]).await.unwrap();
+    let mut task = rolling.spawn_run();
+    assert!(until(&mut task, s0.fake.read_only_came(1)).await.is_some(), "the first move begins");
+    assert_eq!(moving(world, &["a", "b"]), ["a"], "one move at a time");
+    gate.add_permits(1);
+    assert!(until(&mut task, s0.fake.read_only_came(2)).await.is_some(), "the second move begins");
+    assert_eq!(rolling.binary_of("a").await.as_deref(), Some(new.as_str()), "the binary of a changed after its move");
+    assert_eq!(rolling.binary_of("b").await, None, "the binary of b changes only after its move");
+    gate.add_permits(1);
+    joined(task).await;
+
+    assert_eq!(world.store.rollout(id).await.unwrap().unwrap().state, RolloutState::Done);
+    let passed = BTreeMap::from([("a".to_string(), RolloutOrgState::Passed), ("b".to_string(), RolloutOrgState::Passed)]);
+    assert_eq!(rolling.org_states(id).await, passed);
+    for slug in ["a", "b"] {
+        assert_eq!(rolling.binary_of(slug).await.as_deref(), Some(new.as_str()));
+        assert_eq!(world.operations(slug).await, [op("move", "done", true)], "{slug}");
+        let generation = world.open_in(slug).unwrap_or_else(|| panic!("{slug} is open"));
+        assert_ne!(generation, s0.handle.generation, "{slug} is in a shard of the new key");
+    }
+    let journal: Vec<String> = world.journal.lock().unwrap().clone();
+    assert!(at(&journal, "s0 closed a") < at(&journal, "s0 read_only_on b"), "the move of b began after the move of a: {journal:?}");
+    assert_eq!(world.violations(), Vec::<String>::new());
+}
+
+/// U5 (ruling 30, Review Focus 5): the first move reverts (the new binary fails the start of each shard): the rollout
+/// is `halted` with the slug, the next org is not touched, no org stays `Moving`, and no `orgs.binary` changes. A
+/// binary that was listed at the start and has the mode 0775 at its spawn is refused (`bad_path`) the same way.
+#[tokio::test]
+async fn u5_halt_on_first_failure() {
+    for case in ["fails at start", "mode 0775 after the start"] {
+        let rolling = Rolling::start("").await;
+        let world = &rolling.world;
+        for (n, slug) in ["a", "b"].into_iter().enumerate() {
+            world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+            world.open(slug).await;
+        }
+        let s0 = world.shard(0).await;
+        let files = world.root.join("orgs/a/data/files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("x.txt"), "a file").unwrap();
+        let new = match case {
+            "fails at start" => rolling.binary(FAILS_AT_START, "fails"),
+            _ => rolling.binary("", "loose"),
+        };
+        let id = rolling.start_rollout(&new, 1, &["a", "b"]).await.unwrap();
+        if case != "fails at start" {
+            std::fs::set_permissions(world.root.join("bin").join(new.file_name()), std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        rolling.rollouts.run_until_idle().await;
+        let row = world.store.rollout(id).await.unwrap().unwrap();
+        assert_eq!(row.state, RolloutState::Halted, "{case}");
+        assert!(row.detail.as_deref().is_some_and(|detail| detail.contains("org a")), "{case}: the detail names the org: {row:?}");
+        let states = BTreeMap::from([("a".to_string(), RolloutOrgState::Reverted), ("b".to_string(), RolloutOrgState::Pending)]);
+        assert_eq!(rolling.org_states(id).await, states, "{case}");
+        assert_eq!(moving(world, &["a", "b"]), Vec::<String>::new(), "{case}: no org stays Moving");
+        for slug in ["a", "b"] {
+            assert_eq!(rolling.binary_of(slug).await, None, "{case}: {slug} keeps its binary");
+        }
+        assert_eq!(world.operations("a").await, [op("move", "reverted", true)], "{case}");
+        assert_eq!(world.operations("b").await, Vec::<(String, String, bool)>::new(), "{case}: b is not touched");
+        assert_eq!(world.open_in("b"), Some(s0.handle.generation), "{case}: b stays in its shard");
+        assert!(world.open_in("a").is_some(), "{case}: a is open again with its old binary");
+        // Ruling 28 (b): the move copied files/ before the open in T, and the restore put that copy back.
+        assert_eq!(std::fs::read_to_string(files.join("x.txt")).ok().as_deref(), Some("a file"), "{case}: files/ came back");
+        let move_id = {
+            let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+            world.store.operations(&row.id).await.unwrap()[0].id
+        };
+        let kept = world.root.join("control/deploy/a").join(format!("move-{move_id}-files")).join("x.txt");
+        assert_eq!(std::fs::read_to_string(&kept).ok().as_deref(), Some("a file"), "{case}: the copy of files/ stays with the snapshot");
+    }
+}
+
+/// U6 (checklist 24): a router that stops during an `active` rollout (read-only of the first move is on) resolves the
+/// move row first at its next start (`kept_old`: the data did not change), and then the rollout goes on: each org is
+/// closed now, so each gets the pre-open copy and the new binary. The first open of an org with a good new binary
+/// opens it in a shard of the new key, and its copy goes.
+#[test]
+fn u6_restart_resumes() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    let (id, new) = first.block_on(async {
+        let rolling = Rolling::of(World::start_in(Arc::clone(&parent), true, "cap = 3\n", "").await);
+        let world = &rolling.world;
+        for (n, slug) in ["a", "b"].into_iter().enumerate() {
+            world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+            world.open(slug).await;
+        }
+        let s0 = world.shard(0).await;
+        s0.fake.state().read_only_gate = Some(Arc::new(Semaphore::new(0)));
+        let new = rolling.binary("", "new");
+        let id = rolling.start_rollout(&new, 1, &["a", "b"]).await.unwrap();
+        let mut task = rolling.spawn_run();
+        assert!(until(&mut task, s0.fake.read_only_came(1)).await.is_some(), "the first move began");
+        assert_eq!(rolling.org_states(id).await["a"], RolloutOrgState::Running);
+        (id, new)
+    });
+    first.shutdown_background();
+    wait_stopped_children(parent.path());
+    let second = runtime();
+    second.block_on(async {
+        let rolling = Rolling::of(World::start_in(Arc::clone(&parent), false, "cap = 3\n", "").await);
+        let world = &rolling.world;
+        assert_eq!(world.operations("a").await, [op("move", "kept_old", true)], "the start resolved the move row");
+        assert_eq!(world.store.rollout(id).await.unwrap().unwrap().state, RolloutState::Active, "the rollout survives the stop");
+        rolling.rollouts.resume_after_start().await;
+        rolling.rollouts.run_until_idle().await;
+        assert_eq!(world.store.rollout(id).await.unwrap().unwrap().state, RolloutState::Done);
+        let passed = BTreeMap::from([("a".to_string(), RolloutOrgState::Passed), ("b".to_string(), RolloutOrgState::Passed)]);
+        assert_eq!(rolling.org_states(id).await, passed);
+        for slug in ["a", "b"] {
+            assert_eq!(rolling.binary_of(slug).await.as_deref(), Some(new.as_str()), "{slug}");
+        }
+        let copies = |slug: &str| -> Vec<String> {
+            let dir = world.root.join("control/deploy").join(slug);
+            std::fs::read_dir(&dir).map_or_else(
+                |_| Vec::new(),
+                |entries| entries.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect(),
+            )
+        };
+        assert!(copies("b").iter().any(|name| name.starts_with("upgrade-")), "b has its pre-open copy: {:?}", copies("b"));
+        world.open("b").await;
+        assert!(copies("b").iter().all(|name| !name.starts_with("upgrade-")), "the copy goes after the first open: {:?}", copies("b"));
+        let b_ops: Vec<(String, String, bool)> = world.operations("b").await;
+        assert_eq!(b_ops.last(), Some(&op("upgrade_copy", "opened", true)), "{b_ops:?}");
+    });
+}
+
+/// Writes a small SQLite database with the `_meta` row of a data directory and one note at `db`.
+fn small_database(db: &Path, note: &str) {
+    std::fs::create_dir_all(db).unwrap();
+    let conn = ferrobase_data::connection::open(db.join("data.sqlite")).unwrap();
+    conn.execute_batch("CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER); INSERT INTO _meta VALUES ('database_id', 42); CREATE TABLE notes (text TEXT);")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (?1)", [note]).unwrap();
+}
+
+/// U7 (ruling 31): a closed org gets the pre-open copy of its databases and of `files/` in
+/// `control/deploy/<slug>/upgrade-<n>/` (mode 0700), and then its new binary. Its first open with a new binary that
+/// fails restores the copy, sets `orgs.binary` back and halts the rollout (an open org of the same rollout still
+/// moves); the next open opens the org with its old binary.
+#[tokio::test]
+async fn u7_closed_org_pre_open_copy() {
+    let rolling = Rolling::start("").await;
+    let world = &rolling.world;
+    world.ready("a", "shared", 1).await;
+    world.ready("b", "shared", 2).await;
+    world.open("b").await;
+    let s0 = world.shard(0).await;
+    small_database(&world.db("a"), "before the upgrade");
+    let files = world.root.join("orgs/a/data/files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("x.txt"), "a file").unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    s0.fake.state().read_only_gate = Some(Arc::clone(&gate));
+    let new = rolling.binary(FAILS_AT_START, "fails");
+    let id = rolling.start_rollout(&new, 1, &["a", "b"]).await.unwrap();
+    let mut task = rolling.spawn_run();
+    assert!(until(&mut task, s0.fake.read_only_came(1)).await.is_some(), "b moves after the copy of a");
+
+    // The copy of a, and its new binary.
+    assert_eq!(rolling.binary_of("a").await.as_deref(), Some(new.as_str()));
+    let a_ops = world.operations("a").await;
+    assert_eq!(a_ops, [op("upgrade_copy", "copied", true)]);
+    let copy_id = {
+        let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+        world.store.operations(&row.id).await.unwrap()[0].id
+    };
+    let copy = world.root.join("control/deploy/a").join(format!("upgrade-{copy_id}"));
+    assert!(copy.is_dir(), "the pre-open copy is there: {}", copy.display());
+    assert_eq!(mode_of(&copy), 0o700, "the copy is private");
+    let copied = std::fs::read(copy.join("db/data.sqlite")).unwrap();
+    let note: String = ferrobase_data::connection::open(copy.join("db/data.sqlite"))
+        .unwrap()
+        .query_row("SELECT text FROM notes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(note, "before the upgrade");
+
+    // The first open fails: the copy comes back, the binary goes back, the rollout halts.
+    std::fs::write(world.db("a").join("data.sqlite"), "changed after the copy").unwrap();
+    std::fs::write(files.join("x.txt"), "changed").unwrap();
+    assert!(world.get("a").await.is_err(), "the new binary fails the open");
+    assert_eq!(std::fs::read(world.db("a").join("data.sqlite")).unwrap(), copied, "the copy came back");
+    assert_eq!(std::fs::read_to_string(files.join("x.txt")).unwrap(), "a file", "files/ came back");
+    assert_eq!(rolling.binary_of("a").await, None, "the binary went back");
+    let row = world.store.rollout(id).await.unwrap().unwrap();
+    assert_eq!(row.state, RolloutState::Halted);
+    assert!(row.detail.as_deref().is_some_and(|detail| detail.contains("org a")), "{row:?}");
+    assert_eq!(rolling.org_states(id).await["a"], RolloutOrgState::Reverted);
+    assert_eq!(world.operations("a").await, [op("upgrade_copy", "reverted", true)]);
+    assert!(copy.is_dir(), "the copy of a revert stays");
+
+    // The twin: the next open has the old binary and opens.
+    world.open("a").await;
+    gate.add_permits(1);
+    joined(task).await;
+    assert_eq!(moving(world, &["a", "b"]), Vec::<String>::new());
+}
+
+/// U8 (ruling 32): a rollout of a binary that the helper does not list is `unknown_binary` and writes no row: a hash
+/// with no file, and a file with the mode 0775. The twin: a binary that passes starts.
+#[tokio::test]
+async fn u8_unknown_binary_refused() {
+    let rolling = Rolling::start("").await;
+    let world = &rolling.world;
+    world.ready("a", "shared", 1).await;
+    let absent = BinaryHash::parse(&"cd".repeat(32)).unwrap();
+    assert_eq!(rolling.start_rollout(&absent, 1, &["a"]).await, Err("unknown_binary".to_string()), "no file");
+    let loose = rolling.binary("", "loose");
+    std::fs::set_permissions(world.root.join("bin").join(loose.file_name()), std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(rolling.start_rollout(&loose, 1, &["a"]).await, Err("unknown_binary".to_string()), "the mode 0775");
+    assert!(world.store.rollouts().await.unwrap().is_empty(), "no row");
+    let good = rolling.binary("", "good");
+    assert!(rolling.start_rollout(&good, 1, &["a"]).await.is_ok(), "the twin starts");
+}
+
+/// U9 (ruling 30): `revert <slug>` moves an org back to the binary that it had at the start of the rollout
+/// (`from_binary`): the default binary for one org, an earlier binary of `bin/` for the other.
+#[tokio::test]
+async fn u9_revert() {
+    let rolling = Rolling::start("").await;
+    let world = &rolling.world;
+    let earlier = rolling.binary("", "earlier");
+    for (n, slug) in ["a", "b"].into_iter().enumerate() {
+        world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;
+    }
+    world.store.set_binary("b", Some(earlier.as_str())).await.unwrap();
+    for slug in ["a", "b"] {
+        world.open(slug).await;
+    }
+    let new = rolling.binary("", "new");
+    let id = rolling.start_rollout(&new, 1, &["a", "b"]).await.unwrap();
+    rolling.rollouts.run_until_idle().await;
+    assert_eq!(world.store.rollout(id).await.unwrap().unwrap().state, RolloutState::Done);
+    let before = BTreeMap::from([("a", world.open_in("a").unwrap()), ("b", world.open_in("b").unwrap())]);
+    for (slug, back) in [("a", None), ("b", Some(earlier.as_str().to_string()))] {
+        let answer = rolling.rollouts.revert(slug).await.unwrap();
+        assert_eq!(answer["outcome"], "done", "{slug}: {answer}");
+        assert_eq!(rolling.binary_of(slug).await, back, "{slug} has its binary of the start again");
+        assert_ne!(world.open_in(slug), Some(before[slug]), "{slug} left the shard of the new key");
+        let moves: Vec<(String, String, bool)> = world.operations(slug).await;
+        assert_eq!(moves, [op("move", "done", true), op("move", "done", true)], "{slug}");
+    }
+    assert!(rolling.rollouts.revert("nobody").await.is_err(), "an org that is in no rollout");
+}
+
+/// V-E1 of Task 10 (ruling 28 (b)): a move of a real org between the shards of two keys (two binaries: the
+/// `ferrobase` binary and a copy of it with other bytes at its end). A row written before the move is readable after
+/// it, a write after it passes, and `orgs.binary` names the new binary.
+#[tokio::test]
+async fn u_e1_real_move_to_another_binary() {
+    // The `warn` and `error` lines of the router name the cause when the move does not end `done`.
+    let capture = ferrobase_testlog::Capturing::start();
+    let scene = crate::end_to_end::scene(OrgOpsMode::Direct).await;
+    let world = &scene.world;
+    let row = crate::end_to_end::write_note(world, "a1", "before-bin").await;
+    let source = crate::end_to_end::handle_of(world, "a1");
+    // The copy goes by the disk, not by the memory of the test process: the binary is large.
+    let staged = world.root.parent().unwrap().join("another-ferrobase");
+    std::fs::copy(crate::common::ferrobase_bin(), &staged).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&staged).unwrap().write_all(b"\n# another binary of the rollout test\n").unwrap();
+    let (mut digest, mut reader, mut chunk) = (sha2::Sha256::new(), std::fs::File::open(&staged).unwrap(), vec![0u8; 1 << 20]);
+    loop {
+        let read = reader.read(&mut chunk).unwrap();
+        if read == 0 {
+            break;
+        }
+        digest.update(&chunk[..read]);
+    }
+    let hash = BinaryHash::of_bytes(&<[u8; 32]>::try_from(digest.finalize().as_slice()).unwrap());
+    let file = world.root.join("bin").join(hash.file_name());
+    std::fs::rename(&staged, &file).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let moved = moves_guarded(world.lifecycle.move_org("a1", Target::Binary(Some(hash.clone())))).await;
+    let lines: Vec<String> = capture
+        .all()
+        .into_iter()
+        .filter(|event| event.level <= tracing::Level::WARN)
+        .map(|event| format!("{} {} {:?}", event.level, event.message, event.fields))
+        .collect();
+    assert_eq!(moved, Ok(MoveOutcome::Done), "the warn and error lines: {lines:#?}");
+    let target = crate::end_to_end::handle_of(world, "a1");
+    assert_ne!(target.name, source.name, "a shard of another key");
+    assert_eq!(world.store.org_by_slug("a1").await.unwrap().unwrap().binary.as_deref(), Some(hash.as_str()));
+    let (_, rows) = crate::end_to_end::watch(&scene, "a1").await;
+    assert_eq!(rows, BTreeSet::from([row]), "the new binary reads the row of the old one");
+    crate::end_to_end::write_note(world, "a1", "after-bin").await;
 }

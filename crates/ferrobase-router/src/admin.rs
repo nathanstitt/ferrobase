@@ -44,6 +44,7 @@ use crate::{
     hostnames::Hostnames,
     mail_domains::MailDomains,
     packages::OPERATION_RESTORING,
+    rollout::{RolloutError, RolloutStart, Rollouts},
     root::Root,
     settings::RouterSettings,
     store::{EventRow, NewOrg, OperationRow, OrgChange, OrgRow, OrgStatus, Store, StoreError},
@@ -221,6 +222,33 @@ pub enum AdminOp {
     ShardDrain {
         /// The name of the shard.
         name: String,
+    },
+    /// Starts a rollout of a binary of `bin/` (plan 9-3, ruling 30).
+    #[serde(rename = "upgrade.start")]
+    UpgradeStart {
+        /// The SHA-256 in lower hex of the binary.
+        binary: String,
+        /// The most orgs at one time; `None`: 2, at most `router.moves.concurrency`.
+        #[serde(default)]
+        parallel: Option<u32>,
+        /// The slugs of the orgs; `None`: each `active` org with another binary.
+        #[serde(default)]
+        orgs: Option<Vec<String>>,
+    },
+    /// The open (or else the last) rollout and its orgs.
+    #[serde(rename = "upgrade.status")]
+    UpgradeStatus,
+    /// Halts the active rollout.
+    #[serde(rename = "upgrade.halt")]
+    UpgradeHalt,
+    /// Makes the halted rollout active again.
+    #[serde(rename = "upgrade.resume")]
+    UpgradeResume,
+    /// Moves an org back to its binary of the start of its last rollout.
+    #[serde(rename = "upgrade.revert")]
+    UpgradeRevert {
+        /// The slug.
+        slug: String,
     },
     /// Adds a `pending` custom host name (plan 9-3, rulings 9 and 14).
     #[serde(rename = "org.hostname.add")]
@@ -505,6 +533,8 @@ pub struct Admin {
     hostnames: Option<Hostnames>,
     /// The mail domains (plan 9-3, Task 6); `None`: the ops `org domain …` are `not_ready`.
     mail_domains: Option<MailDomains>,
+    /// The rollouts (plan 9-3, Task 10); `None`: the ops `upgrade …` are `not_ready`.
+    rollouts: Option<Rollouts>,
 }
 
 impl std::fmt::Debug for Admin {
@@ -539,7 +569,52 @@ impl Admin {
             heads: tokio::sync::watch::Sender::new(0),
             hostnames: None,
             mail_domains: None,
+            rollouts: None,
         })
+    }
+
+    /// The same ops with the rollouts `rollouts` (plan 9-3, Task 10): the ops `upgrade …`.
+    #[must_use]
+    pub fn with_rollouts(mut self, rollouts: Rollouts) -> Admin {
+        self.rollouts = Some(rollouts);
+        self
+    }
+
+    /// An op `upgrade …`. A start and a resume run the rollout on its own task: the answer does not wait for it.
+    async fn upgrade(&self, op: AdminOp) -> Result<Value, AdminError> {
+        let Some(rollouts) = &self.rollouts else { return Err(AdminError::not_ready("upgrade")) };
+        let refused = |error: RolloutError| AdminError::new(error.code(), error.status(), error.to_string());
+        let run = |rollouts: &Rollouts| {
+            let rollouts = rollouts.clone();
+            // A worker of the router, not of the client: it ends when the rollout is done or halted, and holds no lock
+            // of an admin op.
+            drop(ferrobase_spawn::spawn_detached(async move { rollouts.run_until_idle().await }));
+        };
+        match op {
+            AdminOp::UpgradeStart { binary, parallel, orgs } => {
+                let id = rollouts.start(RolloutStart { binary, parallel, orgs }).await.map_err(refused)?;
+                run(rollouts);
+                Ok(json!({ "rollout": id }))
+            }
+            AdminOp::UpgradeResume => {
+                let id = rollouts.resume().await.map_err(refused)?;
+                run(rollouts);
+                Ok(json!({ "rollout": id }))
+            }
+            AdminOp::UpgradeHalt => Ok(json!({ "rollout": rollouts.halt().await.map_err(refused)? })),
+            AdminOp::UpgradeStatus => rollouts.status().await.map_err(refused),
+            AdminOp::UpgradeRevert { slug } => {
+                let lock = self.lock_slug(&slug).await;
+                let rollouts = rollouts.clone();
+                // On its own task, as `org move`: a client that goes away does not free the slug while the move runs.
+                let task = ferrobase_spawn::spawn(async move {
+                    let _lock = lock;
+                    rollouts.revert(&slug).await
+                });
+                task.await.map_err(|error| op_stopped(&error))?.map_err(refused)
+            }
+            _ => Err(AdminError::not_ready("this op")),
+        }
     }
 
     /// The same ops with the custom host names `hostnames` (plan 9-3, Task 5): the ops `org hostname …`, and after each
@@ -731,6 +806,11 @@ impl Admin {
             // The drain takes no slug lock: each move takes the org lock only, which an admin op takes inside its slug
             // lock, so the order of the locks stays one (checklist 1).
             AdminOp::ShardDrain { name } => self.hooks.on_shard_drain(&name).await,
+            op @ (AdminOp::UpgradeStart { .. }
+            | AdminOp::UpgradeStatus
+            | AdminOp::UpgradeHalt
+            | AdminOp::UpgradeResume
+            | AdminOp::UpgradeRevert { .. }) => self.upgrade(op).await,
             AdminOp::OrgList => {
                 let orgs: Vec<Value> = self.store.orgs().await?.iter().map(org_view).collect();
                 Ok(json!({ "orgs": orgs }))

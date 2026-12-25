@@ -49,7 +49,7 @@ pub const ARCHIVED_PREFIX: &str = "archived-";
 /// the router first saw it unnamed: the sweep keeps that time over a restart. `orgs.binary` is the binary of the org
 /// (null: the default binary). `hostnames` and `mail_domains` are unique by name; an org has at most one primary host
 /// name (the index `hostnames_primary`). `certs`, `acme_accounts` and `tls_names` are the store of the TLS service (9-3
-/// ruling 6). At most one rollout is `active` (the index `rollouts_active`, checklist 6).
+/// ruling 6). At most one rollout is `active` or `halted` (the index `rollouts_open`, checklist 6).
 const SCHEMA_V3: &str = "
 CREATE TABLE orgs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -121,7 +121,7 @@ CREATE TABLE rollouts (
     ended_at INTEGER,
     detail TEXT
 ) STRICT;
-CREATE UNIQUE INDEX rollouts_active ON rollouts (state) WHERE state = 'active';
+CREATE UNIQUE INDEX rollouts_open ON rollouts ((state <> 'done')) WHERE state <> 'done';
 CREATE TABLE rollout_orgs (
     rollout INTEGER NOT NULL REFERENCES rollouts (id),
     org TEXT NOT NULL REFERENCES orgs (id),
@@ -389,7 +389,7 @@ pub struct NameCheck {
 /// The state of a rollout (9-3 ruling 30).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RolloutState {
-    /// The task of the rollout takes the pending orgs. At most one rollout is active.
+    /// The task of the rollout takes the pending orgs. At most one rollout is active or halted.
     Active,
     /// The rollout stopped: by the operator, or at the first failed org. It can be active again.
     Halted,
@@ -559,8 +559,8 @@ pub enum StoreError {
     /// The parallel count of a rollout is 0.
     #[error("a rollout moves at least one org at a time")]
     InvalidParallel,
-    /// Another rollout is active.
-    #[error("another rollout is active")]
+    /// Another rollout is active or halted (one at a time, checklist 6).
+    #[error("another rollout is active or halted")]
     RolloutActive,
     /// No rollout that has not ended has this id, or it has no row for this org.
     #[error("no rollout that has not ended has this id and org")]
@@ -1731,7 +1731,7 @@ impl Store {
 
     /// Starts a rollout of the binary `binary` at `at` that moves at most `parallel` orgs at one time (9-3 ruling 30):
     /// the `active` row and one `pending` row for each org of `orgs` (org ids), with the binary that the org has now, in
-    /// one transaction. At most one rollout is active (checklist 6). Gives the id of the rollout.
+    /// one transaction. At most one rollout is active or halted (checklist 6). Gives the id of the rollout.
     ///
     /// # Errors
     ///
@@ -1858,7 +1858,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`StoreError::UnknownRollout`] when the rollout has no row for the org, or a failure of the store.
+    /// [`StoreError::UnknownRollout`] when the rollout has no row for the org or is `done`, or a failure of the store.
     pub async fn set_rollout_org(
         &self,
         id: i64,
@@ -1869,10 +1869,84 @@ impl Store {
     ) -> Result<(), StoreError> {
         let (org, detail) = (org.to_owned(), detail.map(str::to_owned));
         self.write(move |conn| {
+            // One statement: the check that the rollout has not ended and the write are atomic.
             let changed = conn
-                .prepare_cached("UPDATE rollout_orgs SET state = ?3, at = ?4, detail = ?5 WHERE rollout = ?1 AND org = ?2")?
+                .prepare_cached(
+                    "UPDATE rollout_orgs SET state = ?3, at = ?4, detail = ?5 WHERE rollout = ?1 AND org = ?2
+                     AND EXISTS (SELECT 1 FROM rollouts WHERE id = ?1 AND state <> 'done')",
+                )?
                 .execute(params![id, org, state.as_str(), at, detail])?;
             if changed == 1 { Ok(()) } else { Err(StoreError::UnknownRollout) }
+        })
+        .await
+    }
+
+    /// The rollout that is `active` or `halted` (at most one, checklist 6), or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn open_rollout(&self) -> Result<Option<RolloutRow>, StoreError> {
+        self.read(|conn| {
+            let row = conn
+                .prepare_cached("SELECT id, binary, state, parallel, started_at, ended_at, detail FROM rollouts WHERE state <> 'done'")?
+                .query_row([], |row| Ok(rollout_from_row(row)))
+                .optional()?;
+            row.transpose()
+        })
+        .await
+    }
+
+    /// Ends the running operation `id` with the state `state` at `at` and the note `detail`, and sets the binary of its
+    /// org to `binary` (`None`: the default binary), in one transaction (9-3 ruling 30: `orgs.binary` changes only with
+    /// the end of a move to the binary or of a pre-open copy).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidBinary`] (then nothing is written), [`StoreError::UnknownOperation`], or a failure of the
+    /// store.
+    pub async fn end_operation_with_binary(
+        &self,
+        id: i64,
+        state: &str,
+        at: i64,
+        detail: Option<&str>,
+        binary: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if binary.is_some_and(|name| !is_binary_name(name)) {
+            return Err(StoreError::InvalidBinary);
+        }
+        let (state, detail, binary) = (state.to_owned(), detail.map(str::to_owned), binary.map(str::to_owned));
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx
+                .prepare_cached("UPDATE operations SET state = ?2, ended_at = ?3, detail = ?4 WHERE id = ?1 AND ended_at IS NULL")?
+                .execute(params![id, state, at, detail])?;
+            if changed != 1 {
+                return Err(StoreError::UnknownOperation);
+            }
+            tx.prepare_cached("UPDATE orgs SET binary = ?2 WHERE id = (SELECT org FROM operations WHERE id = ?1)")?
+                .execute(params![id, binary])?;
+            tx.prepare_cached(OPERATION_EVENT)?.execute(params![id, "operation_ended", at])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Sets the state of the ended operation `id` from `from` to `to` (the first open after a pre-open copy, 9-3 ruling
+    /// 31); true when the row had the state `from`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn set_ended_operation_state(&self, id: i64, from: &str, to: &str) -> Result<bool, StoreError> {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        self.write(move |conn| {
+            let changed = conn
+                .prepare_cached("UPDATE operations SET state = ?3 WHERE id = ?1 AND state = ?2 AND ended_at IS NOT NULL")?
+                .execute(params![id, from, to])?;
+            Ok(changed == 1)
         })
         .await
     }

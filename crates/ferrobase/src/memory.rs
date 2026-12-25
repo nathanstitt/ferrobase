@@ -83,12 +83,19 @@ pub fn check_memory(need: u64, free: Option<u64>) -> Result<(), String> {
     }
 }
 
-/// The highest resident set size that this process has had, in bytes, from the operating system
-/// (`getrusage`, `ru_maxrss`: bytes on macOS, KiB elsewhere). `None` where the platform gives no such
-/// value (not Unix) or the call fails; the caller then reports no number.
+/// The highest resident set size that this process has had since its exec, in bytes, from the operating system.
+/// On Linux it is `VmHWM` of `/proc/self/status`, not `ru_maxrss`: Linux keeps the peak of the parent across the fork
+/// and the exec in `ru_maxrss`, so the child of a large router (or of a large test process) looked like a large build
+/// and failed `--max-memory` at once. Elsewhere it is `getrusage` (`ru_maxrss`: bytes on macOS, KiB on the other
+/// systems). `None` where the platform gives no such value (not Unix) or the read fails; the caller then reports no
+/// number.
 #[must_use]
 pub fn peak_resident_bytes() -> Option<u64> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        high_water_bytes(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let usage = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_SELF).ok()?;
         let raw = u64::try_from(usage.max_rss()).ok()?;
@@ -100,6 +107,14 @@ pub fn peak_resident_bytes() -> Option<u64> {
     }
 }
 
+/// The `VmHWM` line of a `/proc/<pid>/status` text (`VmHWM:\t  1234 kB`), in bytes.
+#[cfg(any(test, target_os = "linux"))]
+fn high_water_bytes(status: &str) -> Option<u64> {
+    let value = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let kib = value.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -107,5 +122,13 @@ mod tests {
     fn a_running_test_process_has_a_peak_of_some_megabytes() {
         let peak = super::peak_resident_bytes().unwrap();
         assert!((1 << 20..1 << 40).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn the_peak_is_the_vmhwm_line() {
+        let status = "Name:\tferrobase\nVmPeak:\t  900000 kB\nVmHWM:\t   28672 kB\nVmRSS:\t   20000 kB\n";
+        assert_eq!(super::high_water_bytes(status), Some(28672 * 1024));
+        assert_eq!(super::high_water_bytes("VmRSS:\t 1 kB\n"), None, "no VmHWM line");
+        assert_eq!(super::high_water_bytes("VmHWM:\t many kB\n"), None, "no number");
     }
 }

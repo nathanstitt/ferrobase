@@ -50,15 +50,15 @@ use crate::{
 };
 
 /// The hash of the binary in the shard key of the tests.
-const BINARY: [u8; 32] = [7; 32];
+pub(crate) const BINARY: [u8; 32] = [7; 32];
 
 /// The build id that the fake `ferrobase build` writes.
-const FAKE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(crate) const FAKE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The fake `ferrobase`: `shard` writes the ready line that names the three socket paths of its arguments and lives;
 /// `build` writes a small build into `--out`. The inputs of the build hold the upload limit of the plan (`--set
 /// files.maxUploadMb=…`), so the build key of each plan is different (R2).
-const FAKE: &str = r#"if [ "$1" = shard ]; then
+pub(crate) const FAKE: &str = r#"if [ "$1" = shard ]; then
     printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$3" "$5" "$7"
     exec sleep 300
 fi
@@ -132,29 +132,31 @@ type OpenHook = Arc<dyn Fn(&OpenBody, u64) + Send + Sync>;
 type OpenSeen = (u64, Option<Vec<u8>>);
 
 /// A started shard and the fake that serves its sockets.
-struct Attached {
-    handle: ShardHandle,
-    fake: FakeShard,
+pub(crate) struct Attached {
+    pub(crate) handle: ShardHandle,
+    pub(crate) fake: FakeShard,
 }
 
 /// The placement and the lifecycle of a test, with their root, clock and fakes.
-struct World {
-    parent: Arc<tempfile::TempDir>,
-    root: PathBuf,
-    clock: TestClock,
-    timer: Arc<dyn Timer>,
-    settings: Arc<RouterSettings>,
-    store: Store,
-    lifecycle: Lifecycle,
-    ops: OrgOps,
+pub(crate) struct World {
+    pub(crate) parent: Arc<tempfile::TempDir>,
+    pub(crate) root: PathBuf,
+    pub(crate) clock: TestClock,
+    pub(crate) timer: Arc<dyn Timer>,
+    pub(crate) settings: Arc<RouterSettings>,
+    pub(crate) store: Store,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) ops: OrgOps,
     builds: Builds,
+    /// The privileged steps (Task 10: the list of the binaries of `bin/`).
+    pub(crate) privileged: Arc<Privileged>,
     template: Arc<Mutex<Template>>,
     /// The hook of each open of each fake, when a test set one.
     open_hook: Arc<Mutex<Option<OpenHook>>>,
     attached: Arc<Mutex<Vec<Arc<Attached>>>>,
     count: watch::Receiver<usize>,
     /// The steps of all the fakes, in order: `<label> <step> <org>`; the label of the `i`th shard is `s<i>`.
-    journal: Arc<Mutex<Vec<String>>>,
+    pub(crate) journal: Arc<Mutex<Vec<String>>>,
     /// Each open that came while a shard that still runs held the org (checklist 2).
     violations: Arc<Mutex<Vec<String>>>,
 }
@@ -200,14 +202,14 @@ fn open_check(
 
 impl World {
     /// A world with the keys `shards` of `[shards]` and the lines `moves` of `[router.moves]`.
-    async fn start(shards: &str, moves: &str) -> World {
+    pub(crate) async fn start(shards: &str, moves: &str) -> World {
         World::start_in(Arc::new(private_dir()), true, shards, moves).await
     }
 
     /// The router in `parent`; with `fresh` it makes the root, the apps and the fake binary first, else it is the next
     /// start of the router of that directory (on a new clock). As `serve`, the start reaps the shards of an earlier
     /// router, gives each org directory back and resumes each operation with no end.
-    async fn start_in(parent: Arc<tempfile::TempDir>, fresh: bool, shards: &str, moves: &str) -> World {
+    pub(crate) async fn start_in(parent: Arc<tempfile::TempDir>, fresh: bool, shards: &str, moves: &str) -> World {
         let root = parent.path().join("root");
         let app = parent.path().join("app");
         let other_app = parent.path().join("other-app");
@@ -308,6 +310,7 @@ impl World {
             lifecycle,
             ops,
             builds,
+            privileged,
             template,
             open_hook,
             attached,
@@ -340,23 +343,23 @@ impl World {
     }
 
     /// The directory `orgs/<slug>/data/db/`.
-    fn db(&self, slug: &str) -> PathBuf {
+    pub(crate) fn db(&self, slug: &str) -> PathBuf {
         self.root.join("orgs").join(slug).join("data").join("db")
     }
 
     /// The id of the last `move` operation of `slug`.
-    async fn move_id(&self, slug: &str) -> i64 {
+    pub(crate) async fn move_id(&self, slug: &str) -> i64 {
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
         self.store.operations(&row.id).await.unwrap().into_iter().rev().find(|op| op.kind == "move").expect("a move row").id
     }
 
     /// Makes the org `slug` of `plan`, `active`, with a valid build: the key `key_for(n)` and the hash of its org files.
-    async fn ready(&self, slug: &str, plan: &str, n: u8) {
+    pub(crate) async fn ready(&self, slug: &str, plan: &str, n: u8) {
         self.ready_in(slug, plan, "one", n).await;
     }
 
     /// [`World::ready`] of the app `app`.
-    async fn ready_in(&self, slug: &str, plan: &str, app: &str, n: u8) {
+    pub(crate) async fn ready_in(&self, slug: &str, plan: &str, app: &str, n: u8) {
         let new = NewOrg { slug: slug.into(), plan: plan.into(), app: app.into(), hidden: false };
         self.store.create_org(new, self.clock.now_ms()).await.unwrap();
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
@@ -376,24 +379,24 @@ impl World {
     }
 
     /// The `i`th shard that started (from 0), after it started.
-    async fn shard(&self, i: usize) -> Arc<Attached> {
+    pub(crate) async fn shard(&self, i: usize) -> Arc<Attached> {
         let mut count = self.count.clone();
         tokio::time::timeout(HANG_GUARD, count.wait_for(|count| *count > i)).await.expect("the shard started").unwrap();
         Arc::clone(&self.attached.lock().unwrap_or_else(PoisonError::into_inner)[i])
     }
 
     /// The count of shards that started.
-    fn started(&self) -> usize {
+    pub(crate) fn started(&self) -> usize {
         self.attached.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// `get` of `slug`, with the hang guard.
-    async fn get(&self, slug: &str) -> Result<OrgRequest, GetError> {
+    pub(crate) async fn get(&self, slug: &str) -> Result<OrgRequest, GetError> {
         tokio::time::timeout(HANG_GUARD, self.lifecycle.get(slug)).await.expect("the get ended")
     }
 
     /// Opens `slug` with one request, and gives the generation of its shard.
-    async fn open(&self, slug: &str) -> u64 {
+    pub(crate) async fn open(&self, slug: &str) -> u64 {
         self.get(slug).await.unwrap().shard().generation
     }
 
@@ -410,24 +413,24 @@ impl World {
     }
 
     /// The steps of the journal for the org `org`, in order.
-    fn journal_of(&self, org: &str) -> Vec<String> {
+    pub(crate) fn journal_of(&self, org: &str) -> Vec<String> {
         let suffix = format!(" {org}");
         self.journal.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|line| line.ends_with(&suffix)).cloned().collect()
     }
 
     /// The breaches of checklist 2.
-    fn violations(&self) -> Vec<String> {
+    pub(crate) fn violations(&self) -> Vec<String> {
         self.violations.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The operations of the org `slug`: the kind, the state and whether it ended.
-    async fn operations(&self, slug: &str) -> Vec<(String, String, bool)> {
+    pub(crate) async fn operations(&self, slug: &str) -> Vec<(String, String, bool)> {
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
         self.store.operations(&row.id).await.unwrap().into_iter().map(|op| (op.kind, op.state, op.ended_at.is_some())).collect()
     }
 
     /// The generation of the shard of the open org `slug`, or `None` when it is not open.
-    fn open_in(&self, slug: &str) -> Option<u64> {
+    pub(crate) fn open_in(&self, slug: &str) -> Option<u64> {
         match self.lifecycle.route_state(slug) {
             RouteState::Open(handle) => Some(handle.generation),
             _ => None,
@@ -436,13 +439,13 @@ impl World {
 }
 
 /// One operation row of the tests.
-fn op(kind: &str, state: &str, ended: bool) -> (String, String, bool) {
+pub(crate) fn op(kind: &str, state: &str, ended: bool) -> (String, String, bool) {
     (kind.to_string(), state.to_string(), ended)
 }
 
 /// Ends `work` and gives its value, or `None` when `task` ended first (the step that the test waits for did not come):
 /// the caller asserts on it, so a missing step is a failed assertion, not the hang guard.
-async fn until<T, W>(task: &mut tokio::task::JoinHandle<T>, work: impl std::future::Future<Output = W>) -> Option<W> {
+pub(crate) async fn until<T, W>(task: &mut tokio::task::JoinHandle<T>, work: impl std::future::Future<Output = W>) -> Option<W> {
     tokio::time::timeout(HANG_GUARD, async {
         tokio::select! {
             biased;
@@ -455,17 +458,17 @@ async fn until<T, W>(task: &mut tokio::task::JoinHandle<T>, work: impl std::futu
 }
 
 /// Ends the join of a task with the hang guard.
-async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+pub(crate) async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
     tokio::time::timeout(HANG_GUARD, task).await.expect("the task ended").unwrap()
 }
 
 /// `work` with the hang guard.
-async fn guarded<T>(work: impl std::future::Future<Output = T>) -> T {
+pub(crate) async fn guarded<T>(work: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, work).await.expect("the step came")
 }
 
 /// Waits for the first lifecycle event that `pick` takes.
-async fn life_event(events: &mut broadcast::Receiver<LifeEvent>, pick: impl Fn(&LifeEvent) -> bool) -> LifeEvent {
+pub(crate) async fn life_event(events: &mut broadcast::Receiver<LifeEvent>, pick: impl Fn(&LifeEvent) -> bool) -> LifeEvent {
     loop {
         let event = events.recv().await.unwrap();
         if pick(&event) {

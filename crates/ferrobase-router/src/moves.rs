@@ -41,6 +41,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Closed, DRAIN, Entry, Inner, LifeEvent, Lifecycle, OpenOrg, OpenParts, Opener, Route, end_kind};
 use crate::{
+    binaries::BinaryHash,
     fsat,
     packages::OPERATION_RESTORING,
     place::ShardChoice,
@@ -380,12 +381,13 @@ fn copy_listed(
     std::fs::File::from(parent.try_clone()?).sync_all()
 }
 
-/// Removes the snapshot directory of the move `id` of `slug`, with no follow of a link; an absent one is no error.
+/// Removes the entries of the operation `id` of `slug` with the prefix `prefix` ([`entry_names`]), with no follow of a
+/// link; an absent one is no error.
 ///
 /// # Errors
 ///
 /// The error of the system.
-fn remove_snapshot_files(root: &std::path::Path, slug: &str, id: i64) -> std::io::Result<()> {
+pub(super) fn remove_snapshot_files(root: &std::path::Path, slug: &str, prefix: &str, id: i64) -> std::io::Result<()> {
     let slug_path = root.join("control").join("deploy").join(slug);
     match std::fs::symlink_metadata(&slug_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -393,7 +395,7 @@ fn remove_snapshot_files(root: &std::path::Path, slug: &str, id: i64) -> std::io
         Ok(_) => {}
     }
     let slug_dir = fsat::open_dir_path(&slug_path)?;
-    for name in [format!("move-{id}"), format!("move-{id}.part")] {
+    for name in entry_names(prefix, id) {
         fsat::remove_tree(&slug_dir, std::ffi::OsStr::new(&name))?;
     }
     std::fs::File::from(slug_dir).sync_all()
@@ -410,28 +412,97 @@ fn remove_deploy_entry(root: &std::path::Path, slug: &str, name: &str) -> std::i
     std::fs::File::from(slug_dir).sync_all()
 }
 
-/// One entry of `control/deploy/<slug>/` that the sweep checks: `move-<id>` (any kind: a directory, or a link or a
-/// file that has the name of one) or the cut copy `move-<id>.part`.
+/// The trees of `data/` that a move to another binary and a pre-open copy copy as well as the databases (ruling 28
+/// (b)): each goes to `<entry>-<tree>` beside the snapshot `<entry>`.
+pub(super) const TREES: [&str; 2] = ["files", "packages"];
+
+/// One entry of `control/deploy/<slug>/` that the sweep checks: `move-<id>` or `upgrade-<id>` (any kind: a directory,
+/// or a link or a file that has the name of one), the copy of a tree `<that>-files` or `<that>-packages`, or the cut
+/// copy `<one of them>.part`.
 #[derive(Debug, Clone)]
 struct SnapshotEntry {
     slug: String,
     name: String,
+    /// The kind of the operation whose entry this is: [`MOVE_KIND`] or `upgrade_copy`.
+    kind: &'static str,
     id: i64,
     part: bool,
 }
 
 impl SnapshotEntry {
-    /// The entry of the name `name` of the slug `slug`, when the name is `move-<id>` or `move-<id>.part`.
+    /// The entry of the name `name` of the slug `slug`, when the name has one of the forms of [`SnapshotEntry`].
     fn of(slug: &str, name: &str) -> Option<SnapshotEntry> {
-        let rest = name.strip_prefix("move-")?;
-        let (number, part) = match rest.strip_suffix(".part") {
-            Some(number) => (number, true),
+        let (kind, rest) = match name.strip_prefix("move-") {
+            Some(rest) => (MOVE_KIND, rest),
+            None => (super::UPGRADE_COPY_KIND, name.strip_prefix("upgrade-")?),
+        };
+        let (rest, part) = match rest.strip_suffix(".part") {
+            Some(rest) => (rest, true),
             None => (rest, false),
         };
+        let number = TREES.iter().find_map(|tree| rest.strip_suffix(&format!("-{tree}"))).unwrap_or(rest);
         // Only the digits of an id: `move-+1` and `move-01` are no names of the router.
         let id = number.parse::<i64>().ok().filter(|id| *id >= 0 && id.to_string() == number)?;
-        Some(SnapshotEntry { slug: slug.to_string(), name: name.to_string(), id, part })
+        Some(SnapshotEntry { slug: slug.to_string(), name: name.to_string(), kind, id, part })
     }
+}
+
+/// The directory `control/deploy/<slug>/` of the snapshots and copies of the org `slug`.
+pub(super) fn deploy_dir(root: &std::path::Path, slug: &str) -> std::path::PathBuf {
+    root.join("control").join("deploy").join(slug)
+}
+
+/// Copies each tree of [`TREES`] that `data` holds into `<deploy>/<prefix>-<tree>` ([`crate::packages::copy_data`]:
+/// no follow of a link, mode 0700, at most `bound` bytes for each tree), and gives the names of the copied trees.
+///
+/// # Errors
+///
+/// The error of the system; `FileTooLarge` over the bound.
+pub(super) fn copy_trees(data: &std::path::Path, deploy: &std::path::Path, prefix: &str, bound: u64) -> std::io::Result<Vec<String>> {
+    let mut copied = Vec::new();
+    for tree in TREES {
+        let source = data.join(tree);
+        match std::fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        crate::packages::copy_data(&source, &deploy.join(format!("{prefix}-{tree}")), bound)?;
+        copied.push(tree.to_string());
+    }
+    Ok(copied)
+}
+
+/// Puts the trees `trees` back into `data` from `<deploy>/<prefix>-<tree>` ([`crate::packages::restore_data`]), and
+/// removes each other tree of [`TREES`] from `data`: the org had none of it at the copy.
+///
+/// # Errors
+///
+/// The error of the system.
+pub(super) fn restore_trees(data: &std::path::Path, deploy: &std::path::Path, prefix: &str, trees: &[String]) -> std::io::Result<()> {
+    for tree in TREES {
+        if trees.iter().any(|copied| copied == tree) {
+            crate::packages::restore_data(&data.join(tree), &deploy.join(format!("{prefix}-{tree}")))?;
+            continue;
+        }
+        match std::fs::symlink_metadata(data) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        fsat::remove_tree(&fsat::open_dir_path(data)?, std::ffi::OsStr::new(tree))?;
+    }
+    Ok(())
+}
+
+/// The names of the entries of the operation `id` below `control/deploy/<slug>/` with the prefix `prefix` (`move` or
+/// `upgrade`): the snapshot, the copies of [`TREES`], and their cut copies.
+pub(super) fn entry_names(prefix: &str, id: i64) -> Vec<String> {
+    let mut names = vec![format!("{prefix}-{id}")];
+    names.extend(TREES.iter().map(|tree| format!("{prefix}-{id}-{tree}")));
+    let parts: Vec<String> = names.iter().map(|name| format!("{name}.part")).collect();
+    names.extend(parts);
+    names
 }
 
 /// What the sweep of the snapshots leaves out of its list: none of it counts toward [`SWEEP_MOST`].
@@ -504,6 +575,19 @@ struct ClosedNote {
     hash: Option<String>,
     /// Only for the move of `org plan --now` (R1): a move that is no plan change does not touch the plan.
     plan: Option<PlanChange>,
+    /// Only for a move to another binary (9-3 ruling 30): the binary and the copied trees.
+    #[serde(default)]
+    binary: Option<BinaryChange>,
+}
+
+/// The binary of a move to another binary, and the trees of `data/` that it copied (ruling 28 (b)).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BinaryChange {
+    /// The binary of the target (`None`: the default binary); `orgs.binary` gets it when the move is done.
+    to: Option<String>,
+    /// The names of [`TREES`] that the org had at the close, each copied to `move-<id>-<tree>`; a restore puts them back
+    /// and removes a tree that is not listed.
+    trees: Vec<String>,
 }
 
 /// The plans of the plan change of a move (R1).
@@ -527,6 +611,9 @@ pub enum Target {
     Placement,
     /// The running shard with this name, of the key of the org.
     Shard(String),
+    /// A shard of the key of the org with the binary `bin/ferrobase-<hex>` (`None`: the default binary) that the
+    /// placement picks (plan 9-3, ruling 30). `orgs.binary` changes only when the move is done.
+    Binary(Option<BinaryHash>),
 }
 
 /// Where a move takes an org, inside the lifecycle.
@@ -539,6 +626,8 @@ pub(super) enum Dest {
     /// Each shard of the key, also the source (a plan change: it applies the new plan, not a new place), with the plan
     /// before the change: a revert puts it back.
     Plan(Option<String>),
+    /// [`Target::Binary`]: a shard of the key of the org with this binary (`None`: the default binary).
+    Binary(Option<String>),
 }
 
 impl From<Target> for Dest {
@@ -546,6 +635,7 @@ impl From<Target> for Dest {
         match target {
             Target::Placement => Dest::Placement,
             Target::Shard(name) => Dest::Named(name),
+            Target::Binary(hash) => Dest::Binary(hash.map(String::from)),
         }
     }
 }
@@ -619,6 +709,9 @@ pub enum MoveError {
     /// The task of the move stopped (the router stops).
     #[error("the move stopped: {0}")]
     Stopped(String),
+    /// The pre-open copy of a closed org failed (9-3 ruling 31): the org keeps its binary, and its copy is removed.
+    #[error("the pre-open copy failed: {0}")]
+    CopyFailed(String),
 }
 
 impl MoveError {
@@ -639,6 +732,7 @@ impl MoveError {
             MoveError::SnapshotNotKept => "snapshot_not_kept",
             MoveError::Unavailable => "unavailable",
             MoveError::Stopped(_) => "stopped",
+            MoveError::CopyFailed(_) => "copy_failed",
         }
     }
 
@@ -837,10 +931,15 @@ impl Inner {
         let Some(source) = self.open_now(entry).map(|open| open.handle.clone()) else { return Err(MoveError::NotOpen) };
         let old_plan = match &dest {
             Dest::Plan(from) => from.clone(),
-            Dest::Placement | Dest::Named(_) => None,
+            Dest::Placement | Dest::Named(_) | Dest::Binary(_) => None,
+        };
+        let to_binary = match &dest {
+            Dest::Binary(to) => Some(to.clone()),
+            Dest::Placement | Dest::Named(_) | Dest::Plan(_) => None,
         };
         let choice = match dest {
-            Dest::Plan(_) => ShardChoice::Any,
+            // The target has another key: no shard of it is the source.
+            Dest::Plan(_) | Dest::Binary(_) => ShardChoice::Any,
             Dest::Placement => ShardChoice::Except(source.generation),
             Dest::Named(name) if name == source.name => return Err(MoveError::SameShard),
             Dest::Named(name) if !self.placement.runs(&name) => return Err(MoveError::UnknownShard),
@@ -898,22 +997,27 @@ impl Inner {
         // The row still names the build before the move (the open in T builds the new plan); the plan of a plan change
         // is the new one already, so the note takes the plan before it. Only a plan change has plans in its note (R1):
         // the plan of a change of the operator during the move stays.
-        let note = ClosedNote {
+        let mut note = ClosedNote {
             files,
             build: row.build_key.clone(),
             hash: row.inputs_hash.clone(),
             plan: old_plan.map(|before| PlanChange { before, applied: row.plan.clone() }),
+            binary: to_binary.clone().map(|to| BinaryChange { to, trees: Vec::new() }),
         };
-        if let Err(error) = self.keep_snapshot(slug, id, &note).await {
+        if let Err(error) = self.keep_snapshot(slug, id, &mut note).await {
             entry.set(Route::Closed);
             tracing::error!(org = %slug, error = %error, "the snapshot of the moving org was not kept after the close; the org stays closed with the data of its close, and its next request opens it");
             self.end_move(slug, id, MOVE_FAILED, "the snapshot was not kept").await;
             return Err(MoveError::SnapshotNotKept);
         }
-        match self.open_locked(entry, Opener::OwnOperation, &choice).await {
+        // The open in T has the new binary; `orgs.binary` gets it only with the end `done` (9-3 ruling 30).
+        entry.state().move_binary = to_binary.clone();
+        let opened = self.open_locked(entry, Opener::OwnOperation, &choice).await;
+        entry.state().move_binary = None;
+        match opened {
             Ok(parts) => {
                 let shard = parts.handle.name.clone();
-                if !self.end_then_open(entry, parts, id, MOVE_DONE, "").await {
+                if !self.end_then_open_with(entry, parts, id, MOVE_DONE, "", to_binary.as_ref()).await {
                     return Err(MoveError::Store("the end of the move was not written".to_string()));
                 }
                 self.remove_snapshot(slug, id).await;
@@ -930,7 +1034,7 @@ impl Inner {
     /// Step 6 of ruling 24: the directory of the org is with the router's uid (a failed give back is given back now),
     /// the snapshot goes to [`snapshot_dir`], and the row becomes [`MOVE_CLOSED`] with the note `note`. A stop before the
     /// new state leaves the row `started`: the data is then that of the close, and nothing is restored.
-    async fn keep_snapshot(&self, slug: &str, id: i64, note: &ClosedNote) -> Result<(), String> {
+    async fn keep_snapshot(&self, slug: &str, id: i64, note: &mut ClosedNote) -> Result<(), String> {
         let pending = self.pending().get(slug).copied();
         if let Some(slot) = pending {
             self.give_pending(slug, slot).await.map_err(|error| format!("the give back: {error}"))?;
@@ -941,6 +1045,15 @@ impl Inner {
             .await
             .map_err(|error| format!("the move of the snapshot stopped: {error}"))?
             .map_err(|error| format!("the move of the snapshot: {error}"))?;
+        // Ruling 28 (b): a move to another binary copies `files/` and `packages/` too, before the open in T.
+        if let Some(change) = note.binary.as_mut() {
+            let (data, deploy) = (self.org_dir(slug).join("data"), deploy_dir(&self.settings.root, slug));
+            let prefix = format!("move-{id}");
+            change.trees = ferrobase_spawn::spawn_blocking(move || copy_trees(&data, &deploy, &prefix, bound))
+                .await
+                .map_err(|error| format!("the copy of the trees stopped: {error}"))?
+                .map_err(|error| format!("the copy of the trees: {error}"))?;
+        }
         let detail = serde_json::to_string(note).map_err(|error| format!("the note: {error}"))?;
         self.store.set_operation_step(id, MOVE_CLOSED, &detail).await.map_err(|error| format!("the row: {error}"))
     }
@@ -984,10 +1097,18 @@ impl Inner {
             self.give_pending(slug, slot).await.map_err(|error| format!("the give back: {error}"))?;
         }
         let (org, snapshot, files) = (self.org_dir(slug), snapshot_dir(&self.settings.root, slug, id), note.files.clone());
-        ferrobase_spawn::spawn_blocking(move || restore_snapshot(&org, &snapshot, &files))
-            .await
-            .map_err(|error| format!("the restore stopped: {error}"))?
-            .map_err(|error| format!("the restore: {error}"))?;
+        let trees = note.binary.as_ref().map(|change| change.trees.clone());
+        let (deploy, prefix) = (deploy_dir(&self.settings.root, slug), format!("move-{id}"));
+        ferrobase_spawn::spawn_blocking(move || {
+            restore_snapshot(&org, &snapshot, &files)?;
+            match trees {
+                Some(trees) => restore_trees(&org.join("data"), &deploy, &prefix, &trees),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|error| format!("the restore stopped: {error}"))?
+        .map_err(|error| format!("the restore: {error}"))?;
         self.put_back(slug, id, note).await?;
         // The row names the old build: the shard that the placement picks has the old key (ruling 24).
         self.open_locked(entry, Opener::OwnOperation, &ShardChoice::Any).await.map_err(|error| format!("the open: {error}"))
@@ -1036,8 +1157,21 @@ impl Inner {
     /// two never restores an org that served requests. When the end is not written, the org closes in its shard (it
     /// served no request), its route is closed, and the row keeps its state for the next resume. True when it opened.
     async fn end_then_open(&self, entry: &Entry, parts: OpenParts, id: i64, state: &str, note: &str) -> bool {
+        self.end_then_open_with(entry, parts, id, state, note, None).await
+    }
+
+    /// [`Inner::end_then_open`] that sets `orgs.binary` to `binary` with the end (a move to another binary), when given.
+    pub(super) async fn end_then_open_with(
+        &self,
+        entry: &Entry,
+        parts: OpenParts,
+        id: i64,
+        state: &str,
+        note: &str,
+        binary: Option<&Option<String>>,
+    ) -> bool {
         let slug = entry.slug.as_str();
-        if self.end_move(slug, id, state, note).await {
+        if self.end_move_with(slug, id, state, note, binary).await {
             self.set_open(entry, parts);
             return true;
         }
@@ -1068,7 +1202,10 @@ impl Inner {
                 return 0;
             }
         };
-        let kept = match self.store.kept_operations(MOVE_KIND, MOVE_REVERTED, now.saturating_sub(ms(SNAPSHOT_KEEP))).await {
+        // The snapshot of a reverted move and the copy of a reverted upgrade stay [`SNAPSHOT_KEEP`]; the copy of an
+        // upgrade that waits for its first open stays until that open (9-3 ruling 31).
+        let since = now.saturating_sub(ms(SNAPSHOT_KEEP));
+        let kept = match self.kept_entries(since).await {
             Ok(kept) => kept,
             Err(error) => {
                 tracing::warn!(error = %error, "the store cannot read the moves whose snapshots stay; the next sweep tries again");
@@ -1094,18 +1231,19 @@ impl Inner {
         for found in found {
             // The row is read again: a move can start or end after the read of the kept moves.
             let operation = match self.store.operation(found.id).await {
-                Ok(operation) => operation.filter(|operation| operation.kind == MOVE_KIND),
+                Ok(operation) => operation.filter(|operation| operation.kind == found.kind),
                 Err(error) => {
                     tracing::warn!(error = %error, "the store cannot read the row of a move snapshot; the next sweep tries again");
                     return removed;
                 }
             };
             let reason = match operation {
-                None => "no move row names it",
+                None => "no operation row of its kind names it",
                 Some(operation) => match operation.ended_at {
                     None => continue,
-                    Some(_) if found.part => "the copy of an ended move",
-                    Some(_) if operation.state != MOVE_REVERTED => "the move did not end reverted",
+                    Some(_) if found.part => "the copy of an ended operation",
+                    Some(_) if found.kind != MOVE_KIND && operation.state == super::upgrade::UPGRADE_COPIED => continue,
+                    Some(_) if operation.state != MOVE_REVERTED => "the operation did not end reverted",
                     Some(ended) if now >= ended.saturating_add(ms(SNAPSHOT_KEEP)) => "the keep time of the revert is over",
                     Some(_) => continue,
                 },
@@ -1130,11 +1268,20 @@ impl Inner {
         removed
     }
 
+    /// The ids of the operations whose entries below `control/deploy/` the sweep keeps: each move and pre-open copy with
+    /// no end, each that ended `reverted` after `since`, and each pre-open copy that waits for its first open.
+    async fn kept_entries(&self, since: i64) -> Result<BTreeSet<i64>, crate::store::StoreError> {
+        let mut kept = self.store.kept_operations(MOVE_KIND, MOVE_REVERTED, since).await?;
+        kept.extend(self.store.kept_operations(super::UPGRADE_COPY_KIND, MOVE_REVERTED, since).await?);
+        kept.extend(self.store.kept_operations(super::UPGRADE_COPY_KIND, super::upgrade::UPGRADE_COPIED, i64::MIN).await?);
+        Ok(kept)
+    }
+
     /// Removes the snapshot of the move `id` of `slug` and its cut copy; true when they are gone. A failure has one
     /// `warn` line (the sweep tries again).
     pub(super) async fn remove_snapshot(&self, slug: &str, id: i64) -> bool {
         let (root, owned) = (self.settings.root.clone(), slug.to_string());
-        let removed = ferrobase_spawn::spawn_blocking(move || remove_snapshot_files(&root, &owned, id)).await;
+        let removed = ferrobase_spawn::spawn_blocking(move || remove_snapshot_files(&root, &owned, "move", id)).await;
         let error = match removed {
             Ok(Ok(())) => return true,
             Ok(Err(error)) => error.to_string(),
@@ -1178,7 +1325,15 @@ impl Inner {
                     MOVE_CLOSED => (MOVE_DONE, "the org opened in the target"),
                     _ => (MOVE_REVERTED, "the org opened again after the restore"),
                 };
-                if self.end_move(slug, id, state, note).await && state == MOVE_DONE {
+                // A move to another binary that is done gives the org its binary with the end (9-3 ruling 30).
+                let to = operation
+                    .detail
+                    .as_deref()
+                    .and_then(|detail| serde_json::from_str::<ClosedNote>(detail).ok())
+                    .and_then(|note| note.binary)
+                    .map(|change| change.to)
+                    .filter(|_| state == MOVE_DONE);
+                if self.end_move_with(slug, id, state, note, to.as_ref()).await && state == MOVE_DONE {
                     self.remove_snapshot(slug, id).await;
                 }
             }
@@ -1328,8 +1483,18 @@ impl Inner {
     /// Ends the move row `id` of `slug` with `state` and the note `note` (none when empty); a failure has its line. True
     /// when the end is written.
     async fn end_move(&self, slug: &str, id: i64, state: &str, note: &str) -> bool {
+        self.end_move_with(slug, id, state, note, None).await
+    }
+
+    /// [`Inner::end_move`] that sets `orgs.binary` to `binary` in the same transaction, when given (9-3 ruling 30).
+    async fn end_move_with(&self, slug: &str, id: i64, state: &str, note: &str, binary: Option<&Option<String>>) -> bool {
         let detail = (!note.is_empty()).then(|| json!({ "note": note }).to_string());
-        match self.store.end_operation(id, state, self.timer.now_ms(), detail.as_deref()).await {
+        let now = self.timer.now_ms();
+        let ended = match binary {
+            Some(binary) => self.store.end_operation_with_binary(id, state, now, detail.as_deref(), binary.as_deref()).await,
+            None => self.store.end_operation(id, state, now, detail.as_deref()).await,
+        };
+        match ended {
             Ok(()) => true,
             Err(error) => {
                 tracing::error!(org = %slug, operation = id, state, error = %error, "the end of a move cannot be written; the org does not open until it is");

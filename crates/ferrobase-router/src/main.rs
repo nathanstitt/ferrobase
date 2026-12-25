@@ -38,6 +38,11 @@ enum Command {
         #[command(subcommand)]
         op: ShardCommand,
     },
+    /// The rollouts of a binary of <root>/bin/ (named ferrobase-<sha256>).
+    Upgrade {
+        #[command(subcommand)]
+        op: UpgradeCommand,
+    },
     /// The root helper: run it as root (systemd starts it before the router). It serves the router's uid only, on
     /// <root>/helper/helper.sock, and does the steps that need root: the change of owner of a directory, the start of a
     /// child with a uid of the range, a signal to a child, the cgroup files and the seal of a build. It needs Linux and
@@ -234,6 +239,44 @@ enum HostnameCommand {
 }
 
 #[derive(Subcommand)]
+enum UpgradeCommand {
+    /// Starts a rollout: each open org moves to a shard of the binary, each closed org gets a copy and the binary.
+    Start {
+        /// The SHA-256 in lower hex of the binary.
+        #[arg(long)]
+        binary: String,
+        /// The most orgs at one time (default 2, at most router.moves.concurrency).
+        #[arg(long)]
+        parallel: Option<u32>,
+        /// The slugs of the orgs (default: each active org with another binary).
+        #[arg(long, num_args = 1..)]
+        orgs: Option<Vec<String>>,
+    },
+    /// The open (or else the last) rollout and its orgs.
+    Status,
+    /// Halts the active rollout; a step that runs ends first.
+    Halt,
+    /// Makes the halted rollout active again.
+    Resume,
+    /// Moves an org back to the binary that it had at the start of its last rollout.
+    Revert {
+        /// The slug of the org.
+        slug: String,
+    },
+}
+
+/// The admin op of an `upgrade` command.
+fn upgrade_op(command: UpgradeCommand) -> AdminOp {
+    match command {
+        UpgradeCommand::Start { binary, parallel, orgs } => AdminOp::UpgradeStart { binary, parallel, orgs },
+        UpgradeCommand::Status => AdminOp::UpgradeStatus,
+        UpgradeCommand::Halt => AdminOp::UpgradeHalt,
+        UpgradeCommand::Resume => AdminOp::UpgradeResume,
+        UpgradeCommand::Revert { slug } => AdminOp::UpgradeRevert { slug },
+    }
+}
+
+#[derive(Subcommand)]
 enum ShardCommand {
     /// Each shard.
     List,
@@ -317,6 +360,7 @@ async fn run(root: &Path, command: Command) -> ExitCode {
         Command::Org { op } => send(root, org_op(op)).await,
         Command::Shard { op: ShardCommand::List } => send(root, AdminOp::ShardList).await,
         Command::Shard { op: ShardCommand::Drain { name } } => send(root, AdminOp::ShardDrain { name }).await,
+        Command::Upgrade { op } => send(root, upgrade_op(op)).await,
         Command::Helper(args) => {
             init_helper_log();
             match helper::serve(HelperConfig::from_args(root.to_path_buf(), args), std::sync::Arc::new(SystemTimer)).await {

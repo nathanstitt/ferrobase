@@ -30,6 +30,7 @@ use crate::{
     packages::OrgOps,
     place::{Placement, binary_key},
     privileged::{PrivError, Privileged},
+    rollout::Rollouts,
     root::{Root, RootError},
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
@@ -282,6 +283,8 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let snapshots = lifecycle.start_snapshot_sweep().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
+    // The rollouts of a binary of `bin/` (9-3 ruling 30): one at a time, its steps under the org lock.
+    let rollouts = Rollouts::new(store.clone(), lifecycle.clone(), Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
     let hooks: Arc<dyn AdminHooks> = match &tls {
         Some(tls) => Arc::new(TlsHooks::new(Arc::new(ops.clone()), Arc::clone(tls))),
@@ -290,13 +293,17 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer))
         .await?
         .with_hostnames(hostnames.clone())
-        .with_mail_domains(mail_domains.clone());
+        .with_mail_domains(mail_domains.clone())
+        .with_rollouts(rollouts.clone());
     for slug in admin.resume_purges() {
         // `Hostnames::start` and `MailDomains::start` removed the names and the mail domains of the org already.
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
+    // Checklist 24: after the cut moves and copies ended, a rollout that a stop cut goes on.
+    rollouts.resume_after_start().await;
+    drop(ferrobase_spawn::spawn_detached(async move { rollouts.run_until_idle().await }));
     // A purge that a stop cut releases the TLS name of its org too (9-3 ruling 4).
     if let Some(tls) = &tls {
         for slug in admin.resume_purges() {

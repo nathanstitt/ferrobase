@@ -65,6 +65,8 @@ use crate::{
 
 #[path = "moves.rs"]
 mod moves;
+#[path = "upgrade.rs"]
+mod upgrade;
 
 pub use moves::{
     DrainOutcome, END_WAIT, MOVE_CLOSED, MOVE_KIND, MoveError, MoveOutcome, RESTORABLE, RestoreStep, SNAPSHOT_KEEP, SNAPSHOT_SWEEP_EVERY,
@@ -72,6 +74,8 @@ pub use moves::{
 };
 #[cfg(feature = "test-support")]
 pub use moves::{copy_snapshot_files, restore_snapshot_traced};
+use upgrade::upgrade_failure;
+pub use upgrade::{UPGRADE_COPY_KIND, UpgradeStep, upgrade_dir};
 
 /// The drain of a close (ruling 15): the time that the shard gives the requests of the org to end.
 pub const DRAIN: Duration = Duration::from_secs(10);
@@ -377,6 +381,19 @@ struct EntryState {
     last_refusal: Option<String>,
     /// The last failed build at an open (R-11-1): an open with the same stamp in [`BUILD_RETRY`] starts no build.
     failed_build: Option<FailedBuild>,
+    /// The binary of the open in the target of a move to another binary (9-3 ruling 30; `Some(None)`: the default
+    /// binary). The open uses it in place of `orgs.binary`, which changes only when the move is done.
+    move_binary: Option<Option<String>>,
+}
+
+impl Entry {
+    /// `row` with the binary of the move of this org, when a move to another binary opens it.
+    fn with_move_binary(&self, mut row: OrgRow) -> OrgRow {
+        if let Some(binary) = self.state().move_binary.clone() {
+            row.binary = binary;
+        }
+        row
+    }
 }
 
 /// A failed build at an open (R-11-1).
@@ -1260,6 +1277,7 @@ impl Inner {
                     last_request_ms: i64::MIN,
                     last_refusal: None,
                     failed_build: None,
+                    move_binary: None,
                 }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
@@ -1342,16 +1360,26 @@ impl Inner {
         }
         self.emit(|| LifeEvent::OpenStarts { slug: slug.to_string() });
         let row = match self.store.org_by_slug(slug).await {
-            Ok(Some(row)) if routable(&row) || (for_op && op_openable(&row)) => row,
+            Ok(Some(row)) if routable(&row) || (for_op && op_openable(&row)) => entry.with_move_binary(row),
             Ok(_) => return Err(GetError::Unknown),
             Err(error) => {
                 tracing::error!(org = %slug, error = %error, "the store cannot read an org for its open");
                 return Err(unavailable());
             }
         };
+        // The first open after a pre-open copy checks the new binary (9-3 ruling 31).
+        let upgrade = if opener == Opener::Request { self.copied_upgrade(&row).await } else { None };
         match self.open_row(entry, opener, &row, choice).await {
-            Ok(open) => Ok(open),
+            Ok(open) => {
+                if let Some(copied) = upgrade {
+                    self.upgrade_opened(&row, &copied).await;
+                }
+                Ok(open)
+            }
             Err(Refusal { reason, error }) => {
+                if let Some(copied) = upgrade.filter(|_| upgrade_failure(&reason)) {
+                    self.upgrade_failed(entry, &row, &copied, &reason).await;
+                }
                 self.refused(entry, &row.id, &reason).await;
                 Err(error)
             }
@@ -1393,7 +1421,7 @@ impl Inner {
         }
         self.free_holder(slug).await.map_err(|error| Refusal { reason: "held".into(), error })?;
         let contents = self.files_now(row, plan).await?;
-        let stamp = self.builds.stamp(&OrgFiles::hash_contents(&contents));
+        let stamp = self.builds.stamp_for(&OrgFiles::hash_contents(&contents), row.binary.as_deref());
         // Ruling 10, R-11-1: a change of the plan, of an env source or of the binary since the build gives another
         // stamp; the open builds first, under the org lock and in the pool of the builds, so the old build is never
         // used with the new inputs. The build writes the org files.
@@ -1496,7 +1524,7 @@ impl Inner {
                 entry.state().failed_build = None;
                 tracing::info!(org = %slug, build = %key, "the org is built for its open");
                 match self.store.org_by_slug(slug).await {
-                    Ok(Some(row)) => Ok(row),
+                    Ok(Some(row)) => Ok(entry.with_move_binary(row)),
                     Ok(None) => Err(Refusal::new(REFUSED_STORE)),
                     Err(error) => {
                         tracing::error!(org = %slug, error = %error, "the store cannot read an org after its build");

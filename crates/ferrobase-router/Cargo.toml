@@ -37,6 +37,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-log = { path = "../ferrobase-log" }
 # `store.rs`: the writer thread and the blocking reads of the control store.
 ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `upgrade.rs`: the pre-open copy of the databases of a closed org (9-3 ruling 31, `ferrobase_backup::copy`).
+ferrobase-backup = { path = "../ferrobase-backup" }
 # `store.rs`: the random part of an org id.
 getrandom.workspace = true
 # `backups.rs`: `CronSpec::next_after` of `backup.schedule` (ruling 22); `create.rs` and `packages.rs`: the

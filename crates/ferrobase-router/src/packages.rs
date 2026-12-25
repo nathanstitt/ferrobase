@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::{
     admin::{AdminError, AdminHooks, HookError, HookFuture, OpFuture, PackageCommand, PackageOp},
+    binaries::BinaryHash,
     builds::{BuildError, Builds},
     cgroup::Limits,
     forms::{Hidden, SpawnForm, check_package},
@@ -288,6 +289,11 @@ impl OrgOps {
             inner.lifecycle.resolve_move(&row.slug, operation).await;
             return;
         }
+        // A pre-open copy of a rollout (9-3 checklist 24): the org did not get its new binary; its copy goes.
+        if operation.kind == crate::lifecycle::UPGRADE_COPY_KIND {
+            inner.lifecycle.resolve_upgrade_copy(&row.slug, operation).await;
+            return;
+        }
         let (root, id) = (&inner.settings.root, operation.id);
         let end = |state: &'static str, note: &'static str| async move {
             let detail = json!({ "error": note }).to_string();
@@ -535,7 +541,8 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
         files_gone: op.files_gone,
         env,
         limits: None,
-        binary: None,
+        // The package job runs the binary of the org (9-3 ruling 29).
+        binary: org.binary.as_deref().and_then(BinaryHash::parse),
     };
     // The router's own check of the form, with the limits that the run gives it (G8); the helper checks it again.
     let mut probe = form.clone();

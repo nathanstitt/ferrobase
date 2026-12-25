@@ -21,6 +21,7 @@ use tokio::sync::{Notify, broadcast, watch};
 
 pub use self::client::{ControlAnswer, ShardClient, ShardRefusal};
 use crate::{
+    binaries::BinaryHash,
     cgroup::Limits,
     forms::Hidden,
     helper::checks::CGROUP_CONTROLLERS,
@@ -540,7 +541,16 @@ impl Shards {
     /// A [`SuperviseError`]: a full table or uid range, a back-off, a failed step, or a bad or missing ready line (the
     /// shard is then killed).
     pub async fn start(&self, key: &ShardKey, cap: usize) -> Result<ShardHandle, SuperviseError> {
-        child::start(&self.inner, key, cap).await
+        child::start(&self.inner, key, cap, None).await
+    }
+
+    /// [`Shards::start`] of the binary `file` of `bin/` (plan 9-3, ruling 29); `None` is the `ferrobase` binary.
+    ///
+    /// # Errors
+    ///
+    /// As [`Shards::start`]; a binary that fails its check at the spawn is `bad_path`.
+    pub async fn start_with(&self, key: &ShardKey, cap: usize, file: Option<BinaryHash>) -> Result<ShardHandle, SuperviseError> {
+        child::start(&self.inner, key, cap, file).await
     }
 
     /// Stops the shard of `handle` with SIGTERM: its end gives its directories back and frees its slot. A shard of

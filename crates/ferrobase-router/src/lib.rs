@@ -36,6 +36,7 @@ pub mod place;
 pub mod private_temp;
 pub mod privileged;
 mod reap;
+pub mod rollout;
 pub mod root;
 pub mod serve;
 pub mod settings;

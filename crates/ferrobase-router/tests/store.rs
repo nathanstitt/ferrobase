@@ -621,34 +621,39 @@ async fn t24_rollout_rows() {
     assert!(matches!(store.set_rollout_org(first + 7, &acme.id, RolloutOrgState::Passed, 63, None).await, Err(StoreError::UnknownRollout)));
     store.set_rollout_state(first, RolloutState::Halted, 70, Some("beta reverted")).await.unwrap();
 
-    // A halted rollout is not active: a second one can start; the first cannot be active again while it runs.
-    let second = store.start_rollout(BINARY_A, 1, std::slice::from_ref(&beta.id), 80).await.unwrap();
-    let error = store.set_rollout_state(first, RolloutState::Active, 81, None).await.unwrap_err();
+    // Task 10: one rollout that is active or halted at a time. A halted rollout keeps its place: a second one does not
+    // start; the halted one can be active again.
+    let error = store.start_rollout(BINARY_A, 1, std::slice::from_ref(&beta.id), 80).await.unwrap_err();
     assert!(matches!(error, StoreError::RolloutActive), "{error:?}");
-    assert_eq!(store.rollout(first).await.unwrap().unwrap().state, RolloutState::Halted);
-    store.set_rollout_state(second, RolloutState::Done, 90, None).await.unwrap();
-    // A done rollout has ended: it does not change again.
-    let error = store.set_rollout_state(second, RolloutState::Active, 91, None).await.unwrap_err();
+    assert_eq!(store.rollouts().await.unwrap().len(), 1, "the refused start wrote no row");
+    store.set_rollout_state(first, RolloutState::Active, 81, None).await.unwrap();
+    store.set_rollout_state(first, RolloutState::Halted, 82, Some("beta reverted")).await.unwrap();
+    assert_eq!(store.open_rollout().await.unwrap().map(|row| row.id), Some(first), "the halted rollout is the open one");
+    store.set_rollout_state(first, RolloutState::Done, 85, None).await.unwrap();
+    assert_eq!(store.open_rollout().await.unwrap(), None);
+    // A done rollout has ended: its rows and its state do not change again.
+    let error = store.set_rollout_state(first, RolloutState::Active, 86, None).await.unwrap_err();
     assert!(matches!(error, StoreError::UnknownRollout), "{error:?}");
     assert_eq!(error.code(), "unknown_rollout");
+    let error = store.set_rollout_org(first, &acme.id, RolloutOrgState::Failed, 86, None).await.unwrap_err();
+    assert!(matches!(error, StoreError::UnknownRollout), "an org row of a done rollout: {error:?}");
+    // The twin: after the end of the first, a second rollout starts.
+    let second = store.start_rollout(BINARY_A, 1, std::slice::from_ref(&beta.id), 90).await.unwrap();
     assert!(matches!(store.set_rollout_state(second + 1, RolloutState::Halted, 91, None).await, Err(StoreError::UnknownRollout)));
 
     // Each row survives a reopen of the store.
     drop(store);
     let store = Store::open_file(&path).unwrap();
-    assert_eq!(
-        store.rollout(first).await.unwrap(),
-        Some(RolloutRow { state: RolloutState::Halted, detail: Some("beta reverted".to_owned()), ..started.clone() })
-    );
+    assert_eq!(store.rollout(first).await.unwrap(), Some(RolloutRow { state: RolloutState::Done, ended_at: Some(85), ..started.clone() }));
     assert_eq!(
         store.rollout(second).await.unwrap(),
         Some(RolloutRow {
             id: second,
             binary: BINARY_A.to_owned(),
-            state: RolloutState::Done,
+            state: RolloutState::Active,
             parallel: 1,
-            started_at: 80,
-            ended_at: Some(90),
+            started_at: 90,
+            ended_at: None,
             detail: None
         })
     );
@@ -661,10 +666,7 @@ async fn t24_rollout_rows() {
     .into();
     assert_eq!(seen, want);
     assert_eq!(store.rollouts().await.unwrap().iter().map(|row| row.id).collect::<Vec<_>>(), vec![first, second]);
-    // The halted rollout can resume now that no other is active.
-    store.set_rollout_state(first, RolloutState::Active, 100, None).await.unwrap();
-    let resumed = store.rollout(first).await.unwrap().unwrap();
-    assert_eq!((resumed.state, resumed.ended_at), (RolloutState::Active, None));
+    assert_eq!(store.open_rollout().await.unwrap().map(|row| row.id), Some(second));
 }
 
 /// T25: the binary of an org (9-3 ruling 30): none by default (the default binary), then the one that `set_binary`

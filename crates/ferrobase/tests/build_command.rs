@@ -809,6 +809,27 @@ fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
     assert!(json(&ok)["peakMemoryBytes"].as_u64().unwrap() < 100_000 * 1024 * 1024);
 }
 
+/// The regression of the memory limit on Linux: the peak of the build is its own, not the peak of its parent. Before
+/// the fix the build read `ru_maxrss`, which Linux carries over the fork and the exec, so a build that a large router
+/// starts failed `memory_limit` at once. Here the parent touches more memory than the limit before the start.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_limit_does_not_count_the_peak_of_the_parent() {
+    let app = example_copy();
+    let parent = ferrobase_testlog::private_tempdir();
+    let target = parent.path().join("web");
+    let first = build(app.path(), &target, &["--json", "--max-memory", "100000"]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let own_mb = json(&first)["peakMemoryBytes"].as_u64().unwrap() >> 20;
+    std::fs::remove_dir_all(&target).unwrap();
+    // The limit has room above the build's own peak, and the parent holds more than the limit.
+    let limit_mb = own_mb + 256;
+    let large = vec![1u8; usize::try_from((limit_mb + 256) << 20).unwrap()];
+    let again = build(app.path(), &target, &["--json", "--max-memory", &limit_mb.to_string()]);
+    assert_eq!(again.status.code(), Some(0), "the build of a large parent: {}\n{}", stdout(&again), stderr(&again));
+    assert!(std::hint::black_box(&large).iter().step_by(4096).all(|byte| *byte == 1));
+}
+
 #[test]
 fn json_output_has_no_absolute_path_of_the_machine() {
     let app = example_copy();
