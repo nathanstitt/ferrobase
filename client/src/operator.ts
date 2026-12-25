@@ -166,7 +166,10 @@ export interface Operator {
     /** The live grants of the user, with no secret. */
     grants(): Promise<readonly GrantView[]>
     revokeGrant(id: string): Promise<void>
-    /** The run `id`. With `since`, the server answers when the run has a greater `rev`, or after at most 25 s. */
+    /**
+     * The run `id`. With `since`, the server answers when the run has a greater `rev`, or after at most 25 s. An abort
+     * of `signal` rejects with an error whose `name` is `AbortError`.
+     */
     run(id: string, options?: { since?: number; signal?: AbortSignal }): Promise<OperatorRun>
     /** Newest start first. */
     runs(query?: { group?: string; before?: string; limit?: number }): Promise<OperatorPage<'runs', OperatorRun>>
@@ -221,6 +224,13 @@ function withQuery(path: string, query: Record<string, string | number | undefin
     return text === '' ? path : `${path}?${text}`
 }
 
+/** The error of an aborted call. React Native can have no `DOMException`, so it is an `Error` with the name. */
+function abortError(): Error {
+    const error = new Error('The operator call was aborted')
+    error.name = 'AbortError'
+    return error
+}
+
 export function createOperator(options: OperatorOptions): Operator {
     async function request(method: string, path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
         const headers: Record<string, string> = {}
@@ -234,14 +244,22 @@ export function createOperator(options: OperatorOptions): Operator {
             }
             headers['x-ferrobase-step-up'] = grant
         }
+        if (signal?.aborted) throw abortError()
         // Not as a method of `options`: the `fetch` of a browser refuses another `this`.
         const { fetch } = options
-        const response = await fetch(`${BASE}${path}`, {
-            method,
-            headers,
-            body: body === undefined ? undefined : JSON.stringify(body),
-            signal,
-        })
+        let response: Response
+        try {
+            response = await fetch(`${BASE}${path}`, {
+                method,
+                headers,
+                body: body === undefined ? undefined : JSON.stringify(body),
+                signal,
+            })
+        } catch (error) {
+            // A fetch rejects an abort with the signal's `reason`. The AbortSignal polyfill of React Native has none.
+            if (signal?.aborted) throw abortError()
+            throw error
+        }
         return answerOf(response)
     }
     const get = (path: string, signal?: AbortSignal) => request('GET', path, undefined, signal)
