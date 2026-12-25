@@ -23,7 +23,7 @@ pub fn users() -> (CollectionName, Collection) {
 }
 
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, max_bytes: None }
 }
 
 /// A collection with these fields and the implicit `id`, and no rules.
@@ -105,7 +105,7 @@ fn build_field(spec: &FieldSpec, targets: &[CollectionName]) -> Field {
             (!json.is_null()).then_some(Value::Json(json))
         }
     };
-    let mut field = Field { field_type, required: spec.required, default, read: None, write: None };
+    let mut field = Field { field_type, required: spec.required, default, read: None, write: None, max_bytes: None };
     if let FieldType::Relation { target, .. } = &field.field_type {
         let on_delete = match spec.on_delete {
             0 => OnDelete::Restrict,

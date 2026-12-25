@@ -289,6 +289,8 @@ pub struct Field {
     pub read: Option<Expr>,
     /// Who may change the field's value: a condition on the user and the row. `None`: every user who may write the row.
     pub write: Option<Expr>,
+    /// The most UTF-8 bytes of a text value; `None`: no limit. Only a text field has one.
+    pub max_bytes: Option<u64>,
 }
 
 impl Field {
@@ -891,8 +893,8 @@ const FILE_DEFAULT: &str = "a file field cannot have a default";
 /// holds exactly.
 pub(crate) const MAX_SAFE_INTEGER_BYTES: u64 = 9_007_199_254_740_991;
 
-/// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
-fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+/// The `maxBytes` of a file or text field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
+fn field_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
     let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}");
     match json {
         serde_json::Value::Null => Ok(None),
@@ -1100,8 +1102,8 @@ fn compile_field(
         if public.is_some() {
             return Err(only("public", "file"));
         }
-        if max_bytes.is_some() {
-            return Err(only("maxBytes", "file"));
+        if max_bytes.is_some() && field_type != "text" {
+            return Err(only("maxBytes", "text or file"));
         }
         if types.is_some() {
             return Err(only("types", "file"));
@@ -1110,6 +1112,11 @@ fn compile_field(
             return Err(only("thumbs", "file"));
         }
     }
+    // A file field takes its own `maxBytes` into its options below.
+    let text_max_bytes = match &max_bytes {
+        Some(json) if field_type == "text" => field_max_bytes(json.clone())?,
+        _ => None,
+    };
     let field_type = match field_type.as_str() {
         "text" => FieldType::Text,
         "int" => FieldType::Int,
@@ -1119,7 +1126,7 @@ fn compile_field(
         "json" => FieldType::Json,
         "file" => FieldType::File(FileOptions {
             public: public.ok_or("a field of type file needs \"public\"")?,
-            max_bytes: file_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
+            max_bytes: field_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
             types: types.ok_or("a field of type file needs \"types\"")?,
             thumbs: thumbs.ok_or("a field of type file needs \"thumbs\"")?,
         }),
@@ -1146,7 +1153,7 @@ fn compile_field(
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default, read, write })
+    Ok(Field { field_type, required, default, read, write, max_bytes: text_max_bytes })
 }
 
 /// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
@@ -1165,7 +1172,7 @@ fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
 
 /// The implicit `id` field of every collection. It has no field rules.
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, max_bytes: None }
 }
 
 /// The checks of one field that need no other collection.

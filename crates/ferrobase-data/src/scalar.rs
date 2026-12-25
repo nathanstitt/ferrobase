@@ -83,8 +83,14 @@ fn type_name(field_type: &FieldType) -> String {
 /// normalized for its field first (the write path's `normalize_value`). The one rule for a row value
 /// (of an insert, an update or a hook) and for a default: the int and date ranges, the enum values,
 /// the depth and the numbers of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
-/// no SQL literal can hold one).
+/// no SQL literal can hold one). A text also stays within the `max_bytes` of its field.
 pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
+    if let (FieldType::Text, Some(max), Value::Text(text)) = (&field.field_type, field.max_bytes, value) {
+        let bytes = text.len();
+        if u64::try_from(bytes).map_or(true, |bytes| bytes > max) {
+            return Some(format!("is {bytes} bytes of text; the most is {max}"));
+        }
+    }
     let fits = match (&field.field_type, value) {
         (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
         (FieldType::Int, Value::Int(int)) => (-MAX_INT..=MAX_INT).contains(int),
@@ -420,7 +426,8 @@ mod tests {
     #[test]
     fn a_file_value_is_null_or_a_ulid() {
         let options = crate::schema::FileOptions { public: false, max_bytes: None, types: vec![], thumbs: vec![] };
-        let field = Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None };
+        let field =
+            Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None, max_bytes: None };
         let ulid = "01J00000000000000000000000";
         assert_eq!(value_problem(&field, &Value::Null), None);
         assert_eq!(value_problem(&field, &Value::Text(ulid.into())), None);

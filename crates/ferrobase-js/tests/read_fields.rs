@@ -81,6 +81,11 @@ fn server(body: &str) -> Server {
 
 /// [`server`] whose write runtimes have `runtime_memory` bytes; the shared calls keep `support::CALL_MEMORY`.
 fn server_with_runtime_memory(runtime_memory: usize, body: &str) -> Server {
+    server_of(schema, runtime_memory, &format!("{PRELUDE}{body}"))
+}
+
+/// The server of the whole module `source` on the schema that `schema` gives.
+fn server_of(schema: fn() -> Schema, runtime_memory: usize, source: &str) -> Server {
     events::start();
     let timer = TestTimer::held();
     let settings = PoolSettings {
@@ -93,7 +98,7 @@ fn server_with_runtime_memory(runtime_memory: usize, body: &str) -> Server {
         after_calls: 4,
         ..PoolSettings::default()
     };
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle(source), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -328,4 +333,54 @@ jobs.define('titles', async () => {
     }
     assert_eq!(server.ran("bounded"), Ok(json!(["result_too_large", true])));
     assert_eq!(server.ran("titles"), Ok(json!([ROWS, 0])));
+}
+
+/// Notes whose `body` holds at most 10 bytes of text.
+fn limited_schema() -> Schema {
+    const LIMITED: &str = r#"{
+        "formatVersion": 6,
+        "collections": {
+            "notes": {
+                "fields": {
+                    "title": { "type": "text", "required": true },
+                    "body": { "type": "text", "required": false, "maxBytes": 10 }
+                },
+                "indexes": [],
+                "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+            }
+        }
+    }"#;
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), LIMITED).unwrap()
+}
+
+#[test]
+fn each_write_of_server_code_above_max_bytes_is_invalid_row_with_the_field() {
+    let source = format!(
+        "import {{ hooks, jobs, db }} from 'ferrobase:server'
+const ID = '{id}'
+const LONG = 'x'.repeat(11)
+hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'hook') record.body = LONG }})
+const refused = async (write) => {{
+    try {{ await write() }} catch (e) {{ return [e.code, e.field] }}
+    return 'no error'
+}}
+jobs.define('writes', async () => {{
+    await db.create('notes/notes', {{ id: ID, title: 't', body: '0123456789' }})
+    const user = {{ id: '{user}', role: 'member' }}
+    const codes = [
+        await refused(() => db.create('notes/notes', {{ title: 't', body: LONG }})),
+        await refused(() => db.transaction((tx) => tx.update('notes/notes', ID, {{ body: LONG }}))),
+        await refused(() => db.batch([{{ update: 'notes/notes', id: ID, set: {{ body: LONG }} }}])),
+        await refused(() => db.as(user).update('notes/notes', ID, {{ body: LONG }})),
+        await refused(() => db.create('notes/notes', {{ title: 'hook', body: 'short' }})),
+    ]
+    return [codes, (await db.find('notes/notes')).map((r) => r.body)]
+}})
+",
+        id = test_id("n1"),
+        user = test_id("u1"),
+    );
+    let server = server_of(limited_schema, support::CALL_MEMORY, &source);
+    let refused = json!(["invalid_row", "body"]);
+    assert_eq!(server.ran("writes"), Ok(json!([[refused, refused, refused, refused, refused], ["0123456789"]])));
 }
