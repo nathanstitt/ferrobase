@@ -667,17 +667,25 @@ fn built(
 }
 
 /// Hands the built mail to the transport: SMTP sends `message`; capture drops it and writes the line of `outgoing`.
+/// `budget` is the part of the byte budget of the send: it is held until the transport ends.
 async fn dispatch(
     transport: Transport,
     (outgoing, message): (OutgoingMail, Formatted),
+    budget: OwnedSemaphorePermit,
     origin: String,
     recipients: u32,
 ) -> Result<AppMailSent, AppMailRefusal> {
     match transport {
         Transport::Capture(capture) => {
             drop(message);
-            // The hash of the attachments and the write of the capture file block, so they run on a blocking thread.
-            let written = ferrobase_log::spawn_blocking(move || capture.send(captured(outgoing, origin))).await;
+            // The hash of the attachments and the write of the capture file block, so they run on a blocking thread. The
+            // closure holds the part of the budget: a dropped call does not end the blocking work, so the part comes back
+            // only when the work ends.
+            let written = ferrobase_log::spawn_blocking(move || {
+                let _budget = budget;
+                capture.send(captured(outgoing, origin))
+            })
+            .await;
             match written {
                 // The capture transport refuses no recipient (ruling R8).
                 Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None, recipients, refused: Vec::new() }),
@@ -685,6 +693,8 @@ async fn dispatch(
             }
         }
         Transport::Smtp(parts) => {
+            // A dropped call ends its send (`send_watched` aborts its task), so the future can hold the part of the budget.
+            let _budget = budget;
             // The address texts of the request in the order of the envelope that `build` makes: to, then cc, then bcc.
             let addresses: Vec<String> =
                 outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc).map(|recipient| recipient.address.to_string()).collect();
@@ -718,7 +728,8 @@ fn refused_addresses(addresses: &[String], refused: &[usize]) -> Result<Vec<Stri
 
 /// One mail of server code, after the limits and the rate. The order: the addresses, the content, the byte budget, the
 /// build and the size (on each transport, so capture refuses what SMTP refuses), the transport. The part of the budget
-/// is held until the transport ends, and comes back on each path (the permit is dropped).
+/// is held until the transport ends, and comes back on each path (the permit is dropped). The blocking build and the
+/// blocking capture write hold it in their closures, so a dropped call gives it back only when that work ends.
 async fn deliver(
     transport: Transport,
     templates: Arc<Templates>,
@@ -757,11 +768,16 @@ async fn deliver(
         Transport::Capture(capture) => (capture.from.clone(), true),
         Transport::Smtp(parts) => (parts.from.clone(), false),
     };
-    let _budget = budget.take(estimated_bytes(&outgoing)).await?;
-    let checked = ferrobase_log::spawn_blocking(move || built(&sender, outgoing, max_message_bytes, keep_attachments))
-        .await
-        .map_err(|_| deferred_mail("build", "the message cannot be built"))??;
-    let sent = dispatch(transport, checked, origin_value, recipients).await?;
+    let part = budget.take(estimated_bytes(&outgoing)).await?;
+    // The build closure holds the part: a dropped call does not end the blocking build, so the part comes back only when
+    // the build ends (a refused build drops it there).
+    let (checked, part) = ferrobase_log::spawn_blocking(move || {
+        let checked = built(&sender, outgoing, max_message_bytes, keep_attachments);
+        checked.map(|checked| (checked, part))
+    })
+    .await
+    .map_err(|_| deferred_mail("build", "the message cannot be built"))??;
+    let sent = dispatch(transport, checked, part, origin_value, recipients).await?;
     tracing::debug!(kind = "app", transport = sent.transport, "a mail of server code was sent");
     Ok(sent)
 }

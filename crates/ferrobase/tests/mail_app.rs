@@ -14,8 +14,8 @@ use ferrobase_auth::mail::{AUTH_TEMPLATES, Mail, MailKind};
 use ferrobase_data::PackageName;
 use ferrobase_data::TestClock;
 use ferrobase_js::mail::{
-    AppMail, AppMailAttachment, AppMailContent, AppMailRefusal, AppMailRequest, AppMailSent, MailAutoSubmitted, MailHeader, MailOrigin,
-    MailRecipient,
+    AppMail, AppMailAttachment, AppMailContent, AppMailFuture, AppMailRefusal, AppMailRequest, AppMailSent, MailAutoSubmitted, MailHeader,
+    MailOrigin, MailRecipient,
 };
 use ferrobase_mail::sink::{RcptRefusal, SinkEvent, SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::Security;
@@ -879,6 +879,70 @@ async fn a_build_waits_for_the_byte_budget() {
     assert_eq!(sink.messages().len(), 3);
     assert_eq!(*service.budget_waiting().borrow(), 0);
     assert_eq!(service.budget_free_kib(), 4096, "each send gave its part back");
+}
+
+/// Queues a blocking task that holds the one blocking thread of the runtime until `release` sends (or is dropped);
+/// `entered` ends when the task runs.
+fn queue_holder() -> (std::sync::mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (enter, entered) = tokio::sync::oneshot::channel();
+    drop(ferrobase_log::spawn_blocking(move || {
+        let _ = enter.send(());
+        let _ = held.recv();
+    }));
+    (release, entered)
+}
+
+/// Polls `send` one time; true when it is pending.
+async fn pending_after_one_poll(send: &mut AppMailFuture) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx).is_pending())).await
+}
+
+/// Ends when the blocking tasks queued before it have run (the one blocking thread takes them in order).
+async fn blocking_queue_ran() {
+    guarded("the queue of the blocking thread", ferrobase_log::spawn_blocking(|| ())).await.unwrap();
+}
+
+/// A review minor of the fix wave: the part of the byte budget of a send is held by the blocking work of its build and
+/// of its capture write. A dropped call does not end that work, so its part comes back only when the work ends. The
+/// runtime has one blocking thread, which the test holds, so each step of the work waits in the queue while the call is
+/// dropped.
+#[test]
+fn a_dropped_send_gives_its_budget_back_when_its_blocking_work_ends() {
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let scene = scene(&MailSettings::default());
+        let service = scene.service.clone();
+        let full = service.budget_free_kib();
+
+        // The call is dropped while its build waits for the blocking thread.
+        let (release, entered) = queue_holder();
+        guarded("the holder runs", entered).await.unwrap();
+        let mut send = AppMail::send(&*service, with_binary(1_200_000));
+        assert!(pending_after_one_poll(&mut send).await, "the build waits for the blocking thread");
+        assert!(service.budget_free_kib() < full, "the send holds its part");
+        drop(send);
+        assert!(service.budget_free_kib() < full, "the queued build holds the part of a dropped call");
+        release.send(()).unwrap();
+        blocking_queue_ran().await;
+        assert_eq!(service.budget_free_kib(), full, "the part comes back when the build ends");
+
+        // The call is dropped while its capture write waits for the blocking thread.
+        let (release, entered) = queue_holder();
+        guarded("the holder runs", entered).await.unwrap();
+        let mut send = AppMail::send(&*service, with_binary(1_200_000));
+        assert!(pending_after_one_poll(&mut send).await, "the build waits for the blocking thread");
+        let (release_write, built) = queue_holder();
+        release.send(()).unwrap();
+        // The second holder runs after the build: the build has ended.
+        guarded("the build ends", built).await.unwrap();
+        assert!(pending_after_one_poll(&mut send).await, "the capture write waits for the blocking thread");
+        drop(send);
+        assert!(service.budget_free_kib() < full, "the queued capture write holds the part of a dropped call");
+        release_write.send(()).unwrap();
+        blocking_queue_ran().await;
+        assert_eq!(service.budget_free_kib(), full, "the part comes back when the capture write ends");
+    });
 }
 
 /// S2: the budget comes back on each error path (a mail over `mail.maxMessageBytes` after the build, a refusal of the

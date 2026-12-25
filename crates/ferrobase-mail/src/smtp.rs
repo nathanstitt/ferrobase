@@ -421,7 +421,10 @@ impl SmtpSender {
     pub fn send_blocking(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
         let (answer, receive) = std::sync::mpsc::channel();
         let inner = self.inner.clone();
-        let message = Formatted::new(&message);
+        let formatted = Formatted::new(&message);
+        // The formatted copy holds the bytes of the send; the `Message` is not needed after it (as in `send`).
+        drop(message);
+        let message = formatted;
         let work = async move {
             let _ = answer.send(run(inner, lane, message, Arc::new(AtomicBool::new(false))).await);
         };

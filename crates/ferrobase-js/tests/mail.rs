@@ -898,11 +898,12 @@ const HIDDEN_RANGES: [(u32, u32); 28] = [
     (0xe0100, 0xe01ef),
 ];
 
-/// The characters just outside each range of the set.
-const JUST_OUTSIDE: [u32; 46] = [
+/// The characters just outside each range of the set: the twin of each edge that is not in another range.
+const JUST_OUTSIDE: [u32; 54] = [
     0x20, 0x7e, 0xa0, 0xac, 0xae, 0x034e, 0x0350, 0x05ff, 0x0606, 0x061b, 0x061d, 0x06dc, 0x06de, 0x070e, 0x0710, 0x088f, 0x0892, 0x08e1,
-    0x08e3, 0x115e, 0x1161, 0x180d, 0x180f, 0x200a, 0x2027, 0x202f, 0x205f, 0x2065, 0x2070, 0x27ff, 0x2801, 0x3163, 0x3165, 0xfdff, 0xfe10,
-    0xfefe, 0xff00, 0xfff8, 0xfffc, 0x110bc, 0x1342f, 0x13440, 0x1d172, 0x1d17b, 0xe0080, 0xe01f0,
+    0x08e3, 0x115e, 0x1161, 0x180d, 0x180f, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2065, 0x2070, 0x27ff, 0x2801, 0x3163, 0x3165, 0xfdff,
+    0xfe10, 0xfefe, 0xff00, 0xfff8, 0xfffc, 0x110bc, 0x110be, 0x110cc, 0x110ce, 0x1342f, 0x13440, 0x1bc9f, 0x1bca4, 0x1d172, 0x1d17b,
+    0xdffff, 0xe0080, 0xe00ff, 0xe01f0,
 ];
 
 /// G14 and the final fix M1: the JS half has the set of the Rust read and of the builder: the first and the last
@@ -912,6 +913,16 @@ async fn the_hidden_set_of_the_js_half() {
     let inside: Vec<u32> = HIDDEN_RANGES.iter().flat_map(|&(first, last)| [first, last]).collect();
     let is_hidden = |code: u32| ferrobase_js::mail::hidden_in_header(char::from_u32(code).unwrap());
     assert!(inside.iter().all(|&code| is_hidden(code)) && !JUST_OUTSIDE.iter().any(|&code| is_hidden(code)), "the lists are the set");
+    // Each edge of each range has its twin: the character just before the first and just after the last, when that
+    // character is not in another range.
+    let twins: Vec<u32> = HIDDEN_RANGES
+        .iter()
+        .flat_map(|&(first, last)| [first.checked_sub(1), Some(last + 1)])
+        .flatten()
+        .filter(|&code| !is_hidden(code))
+        .collect();
+    let missing: Vec<String> = twins.iter().filter(|code| !JUST_OUTSIDE.contains(code)).map(|code| format!("{code:#x}")).collect();
+    assert!(missing.is_empty(), "the edges with no twin outside: {missing:?}");
     let server = server(
         r"
         jobs.define('j', async ({ payload }) => {
