@@ -7,7 +7,10 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use ferrobase::operator_http::{POLL_WAIT, mark_at_start};
+use ferrobase_auth::Actor;
+use ferrobase_auth::test_support::{Signed, TestUser};
 use ferrobase_data::operator_runs::{NewRun, RunCredential, RunLinks, RunState};
+use ferrobase_data::{CollectionName, Op, Value as Cell};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -120,7 +123,7 @@ async fn a_change_between_the_read_and_the_wait_is_not_lost() {
 
 #[tokio::test]
 async fn a_dropped_poll_gives_its_places_back() {
-    let scene = OperatorScene::start_limited(patch(), Limits { in_flight: Some(1), max_waiting: Some(1) }).await;
+    let scene = OperatorScene::start_limited(patch(), Limits { in_flight: Some(1), max_waiting: Some(1), ..Limits::default() }).await;
     let (_, signed) = scene.superuser().await;
     let bearer = signed.access_token.as_str();
     let id = new_run(&scene, bearer, "backups").await;
@@ -135,7 +138,7 @@ async fn a_dropped_poll_gives_its_places_back() {
 
 #[tokio::test]
 async fn polls_count_in_the_credential_limit() {
-    let scene = OperatorScene::start_limited(patch(), Limits { in_flight: Some(2), max_waiting: None }).await;
+    let scene = OperatorScene::start_limited(patch(), Limits { in_flight: Some(2), ..Limits::default() }).await;
     let (_, signed) = scene.superuser().await;
     let (_, other) = scene.superuser().await;
     let bearer = signed.access_token.as_str();
@@ -154,7 +157,7 @@ async fn polls_count_in_the_credential_limit() {
 
 #[tokio::test]
 async fn beyond_the_waiting_cap_a_poll_is_busy() {
-    let scene = OperatorScene::start_limited(patch(), Limits { in_flight: None, max_waiting: Some(1) }).await;
+    let scene = OperatorScene::start_limited(patch(), Limits { max_waiting: Some(1), ..Limits::default() }).await;
     let (_, signed) = scene.superuser().await;
     let bearer = signed.access_token.as_str();
     let id = new_run(&scene, bearer, "backups").await;
@@ -268,6 +271,124 @@ async fn on_a_read_only_database_the_start_marking_writes_one_warn_line() {
     let lines = warnings(&scene);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!((lines[1].field("event"), lines[1].field("run")), (Some("operator_run_interrupted"), Some(id.as_str())));
+}
+
+/// Polls the run `id` with `bearer`, runs `end` while the poll waits, then wakes the poll with a change of the run by
+/// `writer`. The poll gets the answer that a new request of `bearer` gets, with no data of the run.
+async fn poll_that_loses_its_right(scene: &OperatorScene, bearer: &str, writer: &str, id: &str, end: impl FnOnce()) -> (u16, String) {
+    let path = format!("runs/{id}?since=1");
+    let (answer, ()) = tokio::join!(get(scene, bearer, &path), async {
+        waiting(scene, 1).await;
+        end();
+        step(scene, writer, id, "after").await;
+    });
+    let fresh = get(scene, bearer, &format!("runs/{id}")).await;
+    assert!(answer.2.get("state").is_none(), "no data of the run: {}", answer.2);
+    assert_eq!(refusal(&answer), refusal(&fresh), "{}", answer.2);
+    let (status, code) = refusal(&answer);
+    (status, code.to_string())
+}
+
+/// Ends the session of `signed`, as its sign-out does.
+fn sign_out(scene: &OperatorScene, signed: &Signed) {
+    let request = ferrobase_auth::Request { ip: std::net::Ipv4Addr::LOCALHOST.into(), user_agent: "test", browser: false };
+    assert!(scene.auth.auth().sign_out_refresh(&signed.refresh_token, &request).expect("a sign-out"));
+}
+
+fn change_user(scene: &OperatorScene, user: &TestUser, field: &str, value: Cell) {
+    let users = CollectionName::parse("users").expect("users");
+    let set = [(field.to_string(), value)].into_iter().collect();
+    let op = Op::Update { collection: users, id: user.id.clone().into(), set };
+    scene.auth.database().system_write(vec![op], |_| Ok(())).expect("the change of the user");
+}
+
+#[tokio::test]
+async fn a_poll_whose_session_ends_gets_no_data() {
+    let scene = OperatorScene::start().await;
+    let (root, signed) = scene.superuser().await;
+    let writer = scene.auth.sign_in(&root).await;
+    let id = new_run(&scene, &writer.access_token, "backups").await;
+    let refused = poll_that_loses_its_right(&scene, &signed.access_token, &writer.access_token, &id, || sign_out(&scene, &signed)).await;
+    assert_eq!(refused.0, 401, "{refused:?}");
+}
+
+/// The end of the wait at the bound also runs the check.
+#[tokio::test]
+async fn a_poll_at_the_bound_whose_session_ended_gets_no_data() {
+    let scene = OperatorScene::start().await;
+    let (_, signed) = scene.superuser().await;
+    let id = new_run(&scene, &signed.access_token, "backups").await;
+    let path = format!("runs/{id}?since=1");
+    let (answer, ()) = tokio::join!(get(&scene, &signed.access_token, &path), async {
+        waiting(&scene, 1).await;
+        sign_out(&scene, &signed);
+        scene.auth.clock().advance(POLL_WAIT);
+    });
+    assert_eq!(answer.0, 401, "{}", answer.2);
+}
+
+#[tokio::test]
+async fn a_poll_whose_token_is_revoked_or_user_disabled_gets_no_data() {
+    let scene = OperatorScene::start().await;
+    let (_, writer) = scene.superuser().await;
+    let writer = writer.access_token.as_str();
+    let cli = Actor::Cli { uid: 0 };
+
+    let id = new_run(&scene, writer, "backups").await;
+    let revoked = scene.auth.make_superuser().await;
+    let token = scene.auth.api_token(&revoked, &["read", "admin"]).await;
+    let refused = poll_that_loses_its_right(&scene, &token, writer, &id, || {
+        ferrobase_auth::ops::api_token_revoke(scene.auth.auth(), &cli, &revoked.id, None).expect("a revoke");
+    })
+    .await;
+    assert_eq!(refused.0, 401, "{refused:?}");
+
+    let id = new_run(&scene, writer, "backups").await;
+    let (disabled, signed) = scene.user("member").await;
+    let refused = poll_that_loses_its_right(&scene, &signed.access_token, writer, &id, || {
+        ferrobase_auth::ops::user_set_disabled(scene.auth.auth(), &cli, &disabled.id, true).expect("a disable");
+    })
+    .await;
+    assert_eq!(refused.0, 401, "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_poll_whose_user_loses_the_group_or_superuser_gets_no_data() {
+    let scene = OperatorScene::start().await;
+    let (_, writer) = scene.superuser().await;
+    let writer = writer.access_token.as_str();
+
+    let id = new_run(&scene, writer, "backups").await;
+    let (member, signed) = scene.user("member").await;
+    let refused = poll_that_loses_its_right(&scene, &signed.access_token, writer, &id, || {
+        change_user(&scene, &member, "role", Cell::Text("owner".to_string()));
+    })
+    .await;
+    assert_eq!(refused, (404, "not_found".to_string()));
+
+    let id = new_run(&scene, writer, "backups").await;
+    let demoted = scene.auth.make_superuser().await;
+    let token = scene.auth.api_token(&demoted, &["read", "admin"]).await;
+    let refused = poll_that_loses_its_right(&scene, &token, writer, &id, || {
+        change_user(&scene, &demoted, "superuser", Cell::Bool(false));
+    })
+    .await;
+    assert_eq!(refused, (403, "forbidden".to_string()));
+}
+
+#[tokio::test]
+async fn a_poll_waits_at_most_the_wait_of_the_service() {
+    let wait = std::time::Duration::from_secs(1);
+    let scene = OperatorScene::start_limited(patch(), Limits { poll_wait: Some(wait), ..Limits::default() }).await;
+    let (_, signed) = scene.superuser().await;
+    let bearer = signed.access_token.as_str();
+    let id = new_run(&scene, bearer, "backups").await;
+    let path = format!("runs/{id}?since=1");
+    let (answer, ()) = tokio::join!(get(&scene, bearer, &path), async {
+        waiting(&scene, 1).await;
+        scene.auth.clock().advance(wait);
+    });
+    assert_eq!(rev(&answer), json!(1));
 }
 
 /// The wiring of `serve`: a run that a stop left active is `interrupted` after the next start.

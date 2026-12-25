@@ -58,6 +58,39 @@ pub(crate) async fn checked(
     logged.credential = Some(credential.clone());
     let place = api.limits.admit(&credential, api.now()).map_err(|_| Box::new(rate_limited()))?;
     let Some(need) = route.need() else { return Err(no_route(route)) };
+    let source = source_of_request(&parts.headers, client);
+    let (auth, caller, actor, groups) = authorized(service, need, &identity, &source, request_id).await?;
+    Ok(OperatorCaller { auth, caller, actor, groups, source, place })
+}
+
+/// The checks of the credential of `route` again, for a request that waited. In the wait, a session or a token can end,
+/// a user can be disabled, and the rights of the user can change. It gives the rights of now.
+///
+/// # Errors
+///
+/// The answer that [`checked`] gives for the same credential now.
+pub(super) async fn again(
+    api: &DataApi,
+    service: &OperatorService,
+    (route, request_id): (OpRoute, &str),
+    headers: &axum::http::HeaderMap,
+    source: &Source,
+) -> Result<(Actor, GroupSet), Refusal> {
+    let identity = caller_of(api, headers, None, request_id).await?;
+    let Some(need) = route.need() else { return Err(no_route(route)) };
+    let (_, _, actor, groups) = authorized(service, need, &identity, source, request_id).await?;
+    Ok((actor, groups))
+}
+
+/// The checks of ruling 3 after the limit of the credential: the scopes of a token, the refusal of an impersonation
+/// session, the actor and the group need.
+async fn authorized(
+    service: &OperatorService,
+    need: Need,
+    identity: &Identity,
+    source: &Source,
+    request_id: &str,
+) -> Result<(Arc<Auth>, Caller, Actor, GroupSet), Refusal> {
     if identity.kind == SessionKind::ApiToken {
         // A token with no scopes holds none: fail closed.
         let scopes = identity.scopes.unwrap_or(Scopes { read: false, write: false, admin: false });
@@ -72,19 +105,18 @@ pub(crate) async fn checked(
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot call an operator route")));
     }
     let Some(auth) = service.auth() else { return Err(Box::new(busy())) };
-    let caller = caller_of_identity(&identity);
+    let caller = caller_of_identity(identity);
     let actor = actor_of(&auth, &caller, request_id).await?;
-    let source = source_of_request(&parts.headers, client);
     if caller.kind == SessionKind::ApiToken && !matches!(actor, Actor::User { superuser: true, .. }) {
-        refused_change(&auth, need, &actor, &source).await;
+        refused_change(&auth, need, &actor, source).await;
         return Err(Box::new(refuse(403, "forbidden", "the scope admin works only while the user is a superuser")));
     }
     let groups = auth.operator_groups(&actor);
     if need.group == GroupNeed::Any && !groups.holds_any() {
-        refused_change(&auth, need, &actor, &source).await;
+        refused_change(&auth, need, &actor, source).await;
         return Err(Box::new(refuse(403, "forbidden", "the user holds no operator group")));
     }
-    Ok(OperatorCaller { auth, caller, actor, groups, source, place })
+    Ok((auth, caller, actor, groups))
 }
 
 /// The bounded event of a change route that refused with `forbidden` before its body (ruling 12). The body names the

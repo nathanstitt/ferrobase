@@ -20,7 +20,7 @@ use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
-use super::{OperatorCaller, OperatorService, TARGET, auth_refusal, stopped};
+use super::{OpRoute, OperatorCaller, OperatorService, TARGET, access, auth_refusal, stopped};
 use crate::data_http::errors::{ApiError, of_query};
 use crate::data_http::limit::InFlight;
 use crate::data_http::{DataApi, Refusal, json_answer};
@@ -169,20 +169,22 @@ pub fn mark_at_start(database: &Database) -> Result<(), WriteError> {
 }
 
 /// `GET operator/runs/{id}?since=<rev>`: the run. With `since`, the answer waits until the run has a greater rev, at
-/// most the wait of the service. Then it gives the run as it is.
+/// most the wait of the service. Then it gives the run as it is. After a wait, it checks the credential again
+/// (`access::again`).
 pub(crate) async fn get(
     api: &DataApi,
     service: &OperatorService,
     checked: OperatorCaller,
-    uri: &Uri,
+    parts: &axum::http::request::Parts,
     request_id: &str,
 ) -> Result<Response, Refusal> {
+    let uri = &parts.uri;
     let [since] = query_of(uri, ["since"])?;
     let since = since.map(|text| text.parse::<u64>().map_err(|_| invalid("since is a whole number"))).transpose()?;
     let id = uri.path().rsplit_once('/').and_then(|(_, id)| percent_decode_str(id).decode_utf8().ok()).map(Cow::into_owned);
     let id = id.filter(|id| id.len() <= RUN_ID_BYTES).ok_or_else(no_run)?;
     // The wait holds no auth service and no database: a stop of the server does not wait for a poll.
-    let OperatorCaller { actor, groups, place, auth, .. } = checked;
+    let OperatorCaller { actor, groups, place, auth, source, .. } = checked;
     drop(auth);
     let reader = reader_of(actor, &groups, request_id)?;
     let board = &service.board;
@@ -207,6 +209,10 @@ pub(crate) async fn get(
             changed = changes.changed() => if changed.is_err() { break },
         }
         (row, place) = read(service, &reader, &id, place, request_id).await?;
+    }
+    let (actor, groups) = access::again(api, service, (OpRoute::RunsGet, request_id), &parts.headers, &source).await?;
+    if !visible(&row, &reader_of(actor, &groups, request_id)?) {
+        return Err(no_run());
     }
     drop(place);
     Ok(json_answer(&json!(row)))

@@ -4,6 +4,7 @@
 //! and the auth service use one clock: a test moves both with `clock().advance`.
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -50,6 +51,8 @@ pub struct Limits {
     pub in_flight: Option<usize>,
     /// The polls that wait at the same time.
     pub max_waiting: Option<usize>,
+    /// The longest wait of a poll.
+    pub poll_wait: Option<Duration>,
 }
 
 impl OperatorScene {
@@ -74,6 +77,9 @@ impl OperatorScene {
         let mut service = OperatorService::new(source).with_board(board.clone());
         if let Some(most) = limits.max_waiting {
             service = service.with_max_waiting(most);
+        }
+        if let Some(wait) = limits.poll_wait {
+            service = service.with_poll_wait(wait);
         }
         let mut api = DataApi::new(
             backend,

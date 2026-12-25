@@ -276,7 +276,7 @@ async fn answer(
         OpRoute::GrantsList => grants::list(checked, request_id).await,
         OpRoute::GrantsRevoke => grants::revoke(checked, parts.uri.path(), request_id).await,
         OpRoute::RunsList => runs::list(checked, &parts.uri, request_id).await,
-        OpRoute::RunsGet => runs::get(api, service, checked, &parts.uri, request_id).await,
+        OpRoute::RunsGet => runs::get(api, service, checked, parts, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]
