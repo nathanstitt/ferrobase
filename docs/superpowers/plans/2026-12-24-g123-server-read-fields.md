@@ -478,18 +478,18 @@ HTTP data API test (moved here from Task 9): `crates/ferrobase/tests/remote_reco
 
 | Task | Status | Commits | Rulings |
 |---|---|---|---|
-| 1 ReadColumns in statements | not started | | R1, R3 |
-| 2 fields on get/find | not started | | R2, R4 |
-| 3 fields of expand nodes | not started | | R5, R6 |
-| 4 request, dispatch, JS surfaces | not started | | R5, R8 (JS layer) |
-| 5 TS types, README | not started | | |
-| 6 aggregate, full authority (D) | not started | | R11 |
-| 7 maxBytes of find (C) | not started | | R7-R10 |
-| 8 default byte bound | not started (O3 yes) | | O3 |
-| 9 text maxBytes, write check (B) | not started (O1/O2 yes; merge origin/main before 9) | | R12, R13 |
-| 10 CHECK and migration (B) | not started (O1/O2 yes; merge origin/main before 9) | | R14, R15 |
-| 11 client builder and check (B) | not started (O1/O2 yes; merge origin/main before 9) | | R12, R13 |
-| 12 final check | not started | | |
+| 1 ReadColumns in statements | complete | | R1, R3 |
+| 2 fields on get/find | complete | | R2, R4 |
+| 3 fields of expand nodes | complete | | R5, R6 |
+| 4 request, dispatch, JS surfaces | complete | | R5, R8 (JS layer) |
+| 5 TS types, README | complete | | |
+| 6 aggregate, full authority (D) | complete | | R11 |
+| 7 maxBytes of find (C) | complete | | R7-R10 |
+| 8 default byte bound | complete | | O3 |
+| 9 text maxBytes, write check (B) | complete | | R12, R13 |
+| 10 CHECK and migration (B) | complete | | R14, R15 |
+| 11 client builder and check (B) | complete | | R12, R13 |
+| 12 final check | complete | | |
 
 ## Security checklist (every implementer brief carries it; every review checks it)
 
