@@ -39,7 +39,7 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (kind, state, run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';
-CREATE TABLE IF NOT EXISTS _after_values (
+CREATE TABLE IF NOT EXISTS _jobs_after_values (
     job TEXT NOT NULL REFERENCES _jobs (id) ON DELETE CASCADE,
     part TEXT NOT NULL CHECK (part IN ('record', 'old')),
     piece INTEGER NOT NULL,
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS _after_values (
     PRIMARY KEY (job, part, piece)
 ) STRICT;";
 
-/// The most bytes of the text of one row of `_after_values`: the store limit of one row, less the room for the other
+/// The most bytes of the text of one row of `_jobs_after_values`: the store limit of one row, less the room for the other
 /// columns of the row.
 const AFTER_PIECE_BYTES: usize = MAX_STORED_VALUE_BYTES - 1024;
 
@@ -138,7 +138,7 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
 /// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
 /// text of the hook (`<collection>:<operation>:<ordinal>`), the context of the run without its row values as JSON text,
 /// and `record` and `old` (an update only) as JSON texts. The values are not in the row of `_jobs`: each has its own
-/// rows of `_after_values`, so that a write is not refused because its two values together are above the store limit.
+/// rows of `_jobs_after_values`, so that a write is not refused because its two values together are above the store limit.
 /// The texts are not held to [`MAX_JOB_PAYLOAD`]: the row limits of the collection bound them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AfterRow<'a> {
@@ -153,7 +153,7 @@ pub(crate) struct AfterRow<'a> {
 const INSERT_AFTER: &str = "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, \
      updated_at, mark_session, mark_actor, mark_user) VALUES (?1, 'after', ?2, ?3, ?4, NULL, 'waiting', 0, ?5, ?6, ?5, ?5, ?7, ?8, ?9)";
 
-const INSERT_AFTER_VALUE: &str = "INSERT INTO _after_values (job, part, piece, text) VALUES (?1, ?2, ?3, ?4)";
+const INSERT_AFTER_VALUE: &str = "INSERT INTO _jobs_after_values (job, part, piece, text) VALUES (?1, ?2, ?3, ?4)";
 
 /// `text` in pieces of at most `bytes` bytes (at least 4, the longest character), each cut at a character boundary.
 /// The JSON text of a value can be longer than the value: an escape takes up to 6 bytes for one.
@@ -207,7 +207,7 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Or
 }
 
 /// The read of the values of the `after` row `?1`, in the order of their pieces.
-const AFTER_VALUES: &str = "SELECT part, piece, text FROM _after_values WHERE job = ?1 ORDER BY part, piece";
+const AFTER_VALUES: &str = "SELECT part, piece, text FROM _jobs_after_values WHERE job = ?1 ORDER BY part, piece";
 
 /// The context of the claimed `after` row `id`: its stored `payload` (a JSON object) with the fields `record` and `old`
 /// from the rows of its values. A value with no row adds no field, and the runner then refuses the run. So it does when

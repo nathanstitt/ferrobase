@@ -626,7 +626,7 @@ fn an_uninstall_with_foreign_keys_off_removes_the_after_values_of_the_package() 
         .with_writer(move |conn| {
             for job in ["extra-after", "extras-after", "demo-after"] {
                 for part in ["record", "old"] {
-                    conn.execute("INSERT INTO _after_values (job, part, piece, text) VALUES (?1, ?2, 0, '{}')", params![job, part])
+                    conn.execute("INSERT INTO _jobs_after_values (job, part, piece, text) VALUES (?1, ?2, 0, '{}')", params![job, part])
                         .unwrap();
                 }
             }
@@ -636,14 +636,14 @@ fn an_uninstall_with_foreign_keys_off_removes_the_after_values_of_the_package() 
             tx.commit().unwrap();
             conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
             let left: Vec<String> = conn
-                .prepare("SELECT job FROM _after_values ORDER BY job, part")
+                .prepare("SELECT job FROM _jobs_after_values ORDER BY job, part")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(left, ["demo-after", "demo-after", "extras-after", "extras-after"]);
-            assert_eq!(count(conn, "SELECT count(*) FROM pragma_foreign_key_check('_after_values')"), 0);
+            assert_eq!(count(conn, "SELECT count(*) FROM pragma_foreign_key_check('_jobs_after_values')"), 0);
         })
         .unwrap();
 }

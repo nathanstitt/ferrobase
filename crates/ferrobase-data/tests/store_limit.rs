@@ -178,7 +178,7 @@ fn a_write_with_an_after_hook_stores_values_longer_than_the_store_limit() {
         db.with_writer(|conn| {
             conn.query_row(
                 "SELECT count(*), coalesce(sum(length(CAST(text AS BLOB))), 0), coalesce(max(length(CAST(text AS BLOB))), 0) \
-                 FROM _after_values",
+                 FROM _jobs_after_values",
                 [],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)),
             )

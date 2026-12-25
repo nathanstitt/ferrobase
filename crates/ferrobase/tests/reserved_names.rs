@@ -81,6 +81,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_horizons",
     "_impersonation_commits",
     "_jobs",
+    "_jobs_after_values",
     "_kv",
     "_kv_limits",
     "_marks",

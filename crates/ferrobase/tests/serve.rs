@@ -186,6 +186,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_files",
             "_horizons",
             "_jobs",
+            "_jobs_after_values",
             "_kv",
             "_kv_limits",
             "_meta",
