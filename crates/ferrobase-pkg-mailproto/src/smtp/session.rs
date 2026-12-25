@@ -300,6 +300,11 @@ fn log_spool_error(ids: &LogIds, error: &SpoolError) -> Refusal {
     if error.kind() == std::io::ErrorKind::StorageFull { Refusal::NoRoom } else { Refusal::Failed }
 }
 
+/// Finishes `spool`. The flush is the last write of the file, so its error answers as a failed write does.
+async fn finish_spool(ids: &LogIds, spool: &mut Spool) -> Result<(), Refusal> {
+    spool.finish().await.map_err(|error| log_spool_error(ids, &SpoolError::Io(error)))
+}
+
 /// The body of one transaction while its bytes come: the spool and the count of each byte (ruling 7, M4 of the Task 2
 /// review: each byte counts, also the bytes that the session drops).
 struct Body {
@@ -1297,9 +1302,12 @@ impl SmtpSession {
             return refuse(codec::LOCAL_ERROR, "spool", total);
         }
         let Some(mut spool) = body.spool.take() else { return refuse(codec::LOCAL_ERROR, "spool", total) };
-        if spool.finish().await.is_err() {
+        if let Err(refusal) = finish_spool(&body.ids, &mut spool).await {
             spool.discard().await;
-            return refuse(codec::LOCAL_ERROR, "spool", total);
+            return match refusal {
+                Refusal::NoRoom => refuse(codec::INSUFFICIENT_STORAGE, "no_storage", total),
+                Refusal::Failed => refuse(codec::LOCAL_ERROR, "spool", total),
+            };
         }
         let mut stopping = self.conn.stopping();
         // The place comes first: a free place is taken at the first poll, so a stop that came during the data does not
@@ -1454,5 +1462,21 @@ mod tests {
                 log.events.iter().map(|line| (line.field("event"), line.level, line.field("code").is_some(), line.field("id"))).collect();
             assert_eq!(lines, [(Some(event), level, has_code, Some("01JSESSION"))], "{error:?}");
         }
+    }
+
+    /// A full disk that shows only at the flush answers and logs as a full disk at a write does. `/dev/full` gives
+    /// `ENOSPC` for each write, and the bytes stay in the buffers until [`Spool::finish`].
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_disk_at_the_flush_is_a_failed_write() {
+        let ids = LogIds { session: "01JSESSION".to_string(), transaction: "01JTX".to_string() };
+        let file = tokio::fs::OpenOptions::new().write(true).open("/dev/full").await.expect("/dev/full opens");
+        let mut spool = Spool { temp: None, file: Some(BufWriter::new(file)), len: 0, budget: SpoolBudget::new(1024) };
+        spool.write(b"data").await.expect("the bytes stay in the buffer");
+        let (log, answer) = ferrobase_testlog::capture_async(finish_spool(&ids, &mut spool)).await;
+        assert_eq!(answer, Err(Refusal::NoRoom));
+        let lines: Vec<_> =
+            log.events.iter().map(|line| (line.field("event"), line.level, line.field("code").is_some(), line.field("id"))).collect();
+        assert_eq!(lines, [(Some("mail_smtp_spool_failed"), tracing::Level::WARN, true, Some("01JSESSION"))]);
     }
 }
