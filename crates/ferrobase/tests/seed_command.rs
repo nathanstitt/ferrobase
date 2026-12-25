@@ -308,6 +308,27 @@ async fn a_seed_that_no_longer_writes_a_row() {
     watch.until(|watch| !watch.notes.contains_key(&n2)).await;
 }
 
+/// `ferrobase seed` on a directory with a database starts a backend of its own, whose pool runs the `after` hooks of the
+/// rows that the run writes: it has the configured public URL.
+#[test]
+fn an_after_hook_of_the_command_has_the_public_url() {
+    let (app, data) = seeded();
+    let server = std::fs::read_to_string(app.path().join(DEMO_SERVER)).unwrap();
+    let changed = server
+        .replace(
+            "async ({ record }) => {\n    await jobs.enqueue",
+            "async ({ record, db }) => {\n    await db.create('demo/logs', { id: newId(), text: `url:${publicUrl()}` })\n    await jobs.enqueue",
+        )
+        .replace("files, hooks, jobs, newId, routes", "files, hooks, jobs, newId, publicUrl, routes");
+    assert_eq!(changed.matches("publicUrl").count(), 2, "{changed}");
+    std::fs::write(app.path().join(DEMO_SERVER), changed).unwrap();
+    with_n4(app.path());
+    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let logs = column(&table(&db_of(data.path()), "demo_logs"), "text");
+    let urls: Vec<&String> = logs.iter().filter(|text| text.starts_with("url:")).collect();
+    assert_eq!(urls, [&format!("url:{PUBLIC_URL}/")], "{logs:?}");
+}
+
 /// Q7 (fact B7): the second pool of the run writes to the live database: its `before` hook ran (the stamp), the pool of the
 /// server ran the `after` hook and its job (the log row), and the hub sent both changes to the client.
 #[tokio::test]

@@ -301,7 +301,8 @@ fn site(url: &url::Url) -> Option<&str> {
     }
 }
 
-/// The rule of one listed origin.
+/// The rule of one listed origin. Unlike `same_site`, it compares the sites with no scheme: not each browser takes the
+/// scheme into its `SameSite` rule, so `https` on the host of an `http` server can get the session cookie.
 ///
 /// # Errors
 ///
@@ -314,7 +315,7 @@ pub fn frame_origin_check(origin: &str, public: Option<&url::Url>) -> Result<(),
     if public.scheme() == "https" && origin.starts_with("http://") {
         return Err(FrameOriginRefusal::Insecure);
     }
-    if same_site(&origin, public) {
+    if url::Url::parse(&origin).is_ok_and(|origin| site(&origin) == site(public)) {
         return Err(FrameOriginRefusal::SameSite);
     }
     Ok(())
@@ -405,14 +406,35 @@ mod tests {
         assert_eq!(check("https://192.0.2.8", "https://192.0.2.7/"), Ok(()));
         // Two addresses that share their last labels are two sites.
         assert_eq!(check("https://198.51.2.7", "https://192.0.2.7/"), Ok(()));
+        // A trailing dot of the public host does not make another site.
+        assert_eq!(check("https://forms.example.com", "https://app.example.com./"), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("https://localhost:5000", "https://localhost./"), Err(FrameOriginRefusal::SameSite), "also with no domain");
+        // A public host that is a bare suffix is its own site, so a name below it is another site.
+        assert_eq!(check("https://a.github.io", "https://github.io/"), Ok(()));
+        // A name with letters outside ASCII compares in its punycode form.
+        assert_eq!(check("https://forms.xn--bcher-kva.example", "https://bücher.example/"), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("HTTPS://Forms.Example.CO.UK", public), Err(FrameOriginRefusal::SameSite));
+    }
+
+    /// A browser that compares sites with no scheme sends the `SameSite=Strict` cookie of an `http` server to a frame of
+    /// the same host on `https`.
+    #[test]
+    fn a_listed_origin_of_the_same_host_is_refused_in_the_other_scheme() {
+        assert_eq!(check("https://app.example", "http://app.example/"), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("https://forms.example.co.uk", "http://app.example.co.uk/"), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("https://partner.test", "http://app.example/"), Ok(()));
+        // `isSameSite` keeps the scheme.
+        let public = url::Url::parse("http://app.example/").unwrap();
+        assert!(!same_site("https://app.example", &public));
+        assert!(same_site("http://app.example", &public));
     }
 
     #[test]
     fn an_http_origin_is_refused_when_the_public_url_is_https() {
         assert_eq!(check("http://partner.test", "https://app.example/"), Err(FrameOriginRefusal::Insecure));
         assert_eq!(check("http://partner.test", "http://localhost:4000/"), Ok(()));
-        // The other scheme is another site.
-        assert_eq!(check("https://localhost:5000", "http://localhost:4000/"), Ok(()));
+        // The list takes no scheme into the site.
+        assert_eq!(check("https://localhost:5000", "http://localhost:4000/"), Err(FrameOriginRefusal::SameSite));
         assert_eq!(check("http://localhost:5000", "http://localhost:4000/"), Err(FrameOriginRefusal::SameSite));
     }
 

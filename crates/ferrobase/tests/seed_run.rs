@@ -316,6 +316,34 @@ fn a_seed_rerun_without_demo_clears_its_own_marker() {
     assert_eq!(demo_cleared_events(&db).len(), 1, "a rerun with no marker writes no event");
 }
 
+/// The pool of a fresh run and the pool of an in-place run each have a public URL (the fixed one of this command): a
+/// `before` hook of the seeded notes writes `publicUrl()` into the title.
+#[test]
+fn a_seed_pool_has_the_public_url() {
+    let app = fixture_app();
+    let server = std::fs::read_to_string(app.path().join(DEMO_SERVER)).unwrap();
+    let changed = server
+        .replace("record.stamp = Date.now()", "record.stamp = Date.now()\n    record.title = `url:${publicUrl()}`")
+        .replace("files, hooks, jobs, newId, routes", "files, hooks, jobs, newId, publicUrl, routes");
+    assert_eq!(changed.matches("publicUrl").count(), 2, "{changed}");
+    std::fs::write(app.path().join(DEMO_SERVER), changed).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let want = "url:http://127.0.0.1:1/";
+
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let titles = column(&table(&db_of(dir.path()), "demo_notes"), "title");
+    assert_eq!(titles, [want; 3], "the fresh run");
+
+    // A new note, so that the in-place run creates a row.
+    let seed = std::fs::read_to_string(app.path().join(EXTRA_SEED)).unwrap();
+    let put = "    await ctx.put('demo/notes', { id: ctx.id('e1'), title: 'extra', owner: ann.id })\n";
+    assert!(seed.contains(put));
+    std::fs::write(app.path().join(EXTRA_SEED), seed.replace(put, &format!("{put}{}", put.replace("'e1'", "'e2'")))).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let added = row(&db_of(dir.path()), "demo_notes", &seed_row_id("extra", "test", "e2").unwrap()).unwrap();
+    assert_eq!(added["title"], json!(want), "the in-place run");
+}
+
 /// An in-place run of `app` on the database of `dir`.
 fn in_place(app: &Path, dir: &Path, env: &str) -> std::process::Output {
     run(&mut seed_command(app, dir, env, &["--in-place"]))

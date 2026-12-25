@@ -974,8 +974,8 @@ declare module 'ferrobase:server' {
     /**
      * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
      * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
-     * `'none'`. A listed origin of the same site as `publicUrl()` (see `isSameSite`), and an `http` origin when the public
-     * URL is `https`, give `'none'` for the page (`isAllowedFrameOrigin`).
+     * `'none'`. A listed origin of the same site as `publicUrl()` (here the scheme does not count), and an `http` origin
+     * when the public URL is `https`, give `'none'` for the page (`isAllowedFrameOrigin`).
      */
     export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
     /**
@@ -1644,7 +1644,7 @@ declare module 'ferrobase:server' {
 
     /**
      * `http.publicUrl` with its trailing `/`, for example for a link in a mail of a job or a hook. `null` in a check of the
-     * server code and in a command with no server. It works at load too.
+     * server code and in a command with no server, so do not rely on it at load; read it in a call.
      */
     export function publicUrl(): string | null
 
@@ -1656,8 +1656,9 @@ declare module 'ferrobase:server' {
     export function isSameSite(origin: string): boolean
 
     /**
-     * True when `pages.frameAncestors` accepts `origin` in its list: a web origin, not of the same site as the public URL,
-     * and not `http` when the public URL is `https`. False with no public URL. It works at load too.
+     * True when `pages.frameAncestors` accepts `origin` in its list: a web origin, not of the same site as the public URL
+     * (here the scheme does not count), and not `http` when the public URL is `https`. False with no public URL. It works
+     * at load too.
      */
     export function isAllowedFrameOrigin(origin: string): boolean
 
