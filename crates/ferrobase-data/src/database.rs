@@ -48,8 +48,8 @@ use crate::{
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
     session::{
-        DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin,
-        TxReply, TxRequest, WriteSource, Written, write_error,
+        DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, OpKind, Operation,
+        Origin, TxReply, TxRequest, WriteSource, Written, write_error,
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
@@ -963,10 +963,12 @@ pub enum WriteError {
     #[error("the server could not do this write")]
     ServerError(String),
     /// A hook limit ended. Its code is `hook_timeout`.
-    #[error("the server could not do this write in time")]
+    #[error("the server could not do this {op} in time")]
     HookTimeout {
         /// The limit that ended first.
         limit: Limit,
+        /// What the limit ended.
+        op: OpKind,
     },
     /// No runtime was free in time. Its code is `server_busy`.
     #[error("the server is busy; send the write again")]
@@ -1168,7 +1170,7 @@ impl WriteError {
     pub fn reason(&self) -> Option<&str> {
         match self {
             WriteError::Rejected { reason, .. } => Some(reason),
-            WriteError::HookTimeout { limit } => Some(limit.as_str()),
+            WriteError::HookTimeout { limit, .. } => Some(limit.as_str()),
             WriteError::Offboard { refusal: Some((code, _)), .. } => Some(code),
             WriteError::Stored { reason, .. } => reason.as_deref(),
             _ => None,
@@ -2827,7 +2829,7 @@ pub(crate) fn call_hook(
     };
     if let Some(limit) = used_up {
         tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "the time of a hook was used up before its call; its batch fails");
-        return Err(WriteError::HookTimeout { limit });
+        return Err(WriteError::HookTimeout { limit, op: OpKind::Write });
     }
     let result = {
         let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain, guard);
@@ -2851,7 +2853,7 @@ pub(crate) fn call_hook(
                 // A fatal `hook_timeout` of a nested request was logged where it was found (one event for one stop);
                 // the call fails with it below.
                 (WriteError::HookTimeout { .. }, _) if matches!(w.batch.fatal, Some(WriteError::HookTimeout { .. })) => {}
-                (WriteError::HookTimeout { limit }, _) => {
+                (WriteError::HookTimeout { limit, .. }, _) => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
                 }
                 // A throw with a stack: the stack is the field `stack` of the event (spec 12.3).

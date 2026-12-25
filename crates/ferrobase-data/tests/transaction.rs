@@ -543,11 +543,30 @@ fn a_read_past_the_end_of_db_transaction_does_not_run() {
     timer.advance(Duration::from_secs(3601));
     let late = failed(tx.request(all_notes()));
     assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(late.message, "the server could not do this read in time");
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("past-end-read");
+}
+
+/// A read of a hook is part of a write: past the end, its timeout says `write`, as the write does.
+#[test]
+fn a_read_of_a_hook_past_the_end_of_db_transaction_is_the_timeout_of_its_write() {
+    let (fx, timer) = open_timed(long_limits());
+    let found = Arc::new(Mutex::new(None));
+    let slot = found.clone();
+    let late_read = script(move |call, tx, session, _| {
+        timer.advance(Duration::from_secs(3601));
+        *slot.lock().unwrap() = Some(tx.serve(all_notes(), session));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, _) = Scripted::boxed(notes_table(&[], &[0]), vec![late_read]);
+    let tx = crate::scripted::full_transaction(&fx.db, origin("hook-read"), session).unwrap();
+    failed(tx.request(full_write(vec![note("a", "one")])));
+    let read = failed(found.lock().unwrap().take().unwrap());
+    assert_eq!((read.code, read.message.as_str()), ("hook_timeout", "the server could not do this write in time"));
 }
 
 /// A commit that comes after the end of `db.transaction` is refused as any request after it (spec section 8.7: the
@@ -861,7 +880,8 @@ fn many_notes(fx: &Fx) {
 
 /// `reply` is the stop of a statement at the end of `db.transaction`: the fatal `hook_timeout`. The next request gets
 /// `transaction_closed` with the reason `hook_timeout`, the state is as `before`, and the writer serves the next write.
-fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &State, request_id: &str) {
+/// Gives the message of the stop.
+fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &State, request_id: &str) -> String {
     let stopped = failed(reply);
     assert_eq!((stopped.code, stopped.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{stopped:?}");
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
@@ -869,6 +889,7 @@ fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &St
     assert_eq!(&state(fx), before);
     assert_writer_serves(fx, "next");
     assert_closed_by_its_end(request_id);
+    stopped.message
 }
 
 /// The end of `db.transaction` stops a find that runs (G93), not only the next request: the timer passes the end after
@@ -882,7 +903,8 @@ fn the_end_of_db_transaction_stops_a_find_that_runs() {
     written(tx.request(full_write(vec![author("a")])));
     armed.store(true, Ordering::SeqCst);
     let reply = tx.request(all_notes());
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-find");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-find");
+    assert_eq!(message, "the server could not do this read in time");
 }
 
 /// As `the_end_of_db_transaction_stops_a_find_that_runs`, for an aggregate: a sum reads each row.
@@ -904,7 +926,8 @@ fn the_end_of_db_transaction_stops_an_aggregate_that_runs() {
         },
     };
     let reply = tx.request(sum);
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-sum");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-sum");
+    assert_eq!(message, "the server could not do this read in time");
 }
 
 /// One project with 2,000 docs: the delete of the project cascades to each doc in one statement, which runs many more
@@ -950,7 +973,8 @@ fn the_end_of_db_transaction_stops_the_sql_of_a_record_write_that_runs() {
     let tx = crate::scripted::full_transaction(&fx.db, origin("stopped-delete"), session).unwrap();
     let reply = tx.request(delete);
     assert_eq!(seen.count(), 1);
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-delete");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-delete");
+    assert_eq!(message, "the server could not do this write in time");
     assert_eq!(projects_and_docs(&fx), (1, 2000), "nothing of the op committed");
 }
 

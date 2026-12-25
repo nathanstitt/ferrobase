@@ -25,6 +25,7 @@ use crate::{
     database::{Deadline, Feed, HookTimer, WriteError, deleted_version},
     departures::DEPARTURE_STATEMENT,
     names::CollectionName,
+    session::OpKind,
 };
 
 /// The name of the system column that holds the sequence number of a row's last change.
@@ -230,7 +231,7 @@ fn past(end: StampEnd<'_>) -> Result<(), WriteError> {
     match end {
         Some((end, timer)) if timer.now() >= end.at => {
             tracing::error!(event = "hook_timeout", limit = end.limit.as_str(), "the stamp of a commit did not end in time; it is stopped");
-            Err(WriteError::HookTimeout { limit: end.limit })
+            Err(WriteError::HookTimeout { limit: end.limit, op: OpKind::Write })
         }
         _ => Ok(()),
     }

@@ -51,7 +51,7 @@ use crate::{
     scalar::MAX_INT,
     schema::Schema,
     server_read::MAX_FIND_ROWS,
-    session::{DbError, Limit, Origin},
+    session::{DbError, Limit, OpKind, Origin},
 };
 
 /// The package of a raw statement and what it can address (spec 7.2, ruling 11 of plan 4a-2). A statement of server code
@@ -875,7 +875,7 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize, detail:
                 limit = limit.as_str(),
                 "a raw statement did not end its prepare in time; it is stopped"
             );
-            RawFailure::Fatal(WriteError::HookTimeout { limit })
+            RawFailure::Fatal(WriteError::HookTimeout { limit, op: OpKind::Write })
         }
         Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {max_text} bytes")),
         _ => refused("storage", format!("the statement cannot be prepared: {}", detail(error)), None),
@@ -1092,7 +1092,7 @@ pub(crate) fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
     match (failure.code, failure.extended_code) {
         (ErrorCode::OperationInterrupted, _) => {
             tracing::error!(event = "hook_timeout", limit = limit.as_str(), "a raw statement did not end in time; it is stopped");
-            RawFailure::Fatal(WriteError::HookTimeout { limit })
+            RawFailure::Fatal(WriteError::HookTimeout { limit, op: OpKind::Write })
         }
         // SQLite's length limit, which the fence sets to the result bound: the statement stopped and changed nothing
         // (its savepoint and the transaction check of the caller still run).
@@ -1679,7 +1679,7 @@ mod tests {
         let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert_eq!(
             prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
-            RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record })
+            RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write })
         );
         assert!(matches!(
             prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),

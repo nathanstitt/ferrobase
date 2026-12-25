@@ -1558,7 +1558,7 @@ fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
     server.pool.open_for_tests("w");
     assert_eq!(
         within_guard(&write, "the end of the write").map(|written| written.seq),
-        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
+        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record, op: ferrobase_data::OpKind::Write })
     );
 }
 

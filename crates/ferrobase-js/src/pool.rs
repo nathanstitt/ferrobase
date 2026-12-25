@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply,
+    HookTable, HookTimer, Limit, Op, OpKind, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply,
     TxRequest, TxServer, User, WriteError, write_error,
 };
 
@@ -2461,7 +2461,7 @@ impl Pool {
                 let used_up = if cpu.is_zero() { Some(cpu_limit) } else { (now >= wall).then_some(wall_limit) };
                 if let Some(limit) = used_up {
                     tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "the time of the guards was used up before a guard; the batch fails");
-                    return Err(WriteError::HookTimeout { limit });
+                    return Err(WriteError::HookTimeout { limit, op: OpKind::Write });
                 }
                 let call = HookCall {
                     kind: HookKind::Guard,
@@ -2490,7 +2490,7 @@ impl Pool {
                         let thrown = error.thrown();
                         let error = write_error(error, (cpu_limit, wall_limit), collection);
                         match (&error, thrown) {
-                            (WriteError::HookTimeout { limit }, _) => {
+                            (WriteError::HookTimeout { limit, .. }, _) => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
                             }
                             (WriteError::ServerError(_), Some((message, stack))) => {

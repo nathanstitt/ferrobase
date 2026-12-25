@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, Options, ServerCode, SessionKindValue,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, OpKind, Options, ServerCode, SessionKindValue,
     SessionValues, TimeoutKind, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
@@ -221,7 +221,7 @@ hooks.guard('notes/notes', 'create', () => { __test.mark('loop'); for (;;) {} })
     // The second guard loops: the timer moves past the one guard limit of the op.
     seen(&pool, "mark:loop");
     timer.advance(SHORT);
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 /// A database of the pool schema with two notes of bob: one that is not private and one that is.

@@ -333,6 +333,24 @@ impl Limit {
     }
 }
 
+/// The kind of operation that a limit ended: the message of `hook_timeout` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// A read that is no part of a write: a read as a user, or a read request of an explicit transaction.
+    Read,
+    /// A write, its hooks and guards, and each request that can change data.
+    Write,
+}
+
+impl std::fmt::Display for OpKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OpKind::Read => "read",
+            OpKind::Write => "write",
+        })
+    }
+}
+
 /// Which end of a [`HookDeadline`] ended a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutKind {
@@ -650,6 +668,29 @@ pub enum TxRequest {
     Rollback,
 }
 
+impl TxRequest {
+    /// The kind of the request. A raw statement can change data, so it counts as a write.
+    #[must_use]
+    pub fn op_kind(&self) -> OpKind {
+        match self {
+            TxRequest::Get { .. }
+            | TxRequest::Find { .. }
+            | TxRequest::Aggregate { .. }
+            | TxRequest::Check { .. }
+            | TxRequest::SeedOwned { .. } => OpKind::Read,
+            TxRequest::Write { .. }
+            | TxRequest::Sql { .. }
+            | TxRequest::Enqueue(_)
+            | TxRequest::Kv(_)
+            | TxRequest::SeedMark { .. }
+            | TxRequest::BuildDone { .. }
+            | TxRequest::AuditEvent(_)
+            | TxRequest::Commit { .. }
+            | TxRequest::Rollback => OpKind::Write,
+        }
+    }
+}
+
 /// The answer to a [`TxRequest`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxReply {
@@ -810,7 +851,7 @@ pub fn write_error(error: HookError, (cpu, wall): (Limit, Limit), collection: &C
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
-        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu },
-        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall },
+        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu, op: OpKind::Write },
+        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall, op: OpKind::Write },
     }
 }

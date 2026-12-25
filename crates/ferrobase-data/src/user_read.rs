@@ -91,7 +91,7 @@ use crate::{
     read_scan::{ScanRefusal, TableNames, name_check, names_raising_function, scan_pieces},
     scalar::{Scalar, User},
     schema::{Collection, Schema},
-    session::{DbError, Limit},
+    session::{DbError, Limit, OpKind},
 };
 
 /// The most bytes of the text pieces of one statement, together (before the fragments are put in).
@@ -719,7 +719,7 @@ fn read_step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
     match error.sqlite_error_code() {
         // The work budget of a statement of a read session: the session logs it (`Session::finish`).
         Some(ErrorCode::OperationInterrupted) if limit == Limit::ReadStatement => {
-            RawFailure::Fatal(crate::database::WriteError::HookTimeout { limit })
+            RawFailure::Fatal(crate::database::WriteError::HookTimeout { limit, op: OpKind::Read })
         }
         Some(ErrorCode::OperationInterrupted | ErrorCode::TooBig) => step_error(error, limit),
         _ => RawFailure::Fatal(write_storage(format!("a read statement failed: {}", message_detail(&error)))),
@@ -1267,7 +1267,7 @@ impl<'c> Session<'c, '_> {
             wal = %self.task.wal,
             "a read statement used its work budget; it is stopped"
         );
-        DbError::from(&crate::database::WriteError::HookTimeout { limit: Limit::ReadStatement })
+        DbError::from(&crate::database::WriteError::HookTimeout { limit: Limit::ReadStatement, op: OpKind::Read })
     }
 
     /// Adds the collections of a statement that runs (ruling 28).

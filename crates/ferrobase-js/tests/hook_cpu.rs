@@ -14,7 +14,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, Operation,
+    HookCall, HookDeadline, HookError, HookInput, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, OpKind, Operation,
     RecordChange, RowId, ServerCode, SystemTimer, TimeoutKind, WriteError, test_id,
 };
 use ferrobase_js::{EngineCounts, Lease, Pool, PoolSettings};
@@ -310,7 +310,7 @@ fn a_guard_that_runs_on_the_cpu_ends_at_the_guard_limit() {
         PoolSettings { guard_limits: limits, ..pool_settings(1) },
     );
     let result = within_guard(&guards_on_thread(&pool), "the end of the guards");
-    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn the_guards_of_a_batch_end_at_the_wall_limit() {
     seen(&pool, "wait:g");
     timer.advance_wall(Duration::from_secs(1));
     pool.open_for_tests("g");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The guard limit is a CPU budget of the guards of one op together: the first guard's CPU time leaves the second
@@ -376,7 +376,7 @@ hooks.guard('notes/notes', 'create', async () => { await __test.wait('second') }
     seen(&pool, "wait:second");
     timer.advance_cpu_of(SERVING, SHORT / 2);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 /// A session with the table of `inner` that answers each call `Done` at once and reports `cpu` of CPU time for it.
@@ -409,7 +409,7 @@ fn a_guard_after_its_op_used_the_guard_limit_is_refused_before_its_call() {
     let mut session = Spender { inner: lease(&pool), cpu: SHORT, calls: 0 };
     let op = Op::Insert { collection: notes(), row: note("n", "x") };
     let result = pool.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]);
-    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
     assert_eq!(session.calls, 1, "the second guard of the op was called");
 }
 
@@ -491,7 +491,10 @@ fn the_guards_of_a_batch_share_a_cpu_budget() {
     seen(&pool, "wait:second");
     timer.advance_cpu_of(SERVING, transaction * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+    assert_eq!(
+        within_guard(&running, "the end of the guards"),
+        Err(WriteError::HookTimeout { limit: Limit::GuardBatch, op: OpKind::Write })
+    );
 }
 
 /// The guards of a batch share the wall limit for hooks: each op's guard waits 60% of it off the CPU, so the guard of
@@ -507,7 +510,7 @@ fn the_guards_of_a_batch_share_the_wall_limit() {
     seen(&pool, "wait:second");
     timer.advance_wall(wall * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The guards of a batch sum their wall time on the clock of the pool's timer, as the writer does, also when the timer
@@ -534,7 +537,7 @@ fn the_guards_of_a_batch_sum_their_wall_time_on_the_clock_of_the_pool() {
     seen(&pool, "wait:second");
     timer.advance_wall(WALL * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The end of the call of a `db.as(user)` write ends its guards when it comes before the wall limit for hooks.
@@ -548,7 +551,10 @@ fn the_end_of_the_call_ends_the_guards_before_the_wall_limit() {
     // Both gates open: guards that the end of the call did not stop would end with no time-out.
     pool.open_for_tests("second");
     pool.open_for_tests("first");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+    assert_eq!(
+        within_guard(&running, "the end of the guards"),
+        Err(WriteError::HookTimeout { limit: Limit::GuardBatch, op: OpKind::Write })
+    );
 }
 
 /// The CPU time of the parse of the changes on a `ParseTimer`: more than the budget of the call.

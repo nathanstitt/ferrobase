@@ -2057,7 +2057,7 @@ export default defineSeed(async (ctx) => {
 })
 ```
 
-`defineSeed` returns its argument and gives the types. The default export must be a function. `seed.ts` does no work at its top level. A value that a module reads at its top level (`Date`, `Math.random`) is not from the seed source, so it is not the same at each run. The seed module, and each module that only it imports, loads only in the runtimes of a seed run (`ferrobase seed`, and the seed of `dev` and `test-server`). The runtimes of requests, jobs and hooks do not load it, so its size is not in their memory.
+`defineSeed` returns its argument and gives the types. The default export must be a function. `seed.ts` does no work at its top level. A value that a module reads at its top level (`Date`, `Math.random`) is not from the seed source, so it is not the same at each run. The seed module, and each module that only it imports, loads only in the runtimes of a seed run (`ferrobase seed`, and the seed of `dev` and `test-server`). The other runtimes of the server do not load it, so its size is not in their memory. A hook, a job or another registration in a module that only the seed imports exists only in the runtimes of a seed run. An error from the load of the seed shows at a seed run, not at `build` or `serve`.
 
 ### The context
 
@@ -6038,7 +6038,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The exports of `ferrobase:server`
 
-`hooks` and `jobs` register code while the entry loads. `hooks.build` registers work for a new build (see "The build hook"). A later call throws `unavailable_here`. Of the other exports, only `build`, `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` work at load.
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. `hooks.build` registers work for a new build (see "The build hook"). Of the other exports, only `build`, `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` work at load.
 
 `publicUrl()` gives `http.publicUrl` with its trailing `/`, for example `https://app.example.com/`: use it to make a link in the mail of a job or a hook. It gives `null` in a check of the server code and in a command with no server, so do not rely on it at load; read it in a call. `isSameSite(origin)` is true when the web origin `origin` has the same scheme and the same site as the public URL. `isAllowedFrameOrigin(origin)` is true when `pages.frameAncestors` accepts `origin` in its list (see "A page in a frame of another site"). Both are false for a text that is not a web origin and when there is no public URL, and both throw a `TypeError` for a value that is not a string.
 

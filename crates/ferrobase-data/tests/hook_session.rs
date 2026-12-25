@@ -15,8 +15,8 @@ use std::{
 
 use ferrobase_data::{
     AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput,
-    HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName,
-    RequestFault, Row, Schema, TimeoutKind, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
+    HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpKind, OpenError, Operation, Options, Origin,
+    PackageName, RequestFault, Row, Schema, TimeoutKind, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
@@ -366,7 +366,7 @@ fn a_forbidden_hook_is_stored_and_a_time_out_is_not() {
         vec![note("b", "b")],
         Some(Scripted::with_seen(table(), vec![never_ends()], &seen)),
     );
-    assert_eq!(first.unwrap_err(), WriteError::HookTimeout { limit: Limit::Record });
+    assert_eq!(first.unwrap_err(), WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write });
     let retry = fx.db.write_keyed_with(
         &as_alice(),
         origin("t2"),
@@ -385,7 +385,7 @@ fn the_record_limit_ends_a_hook_that_never_ends() {
     let start = state(&fx);
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![never_ends()]);
     let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write });
     assert_eq!((error.code(), error.to_string()), ("hook_timeout", "the server could not do this write in time".into()));
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
@@ -398,7 +398,7 @@ fn the_transaction_limit_ends_first_when_the_record_limit_is_larger() {
     let start = state(&fx);
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![never_ends()]);
     let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction, op: OpKind::Write });
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "p");
@@ -417,7 +417,7 @@ fn a_time_out_in_the_middle_of_a_batch_rolls_back_and_the_next_session_is_fresh(
     });
     let ops: Vec<Op> = (1..=4).map(|n| note(&format!("n{n}"), &format!("n{n}"))).collect();
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![third_never_ends]);
-    assert_eq!(write(&fx, ops.clone(), session).unwrap_err(), WriteError::HookTimeout { limit: Limit::Record });
+    assert_eq!(write(&fx, ops.clone(), session).unwrap_err(), WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write });
     assert_eq!(seen.count(), 3);
     assert_eq!(state(&fx), start);
     // The next batch, with a new session, runs each hook again from the start.
@@ -732,7 +732,7 @@ fn a_batch_whose_hook_time_is_used_up_calls_no_more_hooks() {
     });
     let (session, seen) = Scripted::timed(before(&[("notes", Operation::Create, &[0])]), vec![slow], timer);
     let error = write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction, op: OpKind::Write });
     assert_eq!(seen.count(), 1, "the hook of op 2 is not called");
     assert_eq!(state(&fx), before_state);
     assert_writer_serves(&fx, "next");
@@ -780,7 +780,7 @@ fn a_hook_whose_cpu_time_reaches_the_record_limit_fails_with_the_record_limit() 
     let table = before(&[("notes", Operation::Create, &[0])]);
     let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(100), ms(100))], timer.clone());
     let error = write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write });
     assert_eq!(seen.count(), 1);
     assert_eq!(seen.calls()[0].1.cpu, Some(ms(100)));
     assert_eq!(state(&fx), start);
@@ -801,7 +801,7 @@ fn a_hook_after_its_op_used_the_record_limit_is_refused_before_its_call() {
     let table = before(&[("notes", Operation::Create, &[0, 1])]);
     let (session, seen) = Scripted::timed(table, vec![uses_all, keeps()], timer.clone());
     let error = write(&fx, vec![note("a", "a")], session).err();
-    assert_eq!(error, Some(WriteError::HookTimeout { limit: Limit::Record }));
+    assert_eq!(error, Some(WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write }));
     assert_eq!(seen.count(), 1, "the second hook of the op was called");
     assert_eq!(state(&fx), start);
 }
@@ -816,7 +816,7 @@ fn the_cpu_time_of_a_batch_passes_the_transaction_limit_for_hooks() {
     let table = before(&[("notes", Operation::Create, &[0])]);
     let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(60), ms(60))], timer.clone());
     let error = write(&fx, vec![note("a", "a"), note("b", "b"), note("c", "c")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction, op: OpKind::Write });
     let budgets: Vec<Option<Duration>> = seen.calls().iter().map(|(_, deadline, _)| deadline.cpu).collect();
     assert_eq!(budgets, vec![Some(ms(100)), Some(ms(90)), Some(ms(30))]);
     assert_eq!(state(&fx), start);
@@ -834,7 +834,7 @@ fn the_wall_time_of_a_batch_passes_the_wall_limit_for_hooks() {
     let (session, seen) = Scripted::timed(table, vec![spends(&timer, Duration::ZERO, ms(75))], timer.clone());
     let ops = vec![note("a", "a"), note("b", "b"), note("c", "c")];
     let error = fx.db.write_keyed_with(&as_alice(), origin("wall-sum"), None, ops, Some(session)).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!((error.code(), DbError::from(&error).reason.as_deref()), ("hook_timeout", Some("hook_wall")));
     assert_eq!(seen.count(), 2, "the hook of op 3 is not called: the wall limit for hooks is used up");
     let logged = limit_events("wall-sum", "hook_timeout");
@@ -857,7 +857,7 @@ fn a_batch_of_1000_hooked_inserts_on_a_loaded_host_ends_at_the_wall_limit_and_a_
     let table = || before(&[("notes", Operation::Create, &[0])]);
     let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
     let error = write(&fx, batch(1000), session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!(seen.count(), 834, "the wall limit for hooks is used up after 834 waits of 6 ms");
     assert_eq!(state(&fx), start);
     let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
@@ -959,7 +959,7 @@ fn a_wall_time_out_of_a_session_is_the_wall_limit_for_hooks() {
     let ends = script(|_, _, _, _| Err(HookError::Timeout(ferrobase_data::TimeoutKind::Wall)));
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![ends]);
     let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
 }
@@ -1220,7 +1220,7 @@ fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
         matches!(&found, Some(TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. })) if reason == "hook_wall"),
         "the find is stopped: {found:?}"
     );
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "next");
 }
@@ -1285,7 +1285,7 @@ fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
     assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED), "the delete statement is stopped");
     let timed_out = |reply: &TxReply| matches!(reply, TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. }) if reason == "hook_wall");
     assert!(replies.len() == 2 && replies.iter().all(timed_out), "the nested write is stopped and the later one runs nothing: {replies:?}");
-    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!(state(&fx), start, "no note x, no author bob, and ann with her 2,000 notes as they were");
     assert_writer_serves(&fx, "next");
 }
@@ -1299,7 +1299,7 @@ fn a_hook_that_times_out_after_a_stopped_nested_write_logs_the_stop_once() {
     assert_eq!(logged.len(), 1, "one event for the one stop: {logged:?}");
     assert_eq!(logged[0].fields.get("message").map(String::as_str), Some(STATEMENT_STOPPED));
     assert_eq!(replies.len(), 2);
-    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(result.unwrap_err(), WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write });
     assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "next");
 }

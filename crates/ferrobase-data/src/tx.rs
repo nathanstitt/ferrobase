@@ -26,7 +26,7 @@ use crate::{
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
-    session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer, WriteSource},
+    session::{DbError, HookAuthority, HookSession, Limit, OpKind, Origin, TxReply, TxRequest, TxServer, WriteSource},
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -190,7 +190,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         for op in ops {
             // One request cannot hold the writer past its end: the end is checked before each op, also for an op
             // with no hook.
-            if let Some(late) = self.past_end() {
+            if let Some(late) = self.past_end(OpKind::Write) {
                 failure = Some(late);
                 break;
             }
@@ -344,15 +344,21 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         self.outer.or(self.w.cap)
     }
 
+    /// The kind that the `hook_timeout` of a request of this scope names. A request of a hook is part of the write of
+    /// that hook; only a request of an explicit transaction has a kind of its own.
+    fn timeout_op(&self, request: &TxRequest) -> OpKind {
+        if self.outer.is_some() { OpKind::Write } else { request.op_kind() }
+    }
+
     /// `hook_timeout` when the time of this scope is over, as the hook timer says: for a hook, its deadline; for an
     /// explicit transaction, the end of `db.transaction`. The error is not a decision, so it is fatal.
-    fn past_end(&self) -> Option<WriteError> {
+    fn past_end(&self, op: OpKind) -> Option<WriteError> {
         let end = self.end()?;
         if self.w.timer.now() < end.at {
             return None;
         }
         tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = end.limit.as_str(), "a request of server code came after the end of its time; its transaction fails");
-        Some(WriteError::HookTimeout { limit: end.limit })
+        Some(WriteError::HookTimeout { limit: end.limit, op })
     }
 
     /// `dispatch` under the progress handler of the end of this scope (G93): the end stops a statement that runs (a find,
@@ -364,6 +370,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let Some(end) = self.end() else { return self.dispatch(request, session) };
         let ends = Rc::clone(&self.w.ends);
         let stop = ends.push(self.w.conn, (end.at, end.limit), self.w.timer);
+        let op = self.timeout_op(&request);
         let reply = self.dispatch(request, session);
         if !stop.fired() {
             return reply;
@@ -371,11 +378,11 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         // An earlier stop of a nested end keeps its limit, and its event is logged already; any other error is the
         // effect of this stop.
         let timeout = match self.w.batch.fatal.take() {
-            Some(nested @ WriteError::HookTimeout { .. }) => nested,
+            Some(WriteError::HookTimeout { limit, .. }) => WriteError::HookTimeout { limit, op },
             _ => {
                 let limit = stop.limit().unwrap_or(end.limit);
                 tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = limit.as_str(), "a statement of server code ran past the end of its time; it is stopped and its transaction fails");
-                WriteError::HookTimeout { limit }
+                WriteError::HookTimeout { limit, op }
             }
         };
         self.fail(timeout)
@@ -402,7 +409,7 @@ impl TxServer for TxScope<'_, '_, '_> {
         if let Some(refusal) = self.guard_refusal(&request) {
             return refusal;
         }
-        if let Some(late) = self.past_end() {
+        if let Some(late) = self.past_end(self.timeout_op(&request)) {
             return self.fail(late);
         }
         let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
@@ -551,7 +558,7 @@ pub(crate) fn serve_transaction(
             // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
             // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
             // of the loop rolls the transaction back.
-            TxRequest::Commit { key } => match TxScope::for_transaction(&mut w, origin).past_end() {
+            TxRequest::Commit { key } => match TxScope::for_transaction(&mut w, origin).past_end(OpKind::Write) {
                 Some(late) => {
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
                     let _ = reply.send(answer);

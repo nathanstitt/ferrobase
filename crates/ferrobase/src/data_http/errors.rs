@@ -358,7 +358,7 @@ mod tests {
             WriteError::Rejected { reason: "no".into(), message: "no".into(), field: None },
             WriteError::Forbidden,
             WriteError::ServerError("x".into()),
-            WriteError::HookTimeout { limit: ferrobase_data::Limit::Guard },
+            WriteError::HookTimeout { limit: ferrobase_data::Limit::Guard, op: ferrobase_data::OpKind::Write },
             WriteError::Busy,
             WriteError::NotFound { collection: items.clone(), id: id.clone() },
             WriteError::Referenced { collection: items.clone(), id: id.clone() },
@@ -423,7 +423,7 @@ mod tests {
         let rejected =
             of_write(&WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, "api-1");
         assert_eq!((rejected.field.as_deref(), rejected.reason.as_deref()), (Some("title"), Some("guard_no")));
-        let late = of_write(&WriteError::HookTimeout { limit: ferrobase_data::Limit::Commit }, "api-1");
+        let late = of_write(&WriteError::HookTimeout { limit: ferrobase_data::Limit::Commit, op: ferrobase_data::OpKind::Write }, "api-1");
         assert_eq!(
             (late.status, late.code.as_str(), late.reason.as_deref(), late.retry_after),
             (503, "hook_timeout", Some("commit"), None)
