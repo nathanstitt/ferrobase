@@ -511,7 +511,7 @@ impl Client {
             let result = match (answer, outcome.error(kind)) {
                 (_, Some(error)) => Err(error),
                 (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, bytes),
-                (Some((_, Err(status))), None) => Err(too_large(status, request_id)),
+                (Some((headers, Err(status))), None) => Err(too_large(status, &headers, request_id)),
                 (None, None) => Err(RemoteError::network("no answer came")),
             };
             // A keyed write whose earlier try was sent and cut can be done on the server: a later failure (no
@@ -674,10 +674,12 @@ fn unknown_after_cut(later: &RemoteError) -> RemoteError {
 }
 
 /// The `invalid_answer` error of a body larger than [`MAX_TEXT_BODY`].
-fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
+fn too_large(status: u16, headers: &HeaderMap, request_id: Option<String>) -> RemoteError {
     let mut error = RemoteError::new("invalid_answer", "the answer is larger than 16 MiB", Exit::Failure);
     error.status = Some(status);
     error.request_id = request_id;
+    // The body is not read, so only the header can name the commit of a route call.
+    error.seq = seq_of(headers);
     error
 }
 

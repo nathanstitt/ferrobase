@@ -527,6 +527,11 @@ async fn a_public_route_with_no_caller_names_no_seq() {
     let (status, body) = json_of(failed).await;
     assert_eq!(status, 500, "{body}");
     assert!(body["error"].get("seq").is_none(), "no seq in the body: {body}");
+
+    // The same route with a signed-in caller names the seq: the rule is the caller, not the route.
+    let signed_in = guard("a POST", served.request(reqwest::Method::POST, "/public-writes/answers", Some("t-alice")).send()).await.unwrap();
+    let seq = served.built.server.database.seq().unwrap().to_string();
+    assert_eq!((signed_in.status().as_u16(), header(signed_in.headers(), "ferrobase-seq")), (200, Some(seq.as_str())));
 }
 
 /// Owner decision D12: a route answer with `Access-Control-Allow-Origin` exposes `Ferrobase-Seq`. A route's own expose
@@ -544,6 +549,8 @@ async fn a_cross_origin_route_answer_exposes_the_seq_header() {
     assert_eq!(exposed(&plain), ["ferrobase-seq"]);
     let own = guard("a POST", served.request(reqwest::Method::POST, "/cors/own", Some("t-alice")).send()).await.unwrap();
     assert_eq!(exposed(&own), ["x-own", "ferrobase-seq"], "the route's list is kept, the seq header is added");
+    let named = guard("a POST", served.request(reqwest::Method::POST, "/cors/named", Some("t-alice")).send()).await.unwrap();
+    assert_eq!(exposed(&named), ["x-own", "ferrobase-seq"], "a list that names the seq header already gets it once");
     let same_origin = guard("a POST", served.request(reqwest::Method::POST, "/writes/200", Some("t-alice")).send()).await.unwrap();
     assert!(exposed(&same_origin).is_empty(), "no Allow-Origin, no expose list");
 }

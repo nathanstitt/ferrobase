@@ -89,6 +89,7 @@ routes.post('/cors/:own', async (_request, ctx) => {
     await ctx.admin.db.create('notes/notes', { title: 'stored' })
     const headers: Record<string, string> = { 'access-control-allow-origin': 'https://app.example' }
     if (ctx.params.own === 'own') headers['access-control-expose-headers'] = 'X-Own'
+    if (ctx.params.own === 'named') headers['access-control-expose-headers'] = 'X-Own, Ferrobase-Seq'
     return new Response('done', { headers })
 })
 
