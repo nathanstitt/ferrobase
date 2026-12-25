@@ -5491,7 +5491,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 |---|---|---|
 | Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
-| Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
+| Connections of one user | 32 (`--max-connections-per-user`). A share link counts as one user: by default at most 32 viewers of one link are connected at one time | `error` `too_many_connections`, then close 1013 |
 | Sockets that the server closes at once | 1024 (`--max-closing-sockets`) | The server tries the close frame once with no wait and drops the socket at once: no drain, and the client can see a reset with no close code |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
 | Calls of one connection with no answer | 16 (`rpc.maxInFlight`, `--rpc-max-in-flight`; 1 to 1,000) | `callResult` with `too_many_calls` |

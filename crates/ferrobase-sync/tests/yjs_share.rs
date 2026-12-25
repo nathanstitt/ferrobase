@@ -850,6 +850,136 @@ async fn a_viewer_cannot_change_the_live_id_of_another_viewer() {
     assert_eq!((held[0].field("sender"), held[0].level), (Some("share"), tracing::Level::WARN), "{held:?}");
 }
 
+/// The principal of the share row `s1` of the tests, as the room names it.
+fn share_principal() -> String {
+    format!("share:notes/shares/{}", test_id("s1"))
+}
+
+/// The limits of `many_frames`, with `connections` places for each user and each share link.
+fn many_frames_with(connections: usize) -> impl FnOnce(&mut Limits) {
+    move |limits| {
+        many_frames(limits);
+        limits.max_connections_per_user = connections;
+    }
+}
+
+/// One socket of the link: `rounds` opens, each with 8 new ids from `first` (8 is the cap of one member), and a close.
+/// It waits until the watcher has the last id of each open, so the watcher's queue stays short.
+async fn cycle_socket(server: &TestServer, watcher: &mut Client, token: &str, first: u64, rounds: u64) {
+    let document = document_of("d1");
+    let mut socket = share_client(server, token).await;
+    for round in 0..rounds {
+        let ids: Vec<u64> = (0..8).map(|n| first + round * 8 + n).collect();
+        present(&mut socket, &document, &ids, 1, true).await;
+        ids_until(watcher, ids[7]).await;
+    }
+}
+
+/// Ruling 59: one link binds at most 32 x its connection limit ids in all (1,024 at the defaults). A link that cycles
+/// through 200 sockets, each with 32 new ids, frees its own oldest idle ids at that cap, so it never fills the room.
+/// The twin: after that, a user still binds a new id.
+#[tokio::test]
+async fn a_link_that_cycles_many_sockets_stays_under_its_total_cap() {
+    let (server, _clock, verifier) = server_with(many_frames_with(32)).await;
+    let document = document_of("d1");
+    let room = DocumentId::from(document.as_str());
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let token = token(&verifier, false);
+    for socket in 0..200u64 {
+        cycle_socket(&server, &mut watcher, &token, 100_000 + socket * 32, 4).await;
+        let bound = server.hub.rooms().room(&room).unwrap().awareness_bound_of(&share_principal());
+        assert!(bound <= 32 * 32, "socket {socket}: the link holds {bound} ids");
+    }
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    present(&mut alice, &document, &[300], 1, false).await;
+    assert!(ids_until(&mut watcher, 300).await.contains(&300), "a user still binds");
+}
+
+/// Ruling 56 at the room cap (Re-review 2, item 2): a room of 4,096 bound ids. A new socket of the link frees an idle id
+/// of its own link, not the idle ids of alice: its frame for alice's id 50 is dropped. A user with no idle id of its own
+/// (bob) gets no new id, with one warn line. The twin: alice uses its id 50 again.
+#[tokio::test]
+async fn at_the_room_cap_a_principal_frees_only_its_own_idle_ids() {
+    let (logs, ()) = ferrobase_testlog::capture_async(async {
+        let (server, _clock, verifier) = server_with(many_frames_with(200)).await;
+        let document = document_of("d1");
+        let room = DocumentId::from(document.as_str());
+        let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+        open(&mut watcher, &document).await;
+        let mut alice = Client::connect(server.port, &test_id("alice")).await;
+        present(&mut alice, &document, &(50..58).collect::<Vec<u64>>(), 1, true).await;
+        ids_until(&mut watcher, 57).await;
+        let token = token(&verifier, false);
+        // 4,088 ids of the link: 127 sockets of 32 and one of 24, all idle after their close.
+        for socket in 0..128u64 {
+            let rounds = if socket == 127 { 3 } else { 4 };
+            cycle_socket(&server, &mut watcher, &token, 100_000 + socket * 32, rounds).await;
+        }
+        assert_eq!(server.hub.rooms().room(&room).unwrap().awareness_bound_of(&share_principal()), 4_088);
+        let mut sender = share_client(&server, &token).await;
+        present(&mut sender, &document, &[9_000], 1, false).await;
+        ids_until(&mut watcher, 9_000).await;
+        sender.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(50, 9, "{\"s\":1}"))).await;
+        sender.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(9_001, 1, "{}"))).await;
+        let seen = ids_until(&mut watcher, 9_001).await;
+        assert!(!seen.contains(&50), "the link cannot take alice's idle id 50: {seen:?}");
+        watcher.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(400, 1, "{}"))).await;
+        settle(&mut watcher, &document).await;
+        let mut again = Client::connect(server.port, &test_id("alice")).await;
+        present(&mut again, &document, &[50], 9, false).await;
+        assert!(ids_until(&mut sender, 50).await.contains(&50), "the twin: alice uses its id 50 again");
+        let held = server.hub.rooms().room(&room).unwrap().awareness_bound_of(&format!("user:{}", test_id("bob")));
+        assert_eq!(held, 0, "bob got no id past the room cap");
+    })
+    .await;
+    let full = logs.events_named("an awareness client id over the cap of the room");
+    assert_eq!(full.len(), 1, "one line: {full:?}");
+    assert_eq!((full[0].field("sender"), full[0].level), (Some("user"), tracing::Level::WARN), "{full:?}");
+    let text = format!("{:?}", full[0]);
+    assert!(!text.contains(&test_id("bob")) && !text.contains("share-read"), "no user and no credential: {text}");
+}
+
+/// Re-review 2, item 3: an id that a new connection of the link takes again counts under the cap key of the new
+/// connection. Socket A binds 32 ids and closes; socket B takes those 32 again, then sends a new id: B is at its cap
+/// of 32, so it frees one of them, and the link holds 32 ids, not 33.
+#[tokio::test]
+async fn a_reclaimed_id_counts_for_the_new_connection() {
+    let (server, _clock, verifier) = server_with(many_frames).await;
+    let document = document_of("d1");
+    let room = DocumentId::from(document.as_str());
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let token = token(&verifier, false);
+    cycle_socket(&server, &mut watcher, &token, 100, 4).await;
+    let mut second = share_client(&server, &token).await;
+    for round in 0..4u64 {
+        let ids: Vec<u64> = (0..8).map(|n| 100 + round * 8 + n).collect();
+        present(&mut second, &document, &ids, 5, true).await;
+        ids_until(&mut watcher, ids[7]).await;
+    }
+    present(&mut second, &document, &[999], 1, false).await;
+    ids_until(&mut watcher, 999).await;
+    assert_eq!(server.hub.rooms().room(&room).unwrap().awareness_bound_of(&share_principal()), 32);
+}
+
+/// A share connection said its `hello`: the time to send `hello` does not bind it, the idle time does (found in fix
+/// round 3: the full suite closed the 5,000-reopen viewer with `no_hello` after the pre-hello time). The idle time is
+/// far shorter than the pre-hello time, so the close of a share connection that sends nothing is `idle`. The twin: a
+/// user connection closes the same way.
+#[tokio::test]
+async fn a_share_connection_is_bound_by_the_idle_time_not_the_pre_hello_time() {
+    let (server, _clock, verifier) = server_with(|limits| {
+        limits.idle_timeout = Duration::from_millis(200);
+        limits.pre_hello_timeout = Duration::from_secs(30);
+    })
+    .await;
+    let mut share = share_client(&server, &token(&verifier, false)).await;
+    assert_eq!(share.read_close().await, Some((4000, "idle".to_string())));
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(alice.read_close().await, Some((4000, "idle".to_string())), "the twin: a user");
+}
+
 /// The hub checks the end of a share credential on its own clock too (a layer under the verifier's check): with a
 /// verifier that does not check the expiry, a claim past its end is `token_expired`, 4002. The twin: a claim 1 ms before
 /// its end is `ready`.

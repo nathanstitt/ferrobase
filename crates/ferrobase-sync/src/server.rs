@@ -5805,14 +5805,14 @@ async fn serve(
             break;
         }
         // A socket with no session must send a valid `hello` within the pre-hello time of its opening,
-        // whatever else it sends; after that, the idle time runs from the last frame.
-        let (deadline, reason) = match connection.session {
-            None => (opened + limits.pre_hello_timeout, "no_hello"),
-            Some(_) => (last_frame + limits.idle_timeout, "idle"),
-        };
+        // whatever else it sends; after that, the idle time runs from the last frame. A share connection
+        // (spec 14.5) has no session: its `hello` made its share state.
+        let said_hello = connection.session.is_some() || connection.share.is_some();
+        let (deadline, reason) =
+            if said_hello { (last_frame + limits.idle_timeout, "idle") } else { (opened + limits.pre_hello_timeout, "no_hello") };
         // The select below takes a ready frame before the time, so a socket that sends frames all the time
         // and no valid `hello` is closed here.
-        if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
+        if !said_hello && tokio::time::Instant::now() >= deadline {
             tracing::debug!("closing a socket that sent no valid hello in time");
             close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
             break;
