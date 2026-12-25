@@ -6342,7 +6342,7 @@ export async function longTitles(user: User): Promise<number> {
 
 ### What server code does not have
 
-- The web classes that part 3b defers: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` lists what server code has.
+- The web classes that part 3b defers: byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` lists what server code has.
 - Cron in a time zone other than UTC.
 - Thumbnails and an S3 store for files (part 1e-5): the store of files is the local disk (see "Files").
 - Registries and listeners (part 3c).

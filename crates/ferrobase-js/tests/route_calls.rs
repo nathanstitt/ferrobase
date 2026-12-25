@@ -657,6 +657,23 @@ fn the_request_body_streams_in_and_the_response_streams_out() {
     assert!(all == expected, "the bytes of the answer are the bytes of the request, in order");
 }
 
+/// G65: the answer body can be a stream that `pipeThrough` gives.
+#[test]
+fn a_route_body_from_pipe_through_streams_out() {
+    let server = server(
+        "routes.get('/upper', async () => {
+    const source = new ReadableStream({ start(c) { c.enqueue('one '); c.enqueue('two'); c.close() } })
+    const encoder = new TextEncoder()
+    return new Response(source.pipeThrough(new TransformStream({
+        transform(chunk, controller) { controller.enqueue(encoder.encode(chunk.toUpperCase())) },
+    })))
+})",
+    );
+    let answer = server.route("GET", "/upper", Some(alice()));
+    let (status, _, body) = head(&server, answer);
+    assert_eq!((status, body.as_slice()), (200, b"ONE TWO".as_slice()));
+}
+
 /// R11.
 #[test]
 fn a_body_over_its_limit_gives_413() {

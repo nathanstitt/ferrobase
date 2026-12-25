@@ -1,8 +1,9 @@
 // `ReadableStream` and the body streams that Rust backs (plan 3b, Task 5; ruling 15).
 //
 // What is here: a `ReadableStream` with an underlying source (`start`, `pull`, `cancel`), a high-water mark in chunks,
-// default readers, `tee`, async iteration and `ReadableStream.from`. What is not: byte streams (BYOB), `pipeThrough`,
-// `WritableStream` and `TransformStream`; `pipeTo` takes only a sink of Rust (`outgoingSink`), which is no public class.
+// default readers, `tee`, async iteration, `ReadableStream.from`, and `pipeTo` and `pipeThrough`. What is not: byte
+// streams (BYOB). `WritableStream`, `TransformStream` and the pipe between them are in `pipes.js`; `pipeTo` takes also a
+// sink of Rust (`outgoingSink`), which is no public class.
 //
 // A stream that Rust backs is a `ReadableStream` whose `pull` sends `{ op: 'body.read', h, stream }` and whose chunk
 // comes back as the bytes of the answer (`native.requestBytes`); a sink of Rust takes the chunks of `pipeTo` as
@@ -60,6 +61,11 @@ class Fifo {
 
     push(value) {
         append(this.items, value)
+    }
+
+    /** The value that `shift` gives next; `size` must be above 0. */
+    peek() {
+        return this.items[this.head]
     }
 
     shift() {
@@ -302,18 +308,21 @@ class ReadableStreamDefaultController {
 
 defineTag(ReadableStreamDefaultController.prototype, 'ReadableStreamDefaultController')
 
-/** The member `name` of the source object: a function, or `undefined`. */
-function sourceFunction(source, name) {
-    const value = source[name]
+/** The member `name` of the `what` object (a source, a sink, a transformer): a function, or `undefined`. */
+function memberFunction(object, name, owner, what) {
+    const value = object[name]
     if (value === undefined || value === null) return undefined
-    if (typeof value !== 'function') throw typeError('ReadableStream', `the ${name} of the source must be a function`)
+    if (typeof value !== 'function') throw typeError(owner, `the ${name} of the ${what} must be a function`)
     return value
 }
 
-function highWaterMarkOf(strategy) {
-    if (strategy === undefined || strategy === null || strategy.highWaterMark === undefined) return 1
+/** The high-water mark of a queuing strategy, in chunks; `fallback` when it names none. A `size()` is refused. */
+function highWaterMarkOf(strategy, owner, fallback) {
+    if (strategy === undefined || strategy === null) return fallback
+    if (strategy.size !== undefined) throw typeError(owner, 'a size() in a queuing strategy is not in this server: each chunk counts as one')
+    if (strategy.highWaterMark === undefined) return fallback
     const mark = NumberConstructor(strategy.highWaterMark)
-    if (NumberIsNaN(mark) || mark < 0) throw new RangeErrorConstructor('ReadableStream: the highWaterMark must be a number from 0 up')
+    if (NumberIsNaN(mark) || mark < 0) throw new RangeErrorConstructor(`${owner}: the highWaterMark must be a number from 0 up`)
     return mark
 }
 
@@ -580,10 +589,10 @@ class ReadableStream {
         }
         const state = {
             source,
-            startFunction: sourceFunction(source, 'start'),
-            pullFunction: sourceFunction(source, 'pull'),
-            cancelFunction: sourceFunction(source, 'cancel'),
-            highWaterMark: highWaterMarkOf(strategy),
+            startFunction: memberFunction(source, 'start', 'ReadableStream', 'source'),
+            pullFunction: memberFunction(source, 'pull', 'ReadableStream', 'source'),
+            cancelFunction: memberFunction(source, 'cancel', 'ReadableStream', 'source'),
+            highWaterMark: highWaterMarkOf(strategy, 'ReadableStream', 1),
             queue: new Fifo(),
             requests: new Fifo(),
             state: 'readable',
@@ -634,15 +643,33 @@ class ReadableStream {
         return new ReadableStreamAsyncIterator(record, options !== undefined && options !== null && !!options.preventCancel)
     }
 
-    /** Only a sink of Rust takes the chunks of a stream: the server has no `WritableStream` (ruling 15). */
-    pipeTo(destination) {
+    /** Into a `WritableStream` (with the options of the standard) or into a sink of Rust, which takes no option. */
+    pipeTo(destination, options) {
         const state = streamState(this, 'ReadableStream.pipeTo')
-        const sink = destination === null || typeof destination !== 'object' ? undefined : WeakMapGet(outgoingSinks, destination)
-        if (sink === undefined) throw new TypeErrorConstructor('WritableStream is not in this server')
+        const sink = WeakMapGet(outgoingSinks, destination)
+        if (sink === undefined) {
+            try {
+                const writable = receiverState(writableStates, destination, 'ReadableStream.pipeTo', 'WritableStream')
+                return pipeToWritable(state, writable, pipeOptions(options, 'ReadableStream.pipeTo'))
+            } catch (error) {
+                return rejectedPromise(error)
+            }
+        }
         // A sink is one body: two pipes into it would write the chunks of both into one stream.
         if (sink.used) throw new TypeErrorConstructor('ReadableStream.pipeTo: the sink has taken a pipeTo already; a sink takes one')
         sink.used = true
         return pipeToOutgoing(state, sink.id)
+    }
+
+    /** `pipeTo` into the writable side of `transform`; its readable side is the result. */
+    pipeThrough(transform, options) {
+        const state = streamState(this, 'ReadableStream.pipeThrough')
+        if (transform === null || typeof transform !== 'object') throw typeError('ReadableStream.pipeThrough', 'the argument must have a readable and a writable')
+        const readable = transform.readable
+        receiverState(streamStates, readable, 'ReadableStream.pipeThrough', 'ReadableStream')
+        const writable = receiverState(writableStates, transform.writable, 'ReadableStream.pipeThrough', 'WritableStream')
+        markHandled(pipeToWritable(state, writable, pipeOptions(options, 'ReadableStream.pipeThrough')))
+        return readable
     }
 
     static from(iterable) {

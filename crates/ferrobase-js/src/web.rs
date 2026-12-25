@@ -6,8 +6,8 @@
 //! declares `server_module.js` and then [`SCRIPT`] as one module text ([`runtime_module`]).
 
 /// The files of the web script, in the order that they run: `prelude.js` captures the intrinsics, and each later file
-/// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)
-/// and `request.js`; `subtle.js` (`crypto.subtle`), `fetch.js` (`fetch`, which uses `Request` and `Response`) and
+/// may use the ones before it: `streams.js` (the body streams) and `pipes.js` (`WritableStream`, `TransformStream`)
+/// before `blob.js`, `body.js` (`Headers`, the body mixin) and `request.js`; `subtle.js` (`crypto.subtle`), `fetch.js` (`fetch`, which uses `Request` and `Response`) and
 /// `files.js` (`files` of server code, which uses the streams and the body helpers) and `route.js` (the `Request` and
 /// the answer of a route call) come last, then `listener.js` (the context of a listener call, which uses `route.js`).
 pub(crate) const SCRIPT: &str = concat!(
@@ -24,6 +24,8 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/base64.js"),
     "\n",
     include_str!("web/streams.js"),
+    "\n",
+    include_str!("web/pipes.js"),
     "\n",
     include_str!("web/blob.js"),
     "\n",
