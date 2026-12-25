@@ -331,6 +331,36 @@ fn test_server_takes_the_defaults_of_serve_for_idle_runtimes_and_after_runs() {
     }
 }
 
+/// T5 of the g105 fix wave: the field `idleRuntimes` of `GET /_test/live` is the count of idle runtimes that each shared
+/// thread keeps in effect: the setting (2 by default, 3 when given), and with `--always-reuse-runtimes` every place of
+/// a thread, whatever the setting.
+#[test]
+fn the_live_idle_runtimes_are_the_effective_count() {
+    let harness = harness();
+    let given = [("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES", "3")];
+    let cases: [(&[&str], &[(&str, &str)], &str); 3] =
+        [(&["--always-reuse-runtimes"], &given, "always"), (&[], &[("RUST_LOG", "info")], "default"), (&[], &given, "given")];
+    for (more, env, case) in cases {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, more, stderr);
+        let text = ureq::get(&format!("{}/_test/live", server.url)).call().unwrap().into_string().unwrap();
+        server.end_stdin();
+        let line = std::fs::read_to_string(&log).unwrap();
+        let line = line.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {line}"));
+        let places = field_of(line, "shared_thread_memory_mb").parse::<u64>().unwrap()
+            / field_of(line, "shared_call_memory_mb").parse::<u64>().unwrap();
+        let expected = match case {
+            "default" => 2,
+            "given" => 3,
+            _ => places,
+        };
+        let live: Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{case}: {error}: {text}"));
+        assert_eq!(live["idleRuntimes"], json!(expected), "{case}: {live}");
+    }
+}
+
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777

@@ -713,6 +713,9 @@ pub(crate) fn start_backend_with(
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
+    // The same `info` event of the settings of server code as the start of `serve` and `test-server`, at each backend
+    // start of `dev`.
+    crate::log_server_code_settings(&settings.server_code);
     // Before the database opens: a bundle that does not load leaves it as it was.
     let pool_settings =
         inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), counts).map_err(StartFailure::Unchanged)?;
