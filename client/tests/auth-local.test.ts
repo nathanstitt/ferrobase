@@ -648,11 +648,107 @@ describe('a refresh that returns another user (G131)', () => {
         expect(auth.state).toBe('signedOut')
     })
 
-    it('a_sign_out_everywhere_with_a_live_token_and_the_cookie_of_another_user_sends_nothing', async () => {
-        const { fake, auth } = await cookieOfB()
+    /** Routes that answer the refresh with `refreshed`, and keep the bearer and `credentials` of R4 and R5. */
+    function recorded(refreshed: () => Response | Promise<Response>, expiresAt = Date.now() + HOUR) {
+        const sent: { path: string; bearer: string | null; credentials: string | undefined }[] = []
+        const record: Route = (path, init) => {
+            sent.push({ path, bearer: new Headers(init?.headers).get('authorization'), credentials: init?.credentials })
+            return json({})
+        }
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA', expiresAt)),
+            '/api/auth/refresh': refreshed,
+            '/api/auth/sign-out': record,
+            '/api/auth/sign-out-all': record,
+        })
+        return { fake, sent }
+    }
+
+    async function signedInWith(fetcher: typeof fetch, plainStorage = memoryStorage()) {
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fetcher })
+        await auth.signIn('a', 'pw')
+        return auth
+    }
+
+    it('a_sign_out_everywhere_with_a_live_token_and_the_cookie_of_another_user_ends_the_sessions_of_the_user', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')))
+        const auth = await signedInWith(fake.fetcher)
         const result = await auth.signOutAll()
-        expect((await result.server).error?.code).toBe('user_changed')
-        expect(fake.count('/api/auth/sign-out-all')).toBe(0)
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(sent).toEqual([{ path: '/api/auth/sign-out-all', bearer: `Bearer ${jwt('A', 'sA')}`, credentials: 'omit' }])
+    })
+
+    it('a_sign_out_everywhere_with_no_live_bearer_and_the_cookie_of_another_user_sends_nothing', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')), Date.now() + 1000)
+        const auth = await signedInWith(fake.fetcher)
+        const ended = await (await auth.signOutAll()).server
+        expect(ended.serverEnded).toBe(false)
+        expect(ended.error?.code).toBe('user_changed')
+        expect(ended.error?.message).toContain("no credential of that user's session")
+        expect(sent).toEqual([])
+    })
+
+    it('the_sign_out_after_a_check_of_the_same_user_goes_with_the_new_bearer_and_no_cookie', async () => {
+        for (const [signOut, path] of [
+            [(auth: Auth) => auth.signOut(), '/api/auth/sign-out'],
+            [(auth: Auth) => auth.signOutAll(), '/api/auth/sign-out-all'],
+        ] as const) {
+            const { fake, sent } = recorded(() => json(answer('A', 'sA2')))
+            const auth = await signedInWith(fake.fetcher)
+            await (await signOut(auth)).server
+            expect(sent).toEqual([{ path, bearer: `Bearer ${jwt('A', 'sA2')}`, credentials: 'omit' }])
+        }
+    })
+
+    it('a_check_that_fails_sends_the_bearer_with_no_cookie_and_nothing_with_no_bearer', async () => {
+        const down = () => {
+            throw new TypeError('network down')
+        }
+        const { fake, sent } = recorded(down)
+        const auth = await signedInWith(fake.fetcher)
+        await (await auth.signOut()).server
+        expect(sent).toEqual([{ path: '/api/auth/sign-out', bearer: `Bearer ${jwt('A', 'sA')}`, credentials: 'omit' }])
+
+        const bare = recorded(down)
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const cold = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: bare.fake.fetcher })
+        const ended = await (await cold.signOut()).server
+        expect(ended.serverEnded).toBe(false)
+        expect(bare.sent).toEqual([])
+    })
+
+    it('a_check_that_finds_the_session_ended_with_no_bearer_reports_that_the_server_ended_nothing', async () => {
+        const { fake, sent } = recorded(() => json({ error: { code: 'invalid_refresh', message: 'gone' } }, 401))
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        const ended = await (await auth.signOut()).server
+        expect([ended.serverEnded, ended.error?.code]).toEqual([false, 'invalid_refresh'])
+        expect(sent).toEqual([])
+    })
+
+    it('a_sign_out_keeps_the_last_user_of_another_tab_while_it_checks_the_cookie', async () => {
+        const held = deferred<Response>()
+        const { fake } = recorded(() => held.promise)
+        const plainStorage = memoryStorage()
+        const auth = await signedInWith(fake.fetcher, plainStorage)
+        await plainStorage.set(keysOf(URL).user, 'B')
+        const result = await auth.signOut()
+        await result.storage
+        expect(await plainStorage.get(keysOf(URL).user)).toBe('B')
+        held.resolve(json(answer('B', 'sB')))
+        await result.server
+        expect([...plainStorage.values]).toEqual([[keysOf(URL).user, 'B']])
+    })
+
+    it('a_cold_start_with_the_cookie_of_another_user_gives_signed_out', async () => {
+        const { fake } = recorded(() => json(answer('B', 'sB')))
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await auth.start()
+        expect([auth.state, auth.user, auth.lastUserId]).toEqual(['signedOut', null, 'A'])
     })
 
     it('a_sign_out_that_finds_another_user_leaves_no_signed_out_mark', async () => {
