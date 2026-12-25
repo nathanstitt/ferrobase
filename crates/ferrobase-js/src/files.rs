@@ -227,10 +227,20 @@ fn call_permit(taken: Taken) -> Result<tokio::sync::OwnedSemaphorePermit, String
 /// The thumbnail that a `files.get` asks for: the service of the pool and the size.
 type Asked = Option<(Arc<dyn AppThumbs>, String)>;
 
-/// The `thumb` of the request: `None` for the file itself. The service checks the size against the field of the file.
-fn asked_thumb(json: &Value, context: &SideContext) -> Result<Asked, String> {
+/// The form `^[0-9]{1,4}x[0-9]{1,4}$` of a thumbnail size.
+fn is_thumb_size(text: &str) -> bool {
+    let is_number = |part: &str| (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit());
+    text.split_once('x').is_some_and(|(width, height)| is_number(width) && is_number(height))
+}
+
+/// The `thumb` of the request: `None` for the file itself. The JS half checks the form too; the check here is for the
+/// service, which gets no other text. The service checks the size against the field of the file.
+fn asked_thumb(json: &Value, thumbs: Option<&Arc<dyn AppThumbs>>) -> Result<Asked, String> {
     let Some(size) = optional_text(json, "thumb")? else { return Ok(None) };
-    match &context.thumbs {
+    if !is_thumb_size(&size) {
+        return Err(invalid("thumb must be a size such as '200x200'"));
+    }
+    match thumbs {
         Some(thumbs) => Ok(Some((thumbs.clone(), size))),
         None => Err(unavailable()),
     }
@@ -240,7 +250,7 @@ fn asked_thumb(json: &Value, context: &SideContext) -> Result<Asked, String> {
 /// reads. With a `thumb`, the stream and `file.type` and `file.size` are those of the thumbnail.
 fn get(files: Arc<Files>, json: &Value, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let id = id_field(json)?;
-    let asked = asked_thumb(json, context)?;
+    let asked = asked_thumb(json, context.thumbs.as_ref())?;
     let permit = call_permit(taken)?;
     let streams = context.streams.clone();
     Ok(Box::pin(async move {
@@ -389,8 +399,21 @@ mod tests {
     use ferrobase_data::files::BlobStream;
     use tokio::sync::Semaphore;
 
-    use super::{FILE_CHUNKS, pump};
+    use super::{FILE_CHUNKS, asked_thumb, pump};
     use crate::side::Permits;
+
+    /// A side request with a text that is not a size is refused here, before any service gets it. With no service
+    /// attached, a size of the right form is `unavailable_here`.
+    ///
+    /// Mutation: no check of the form → each bad text answers `unavailable_here`.
+    #[test]
+    fn a_thumb_that_is_no_size_is_an_invalid_request() {
+        let code_of = |thumb: &str| asked_thumb(&serde_json::json!({ "thumb": thumb }), None).map(|_| ()).err().unwrap_or_default();
+        for bad in ["big", "20x", "x20", "20x20x20", "12345x1", "20X20", " 20x20", "-1x2", ""] {
+            assert!(code_of(bad).contains("invalid_request"), "{bad:?}: {}", code_of(bad));
+        }
+        assert!(code_of("9999x0").contains("unavailable_here"), "{}", code_of("9999x0"));
+    }
 
     /// A whole blob of `chunks` chunks of 10 bytes, and its size.
     fn blob(chunks: usize) -> (BlobStream, u64) {

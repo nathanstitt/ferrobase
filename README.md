@@ -4777,11 +4777,18 @@ export async function saveCover(id: string, png: Uint8Array): Promise<string> {
 - `files.get(id, { thumb: '<w>x<h>' })` answers the thumbnail (see "Thumbnails"). The sizes and the errors are those of the thumbnail route, with no access check: `not_found`, `thumb_unsupported`, `server_busy`, `read_only` and `server_error`. `file` then has the type `image/webp` and the size of the thumbnail. To send it from a route, return `body`:
 
   ```ts
-  routes.get('/avatar', async () => {
-      const { file, body } = await files.get(id, { thumb: '200x200' })
+  import { db, files, routes } from 'ferrobase:server'
+
+  routes.get('/avatar', async (request, ctx) => {
+      // `db` reads with the rules of the caller: it gives no row that the caller may not read.
+      const profile = await db.get('notes/profiles', ctx.user.id)
+      if (!profile?.avatar) return new Response(null, { status: 404 })
+      const { file, body } = await files.get(profile.avatar, { thumb: '200x200' })
       return new Response(body, { headers: { 'Content-Type': file.type } })
   })
   ```
+
+  Server code has no access check: a route must check that the caller may read the file.
 
 - `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
 - `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.

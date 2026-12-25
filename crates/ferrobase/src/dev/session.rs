@@ -1890,6 +1890,13 @@ impl DevSession {
         self.shared.native.stock.clone()
     }
 
+    /// The thumbnail work of the file routes: a test reads its counters to see that server code shares it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn thumb_work_for_tests(&self) -> Arc<crate::thumbs_http::ThumbWork> {
+        self.shared.thumbs.clone()
+    }
+
     /// The turns of the loop, in order. A test hook.
     #[cfg(feature = "test-support")]
     #[must_use]

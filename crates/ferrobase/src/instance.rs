@@ -100,6 +100,9 @@ pub struct Instance {
     _close_on_panic: CloseOnPanic,
     /// The full app router.
     router: axum::Router,
+    /// The thumbnail work of the file routes, for a test.
+    #[cfg(feature = "test-support")]
+    thumb_work: Arc<crate::thumbs_http::ThumbWork>,
     /// The engine counts of the start.
     engine_counts: Arc<EngineCounts>,
     /// The listeners of a standalone instance, until `serve_until` takes them.
@@ -506,6 +509,8 @@ impl Instance {
             .with_thumbs(thumbs)
             .with_plain_http(plain_http.clone()),
         );
+        #[cfg(feature = "test-support")]
+        let thumb_work = file_service.thumb_work().clone();
         let file_routes = files_http::router(file_service.clone());
         // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
         let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
@@ -575,6 +580,8 @@ impl Instance {
             must_close: MustClose { closed: false },
             _close_on_panic: CloseOnPanic(database.clone()),
             router,
+            #[cfg(feature = "test-support")]
+            thumb_work,
             engine_counts,
             serving,
             tls_handle,
@@ -736,6 +743,13 @@ impl Instance {
         self.database.idle_readers_when_free_for_tests(guard)
     }
 
+    /// The thumbnail work of the file routes: a test reads its counters to see that server code shares it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn thumb_work_for_tests(&self) -> Arc<crate::thumbs_http::ThumbWork> {
+        self.thumb_work.clone()
+    }
+
     /// The job runner of the app, for the waits of a test (`Jobs::read_only_waits_for_tests`).
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -790,6 +804,8 @@ impl Instance {
             mut must_close,
             _close_on_panic,
             router,
+            #[cfg(feature = "test-support")]
+                thumb_work: _,
             engine_counts: _,
             serving,
             tls_handle,

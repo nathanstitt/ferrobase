@@ -237,6 +237,7 @@ mod test_e2e;
 mod test_log_dispatch;
 mod test_server;
 mod text_log;
+mod thumbs_shared;
 mod tls_keys;
 mod tls_serve;
 mod two_apps;
