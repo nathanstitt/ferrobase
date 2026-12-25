@@ -1360,6 +1360,8 @@ A collection declares its indexes in `schema.ts`, for example `indexes: [{ field
 
 `_seq` is the sequence number of the commit. A plain index can end with `id` or with `_seq`: then the rows with equal values of the other fields read in that order. Fields can come after `_seq`. They are covering fields: they are never keys of the order, but a read takes their values from the index and does not read the row. `id` can come right after `_seq` (the full order), with covering fields after it. For example, the core collection `audit` has `(collection, at, _seq, id, op)`.
 
+An index for a filter that goes with a cursor over `id` (`gt(row.id, last)` with the order `id`) must end with `id`, for example `(owner, id)`. Else, after `ANALYZE`, SQLite can pick the index of `id` and read each row. A measured read took 92 to 370 ms with such an index, and 3 to 11 ms with the index that ends with `id`. The core collection `users` has `(role, id)`.
+
 ### Decisions
 
 The generator does not guess. When a change can lose data or has two meanings, it writes nothing, exits with code 3, and prints the flags of each alternative. Run the command again with the flags of one alternative for each path. Each flag can be given more than once.

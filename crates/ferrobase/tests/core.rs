@@ -104,7 +104,8 @@ fn the_core_schema_has_users_with_the_auth_fields_that_no_client_writes() {
     // Each signed-in user reads each row; no client creates, changes or deletes one.
     assert_eq!(users.rules.read, Some(RowRule::Pure(Expr::And(vec![]))));
     assert!(users.rules.create.is_none() && users.rules.update.is_none() && users.rules.delete.is_none());
-    assert!(users.indexes.is_empty(), "a field with a read rule cannot be in a unique index");
+    // A plain index can hold `role`: only a unique index refuses a field with a read rule.
+    assert_eq!(users.indexes, [ferrobase_data::Index { fields: vec!["role".into(), "id".into()], unique: false }]);
 }
 
 /// Spec 1c, section 6a (Q1): `users.deleted` is a required bool, false by default, with no field rule, so each signed-in
@@ -369,12 +370,13 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
             "0008_audit.sql",
-            "0009_users_demo_package.sql"
+            "0009_users_demo_package.sql",
+            "0010_users_role_id.sql"
         ]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::builtin());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0009_users_demo_package.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0010_users_role_id.sql"), &text, refresh);
 }
 
 /// The lower-case name of the table at `at`, after an `IF [NOT] EXISTS` and a schema name.
@@ -428,12 +430,19 @@ fn no_builtin_up_part_rebuilds_or_drops_users() {
         }
     }
     // 0007 adds the column `deleted` (spec 1c, section 6a) and 0009 the column `demo_package` (the package-sessions design,
-    // R10), each with `ALTER TABLE ADD COLUMN`: no rebuild.
-    let expected: BTreeSet<String> =
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0007_users_deleted.sql", "0009_users_demo_package.sql"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+    // R10), each with `ALTER TABLE ADD COLUMN`: no rebuild. 0010 adds the index `(role, id)`: no rebuild.
+    let expected: BTreeSet<String> = [
+        "0001_users.sql",
+        "0002_role.sql",
+        "0003_seq.sql",
+        "0004_users_auth.sql",
+        "0007_users_deleted.sql",
+        "0009_users_demo_package.sql",
+        "0010_users_role_id.sql",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(touching, expected);
     let auth = ferrobase::core_package::MIGRATIONS.iter().find(|(name, _)| *name == "0004_users_auth.sql").expect("0004").1;
     for column in ["name", "email", "username", "email_verified", "disabled", "superuser"] {
@@ -446,6 +455,32 @@ fn the_seq_migration_of_core_adds_the_column_and_its_index() {
     let text = ferrobase::core_package::MIGRATIONS[2].1;
     assert!(text.contains(r#"ALTER TABLE "users" ADD COLUMN "_seq" INTEGER NOT NULL DEFAULT 0;"#), "{text}");
     assert!(text.contains(r#"CREATE INDEX "ix_users:_seq" ON "users" ("_seq");"#), "{text}");
+}
+
+/// G124: a filter of `role` with a cursor over `id` reads through `(role, id)`. With no such index, SQLite after
+/// `ANALYZE` reads by the index of `id` and takes each row.
+#[test]
+fn the_users_role_index_serves_a_role_read_with_an_id_range() {
+    let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
+    up(&mut conn, &[ferrobase::core_package::migrations()]).expect("the core migrations run");
+    let tx = conn.transaction().expect("transaction");
+    {
+        let mut insert = tx.prepare("INSERT INTO users (id, role) VALUES (?1, ?2)").expect("insert");
+        for n in 0..20_000 {
+            let role = ["member", "admin", "owner", "guest"][n % 4];
+            insert.execute(rusqlite::params![test_id(&format!("user{n}")), role]).expect("user");
+        }
+    }
+    tx.commit().expect("commit");
+    conn.execute_batch("ANALYZE").expect("analyze");
+    let mut explain =
+        conn.prepare("EXPLAIN QUERY PLAN SELECT id, name FROM users WHERE role = ?1 AND id > ?2 ORDER BY id LIMIT ?3").expect("explain");
+    let plan: Vec<String> = explain
+        .query_map(rusqlite::params!["admin", test_id("user1"), 100], |row| row.get(3))
+        .expect("plan")
+        .collect::<Result<_, _>>()
+        .expect("steps");
+    assert!(plan.iter().any(|step| step.contains("USING INDEX ix_users:role,id (role=? AND id>?)")), "{plan:?}");
 }
 
 #[test]

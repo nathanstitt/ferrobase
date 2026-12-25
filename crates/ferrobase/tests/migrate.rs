@@ -598,7 +598,8 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
             "0008_audit.sql",
-            "0009_users_demo_package.sql"
+            "0009_users_demo_package.sql",
+            "0010_users_role_id.sql"
         ]
     );
     // The example also has `calendar` (after its peer `dav`) and `drive`, which comes after its peers `dav` and `notes`.

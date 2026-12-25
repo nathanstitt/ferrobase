@@ -296,7 +296,7 @@ fn crashed_row(data: &Path) {
 /// A socket with `hello` of `token` and the fields `fields`, and its first answer.
 async fn hello(port: u16, token: &str, fields: Value) -> (Client, Value) {
     let mut client = Client::connect_raw(port).await;
-    let mut frame = json!({"t": "hello", "protocol": 8, "token": token});
+    let mut frame = json!({"t": "hello", "protocol": 9, "token": token});
     for (key, value) in fields.as_object().unwrap() {
         frame[key] = value.clone();
     }
@@ -803,7 +803,7 @@ async fn a_sighup_with_no_change_of_the_data_keeps_the_socket_and_takes_no_backu
 /// and so none of the auth triggers that name those columns, no `audit`) that starts with a change of the package set:
 /// the hold opens the database and runs `install` before the core migrations make those tables and the columns. SQLite
 /// makes a trigger that names a missing column, and fails only a statement that runs it. The start ends `done`, the core
-/// migrations 0005 to 0009 are in the ledger, both name triggers of `user_groups` exist, the revoke trigger of
+/// migrations 0005 to 0010 are in the ledger, both name triggers of `user_groups` exist, the revoke trigger of
 /// `app_passwords` exists, `users` has the columns `deleted` and `demo_package`, `audit` exists, and each auth trigger
 /// on `users` has its text.
 #[test]
@@ -819,11 +819,12 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     plain
         .execute_batch(
             "DROP TABLE audit; DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
+             DROP INDEX \"ix_users:role,id\"; \
              DROP TRIGGER users_auth_columns_insert; DROP TRIGGER users_auth_change_deleted; DROP TRIGGER users_deleted_final; \
              ALTER TABLE users DROP COLUMN demo_package; ALTER TABLE users DROP COLUMN deleted; \
              DELETE FROM _migrations WHERE package = 'ferrobase' \
              AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql', '0008_audit.sql', \
-             '0009_users_demo_package.sql');",
+             '0009_users_demo_package.sql', '0010_users_role_id.sql');",
         )
         .unwrap();
     drop(plain);
@@ -848,7 +849,7 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
         &database(fixture.data()),
         "SELECT name FROM _migrations WHERE package = 'ferrobase' \
          AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql', '0008_audit.sql', \
-         '0009_users_demo_package.sql') ORDER BY name",
+         '0009_users_demo_package.sql', '0010_users_role_id.sql') ORDER BY name",
         [],
     );
     assert_eq!(
@@ -858,9 +859,10 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
             vec!["0006_app_passwords.sql".to_string()],
             vec!["0007_users_deleted.sql".to_string()],
             vec!["0008_audit.sql".to_string()],
-            vec!["0009_users_demo_package.sql".to_string()]
+            vec!["0009_users_demo_package.sql".to_string()],
+            vec!["0010_users_role_id.sql".to_string()]
         ],
-        "core 0005 to 0009 ran"
+        "core 0005 to 0010 ran"
     );
     assert!(has_deleted(fixture.data()), "core 0007 adds users.deleted");
     assert!(audit(fixture.data()).contains(&"audit".to_string()), "core 0008 makes audit");

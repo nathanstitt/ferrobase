@@ -1597,6 +1597,8 @@ export const ferrobaseTables: {
             deleted: bool({ required: true, default: false }),
             demo_package: text(),
         },
+        // A read of one role in pages: the index ends with `id`, so the cursor over `id` stays in it.
+        indexes: [{ fields: ['role', 'id'] }],
         rules: {
             // Each signed-in user: an `and` of no parts is true.
             read: () => and(),

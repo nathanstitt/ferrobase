@@ -74,7 +74,7 @@ const CORE_COMPILED = {
                 // The package-sessions design, T3: the demo marker is private, as `role`.
                 demo_package: { type: 'text', required: false, read: PRIVATE },
             },
-            indexes: [],
+            indexes: [{ fields: ['role', 'id'], unique: false }],
             rules: { read: {}, create: null, update: null, delete: null },
         },
         user_groups: {
