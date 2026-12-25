@@ -170,7 +170,7 @@ function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): 
     }
     // The value is read when the write starts: a write that was asked for before it is not undone.
     const rewrite = (key: string) => {
-        order(key, 'write', async () => {
+        order(key, async () => {
             const newest = latest.get(key)
             if (newest !== undefined) await limited(store.set(key, newest.value), 'answer a write')
         }).catch(() => undefined)
@@ -200,8 +200,8 @@ export interface CreateAuthOptions {
     requestTimeoutMs?: number
     /**
      * The longest wait for one read or write of `storage` or `plainStorage`, in ms; then the operation fails with
-     * `storage`, and the next store operations run (review of Task 19). The calls of one key run in order, and a call
-     * waits at most this long for the earlier ones; then it fails too. Left out: {@link STORAGE_TIMEOUT_MS}.
+     * `storage`, and the next store operations run (review of Task 19). The calls of one key run in order; the time
+     * starts when the call starts, not while it waits for the earlier ones. Left out: {@link STORAGE_TIMEOUT_MS}.
      */
     storageTimeoutMs?: number
 }

@@ -2,8 +2,6 @@
 // a script in `storage` (a store for secrets: the OS key store on native), and the id of the last signed-in user in
 // `plainStorage` (not a secret). On web the refresh token is in the HttpOnly cookie, so `storage` holds nothing.
 
-import { FerrobaseError } from '../protocol.ts'
-
 /**
  * A key-value store of text. `set(key, null)` removes the key.
  *
@@ -19,16 +17,13 @@ export interface TokenStorage {
 export const STORAGE_TIMEOUT_MS = 10_000
 
 /** Runs `call` after the earlier calls of `key`. */
-export type KeyOrder = <T>(key: string, kind: 'read' | 'write', call: () => Promise<T>) => Promise<T>
+export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
 
 /**
  * A new {@link KeyOrder}: the calls of one key run one at a time, in the order in which they were asked for.
  *
- * A call that did not end `timeoutMs` after its start is passed by: the next call of its key starts.
- *
- * A call waits for the earlier calls of its key at most `timeoutMs`, however many they are; then it fails with
- * `storage`. A read that failed so does not run. A write that failed so still runs in its turn: the removal of a token
- * is never lost, and never runs during a read.
+ * A call that did not end `timeoutMs` after its start is passed by: the next call of its key starts. No call fails
+ * only because it waited: behind `n` calls that hang, it starts after at most `n` times `timeoutMs`.
  */
 export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
     // The calls that wait, of each key that has a call that runs.
@@ -53,7 +48,7 @@ export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
         result.then(pass, pass)
         return result
     }
-    return <T>(key: string, kind: 'read' | 'write', call: () => Promise<T>): Promise<T> => {
+    return <T>(key: string, call: () => Promise<T>): Promise<T> => {
         const queue = waiting.get(key)
         // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
         if (queue === undefined) {
@@ -61,16 +56,9 @@ export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
             return run(key, call)
         }
         return new Promise<T>((resolve, reject) => {
-            const start = () => {
-                clearTimeout(timer)
-                // After the time limit the answer is dropped: the caller has its failure.
+            queue.push(() => {
                 run(key, call).then(resolve, reject)
-            }
-            const timer = setTimeout(() => {
-                if (kind === 'read') queue.splice(queue.indexOf(start), 1)
-                reject(new FerrobaseError('storage', `The store did not end the earlier calls of a key within ${timeoutMs} ms`))
-            }, timeoutMs)
-            queue.push(start)
+            })
         })
     }
 }
@@ -78,8 +66,8 @@ export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
 /** `store` with the calls of one key in `order`. */
 export function keyOrdered(store: TokenStorage, order: KeyOrder = inKeyOrder()): TokenStorage {
     return {
-        get: (key) => order(key, 'read', () => store.get(key)),
-        set: (key, value) => order(key, 'write', () => store.set(key, value)),
+        get: (key) => order(key, () => store.get(key)),
+        set: (key, value) => order(key, () => store.set(key, value)),
     }
 }
 

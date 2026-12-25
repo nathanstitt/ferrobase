@@ -84,8 +84,8 @@ The client sends a write again, with its key, after `server_busy` and after `hoo
 `storage` and `plainStorage` are a `TokenStorage`: `get(key)` and `set(key, value)`, where `set(key, null)` removes the key.
 
 - The client runs the calls of one key in order, so your store does not have to. A `get` that started before a `set` gives the old value.
-- Each call has the time limit `storageTimeoutMs` (default 10 s). Then it fails with `storage`, and the next call of the key starts.
-- A call waits for the earlier calls of its key at most `storageTimeoutMs`. Then it fails with `storage`. A `get` that failed so does not run. A `set` that failed so still runs in its turn.
+- Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. Then it fails with `storage`, and the next call of the key starts.
+- No call fails only because it waited. Behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`.
 - A sign-out that cannot read the refresh token sends nothing: `(await result.server).error.code` is `storage`, and the session stays on the server until it ends.
 
 ## Server functions: `call()`

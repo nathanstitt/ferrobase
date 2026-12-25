@@ -1138,39 +1138,113 @@ describe('the order of the calls of one key (G141)', () => {
         expect([read.now, write.now, last.now]).toEqual(['done', 'done', 'done'])
     })
 
-    it('the calls queued behind a hung call do not start together at their time limit: each waits for the one before it', async () => {
+    it('a queued call does not fail because it waited: the time limit of the call before it counts from its start', async () => {
         const second = deferred<void>()
-        const { events, storage } = ordered([null, second.promise, Promise.resolve()])
+        const { events, storage } = ordered([null, second.promise, Promise.resolve(), Promise.resolve()])
         void storage.get('a')
         await vi.advanceTimersByTimeAsync(500)
         const read = outcomeOf(storage.get('a'))
         const write = outcomeOf(storage.set('a', 'x'))
         const last = outcomeOf(storage.get('a'))
-        // Past the time limit of each queued call, while the call after the hung one still runs.
+        // More than one time limit after each queued call was asked, while the call after the hung one still runs.
         await vi.advanceTimersByTimeAsync(1_000)
         expect(events).toEqual(['get a starts', 'get a starts'])
-        expect([write.now, last.now]).toEqual(['storage', 'storage'])
+        expect([read.now, write.now, last.now]).toEqual(['pending', 'pending', 'pending'])
         second.resolve()
         await vi.advanceTimersByTimeAsync(0)
-        // The write runs, after the read before it. The read whose caller has its failure does not.
-        expect(events.slice(2)).toEqual(['get a ends', 'set a x starts', 'set a x ends'])
-        expect(read.now).toBe('done')
+        expect(events.slice(2)).toEqual(['get a ends', 'set a x starts', 'set a x ends', 'get a starts', 'get a ends'])
+        expect([read.now, write.now, last.now]).toEqual(['done', 'done', 'done'])
     })
 
-    it('the wait of a call is one time limit, however many calls hang: a read then does not run, a write runs in its turn', async () => {
+    it('each of two hung calls is passed by one time limit after its own start', async () => {
         const { events, storage } = ordered([null, null, Promise.resolve(), Promise.resolve()])
         void storage.get('a')
         void storage.set('a', 'hung')
         const write = outcomeOf(storage.set('a', 'x'))
         const read = outcomeOf(storage.get('a'))
-        await vi.advanceTimersByTimeAsync(999)
+        await vi.advanceTimersByTimeAsync(1_999)
+        expect(events).toEqual(['get a starts', 'set a hung starts'])
         expect([write.now, read.now]).toEqual(['pending', 'pending'])
         await vi.advanceTimersByTimeAsync(1)
-        expect([write.now, read.now]).toEqual(['storage', 'storage'])
-        expect(events).toEqual(['get a starts', 'set a hung starts'])
-        // The second hung call is passed by too.
-        await vi.advanceTimersByTimeAsync(1_000)
-        expect(events.slice(2)).toEqual(['set a x starts', 'set a x ends'])
+        expect(events.slice(2)).toEqual(['set a x starts', 'set a x ends', 'get a starts', 'get a ends'])
+        expect([write.now, read.now]).toEqual(['done', 'done'])
+    })
+})
+
+describe('a sign-out behind slow or hung calls of the key store (G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    /** A store whose reads take `readMs`, or never end while `hang`. `most` is the most reads that ran at one time. */
+    function slowReads(readMs: number) {
+        const inner = memoryStorage()
+        const reads = { hang: false, started: 0, running: 0, most: 0 }
+        return {
+            reads,
+            values: inner.values,
+            async get(key: string) {
+                if (key !== keysOf(URL).refresh) return inner.get(key)
+                reads.started += 1
+                if (reads.hang) return new Promise<string | null>(() => undefined)
+                reads.running += 1
+                reads.most = Math.max(reads.most, reads.running)
+                await new Promise<void>((resolve) => setTimeout(resolve, readMs))
+                reads.running -= 1
+                return inner.get(key)
+            },
+            set: inner.set,
+        }
+    }
+
+    it('healthy reads slower than half the time limit: each sign-out sends its request', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const bodies: unknown[] = []
+        const fake = fakeFetch({
+            '/api/auth/sign-out': (_path, init) => {
+                bodies.push(JSON.parse(String(init?.body)))
+                return json({})
+            },
+        })
+        const storage = slowReads(600)
+        await storage.set(keysOf(URL).refresh, 'fb_rt_s1')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        // The third read waits for two reads: longer than the time limit of one call.
+        const results = await Promise.all([auth.signOut(), auth.signOut(), auth.signOut()])
+        await vi.advanceTimersByTimeAsync(1_800)
+        for (const result of results) {
+            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            expect((await result.storage).stored).toBe(true)
+        }
+        expect(bodies).toEqual(Array(3).fill({ refreshToken: 'fb_rt_s1' }))
+        expect(storage.reads.most).toBe(1)
+        expect([...storage.values.keys()]).toEqual([])
+    })
+
+    it('three hung reads, then a sign-in: it succeeds after three time limits, one read at a time', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let sessions = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => {
+                sessions += 1
+                return json(answer('A', `s${sessions}`))
+            },
+        })
+        const storage = slowReads(0)
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        storage.reads.hang = true
+        // Each sign-out reads the refresh token.
+        await Promise.all([auth.signOut(), auth.signOut(), auth.signOut()])
+        const signIn = outcomeOf(auth.signIn('a', 'pw'))
+        for (const started of [1, 2, 3]) {
+            expect(storage.reads.started).toBe(started)
+            await vi.advanceTimersByTimeAsync(999)
+            expect([storage.reads.started, signIn.now]).toEqual([started, 'pending'])
+            await vi.advanceTimersByTimeAsync(1)
+        }
+        expect(signIn.now).toBe('done')
+        expect(storage.values.get(keysOf(URL).refresh)).toBe('fb_rt_s2')
     })
 })
 
