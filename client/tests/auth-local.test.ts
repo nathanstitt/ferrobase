@@ -742,6 +742,16 @@ describe('a refresh that returns another user (G131)', () => {
         expect([...plainStorage.values]).toEqual([[keysOf(URL).user, 'B']])
     })
 
+    it('a_sign_out_everywhere_with_no_known_user_and_no_live_bearer_sends_nothing', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')))
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        const ended = await (await auth.signOutAll()).server
+        expect([ended.serverEnded, ended.error?.code]).toEqual([false, 'signed_out'])
+        expect(ended.error?.message).toContain('nothing was sent, and no session was ended')
+        expect(sent).toEqual([])
+        expect(fake.seen).toEqual([])
+    })
+
     it('a_cold_start_with_the_cookie_of_another_user_gives_signed_out', async () => {
         const { fake } = recorded(() => json(answer('B', 'sB')))
         const plainStorage = memoryStorage()
