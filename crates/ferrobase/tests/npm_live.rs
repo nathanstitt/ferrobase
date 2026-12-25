@@ -524,7 +524,7 @@ fn ops_rows(data: &Path) -> (Vec<Vec<String>>, Value) {
 /// A socket whose `hello` got `ready`.
 async fn ready(port: u16, token: &str) -> Client {
     let mut client = Client::connect_raw(port).await;
-    client.send(json!({"t": "hello", "protocol": 8, "token": token})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token})).await;
     let answer = client.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
     client

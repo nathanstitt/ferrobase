@@ -330,6 +330,13 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 - Order: messages of one publisher to one channel and key arrive in order. No order holds across publishers.
 - Order of a call: a server function that publishes to a channel of the caller's own connection before it answers gives the `chmsg` before its `callResult`. This does not hold while a commit of the connection is queued or waits for a feed permit: then the `chmsg` waits for that commit (rulings 9 and 10 of plan 2d-2), and a `callResult` with no `seq` can go out before it. It also does not hold for a call whose caller lost its session (`session_ended`): the connection closes after the `callResult` and sends no queued `chmsg`.
 
+### 9.4 Change signals (protocol 9, G64)
+
+- Frames: `watch {id, collections}`, `unwatch {id}`, `watching {id, refused}`, `changed {id, collections}`. `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` are 9: a protocol-8 client is refused.
+- A watch names 1 to 64 collections, takes one place of the 100 subscriptions, and needs the `read` scope of an API token. A name with no read rule, or not in the schema, is refused alone.
+- The window is per connection: the first commit that the connection takes and that changes a watched name opens 250 ms; at its end one `changed` goes for each watch with such a name.
+- The signal ignores the row rules on purpose: it also goes for a write to a row that the user cannot read. It has no row, id, count, sequence number or user.
+
 ## 10. The `yjs` field (2d-3)
 
 ### 10.1 Schema

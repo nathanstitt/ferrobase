@@ -1328,6 +1328,13 @@ pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration
     start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
+/// Like `start`, with a hub whose connections collect the change signals for `window` (`Limits::signal_window`).
+/// With a long window, `Hub::end_signal_windows` ends each open one.
+pub async fn start_with_signal_window(schema_json: &str, window: Duration) -> TestServer {
+    let limits = Limits { signal_window: window, ..Limits::default() };
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
+}
+
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
 /// (`Limits::expand`).
 pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {

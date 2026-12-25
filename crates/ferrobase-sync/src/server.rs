@@ -89,9 +89,9 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, MAX_CHANNEL_KEY_BYTES, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
-        ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol,
-        parse_failure, rate_limited,
+        ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MAX_WATCH_NAMES,
+        MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth, ReadyUser, RefusedName, ServerMessage, Supported, UntilValue, WireLimits,
+        collection_name, hello_protocol, parse_failure, rate_limited,
     },
     time::Timer,
 };
@@ -611,6 +611,8 @@ pub struct Hub {
     channel_defs: watch::Sender<u64>,
     /// One more at each read rule change with no operation (`Hub::on_rules`). Each connection task watches it.
     rule_changes: Arc<watch::Sender<u64>>,
+    /// One more at each `end_signal_windows` of a test. Each connection task watches it.
+    signal_ends: watch::Sender<u64>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -853,6 +855,7 @@ impl Hub {
             generation_closes: watch::Sender::new(0),
             channel_defs: watch::Sender::new(0),
             rule_changes: Arc::new(watch::Sender::new(0)),
+            signal_ends: watch::Sender::new(0),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -1254,6 +1257,12 @@ impl Hub {
         let changes = self.rule_changes.clone();
         // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
         Box::new(move || changes.send_modify(|count| *count += 1))
+    }
+
+    /// Ends now each open window of change signals: a test with a long `Limits::signal_window` decides the end.
+    #[cfg(feature = "test-support")]
+    pub fn end_signal_windows(&self) {
+        self.signal_ends.send_modify(|count| *count += 1);
     }
 
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
@@ -1835,6 +1844,31 @@ enum Tracking {
     Queried { sent: BTreeMap<RowId, u64>, held: BTreeMap<RowId, String> },
 }
 
+/// One watch of change signals.
+#[derive(Default)]
+struct Watch {
+    /// The watched collections: at most `MAX_WATCH_NAMES`.
+    names: BTreeSet<CollectionName>,
+    /// Those of `names` with a commit in the open window.
+    pending: BTreeSet<CollectionName>,
+}
+
+/// Marks in each watch the collections that `commit` changed. True when a watch has one.
+fn mark_watches(watches: &mut BTreeMap<String, Watch>, commit: &Commit) -> bool {
+    if watches.is_empty() {
+        return false;
+    }
+    let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    let mut marked = false;
+    for watch in watches.values_mut() {
+        for collection in watch.names.iter().filter(|name| touched.contains(name)) {
+            marked = true;
+            watch.pending.insert(collection.clone());
+        }
+    }
+    marked
+}
+
 struct Subscription {
     collection: CollectionName,
     /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
@@ -2095,6 +2129,9 @@ pub(crate) struct Session {
     /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
     /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
     pub(crate) aggregates: BTreeMap<String, LiveAggregate>,
+    /// The watches of change signals. An id is in one of `subscriptions`, `aggregates` and `watches` only, and each
+    /// watch counts against `MAX_SUBSCRIPTIONS`.
+    watches: BTreeMap<String, Watch>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
     /// The sum of the values of the key subscriptions (`KeySet::len`): at most `Limits::connection_key_values`.
@@ -2136,20 +2173,22 @@ impl Session {
             && self.subscriptions.values().all(|subscription| subscription.keys.as_ref().is_none_or(|set| set.rows() == subscription.rows))
     }
 
-    /// What holds `id` (a subscription or an aggregate), or `None` when the id is free.
+    /// What holds `id` (a subscription, an aggregate or a watch), or `None` when the id is free.
     fn holder(&self, id: &str) -> Option<&'static str> {
         if self.subscriptions.contains_key(id) {
             Some("subscription")
         } else if self.aggregates.contains_key(id) {
             Some("aggregate")
+        } else if self.watches.contains_key(id) {
+            Some("watch")
         } else {
             None
         }
     }
 
-    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions and the aggregates.
+    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions, the aggregates and the watches.
     fn live(&self) -> usize {
-        self.subscriptions.len() + self.aggregates.len()
+        self.subscriptions.len() + self.aggregates.len() + self.watches.len()
     }
 
     /// The live subscriptions with `search`, which `Limits::search_subscriptions` counts.
@@ -2411,6 +2450,8 @@ pub(crate) struct Connection {
     /// `channel_subs`, each with its `chsub` id, its number and its use. The drop of the connection drops the set, which
     /// aborts them.
     channel_rules: JoinSet<RuleEnd>,
+    /// The end of the open window of change signals; `None` when no watch has a commit to tell.
+    signal_due: Option<tokio::time::Instant>,
     /// The number of the next run in `channel_rules`.
     next_channel_rule: u64,
     /// The serial of the next channel subscription of this connection.
@@ -2724,7 +2765,10 @@ impl Connection {
         // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
         // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
         let free = self.session.is_some()
-            && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Ping {});
+            && matches!(
+                message,
+                ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Unwatch { .. } | ClientMessage::Ping {}
+            );
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
         }
@@ -2738,6 +2782,8 @@ impl Connection {
         | ClientMessage::ChSub { id, .. }
         | ClientMessage::ChUnsub { id }
         | ClientMessage::ChPub { id, .. }
+        | ClientMessage::Watch { id, .. }
+        | ClientMessage::Unwatch { id }
         | ClientMessage::Token { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.len() > MAX_ID_BYTES
@@ -2759,6 +2805,8 @@ impl Connection {
         | ClientMessage::ChSub { id, .. }
         | ClientMessage::ChUnsub { id }
         | ClientMessage::ChPub { id, .. }
+        | ClientMessage::Watch { id, .. }
+        | ClientMessage::Unwatch { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
         {
@@ -2779,6 +2827,8 @@ impl Connection {
                 | ClientMessage::ChSub { id, .. }
                 | ClientMessage::ChUnsub { id }
                 | ClientMessage::ChPub { id, .. }
+                | ClientMessage::Watch { id, .. }
+                | ClientMessage::Unwatch { id }
                 | ClientMessage::Token { id }
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
@@ -2921,6 +2971,17 @@ impl Connection {
                 // The data is never logged; the id is the client's text, cut and quoted.
                 let span = tracing::debug_span!("chpub", id = %shown(&id), code = Empty);
                 self.channel_publish(id, data).instrument(span).await
+            }
+            ClientMessage::Watch { id, collections } => {
+                // The names are never logged, only their number; the id is the client's text, cut and quoted.
+                let span = tracing::debug_span!("watch", id = %shown(&id), names = collections.len(), code = Empty);
+                span.in_scope(|| self.watch(id, &collections))
+            }
+            ClientMessage::Unwatch { id } => {
+                if let Some(session) = self.session.as_mut() {
+                    session.watches.remove(&id);
+                }
+                Vec::new()
             }
         }
     }
@@ -3556,6 +3617,7 @@ impl Connection {
             resumed,
             subscriptions: BTreeMap::new(),
             aggregates: BTreeMap::new(),
+            watches: BTreeMap::new(),
             next_generation: 1,
             rows: 0,
             key_values: 0,
@@ -3635,13 +3697,15 @@ impl Connection {
             | ClientMessage::Call { id, .. }
             | ClientMessage::ChSub { id, .. }
             | ClientMessage::ChPub { id, .. }
+            | ClientMessage::Watch { id, .. }
             | ClientMessage::Keys { sub: id, .. } => id.clone(),
-            // A `chunsub`, as an `unsub`, only lowers the load: it is never refused.
+            // A `chunsub` or an `unwatch`, as an `unsub`, only lowers the load: it is never refused.
             ClientMessage::Hello { .. }
             | ClientMessage::Token { .. }
             | ClientMessage::Ping {}
             | ClientMessage::Unsub { .. }
-            | ClientMessage::ChUnsub { .. } => {
+            | ClientMessage::ChUnsub { .. }
+            | ClientMessage::Unwatch { .. } => {
                 return None;
             }
         };
@@ -3671,7 +3735,7 @@ impl Connection {
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
-    /// an `agg`, a `keys`, a `chsub` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
+    /// an `agg`, a `keys`, a `chsub`, a `watch` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
     /// a channel delivers data, and a publish changes what others see; `chunsub` is free; fix H: a call answers data). A
     /// `write` gets a `writeResult`, a `call` a `callResult` (before its name is looked up, so no function-name probe),
     /// another frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and
@@ -3698,6 +3762,7 @@ impl Connection {
             | ClientMessage::Agg { id, .. }
             | ClientMessage::Keys { sub: id, .. }
             | ClientMessage::ChSub { id, .. }
+            | ClientMessage::Watch { id, .. }
                 if !scopes.read =>
             {
                 (id.clone(), refused("read"))
@@ -4382,6 +4447,7 @@ impl Connection {
         self.calls.abort_all();
         self.call_ids.clear();
         self.session = None;
+        self.signal_due = None;
         self.new_commits = None;
         self.commits = None;
         self.places.give_back();
@@ -4526,6 +4592,11 @@ impl Connection {
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
+        // A signal ignores the row rules: a watch takes each commit of its collections (the read rule is checked at
+        // `watch`). The first such commit opens the window.
+        if mark_watches(&mut session.watches, commit) && self.signal_due.is_none() {
+            self.signal_due = Some(tokio::time::Instant::now() + hub.limits.signal_window);
+        }
         // The collections whose read rule reads a touched collection: their subscriptions need a full
         // query. Only a connection with a queried subscription needs them.
         // The same set marks the aggregates of those collections dirty.
@@ -4628,6 +4699,67 @@ impl Connection {
         out.extend(self.release_held());
         out.extend(self.recheck_channels(&database, commit).await);
         out
+    }
+
+    /// A `watch`: the id must be free in the space of `sub`, `agg` and `chsub`, the frame must name 1 to
+    /// `MAX_WATCH_NAMES` collections, and the watch takes one place of `MAX_SUBSCRIPTIONS`. A name that the schema does
+    /// not have, or whose collection has no read rule, is refused alone; a refused name is never watched later.
+    fn watch(&mut self, id: String, names: &[String]) -> Vec<ServerMessage> {
+        let database = self.hub.database.get();
+        let (Some(session), Some(database)) = (self.session.as_mut(), database) else {
+            return vec![error("not_ready", "send hello first", Some(id))];
+        };
+        let refuse = |code: &str, message: String, id: String| {
+            record_failure(code, &message);
+            vec![error(code, message, Some(id))]
+        };
+        if let Some(holder) = session.holder(&id).or_else(|| channel_holder(&self.channel_subs, &self.pending_channels, &id)) {
+            let message = format!("{holder} \"{id}\" exists already");
+            return refuse("invalid_message", message, id);
+        }
+        let mut seen = BTreeSet::new();
+        let names: Vec<&String> = names.iter().filter(|name| seen.insert(name.as_str())).collect();
+        if names.is_empty() || names.len() > MAX_WATCH_NAMES {
+            let message = format!("a watch names 1 to {MAX_WATCH_NAMES} collections");
+            return refuse("invalid_message", message, id);
+        }
+        if session.live() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub or unwatch for one first");
+            return refuse("too_many_subscriptions", message, id);
+        }
+        let schema = database.schema();
+        let mut watch = Watch::default();
+        let mut refused = Vec::new();
+        for name in names {
+            let found = collection_name(name).ok().and_then(|collection| Some((schema.collections.get(&collection)?, collection)));
+            let (code, message) = match found {
+                Some((definition, collection)) if definition.rules.read.is_some() => {
+                    watch.names.insert(collection);
+                    continue;
+                }
+                Some(_) => ("not_allowed", "the collection has no read rule"),
+                None => ("unknown_collection", "the schema has no such collection"),
+            };
+            refused.push(RefusedName { collection: name.clone(), code, message });
+        }
+        session.watches.insert(id.clone(), watch);
+        vec![ServerMessage::Watching { id, refused }]
+    }
+
+    /// The end of a window of change signals: one `changed` for each watch with a commit in it.
+    fn signal_frames(&mut self) -> Vec<ServerMessage> {
+        self.signal_due = None;
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        session
+            .watches
+            .iter_mut()
+            .filter(|(_, watch)| !watch.pending.is_empty())
+            .map(|(id, watch)| {
+                let mut collections: Vec<String> = std::mem::take(&mut watch.pending).iter().map(ToString::to_string).collect();
+                collections.sort_unstable();
+                ServerMessage::Changed { id: id.clone(), collections }
+            })
+            .collect()
     }
 
     /// The recheck of the row rules of the channel subscriptions after `commit` (plan ruling 10, spec 9.2 step 5). Each
@@ -5464,6 +5596,7 @@ async fn serve(
         channel_subs: HashMap::new(),
         pending_channels: HashMap::new(),
         channel_rules: JoinSet::new(),
+        signal_due: None,
         next_channel_rule: 0,
         next_channel_serial: 0,
         places: Places { socket: Some(slot), user: None },
@@ -5480,6 +5613,8 @@ async fn serve(
     let mut channel_defs = connection.hub.channel_defs.subscribe();
     // `Hub::on_rules`; a change before this point is not one for this connection (it has no subscription).
     let mut rule_changes = connection.hub.rule_changes.subscribe();
+    // `Hub::end_signal_windows`, which only a test calls.
+    let mut signal_ends = connection.hub.signal_ends.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -5608,6 +5743,14 @@ async fn serve(
             () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() => {
                 connection.start_rerun();
                 Vec::new()
+            }
+            // The end of a window of change signals, before the socket and the commits, as the re-run timer: a stream
+            // that is always ready must not hold a signal back.
+            () = tokio::time::sleep_until(connection.signal_due.unwrap_or_else(tokio::time::Instant::now)), if connection.signal_due.is_some() => {
+                connection.signal_frames()
+            }
+            Ok(()) = signal_ends.changed() => {
+                connection.signal_frames()
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();

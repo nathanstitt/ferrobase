@@ -4182,7 +4182,7 @@ A browser can delete the store under storage pressure, Safari after 7 days with 
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 8 (see "Sync protocol").
+This client and server speak protocol 9 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -5564,7 +5564,9 @@ The tests do not order from the real Let's Encrypt, validate from the internet (
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). Version 8 also adds channels: the frames `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`, and the keys `maxChannels` and `maxChannelBytes` of `ready.limits` (see "Channels" below). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 9. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). Version 8 also adds channels: the frames `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`, and the keys `maxChannels` and `maxChannelBytes` of `ready.limits` (see "Channels" below). Version 9 adds change signals: the frames `watch`, `unwatch`, `watching` and `changed` (see "Change signals" below).
+
+**Release note, protocol 9:** this server refuses a protocol-8 client. The server refuses a `hello` with protocol 1 to 8: it sends `unsupported_protocol` ("this server speaks protocol 9 to 9; the client sent protocol 8") and closes the socket with 4001. Upgrade the server and the clients together. An app that is installed on a phone cannot connect until it has the new client.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -5661,6 +5663,24 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 ### The directory and the entry
 
 - Each package has its own server code, in the directory `packages/<p>/server/`. The entry is the file that the `server` field of the manifest names, a path in the package. When the manifest has no `server` field, the entry is `packages/<p>/server/index.ts`. A package with no entry and no data step has no server code. An app can have no server code at all.
+### Change signals
+
+A change signal tells a client that a commit changed a collection. It has no row, id, count, sequence number or user. Use it to run a report or another query again. The client API is `connection.watch()` (see `client/README.md`, "Change signals: `watch()`").
+
+```json
+{"t":"watch","id":"w1","collections":["reports/reports","crm/contacts"]}
+{"t":"watching","id":"w1","refused":[{"collection":"crm/contacts","code":"not_allowed","message":"the collection has no read rule"}]}
+{"t":"changed","id":"w1","collections":["reports/reports"]}
+{"t":"unwatch","id":"w1"}
+```
+
+- **`watch`.** `collections` has 1 to 64 names; a name that is in the list two times counts one time. A watch takes one place of the 100 subscriptions of a connection, and its id is in the id space of `sub`, `agg` and `chsub`. It takes a token of the message rate. An API token needs the scope `read`.
+- **`watching`.** `refused` gives each name that the server does not watch: `unknown_collection` (the schema does not have it) or `not_allowed` (the collection has no read rule). The other names stay watched. A watch with each name refused holds its id and its place until `unwatch`.
+- **`changed`.** The first commit that changes a watched collection opens a window of 250 ms. At its end the server sends one `changed` for each watch that has such a commit, with the changed names, sorted. The next commit after that opens a new window. A write that is rolled back gives no signal.
+- **The row rules do not apply.** A write to a row that the user cannot read also gives a signal. The server checks the read rule of the collection at the `watch` only. A change of the rules by an operation closes the socket, and the client sends `watch` again.
+- **`unwatch`** ends the watch. It has no answer, and it takes no token of the message rate. An unknown id is ignored.
+- **No replay.** A reconnect does not replay signals. The client sends `watch` again and takes each watched collection as changed.
+
 - At run time a package cannot reach the code of another package. A dynamic `import()` of a module that is not in the bundle, such as `import('ferrobase:server/notes')` from the code of another package, fails with `import_refused`. At load time the load fails with that code. In a call the call throws an error whose message starts with `import_refused:`. A package can import only `ferrobase:server`, its own `ferrobase:server/<package>`, and the chunks of the bundle.
 - The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
@@ -7203,6 +7223,20 @@ Each dependency comes from crates.io, except omnidoc.
 - **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
 - **`seccompiler`** (`=0.5.0`, Linux only): the system-call filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
 - **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
+### Errors of a change signal
+
+A refusal of a whole `watch` is an `error` frame with the id of the watch. The socket stays open. A refusal of one name is in `refused` of `watching`.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `invalid_message` | `watch` | The list has no name or more than 64 names, or the id is live |
+| `too_many_subscriptions` | `watch` | The connection already has 100 subscriptions, aggregates and watches |
+| `insufficient_scope` | `watch` | The API token of the connection has no `read` scope |
+| `rate_limited` | `watch` | The message rate of the connection |
+| `not_ready` | `watch` | The frame came before `hello` |
+| `unknown_collection` | `watching.refused` | The schema does not have the name |
+| `not_allowed` | `watching.refused` | The collection has no read rule |
+
 - **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
 
 The repository has no `cargo deny` configuration. When a `deny.toml` is added, it must list `https://github.com/nathanstitt/omnidoc` in `[sources] allow-git`.
