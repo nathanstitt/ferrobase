@@ -1371,7 +1371,7 @@ fn stopped() -> UserRefusal {
 /// test that reads it (only test-server has the route).
 fn record_refusal(code: &str, message: String) -> UserRefusal {
     let status = match code {
-        "unknown_collection" | "invalid_row" | "rejected" => StatusCode::BAD_REQUEST,
+        "unknown_collection" | "invalid_row" | "rejected" | "row_too_large" | "answer_too_large" => StatusCode::BAD_REQUEST,
         "rule_denied" | "package_scope" => StatusCode::FORBIDDEN,
         "not_found" => StatusCode::NOT_FOUND,
         "conflict" | "stale" | "key_reused" => StatusCode::CONFLICT,

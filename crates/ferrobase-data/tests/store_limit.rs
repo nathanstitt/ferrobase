@@ -1,11 +1,13 @@
-//! The store limit of one value: a write of a larger value is refused and names the field.
+//! The store limit of one row: a larger row, and a larger stored answer of a job key, is refused by its own code.
 use std::path::Path;
+use std::sync::Arc;
 
 use ferrobase_data::{
-    CollectionName, Database, MAX_STORED_VALUE_BYTES, Op, Options, PackageName, Row, Schema, User, Value, WriteError, test_id,
+    Authority, CollectionName, Database, HookTable, JobCommit, JobWriteKey, MAX_STORED_VALUE_BYTES, Op, Options, Origin, PackageName, Row,
+    Schema, SqlValue, TxReply, TxRequest, User, Value, WriteClaim, WriteError, test_id,
 };
 
-use crate::support;
+use crate::{scripted::Scripted, support};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -57,13 +59,17 @@ fn insert(id: &str, pairs: &[(&str, Value)]) -> Op {
     Op::Insert { collection: notes(), row }
 }
 
-/// The field and the message of the refusal of a row.
-fn refusal(result: Result<impl std::fmt::Debug, WriteError>) -> (Option<String>, String) {
+/// The field of a refusal with the code `code`, whose message names the bound.
+fn refused_as(result: Result<impl std::fmt::Debug, WriteError>, code: &str) -> Option<String> {
     let error = result.unwrap_err();
     let message = error.to_string();
-    let WriteError::InvalidRow { field, .. } = error else { panic!("not the refusal of a row: {message}") };
+    assert_eq!(error.code(), code, "{message}");
     assert!(message.contains(&MAX_STORED_VALUE_BYTES.to_string()), "the message names no bound: {message}");
-    (field, message)
+    error.field().map(str::to_string)
+}
+
+fn update(id: &str, pairs: &[(&str, Value)]) -> Op {
+    Op::Update { collection: notes(), id: test_id(id).into(), set: row(pairs) }
 }
 
 #[test]
@@ -74,13 +80,14 @@ fn a_value_above_the_store_limit_is_refused_and_names_its_field() {
     db.write(&user(), vec![insert("n1", &[("title", long(1))])]).unwrap();
     for (field, value) in [("body", long(over)), ("meta", long_json(over))] {
         let inserted = db.write(&user(), vec![insert("n2", &[(field, value.clone())])]);
-        assert_eq!(refusal(inserted).0.as_deref(), Some(field), "insert of {field}");
-        let update = Op::Update { collection: notes(), id: test_id("n1").into(), set: row(&[(field, value)]) };
-        assert_eq!(refusal(db.write(&user(), vec![update])).0.as_deref(), Some(field), "update of {field}");
+        assert_eq!(refused_as(inserted, "row_too_large").as_deref(), Some(field), "insert of {field}");
+        let updated = db.write(&user(), vec![update("n1", &[(field, value)])]);
+        assert_eq!(refused_as(updated, "row_too_large").as_deref(), Some(field), "update of {field}");
     }
 }
 
-/// A value near the limit is stored; SQLite bounds the whole row by the same limit, so two such values are not.
+/// A row near the limit is stored. A row above it, with each value below it, is refused and names its largest field:
+/// also an update whose new value is above it only with the stored values of the row.
 #[test]
 fn the_store_limit_bounds_the_whole_row_too() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -88,7 +95,55 @@ fn the_store_limit_bounds_the_whole_row_too() {
     let near = MAX_STORED_VALUE_BYTES - 1024;
     db.write(&user(), vec![insert("n1", &[("body", long(near))])]).unwrap();
     db.write(&user(), vec![insert("n2", &[("meta", long_json(near))])]).unwrap();
+    let half = MAX_STORED_VALUE_BYTES / 2;
+    let both = db.write(&user(), vec![insert("n3", &[("title", long(half)), ("body", long(half + 1))])]);
+    assert_eq!(refused_as(both, "row_too_large").as_deref(), Some("body"));
+    db.write(&user(), vec![insert("n4", &[("body", long(half + 1))])]).unwrap();
+    let merged = db.write(&user(), vec![update("n4", &[("title", long(half))])]);
+    assert_eq!(refused_as(merged, "row_too_large").as_deref(), Some("body"));
+}
+
+/// Raw SQL of server code is a write path too. SQLite refuses the row, so no field is named.
+#[test]
+fn a_raw_write_of_a_row_above_the_store_limit_is_row_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
     let half = MAX_STORED_VALUE_BYTES / 2 + 1;
-    let both = db.write(&user(), vec![insert("n3", &[("title", long(half)), ("body", long(half))])]);
-    assert_eq!(refusal(both).0, None);
+    let text = format!("INSERT INTO demo_notes (id, title, body) VALUES (?, printf('%.*c', {half}, 'x'), printf('%.*c', {half}, 'x'))");
+    let origin = Origin::new("raw".into(), None);
+    let error = db.sql(origin, &text, &[SqlValue::Text(test_id("n1"))]).unwrap_err();
+    assert_eq!(error.code, "row_too_large", "{}", error.message);
+}
+
+fn job(number: u32) -> JobWriteKey {
+    JobWriteKey::Order { job: test_id("job1"), number }
+}
+
+/// The key of a job write stores the records of the write: an answer above the limit is refused by its name, and the
+/// write does not run.
+#[test]
+fn a_job_write_whose_answer_is_above_the_limit_is_answer_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let ops = (0..17).map(|n| insert(&format!("n{n}"), &[("body", long(1_048_576))])).collect();
+    let origin = Origin::new("job".into(), None);
+    let written = db.write_job_unless_gone(&Authority::Full, origin, &job(0), ops, None, WriteClaim::new());
+    assert_eq!(refused_as(written, "answer_too_large"), None);
+    assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
+}
+
+/// The key of a job transaction stores the result of its callback.
+#[test]
+fn a_job_transaction_whose_result_is_above_the_limit_is_answer_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = Arc::new(open(dir.path()));
+    let session = Scripted::boxed(HookTable::default(), Vec::new()).0;
+    let tx = crate::scripted::full_transaction(&db, Origin::new("job".into(), None), session).unwrap();
+    let write = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("n1", &[])] });
+    assert!(matches!(write, TxReply::Written(_)), "{write:?}");
+    let result = format!("\"{}\"", "x".repeat(MAX_STORED_VALUE_BYTES));
+    let reply = tx.request(TxRequest::Commit { key: Some(JobCommit { key: job(0), result }) });
+    let TxReply::Failed(error) = reply else { panic!("the commit passed: {reply:?}") };
+    assert_eq!(error.code, "answer_too_large", "{}", error.message);
+    assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
 }

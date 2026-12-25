@@ -142,7 +142,7 @@ pub fn of_query(error: &QueryError) -> ApiError {
 pub fn write_status(code: &str) -> u16 {
     match code {
         "rule_denied" | "field_denied" | "forbidden" | "not_a_peer" | "sql_not_a_peer" | "package_scope" => 403,
-        "invalid_row" | "rejected" => 422,
+        "invalid_row" | "rejected" | "row_too_large" | "answer_too_large" => 422,
         "not_found" | "unknown_collection" => 404,
         "conflict" | "taken" | "stale" | "referenced" | "key_reused" => 409,
         "server_busy" | "hook_timeout" | "read_only" => 503,
@@ -319,6 +319,8 @@ mod tests {
             WriteError::UnknownCollection(_) => (404, "unknown_collection", None),
             WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } | WriteError::Forbidden => (403, "rule_denied", None),
             WriteError::InvalidRow { .. } => (422, "invalid_row", None),
+            WriteError::RowTooLarge { .. } => (422, "row_too_large", None),
+            WriteError::AnswerTooLarge => (422, "answer_too_large", None),
             WriteError::Rejected { .. } => (422, "rejected", None),
             WriteError::ServerError(_) => (500, "server_error", None),
             WriteError::HookTimeout { .. } => (503, "hook_timeout", None),
@@ -351,6 +353,8 @@ mod tests {
             WriteError::RuleDenied { collection: items.clone(), op: "create" },
             WriteError::FieldDenied { collection: items.clone(), field: "secret".into() },
             WriteError::InvalidRow { collection: items.clone(), message: "bad".into(), field: None },
+            WriteError::RowTooLarge { collection: items.clone(), field: None },
+            WriteError::AnswerTooLarge,
             WriteError::Rejected { reason: "no".into(), message: "no".into(), field: None },
             WriteError::Forbidden,
             WriteError::ServerError("x".into()),

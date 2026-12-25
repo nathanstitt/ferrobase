@@ -108,6 +108,7 @@ pub(crate) fn write_refusal(error: &DataError) -> DavError {
         DataError::Rule | DataError::Hook { .. } => need_privileges(),
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),
+        DataError::RowTooLarge { .. } => refusal(413, "row_too_large"),
         DataError::NotFound => refusal(404, "not_found"),
         error => read_error(error),
     }

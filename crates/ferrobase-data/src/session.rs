@@ -383,6 +383,11 @@ pub enum HookError {
         /// The message.
         message: String,
     },
+    /// An uncaught `row_too_large` error of a database call: the write of the hook's row is above the store limit.
+    RowTooLarge {
+        /// The largest field of that row, when one is known.
+        field: Option<String>,
+    },
     /// Any other throw with no stack, or a wrong return value. The text is for the log only.
     Failed(String),
     /// Any other throw of a value with a stack. The texts are for the log only: the log event of the failure has the
@@ -776,6 +781,10 @@ pub fn write_error(error: HookError, (cpu, wall): (Limit, Limit), collection: &C
             field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
         },
         HookError::Denied => WriteError::Forbidden,
+        HookError::RowTooLarge { field } => WriteError::RowTooLarge {
+            collection: collection.clone(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),

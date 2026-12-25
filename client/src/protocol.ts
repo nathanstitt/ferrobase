@@ -409,6 +409,10 @@ export type ServerErrorCode =
     // A subscription or an aggregate of the built-in collection `audit` with no `collection _eq` in its filter.
     | 'audit_collection_required'
     | 'invalid_row'
+    // A row above the store limit of 16 MiB; `field` is its largest field, when one is known.
+    | 'row_too_large'
+    // The answer that the key of a job write stores is above the store limit.
+    | 'answer_too_large'
     | 'rejected'
     | 'server_error'
     | 'hook_timeout'

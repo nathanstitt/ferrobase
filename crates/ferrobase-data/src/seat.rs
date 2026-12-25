@@ -303,6 +303,7 @@ fn cause_of(error: &HookError) -> &'static str {
         HookError::Rejected { .. } => "rejected",
         HookError::Denied => "the hook threw a forbidden error",
         HookError::InvalidRow { .. } => "the hook threw an invalid_row error",
+        HookError::RowTooLarge { .. } => "the hook threw a row_too_large error",
         HookError::Failed(_) => "the hook failed",
         HookError::Threw { .. } => "the hook threw",
         HookError::OutOfMemory => "the runtime reached its memory limit",

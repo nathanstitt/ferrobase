@@ -29,6 +29,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::HookFailed { .. } => "hook_failed",
         DataError::Conflict => "conflict",
         DataError::Validation { .. } => "validation",
+        DataError::RowTooLarge { .. } => "row_too_large",
         DataError::Stale => "stale",
         DataError::Busy => "busy",
         DataError::Address { .. } => "address",
@@ -54,6 +55,7 @@ fn refused(error: &DataError) -> Response {
         | DataError::AuditReadOnly
         | DataError::Audit { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
+        DataError::RowTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         DataError::Validation { .. } | DataError::UnknownActor | DataError::AuditEvent { .. } => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,

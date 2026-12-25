@@ -40,6 +40,7 @@ use rusqlite::{
 use crate::{
     authorizer,
     capture::{Capture, RawMark, check_new_rows, has_net_change},
+    connection::MAX_STORED_VALUE_BYTES,
     database::{
         Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteClaim, WriteError, begin_batch, finish_batch, transaction_gone,
         write_storage,
@@ -1130,6 +1131,7 @@ impl Prepared<'_> {
         }
         let _mark: Option<RawMark> = capture.map(Capture::raw_mark);
         let limit = self.limit;
+        let writes = !self.statement.readonly();
         let mut rows = self.statement.raw_query();
         let mut out = Vec::new();
         let mut bytes = 0_usize;
@@ -1137,6 +1139,12 @@ impl Prepared<'_> {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
+                // For a write, what is too large is a row that it stores (or a value on the way to one). No field
+                // is known.
+                Err(error) if writes && error.sqlite_error_code() == Some(ErrorCode::TooBig) => {
+                    let message = format!("a row or a value of the statement is larger than {MAX_STORED_VALUE_BYTES} bytes");
+                    return Err(refused("row_too_large", message, None));
+                }
                 Err(error) => return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit))),
             };
             if out.len() == MAX_FIND_ROWS {

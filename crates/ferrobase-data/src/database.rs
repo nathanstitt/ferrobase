@@ -901,6 +901,17 @@ pub enum WriteError {
         /// The field at fault, when one field is.
         field: Option<String>,
     },
+    /// The row is above the store limit ([`MAX_STORED_VALUE_BYTES`]). Its code is `row_too_large`.
+    #[error("collection \"{collection}\": the row is larger than the store limit of {limit} bytes", limit = MAX_STORED_VALUE_BYTES)]
+    RowTooLarge {
+        /// The collection.
+        collection: CollectionName,
+        /// The largest field of the row; `None` when SQLite refused the row and no field is known.
+        field: Option<String>,
+    },
+    /// The answer that the key of a job write stores is above the store limit. Its code is `answer_too_large`.
+    #[error("the answer of the job write is larger than the store limit of {limit} bytes", limit = MAX_STORED_VALUE_BYTES)]
+    AnswerTooLarge,
     /// A guard, a `before` hook or a `beforeCommit` hook threw `reject(code, message, { field })`. Its code is
     /// `rejected`; `reason` is the app's code, and the message is the app's.
     #[error("{message}")]
@@ -1076,6 +1087,8 @@ impl WriteError {
             WriteError::UnknownCollection(_) => "unknown_collection",
             WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } | WriteError::Forbidden => "rule_denied",
             WriteError::InvalidRow { .. } => "invalid_row",
+            WriteError::RowTooLarge { .. } => "row_too_large",
+            WriteError::AnswerTooLarge => "answer_too_large",
             WriteError::Rejected { .. } => "rejected",
             WriteError::ServerError(_) => "server_error",
             WriteError::HookTimeout { .. } => "hook_timeout",
@@ -1103,14 +1116,15 @@ impl WriteError {
         }
     }
 
-    /// The field at fault, when one field is: of `invalid_row`, `rejected`, a stored refusal, and `Taken` of an index
-    /// on one field.
+    /// The field at fault, when one field is: of `invalid_row`, `row_too_large`, `rejected`, a stored refusal, and
+    /// `Taken` of an index on one field.
     #[must_use]
     pub fn field(&self) -> Option<&str> {
         match self {
-            WriteError::InvalidRow { field, .. } | WriteError::Rejected { field, .. } | WriteError::Stored { field, .. } => {
-                field.as_deref()
-            }
+            WriteError::InvalidRow { field, .. }
+            | WriteError::RowTooLarge { field, .. }
+            | WriteError::Rejected { field, .. }
+            | WriteError::Stored { field, .. } => field.as_deref(),
             WriteError::Taken { fields, .. } if fields.len() == 1 => fields.first().map(String::as_str),
             _ => None,
         }
@@ -1171,9 +1185,11 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 9] = [
+const STORED_CODES: [&str; 11] = [
     "rule_denied",
     "invalid_row",
+    "row_too_large",
+    "answer_too_large",
     "rejected",
     "not_found",
     "conflict",
@@ -1630,20 +1646,37 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
         return Err(invalid(field, format!("field \"{field}\" is missing")));
     }
-    check_sizes(name, row)
+    check_row_size(name, row)
 }
 
-/// Refuses a value above [`MAX_STORED_VALUE_BYTES`] and names its field. It runs before a rule or a statement binds
-/// the value too: SQLite refuses it there with no field name.
-fn check_sizes(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
-    match row.iter().find(|(_, value)| text_bytes(value) > MAX_STORED_VALUE_BYTES) {
-        Some((field, _)) => Err(WriteError::InvalidRow {
-            collection: name.clone(),
-            message: format!("field \"{field}\" is larger than the store limit of {MAX_STORED_VALUE_BYTES} bytes"),
-            field: Some(field.clone()),
-        }),
-        None => Ok(()),
+/// The bytes that SQLite's record of a row needs beside the fields: `_version`, `_seq` and the sizes of the record.
+const ROW_OVERHEAD_BYTES: usize = 128;
+
+/// Refuses a row above [`MAX_STORED_VALUE_BYTES`] before SQLite does, and names its largest field. It counts not less
+/// than SQLite's record: each value at its text or 8 bytes, and 9 bytes of header for each field. It runs on the values
+/// of a write before a rule or a statement binds them, and on the whole row.
+fn check_row_size(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+    let value_bytes = |value: &Value| match value {
+        Value::Null => 0,
+        Value::Text(_) | Value::Json(_) => text_bytes(value),
+        Value::Bool(_) | Value::Int(_) | Value::Real(_) => 8,
+    };
+    let bytes = row.values().fold(ROW_OVERHEAD_BYTES, |sum, value| sum.saturating_add(value_bytes(value)).saturating_add(9));
+    if bytes <= MAX_STORED_VALUE_BYTES {
+        return Ok(());
     }
+    let largest = row.iter().max_by_key(|(_, value)| value_bytes(value)).map(|(field, _)| field.clone());
+    Err(WriteError::RowTooLarge { collection: name.clone(), field: largest })
+}
+
+/// The most bytes of what `_writes` stores with the key of a job write: its row has the store limit, and 4 KiB of it
+/// are for the other columns.
+const MAX_STORED_ANSWER_BYTES: usize = MAX_STORED_VALUE_BYTES - 4096;
+
+/// Refuses an answer of a job key that does not fit in its row.
+pub(crate) fn check_answer_size(answer: Option<&str>, created: Option<&str>) -> Result<(), WriteError> {
+    let bytes = answer.map_or(0, str::len).saturating_add(created.map_or(0, str::len));
+    if bytes > MAX_STORED_ANSWER_BYTES { Err(WriteError::AnswerTooLarge) } else { Ok(()) }
 }
 
 /// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
@@ -1805,12 +1838,8 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
             message: format!("row \"{id}\": {}", detail()),
             field: check_trigger_field(message.as_deref()).map(str::to_string),
         },
-        // Each value fits its field (`check_sizes`), so the whole row is what does not fit.
-        rusqlite::ffi::SQLITE_TOOBIG => WriteError::InvalidRow {
-            collection: name.clone(),
-            message: format!("row \"{id}\": the row is larger than the store limit of {MAX_STORED_VALUE_BYTES} bytes"),
-            field: None,
-        },
+        // `check_row_size` refuses such a row first and names a field: this covers what it does not count.
+        rusqlite::ffi::SQLITE_TOOBIG => WriteError::RowTooLarge { collection: name.clone(), field: None },
         rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
             WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
         }
@@ -2412,7 +2441,7 @@ pub(crate) fn apply(
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
-            check_sizes(&collection, &row)?;
+            check_row_size(&collection, &row)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
             }
@@ -2447,7 +2476,7 @@ pub(crate) fn apply(
         }
         Op::Update { collection, id, set } => {
             let spec = unknown(w.schema, &collection)?;
-            check_sizes(&collection, &set)?;
+            check_row_size(&collection, &set)?;
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
@@ -3127,12 +3156,15 @@ fn write_batch(
         }
         // No net change, as an empty batch: no stamp, no new number, no publish. The writer stores the key after this.
         drop(tx);
-        return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
+        let records = records_after_rollback(conn, schema, &records)?;
+        check_answer_size(job_answer(key, &records)?.as_deref(), None)?;
+        return Ok((Applied::Unchanged(current), records));
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
     let records: Vec<Row> = records.into_iter().map(|(_, record)| record).collect();
     let answer = job_answer(key, &records)?;
     let created = job_created(key, &created)?;
+    check_answer_size(answer.as_deref(), created.as_deref())?;
     let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
     write_mark(&tx, mark, batch.seq, at)?;
     let actor = AuditActor::of(origin);

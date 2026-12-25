@@ -324,7 +324,7 @@ impl Lease {
                 Outcome::REJECTED
             }
             // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
-            (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
+            (Err(HookError::Denied | HookError::InvalidRow { .. } | HookError::RowTooLarge { .. }), None) => Outcome::REJECTED,
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
             (Err(HookError::Timeout(TimeoutKind::Cpu)), None) => Outcome { outcome: "timeout", reason: Some("cpu") },
             (Err(HookError::Timeout(TimeoutKind::Wall)), None) => Outcome { outcome: "timeout", reason: Some("call") },
@@ -595,6 +595,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
             (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
             (Some("rule_denied"), _) => Err(HookError::Denied),
             (Some("invalid_row"), _) => Err(HookError::InvalidRow { field, message }),
+            (Some("row_too_large"), _) => Err(HookError::RowTooLarge { field }),
             _ if stack.is_empty() => Err(HookError::Failed(message)),
             _ => Err(HookError::Threw { message, stack: generation.map_stack(&stack) }),
         },

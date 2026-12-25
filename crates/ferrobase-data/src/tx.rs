@@ -19,8 +19,8 @@ use crate::{
     capture::has_net_change,
     database::{
         Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
-        aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key,
-        transaction_gone, write_storage,
+        aggregate_on, apply, begin_batch, check_answer_size, finish_batch, log_slow, run_before_commit, store_keyed_refusal,
+        store_unchanged, stored_key, transaction_gone, write_storage,
     },
     names::{CollectionName, PackageName, RowId},
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
@@ -592,6 +592,11 @@ pub(crate) fn serve_transaction(
     // code caught its error (design 4.4).
     let refused = match (&stop, refused) {
         (Stop::Commit(..), None) if crate::audit::take_refusal() => Some(WriteError::AuditReadOnly),
+        (_, refused) => refused,
+    };
+    // The key of a job transaction stores the result of its callback: one that does not fit fails the transaction.
+    let refused = match (&stop, refused) {
+        (Stop::Commit(_, _, Some((_, result))), None) => check_answer_size(Some(result), None).err(),
         (_, refused) => refused,
     };
     log_slow(&batch.clock, &limits, origin);

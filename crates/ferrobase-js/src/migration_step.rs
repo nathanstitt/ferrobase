@@ -99,6 +99,7 @@ fn failure_text(error: &HookError, limit: Duration) -> String {
         HookError::Threw { message, stack } => format!("{message}\n{stack}"),
         HookError::Failed(message) | HookError::InvalidRow { message, .. } | HookError::Rejected { message, .. } => message.clone(),
         HookError::Denied => "the step was denied".to_string(),
+        HookError::RowTooLarge { .. } => "a row of the step is larger than the store limit".to_string(),
     }
 }
 

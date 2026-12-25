@@ -900,6 +900,21 @@ fn a_value_that_cannot_be_stored_is_invalid_row_with_its_field() {
     }
 }
 
+/// A row above the store limit that a hook writes, and whose refusal it does not catch, is the refusal of the write.
+#[test]
+fn an_uncaught_row_too_large_of_a_hook_reaches_the_client() {
+    let au = test_id("au");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ db }}) => {{
+    await db.create('notes/authors', {{ id: '{au}', name: 'x'.repeat(16 * 1024 * 1024) }})
+}})
+"
+    ));
+    let error = server.write(&alice(), vec![insert(note("n1", "alice", false, "t"))]).unwrap_err();
+    assert_eq!((error.code(), error.field()), ("row_too_large", Some("name")), "{error}");
+    assert!(server.get(&notes(), "n1").is_none());
+}
+
 #[test]
 fn a_hook_that_catches_a_database_error_goes_on() {
     let (aq, au) = (test_id("aq"), test_id("au"));
