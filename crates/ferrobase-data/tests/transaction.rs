@@ -174,7 +174,7 @@ fn begin(fx: &Fx, request_id: &str) -> TxHandle {
 }
 
 fn full_write(ops: Vec<Op>) -> TxRequest {
-    TxRequest::Write { authority: Authority::Full, ops }
+    TxRequest::Write { records: true, authority: Authority::Full, ops }
 }
 
 fn all_notes() -> TxRequest {
@@ -666,7 +666,7 @@ fn a_guard_in_a_transaction_shares_the_cpu_budget_of_its_op() {
     let scripts = vec![spends(&timer, ms(60), ms(60)), spends(&timer, ms(50), ms(50))];
     let (session, seen) = Scripted::timed(notes_table(&[0], &[1]), scripts, timer.clone());
     let tx = crate::scripted::full_transaction(&fx.db, origin("guard-cpu"), session).unwrap();
-    let error = failed(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
+    let error = failed(tx.request(TxRequest::Write { records: true, authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("record")));
     let budgets: Vec<(HookKind, Option<Duration>)> = seen.calls().iter().map(|(call, deadline, _)| (call.kind, deadline.cpu)).collect();
     assert_eq!(budgets, vec![(HookKind::Guard, Some(ms(100))), (HookKind::Before, Some(ms(40)))]);
@@ -680,7 +680,7 @@ fn a_guard_runs_before_its_op_inside_a_transaction_for_a_user_write() {
     let fx = open();
     let (session, seen) = Scripted::boxed(notes_table(&[0], &[1]), vec![keeps(), keeps()]);
     let tx = crate::scripted::full_transaction(&fx.db, origin("guard"), session).unwrap();
-    written(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
+    written(tx.request(TxRequest::Write { records: true, authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     let kinds: Vec<HookKind> = seen.calls().iter().map(|(call, _, _)| call.kind).collect();
     assert_eq!(kinds, vec![HookKind::Guard, HookKind::Before]);
 
@@ -689,7 +689,7 @@ fn a_guard_runs_before_its_op_inside_a_transaction_for_a_user_write() {
     assert_eq!(kinds, vec![HookKind::Guard, HookKind::Before, HookKind::Before], "a full write has no guard call");
 
     // The rules run for the user and not for full authority.
-    let denied = failed(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("c", "frozen")] }));
+    let denied = failed(tx.request(TxRequest::Write { records: true, authority: Authority::User(bob()), ops: vec![note("c", "frozen")] }));
     assert_eq!(denied.code, "rule_denied");
     written(tx.request(full_write(vec![note("d", "frozen")])));
     assert_eq!(seen.count(), 5, "the denied write ran its guard and stopped at the rule");
@@ -732,7 +732,7 @@ fn a_hook_in_a_transaction_writes_and_cannot_end_the_transaction() {
         let mut replies = slot.lock().unwrap();
         replies.push(tx.serve(TxRequest::Commit { key: None }, session));
         replies.push(tx.serve(TxRequest::Rollback, session));
-        let nested = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-hook")] }, session);
+        let nested = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![author("by-hook")] }, session);
         assert!(matches!(nested, TxReply::Written(_)), "{nested:?}");
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -806,7 +806,7 @@ fn a_guard_in_a_transaction_cannot_write() {
     });
     let (session, seen) = Scripted::boxed(notes_table(&[0], &[]), vec![guard]);
     let tx = crate::scripted::full_transaction(&fx.db, origin("guard-write"), session).unwrap();
-    written(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
+    written(tx.request(TxRequest::Write { records: true, authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     assert_eq!(seen.count(), 1);
     let reply = reply.lock().unwrap().take();
     assert!(matches!(&reply, Some(TxReply::Failed(DbError { code: "unavailable_here", .. }))), "{reply:?}");

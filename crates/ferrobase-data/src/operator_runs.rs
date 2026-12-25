@@ -394,7 +394,7 @@ fn conversion(index: usize, cause: impl Into<Box<dyn std::error::Error + Send + 
 
 fn json_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<Value>> {
     let text: Option<String> = row.get(index)?;
-    text.map(|text| serde_json::from_str(&text).map_err(|error| conversion(index, error))).transpose()
+    text.map(|text| ferrobase_json::from_str(&text).map_err(|error| conversion(index, error))).transpose()
 }
 
 fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {

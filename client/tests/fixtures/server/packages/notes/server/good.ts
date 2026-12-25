@@ -17,6 +17,7 @@ import {
     type ConvertWarning,
     type DataStep,
     type Db,
+    type FerrobaseError,
     type Fragment,
     type GuardCreateContext,
     type GuardDeleteContext,
@@ -107,6 +108,16 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     })
     const made: Rec<'notes/notes'> = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id })
     const next: Rec<'notes/notes'> = await db.update('notes/notes', id, { title: 'Bread' })
+    // With `record: false` a create or an update reads and gives no record.
+    const unread: void = await db.update('notes/notes', id, { title: 'Bread' }, { record: false })
+    const unmade: void = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id }, { record: false })
+    const kept: Rec<'notes/notes'> = await db.update('notes/notes', id, { title: 'Bread' }, { record: true })
+    const either: Rec<'notes/notes'> | undefined = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id }, { record: next.private })
+    // A committed write whose record does not fit throws `written_not_sent` with the seq of the commit.
+    const notSent: number | undefined = await db.update('notes/notes', id, { title: 'Bread' }).then(
+        () => undefined,
+        (error: FerrobaseError) => (error.code === 'written_not_sent' ? error.seq : undefined)
+    )
     await db.delete('notes/notes', id)
     await db.batch([
         { create: 'notes/notes', record: { title: 'A', private: false, owner: user.id } },

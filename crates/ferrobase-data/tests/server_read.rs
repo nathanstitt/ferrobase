@@ -499,6 +499,7 @@ fn stored_bytes(row: &Row) -> u64 {
             Value::Bool(_) | Value::Int(_) | Value::Real(_) => 8,
             Value::Text(text) => text.len() as u64,
             Value::Json(json) => panic!("the tests of find_within write no json value: {json}"),
+            Value::StoredJson(json) => panic!("the tests of find_within write no json value: {}", json.text()),
         })
         .sum()
 }

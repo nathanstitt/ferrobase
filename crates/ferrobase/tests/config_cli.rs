@@ -44,6 +44,7 @@ fn x1_show_prints_each_key_with_its_source() {
     let plain: Vec<&str> = registry.keys().filter(|spec| spec.place != ferrobase_config::Place::Secret).map(|spec| spec.key).collect();
     assert_eq!(shown, plain, "{stdout}");
     assert!(stdout.lines().any(|line| line == "storage.readers = 4  # the default"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "writes.maxChangeBytes = 268435456  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "shard.org.readers = 2  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "rpc.maxInFlight = 16  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmRegistry = \"https://registry.npmjs.org/\"  # the default"), "{stdout}");

@@ -102,7 +102,7 @@ pub(super) async fn runs(
     let board = service.board.clone();
     let written = match id {
         None => {
-            let begin: Begin = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let begin: Begin = ferrobase_json::from_slice(&bytes).map_err(|_| invalid())?;
             let new = NewRun {
                 group: OperatorGroup::parse(&begin.group).ok_or_else(invalid)?.name(),
                 function: begin.function,
@@ -114,7 +114,7 @@ pub(super) async fn runs(
             run_held(place, move || board.begin(&database, new)).await
         }
         Some(id) => {
-            let step: Step = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let step: Step = ferrobase_json::from_slice(&bytes).map_err(|_| invalid())?;
             let state = step.state.as_deref().map(|text| RunState::parse(text).ok_or_else(invalid)).transpose()?;
             let change = RunChange { state, step: step.step, progress: step.progress, result: step.result, ..RunChange::default() };
             run_held(place, move || board.change(&database, &id, change)).await
@@ -150,7 +150,8 @@ pub(super) async fn change(
 ) -> Result<Response, Refusal> {
     let bytes = read_body(api, &parts.headers, body).await?;
     let invalid = |message: &str| Box::new(ApiError::invalid_request(message).response());
-    let change: Change = serde_json::from_slice(&bytes).map_err(|_| invalid("the body is {group, fn?, sessionOnly?} with no other key"))?;
+    let change: Change =
+        ferrobase_json::from_slice(&bytes).map_err(|_| invalid("the body is {group, fn?, sessionOnly?} with no other key"))?;
     let group = OperatorGroup::parse(&change.group).ok_or_else(|| invalid("the group is not an operator group"))?;
     logged.group = Some(group.name());
     let function = change.function.unwrap_or_else(|| DEFAULT_FUNCTION.to_string());

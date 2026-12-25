@@ -522,7 +522,7 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     let tx = server.db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
-    match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {
+    match tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![grant] }) {
         TxReply::Failed(error) => assert_eq!(error.code, "seat_check_failed", "{error:?}"),
         other => panic!("the seat grant was not refused: {other:?}"),
     }

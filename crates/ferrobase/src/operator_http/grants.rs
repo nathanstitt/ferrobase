@@ -60,7 +60,7 @@ pub(crate) async fn create(
         return Err(Box::new(refuse(403, "not_allowed", "only a signed-in session of the user makes a step-up grant")));
     }
     let bytes = read_body(api, &parts.headers, body).await?;
-    let args: NewGrant = serde_json::from_slice(&bytes)
+    let args: NewGrant = ferrobase_json::from_slice(&bytes)
         .map_err(|_| Box::new(ApiError::invalid_request("the body is {group, fn?, singleUse?, minutes?} with no other key").response()))?;
     logged.group = OperatorGroup::parse(&args.group).map(|group| group.name());
     let OperatorCaller { auth, caller, actor, source, place, .. } = checked;

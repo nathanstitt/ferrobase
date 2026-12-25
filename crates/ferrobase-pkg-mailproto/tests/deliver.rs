@@ -277,8 +277,9 @@ async fn a_copy_has_its_rows() {
     assert_eq!(message.get("score"), Some(&Value::Real(0.5)));
     assert_eq!(message.get("auth"), Some(&Value::Json(serde_json::json!({"spf": "pass"}))));
     assert_eq!(text_of(&message, "envelope_from"), "ann@example.test");
-    let Some(Value::Json(parts)) = message.get("parts") else { panic!("the parts: {message:?}") };
-    let parts: Vec<PartEntry> = serde_json::from_value(parts.clone()).expect("the part list");
+    // A read row holds the stored text of a json field; its JSON is the value.
+    let parts = serde_json::to_value(message.get("parts").expect("the parts")).expect("the JSON of the parts");
+    let parts: Vec<PartEntry> = serde_json::from_value(parts).expect("the part list");
     assert!(!parts.is_empty(), "the part list has entries");
     assert_eq!(parts, parsed.parts);
 

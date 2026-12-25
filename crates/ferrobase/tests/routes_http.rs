@@ -471,6 +471,90 @@ async fn a_busy_server_answers_503_with_retry_after() {
     drop(sender);
 }
 
+/// G121-(3), owner decision D5: the error body of a route call that committed has `seq`, the seq of its last commit, as
+/// the RPC error body has; the body of a call with no commit has no `seq` key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_error_body_of_a_route_that_committed_has_its_seq() {
+    let served = serve_routes().await;
+    let post = |path: &'static str| guard("a POST", served.request(reqwest::Method::POST, path, Some("t-alice")).send());
+    let (status, body) = json_of(post("/fails-after-write").await.unwrap()).await;
+    assert_eq!((status, code(&body)), (500, "server_error"));
+    assert_eq!(body["error"]["seq"], json!(served.built.server.database.seq().unwrap()), "{body}");
+    let (status, body) = json_of(post("/fails-early").await.unwrap()).await;
+    assert_eq!((status, code(&body)), (500, "server_error"));
+    assert!(body["error"].get("seq").is_none(), "no commit, no seq key: {body}");
+}
+
+/// Owner ruling (4) of Task 5: a route's own answer of any status after a commit has the header `Ferrobase-Seq`, the
+/// seq of the last commit before its head. A route with no commit has no such header, also when it sets one itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_answer_after_a_commit_has_the_seq_header() {
+    let served = serve_routes().await;
+    let post = |path: String| guard("a POST", served.request(reqwest::Method::POST, &path, Some("t-alice")).send());
+    for status in [200_u16, 409] {
+        let answer = post(format!("/writes/{status}")).await.unwrap();
+        let seq = served.built.server.database.seq().unwrap().to_string();
+        assert_eq!((answer.status().as_u16(), header(answer.headers(), "ferrobase-seq")), (status, Some(seq.as_str())));
+    }
+    let forged = post("/forged-seq".to_string()).await.unwrap();
+    assert_eq!((forged.status().as_u16(), header(forged.headers(), "ferrobase-seq")), (200, None), "a route cannot set the seq");
+}
+
+/// Owner ruling Q2 of Task 5: the error answer of a route that committed has the header too, with the seq of its body.
+/// A HEAD of a route that commits has the header, as its GET has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_answer_and_a_head_answer_after_a_commit_have_the_seq_header() {
+    let served = serve_routes().await;
+    let failed = guard("a POST", served.request(reqwest::Method::POST, "/fails-after-write", Some("t-alice")).send()).await.unwrap();
+    let named = header(failed.headers(), "ferrobase-seq").map(str::to_owned);
+    let (status, body) = json_of(failed).await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(named, Some(body["error"]["seq"].to_string()), "the header and the body have one seq: {body}");
+
+    let head = guard("a HEAD", served.request(reqwest::Method::HEAD, "/writes-get", Some("t-alice")).send()).await.unwrap();
+    let seq = served.built.server.database.seq().unwrap().to_string();
+    assert_eq!((head.status().as_u16(), header(head.headers(), "ferrobase-seq")), (200, Some(seq.as_str())));
+}
+
+/// Owner ruling Q1 of Task 5: a public route with no caller that writes names no seq, in no header and in no body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_route_with_no_caller_names_no_seq() {
+    let served = serve_routes().await;
+    let answered = guard("a POST", served.request(reqwest::Method::POST, "/public-writes/answers", None).send()).await.unwrap();
+    assert_eq!((answered.status().as_u16(), header(answered.headers(), "ferrobase-seq")), (200, None));
+    let failed = guard("a POST", served.request(reqwest::Method::POST, "/public-writes/fails", None).send()).await.unwrap();
+    assert_eq!(header(failed.headers(), "ferrobase-seq"), None);
+    let (status, body) = json_of(failed).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body["error"].get("seq").is_none(), "no seq in the body: {body}");
+
+    // The same route with a signed-in caller names the seq: the rule is the caller, not the route.
+    let signed_in = guard("a POST", served.request(reqwest::Method::POST, "/public-writes/answers", Some("t-alice")).send()).await.unwrap();
+    let seq = served.built.server.database.seq().unwrap().to_string();
+    assert_eq!((signed_in.status().as_u16(), header(signed_in.headers(), "ferrobase-seq")), (200, Some(seq.as_str())));
+}
+
+/// Owner decision D12: a route answer with `Access-Control-Allow-Origin` exposes `Ferrobase-Seq`. A route's own expose
+/// list keeps each of its names, and gets the seq header added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_origin_route_answer_exposes_the_seq_header() {
+    let served = serve_routes().await;
+    let exposed = |answer: &reqwest::Response| -> Vec<String> {
+        let values = answer.headers().get_all("access-control-expose-headers");
+        let names = values.iter().filter_map(|value| value.to_str().ok()).flat_map(|text| text.split(','));
+        names.map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect()
+    };
+    let plain = guard("a POST", served.request(reqwest::Method::POST, "/cors/none", Some("t-alice")).send()).await.unwrap();
+    assert!(header(plain.headers(), "ferrobase-seq").is_some());
+    assert_eq!(exposed(&plain), ["ferrobase-seq"]);
+    let own = guard("a POST", served.request(reqwest::Method::POST, "/cors/own", Some("t-alice")).send()).await.unwrap();
+    assert_eq!(exposed(&own), ["x-own", "ferrobase-seq"], "the route's list is kept, the seq header is added");
+    let named = guard("a POST", served.request(reqwest::Method::POST, "/cors/named", Some("t-alice")).send()).await.unwrap();
+    assert_eq!(exposed(&named), ["x-own", "ferrobase-seq"], "a list that names the seq header already gets it once");
+    let same_origin = guard("a POST", served.request(reqwest::Method::POST, "/writes/200", Some("t-alice")).send()).await.unwrap();
+    assert!(exposed(&same_origin).is_empty(), "no Allow-Origin, no expose list");
+}
+
 /// Yields until `ready`; a condition that never comes fails the test at `HANG_GUARD`.
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     guard(what, async {

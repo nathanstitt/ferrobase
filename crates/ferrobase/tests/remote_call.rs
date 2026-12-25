@@ -124,3 +124,24 @@ fn a_failed_call_has_the_id_of_its_header() {
     assert!(header.is_some(), "the 404 has X-Request-Id");
     assert_eq!(body["error"].get("requestId"), None, "a 404 has no requestId in its body: {body}");
 }
+
+/// Owner ruling (5) of Task 5: a call that commits and then fails has in its error body `seq`, the seq of its commit
+/// (the seq of a read right after it), for a plain throw (500) and for a `reject` (422). Twin: a call that fails with no
+/// commit has no `seq` key.
+#[test]
+fn a_call_that_fails_after_a_commit_has_its_seq() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read", "write"]);
+    let call = "/api/ferrobase/v1/call/rmt.touchThenFail";
+    for (args, status, code) in [(&b"{}"[..], 500, "server_error"), (&br#"{"reject": true}"#[..], 422, "rejected")] {
+        let (got, _, body) = request_raw(app.url(), "POST", call, Some(&token), args);
+        assert_eq!((got, body["error"]["code"].as_str()), (status, Some(code)), "{body}");
+        let query = br#"{"collection": "rmt/items"}"#;
+        let (_, _, read) = request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), query);
+        assert_eq!(body["error"]["seq"], read["seq"], "the seq of the commit of the call: {body} {read}");
+        assert!(read["seq"].is_u64(), "{read}");
+    }
+    let (status, _, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/call/rmt.fail", Some(&token), b"{}");
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"].get("seq"), None, "no commit, no seq key: {body}");
+}

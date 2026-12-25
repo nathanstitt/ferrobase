@@ -957,7 +957,7 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
 
 /// The blocking work of [`reset_directly`].
 fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
-    let (settings, env) = match direct_settings(data, inputs)? {
+    let (settings, env, max_change_bytes) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
@@ -974,7 +974,7 @@ fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
     // reset ends each session, which is more than any of them asks (review 15, item 1).
-    let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
+    let database = open_database(data, &settings.manager_roles, max_change_bytes, Box::new(|_| {}))?;
     // The sealed values of the Rust packages go too (ruling 5 of plan mail-1b).
     let wrapped = crate::rust_packages::wrapped_tables()?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
@@ -1043,7 +1043,7 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
 /// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
 /// The settings of the direct path: the flags of `common`, the environment, the `.env` file and `--app`. A settings
 /// error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
-fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
+fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<(AuthSettings, EnvValues, u64), Value>> {
     let start = AuthStart {
         flags: inputs.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
         set: Vec::new(),
@@ -1098,7 +1098,7 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
     if let Some(conn) = crate::operation::record::read_only(data)? {
         ferrobase_migrate::refuse_old_builtin_ledger(&conn).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     }
-    let (settings, env) = match direct_settings(data, inputs)? {
+    let (settings, env, max_change_bytes) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(Err(answer)),
     };
@@ -1110,7 +1110,7 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
     // item 1).
     let user_changes = UserChanges::new();
-    let database = open_database(data, &settings.manager_roles, user_changes.callback())?;
+    let database = open_database(data, &settings.manager_roles, max_change_bytes, user_changes.callback())?;
     // A master key rotation that a stop cut (spec 10), as at the start of `serve`.
     let master = master.settle(data, &database, &source).map_err(|error| anyhow::anyhow!(error.message))?;
     let auth = Auth::open(AuthParts {
@@ -1193,6 +1193,7 @@ fn seat_granting(line: &Value) -> bool {
 fn open_database(
     data: &Path,
     manager_roles: &[String],
+    max_change_bytes: u64,
     on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
 ) -> anyhow::Result<Database> {
     let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
@@ -1200,7 +1201,7 @@ fn open_database(
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
-    let database = Database::open(&db_dir, schema, Options { on_user_changes, ..Options::default() })
+    let database = Database::open(&db_dir, schema, Options { on_user_changes, max_change_bytes, ..Options::default() })
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     let migrations = vec![core_package::migrations()];
     database

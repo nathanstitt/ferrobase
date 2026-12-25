@@ -451,7 +451,8 @@ async fn called(
         return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
     }
     let request = call::request_of(name, args, request_id, identity, client);
-    Ok(call::run(place, backend.calls.call(request), request_id).await)
+    let commits = request.commits.clone();
+    Ok(call::run(place, backend.calls.call(request), commits, request_id).await)
 }
 
 /// The rest of a file path after the caller check and the limit (ruling 26): the answer of `files_http`, which does its

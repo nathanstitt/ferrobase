@@ -1013,7 +1013,7 @@ fn parse_permissions(key: &str, raw: &Raw, source: &Source, context: &Context<'_
         Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
         Raw::Texts(texts) => {
             let text = texts.first().map_or("{}", String::as_str);
-            serde_json::from_str::<Members>(text).map_err(|_| problem(key, source, shape))?.0
+            ferrobase_json::from_str::<Members>(text).map_err(|_| problem(key, source, shape))?.0
         }
         // A `package.json` object has each key one time: its parse kept the last of two.
         Raw::Json(Value::Object(fields)) => fields.iter().map(|(role, groups)| (role.clone(), groups.clone())).collect(),

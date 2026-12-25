@@ -36,7 +36,7 @@
 # or late: the test of this check runs it on the real tree too.
 #
 # An allowed line is in `allowed` below: `file|line text with no indent|reason`. A changed line is checked again. A site
-# goes on the list only for one of these reasons: `g118 adopts` (the stored json reads of lane g118, which moves them),
+# goes on the list only for one of these reasons:
 # `custom visitor, no Value` (a seed or `IgnoredAny` that builds no Value, so no token key has a meaning) or
 # `own Deserializer after check_text` (ferrobase_json::check_text runs on the same bytes first).
 # A file that cannot be listed or read is an error (exit 2), never a pass.
@@ -52,11 +52,9 @@ if [ ! -d "$root/crates" ]; then
 fi
 
 allowed='
-crates/ferrobase-data/src/scalar.rs|(ValueRef::Text(t), FieldType::Json) => Value::Json(serde_json::from_str(text(t)?).map_err(StoredValueError::Json)?),|g118 adopts
-crates/ferrobase-data/src/database.rs||text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),|g118 adopts
-crates/ferrobase-data/src/database.rs|let created: Vec<(String, String)> = serde_json::from_str(&created)|g118 adopts
-crates/ferrobase-migrate/src/decisions.rs|serde_json::from_str::<serde_json::Value>(text).map_or_else(|_| Value::Text(text.to_string()), Value::from_json);|g118 adopts
-crates/ferrobase-pkg-mailproto/src/http/parts.rs|Some(ferrobase_data::Value::Json(parts)) => serde_json::from_value(parts.clone()).unwrap_or_default(),|g118 adopts
+crates/ferrobase-data/src/scalar.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|own Deserializer after check_text
+crates/ferrobase-js/src/after.rs|let is_json = |text: &Value| text.as_str().is_some_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());|custom visitor, no Value
+crates/ferrobase-js/src/runtime.rs|let Some((seq, head)) = serde_json::from_str::<WrittenHead>(text).ok().and_then(|head| Some((head.seq?, head))) else {|custom visitor, no Value
 crates/ferrobase-sync/src/protocol.rs|let _ = serde::de::DeserializeSeed::deserialize(HeadSeed(&mut head), &mut serde_json::Deserializer::from_str(text));|custom visitor, no Value
 crates/ferrobase-js/src/convert.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|custom visitor, no Value
 crates/ferrobase-data/src/kv.rs|if value.len() > MAX_KV_VALUE_BYTES || serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {|custom visitor, no Value

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::package_sessions::{ProofSlot, RouteSessionSlot};
 use crate::pool::Pool;
+use crate::rpc::CallSeq;
 use crate::shared::{CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
 use crate::trace::{Outcome, record_end, route_span};
@@ -218,6 +219,10 @@ pub enum RouteResponse {
         headers: Vec<(String, String)>,
         /// The body.
         body: RouteResponseBody,
+        /// The sequence of the last commit that the call recorded when the server took the head. Each commit that the
+        /// route awaited before its head is in it; a commit after the head (a stream, work after `respond`) may not be.
+        /// `None` for no commit, and for a call with no signed-in caller (owner ruling Q1 of Task 5).
+        seq: Option<u64>,
     },
     /// An answer of ruling 13. `message` is the text for the client: fixed for `server_error`.
     Error {
@@ -233,6 +238,10 @@ pub enum RouteResponse {
         reason: Option<String>,
         /// The seconds after which the client may send the request again: a 503 and a 429 have it (ruling 13).
         retry_after: Option<u64>,
+        /// The sequence of the last commit of a route call that failed after it wrote; `None` for a call with no
+        /// commit, and for a call with no signed-in caller (owner ruling Q1). The rule of the RPC error body
+        /// (`ErrorBody::seq`): the client can see that a write stayed.
+        seq: Option<u64>,
     },
 }
 
@@ -499,7 +508,17 @@ impl Drop for AbortOnDrop {
 const SERVER_ERROR_MESSAGE: &str = "the server could not answer this request";
 
 fn error_response(status: u16, code: &str, message: impl Into<String>, field: Option<String>, reason: Option<String>) -> RouteResponse {
-    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason, retry_after: None }
+    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason, retry_after: None, seq: None }
+}
+
+/// `answer` with the seq of the last commit of its call, when the call made one.
+fn with_seq(answer: RouteResponse, commit: Option<u64>) -> RouteResponse {
+    match answer {
+        RouteResponse::Error { status, code, message, field, reason, retry_after, .. } => {
+            RouteResponse::Error { status, code, message, field, reason, retry_after, seq: commit }
+        }
+        head @ RouteResponse::Head { .. } => head,
+    }
 }
 
 fn server_error() -> RouteResponse {
@@ -528,7 +547,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "not_found" => app(404),
         "invalid_target" | "invalid_email" => app(422),
         "conflict" => app(409),
-        "too_large" => app(413),
+        "too_large" | "write_too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
         "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
         "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
@@ -548,8 +567,8 @@ fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
 
 fn with_wait(status: u16, answer: RouteResponse, seconds: u64) -> RouteResponse {
     match answer {
-        RouteResponse::Error { code, message, field, reason, .. } => {
-            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds) }
+        RouteResponse::Error { code, message, field, reason, seq, .. } => {
+            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds), seq }
         }
         head @ RouteResponse::Head { .. } => head,
     }
@@ -693,6 +712,11 @@ impl Pool {
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let (sender, head) = oneshot::channel();
+        // The commits of the call: each answer names the last one (owner decision D5, ruling (4)). A call with no
+        // signed-in caller names none: an anonymous client must not learn the commit rate of the server (ruling Q1).
+        let commits = Arc::new(CallSeq::new());
+        let signed_in = caller.is_some();
+        let named = || commits.get().filter(|_| signed_in);
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
@@ -702,7 +726,7 @@ impl Pool {
             wall_limit: if entry.stream { limits.stream_call } else { limits.call_wall },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender, session_slot))),
-            seq: None,
+            seq: Some(commits.clone()),
             listener: None,
         };
         let trace = span.in_scope(TraceContext::capture);
@@ -732,27 +756,25 @@ impl Pool {
         guard.0 = None;
         if let Some(head) = head {
             span.record("status", head.status);
-            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body };
+            // A write records its commit before its reply reaches JS, so each commit that the route awaited before its
+            // head is in the record now (owner ruling (4) of Task 5).
+            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body, seq: named() };
         }
         // No head: the call ended with no `respond`, or is about to end (its sender went away).
         let ended = match ended {
             Some(ended) => ended,
             None => task.await,
         };
-        match ended {
-            Ok(Err(error)) => {
-                let answer = answer_of(&error);
-                if let RouteResponse::Error { status, .. } = &answer {
-                    span.record("status", *status);
-                }
-                answer
-            }
+        // The call has ended (or its task is gone), so no commit comes after this read.
+        let answer = match ended {
+            Ok(Err(error)) => answer_of(&error),
             // The call ended with no head and no error, or its task failed: nothing was answered.
-            Ok(Ok(_)) | Err(_) => {
-                span.record("status", 500_u16);
-                server_error()
-            }
+            Ok(Ok(_)) | Err(_) => server_error(),
+        };
+        if let RouteResponse::Error { status, .. } = &answer {
+            span.record("status", *status);
         }
+        with_seq(answer, named())
     }
 }
 
@@ -809,6 +831,7 @@ mod tests {
             ("insecure_transport", 403),
             ("origin_refused", 403),
             ("seat_refused", 402),
+            ("write_too_large", 413),
         ];
         for (code, status) in cases {
             assert_eq!(answer(&thrown(code)), (status, code.to_string(), None), "{code}");
