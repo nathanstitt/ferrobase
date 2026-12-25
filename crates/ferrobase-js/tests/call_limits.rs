@@ -180,18 +180,27 @@ fn an_unreadable_cpu_clock_ends_a_turn_at_one_turn_limit_of_wall_time() {
     assert_eq!(driver.ended(1), CallEnd::Timeout(TimeoutOf::Turn));
 }
 
-/// A zero limit is a zero CPU budget and a zero wall end: the call ends with the one reason `call` (the controller's
-/// ruling of fix round 1 of Task 4), not `cpu`. The engine alone ends it here, with no timer of the pool. Its deadline
-/// is the time of its begin, so it does not start (G105).
+/// A call past its CPU budget and its wall end at the start of its turn ends with the one reason `call` (the
+/// controller's ruling of fix round 1 of Task 4), not `cpu`. The engine alone ends it here, with no timer of the pool.
+/// The call starts before its deadline, and its run limit of zero puts its end at its start (G105). It takes the idle
+/// runtime of the call before it, so no load ends it before its turn.
 #[test]
 fn a_zero_limit_ends_with_reason_call() {
     let timer = TestTimer::new();
-    let thread = start(&code("jobs.define('a', () => 'a')\n"), shared(), timer.clone());
+    let RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes: 1 };
+    let thread = start(&code("jobs.define('a', () => 'a')\n"), kind, timer.clone());
     let mut driver = Driver::new(timer.clone());
-    let mut call = driver.call(1, None, job(0), "{}", timer.now());
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    assert_eq!(driver.ended(1), done("\"a\""));
+    let mut call = driver.call(2, None, job(0), "{}", driver.after(Duration::from_secs(1)));
+    call.run_limit = Some(Duration::ZERO);
     call.cpu = Some(Duration::ZERO);
     assert!(thread.begin(call).is_ok());
-    assert_eq!(driver.ended(1), CallEnd::Timeout(TimeoutOf::Call));
+    driver.started(2);
+    assert_eq!(driver.next(2), Some(CallEvent::Used { cpu: Duration::ZERO }));
+    assert_eq!(driver.ended(2), CallEnd::Timeout(TimeoutOf::Call));
 }
 
 /// The bundle of the pool tests: `spin` holds its turn at the gate `g` and then loops; `wait` holds its turn at the
