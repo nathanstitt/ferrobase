@@ -58,7 +58,7 @@ pub const PREAMBLE_LIMIT: Duration = Duration::from_millis(PREAMBLE_LIMIT_MS);
 /// one `warn` line `listen_peer_refused`, as on the config socket.
 pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>, own: u32, supervisor: Option<Supervisor>) {
     super::accept_each("listen", listener, |stream| {
-        if super::peer_ok(&stream, "listen_peer_refused", own, supervisor) {
+        if super::peer_ok(&stream, "listen_peer_refused", own, supervisor).is_some() {
             ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
         }
     })

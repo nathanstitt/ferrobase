@@ -77,11 +77,8 @@ impl Listener for PeerChecked {
     async fn accept(&mut self) -> (tokio::net::UnixStream, ConfigPeer) {
         loop {
             let (stream, _) = Listener::accept(&mut self.inner).await;
-            if peer_ok(&stream, "config_peer_refused", self.own, self.supervisor) {
-                // The uid that `peer_ok` read: the kernel keeps it for the whole connection.
-                if let Ok(peer) = stream.peer_cred() {
-                    return (stream, ConfigPeer { uid: peer.uid() });
-                }
+            if let Some(uid) = peer_ok(&stream, "config_peer_refused", self.own, self.supervisor) {
+                return (stream, ConfigPeer { uid });
             }
         }
     }

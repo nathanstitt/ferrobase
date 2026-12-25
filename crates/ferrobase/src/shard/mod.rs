@@ -1347,19 +1347,19 @@ fn bind_socket(
     Ok(listener)
 }
 
-/// True when the peer of `stream`, a connection of the HTTP socket or of the listener socket, is the uid `own` of the
-/// shard or the uid of `supervisor` ([`supervisor_peer_ok`]). Else one `warn` line with the event `event` and the uid
-/// (or the error of the read of the uid), and the caller drops the stream with no byte read or written.
-fn peer_ok(stream: &tokio::net::UnixStream, event: &'static str, own: u32, supervisor: Option<Supervisor>) -> bool {
+/// The uid of the peer of `stream`, a connection of a socket of the shard, when it is the uid `own` of the shard or the
+/// uid of `supervisor` ([`supervisor_peer_ok`]). Else `None` and one `warn` line with the event `event` and the uid (or
+/// the error of the read of the uid), and the caller drops the stream with no byte read or written.
+fn peer_ok(stream: &tokio::net::UnixStream, event: &'static str, own: u32, supervisor: Option<Supervisor>) -> Option<u32> {
     match stream.peer_cred() {
-        Ok(peer) if supervisor_peer_ok(peer.uid(), own, supervisor) => true,
+        Ok(peer) if supervisor_peer_ok(peer.uid(), own, supervisor) => Some(peer.uid()),
         Ok(peer) => {
             tracing::warn!(event, uid = peer.uid(), "a connection of a socket of the shard from another uid is closed");
-            false
+            None
         }
         Err(error) => {
             tracing::warn!(event, %error, "the uid of a connection of a socket of the shard cannot be read; the connection is closed");
-            false
+            None
         }
     }
 }

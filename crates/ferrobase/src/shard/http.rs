@@ -70,7 +70,7 @@ const LIMITS: Limits = Limits {
 /// once, with no byte read or written, and one `warn` line `http_peer_refused`.
 pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>, own: u32, supervisor: Option<Supervisor>) {
     super::accept_each("http", listener, |stream| {
-        if super::peer_ok(&stream, "http_peer_refused", own, supervisor) {
+        if super::peer_ok(&stream, "http_peer_refused", own, supervisor).is_some() {
             ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
         }
     })

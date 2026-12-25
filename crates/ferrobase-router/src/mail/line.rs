@@ -4,8 +4,9 @@
 //! The STARTTLS boundary lives here: on a plain connection the reader never takes a byte past the LF of a line. It looks
 //! at the bytes that wait ([`Peek`]) and reads up to that LF with one read, or byte by byte when the stream cannot show
 //! them. A byte that the client sent after `STARTTLS` stays in the stream for the TLS handshake (which fails on it),
-//! never in the session after it. Past the handshake there is no boundary, and a read takes what waits. Bytes that a read of the data of a message took after its end are given back
-//! ([`LineReader::give_back`]) and read first; a caller starts TLS only when [`LineReader::is_empty`] is true.
+//! never in the session after it. Past the handshake there is no boundary, and a read takes what waits. Bytes that a read
+//! of the data of a message took after its end are given back ([`LineReader::give_back`]) and read first; a caller
+//! starts TLS only when [`LineReader::is_empty`] is true.
 //!
 //! Each byte costs O(1): the held bytes are read with an index, and are never moved.
 use std::{
