@@ -6,7 +6,9 @@
 //! read. Both paths compare rows by their VISIBLE CONTENT: for a collection with field read rules, the
 //! projected row without `_version`, so that a write that changes only fields the user cannot read sends
 //! that user nothing (its copy then keeps an older `_version`). For a collection without field read
-//! rules, the whole row with `_version`, as before: every write of a visible row is an update.
+//! rules, the whole row with `_version`, as before: every write of a visible row is an update. A `derived` field is
+//! not such a field: each reader of the row may read what it holds, so a write of only it is an update too, with no
+//! derived field in the row (spec 17: the text write is a row change).
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hasher},
@@ -73,7 +75,7 @@ pub(crate) fn event_with(
             }
             let new = row_as_sent(collection, user, row);
             let old = change.old.row().map(|old| row_as_sent(collection, user, old));
-            if old.is_some_and(|old| same_visible_content(&old, &new)) {
+            if old.is_some_and(|old| same_visible_content(&old, &new)) && !derived_changed(collection, change.old.row(), row) {
                 return None;
             }
             Some((Event::Update, Some(new), id_of(row)))
@@ -81,6 +83,11 @@ pub(crate) fn event_with(
         (true, None) => change.old.row().map(|row| (Event::Delete, None, id_of(row))),
         (false, None) => None,
     }
+}
+
+/// True when a `derived` field of the full rows differs.
+fn derived_changed(collection: &Collection, old: Option<&Row>, new: &Row) -> bool {
+    old.is_some_and(|old| collection.fields.iter().any(|(name, field)| field.derived && old.get(name) != new.get(name)))
 }
 
 /// True when two projected rows are equal apart from `_version`.
@@ -102,8 +109,8 @@ pub fn row_as_sent(collection: &Collection, user: &User, row: &Row) -> Row {
 }
 
 /// A 64-bit hash of the visible content of a row as sent (see the module): of its JSON text, which has
-/// every key and value in key order (a `Row` is sorted), and `_version` only when `collection` hides no
-/// field. The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal rows give
+/// every key and value in key order (a `Row` is sorted), and `_version` only when `collection` has no
+/// field read rule. The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal rows give
 /// equal fingerprints for the life of the process, which is as long as a fingerprint lives. Two different
 /// rows give the same fingerprint with a chance of about 2^-64; the update is then lost.
 #[must_use]
@@ -120,7 +127,8 @@ pub fn fingerprint(collection: &Collection, row: &Row) -> u64 {
     }
     let mut hasher = DefaultHasher::new();
     let without_version;
-    let content = if collection.hides_fields() && row.contains_key("_version") {
+    let ruled = collection.fields.values().any(|field| field.read.is_some());
+    let content = if ruled && row.contains_key("_version") {
         without_version = row.iter().filter(|(key, _)| key.as_str() != "_version").map(|(k, v)| (k.clone(), v.clone())).collect::<Row>();
         &without_version
     } else {
@@ -314,6 +322,15 @@ mod tests {
         assert_eq!(fingerprint(&ruled, &titled(&test_id("a"), "x", 1)), fingerprint(&ruled, &titled(&test_id("a"), "x", 2)));
         assert_ne!(fingerprint(&ruled, &titled(&test_id("a"), "x", 1)), fingerprint(&ruled, &titled(&test_id("a"), "y", 1)));
         assert_ne!(fingerprint(&plain(), &titled(&test_id("a"), "x", 1)), fingerprint(&plain(), &titled(&test_id("a"), "x", 2)));
+    }
+
+    /// Spec 17: the path that queries rows again also sends a write of only a derived field.
+    #[test]
+    fn with_only_a_derived_field_the_fingerprint_has_the_version() {
+        let json = r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":false},"body_text":{"type":"text","required":false,"derived":true}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+        let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), json).unwrap();
+        let derived = &schema.collections[&CollectionName::parse("notes/notes").unwrap()];
+        assert_ne!(fingerprint(derived, &titled(&test_id("a"), "x", 1)), fingerprint(derived, &titled(&test_id("a"), "x", 2)));
     }
 
     #[test]

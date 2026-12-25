@@ -272,6 +272,12 @@ impl Rooms {
                     }
                     let load = load_document(&database, &document, &limits, None, None)?;
                     held.work().take_load(&load);
+                    // Ruling 63: a document that opens with an old text is written now.
+                    if load.seq > load.text_seq
+                        && let Some(rooms) = counter.upgrade()
+                    {
+                        rooms.queue_stale_text(&document);
+                    }
                     Ok(Opened { doc: load.doc, server_id: load.server_id, target: load.target })
                 })
                 .await

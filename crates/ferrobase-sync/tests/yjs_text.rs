@@ -2,11 +2,14 @@
 //! `yjs.textDelayMs` with no append, and at park, with one row update; the same text moves only the mark.
 use std::time::Duration;
 
-use ferrobase_data::{Authority, CollectionName, RowId, Value as Scalar, yjs::BatchSource, yjs::DocTarget, yjs::DocumentId};
+use ferrobase_data::{
+    Authority, Clock as _, CollectionName, RowId, Value as Scalar, yjs::AppendBatch, yjs::BatchSource, yjs::DocTarget, yjs::DocumentId,
+};
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
     rooms::AppendOptions,
-    test_support::{Client, TestClock, TestServer, start_with_config_and_clock, test_id},
+    test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
+    yjs_wire::{FrameKind, YjsFrame},
 };
 use serde_json::{Value, json};
 
@@ -114,6 +117,18 @@ fn body_text(server: &TestServer, name: &str) -> Option<Scalar> {
     field(server, name, "body_text")
 }
 
+fn millis(length: Duration) -> i64 {
+    i64::try_from(length.as_millis()).unwrap()
+}
+
+/// Two writes through the Yjs writer to the document `d2`: a text pass that was due when the call started has run when it
+/// ends, because the second write goes in a writer round that starts after the first one.
+async fn settle(server: &TestServer) {
+    for client in [90, 91] {
+        append(server, "d2", text_update(client, "t", "probe")).await;
+    }
+}
+
 fn text(value: &str) -> Option<Scalar> {
     Some(Scalar::Text(value.to_string()))
 }
@@ -131,8 +146,10 @@ async fn passes(server: &TestServer, count: usize) {
 #[tokio::test]
 async fn text_is_written_after_the_delay() {
     let (server, clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
     append(&server, "d1", text_update(7, "t", "quokka")).await;
     clock.advance(delay() - MS);
+    settle(&server).await;
     assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (None, 0), "no write before the delay");
     assert_eq!(server.hub.rooms().text_passes(), 0);
     clock.advance(MS);
@@ -144,20 +161,23 @@ async fn text_is_written_after_the_delay() {
 #[tokio::test]
 async fn typing_during_the_delay_writes_once() {
     let (server, clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
     let first = insert(&server, "probe1");
     append(&server, "d1", text_update(7, "t", "quokka")).await;
     clock.advance(delay() - MS);
     append(&server, "d1", text_update(8, "t", " sleeps")).await;
-    // Past the delay of the first append: the second one started the delay again.
+    let due = server.hub.rooms().text_deadline(&document("d1"));
+    assert_eq!(due, Some(clock.now_ms() + millis(delay())), "the second append started the delay again");
+    // Past the delay of the first append.
     clock.advance(MS);
-    // A round of the Yjs writer: a pass that was due would have run before this append.
-    append(&server, "d1", text_update(9, "t", " now")).await;
+    settle(&server).await;
     assert_eq!((body_text(&server, "d1"), server.hub.rooms().text_passes()), (None, 0), "no write while the user types");
+    append(&server, "d1", text_update(9, "t", " now")).await;
     clock.advance(delay());
-    passes(&server, 1).await;
+    passes(&server, 2).await;
     assert_eq!(body_text(&server, "d1"), text("quokka sleeps now"));
     assert_eq!(text_seq(&server, "d1"), 3);
-    assert_eq!(insert(&server, "probe2"), first + 2, "one text write between the two probes");
+    assert_eq!(insert(&server, "probe2"), first + 3, "one text write of each document between the two probes");
 }
 
 /// X3.
@@ -197,9 +217,18 @@ async fn a_search_finds_the_text_and_the_row_has_no_text() {
         .await;
     let empty = searcher.next().await;
     assert_eq!((empty["t"].as_str(), empty["rows"].as_array().map(Vec::len)), (Some("snapshot"), Some(0)), "{empty}");
-    let mut lister = Client::connect(server.port, &test_id("alice")).await;
-    lister.send(json!({"t": "sub", "id": "l", "collection": "notes/docs", "where": null})).await;
-    assert_eq!(lister.next().await["t"], "snapshot");
+    // A plain subscription, and one with a window: the server decides their changes on two paths.
+    let mut listers = Vec::new();
+    for sub in [
+        json!({"t": "sub", "id": "l", "collection": "notes/docs", "where": null}),
+        json!({"t": "sub", "id": "w", "collection": "notes/docs", "where": null,
+               "orderBy": [{"field": "id", "direction": "asc", "nulls": "last"}], "limit": 10}),
+    ] {
+        let mut lister = Client::connect(server.port, &test_id("alice")).await;
+        lister.send(sub).await;
+        assert_eq!(lister.next().await["t"], "snapshot");
+        listers.push(lister);
+    }
     append(&server, "d1", text_update(7, "t", "quokka")).await;
     clock.advance(delay());
     passes(&server, 1).await;
@@ -212,9 +241,14 @@ async fn a_search_finds_the_text_and_the_row_has_no_text() {
     assert_eq!(changes.len(), 1, "{found:?}");
     assert_eq!(changes[0]["row"]["title"], "plan", "{found:?}");
     assert!(changes[0]["row"].get("body_text").is_none(), "{found:?}");
-    // For a plain subscription only the derived field changed: the commit comes with no `change` (Task 5).
-    let listed = until_commit(&mut lister).await;
-    assert_eq!(listed.iter().map(|frame| frame["t"].clone()).collect::<Vec<_>>(), [json!("commit")], "{listed:?}");
+    // The text write is a row change (spec 17): each subscriber of the row gets an `update` with no text.
+    for lister in &mut listers {
+        let listed = until_commit(lister).await;
+        let changes: Vec<&Value> = listed.iter().filter(|frame| frame["t"] == "change").collect();
+        assert_eq!(changes.len(), 1, "{listed:?}");
+        assert_eq!((changes[0]["event"].as_str(), changes[0]["row"]["title"].as_str()), (Some("update"), Some("plan")), "{listed:?}");
+        assert!(changes[0]["row"].get("body_text").is_none(), "{listed:?}");
+    }
 }
 
 /// X5.
@@ -233,4 +267,184 @@ async fn the_same_text_moves_only_the_mark() {
     assert_eq!(text_seq(&server, "d1"), 2, "the mark moved");
     assert_eq!(field(&server, "d1", "_version"), version, "the row did not change");
     assert_eq!(insert(&server, "probe2"), first + 1, "no commit between the two probes");
+}
+
+/// Appends to the document of `name` in the store, with no room and no notice: as a row transaction whose notice was
+/// lost. It gives the notice to hand to the rooms.
+fn append_in_store(server: &TestServer, name: &str, update: Vec<u8>) -> Vec<ferrobase_data::yjs::Appended> {
+    let batch = AppendBatch {
+        document: document(name),
+        data: update,
+        source: BatchSource::Server { notify_from: None },
+        expect_seq: None,
+        version: None,
+    };
+    let appended = server.database.yjs_append(vec![batch]).unwrap();
+    assert!(appended[0].outcome.is_ok(), "{appended:?}");
+    appended
+}
+
+async fn open(client: &mut Client, name: &str) {
+    let document = ferrobase_sync::yjs_wire::ulid_bytes(&document(name)).unwrap();
+    let request = YjsFrame { kind: FrameKind::StateRequest, document, seq: 0, payload: bytes::Bytes::from_static(&[0]) };
+    client.send_yjs(&request).await;
+}
+
+/// Ruling 63: a room that opens writes the text that a lost timer did not.
+#[tokio::test]
+async fn an_open_writes_a_stale_text() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    // The `commit` of the text write can come before the state reply.
+    let reply = loop {
+        if let Frame::Binary(reply) = client.next_frame().await {
+            break reply;
+        }
+    };
+    assert_eq!(reply.kind, FrameKind::StateReply);
+    insert(&server, "d2");
+    settle(&server).await;
+    assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (text("quokka"), 1));
+}
+
+/// Ruling 63: the start of the server writes the text that a stop during the delay left.
+#[tokio::test]
+async fn a_start_of_the_server_writes_a_stale_text() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    append(&server, "d1", text_update(7, "t", "quokka")).await;
+    assert_eq!(body_text(&server, "d1"), None);
+    let server = server.restart(ferrobase_sync::test_support::TEST_SCHEMA_VERSION, None).await;
+    insert(&server, "d2");
+    settle(&server).await;
+    assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (text("quokka"), 1));
+}
+
+/// Writes the pass of `d1` after a busy answer: a new timer runs, and it writes.
+async fn written_after_a_retry(server: &TestServer, clock: &TestClock) {
+    passes(server, 1).await;
+    assert_eq!((body_text(server, "d1"), text_seq(server, "d1")), (None, 0));
+    let due = server.hub.rooms().text_deadline(&document("d1"));
+    assert_eq!(due, Some(clock.now_ms() + millis(delay())), "a busy answer starts the delay again");
+    clock.advance(delay());
+    passes(server, 2).await;
+    assert_eq!((body_text(server, "d1"), text_seq(server, "d1")), (text("quokka"), 1));
+}
+
+/// Ruling 64: a busy row write is tried again.
+#[tokio::test]
+async fn a_busy_row_write_is_tried_again() {
+    let (server, clock) = serve(YjsLimits::default()).await;
+    append(&server, "d1", text_update(7, "t", "quokka")).await;
+    server.hub.rooms().fail_next_text_write();
+    clock.advance(delay());
+    written_after_a_retry(&server, &clock).await;
+}
+
+/// Ruling 64: a row read that a stop round stopped is tried again.
+#[tokio::test]
+async fn a_stopped_row_read_is_tried_again() {
+    let (server, clock) = serve(YjsLimits::default()).await;
+    append(&server, "d1", text_update(7, "t", "quokka")).await;
+    // The reads of the pass: the marks of the document, its load, and then the row.
+    server.database.script_reads_for_tests(&[false, false, true]);
+    clock.advance(delay());
+    written_after_a_retry(&server, &clock).await;
+}
+
+/// The warnings so far that name the document of `name`.
+fn warnings_of(name: &str) -> Vec<crate::events::Logged> {
+    crate::events::with_field("document", document(name).as_str()).into_iter().filter(|event| event.level == tracing::Level::WARN).collect()
+}
+
+/// Ruling 64: another failure is logged with the document and the code, with no text, and tried again only at the next
+/// append. The failure is real: the app is read-only when the timer ends, so the row write is refused.
+#[tokio::test]
+async fn a_failed_write_is_logged_and_tried_at_the_next_append() {
+    crate::events::start();
+    let (server, clock) = serve(YjsLimits::default()).await;
+    insert(&server, "dfail");
+    append(&server, "dfail", text_update(7, "t", "quokka")).await;
+    server.database.enter_read_only().await.unwrap();
+    clock.advance(delay());
+    passes(&server, 1).await;
+    server.database.leave_read_only();
+    let warnings = warnings_of("dfail");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].fields.get("code").map(String::as_str), Some("read_only"), "{warnings:?}");
+    assert!(warnings[0].fields.values().all(|value| !value.contains("quokka")), "{warnings:?}");
+    assert_eq!(server.hub.rooms().text_deadline(&document("dfail")), None, "no retry with no append");
+    append(&server, "dfail", text_update(8, "t", " sleeps")).await;
+    clock.advance(delay());
+    passes(&server, 2).await;
+    assert_eq!((body_text(&server, "dfail"), text_seq(&server, "dfail")), (text("quokka sleeps"), 2));
+}
+
+/// A deleted row has no text to write: no warning and no timer.
+#[tokio::test]
+async fn a_deleted_row_ends_its_timer_with_no_warning() {
+    crate::events::start();
+    let (server, clock) = serve(YjsLimits::default()).await;
+    insert(&server, "dgone");
+    append(&server, "dgone", text_update(7, "t", "quokka")).await;
+    server.write_full(json!([{"op": "delete", "collection": "notes/docs", "id": test_id("dgone")}])).unwrap();
+    clock.advance(delay());
+    passes(&server, 1).await;
+    let warnings: Vec<_> = crate::events::with_field("code", "unknown_document")
+        .into_iter()
+        .filter(|event| event.fields.get("message").is_some_and(|message| message.contains("text of a document")))
+        .collect();
+    assert!(warnings.is_empty() && warnings_of("dgone").is_empty(), "{warnings:?}");
+    assert_eq!(server.hub.rooms().text_deadline(&document("dgone")), None);
+}
+
+/// A document that is heavier than the whole apply budget: one warning, and no retry until the next append.
+#[tokio::test]
+async fn a_document_over_the_apply_budget_is_not_tried_again() {
+    crate::events::start();
+    // One update of one struct weighs 400 bytes: each append fits, and the two stored batches do not.
+    let (server, clock) = serve(YjsLimits { apply_budget_bytes: 500, ..YjsLimits::default() }).await;
+    insert(&server, "dheavy");
+    append(&server, "dheavy", text_update(7, "t", "quokka")).await;
+    append(&server, "dheavy", text_update(8, "t", " sleeps")).await;
+    clock.advance(delay());
+    passes(&server, 1).await;
+    let warnings = warnings_of("dheavy");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].fields.get("code").map(String::as_str), Some("document_too_large"), "{warnings:?}");
+    assert_eq!(server.hub.rooms().text_deadline(&document("dheavy")), None, "no retry");
+}
+
+/// The notice of a row transaction starts the timer, also with no room.
+#[tokio::test]
+async fn a_store_notice_starts_the_timer() {
+    let (server, clock) = serve(YjsLimits::default()).await;
+    let appended = append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    let waits = clock.waits();
+    server.hub.rooms().store_notice(&appended);
+    insert(&server, "d2");
+    settle(&server).await;
+    assert!(clock.waits() > waits);
+    assert_eq!(server.hub.rooms().text_deadline(&document("d1")), Some(clock.now_ms() + millis(delay())));
+    clock.advance(delay());
+    server.hub.rooms().until("the text of d1", |_| text_seq(&server, "d1") == 1).await;
+    assert_eq!(body_text(&server, "d1"), text("quokka"));
+}
+
+/// The notice of a room that still loads starts the timer too.
+#[tokio::test]
+async fn a_store_notice_for_a_loading_room_starts_the_timer() {
+    let (server, clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
+    let gate = server.hub.rooms().hold_next_load();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    gate.reached().await;
+    let appended = append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    server.hub.rooms().store_notice(&appended);
+    settle(&server).await;
+    assert_eq!(server.hub.rooms().text_deadline(&document("d1")), Some(clock.now_ms() + millis(delay())));
+    gate.release();
+    assert_eq!(client.next_binary().await.kind, FrameKind::StateReply);
 }

@@ -193,6 +193,17 @@ pub struct Loaded {
     pub notified_seq: u64,
 }
 
+/// The marks of the derived text of a document (`Database::yjs_text_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextState {
+    /// The field that holds the document.
+    pub target: DocTarget,
+    /// The document sequence: the number of the last batch.
+    pub seq: u64,
+    /// The sequence that the derived text holds.
+    pub text_seq: u64,
+}
+
 /// The share of a batch of a share connection (spec 14.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareSource {

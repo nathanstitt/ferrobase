@@ -442,7 +442,7 @@ fn a_client_write_of_a_derived_field_is_invalid_row() {
 }
 
 #[test]
-fn a_change_of_only_the_derived_field_sends_no_change_content() {
+fn a_change_of_only_the_derived_field_moves_only_the_version() {
     let (_dir, db) = database();
     let old = db.query(&alice(), &docs(), None).unwrap().rows.remove(0);
     db.system_write(vec![update(&[("body_text", text("the quokka wakes"))])], |_| Ok(())).unwrap();

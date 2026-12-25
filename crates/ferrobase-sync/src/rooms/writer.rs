@@ -154,6 +154,9 @@ impl Drop for WriterEnd {
 /// The writer task: a round at each wake, until the rooms go.
 pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
     let _end = WriterEnd(rooms.clone());
+    if let Some(held) = rooms.upgrade() {
+        held.queue_stale_texts().await;
+    }
     loop {
         let Some(held) = rooms.upgrade() else { return };
         // The round takes the rooms and gives them back at its end: the wait below holds them only weakly.
@@ -174,15 +177,12 @@ impl Rooms {
         let mut worked = !notices.is_empty() || !parks.is_empty() || !texts.is_empty();
         for document in notices {
             // A notice is an append (a row transaction) or a reload: the text waits its delay again. A document with no
-            // room has no field to read here; the pass reads it.
-            let Some(room) = self.room(&document) else {
+            // loaded room has no field to read here; the pass reads it.
+            let Some(room) = self.room(&document).filter(|room| room.opened().is_ok()) else {
                 self.arm_text(&document);
                 continue;
             };
             self.arm_room_text(&room);
-            if room.opened().is_err() {
-                continue;
-            }
             let rooms = self.clone();
             let _ = blocking(move || {
                 let mut work = room.work();

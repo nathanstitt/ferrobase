@@ -1,5 +1,5 @@
-//! A `derived` text field on the wire (plan 2d-3, Task 5, D4 and D6): no snapshot or `change` frame holds it, and a
-//! write that changes only it sends no `change` frame.
+//! A `derived` text field on the wire (plan 2d-3, Task 5, D4 and D6; spec 17): no snapshot or `change` frame holds it,
+//! and a write that changes only it still sends a `change`, with the new `_version`.
 use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value, json};
@@ -76,12 +76,15 @@ async fn a_derived_field_is_in_no_snapshot_and_no_change() {
 }
 
 #[tokio::test]
-async fn a_change_of_only_the_derived_field_sends_no_change_content() {
+async fn a_change_of_only_the_derived_field_sends_a_change_with_no_text() {
     let server = serve().await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     assert_eq!(subscribe(&mut client).await["t"], "snapshot");
     let seq = server.write_full(update(json!({"body_text": "the quokka wakes"}))).unwrap();
-    assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new(), "only the derived field changed");
+    let frames = changes_until_commit(&mut client, seq).await;
+    assert_eq!(frames.len(), 1, "the row changed (spec 17): {frames:?}");
+    // The second version of the row: the insert made the first.
+    assert!(frames[0]["row"].get("body_text").is_none() && frames[0]["row"]["_version"] == 2, "{frames:?}");
     // The twin: a change of a field that the user reads sends one frame.
     let seq = server.write_full(update(json!({"title": "plan 2"}))).unwrap();
     assert_eq!(changes_until_commit(&mut client, seq).await.len(), 1);

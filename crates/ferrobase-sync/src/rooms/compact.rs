@@ -28,6 +28,8 @@ pub(crate) struct Load {
     pub(crate) target: DocTarget,
     /// The document sequence of the load.
     pub(crate) seq: u64,
+    /// The sequence that the derived text of the document holds.
+    pub(crate) text_seq: u64,
     /// The state vector of the committed state, as a map.
     pub(crate) committed: BTreeMap<u64, u64>,
     /// The bytes and rows of the log after the checkpoint, and the bytes of the checkpoint.
@@ -43,6 +45,12 @@ pub(crate) struct Load {
 /// does not scan does not load either, and adds nothing).
 fn weight_of_parts<'a>(parts: impl Iterator<Item = &'a [u8]>, limits: &ReadLimits) -> u64 {
     parts.filter_map(|part| ferrobase_yjs::scan_update(part, limits).ok()).fold(0, |total, scan| total.saturating_add(weight_of(&scan)))
+}
+
+/// The apply weight of the stored parts that `loaded` holds.
+pub(crate) fn weight_of_load(loaded: &Loaded, limits: &ReadLimits) -> u64 {
+    let parts = loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)).map(Vec::as_slice);
+    weight_of_parts(parts, limits)
 }
 
 /// The refusal of a failure of the store: a stop round of the WAL ceiling is `server_busy` (try again), another failure
@@ -98,6 +106,7 @@ pub(crate) fn load_document(
         server_id,
         target: loaded.target,
         seq: loaded.seq,
+        text_seq: loaded.text_seq,
         committed,
         log: (loaded.log_bytes, loaded.log_rows, checkpoint_bytes),
         state_bytes,
@@ -147,8 +156,7 @@ pub(crate) fn checkpoint(
 /// edit. It takes the apply weight of its stored parts from `budget` before it is built; a full budget is
 /// `StoreError::Busy`. The weight goes back when the caller drops it.
 pub(crate) fn committed_copy(loaded: Loaded, limits: &ReadLimits, budget: &Arc<ApplyBudget>) -> Result<(YDoc, Weight), StoreError> {
-    let parts = loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)).map(Vec::as_slice);
-    let Some(weight) = budget.take(weight_of_parts(parts, limits)) else { return Err(StoreError::Busy) };
+    let Some(weight) = budget.take(weight_of_load(&loaded, limits)) else { return Err(StoreError::Busy) };
     let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, update)| update).collect();
     // The client id of the copy is never used: the copy makes no edit.
     let doc = YDoc::load_with_limits(0, limits.clone(), loaded.checkpoint.as_deref(), &log)
@@ -181,6 +189,11 @@ impl ApplyBudget {
         let total = used.checked_add(weight).filter(|total| *total <= self.limit)?;
         *used = total;
         Some(Weight { budget: self.clone(), weight })
+    }
+
+    /// The whole budget: a larger weight is never taken.
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
     }
 
     /// The weight that the applies hold now.

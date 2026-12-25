@@ -3,8 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
-    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, ShareSource, StoreError, VersionKind,
-    VersionRow, storage, stored, unsigned,
+    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, ShareSource, StoreError, TextState,
+    VersionKind, VersionRow, storage, stored, unsigned,
 };
 use crate::authority::{CheckOperation, check_on};
 use crate::database::{Database, QueryError, read_row};
@@ -595,6 +595,44 @@ impl Database {
     /// `unknown_document`, `storage`, `read_only`, `server_busy`.
     pub fn yjs_mark_text(&self, document: &DocumentId, seq: u64) -> Result<(), StoreError> {
         written(self, YjsOp::MarkText { document: document.clone(), seq }).map(|_| ())
+    }
+
+    /// The target, the sequence and the text mark of a document: one read of its `_yjs_documents` row.
+    ///
+    /// # Errors
+    ///
+    /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
+    pub fn yjs_text_state(&self, document: &DocumentId) -> Result<TextState, StoreError> {
+        self.with_reader(|conn| {
+            Ok(known(conn, document).and_then(|row| Ok(TextState { target: target_of(row.target)?, seq: row.seq, text_seq: row.text_seq })))
+        })
+        .map_err(read_failure)?
+    }
+
+    /// The documents of these fields whose sequence is above their text mark.
+    ///
+    /// # Errors
+    ///
+    /// `storage`, `server_busy`.
+    pub fn yjs_stale_texts(&self, fields: &[(CollectionName, String)]) -> Result<Vec<DocumentId>, StoreError> {
+        self.with_reader(|conn| {
+            Ok((|| {
+                let mut found = Vec::new();
+                let mut statement = conn
+                    .prepare_cached("SELECT id FROM _yjs_documents WHERE collection = ?1 AND field = ?2 AND seq > text_seq ORDER BY id")
+                    .map_err(storage)?;
+                for (collection, field) in fields {
+                    let rows = statement
+                        .query_map(rusqlite::params![collection.to_string(), field], |row| row.get::<_, String>(0))
+                        .map_err(storage)?;
+                    for row in rows {
+                        found.push(DocumentId::from(row.map_err(storage)?));
+                    }
+                }
+                Ok(found)
+            })())
+        })
+        .map_err(read_failure)?
     }
 
     /// The documents of these fields whose sequence is above their notify mark: (document, target, seq, notified_seq).

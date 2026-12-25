@@ -7,14 +7,14 @@
 use std::sync::Arc;
 
 use ferrobase_data::{
-    Authority, Database, FieldType, Op, Schema, Value, YjsText,
+    Authority, CollectionName, Database, FieldType, Op, QueryError, Schema, Value, WriteError, YjsText,
     yjs::{DocTarget, DocumentId, StoreError},
 };
 use ferrobase_yjs::{ReadLimits, extract_text};
 
 use super::{
     Room, Rooms,
-    compact::{ApplyBudget, committed_copy},
+    compact::{ApplyBudget, committed_copy, weight_of_load},
     locked,
 };
 use crate::server::blocking;
@@ -27,25 +27,73 @@ fn text_option<'a>(schema: &'a Schema, target: &DocTarget) -> Option<&'a YjsText
     }
 }
 
+/// Why a text pass did not write.
+enum TextFailure {
+    /// Something is busy (the apply budget, a stop round, the hook runtimes): the pass runs again after the delay.
+    Busy,
+    /// The document went with its row.
+    Gone,
+    /// The stored parts of the document weigh more than the whole apply budget: no later pass of this state can run.
+    TooHeavy,
+    /// Another failure, with its error code. The next append or park tries again.
+    Failed(&'static str),
+}
+
+impl From<StoreError> for TextFailure {
+    fn from(failure: StoreError) -> TextFailure {
+        match failure {
+            StoreError::Busy => TextFailure::Busy,
+            StoreError::UnknownDocument(_) => TextFailure::Gone,
+            other => TextFailure::Failed(other.code()),
+        }
+    }
+}
+
+impl From<QueryError> for TextFailure {
+    fn from(failure: QueryError) -> TextFailure {
+        match failure {
+            QueryError::Stopped => TextFailure::Busy,
+            other => TextFailure::Failed(other.code()),
+        }
+    }
+}
+
+impl From<WriteError> for TextFailure {
+    fn from(failure: WriteError) -> TextFailure {
+        match failure {
+            WriteError::Busy => TextFailure::Busy,
+            other => TextFailure::Failed(other.code()),
+        }
+    }
+}
+
 /// Writes the text of the committed state of `document` into its derived field, when an append came after the last write:
-/// one update of the row and then the mark, or only the mark when the field holds that text already. False when the
-/// document has no derived text, or its row is gone. It runs on the Yjs writer task only, so two writes of one document
-/// never cross.
-fn write(database: &Database, document: &DocumentId, limits: &ReadLimits, budget: &Arc<ApplyBudget>) -> Result<bool, StoreError> {
-    let target = database.yjs_target(document)?;
+/// one update of the row and then the mark, or only the mark when the field holds that text already. It does nothing for
+/// a document with no derived text, or whose row is gone. It runs on the Yjs writer task only, so two writes of one
+/// document never cross.
+fn write(
+    database: &Database,
+    document: &DocumentId,
+    limits: &ReadLimits,
+    budget: &Arc<ApplyBudget>,
+    busy: bool,
+) -> Result<(), TextFailure> {
+    let state = database.yjs_text_state(document)?;
+    // The marks first: a document with no new append is not loaded.
+    if state.seq <= state.text_seq {
+        return Ok(());
+    }
     let schema = database.schema();
-    let Some(option) = text_option(&schema, &target) else { return Ok(false) };
+    let target = state.target;
+    let Some(option) = text_option(&schema, &target) else { return Ok(()) };
     let loaded = database.yjs_load(document)?;
     let seq = loaded.seq;
-    if seq <= loaded.text_seq {
-        return Ok(false);
+    if weight_of_load(&loaded, limits) > budget.limit() {
+        return Err(TextFailure::TooHeavy);
     }
     let (doc, _weight) = committed_copy(loaded, limits, budget)?;
-    let text = extract_text(&doc, &option.from).map_err(|_| StoreError::Storage("the text of the document does not read".into()))?;
-    let row = database
-        .get_record(&Authority::Full, &target.collection, &target.record)
-        .map_err(|failure| StoreError::Storage(failure.to_string()))?;
-    let Some(row) = row else { return Ok(false) };
+    let text = extract_text(&doc, &option.from).map_err(|_| TextFailure::Failed("invalid_update"))?;
+    let Some(row) = database.get_record(&Authority::Full, &target.collection, &target.record)? else { return Ok(()) };
     let same = match row.get(&option.field) {
         Some(Value::Text(stored)) => *stored == text,
         // A field with no value holds the empty text.
@@ -54,10 +102,27 @@ fn write(database: &Database, document: &DocumentId, limits: &ReadLimits, budget
     if !same {
         let set = [(option.field.clone(), Value::Text(text))].into_iter().collect();
         let update = Op::Update { collection: target.collection.clone(), id: target.record.clone(), set };
-        database.system_write(vec![update], |_| Ok(())).map_err(|failure| StoreError::Storage(failure.to_string()))?;
+        if busy {
+            return Err(WriteError::Busy.into());
+        }
+        database.system_write(vec![update], |_| Ok(()))?;
     }
     database.yjs_mark_text(document, seq)?;
-    Ok(true)
+    Ok(())
+}
+
+/// The fields of the schema whose `yjs` documents write their text into a row field.
+pub(crate) fn text_fields(schema: &Schema) -> Vec<(CollectionName, String)> {
+    schema
+        .collections
+        .iter()
+        .flat_map(|(collection, spec)| {
+            spec.fields.iter().filter_map(move |(name, field)| match &field.field_type {
+                FieldType::Yjs(options) if options.text.is_some() => Some((collection.clone(), name.clone())),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 impl Rooms {
@@ -84,14 +149,15 @@ impl Rooms {
                 rooms.text_due(id, number);
             }
         });
-        if let Some((_, old)) = timers.running.insert(document.clone(), (number, task.abort_handle())) {
+        let at_ms = i64::try_from(at.as_millis()).unwrap_or(i64::MAX);
+        if let Some((_, old, _)) = timers.running.insert(document.clone(), (number, task.abort_handle(), at_ms)) {
             old.abort();
         }
     }
 
     /// Stops the text timer of `document`: its text is written now.
     pub(crate) fn cancel_text(&self, document: &DocumentId) {
-        if let Some((_, timer)) = locked(&self.text_timers).running.remove(document) {
+        if let Some((_, timer, _)) = locked(&self.text_timers).running.remove(document) {
             timer.abort();
         }
     }
@@ -100,7 +166,7 @@ impl Rooms {
     fn text_due(&self, document: DocumentId, number: u64) {
         {
             let mut timers = locked(&self.text_timers);
-            if timers.running.get(&document).is_none_or(|(running, _)| *running != number) {
+            if timers.running.get(&document).is_none_or(|(running, _, _)| *running != number) {
                 return;
             }
             timers.running.remove(&document);
@@ -118,23 +184,68 @@ impl Rooms {
     pub(crate) async fn write_text(&self, document: DocumentId) {
         let Ok(database) = self.database() else { return };
         let (limits, budget, id) = (self.limits().read_limits.clone(), self.apply_budget().clone(), document.clone());
-        match blocking(move || write(&database, &id, &limits, &budget)).await {
-            Ok(Ok(false)) => return,
-            Ok(Ok(true)) => {}
-            // A full apply budget or a stop round: the text waits its delay again.
-            Ok(Err(StoreError::Busy)) => self.arm_text(&document),
-            Ok(Err(failure)) => {
-                tracing::warn!(code = failure.code(), "the text of a document was not written; its next append tries again");
+        let busy = self.take_text_write_busy();
+        let written = blocking(move || write(&database, &id, &limits, &budget, busy)).await;
+        let code = match written {
+            Ok(Ok(())) => None,
+            Ok(Err(TextFailure::Busy)) => {
+                self.arm_text(&document);
+                None
             }
-            Err(_) => tracing::warn!(code = "storage", "the text pass of a document failed; its next append tries again"),
+            Ok(Err(TextFailure::Gone)) => {
+                self.cancel_text(&document);
+                None
+            }
+            Ok(Err(TextFailure::TooHeavy)) => Some("document_too_large"),
+            Ok(Err(TextFailure::Failed(code))) => Some(code),
+            Err(_) => Some("server_error"),
+        };
+        if let Some(code) = code {
+            // The id and the code only: no text and no user data (ruling 64).
+            tracing::warn!(
+                parent: None,
+                document = %document.as_str(),
+                code,
+                "the text of a document was not written; its next append or park tries again"
+            );
         }
         self.count_text_pass();
     }
+
+    /// Queues the pass of a document whose text is behind its appends and that has no timer (ruling 63): a stop during
+    /// the delay lost it.
+    pub(crate) fn queue_stale_text(&self, document: &DocumentId) {
+        if locked(&self.text_timers).running.contains_key(document) {
+            return;
+        }
+        locked(&self.texts).push(document.clone());
+        self.wake.notify_one();
+    }
+
+    /// Queues each document whose text is behind its appends: the start of the server, on the writer task (ruling 63).
+    pub(crate) async fn queue_stale_texts(&self) {
+        let Ok(database) = self.database() else { return };
+        let stale = blocking(move || database.yjs_stale_texts(&text_fields(&database.schema()))).await;
+        match stale {
+            Ok(Ok(documents)) => documents.iter().for_each(|document| self.queue_stale_text(document)),
+            _ => tracing::warn!(code = "storage", "the documents with old text were not read; each one is written at its next open"),
+        }
+    }
 }
 
-/// The running text timers, by document, each with its number.
+#[cfg(feature = "test-support")]
+impl Rooms {
+    /// The time when the text timer of `document` ends (ms from the Unix epoch), when one runs.
+    #[must_use]
+    pub fn text_deadline(&self, document: &DocumentId) -> Option<i64> {
+        locked(&self.text_timers).running.get(document).map(|(_, _, at_ms)| *at_ms)
+    }
+}
+
+/// The running text timers, by document.
 #[derive(Default)]
 pub(crate) struct TextTimers {
     last: u64,
-    running: std::collections::HashMap<DocumentId, (u64, tokio::task::AbortHandle)>,
+    /// Each running timer: its number, its task and the time when it ends (ms from the Unix epoch).
+    running: std::collections::HashMap<DocumentId, (u64, tokio::task::AbortHandle, i64)>,
 }

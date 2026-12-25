@@ -202,6 +202,8 @@ struct Hooks {
     checkpoints: std::sync::atomic::AtomicUsize,
     /// The text passes that ended.
     text_passes: std::sync::atomic::AtomicUsize,
+    /// The next row write of a text pass is busy (`fail_next_text_write`).
+    text_write_busy: std::sync::atomic::AtomicBool,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
     /// The room frames that came to a connection before its `state_reply` went out whole.
@@ -324,8 +326,14 @@ impl Rooms {
 
     /// The database of the rooms; set once, by `Hub::attach`.
     pub(crate) fn attach_database(&self, database: Arc<Database>) {
+        let texts = !text::text_fields(&database.schema()).is_empty();
         // The hub takes one database and asserts it; a second call cannot come.
         let _ = self.database.set(database);
+        // Ruling 63: the writer starts with the server when a document can hold an old text. With no runtime here, it
+        // starts at the first open, and reads the old texts then.
+        if texts && tokio::runtime::Handle::try_current().is_ok() {
+            self.start_writer();
+        }
     }
 
     /// The clock of the park time, of the batch windows and of the transfer times; set by `Hub::attach_clock`.
@@ -799,6 +807,14 @@ impl Rooms {
         self.notify_changed();
     }
 
+    /// True once after `fail_next_text_write`; false in production.
+    fn take_text_write_busy(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self.hooks.text_write_busy.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        false
+    }
+
     /// Counts a checkpoint of a compaction or a park (a test reading).
     fn count_checkpoint(&self) {
         #[cfg(feature = "test-support")]
@@ -970,6 +986,11 @@ impl Rooms {
     #[must_use]
     pub fn checkpoints(&self) -> usize {
         self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next row write of a text pass is busy, as when no hook runtime is free (a test hook).
+    pub fn fail_next_text_write(&self) {
+        self.hooks.text_write_busy.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The text passes (spec 17) that ended so far.
