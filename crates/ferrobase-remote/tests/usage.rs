@@ -28,8 +28,8 @@ async fn a_usage_error_with_json_is_one_document() {
     let doc = one_document(&ran.stdout);
     assert_eq!(doc["error"]["code"], "usage", "{doc}");
     assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--bogus")), "{doc}");
-    for key in ["hint", "status", "requestId"] {
-        assert_eq!(doc["error"][key], Value::Null, "{key}: {doc}");
+    for key in ["hint", "status", "requestId", "seq"] {
+        assert_eq!(doc["error"].get(key), Some(&Value::Null), "{key}: {doc}");
     }
     assert!(ran.stderr.contains("--bogus"), "the clap text is on stderr too: {}", ran.stderr);
 }

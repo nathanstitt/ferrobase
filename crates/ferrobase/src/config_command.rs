@@ -622,6 +622,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "routes.calls" => derived(json!(code.route_calls)),
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),
+        "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
         "fetch.allowCidr" => plain(json!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>())),

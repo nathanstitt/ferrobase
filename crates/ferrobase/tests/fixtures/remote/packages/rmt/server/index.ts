@@ -1,5 +1,5 @@
 // The server code of the remote tests: a guard, a `before` hook and a `beforeCommit` hook of the items, the job that a
-// hook enqueues, four functions and two routes. This file is built, not type-checked: the fixture has no `package.json`.
+// hook enqueues, five functions and two routes. This file is built, not type-checked: the fixture has no `package.json`.
 import { hooks, jobs, log, newId, reject, routes, rpc } from 'ferrobase:server'
 
 // The guard refuses a create with the title `guard-no`. A guard reads as the user and cannot write, so it keeps no count:
@@ -53,6 +53,14 @@ rpc.define(
     },
     { scope: 'read' }
 )
+
+// A write function that fails after a commit: with `{"reject": true}` it throws a `reject`, else a plain error. Its
+// error body has the seq of the item that it made.
+rpc.define('rmt.touchThenFail', async (args: { reject?: boolean } | null, ctx) => {
+    await ctx.db.create('rmt/items', { id: newId(), title: 'touched', owner: ctx.user.id })
+    if (args?.reject) throw reject('fail_no', 'The function refuses')
+    throw new Error('the function of the fixture fails')
+})
 
 // `GET /api/rmt/export`: a text answer. `POST /api/rmt/export`: the body that it got, as JSON. Both exist, so a refusal
 // of the `POST` is the scope rule of package routes, not a missing route.

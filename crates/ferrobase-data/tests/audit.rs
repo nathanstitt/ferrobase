@@ -328,7 +328,7 @@ fn a_transaction_of_server_code_writes_its_rows_at_its_commit() {
     let tx =
         crate::scripted::full_transaction(&fx.db, alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for ops in [vec![insert("t1", "one")], vec![set("t1", "title", "two")]] {
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops }), TxReply::Written(_)));
+        assert!(matches!(tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops }), TxReply::Written(_)));
     }
     let reply = tx.request(TxRequest::Commit { key: None });
     let TxReply::Committed(seq) = reply else { panic!("the transaction commits: {reply:?}") };
@@ -416,7 +416,8 @@ fn a_batch_that_a_hook_rejects_writes_no_row() {
     let replies = Arc::new(Mutex::new(Vec::new()));
     let kept = replies.clone();
     let hook: Script = Arc::new(move |_, tx, session, _| {
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
+        let reply =
+            tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
         kept.lock().unwrap().push(matches!(reply, TxReply::Written(_)));
         Err(HookError::Rejected { reason: "no".into(), message: "no".into(), field: None })
     });

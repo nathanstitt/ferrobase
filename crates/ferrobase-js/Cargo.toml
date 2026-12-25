@@ -72,11 +72,18 @@ axum.workspace = true
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The counting global allocator of `tests/delete_memory.rs` (the bar of G134).
+peak_alloc = "=0.3.0"
 
 # All integration tests in one binary: each test binary links the whole dependency tree.
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Its own binary: it holds a counting global allocator.
+[[test]]
+name = "delete_memory"
+path = "tests/delete_memory.rs"
 
 # The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
 # the test functions of a runtime thread, so it needs the feature `test-support`.

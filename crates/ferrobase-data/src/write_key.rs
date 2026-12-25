@@ -227,6 +227,19 @@ fn put_value(hasher: &mut Sha256, value: &Value) {
             hasher.update(b"j");
             put_json(hasher, json);
         }
+        // A value that a Rust caller read and put into an op: it hashes as its parsed value, as when a read gave a
+        // parsed value. Its text passed that parse when it was read, so the text arm is never taken in practice; it
+        // keeps the hash defined with no panic.
+        Value::StoredJson(stored) => match stored.value() {
+            Ok(json) => {
+                hasher.update(b"j");
+                put_json(hasher, &json);
+            }
+            Err(_) => {
+                hasher.update(b"s");
+                put_text(hasher, stored.text());
+            }
+        },
     }
 }
 
@@ -346,5 +359,16 @@ mod tests {
         assert_ne!(payload_hash(&[split_a]), payload_hash(&[split_b]));
         assert_ne!(payload_hash(&[insert(&[("n", Value::Int(1))])]), payload_hash(&[insert(&[("n", Value::Text("1".into()))])]));
         assert_ne!(payload_hash(&[insert(&[("n", Value::Null)])]), payload_hash(&[insert(&[("n", Value::Bool(false))])]));
+    }
+
+    /// G118: a json value that a Rust caller read (stored text) hashes as its parsed value, so a run again of the same ops
+    /// gives the same hash as before the text was kept.
+    #[test]
+    fn a_stored_json_value_hashes_as_its_parsed_value() {
+        let text = r#"{ "b" : [1, 2], "a" : 1.50 }"#;
+        let stored = Value::from_stored(&crate::FieldType::Json, rusqlite::types::ValueRef::Text(text.as_bytes())).unwrap();
+        assert!(matches!(stored, Value::StoredJson(_)));
+        let id = ("id", Value::Text(crate::test_id("d1")));
+        assert_eq!(payload_hash(&[insert(&[id.clone(), ("data", stored)])]), payload_hash(&[insert(&[id, ("data", json(text))])]));
     }
 }

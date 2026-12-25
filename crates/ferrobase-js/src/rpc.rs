@@ -5,9 +5,9 @@
 //! (step 9). `ctx.db` acts for the caller and each write, begin and commit of the call runs the caller's recheck, as a
 //! route does. The commit sequence of the call (step 7) is the largest sequence of each commit that the call made.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+pub use ferrobase_data::CallSeq;
 use ferrobase_data::{Origin, PackageName};
 use serde_json::{Value, json};
 
@@ -72,49 +72,6 @@ pub struct FunctionFound {
     pub generation: u64,
     /// The hold on that generation.
     pub hold: Option<Arc<RouteHold>>,
-}
-
-/// The record of one call: its commit sequence, the largest sequence of each commit that the call made (spec 8.2 step 7),
-/// and the mark of a caller that a recheck found gone. The call holds one `Arc` of it, so it is no state of the process.
-/// Each sequence that it records is one of a commit that the writer published, so the hub sends the commit frame of it to
-/// each connection.
-#[derive(Debug, Default)]
-pub struct CallSeq {
-    seq: AtomicU64,
-    caller_gone: AtomicBool,
-}
-
-impl CallSeq {
-    /// A record with no commit.
-    #[must_use]
-    pub fn new() -> CallSeq {
-        CallSeq::default()
-    }
-
-    /// Records the sequence of a commit of the call.
-    pub fn record(&self, seq: u64) {
-        self.seq.fetch_max(seq, Ordering::SeqCst);
-    }
-
-    /// The largest sequence recorded; `None` when the call made no commit. A commit never has the sequence 0.
-    #[must_use]
-    pub fn get(&self) -> Option<u64> {
-        match self.seq.load(Ordering::SeqCst) {
-            0 => None,
-            seq => Some(seq),
-        }
-    }
-
-    /// Marks the caller of the call as gone: a recheck before a write found that its session ended.
-    pub fn mark_caller_gone(&self) {
-        self.caller_gone.store(true, Ordering::SeqCst);
-    }
-
-    /// True when a recheck of the call found its caller gone ([`CallSeq::mark_caller_gone`]).
-    #[must_use]
-    pub fn caller_gone(&self) -> bool {
-        self.caller_gone.load(Ordering::SeqCst)
-    }
 }
 
 /// One call of a function.
@@ -195,6 +152,11 @@ fn refusal(code: &str, message: &str) -> RpcFailure {
 /// ends, an abandoned thread) stay as they are, for the caller of `Pool::rpc` to name.
 fn normalized(error: CallError) -> CallError {
     if matches!(error, CallError::Timeout(_) | CallError::OutOfMemory | CallError::NeverEnds | CallError::Abandoned) {
+        // A route logs its memory end (`route_failed`); a function logs it the same way, so the operator sees it
+        // (ruling R21). The other ends stay silent, as before.
+        if error == CallError::OutOfMemory {
+            report(&error, Reported::Function);
+        }
         return error;
     }
     if is_server_error(&error) {
@@ -242,6 +204,22 @@ impl Pool {
     /// [`RpcFailure`]: the pool is retired (`pool_retired`), no place came in time (`server_busy`), or the call failed
     /// (`error` is normalized; see [`RpcFailure::error`]).
     pub async fn rpc(self: &Arc<Self>, found: FunctionFound, request: RpcRequest, limits: RouteLimits) -> Result<RpcAnswer, RpcFailure> {
+        self.rpc_recording(found, request, limits, Arc::new(CallSeq::new())).await
+    }
+
+    /// [`Pool::rpc`] with the record `seq` of the caller, which gets each commit of the call: the caller can read it also
+    /// when this future panics.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::rpc`].
+    pub async fn rpc_recording(
+        self: &Arc<Self>,
+        found: FunctionFound,
+        request: RpcRequest,
+        limits: RouteLimits,
+        seq: Arc<CallSeq>,
+    ) -> Result<RpcAnswer, RpcFailure> {
         let FunctionFound { entry, generation, hold } = found;
         if self.is_retired() {
             return Err(refusal("pool_retired", "this generation of the server code has ended; send the call again"));
@@ -266,7 +244,6 @@ impl Pool {
         });
         let name = entry.full_name();
         let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), &place);
-        let seq = Arc::new(CallSeq::new());
         let call = TopCall {
             target: TopTarget::Rpc { entry },
             input: input.to_string(),
