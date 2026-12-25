@@ -345,7 +345,11 @@ impl Lease {
         };
         let target = CallTarget::Hook { kind: call.kind, index: call.index };
         let drove = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
-        let result = drove.ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
+        let record = match &call.input {
+            HookInput::Before { record, .. } => Some(record),
+            _ => None,
+        };
+        let result = drove.ended.and_then(|end| result_of(call.kind, call.operation, record, end, &self.generation));
         (result, drove.outcome, drove.used)
     }
 
@@ -494,7 +498,7 @@ impl Lease {
         record_end(&span, started, outcome);
         ended.and_then(|end| match end_of(&end) {
             CallEnd::Done { result, .. } => Ok(result.clone()),
-            _ => result_of(HookKind::BeforeCommit, None, end, &self.generation).map(|_| String::new()),
+            _ => result_of(HookKind::BeforeCommit, None, None, end, &self.generation).map(|_| String::new()),
         })
     }
 
@@ -565,18 +569,26 @@ impl HookSession for NoRuntime {
 
 /// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
 /// the source map of `shared`'s bundle (spec 12.3). The end of the CPU budget is `Timeout(Cpu)`; each other time-out (the
-/// wall end of the call or of a parent, a cut, a load) is `Timeout(Wall)`.
-fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
+/// wall end of the call or of a parent, a cut, a load) is `Timeout(Wall)`. `given` is the record of the input of a
+/// `before` hook.
+fn result_of(
+    kind: HookKind,
+    operation: Option<Operation>,
+    given: Option<&Row>,
+    end: CallEnd,
+    generation: &Generation,
+) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
             HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
             HookKind::Before if result != "null" => {
                 Err(HookError::Failed("a before hook must change record in place and return nothing".to_string()))
             }
-            HookKind::Before if matches!(operation, Some(Operation::Create | Operation::Update)) => match record {
-                Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
-                None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
-            },
+            HookKind::Before if matches!(operation, Some(Operation::Create | Operation::Update)) => given
+                .zip(record)
+                .and_then(|(given, patch)| patched_row(given, &patch))
+                .map(HookReply::Record)
+                .ok_or_else(|| HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             HookKind::Offboard => offboard_reply(&result),
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
         },
@@ -591,7 +603,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
         CallEnd::Timeout(TimeoutOf::Cpu) => Err(HookError::Timeout(TimeoutKind::Cpu)),
         CallEnd::Timeout(TimeoutOf::Call | TimeoutOf::Turn | TimeoutOf::Load) => Err(HookError::Timeout(TimeoutKind::Wall)),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
-        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
+        CallEnd::Floating(inner) => result_of(kind, operation, given, *inner, generation),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }
@@ -609,12 +621,25 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
     Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
 
-/// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
-/// it against its field.
-fn parse_row(text: &str) -> Result<Row, String> {
-    let fields: Map<String, Value> =
-        serde_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
-    Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
+/// The answer of a create or update `before` hook (`recordPatch` of `server_module.js`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    set: Map<String, Value>,
+    removed: Vec<String>,
+}
+
+/// The row `given` to a hook with the answer `patch` of the hook; `None` when `patch` is not such an answer. Each value
+/// that the hook set is read as `Value::from_json` reads it; the write path then checks it against its field. A field
+/// that the hook did not set stays as it was, so a stored json value stays its text.
+fn patched_row(given: &Row, patch: &str) -> Option<Row> {
+    let Patch { set, removed } = serde_json::from_str(patch).ok()?;
+    let mut row = given.clone();
+    for name in &removed {
+        row.remove(name);
+    }
+    row.extend(set.into_iter().map(|(name, value)| (name, RowValue::from_json(value))));
+    Some(row)
 }
 
 /// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,

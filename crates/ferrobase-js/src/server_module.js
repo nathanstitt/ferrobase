@@ -1866,6 +1866,73 @@ function hookRows(context) {
     }
 }
 
+/** The own getter of a property descriptor; a `get` that app code put on `Object.prototype` is not one. */
+function getterOf(property) {
+    return ReflectGetOwnPropertyDescriptor(property, 'get') === undefined ? undefined : property.get
+}
+
+/**
+ * The record of a create or update `before` hook as it is before the hook runs, for `recordPatch`: `was` holds the getter
+ * of each `json` field and the value of each other field, which is a primitive.
+ */
+function recordBefore(record) {
+    const was = { __proto__: null }
+    const keys = ObjectKeys(record)
+    for (let i = 0; i < keys.length; i++) {
+        const property = ReflectGetOwnPropertyDescriptor(record, keys[i])
+        const get = getterOf(property)
+        defineValue(was, keys[i], get === undefined ? property.value : get)
+    }
+    return { __proto__: null, record, keys, was }
+}
+
+/**
+ * Whether the JSON of `value` is `text`. It is compared before the strict copy of `plainValue`, which costs more than
+ * the parse: a value that did not change is not copied. A value with no JSON (a cycle) is not `text`.
+ */
+function writesAs(value, text) {
+    try {
+        return JSONStringify(value) === text
+    } catch {
+        return false
+    }
+}
+
+/**
+ * The answer of a create or update `before` hook: `{ set, removed }`, the fields that the hook set and the names of those
+ * it deleted; Rust keeps each other field as it was, so a `json` field that no code read is not parsed or written again.
+ * A read field whose JSON is its text did not change. A record that the hook replaced is sent whole.
+ */
+function recordPatch(before, record) {
+    const set = { __proto__: null }
+    const removed = nullList()
+    const whole = record === before.record ? null : recordValue('the record of a before hook', record)
+    const keys = ReflectOwnKeys(whole === null ? record : whole)
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        if (typeof key !== 'string') continue
+        if (whole !== null) {
+            defineValue(set, key, whole[key])
+            continue
+        }
+        const had = ReflectGetOwnPropertyDescriptor(before.was, key) !== undefined
+        const was = had ? before.was[key] : undefined
+        if (typeof was === 'function' && getterOf(ReflectGetOwnPropertyDescriptor(record, key)) === was) {
+            const field = LazyFieldGet(lazyFields, was)
+            if (field.read && !writesAs(field.value, field.text)) defineValue(set, key, plainValue(field.value, key))
+            continue
+        }
+        const value = record[key]
+        if (had && value === was) continue
+        defineValue(set, key, plainValue(value, key))
+    }
+    const kept = whole === null ? record : whole
+    for (let i = 0; i < before.keys.length; i++) {
+        if (ReflectGetOwnPropertyDescriptor(kept, before.keys[i]) === undefined) append(removed, before.keys[i])
+    }
+    return { __proto__: null, set, removed }
+}
+
 /**
  * The UTF-8 bytes of the JSON of `record[field]`: of a `json` field of a hook row that no code read or set, those of its
  * text, with no parse; of each other value, those of `JSON.stringify`. A field that the record does not have is 0.
@@ -1875,7 +1942,8 @@ function jsonBytes(record, field) {
     if (typeof field !== 'string') throw typeError('jsonBytes', 'the field must be a string')
     const property = ReflectGetOwnPropertyDescriptor(record, field)
     if (property === undefined) return 0
-    const lazy = property.get === undefined ? undefined : LazyFieldGet(lazyFields, property.get)
+    const get = getterOf(property)
+    const lazy = get === undefined ? undefined : LazyFieldGet(lazyFields, get)
     const text = lazy !== undefined && !lazy.read ? lazy.text : JSONStringify(record[field])
     return text === undefined ? 0 : native.utf8Length(text)
 }
@@ -2916,8 +2984,8 @@ async function runSeed(entry, context) {
 /**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
- * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
- * that its synchronous part is in the first turn of the call.
+ * update `before` hook the JSON text of `recordPatch`. The function of the registration runs at once, so that its
+ * synchronous part is in the first turn of the call.
  */
 async function runCall(kind, index, input) {
     const entry = MapGet(table, index)
@@ -2931,6 +2999,8 @@ async function runCall(kind, index, input) {
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
     if (kind === 'guard' || kind === 'before' || kind === 'beforeCommit' || kind === 'after') hookRows(context)
+    const answers = kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')
+    const given = answers && isPlainObject(context.record) ? recordBefore(context.record) : null
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
@@ -2963,10 +3033,8 @@ async function runCall(kind, index, input) {
     const value = await entry.run(context)
     const result = JSONStringify(value)
     let record = null
-    if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
-        // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
-        if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
-    }
+    // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
+    if (given !== null && isPlainObject(context.record)) record = JSONStringify(recordPatch(given, context.record))
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
 }
 
