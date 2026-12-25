@@ -1,6 +1,6 @@
-//! `GET operator/settings` (plan G16 PR 2, Task 9) on a real `serve`: each group sees its sections, a secret shows only
-//! that it is set and its source, and each value names its source. The source `supervisor` of an org of a shard is in
-//! `shard_settings`.
+//! `GET operator/settings` (plan G16 PR 2, Task 9) on a real `serve`. Each group sees its sections. A secret shows only
+//! that it is set and its source. Each value names its source. The last test opens an org of a shard for the source
+//! `supervisor`.
 //!
 //! Test rules: no sleep, no poll, no time bound, no fixed port. `HANG_GUARD` is a failure path only.
 use std::collections::BTreeSet;
@@ -21,8 +21,11 @@ use crate::remote_support::{RemoteApp, email_of, remote_app_copy, request, run_w
 const ENV_SECRET: &str = "smtp-password-of-the-environment";
 /// The value of the stored S3 secret of the backup: in no answer.
 const STORED_SECRET: &str = "s3-secret-of-the-database";
-const PERMISSIONS: &str =
-    r#"operator.permissions={"member":["settings:backup"],"owner":["settings:*","secrets:mail"],"viewer":["backups"]}"#;
+const PERMISSIONS: &str = concat!(
+    r#"operator.permissions={"member":["settings:backup"],"owner":["settings:*","secrets:mail"],"viewer":["backups"],"#,
+    r#""pkgread":["settings:pkg.withkeys"],"pkgsecret":["settings:pkg.withkeys","secrets:pkg.withkeys"],"#,
+    r#""pkgs":["settings:packages"]}"#
+);
 
 fn private_file(path: &Path, text: &str) {
     std::fs::write(path, text).expect("a write");
@@ -39,8 +42,11 @@ fn app() -> RemoteApp {
     let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).expect("package.json")).expect("JSON");
     package["ferrobase"]["auth"]["issuerName"] = json!("Operator reads");
     std::fs::write(&file, package.to_string()).expect("package.json");
+    let withkeys = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys");
+    common::copy_dir(&withkeys, &copy.path().join("packages/withkeys"));
     let mut command = serve_command(copy.path(), data.path());
-    command.args(["--set", "auth.roles=owner,member,viewer", "--set", "backup.keep=7", "--set", PERMISSIONS]);
+    let roles = "auth.roles=owner,member,viewer,pkgread,pkgsecret,pkgs";
+    command.args(["--set", roles, "--set", "backup.keep=7", "--set", PERMISSIONS]);
     command.env("FERROBASE_MAIL_SMTP_PASSWORD", ENV_SECRET);
     let server = start_command(&mut command);
     let app = RemoteApp { app: copy, data, server };
@@ -155,13 +161,35 @@ fn a_superuser_sees_each_listed_section() {
     }
 }
 
+#[test]
+fn a_package_section_is_apart_from_the_other_sections() {
+    let app = app();
+    let body = read(&app, &of_role(&app, "pkgread"));
+    assert_eq!(keys(&body), BTreeSet::from(["pkg.withkeys.color"]), "{body}");
+    let body = read(&app, &of_role(&app, "pkgsecret"));
+    assert_eq!(keys(&body), BTreeSet::from(["pkg.withkeys.apiKey", "pkg.withkeys.color"]), "{body}");
+    let body = read(&app, &of_role(&app, "pkgs"));
+    let other = keys(&body);
+    assert!(!other.is_empty() && other.iter().all(|key| key.starts_with("packages.")), "{other:?}");
+}
+
+/// A package setting with no value in a layer has the default of its manifest.
+#[test]
+fn a_package_setting_at_its_default_shows_the_default() {
+    let app = app();
+    let body = read(&app, &of_role(&app, "pkgread"));
+    let color = entry("pkg.withkeys.color", json!("blue"), false, false, "default", "restart");
+    assert_eq!(*row(&body, "pkg.withkeys.color"), color);
+}
+
 /// An org of a shard: a value that the supervisor or the plan of the router sets has the source `supervisor`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_value_of_the_supervisor_shows_its_source() {
     let app = example_copy_with_no_js_listener();
     let prebuilt = prebuilt_of(app.path());
     let (data, supervisor) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
-    let mut layers = org_layers(supervisor.path(), "FERROBASE_MAIL_SMTP_PASSWORD=from-the-supervisor\n");
+    let env = "FERROBASE_MAIL_SMTP_PASSWORD=from-the-supervisor\nFERROBASE_AUTH_STEP_UP_MINUTES=9\n";
+    let mut layers = org_layers(supervisor.path(), env);
     layers.set.insert("backup.keep".to_string(), "3".to_string());
     let spec = InstanceSpec {
         app_dir: app.path(),
@@ -199,6 +227,8 @@ async fn a_value_of_the_supervisor_shows_its_source() {
     let body: Value = serde_json::from_slice(&bytes).expect("JSON");
     assert_eq!(status, 200, "{body}");
     assert_eq!(*row(&body, "backup.keep"), entry("backup.keep", json!(3), false, true, "supervisor", "restart"));
+    let minutes = entry("auth.stepUpMinutes", json!(9), false, true, "supervisor", "restart");
+    assert_eq!(*row(&body, "auth.stepUpMinutes"), minutes);
     let secret = entry("mail.smtp.password", Value::Null, true, true, "supervisor", "now");
     assert_eq!(*row(&body, "mail.smtp.password"), secret);
     assert!(!body.to_string().contains("from-the-supervisor"), "a secret value is in the answer");

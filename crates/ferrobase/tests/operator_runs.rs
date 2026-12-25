@@ -1,6 +1,6 @@
-//! The run routes of the v1 API (plan G16 PR 2, Task 7): the long-poll, the list, the visibility of a run and the marks
-//! at the start. A run is made by the test route `POST operator/_test/runs`. The clock is a `TestClock` and a test waits
-//! on the gauge of the `RunBoard`: no test waits on real time.
+//! The run routes of the v1 API (plan G16 PR 2, Task 7). They are the long-poll, the list, the visibility of a run and
+//! the marks at the start. A run is made by the test route `POST operator/_test/runs`. The clock is a `TestClock`. A
+//! test waits on the gauge of the `RunBoard`: no test waits on real time.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. `HANG_GUARD` is a failure path only.
 use std::collections::BTreeSet;
@@ -200,6 +200,33 @@ async fn a_run_is_read_by_its_actor_a_superuser_and_its_group() {
     assert_eq!(listed(get(&scene, &root.access_token, "runs").await), BTreeSet::from([backups, restore, own]));
 }
 
+/// The filter and the cursor of the list never give a role a run that it cannot read.
+#[tokio::test]
+async fn a_role_filters_and_pages_only_its_runs() {
+    let scene = OperatorScene::start().await;
+    let (_, root) = scene.superuser().await;
+    let (_, member) = scene.user("member").await;
+    let (root, member) = (root.access_token.as_str(), member.access_token.as_str());
+    new_run(&scene, root, "restore").await;
+    let first = new_run(&scene, root, "backups").await;
+    let hidden = new_run(&scene, root, "restore").await;
+    let second = new_run(&scene, root, "backups").await;
+    let own = new_run(&scene, member, "restore").await;
+
+    assert_eq!(ids(&get(&scene, member, "runs?group=restore").await), std::slice::from_ref(&own));
+    let mut walked = Vec::new();
+    let mut path = "runs?limit=1".to_string();
+    // Three visible runs: at most four pages.
+    for _ in 0..4 {
+        let page = get(&scene, member, &path).await;
+        walked.extend(ids(&page));
+        let Some(next) = page.2["next"].as_str() else { break };
+        path = format!("runs?limit=1&before={next}");
+    }
+    assert_eq!(walked, [own, second, first.clone()]);
+    assert_eq!(ids(&get(&scene, member, &format!("runs?before={hidden}")).await), [first]);
+}
+
 #[tokio::test]
 async fn the_list_pages_newest_first() {
     let scene = OperatorScene::start().await;
@@ -273,8 +300,8 @@ async fn on_a_read_only_database_the_start_marking_writes_one_warn_line() {
     assert_eq!((lines[1].field("event"), lines[1].field("run")), (Some("operator_run_interrupted"), Some(id.as_str())));
 }
 
-/// Polls the run `id` with `bearer`, runs `end` while the poll waits, then wakes the poll with a change of the run by
-/// `writer`. The poll gets the answer that a new request of `bearer` gets, with no data of the run.
+/// Polls the run `id` with `bearer` and runs `end` while the poll waits. Then `writer` changes the run, which wakes the
+/// poll. The poll gets the answer that a new request of `bearer` gets, with no data of the run.
 async fn poll_that_loses_its_right(scene: &OperatorScene, bearer: &str, writer: &str, id: &str, end: impl FnOnce()) -> (u16, String) {
     let path = format!("runs/{id}?since=1");
     let (answer, ()) = tokio::join!(get(scene, bearer, &path), async {

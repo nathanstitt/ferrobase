@@ -204,6 +204,28 @@ async fn a_token_needs_admin_and_read_and_a_superuser() {
 }
 
 #[tokio::test]
+async fn each_read_route_needs_admin_read_and_a_superuser() {
+    let scene = OperatorScene::start().await;
+    let (root, _) = scene.superuser().await;
+    let read = scene.auth.api_token(&root, &["read"]).await;
+    let admin = scene.auth.api_token(&root, &["admin"]).await;
+    let both = scene.auth.api_token(&root, &["read", "admin"]).await;
+    let reads = || ROUTES.iter().filter(|(method, _)| *method == "GET").map(|(_, path)| *path);
+    for path in reads() {
+        for token in [&read, &admin] {
+            let answer = scene.send("GET", path, Some(token), &[], None).await;
+            assert_eq!(refusal(&answer), (403, "insufficient_scope"), "{path}: {}", answer.2);
+        }
+    }
+    scene.auth.make_superuser().await;
+    scene.set_superuser(&root, false).await;
+    for path in reads() {
+        let answer = scene.send("GET", path, Some(&both), &[], None).await;
+        assert_eq!(refusal(&answer), (403, "forbidden"), "{path}: {}", answer.2);
+    }
+}
+
+#[tokio::test]
 async fn an_impersonation_session_is_not_allowed_on_each_route() {
     let scene = OperatorScene::start().await;
     let root = scene.auth.make_superuser().await;

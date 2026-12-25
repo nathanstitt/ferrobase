@@ -474,12 +474,12 @@ pub(crate) fn entries_of(
     let backup_dir = BackupSettings::default_dir(data);
     let pool = code.pool_of(packages);
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
-    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults)).collect();
+    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
     entries.extend(provider_secrets(layers, registry));
     Ok(entries)
 }
 
-fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
+fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults, packages: &[Package]) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
@@ -493,7 +493,9 @@ fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Def
             Entry::Value { key, value: raw_value(&raw, spec.repeat), json_text, derived: false, source }
         }
         None => {
-            let (value, derived) = default_of(spec.key, defaults);
+            // A setting of a package has its default in the manifest of the package.
+            let declared = crate::package_settings::declared_default(packages, spec.key);
+            let (value, derived) = declared.map_or_else(|| default_of(spec.key, defaults), |value| (value, false));
             Entry::Value { key, value, json_text: false, derived, source: Source::Default }
         }
     }

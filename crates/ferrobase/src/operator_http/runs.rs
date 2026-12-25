@@ -1,5 +1,5 @@
-//! The runs of operator functions: the notifier of the instance, the long-poll, the list and the marks at the start
-//! (plan G16 PR 2, rulings 15, 17 and 18).
+//! The runs of operator functions (plan G16 PR 2, rulings 15, 17 and 18). This module has the notifier of the instance,
+//! the long-poll, the list and the marks at the start.
 //!
 //! A run is a row of `_operator_runs`. The row is the truth; [`RunBoard`] only wakes the polls after a committed write.
 use std::borrow::Cow;

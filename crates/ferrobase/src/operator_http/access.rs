@@ -73,8 +73,8 @@ pub(crate) async fn checked(
     Ok(OperatorCaller { auth, caller, actor, groups, source, place })
 }
 
-/// The checks of the credential of `route` again, for a request that waited. In the wait, a session or a token can end,
-/// a user can be disabled, and the rights of the user can change. It gives the rights of now.
+/// The checks of the credential of `route` again, for a request that waited. In the wait, a session or a token can end.
+/// A user can be disabled, and the rights of the user can change. It gives the rights of now.
 ///
 /// # Errors
 ///
@@ -92,8 +92,8 @@ pub(super) async fn again(
     Ok((actor, groups))
 }
 
-/// The checks of ruling 3 after the limit of the credential: the scopes of a token, the refusal of an impersonation
-/// session, the actor and the group need.
+/// The checks of ruling 3 after the limit of the credential. These are the scopes of a token and the refusal of an
+/// impersonation session. Then come the actor and the group need.
 async fn authorized(
     service: &OperatorService,
     need: Need,

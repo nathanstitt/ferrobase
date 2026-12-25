@@ -173,11 +173,35 @@ fn a_member_with_backups_reads_backups_only() {
     }
 }
 
+/// The source of a package has no credential: a crate name or a directory. A role with `packages` sees it, so it also
+/// sees the server path of an operator package.
+#[test]
+fn a_packages_holder_sees_the_source_of_each_package() {
+    let copy = remote_app_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    let permissions = r#"operator.permissions={"owner":["packages"]}"#;
+    let server = start_app_with(copy.path(), data.path(), &["--set", "auth.roles=owner,member", "--set", permissions]);
+    let app = RemoteApp { app: copy, data, server };
+    let root = ferrobase_testlog::private_tempdir();
+    install(&app, root.path(), "fetcher-1.0.0");
+    app.user("opowner");
+    common::auth_json(app.data.path(), &["set-role", "--user", &email_of("opowner"), "--role", "owner"], "");
+    let body = read(app.url(), "packages", &app.sign_in("opowner").access);
+    let source = |name: &str| {
+        let found = body["packages"].as_array().expect("a list").iter().find(|package| package["name"] == name);
+        found.unwrap_or_else(|| panic!("no {name} in {body}"))["source"].clone()
+    };
+    assert_eq!(source("notes"), json!({"local": "packages/notes"}));
+    let installed = root.path().join("fetcher-1.0.0").canonicalize().expect("the package directory");
+    assert_eq!(source("fetcher"), json!({"local": text(&installed)}));
+}
+
 #[tokio::test]
 async fn a_server_with_no_backup_service_is_unavailable_here() {
     let scene = OperatorScene::start().await;
     let (_, signed) = scene.superuser().await;
-    for path in ["backups", "backups?from=pre-migration", "packages", "packages/notes/grants"] {
+    // The scene is as `dev`: no backup service, no data directory and no settings of a start.
+    for path in ["backups", "backups?from=pre-migration", "packages", "packages/notes/grants", "settings"] {
         let answer = scene.send("GET", &format!("operator/{path}"), Some(&signed.access_token), &[], None).await;
         assert_eq!(refusal(&answer), (503, "unavailable_here"), "{path}: {}", answer.2);
     }
@@ -188,7 +212,7 @@ async fn a_server_with_no_backup_service_is_unavailable_here() {
 
 #[tokio::test]
 async fn a_read_needs_no_step_up_and_a_group_of_its_route() {
-    let permissions = r#"{"member": ["grants"], "owner": ["packages"]}"#;
+    let permissions = r#"{"member": ["grants"], "owner": ["packages", "settings:backup"]}"#;
     let patch = SettingsPatch::default()
         .set("auth.roles", "owner,member")
         .set("operator.permissions", permissions)
@@ -204,9 +228,12 @@ async fn a_read_needs_no_step_up_and_a_group_of_its_route() {
         let answer = send("packages/notes/grants", bearer).await;
         assert_eq!(refusal(&answer), (503, "unavailable_here"), "{}", answer.2);
     }
-    for path in ["packages", "packages/ops", "backups", "mfa"] {
+    for path in ["packages", "packages/ops", "backups", "mfa", "settings"] {
         let answer = send(path, &grants.access_token).await;
         assert_eq!(refusal(&answer), (403, "forbidden"), "{path}: {}", answer.2);
     }
+    // The scene has no settings: `unavailable_here` shows that the stale proof passed each check.
+    let answer = send("settings", &packages.access_token).await;
+    assert_eq!(refusal(&answer), (503, "unavailable_here"), "{}", answer.2);
     assert_eq!(send("packages/ops", &packages.access_token).await.0, 200, "a stale proof reads");
 }

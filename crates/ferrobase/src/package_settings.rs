@@ -63,6 +63,14 @@ pub fn resolve_package_settings(app: &App, layers: &Layers, registry: &mut Regis
     Ok(PackageSettings { config: Arc::new(PackageConfig::new(packages)), warnings, secret_keys, restart_keys })
 }
 
+/// The default, as written, that a manifest declares for the setting with the full key `key`.
+pub(crate) fn declared_default(packages: &[Package], key: &str) -> Option<Value> {
+    let mut declared = packages
+        .iter()
+        .flat_map(|package| package.manifest.config.iter().map(move |(name, declared)| (full_key(package.name.as_str(), name), declared)));
+    declared.find(|(full, _)| full == key).and_then(|(_, declared)| declared.default.clone())
+}
+
 /// The value of one setting: from the layers, else the default of the declaration.
 fn value_of(layers: &Layers, registry: &Registry, package: &Package, key: &str, declared: &ConfigKey) -> anyhow::Result<Option<Value>> {
     let full = full_key(package.name.as_str(), key);

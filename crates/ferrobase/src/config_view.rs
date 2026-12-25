@@ -1,5 +1,5 @@
 //! The settings of a start with the source of each value, for `GET operator/settings` (plan G16 PR 2, ruling 20). The
-//! values come from the code of `config show`, on the layers and the registry that the start of the server used.
+//! values come from the code of `config show`. It reads the layers and the registry that the start used.
 use std::path::PathBuf;
 
 use ferrobase_auth::config_secrets::{SecretSource, SecretView};
