@@ -106,12 +106,42 @@ fn thread_stacks(pid: u32) -> String {
     let mut tried = Vec::new();
     for (tool, args) in tools {
         match Command::new(tool).args(&args).stdin(Stdio::null()).output() {
-            Ok(output) if output.status.success() => return String::from_utf8_lossy(&output.stdout).into_owned(),
-            Ok(output) => tried.push(format!("{tool}: {}: {}", output.status, String::from_utf8_lossy(&output.stderr))),
+            Ok(output) => match stacks_of(tool, &output) {
+                Ok(stacks) => return stacks,
+                Err(why) => tried.push(why),
+            },
             Err(error) => tried.push(format!("{tool}: {error}")),
         }
     }
     format!("no stacks: {}", tried.join("; "))
+}
+
+/// The stacks in the output of the stack tool `tool`, or why it has none. `eu-stack` ends with a failure when one thread
+/// ended during the sample, and its stdout still has the stacks of the others; `gdb` ends with success when it could not
+/// attach, and its stdout is then empty. So the text of stdout decides, not the exit status.
+pub fn stacks_of(tool: &str, output: &Output) -> Result<String, String> {
+    let why = String::from_utf8_lossy(&output.stderr);
+    if output.stdout.is_empty() {
+        return Err(format!("{tool}: {}: {why}", output.status));
+    }
+    let stacks = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() { Ok(stacks.into_owned()) } else { Ok(format!("{stacks}\n{tool}: {}: {why}", output.status)) }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stack_tool_that_fails_keeps_the_stacks_it_printed() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let output = |code: i32, stdout: &str| Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: b"tid 7: No such process".to_vec(),
+    };
+    let partial = stacks_of("eu-stack", &output(1, "TID 5:\n#0 main\n")).unwrap();
+    assert!(partial.contains("#0 main") && partial.contains("tid 7: No such process"), "{partial}");
+    // `gdb` that could not attach ends with 0 and prints nothing: the next tool, or the reason, must come.
+    let none = stacks_of("gdb", &output(0, "")).unwrap_err();
+    assert!(none.contains("tid 7: No such process"), "{none}");
 }
 
 /// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
