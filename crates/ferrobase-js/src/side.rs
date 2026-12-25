@@ -42,6 +42,8 @@ pub(crate) enum SideKind {
     FilesDelete,
     /// `mail.send`: one mail to the mail service (plan 1e-3).
     MailSend,
+    /// `mail.limits`: the limits of the settings of the mail service (g14). Answered at once.
+    MailLimits,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
     /// `push.removeDevices`: a delete of push devices through the push service.
@@ -125,6 +127,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.url" => Some(SideKind::FilesUrl),
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
+        "mail.limits" => Some(SideKind::MailLimits),
         "push.send" => Some(SideKind::PushSend),
         "push.removeDevices" => Some(SideKind::PushRemove),
         "convert.file" => Some(SideKind::ConvertFile),
@@ -172,6 +175,7 @@ impl SideKind {
             SideKind::FilesUrl => "files.url",
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
+            SideKind::MailLimits => "mail.limits",
             SideKind::PushSend => "push.send",
             SideKind::PushRemove => "push.removeDevices",
             SideKind::ConvertFile => "convert.file",
@@ -213,6 +217,7 @@ impl SideKind {
                 | SideKind::FilesUrl
                 | SideKind::FilesDelete
                 | SideKind::MailSend
+                | SideKind::MailLimits
                 | SideKind::PushSend
                 | SideKind::PushRemove
                 | SideKind::ConvertFile
@@ -291,6 +296,8 @@ impl SideKind {
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
+            // A read of the limits is a read of the settings in memory; the JS half refuses it in a transaction (C10).
+            SideKind::MailLimits => false,
             // An ensure and a start write through the single writer, which an open transaction of the call holds (R11).
             SideKind::AuthUsersEnsure | SideKind::AuthSessionsStart => true,
             // A delete is a write: a transaction that waits for it holds the writer that the delete needs.
@@ -686,6 +693,22 @@ impl Side {
         self.start_taken(request, text, bytes, context, None);
     }
 
+    /// Starts the side request `mail.send` `request` of the package `package`: the package of the natives that sent it,
+    /// which the loop of the call knows and the text does not say (ruling C14). It is the origin of the mail.
+    pub(crate) fn start_mail(
+        &mut self,
+        request: u64,
+        (text, bytes): (&str, Option<Bytes>),
+        package: &ferrobase_data::PackageName,
+        context: &SideContext,
+        taken: Taken,
+    ) {
+        match crate::mail::prepare(text, bytes, package, context, taken) {
+            Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+            Err(answer) => self.answer_now(request, answer),
+        }
+    }
+
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
     /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. `taken` is the permit that
@@ -717,10 +740,11 @@ impl Side {
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
                 self.files(request, kind, text, bytes, context, taken);
             }
-            Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
-                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
-                Err(answer) => self.answer_now(request, answer),
-            },
+            // The loop of the call serves `mail.send` (`start_mail`): it knows the package of the request (ruling C14).
+            Some(SideKind::MailSend) => {
+                self.answer_now(request, unavailable_here("mail.send is served by the loop of its call".to_string()));
+            }
+            Some(SideKind::MailLimits) => self.answer_now(request, crate::mail::limits_answer(context)),
             Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),

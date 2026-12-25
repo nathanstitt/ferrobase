@@ -24,8 +24,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
+    after_rows::AfterSet,
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    audit::{ActorKind, AuditActor, AuditCommit, AuditSet},
+    audit::{ActorKind, AuditActor, AuditEvent, AuditSet},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
@@ -169,10 +170,6 @@ pub struct Commit {
     /// How the write or the explicit transaction at depth 0 of the commit ran: the `authority` of its `after` hooks.
     /// `Full` for a raw statement and a system write, which run no rule.
     pub authority: HookAuthority,
-    /// The generation of the server code whose session served the write (`HookSession::generation`); `None` for a
-    /// write with no session. The `after` hooks of the commit are those of this generation (the ruling after review 6
-    /// of 3a).
-    pub generation: Option<u64>,
 }
 
 /// How long a tombstone is kept by default: 7 days. A client that was away longer takes snapshots.
@@ -225,17 +222,18 @@ impl Clock for SystemClock {
 }
 
 /// A clock of tests (feature `test-support`) that moves only when the test moves it, in milliseconds since the Unix
-/// epoch. `advance` ends each `sleep_until` whose time it reaches.
+/// epoch. `advance` ends each `sleep_until` whose time it reaches. The clock counts the `sleep_until` futures that live,
+/// so that a test can wait until a limit on this clock is set before it moves the clock ([`TestClock::wait_for_sleepers`]).
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
-pub struct TestClock(Arc<tokio::sync::watch::Sender<i64>>);
+pub struct TestClock(Arc<tokio::sync::watch::Sender<i64>>, Arc<tokio::sync::watch::Sender<usize>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl TestClock {
     /// A clock at `ms`.
     #[must_use]
     pub fn at(ms: i64) -> TestClock {
-        TestClock(Arc::new(tokio::sync::watch::Sender::new(ms)))
+        TestClock(Arc::new(tokio::sync::watch::Sender::new(ms)), Arc::new(tokio::sync::watch::Sender::new(0)))
     }
 
     /// Moves the clock forward by `by`, and wakes each waiter whose time is reached.
@@ -246,6 +244,33 @@ impl TestClock {
     pub fn advance(&self, by: Duration) {
         let by = i64::try_from(by.as_millis()).expect("a test duration fits an i64 of milliseconds");
         self.0.send_modify(|now| *now += by);
+    }
+
+    /// Resolves when at least `count` futures of `sleep_until` of this clock live: each read the time when it was made,
+    /// so a move of the clock after this reaches them.
+    pub async fn wait_for_sleepers(&self, count: usize) {
+        let mut sleepers = self.1.subscribe();
+        // The sender lives as long as the clock.
+        let _ = sleepers.wait_for(|sleepers| *sleepers >= count).await;
+    }
+}
+
+/// One live future of `TestClock::sleep_until`: the drop takes it from the count.
+#[cfg(any(test, feature = "test-support"))]
+struct Sleeper(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Sleeper {
+    fn new(count: &Arc<tokio::sync::watch::Sender<usize>>) -> Sleeper {
+        count.send_modify(|count| *count += 1);
+        Sleeper(count.clone())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -264,7 +289,9 @@ impl Clock for TestClock {
 
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let mut now = self.0.subscribe();
+        let sleeper = Sleeper::new(&self.1);
         Box::pin(async move {
+            let _sleeper = sleeper;
             // The sender lives as long as the clock; a clock that is gone never reaches the time.
             if now.wait_for(|now| *now >= at_ms).await.is_err() {
                 std::future::pending::<()>().await;
@@ -2019,6 +2046,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) watched: &'a WatchSet,
     /// The collections that the audit log records (`Schema::audit` of the writer's schema): the commit writes their rows.
     pub(crate) audit: &'a AuditSet,
+    /// The `after` hooks of the current generation (`Database::set_after_hooks`): the commit writes the rows of their runs.
+    pub(crate) after: &'a AfterSet,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -2335,7 +2364,7 @@ pub(crate) struct Writing<'a, 'f> {
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
-/// tests, the clock and the wake of the job runner.
+/// tests, the clock, the wake of the job runner and the wake of the after runner.
 #[derive(Clone, Copy)]
 pub(crate) struct Tools<'t> {
     pub(crate) limits: HookLimits,
@@ -2348,21 +2377,83 @@ pub(crate) struct Tools<'t> {
     pub(crate) next_job: &'t AtomicU64,
     /// Goes up by one after each commit that added a job (`Database::job_wake`).
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
+    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`).
+    pub(crate) after_wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
     pub(crate) marks: MarksTable<'t>,
 }
 
 impl Tools<'_> {
-    /// Wakes the job runner after a commit that added `jobs_added` jobs (none: no wake).
+    /// Wakes the job runner after an enqueue outside a transaction that added `jobs_added` jobs (none: no wake). A
+    /// commit wakes the runners in `finish_batch` (`CommitTools::wake`).
     pub(crate) fn wake_jobs(&self, jobs_added: usize) {
         if jobs_added > 0 {
             self.wake.send_modify(|count| *count += 1);
         }
     }
 
-    /// What the audit rows of a commit of `actor` need: `schema`, and the id source of the jobs.
-    pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> AuditCommit<'a> {
-        AuditCommit { schema, actor, seed: self.seed, next_id: self.next_job, events: &[] }
+    /// What the commit step of a commit of `actor` needs ([`CommitTools`]), with `schema`.
+    pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> CommitTools<'a> {
+        CommitTools {
+            schema,
+            actor,
+            seed: self.seed,
+            next_id: self.next_job,
+            depth_limit: self.limits.depth,
+            jobs_added: 0,
+            job_wake: self.wake,
+            after_wake: self.after_wake,
+            events: &[],
+        }
+    }
+}
+
+/// What the commit step (`finish_batch`) needs beside the capture: the schema (the field types of a captured row), the
+/// actor of the commit (its audit rows), the source of the row ids (as for a job id: a seed run makes the same ids at
+/// each run), the hook depth limit (its `after` rows), and the wakes of the job runner and of the after runner.
+#[derive(Clone, Copy)]
+pub(crate) struct CommitTools<'a> {
+    /// Read for the field types only. The registered collections come from `Feed::audit`, which is the `Schema::audit` of
+    /// this same schema: one source.
+    pub(crate) schema: &'a Schema,
+    pub(crate) actor: &'a AuditActor,
+    pub(crate) seed: Option<&'a SeedSource>,
+    pub(crate) next_id: &'a AtomicU64,
+    /// The deepest hook chain (`HookLimits::depth`): a commit at this depth or deeper writes no `after` row.
+    pub(crate) depth_limit: u8,
+    /// The jobs that the transaction added (`Batch::jobs_added`; 0 for raw SQL, which does not count them).
+    jobs_added: usize,
+    /// Goes up by one after each commit that added a job (`Database::job_wake`).
+    job_wake: &'a tokio::sync::watch::Sender<u64>,
+    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`).
+    after_wake: &'a tokio::sync::watch::Sender<u64>,
+    /// The events of the commit (`Batch::events`), each checked when it joined the commit; empty for each commit path
+    /// that has none.
+    pub(crate) events: &'a [AuditEvent],
+}
+
+impl<'a> CommitTools<'a> {
+    /// The same, for a transaction that added `jobs_added` jobs.
+    #[must_use]
+    pub(crate) fn with_jobs(self, jobs_added: usize) -> Self {
+        CommitTools { jobs_added, ..self }
+    }
+
+    /// The same, with the audit events `events` of the commit.
+    #[must_use]
+    pub(crate) fn with_events(self, events: &'a [AuditEvent]) -> Self {
+        CommitTools { events, ..self }
+    }
+
+    /// Wakes the job runner when the transaction added a job, and the after runner when the commit wrote `after_rows`
+    /// rows. Call it after the commit only: a runner that wakes before it finds no row.
+    fn wake(&self, after_rows: usize) {
+        if self.jobs_added > 0 {
+            self.job_wake.send_modify(|count| *count += 1);
+        }
+        if after_rows > 0 {
+            self.after_wake.send_modify(|count| *count += 1);
+        }
     }
 }
 
@@ -3185,9 +3276,8 @@ fn write_batch(
     let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
     write_mark(&tx, mark, batch.seq, at)?;
     let actor = AuditActor::of(origin);
-    let audit = AuditCommit { events: &batch.events, ..tools.audit(schema, &actor) };
-    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, audit)?;
-    tools.wake_jobs(batch.jobs_added);
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
+    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, audit, origin, HookAuthority::of(authority))?;
     Ok((Applied::Committed(seq), records))
 }
 
@@ -3259,7 +3349,10 @@ fn audit_refused() -> Result<(), WriteError> {
 /// commit, and the records that the creates of a record write made. `end` is the end of the time of an
 /// explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of a call: the
 /// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`). `audit` has the actor of
-/// the commit and what its audit rows need (`crate::audit::write_rows`).
+/// the commit and what its audit rows and its `after` rows need (`crate::audit::write_rows`,
+/// `crate::after_rows::write_rows`). `origin` and `authority` are those of the commit: its `after` rows store them for
+/// the context of their runs. After the commit, the job runner wakes when the transaction added a job
+/// (`CommitTools::with_jobs`), and the after runner wakes when the commit wrote an `after` row.
 #[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
@@ -3270,7 +3363,9 @@ pub(crate) fn finish_batch(
     stored_answer: StoredAnswer<'_>,
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
-    audit: AuditCommit<'_>,
+    audit: CommitTools<'_>,
+    origin: &Origin,
+    authority: HookAuthority,
 ) -> Result<u64, WriteError> {
     // No statement of the commit may run in autocommit mode: each would commit at once.
     if let Some(gone) = transaction_gone(&tx) {
@@ -3284,6 +3379,9 @@ pub(crate) fn finish_batch(
     // Before the stamp: each audit row has the `_seq` of this commit, so the stamp leaves it, and it goes out with it.
     crate::audit::write_rows(&tx, feed, audit, seq, at)?;
     let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
+    // After the stamp, so that each record has its last `_version`. `_jobs` is not captured: these inserts change no
+    // record and are not stamped.
+    let after_rows = crate::after_rows::write_rows(&tx, feed, origin, authority, audit, seq, at)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -3299,7 +3397,8 @@ pub(crate) fn finish_batch(
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
-    tracing::debug!(seq, stamped, tombstones, departures, "commit");
+    audit.wake(after_rows);
+    tracing::debug!(seq, stamped, tombstones, departures, after_rows, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
@@ -3505,7 +3604,8 @@ fn system_batch(
         return Ok((number(seq - 1)?, false));
     }
     let actor = AuditActor::of(&origin);
-    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added);
+    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, audit, &origin, HookAuthority::Full)?;
     tracing::debug!(seq, "system commit");
     Ok((seq, true))
 }
@@ -3526,7 +3626,7 @@ fn offboard_batch(
     conn: &mut Connection,
     schema: &Schema,
     feed: &Feed<'_>,
-    (tools, scope, actor): (Tools<'_>, &ScopeFlag, AuditActor),
+    (tools, scope, actor, commit_origin): (Tools<'_>, &ScopeFlag, AuditActor, &Origin),
     (first, plan, ops, also, at): (PartiesJob, OffboardPlan, Vec<Op>, ReportJob, i64),
 ) -> Result<OffboardEnd, WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
@@ -3569,8 +3669,10 @@ fn offboard_batch(
         let current = u64::try_from(seq - 1).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
         return Ok(OffboardEnd::Unchanged(current));
     }
-    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
-    tools.wake_jobs(batch.jobs_added);
+    // The `after` rows take the origin of the commit (ruling F9): their `user` is the caller, as the publish of the writer
+    // gives it, and not the local `origin` of the steps, which has no caller.
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added);
+    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, audit, commit_origin, HookAuthority::Full)?;
     tracing::debug!(seq, "offboard commit");
     Ok(OffboardEnd::Committed(seq))
 }
@@ -3996,6 +4098,14 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<bool, crate::audit::AuditRegistrationError>>,
     },
+    /// Replaces the `after` hooks of the writer (`Database::set_after_hooks`). No transaction: the next commit reads the
+    /// new set. A `stamp` older than the stamp of the set of the writer changes nothing. No answer: the pool sends it
+    /// under the lock of its generation, and must not wait for the writer there.
+    AfterHooks {
+        set: Arc<AfterSet>,
+        stamp: u64,
+        span: crate::TraceContext,
+    },
     /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
     /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
     Watch {
@@ -4037,7 +4147,8 @@ impl WriterCommand {
             WriterCommand::Guard { .. }
             | WriterCommand::Shutdown { .. }
             | WriterCommand::EnterReadOnly { .. }
-            | WriterCommand::Audit { .. } => false,
+            | WriterCommand::Audit { .. }
+            | WriterCommand::AfterHooks { .. } => false,
             #[cfg(any(test, feature = "test-support"))]
             WriterCommand::StopUnclean | WriterCommand::PanicForTests => false,
         }
@@ -4065,6 +4176,7 @@ impl WriterCommand {
             WriterCommand::Files { .. } => "files",
             WriterCommand::Watch { .. } => "watch",
             WriterCommand::Audit { .. } => "audit",
+            WriterCommand::AfterHooks { .. } => "after_hooks",
             WriterCommand::Guard { .. } => "guard",
             WriterCommand::Shutdown { .. } => "shutdown",
             WriterCommand::EnterReadOnly { .. } => "enter_read_only",
@@ -4137,7 +4249,8 @@ impl WriterCommand {
             command @ (WriterCommand::Guard { .. }
             | WriterCommand::Shutdown { .. }
             | WriterCommand::EnterReadOnly { .. }
-            | WriterCommand::Audit { .. }) => {
+            | WriterCommand::Audit { .. }
+            | WriterCommand::AfterHooks { .. }) => {
                 return Some(command);
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -4396,6 +4509,11 @@ pub struct Database {
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
     wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The wake of the after runner: the writer raises it after a commit that wrote an `after` row (`finish_batch`).
+    after_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The last stamp that `Database::next_after_stamp` gave. It belongs to the database, so that the pools of one
+    /// database (a `serve` replaces its pool at an operation) give stamps in one order.
+    after_stamp: AtomicU64,
     /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`,
     /// and to the new `_meta.seq` after a closure that moved it (a raise after changes with no `_seq`, `raise_unstamped`:
     /// a row change of the closure, a down, an uninstall, `Database::raise_horizon`).
@@ -5005,12 +5123,12 @@ fn publish(
     feed: &Feed<'_>,
     schema: &Schema,
     (on_commit, commit_wake): (&(dyn Fn(Arc<Commit>) + Send), &tokio::sync::watch::Sender<u64>),
-    (seq, generation): (u64, Option<u64>),
+    seq: u64,
     (origin, authority): (&Origin, HookAuthority),
 ) {
     let raw = capture.take();
     let changes = to_changes(raw, schema, feed.tables, feed.columns);
-    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), authority, generation });
+    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), authority });
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
@@ -5046,6 +5164,8 @@ struct WriterSide {
     next_job: Arc<AtomicU64>,
     /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
     read_only: crate::ReadOnly,
+    /// The sender of `Database::after_wake`.
+    after_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The statistics generation (`Database::stats`): the writer raises it after an optimize that analyzed a table.
     stats: Arc<AtomicU64>,
 }
@@ -5059,7 +5179,10 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, stats } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, after_wake, stats } = side;
+    // The `after` hooks of the current generation and the stamp of their set (`Database::set_after_hooks`): none until
+    // the pool publishes its set.
+    let mut after_hooks: (u64, Arc<AfterSet>) = (0, Arc::new(AfterSet::default()));
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -5120,6 +5243,7 @@ fn writer_loop(
         seed: seed.as_deref(),
         next_job: &next_job,
         wake,
+        after_wake: &after_wake,
         marks: None,
     };
     // The time of the last trim; `None` until the first, so the first write batch trims.
@@ -5229,6 +5353,7 @@ fn writer_loop(
                     triggers: &triggers,
                     watched: &watched,
                     audit: schema.audit(),
+                    after: &after_hooks.1,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5247,7 +5372,6 @@ fn writer_loop(
                     seat,
                 };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
-                let generation = session.as_ref().and_then(|session| session.generation());
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
                     died = true;
@@ -5274,10 +5398,8 @@ fn writer_loop(
                         Ok(Written { seq, records })
                     }
                     Ok((Applied::Committed(seq), records)) => {
-                        // The session lives until the listeners have the commit: its generation is still held when
-                        // the `after` hooks of the commit are queued.
                         let commit_of = (&origin, HookAuthority::of(&authority));
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), commit_of);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok(Written { seq, records })
@@ -5401,6 +5523,22 @@ fn writer_loop(
                 };
                 let _ = reply.send(answer);
             }
+            WriterCommand::AfterHooks { set, stamp, span } => {
+                let _entered = span.enter();
+                // Sets can arrive out of order (as the audit sets): an older set never replaces a newer one. Each commit
+                // reads the set once, in its `Feed`, so a commit runs with the old set or with the new one, never both.
+                let current = after_hooks.0;
+                if stamp < current {
+                    tracing::debug!(
+                        event = "after_hooks_stale",
+                        stamp,
+                        current,
+                        "after_hooks_stale: the after hooks of an older generation are not installed; the newer set stays"
+                    );
+                } else {
+                    after_hooks = (stamp, set);
+                }
+            }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
@@ -5435,12 +5573,12 @@ fn writer_loop(
                     triggers: &triggers,
                     watched: &watched,
                     audit: schema.audit(),
+                    after: &after_hooks.1,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let open = Open { origin: &origin, authority, session: session.as_mut(), requests, begun, ended, at: now };
                 let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
-                let generation = session.generation();
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
                     died = true;
@@ -5450,7 +5588,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), (&origin, authority));
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, (&origin, authority));
                         published = seq;
                         wal.after_commit();
                         drop(session);
@@ -5491,6 +5629,7 @@ fn writer_loop(
                     triggers: &triggers,
                     watched: &watched,
                     audit: schema.audit(),
+                    after: &after_hooks.1,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5506,7 +5645,7 @@ fn writer_loop(
                     Ok((Some(seq), rows)) => {
                         // Raw SQL needs full authority (spec section 6.5).
                         let commit_of = (&command.origin, HookAuthority::Full);
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok((Some(seq), rows))
@@ -5633,6 +5772,7 @@ fn writer_loop(
                     triggers: &triggers,
                     watched: &watched,
                     audit: schema.audit(),
+                    after: &after_hooks.1,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5654,7 +5794,7 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             let commit_of = (&commit_origin, HookAuthority::Full);
-                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                             published = seq;
                             wal.after_commit();
                             Ok(seq)
@@ -5692,7 +5832,11 @@ fn writer_loop(
                     triggers: &triggers,
                     watched: &watched,
                     audit: schema.audit(),
+                    after: &after_hooks.1,
                 };
+                // The origin of the commit and of its `after` rows (ruling F9, as corrected; see the publish below). The
+                // source `Offboard` lets a hook tell this commit from other server writes (`ctx.origin`).
+                let commit_origin = Origin { source: WriteSource::Offboard, ..plain_origin(caller.as_ref()) };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 // A statement that an earlier command prepared outside the scope must not run in it.
@@ -5700,7 +5844,8 @@ fn writer_loop(
                 let ran = {
                     let _scope = scope.enter();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, actor), (first, plan, ops, also, now))
+                        let actors = (tools, &scope, actor, &commit_origin);
+                        offboard_batch(&mut conn, &schema, &feed, actors, (first, plan, ops, also, now))
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -5716,11 +5861,9 @@ fn writer_loop(
                         // corrected): the listener uses the current generation. The delete writes in the auth scope and
                         // through the offboard steps, with no rule of a user. The caller of R44 (`offboard_write_by`)
                         // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
-                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null. The
-                        // source `Offboard` lets a hook tell this commit from other server writes (`ctx.origin`).
-                        let origin = Origin { source: WriteSource::Offboard, ..plain_origin(caller.as_ref()) };
-                        let commit_of = (&origin, HookAuthority::Full);
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
+                        let commit_of = (&commit_origin, HookAuthority::Full);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok(Some(seq))
@@ -7052,6 +7195,8 @@ impl Database {
         let writer_life = life.clone();
         let wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
         let writer_wake = wake.clone();
+        let after_wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
+        let writer_after_wake = after_wake.clone();
         let commit_wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
         let writer_commit_wake = commit_wake.clone();
         let next_job = Arc::new(AtomicU64::new(1));
@@ -7102,6 +7247,7 @@ impl Database {
                                 watched,
                                 next_job: writer_next_job,
                                 read_only: writer_read_only,
+                                after_wake: writer_after_wake,
                                 stats: writer_stats,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
@@ -7149,6 +7295,8 @@ impl Database {
             seed,
             life,
             wake,
+            after_wake,
+            after_stamp: AtomicU64::new(0),
             commit_wake,
             next_job,
             owner_role,
@@ -7692,6 +7840,28 @@ impl Database {
         self.wake.subscribe()
     }
 
+    /// A receiver whose value goes up by one after each commit that wrote an `after` row (rulings 4 and 6 of g88): the
+    /// wake of the after runner. A rolled-back write and a commit with no `after` row do not change it, and neither does
+    /// a job.
+    #[must_use]
+    pub fn after_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.after_wake.subscribe()
+    }
+
+    /// Replaces the `after` hooks that the commits of record writes read (ruling 4 of g88): each commit after the writer
+    /// took the set writes one row of `_jobs` (kind `after`) for each change of a pair of `set` and each hook of that
+    /// pair, in the transaction of the commit. `stamp` is the number of the generation of server code whose hooks `set`
+    /// holds: the writer ignores a set with a `stamp` older than the stamp of its set, so that an older set never
+    /// replaces a newer one. The call does not wait for the writer, so the pool can send it under the lock of its
+    /// generation; the commands of the writer run in order, so a write sent after this call reads the set.
+    pub fn set_after_hooks(&self, set: Arc<AfterSet>, stamp: u64) {
+        let command = WriterCommand::AfterHooks { set, stamp, span: crate::TraceContext::capture() };
+        if self.writer.send(command).is_err() {
+            // A stopped writer commits nothing more, so no commit can miss the set.
+            tracing::debug!(stamp, "the writer has stopped; the after hooks are not installed");
+        }
+    }
+
     /// A receiver of `_meta.seq`: the number of the newest commit that published changes (at open, the stored
     /// `_meta.seq`), or of the newest raise after changes with no `_seq` ([`raise_unstamped`]). The raises: a closure
     /// of [`Database::with_writer`] or [`Database::operation`] that changed a row (also when it panicked after the
@@ -7705,16 +7875,17 @@ impl Database {
         self.commit_wake.subscribe()
     }
 
-    /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
-    /// before the writer's time becomes `running`, and its `attempts` goes up by one. `None` when no job is due. The
-    /// writer is single, so one claim gives a job to one run. A job whose full name is in `full_json` (a JSON array of
-    /// `package NUL name` texts: the names at their `concurrency`) is skipped.
+    /// Claims the next due row of the kind `kind` (spec 11.3): the waiting row of that kind with the lowest `run_at`
+    /// (then id) whose `run_at` is at or before the writer's time becomes `running`, and its `attempts` goes up by one.
+    /// `None` when no row of the kind is due. A row of the other kind is never claimed. The writer is single, so one
+    /// claim gives a row to one run. A row whose full name is in `full_json` (a JSON array of `package NUL name` texts:
+    /// the job names at their `concurrency`) is skipped.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn claim_job(&self, full_json: &str) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
-        match self.job_command(crate::jobs::JobCommand::Claim { full: full_json.to_string() })? {
+    pub fn claim_job(&self, kind: crate::jobs::JobKind, full_json: &str) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
+        match self.job_command(crate::jobs::JobCommand::Claim { kind, full: full_json.to_string() })? {
             crate::jobs::JobAnswer::Claimed(claimed) => Ok(claimed),
             other => Err(write_storage(format!("the claim of a job got the answer {other:?}"))),
         }
@@ -7745,25 +7916,33 @@ impl Database {
         self.refuse_job_ends.store(on, Ordering::SeqCst);
     }
 
-    /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(package, name)`
-    /// (spec 11.5): the runs that a stop of the server cut. Returns the count. The runner calls it before it starts.
+    /// Sets each `running` row of the kind `kind` to `waiting` with `run_at = now`, or to `failed` when its attempts are
+    /// at `limit_of(package, name)` (spec 11.5): the runs that a stop of the server cut. A row of the other kind is not
+    /// touched. Returns the count, and the id of each row that it set to `failed`. The runner of the kind calls it before
+    /// it starts.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn recover_jobs(&self, limit_of: &dyn Fn(&str, &str) -> u32) -> Result<usize, WriteError> {
+    pub fn recover_jobs(
+        &self,
+        kind: crate::jobs::JobKind,
+        limit_of: &dyn Fn(&str, &str) -> u32,
+    ) -> Result<(usize, Vec<String>), WriteError> {
         let running = self
-            .with_reader(|conn| crate::jobs::running_rows(conn).map_err(storage))
+            .with_reader(|conn| crate::jobs::running_rows(conn, kind).map_err(storage))
             .map_err(|error| write_storage(format!("the running jobs could not be read: {error}")))?;
-        let decided = running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
+        let decided: Vec<(String, bool)> =
+            running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
+        let failed = decided.iter().filter(|(_, failed)| *failed).map(|(id, _)| id.clone()).collect();
         match self.job_command(crate::jobs::JobCommand::Recover(decided))? {
-            crate::jobs::JobAnswer::Recovered(count) => Ok(count),
+            crate::jobs::JobAnswer::Recovered(count) => Ok((count, failed)),
             other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
         }
     }
 
-    /// The package, the name, the attempts and the error text of each `failed` job (read on a reader connection): a fresh
-    /// seed run reports them (plan 4d, ruling 9).
+    /// The package, the name, the attempts and the error text of each `failed` row of either kind, a job or an `after`
+    /// run (read on a reader connection): a fresh seed run reports them (plan 4d, ruling 9; ruling 11 of g88).
     ///
     /// # Errors
     ///
@@ -7772,16 +7951,34 @@ impl Database {
         self.with_reader(|conn| crate::jobs::failed_rows(conn).map_err(storage))
     }
 
-    /// The `run_at` of the next waiting job, if one waits (read on a reader connection).
+    /// The `run_at` of the next waiting row of the kind `kind`, if one waits (read on a reader connection).
     ///
     /// # Errors
     ///
     /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
-    pub fn next_job_at(&self) -> Result<Option<i64>, QueryError> {
-        self.with_reader(|conn| crate::jobs::next_run_at(conn).map_err(storage))
+    pub fn next_job_at(&self, kind: crate::jobs::JobKind) -> Result<Option<i64>, QueryError> {
+        self.with_reader(|conn| crate::jobs::next_run_at(conn, kind).map_err(storage))
     }
 
-    /// As [`Database::next_job_at`], without the jobs whose full name is in `full_json` (as [`Database::claim_job`]).
+    /// The count of the `waiting` after rows, at most `at_most` (read on a reader connection): the read stops at
+    /// `at_most`, so that a long queue costs no more than the level that the caller checks (ruling 10 of g88).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn waiting_after_rows(&self, at_most: usize) -> Result<usize, QueryError> {
+        self.with_reader(|conn| crate::jobs::waiting_after(conn, at_most).map_err(storage))
+    }
+
+    /// A new stamp for [`Database::set_after_hooks`]: each call gives a larger one. A pool takes it under the lock of its
+    /// current generation, just before it sends its set, so that the set of the pool that took the later stamp stays.
+    #[must_use]
+    pub fn next_after_stamp(&self) -> u64 {
+        self.after_stamp.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    /// As [`Database::next_job_at`] for the kind `Job`, without the jobs whose full name is in `full_json` (as
+    /// [`Database::claim_job`]).
     ///
     /// # Errors
     ///

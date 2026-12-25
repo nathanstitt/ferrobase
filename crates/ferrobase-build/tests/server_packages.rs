@@ -987,3 +987,46 @@ async fn a_missing_member_on_the_server() {
         assert!(error.to_string().contains("gone") && error.to_string().contains("@t/a/lib/norm"), "{error}");
     }
 }
+
+/// The `after` handler of the peer `a`, on its server file.
+const PEER_HANDLER: &str = "async ({ record, db }) => { await db.create('notes/results', { name: 'peer', tag: record.title }) }";
+
+/// The map of `b`, which requires `a`, and of `a`, whose `.` entry and `./server/*` entries are its server files.
+fn a_with_server_entries(app: &Path) -> PackageImports {
+    let mut a = map_package(app, "a", &[], &[]);
+    a.exports = parse_exports(&serde_json::json!({".": "./server/handlers.ts", "./server/*": "./server/*"})).unwrap();
+    PackageImports::new(vec![a, map_package(app, "b", &["a"], &[])], BTreeMap::new(), Vec::new()).unwrap()
+}
+
+/// The app of the peer tests: `b` registers `handle`, imported from `specifier`, as an `after` hook. `a` has the handler
+/// on its server file, and a decoy `handle` on a client file that a `node_modules` link of `@t/a` names as its `main`:
+/// the default resolver of the bundler would find the decoy, the map of the build finds the server file.
+fn peer_app(specifier: &str) -> tempfile::TempDir {
+    let index = format!(
+        "import {{ hooks }} from 'ferrobase:server'\nimport {{ handle }} from '{specifier}'\nhooks.after('notes/notes', 'create', handle)\n"
+    );
+    let dir = app(&[
+        ("packages/a/server/handlers.ts", &format!("export const handle = {PEER_HANDLER}\n")),
+        ("packages/a/client/index.ts", "export const handle = async () => { throw new Error('the client file') }\n"),
+        ("packages/a/package.json", r#"{"name":"@t/a","version":"1.2.3","main":"./client/index.ts"}"#),
+        ("packages/b/server/index.ts", &index),
+    ]);
+    std::fs::create_dir_all(dir.path().join("node_modules/@t")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("packages/a"), dir.path().join("node_modules/@t/a")).unwrap();
+    dir
+}
+
+/// Fix round 3 of Task 3 of g88 (risk a, and the controller ruling): an `after` handler of a peer package, imported
+/// through its bare entry or through a subpath, has the hash of its declaration in the server file that the bundle
+/// takes: not of the client file, and not a hash of the version.
+#[tokio::test]
+async fn an_after_handler_of_a_peer_has_the_hash_of_its_declaration_on_the_server() {
+    for specifier in ["@t/a", "@t/a/server/handlers"] {
+        let dir = peer_app(specifier);
+        let bundle = built_imports(dir.path(), &["b"], &a_with_server_entries(dir.path())).await;
+        let code = code_of(&bundle, "server/b.js");
+        let hash = ferrobase_build::after_hook_fingerprint(PEER_HANDLER);
+        assert!(code.contains(&format!("\"{hash}\"")), "{specifier}: no hash of the server declaration in:\n{code}");
+        assert!(!code.contains(&ferrobase_build::after_hook_fingerprint(&format!("import:{specifier}#handle@1.2.3"))), "{specifier}");
+    }
+}

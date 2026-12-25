@@ -17,7 +17,8 @@ use crate::build_command::printable;
 use crate::routes_http::{RouteService, request_client};
 use crate::static_files::Site;
 
-/// The longest frame call: the route call limit, when it is shorter.
+/// The longest CPU time of a frame call: the route call limit, when it is shorter. Its wall backstop is three times this
+/// value (`call_backstop`), or the wall backstop of a route call, when that is shorter.
 pub const FRAME_CALL_LIMIT: Duration = Duration::from_secs(2);
 
 /// The longest wait of a frame call for a route place: the route wait, when it is shorter.
@@ -146,8 +147,11 @@ pub async fn frame_policy(
         calls.warn_busy(path);
         return Some(FrameAncestors::None);
     };
+    // The rule of a route call (ruling 15 of g88): a CPU limit, with a wall backstop. Each is the one of a route call
+    // when it is shorter than the one of a frame call.
     let limits = RouteLimits {
         call: FRAME_CALL_LIMIT.min(service.settings.limits.call),
+        call_wall: ferrobase_js::call_backstop(FRAME_CALL_LIMIT).min(service.settings.limits.call_wall),
         stream_call: FRAME_CALL_LIMIT.min(service.settings.limits.call),
         wait: FRAME_PLACE_WAIT.min(service.settings.limits.wait),
     };

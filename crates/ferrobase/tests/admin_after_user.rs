@@ -85,7 +85,8 @@ impl TestServer {
     /// The rows that the hooks kept, after each `after` hook of the writes so far ended: the KV key of each (one for
     /// each run) and its `[op, record, user, authority, origin]`.
     fn seen(&self) -> BTreeMap<String, String> {
-        assert_eq!(self.post("/_test/settled", &json!({})), json!({}));
+        // No `after` run failed (g88: the answer counts the failed runs and attempts).
+        assert_eq!(self.post("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
         let text = ureq::get(&format!("{}/api/watch/seen", self.url)).call().unwrap().into_string().unwrap();
         let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
         let kept = |row: &Value| json!([row["op"], row["record"], row["user"], row["authority"], row["origin"]]).to_string();

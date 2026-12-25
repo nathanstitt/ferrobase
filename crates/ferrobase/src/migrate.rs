@@ -351,6 +351,12 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     Ok(Outcome { code: 0, stdout, stderr })
 }
 
+/// The name of the temporary file of [`write_new`] for `file_name`. The dev watcher gives a name that starts with
+/// `.~` no class. A batch for this file before the link exists would run the backend procedure with the old migrations.
+pub(crate) fn temporary_name(file_name: &str) -> String {
+    format!(".~{file_name}.{}.tmp", std::process::id())
+}
+
 /// Writes a new file in `dir`; an existing file is never overwritten. The text goes to a temporary
 /// file first (its name does not end in `.sql`, so the runner ignores it), is synced, and is then
 /// linked to its name, which fails when the name exists. So a crash or a full disk never leaves a
@@ -358,7 +364,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
 fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let target = dir.join(file_name);
-    let temporary = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let temporary = dir.join(temporary_name(file_name));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

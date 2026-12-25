@@ -240,6 +240,21 @@ pub struct Registration {
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
     /// bundle ("server/index.ts:5:1") when the map has the position.
     pub position: String,
+    /// The fingerprint of an `after` hook (ruling B of g88): the hex SHA-256 of the source text of its function, which
+    /// the server build adds to the `hooks.after` call (`ferrobase_build::fingerprint_after_hooks`). `None` for each other
+    /// kind; the load refuses an `after` hook with none (`after_hook_fingerprint`).
+    pub fingerprint: Option<String>,
+}
+
+/// The fingerprint of an `after` hook (ruling B of g88): `Registration::fingerprint`.
+#[must_use]
+pub fn after_fingerprint(registration: &Registration) -> Option<&str> {
+    registration.fingerprint.as_deref()
+}
+
+/// True when `text` is a fingerprint: 64 lowercase hex digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One schedule of `cron.schedule`, checked.
@@ -327,6 +342,56 @@ impl Registrations {
     #[must_use]
     pub fn package_of(&self, index: usize) -> Option<&PackageName> {
         self.all.get(index).map(|registration| &registration.package)
+    }
+
+    /// The index of the `after` hook of `package` for `collection` and `operation` that the reference (`ordinal`,
+    /// `fingerprint`) of a stored run names (ruling 2 of g88): the hook at the place `ordinal` among the `after` hooks of
+    /// that package for that pair, when its fingerprint is `fingerprint`; else the first of those hooks, in registration
+    /// order, whose fingerprint is `fingerprint`. `None` when no hook of the package matches: the run never runs a hook of
+    /// another package, of another pair or of another kind.
+    #[must_use]
+    pub fn after_of(
+        &self,
+        package: &PackageName,
+        collection: &CollectionName,
+        operation: Operation,
+        ordinal: u32,
+        fingerprint: &str,
+    ) -> Option<usize> {
+        let indexes = self.hooks.after.get(&(collection.clone(), operation))?;
+        let own: Vec<usize> = indexes.iter().copied().filter(|&index| self.package_of(index) == Some(package)).collect();
+        // Each `after` hook of a table has a fingerprint (the load refuses one with none).
+        let matches = |index: &usize| self.all.get(*index).and_then(after_fingerprint) == Some(fingerprint);
+        let at = usize::try_from(ordinal).ok().and_then(|ordinal| own.get(ordinal));
+        at.filter(|index| matches(index)).or_else(|| own.iter().find(|index| matches(index))).copied()
+    }
+
+    /// The `after` hooks of the table as the writer reads them (ruling 4 of g88): for each collection and operation, a
+    /// reference of each hook in registration order, with its ordinal among the hooks of its package for that pair.
+    #[must_use]
+    pub fn after_set(&self) -> ferrobase_data::AfterSet {
+        let mut set = BTreeMap::new();
+        for (pair, indexes) in &self.hooks.after {
+            let mut ordinals: BTreeMap<&PackageName, u32> = BTreeMap::new();
+            let mut refs = Vec::with_capacity(indexes.len());
+            for &index in indexes {
+                // The load refuses an `after` hook with no fingerprint (`add`), so each hook here has one.
+                let Some((registration, fingerprint)) =
+                    self.all.get(index).and_then(|registration| Some((registration, after_fingerprint(registration)?)))
+                else {
+                    continue;
+                };
+                let ordinal = ordinals.entry(&registration.package).or_insert(0);
+                refs.push(ferrobase_data::HookRef {
+                    package: registration.package.clone(),
+                    ordinal: *ordinal,
+                    fingerprint: fingerprint.to_string(),
+                });
+                *ordinal = ordinal.saturating_add(1);
+            }
+            set.insert(pair.clone(), refs);
+        }
+        ferrobase_data::AfterSet::new(set)
     }
 
     /// Checks the raw table of a load against `schema`, with each position mapped through `map`
@@ -517,7 +582,43 @@ impl Registrations {
                 self.hooks.before.entry((collection.clone(), operation)).or_default().push(index);
             }
             (RegistrationKind::After, Some(collection), Some(operation), _) => {
-                self.hooks.after.entry((collection.clone(), operation)).or_default().push(index);
+                // The build gives each call the hash of its function or stops (fix round 2 of Task 3 of g88): a hook with
+                // no hash is code that no build made, and it would match no stored run.
+                let Some(fingerprint) = after_fingerprint(&registration) else {
+                    return Err(refuse_with(
+                        "after_hook_fingerprint",
+                        "after_hook_fingerprint: hooks.after: the call has no fingerprint of its function; call hooks.after(...) \
+                         on the hooks import of ferrobase:server, as `import { hooks } from 'ferrobase:server'`"
+                            .to_string(),
+                        &registration.position,
+                    ));
+                };
+                // One function on one key is one hook: two registrations of it would take the stored runs of each other.
+                let pair = (collection.clone(), operation);
+                let first = self
+                    .hooks
+                    .after
+                    .get(&pair)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&other| self.all.get(other))
+                    .find(|other| other.package == registration.package && after_fingerprint(other) == Some(fingerprint));
+                if let Some(first) = first {
+                    return Err(refuse_with(
+                        "after_hook_duplicate",
+                        format!(
+                            "after_hook_duplicate: hooks.after: one function is registered two times for {} {} of the package {}, \
+                             at {} and at {}; register it one time",
+                            collection,
+                            operation.as_str(),
+                            registration.package,
+                            first.position,
+                            registration.position
+                        ),
+                        &registration.position,
+                    ));
+                }
+                self.hooks.after.entry(pair).or_default().push(index);
             }
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
             // The seat rules run in the order of their registrations, and the first refusal wins.
@@ -767,6 +868,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         offboard_phase: None,
         index,
         position: raw.position.clone(),
+        fingerprint: None,
     }
 }
 
@@ -824,6 +926,9 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         offboard_phase: None,
         index,
         position,
+        // `hooks.after` carries the hash that the build gave it in the `name` field (`server_module.js`). Rust checks it
+        // again: a text that is no hash is no fingerprint.
+        fingerprint: raw.name.as_deref().filter(|name| raw.kind == RegistrationKind::After && is_fingerprint(name)).map(String::from),
     };
     if let Some(argument) = raw.too_long {
         let (name, limit) = match argument {

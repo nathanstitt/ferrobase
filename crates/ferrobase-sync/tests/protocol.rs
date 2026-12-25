@@ -1034,7 +1034,6 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         changes: vec![change(&test_id(name))],
         origin: origin(),
         authority: ferrobase_data::HookAuthority::Full,
-        generation: None,
     };
     on_commit(Arc::new(commit(base + 1, "bob")));
     let other = alice.next().await;

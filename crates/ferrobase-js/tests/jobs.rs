@@ -87,6 +87,8 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    /// The after runner of the pair (`Jobs::start_pair`): the job runner with `wait_for_after` waits for it.
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     events: Events,
@@ -109,7 +111,11 @@ fn server_before(
     change: impl FnOnce(JobSettings) -> JobSettings,
     before: impl FnOnce(&Database),
 ) -> Server {
-    let start = |pool, database, job_settings| Jobs::start(pool, database, job_settings).unwrap();
+    let start = |pool: Arc<Pool>, database, job_settings: JobSettings| {
+        let after_settings = job_settings.for_after_of(pool.settings());
+        let source: ferrobase_js::JobsPoolSource = Arc::new(move || pool.clone());
+        Jobs::start_pair(source, database, job_settings, after_settings).unwrap()
+    };
     server_on(schema_json, code, settings, change, before, start)
 }
 
@@ -120,7 +126,7 @@ fn server_on(
     settings: PoolSettings,
     change: impl FnOnce(JobSettings) -> JobSettings,
     before: impl FnOnce(&Database),
-    start: impl FnOnce(Arc<Pool>, Arc<Database>, JobSettings) -> Arc<Jobs>,
+    start: impl FnOnce(Arc<Pool>, Arc<Database>, JobSettings) -> (Arc<Jobs>, Arc<Jobs>),
 ) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
     let events = collect_events();
@@ -137,7 +143,6 @@ fn server_on(
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
         failed_job_retention: job_settings.failed_retention,
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -146,8 +151,8 @@ fn server_on(
     before(&db);
     let db = Arc::new(db);
     pool.attach(db.clone());
-    let jobs = start(pool.clone(), db.clone(), job_settings);
-    Server { _dir: dir, db, pool, jobs, clock, timer, events }
+    let (jobs, after) = start(pool.clone(), db.clone(), job_settings);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, events }
 }
 
 impl Server {
@@ -176,6 +181,7 @@ impl Server {
         if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
             panic!("the jobs did not become idle in {HANG_GUARD:?}; rows: {:?}", self.job_rows());
         }
+        support::settle(&self.after).await;
     }
 
     fn advance(&self, by: Duration) {
@@ -410,8 +416,8 @@ async fn a_claimed_job_of_an_unknown_name_fails_with_unknown_job() {
         .db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'notes', 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'job', 'notes', 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [test_id("ghost")],
             )
         })
@@ -542,8 +548,8 @@ impl Server {
 async fn recover_sets_running_rows_to_waiting_and_a_row_at_its_limit_to_failed() {
     let insert = |conn: &rusqlite::Connection, name: &str, attempts: u32| {
         conn.execute(
-            "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-             VALUES (?1, 'notes', ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+             VALUES (?1, 'job', 'notes', ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
             rusqlite::params![test_id(name), name, attempts],
         )
     };
@@ -572,7 +578,8 @@ jobs.define('spent', async ({ job }) => { await db.create('notes/results', { nam
 }
 
 /// R10: a time-out of a turn, a time-out of the call, and the memory limit are failed attempts. The turn limit (30 ms)
-/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only.
+/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only. The call that waits off
+/// the CPU ends at the wall backstop of its limit (ruling 14 of g88).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timeout_of_a_turn_of_a_call_and_the_memory_limit_are_failed_attempts() {
     let (turn, call) = (ms(30), ms(60));
@@ -591,7 +598,7 @@ jobs.define('fill', () => { const a = []; for (;;) a.push({ i: a.length }) }, { 
     server.idle().await;
     server.enqueue("wait", "{}");
     seen(&server.pool, "wait:never");
-    server.timer.advance(call);
+    server.timer.advance(ferrobase_js::call_backstop(call));
     server.pool.wake_limits_for_tests();
     server.idle().await;
     server.enqueue("fill", "{}");
@@ -642,8 +649,8 @@ async fn the_trim_removes_a_failed_job_after_the_retention() {
         .with_writer(move |conn| {
             for (name, updated_at) in [("old", now - retention_ms - 1), ("new", now - retention_ms + 1)] {
                 conn.execute(
-                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, error, created_at, updated_at) \
-                     VALUES (?1, 'notes', ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
+                    "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, error, created_at, \
+                     updated_at) VALUES (?1, 'job', 'notes', ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
                     rusqlite::params![test_id(name), name, updated_at],
                 )?;
             }
@@ -684,8 +691,8 @@ async fn a_job_step_that_enqueues_the_next_step_in_one_transaction_moves_forward
 /// The insert of a `running` row of the job `name` with the key `key` and its `attempts`, as a stop leaves it.
 fn insert_running(conn: &rusqlite::Connection, id: &str, name: &str, key: &str, attempts: u32) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-         VALUES (?1, 'notes', ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
+        "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+         VALUES (?1, 'job', 'notes', ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
         rusqlite::params![id, name, key, attempts],
     )
 }
@@ -745,8 +752,8 @@ async fn q1_a_recovery_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
             db.with_writer(move |conn| {
                 insert_running(conn, &cut_row, "k", "dedupe", 1)?;
                 conn.execute(
-                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                     VALUES (?1, 'notes', 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
+                    "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                     VALUES (?1, 'job', 'notes', 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
                     [&twin_row],
                 )
             })
@@ -1232,7 +1239,9 @@ async fn enqueue_with_the_runner_held(server: &Server, name: &str) {
 /// enqueued, with no place step): the runner's first turn gets the place and passes the hold before the hold is on,
 /// and its claim waits for a blocking thread. A current-thread runtime with one blocking thread, which the test keeps
 /// until its first wait, forces that order. Red with no place step: the claim of the first turn gets the job, and the
-/// job starts before the hold.
+/// job starts before the hold. The runner does not wait for the `after` runs (`wait_for_after` false): that wait reads
+/// the `after` rows of the database (g88) on a blocking thread before the place, so with the one blocking thread kept the
+/// first turn would never get the place, and the order under test would not come.
 #[test]
 fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() {
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
@@ -1241,10 +1250,7 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
         let keeper = ferrobase_log::spawn_blocking(move || {
             let _ = busy.recv();
         });
-        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
-            wait_for_after: true,
-            ..job_settings
-        });
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| job_settings);
         // The grant is in the runner's task: when the test sees it, that poll has passed the hold and waits for its claim.
         let placed = async {
             while !server.pool.requests_for_tests().iter().any(|request| request == "place:Job") {
@@ -1262,6 +1268,37 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
         }
         assert!(matches!(freer.await, Ok(Ok(()))));
         assert!(keeper.await.is_ok());
+        assert!(
+            !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+            "the job started before the hold: {:?}",
+            server.pool.requests_for_tests()
+        );
+    });
+}
+
+/// Review minor 7 of Task 3: the order that failed in CI, with `wait_for_after` (the default of a server), forced by the
+/// holds of the runner and no thread race. The runner task runs only at the first wait of the test on a current-thread
+/// runtime, so the hold before the claim is on before its first turn: that turn stops with its place, past the hold of
+/// the places (which is off) and past the check for `after` runs. The test releases it and enqueues with the place
+/// step: the first turn claims before the job is in and gives the place back, and the next turn stops at the hold of
+/// the places. Red with no place step: the first turn claims the job, and the job starts before the hold.
+#[test]
+fn the_runner_that_waits_for_after_runs_is_held_before_the_job_when_its_first_turn_passed_the_hold() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+            wait_for_after: true,
+            ..job_settings
+        });
+        server.jobs.hold_before_claims_for_tests();
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_before_claims_for_tests(1)).await.is_err() {
+            panic!("the first turn did not stop before its claim in {HANG_GUARD:?}");
+        }
+        server.jobs.release_before_claims_for_tests();
+        enqueue_with_the_runner_held(&server, "first").await;
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+            panic!("the runner did not stop at the hold in {HANG_GUARD:?}");
+        }
         assert!(
             !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
             "the job started before the hold: {:?}",
@@ -1360,8 +1397,9 @@ async fn a_run_on_an_old_pool_counts_for_the_concurrency() {
         |_| {},
         move |pool, database, job_settings| {
             *source.lock().unwrap() = Some(pool);
-            let source = Arc::new(move || source.lock().unwrap().clone().expect("a pool"));
-            Jobs::start_with_source(source, database, job_settings).unwrap()
+            let source: ferrobase_js::JobsPoolSource = Arc::new(move || source.lock().unwrap().clone().expect("a pool"));
+            let after_settings = job_settings.for_after_of(source().settings());
+            Jobs::start_pair(source, database, job_settings, after_settings).unwrap()
         },
     );
     let a = server.enqueue("slow", "{\"gate\":\"a\"}");

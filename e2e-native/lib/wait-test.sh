@@ -162,6 +162,117 @@ python3 -I "$HERE/assert-log.py" wait "$WORK/no-such-file" 0 'x' "$$" > /dev/nul
 if [ "$missing" = 5 ] && grep -q "^log file missing: .*no-such-file" "$WORK/missing.err"; then status=0; else status=1; fi
 check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: $(tail -1 "$WORK/missing.err"))" "$status"
 
+# 3e2. A group leader that ended, whose number is still the number of its group (a member lives), is an ended process:
+# the guard of the device lock waits for such a runner. The member waits for a line of the FIFO `hold`.
+mkfifo "$WORK/hold"
+exec 4<> "$WORK/hold"
+set -m
+bash -c 'read -r _ <&4 &' &
+leader=$!
+set +m
+wait "$leader"
+: > "$WORK/leader.out"
+# A wait-pid.py that waits for the group would wait for the member, which waits for this test: the guard of 3f (30 s).
+(
+    code=0
+    python3 -I "$HERE/wait-pid.py" "$leader" 2> "$WORK/leader.err" || code=$?
+    echo "code=$code" >> "$WORK/leader.out"
+) &
+waiter=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/leader.out" 0 '^code=' "$waiter" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    pkill -P "$waiter" 2> /dev/null
+    kill "$waiter" 2> /dev/null
+fi
+wait "$waiter" 2> /dev/null
+echo go >&4
+exec 4>&-
+result=$(head -1 "$WORK/leader.out")
+check "wait-pid.py takes a reaped group leader with a live group as ended (outer guard exit $outer; got: ${result:-nothing} $(tail -1 "$WORK/leader.err"))" \
+    "$([ "$result" = code=0 ] && echo 0)"
+
+# 3f. The hang guard: the stream stays open (the server runs, as a dev server that hangs) and never gives the line.
+# The read must end with 1 and hang-guard after HANG_GUARD seconds (1 here: the guard is what this check tests). The
+# read runs in a subshell; the test waits for its result line with assert-log.py, whose own guard (30 s) ends a read
+# that the hang guard did not end, so that the check fails and does not hang.
+: > "$WORK/guard.out"
+(
+    code=0
+    HANG_GUARD=1 wait_event '.served == "never"' || code=$?
+    printf 'code=%s\t%s\n' "$code" "$WAIT_FAILURE" >> "$WORK/guard.out"
+) 2> "$WORK/guard.err" &
+reader=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/guard.out" 0 '^code=' "$reader" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    # The read did not end: stop it and its stream-read.py.
+    pkill -P "$reader" 2> /dev/null
+    kill "$reader" 2> /dev/null
+fi
+wait "$reader" 2> /dev/null
+result=$(head -1 "$WORK/guard.out")
+failure=${result#*$'\t'}
+check "an open stream with no line ends the read in its hang guard (outer guard exit $outer; got: ${result:-nothing})" \
+    "$([ "${result%%$'\t'*}" = code=1 ] && [ "$(jq -r .runner <<< "$failure" 2> /dev/null)" = hang-guard ] \
+        && [ "$(jq -r .seconds <<< "$failure" 2> /dev/null)" = 1 ] && echo 0)"
+check "the guard's message on stderr gives the HANG_GUARD of the runner (got: $(tr '\n' ' ' < "$WORK/guard.err"))" \
+    "$(grep -q 'hang guard: .*HANG_GUARD=1 s' "$WORK/guard.err" && echo 0)"
+
+# 3g. Lines that do not match do not make the read longer: a writer appends such lines to a stream of their own as
+# fast as it can, until the read has written its result (no sleep). The read must still end with hang-guard. The
+# outer guard of 3f (30 s) ends a read that the hang guard did not end.
+: > "$WORK/noise"
+: > "$WORK/noise.out"
+(
+    code=0
+    WAIT_FILE="$WORK/noise" WAIT_LINE=0 HANG_GUARD=2 wait_event '.served == "never"' || code=$?
+    printf 'code=%s\t%s\n' "$code" "$WAIT_FAILURE" >> "$WORK/noise.out"
+) 2> /dev/null &
+reader=$!
+(
+    while [ ! -s "$WORK/noise.out" ]; do printf '%s\n' '{"noise":1}' >> "$WORK/noise"; done
+) &
+writer=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/noise.out" 0 '^code=' "$reader" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    pkill -P "$reader" 2> /dev/null
+    kill "$reader" "$writer" 2> /dev/null
+fi
+wait "$reader" "$writer" 2> /dev/null
+result=$(head -1 "$WORK/noise.out")
+failure=${result#*$'\t'}
+noise=$(wc -l < "$WORK/noise" | tr -d ' ')
+check "lines that do not match ($noise of them) do not make the read longer: it ends in its hang guard (outer guard exit $outer; got: ${result:-nothing})" \
+    "$([ "$noise" -gt 1 ] && [ "${result%%$'\t'*}" = code=1 ] && [ "$(jq -r .runner <<< "$failure" 2> /dev/null)" = hang-guard ] \
+        && [ "$(jq -r .seconds <<< "$failure" 2> /dev/null)" = 2 ] && echo 0)"
+
+# 3h. HANG_GUARD must be a positive integer of seconds: else the source of wait.sh fails, with a message, and a runner
+# under set -e ends there.
+for value in abc 1.5 0 -3 08 '3 4'; do
+    # shellcheck disable=SC2016 # $1 is for the inner bash
+    out=$(env HANG_GUARD="$value" "$BASH" -c 'set -euo pipefail; source "$1"; echo after' bad-guard "$HERE/wait.sh" 2>&1)
+    status=$?
+    check "HANG_GUARD='$value': the runner ends at the source of wait.sh with a message (exit $status: $out)" \
+        "$([ "$status" != 0 ] && [[ "$out" != *after* ]] && [[ "$out" == *"HANG_GUARD must be a positive integer"*"'$value'"* ]] && echo 0)"
+done
+# shellcheck disable=SC2016 # $1 is for the inner bash
+out=$(env HANG_GUARD=7 "$BASH" -c 'set -euo pipefail; source "$1"; echo "after $HANG_GUARD"' good-guard "$HERE/wait.sh" 2>&1)
+check "HANG_GUARD=7 is kept (got: $out)" "$([ "$out" = 'after 7' ] && echo 0)"
+
+# The guard of the reads is the guard of the other waits (lib/ota.sh), also when the runner sets none.
+# shellcheck disable=SC2016 # $1 and $HANG_GUARD are for the inner bash
+default=$(env -u HANG_GUARD "$BASH" -c 'source "$1" && echo "${HANG_GUARD:-}"' wait-default "$HERE/wait.sh")
+ota=$(sed -n 's/^export HANG_GUARD=\([0-9][0-9]*\)$/\1/p' "$HERE/ota.sh")
+check "with no HANG_GUARD set, wait.sh sets the one of lib/ota.sh (got: ${default:-none}, ota.sh: ${ota:-none})" \
+    "$([ -n "$ota" ] && [ "$default" = "$ota" ] && echo 0)"
+# The stream is still usable after a read that the guard ended: the next line is read.
+say '{"after":"guard"}'
+code=0
+wait_event '.after == "guard"' || code=$?
+check "after a guard, the next read gets its line (exit $code)" "$([ "$code" = 0 ] && echo 0)"
+
 # 4. The end of the stand-in server ends the read with 1.
 say end
 wait_event '.served == "never"'

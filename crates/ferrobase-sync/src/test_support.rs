@@ -15,9 +15,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm,
-    PackageName, Peers, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError,
-    condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm, PackageName,
+    Peers, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
 };
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
@@ -1809,18 +1808,6 @@ async fn listen(hub: &Arc<Hub>) -> (u16, Listening, CurrentHub) {
     (port, Listening(ferrobase_spawn::spawn(axum::serve(crate::server::listener(listener), router).into_future())), current)
 }
 
-/// The listener of the commits: the hub's first, then the `after` listener of `pool` when there is one (as `serve`).
-fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + Send> {
-    let to_hub = hub.on_commit();
-    match pool.map(Pool::after_listener) {
-        Some(after) => Box::new(move |commit: Arc<Commit>| {
-            to_hub(commit.clone());
-            after(commit);
-        }),
-        None => to_hub,
-    }
-}
-
 /// The server code of a test server: its pool, and the clock of the hook limits when the test gives one.
 type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
@@ -1835,11 +1822,11 @@ async fn start_with_options(
 ) -> TestServer {
     let dir = ferrobase_testlog::private_tempdir();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
-    let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
+    let hook_timer = code.and_then(|(_, timer)| timer);
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
-        on_commit: on_commit(&hub, pool),
+        on_commit: hub.on_commit(),
         on_raise: hub.on_raise(),
         on_rules: hub.on_rules(),
         write_key_retention,
@@ -2024,7 +2011,7 @@ impl TestServer {
             };
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
-            on_commit: on_commit(&hub, Some(&pool)),
+            on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,

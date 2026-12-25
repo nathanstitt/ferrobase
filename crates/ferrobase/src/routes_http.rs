@@ -363,19 +363,46 @@ pub struct RouteSettings {
 }
 
 impl RouteSettings {
-    /// The defaults of the rulings 9 and 12: 1 MiB, 1 GiB, a wait of 5 s for a place, a call limit of `call`, and a call
-    /// limit of 10 min for a `stream` route.
+    /// The defaults of the rulings 9 and 12: 1 MiB, 1 GiB, a wait of 5 s for a place, a call limit of `call` with a wall
+    /// backstop of three times `call` (the default of `--call-wall-limit-ms`), and a call limit of 10 min for a
+    /// `stream` route.
     #[must_use]
     pub fn standard(call: Duration) -> RouteSettings {
         RouteSettings {
             body_limit: 1024 * 1024,
             stream_limit: 1024 * 1024 * 1024,
-            limits: RouteLimits { call, stream_call: Duration::from_secs(600), wait: Duration::from_secs(5) },
+            limits: RouteLimits {
+                call,
+                call_wall: ferrobase_js::call_backstop(call),
+                stream_call: Duration::from_secs(600),
+                wait: Duration::from_secs(5),
+            },
             body_wait: Duration::from_secs(60),
             stream_idle: Duration::from_secs(30),
             drain_bytes: 2 * 1024 * 1024,
             drain_wait: Duration::from_secs(5),
         }
+    }
+}
+
+/// The end of a Rust function or a Rust rule at its wall limit ([`within_wall_limit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallLimitPassed;
+
+/// Runs `work` until the wall limit `limit` passes on `clock` (ruling 15 of g88: a Rust function and a Rust rule have no
+/// CPU meter). The end is read on `clock` when this starts. `serve` gives the clock of the system, so the end is the
+/// real time; a test gives a `TestClock` and moves it. At the limit `work` is dropped at its `.await`.
+pub(crate) async fn within_wall_limit<T>(
+    clock: Arc<dyn Clock>,
+    limit: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T, WallLimitPassed> {
+    let limit_ms = i64::try_from(limit.as_millis()).unwrap_or(i64::MAX);
+    let end = clock.sleep_until(clock.now_ms().saturating_add(limit_ms));
+    tokio::select! {
+        biased;
+        value = work => Ok(value),
+        () = end => Err(WallLimitPassed),
     }
 }
 

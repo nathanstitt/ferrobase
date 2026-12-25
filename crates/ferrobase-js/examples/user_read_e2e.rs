@@ -572,8 +572,13 @@ impl Server {
             request_id: "request-1".to_string(),
             session_slot: None,
         };
-        // The call limit of a route by default (`PoolSettings::call_limit`).
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        // The call limit of a route by default (`PoolSettings::call_limit`), and its wall backstop.
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         let pool = self.pool.clone();
         let start = Instant::now();
         let body = self.runtime.block_on(async move {
@@ -704,7 +709,7 @@ fn main() -> Res<()> {
     // machine the SQL step alone can pass it, so it gets the default budget of a read statement (30 s). The reads of the
     // routes keep their own limits.
     let hook_limits = HookLimits { db_transaction: Duration::from_secs(30), ..HookLimits::default() };
-    let options = Options { durability: Durability::Off, hook_limits, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options { durability: Durability::Off, hook_limits, ..Options::default() };
     let db = Database::open(&path, (*schema).clone(), options)?;
     let ddl = ddl(&schema)?;
     let start = Instant::now();

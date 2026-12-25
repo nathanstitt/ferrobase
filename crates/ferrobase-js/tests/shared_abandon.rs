@@ -38,10 +38,10 @@ fn a_native_loop_on_a_shared_thread_abandons_the_thread_and_answers_each_call() 
         let a = spawn_job(&runtime, &pool, "a", hour);
         seen(&pool, "wait:a");
         let b = spawn_job(&runtime, &pool, "b", hour);
-        // The turn of B began before its mark: the held timer moves past the end of that turn and the grace of the
-        // watchdog, which then abandons the thread.
+        // The turn of B began before its mark: the held timer moves past the end of that turn (its wall backstop of
+        // three turn limits, ruling 17 of g88) and the grace of the watchdog, which then abandons the thread.
         seen(&pool, "mark:loop");
-        timer.advance(turn_limit + ferrobase_js::THREAD_GRACE);
+        timer.advance(turn_limit * 3 + ferrobase_js::THREAD_GRACE);
         if job_result(&b, "B") == Err(CallError::Abandoned) {
             println!("B abandoned");
         }

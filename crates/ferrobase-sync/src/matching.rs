@@ -444,7 +444,6 @@ mod tests {
             ],
             origin: ferrobase_data::Origin::new(String::new(), None),
             authority: ferrobase_data::HookAuthority::Full,
-            generation: None,
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());
         assert_eq!(ids.iter().map(ToString::to_string).collect::<Vec<_>>(), [test_id("n1"), test_id("gone"), test_id("bad")]);

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
-use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile, TempBlob};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     AuditLogError, AuditPage, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op,
@@ -844,6 +844,17 @@ impl PackageFiles {
     /// `not_found` when the source row is gone; `storage`.
     pub fn duplicate_for(&self, record: &FileRecord, owner: &UserId) -> Result<FileRecord, DbError> {
         self.0.duplicate_for(record, owner)
+    }
+
+    /// A new temp file in the temp area of the files root (`<root>/tmp`, `Files::temp_area`): a random name, mode 0600,
+    /// open for writes (plan mail-3, owner answer Q1: the spool of an SMTP transaction). The drop of the [`TempBlob`]
+    /// removes the file, and the start of the files service removes the files that a crash left. The temp area is on the
+    /// local disk also when the blobs are in S3.
+    ///
+    /// # Errors
+    /// The random name or the file cannot be made.
+    pub async fn temp(&self) -> std::io::Result<(TempBlob, tokio::fs::File)> {
+        self.0.temp_area().temp().await
     }
 }
 

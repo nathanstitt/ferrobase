@@ -218,6 +218,19 @@ async fn a_server_file_that_throws_then_its_fix() {
     assert_eq!(clear["kind"], "backend", "{clear}");
 }
 
+/// Item 6 of fix round 3 of Task 3 of g88: a server file that registers one `after` function two times on one collection
+/// and operation does not start, and the message of the failed backend names `after_hook_duplicate`.
+#[tokio::test]
+async fn a_duplicate_after_registration_fails_the_backend_start() {
+    let mut h = start().await;
+    let original = h.read(SERVER);
+    let twice = "const twice = async () => {}\nhooks.after('notes/notes', 'update', twice)\nhooks.after('notes/notes', 'update', twice)\n";
+    h.send_one(h.write(SERVER, &format!("{original}{twice}")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("after_hook_duplicate")), "{message:?}");
+}
+
 /// Plan wrong-side-imports, ruling 18: server code that imports a file of a `client.only` folder fails the backend with
 /// `client_code_imported` and the chain; the fix runs it again.
 #[tokio::test]

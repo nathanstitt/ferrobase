@@ -2148,7 +2148,8 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
 
 /// A stand-in `@tanstack/db` with the layout of the real one: `main` is `dist/cjs/index.cjs`, `module` and the `import`
 /// condition are `dist/esm/index.js`. The `exports` map has `import` before `require`, as the real one has. On the web
-/// the resolver adds `import` for an import and `require` for a `require()`, so a `require()` gets the CommonJS file.
+/// and on native the resolver adds `import` for an import and `require` for a `require()`, so a `require()` gets the
+/// CommonJS file.
 fn dual_tanstack_db(root: &Path) {
     let db = root.join("node_modules/@tanstack/db");
     write(
@@ -2164,8 +2165,9 @@ fn dual_tanstack_db(root: &Path) {
 /// G47, R3: the backstop compares the files of each entry of a one-copy package. Two files of `@tanstack/db` stop the
 /// build with `client_package_two_copies`, which names both files and both importers: (a) a tsconfig alias to the
 /// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
-/// package (on the web, where a `require()` takes the `require` condition). Twin: the
-/// same apps with neither the alias nor the `require()` build.
+/// package (on the web with the stand-in, on native with the fixture's real package; a `require()` takes the `require`
+/// condition and an `import` the `import` condition). Twin: the same apps with neither the alias nor the `require()`
+/// build.
 #[tokio::test]
 async fn two_files_of_one_copy_package_stop_the_build() {
     let mut took_two = Vec::new();
@@ -2218,6 +2220,311 @@ async fn two_files_of_one_copy_package_stop_the_build() {
         }
     }
     assert!(took_two.is_empty(), "the build took two files of one entry (mode, shape): {took_two:?}");
+}
+
+/// NB-1: a package `name` whose `exports` list `require` before `import`, with a `default`; each file holds the marker
+/// `MARKER_<tag>_<IMP|REQ|DEF>` (`tag`: the name in upper case with no `-`).
+fn require_first_package(root: &Path, name: &str) {
+    let tag = name.replace('-', "").to_uppercase();
+    let dir = root.join("node_modules").join(name);
+    write(
+        &dir,
+        "package.json",
+        &format!(
+            "{{\"name\":\"{name}\",\"exports\":{{\".\":{{\"require\":\"./req.cjs\",\"import\":\"./imp.js\",\"default\":\"./def.js\"}}}}}}"
+        ),
+    );
+    write(&dir, "imp.js", &format!("export const m = 'MARKER_{tag}_IMP'\n"));
+    write(&dir, "req.cjs", &format!("exports.m = 'MARKER_{tag}_REQ'\n"));
+    write(&dir, "def.js", &format!("export const m = 'MARKER_{tag}_DEF'\n"));
+}
+
+/// NB-1: a native build and a native dev session turn on `import` for an `import` and `require` for a `require()`, as
+/// Metro: a package that lists `require` first gives its `import` file to an `import`.
+#[tokio::test]
+async fn native_imports_take_the_condition_of_their_kind() {
+    let mut failing = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        require_first_package(root, "fx-k-imp");
+        require_first_package(root, "fx-k-req");
+        write(
+            root,
+            "app/index.tsx",
+            "import { m } from 'fx-k-imp'\nconst r = require('fx-k-req')\nexport default function Page() { return JSON.stringify([m, r]) }\n",
+        );
+        let text = built(mode, root, Vec::new()).await;
+        let has = ["MARKER_FXKIMP_IMP", "MARKER_FXKREQ_REQ"].iter().all(|m| text.contains(m));
+        let has_not = ["MARKER_FXKIMP_REQ", "MARKER_FXKREQ_IMP"].iter().all(|m| !text.contains(m));
+        if !(has && has_not) {
+            failing.push(mode);
+        }
+    }
+    assert!(failing.is_empty(), "the modes whose build did not take the file of the kind of import: {failing:?}");
+}
+
+/// NB-1, G47 R3: on native, a `require()` and an `import` of a one-copy package that lists `require` before `import`
+/// take two files and stop the build with `client_package_two_copies`, as the `import`-first package does in shape (b) of
+/// [`two_files_of_one_copy_package_stop_the_build`]: the order of the keys does not change the split. Twin: the same
+/// app with only the `import` builds with the `import` file.
+#[tokio::test]
+async fn a_require_first_one_copy_package_imported_and_required_stops_the_native_build() {
+    let mut wrong = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        for twin in [false, true] {
+            let fixture = alias_app(mode, "", "@tanstack/db", "@tanstack/react-db");
+            let root = &fixture.root;
+            // `alias_app` made `node_modules/@tanstack` a directory of links: the stand-in replaces the link, not the fixture.
+            std::fs::remove_file(root.join("node_modules/@tanstack/db")).unwrap();
+            dual_tanstack_db(root);
+            write(
+                &root.join("node_modules/@tanstack/db"),
+                "package.json",
+                "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
+                 \"exports\": {\".\": {\"require\": \"./dist/cjs/index.cjs\", \"import\": \"./dist/esm/index.js\"}}}",
+            );
+            bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+            if !twin {
+                let cjs_user = root.join("node_modules/fx-cjs-user");
+                write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+                write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+                write(
+                    root,
+                    "app/index.tsx",
+                    "import { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+                     export default function Page() { return JSON.stringify([marker, cjs]) }\n",
+                );
+            }
+            let result = run(mode, root, Vec::new(), "").await;
+            if twin {
+                let text = result.unwrap_or_else(|errors| panic!("{mode:?}: the twin failed: {errors:#?}"));
+                if !text.contains("MARKER_DB_ESM") || text.contains("MARKER_DB_CJS") {
+                    wrong.push((mode, twin, "the twin did not take only the import file"));
+                }
+                continue;
+            }
+            let Err(errors) = result else {
+                wrong.push((mode, twin, "the build took one file for both kinds"));
+                continue;
+            };
+            assert_first(
+                mode,
+                &errors,
+                "client_package_two_copies",
+                &[
+                    "@tanstack/db",
+                    "dist/cjs/index.cjs",
+                    "dist/esm/index.js",
+                    "node_modules/fx-cjs-user/index.cjs",
+                    "node_modules/@tanstack/react-db/index.js",
+                ],
+            );
+            let message = &errors[0].message;
+            assert!(!message.contains(root.to_str().unwrap()), "{mode:?}: {message}");
+        }
+    }
+    assert!(wrong.is_empty(), "(mode, twin, why): {wrong:?}");
+}
+
+/// The packages of the dev test of plan nb-nb5: `fx-fb-root`, whose `exports` match no native condition (its main
+/// fields give `rn.js`), and `fx-fb-req`, whose `exports` have only `import` (its `main` is CommonJS); and the route
+/// `app/index.tsx` ([`fallback_app_route`]).
+fn fallback_app(root: &Path, turn: u32) {
+    let fb_root = root.join("node_modules/fx-fb-root");
+    write(
+        &fb_root,
+        "package.json",
+        "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}",
+    );
+    for (file, suffix) in [("main.js", "MAIN"), ("rn.js", "RN"), ("exp.js", "EXP")] {
+        write(&fb_root, file, &format!("export const m = 'MARKER_FXFBROOT_{suffix}'\n"));
+    }
+    let req = root.join("node_modules/fx-fb-req");
+    write(&req, "package.json", "{\"name\": \"fx-fb-req\", \"main\": \"./main.cjs\", \"exports\": {\".\": {\"import\": \"./exp.js\"}}}");
+    write(&req, "main.cjs", "exports.m = 'MARKER_FXFBREQ_MAIN'\n");
+    write(&req, "exp.js", "export const m = 'MARKER_FXFBREQ_EXP'\n");
+    fallback_app_route(root, turn);
+}
+
+/// The specifiers of the `exports_fallback` warnings of `app/index.tsx` in `warnings` that name one of `specifiers`,
+/// each with the number of its warnings.
+fn fallback_counts<'a>(warnings: &[Diagnostic], specifiers: &[&'a str]) -> BTreeMap<&'a str, usize> {
+    let mut counts = BTreeMap::new();
+    for warning in warnings.iter().filter(|w| w.code == "exports_fallback" && w.file.as_deref() == Some("app/index.tsx")) {
+        for specifier in specifiers.iter().filter(|specifier| warning.message.contains(&format!("`{specifier}`"))) {
+            *counts.entry(*specifier).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// Plan nb-nb5: an `exports` miss falls back to the main fields in a build and in a dev session, with one
+/// `exports_fallback` warning each. In the dev session, `fx-fb-root` then gets a `react-native` condition: the next
+/// task takes its `exports` file and warns only for `fx-fb-req`. Before that, a change of its `react-native` field (still a
+/// miss) is taken: the cache of the fallback resolver is cleared on each change.
+#[tokio::test]
+async fn an_exports_miss_falls_back_in_dev_and_follows_a_change() {
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        fallback_app(root, 1);
+        if mode == Mode::Native {
+            let text = built(mode, root, Vec::new()).await;
+            assert!(text.contains("MARKER_FXFBROOT_RN") && text.contains("MARKER_FXFBREQ_MAIN"), "{mode:?}: no main field's file");
+            continue;
+        }
+        let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+        if let Err(errors) = first.build {
+            dev.close().await.unwrap();
+            panic!("{mode:?}: the first build failed: {errors:#?}");
+        }
+        let text = dev.bundle().await.unwrap().build_text.to_string();
+        let first_counts = fallback_counts(&first.warnings, &["fx-fb-root", "fx-fb-req"]);
+        // A miss to a miss: the `react-native` field names another file. Only the fallback resolver reads it, so the
+        // task takes the new file only when its cache was cleared (`build_start` of the change task; `watch_change`
+        // clears it too, so this does not pin that call alone).
+        let fb_root = root.join("node_modules/fx-fb-root");
+        write(&fb_root, "rn2.js", "export const m = 'MARKER_FXFBROOT_RN2'\n");
+        write(
+            &fb_root,
+            "package.json",
+            "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn2.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}",
+        );
+        fallback_app_route(root, 2);
+        let changes = [
+            FileChange { path: fb_root.join("rn2.js"), kind: ChangeKind::Create },
+            FileChange { path: fb_root.join("package.json"), kind: ChangeKind::Update },
+            FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+        ];
+        let moved = dev.change(&changes).await;
+        let moved_result = moved.build.map(|_| ());
+        let moved_text = dev.bundle().await.unwrap().build_text.to_string();
+        // A miss to a hit.
+        write(
+            &fb_root,
+            "package.json",
+            "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn2.js\", \"exports\": {\".\": {\"react-native\": \"./exp.js\"}}}",
+        );
+        fallback_app_route(root, 3);
+        let changes = [
+            FileChange { path: fb_root.join("package.json"), kind: ChangeKind::Update },
+            FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+        ];
+        let task = dev.change(&changes).await;
+        let result = task.build.map(|_| ());
+        let next = dev.bundle().await.unwrap().build_text.to_string();
+        dev.close().await.unwrap();
+        assert!(text.contains("MARKER_FXFBROOT_RN") && text.contains("MARKER_FXFBREQ_MAIN"), "{mode:?}: no main field's file");
+        assert_eq!(first_counts, BTreeMap::from([("fx-fb-req", 1), ("fx-fb-root", 1)]), "{mode:?}: {:#?}", first.warnings);
+        moved_result.unwrap_or_else(|errors| panic!("{mode:?}: the build after the main field change failed: {errors:#?}"));
+        assert!(moved_text.contains("MARKER_FXFBROOT_RN2"), "{mode:?}: the build after the main field change did not take the new file");
+        let moved_counts = fallback_counts(&moved.warnings, &["fx-fb-root", "fx-fb-req"]);
+        assert_eq!(moved_counts, BTreeMap::from([("fx-fb-req", 1), ("fx-fb-root", 1)]), "{mode:?}: {:#?}", moved.warnings);
+        result.unwrap_or_else(|errors| panic!("{mode:?}: the build after the change failed: {errors:#?}"));
+        assert!(next.contains("MARKER_FXFBROOT_EXP"), "{mode:?}: the build after the change did not take the exports file");
+        let next_counts = fallback_counts(&task.warnings, &["fx-fb-root", "fx-fb-req"]);
+        assert_eq!(next_counts, BTreeMap::from([("fx-fb-req", 1)]), "{mode:?}: {:#?}", task.warnings);
+    }
+}
+
+/// The route `app/index.tsx` of [`fallback_app`], which imports `fx-fb-root` and requires `fx-fb-req` (`turn` makes
+/// another text of it).
+fn fallback_app_route(root: &Path, turn: u32) {
+    write(
+        root,
+        "app/index.tsx",
+        &format!(
+            "import {{ m }} from 'fx-fb-root'\nconst req = require('fx-fb-req')\nexport default function Page() {{ return JSON.stringify([m, req.m, {turn}]) }}\n"
+        ),
+    );
+}
+
+/// Plan nb-nb5, R7: a one-copy package that the `import` kind resolves by its `exports` and the `require` kind by the
+/// fallback to its `main` has two files, and the backstop stops the native build with `client_package_two_copies`
+/// (Metro would bundle two copies). Twin: with no `require()` the build takes the `exports` file only.
+#[tokio::test]
+async fn a_one_copy_package_that_falls_back_for_one_kind_stops_the_native_build() {
+    for mode in [Mode::Native, Mode::DevNative] {
+        for twin in [false, true] {
+            let fixture = alias_app(mode, "", "@tanstack/db", "@tanstack/react-db");
+            let root = &fixture.root;
+            // `alias_app` made `node_modules/@tanstack` a directory of links: the stand-in replaces the link, not the fixture.
+            std::fs::remove_file(root.join("node_modules/@tanstack/db")).unwrap();
+            let db = root.join("node_modules/@tanstack/db");
+            write(
+                &db,
+                "package.json",
+                "{\"name\": \"@tanstack/db\", \"main\": \"./dist/cjs/index.cjs\", \"exports\": {\".\": {\"import\": \"./dist/esm/index.js\"}}}",
+            );
+            write(&db, "dist/esm/index.js", "export const marker = 'MARKER_DB_ESM'\n");
+            write(&db, "dist/cjs/index.cjs", "module.exports = { marker: 'MARKER_DB_CJS' }\n");
+            bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+            if !twin {
+                let cjs_user = root.join("node_modules/fx-cjs-user");
+                write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+                write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+                write(
+                    root,
+                    "app/index.tsx",
+                    "import { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+                     export default function Page() { return JSON.stringify([marker, cjs]) }\n",
+                );
+            }
+            let result = run(mode, root, Vec::new(), "").await;
+            if twin {
+                let text = result.unwrap_or_else(|errors| panic!("{mode:?}: the twin failed: {errors:#?}"));
+                assert!(text.contains("MARKER_DB_ESM") && !text.contains("MARKER_DB_CJS"), "{mode:?}: the twin took the wrong file");
+                continue;
+            }
+            let errors = match result {
+                Ok(text) => panic!(
+                    "{mode:?}: the build took both files: ESM {}, CJS {}",
+                    text.contains("MARKER_DB_ESM"),
+                    text.contains("MARKER_DB_CJS")
+                ),
+                Err(errors) => errors,
+            };
+            assert_first(
+                mode,
+                &errors,
+                "client_package_two_copies",
+                &[
+                    "@tanstack/db",
+                    "dist/cjs/index.cjs",
+                    "dist/esm/index.js",
+                    "node_modules/fx-cjs-user/index.cjs",
+                    "node_modules/@tanstack/react-db/index.js",
+                ],
+            );
+            let message = &errors[0].message;
+            assert!(!message.contains(root.to_str().unwrap()), "{mode:?}: {message}");
+        }
+    }
+}
+
+/// Plan nb-nb5 (Review Focus 3): a fallback file that is server code is refused as server code. `node_modules/fx-fb-srv`
+/// is a link to the package `notes`, whose main field names its server file; the app imports it by that name. With an
+/// `exports` miss the fallback takes the main field's file and the guard of server code speaks
+/// (`server_code_imported`), as for the twin with no `exports`.
+#[tokio::test]
+async fn an_exports_fallback_to_server_code_is_refused_as_server_code() {
+    for mode in [Mode::Native, Mode::DevNative] {
+        for exports in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let packages = notes_and_extra(root, "export default function E() { return 'MARKER_EXTRA' }\n", false);
+            write(root, "packages/notes/server/util.ts", "export const m = 'MARKER_REFUSED'\n");
+            let fields = if exports { ", \"exports\": {\".\": {\"node\": \"./schema.ts\"}}" } else { "" };
+            write(root, "packages/notes/package.json", &format!("{{\"name\": \"fx-fb-srv\", \"main\": \"./server/util.ts\"{fields}}}"));
+            std::os::unix::fs::symlink(root.join("packages/notes"), root.join("node_modules/fx-fb-srv")).unwrap();
+            write(root, "app/index.tsx", "import { m } from 'fx-fb-srv'\nexport default function Page() { return m }\n");
+            let Err(errors) = run(mode, root, packages, "").await else { panic!("{mode:?} exports {exports}: the build took server code") };
+            assert!(!format!("{errors:?}").contains("MARKER_REFUSED"), "{mode:?} exports {exports}: {errors:#?}");
+            assert_first(mode, &errors, "server_code_imported", &["app/index.tsx"]);
+            assert!(!format!("{errors:?}").contains(root.to_str().unwrap()), "{mode:?} exports {exports}: {errors:#?}");
+        }
+    }
 }
 
 /// G47, R3: three files of one entry, and the message names all of them, each with its importer, in the order of their

@@ -9,6 +9,7 @@
 use crate::data_support;
 use crate::support;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,7 +185,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
     Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: (*code).to_string(), map: None })
+            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: support::fingerprinted(code), map: None })
             .collect(),
         packages: entries
             .iter()
@@ -255,7 +256,6 @@ fn server_with(settings: PoolSettings) -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         hook_limits,
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access(&["alpha", "beta"]))),
         ..Options::default()
     };
@@ -345,8 +345,11 @@ impl Server {
 
     /// The entries of `alpha/seen` (`collection:op:origin` of each `after` run), sorted, after the `after` runs settle.
     fn seen(&self) -> Vec<String> {
-        let settled = support::tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, self.pool.settled()).await });
-        assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, self.pool.counts());
+        support::tokio_runtime().block_on(async {
+            let after = support::after_runner(&self.pool, &self.db);
+            support::settle(&after).await;
+            assert_eq!(after.after_failures(), (0, 0), "an after run failed");
+        });
         self.entries("alpha/seen")
     }
 
@@ -562,7 +565,7 @@ fn the_hook_writes_commit_with_the_delete() {
     let report = server.delete(Delete { to: Some(heir()), ..Delete::keep(json!({ "case": "commit" })) }).unwrap();
     assert_eq!((server.log("alpha"), server.log("beta")), (vec!["alpha".to_string()], vec!["beta".to_string()]));
     assert_eq!(server.note_owner(), "heir");
-    assert_eq!(report.reassigned, [("alpha/notes.owner".to_string(), 1)].into());
+    assert_eq!(report.reassigned, BTreeMap::from([("alpha/notes.owner".to_string(), 1)]));
     let written = |count| Some([("written".to_string(), count)].into());
     assert_eq!((report.packages.get(&name("alpha")).cloned(), report.packages.get(&name("beta")).cloned()), (written(1), written(1)));
 
@@ -656,7 +659,7 @@ fn counts_reach_the_answer() {
 fn dry_run_is_visible_and_rolls_back() {
     let server = server();
     let report = server.delete(Delete { to: Some(heir()), dry_run: true, ..Delete::keep(json!({ "case": "commit" })) }).unwrap();
-    assert_eq!(report.reassigned, [("alpha/notes.owner".to_string(), 1)].into());
+    assert_eq!(report.reassigned, BTreeMap::from([("alpha/notes.owner".to_string(), 1)]));
     assert_eq!(report.packages.len(), 2, "{:?}", report.packages);
     server.unchanged();
     let server = self::server();

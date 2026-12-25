@@ -94,7 +94,7 @@ fn access() -> ferrobase_data::PackageAccess {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
+    crate::support::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
 
 fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {

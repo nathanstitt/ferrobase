@@ -105,6 +105,15 @@ The owner answered the items of section 31 on 2026-12-17. These answers are bind
 4. **Groups are a core feature.** A new small core part, `core-groups`, adds the core collections `groups` and `group_members` with rules, for each package. The mail package uses them and does not own groups (sections 9.1, 9.2, 29).
 5. **Formats accepted.** The listener names, the index field `delivered_to`, the state rows for each message and user (replaced by one shared row for each message, owner decision 2026-12-22, section 34), the UID scheme, the DKIM selector names, and the settings, registry and schema formats are accepted as written.
 
+### 5.2 Owner answers of 2026-12-23 (mail-3)
+
+The owner answered the questions of mail-3 on 2026-12-23. These answers are binding. Section 34 (mail-3) gives the details.
+
+1. **Q1: a core change.** Core gets `PackageFiles::temp()`. DATA and BDAT spool to it.
+2. **Q2: no vendored `mail-auth`.** The package uses the published `mail-auth` 0.17.3. The package's DNS fills its caches before the checks.
+3. **Q3: no `aws-lc-rs`.** `mail-auth` uses the feature `rust-crypto`.
+4. **Q4: a header section that is too large.** Port 25 refuses it with `552 5.3.4`. The webhook path stores it as `junk` with the reason `header_too_large`. This changes ruling 5 of section 30.
+
 ## 6. The package
 
 ### 6.1 The declaration
@@ -118,7 +127,7 @@ The owner answered the items of section 31 on 2026-12-17. These answers are bind
 | `peer_versions` | None. `dav` names `mailproto` as an optional peer, not the reverse (section 22.1) |
 | `schema` | `schema.ts` in the crate, compiled JSON checked in (packages-4, section 12.3). Section 9 |
 | `migrations` | `0001_mail.sql` (collections, private tables, the FTS objects of 1d) |
-| `private_tables` | `_mailproto_dkim_keys`, `_mailproto_queue`, `_mailproto_queue_rcpts`, `_mailproto_imap_folders`, `_mailproto_imap_uids`, `_mailproto_imap_vanished`, `_mailproto_send_log`, `_mailproto_mta_sts`, `_mailproto_webhook_events` (section 9.3) |
+| `private_tables` | `_mailproto_dkim_keys`, `_mailproto_queue`, `_mailproto_queue_rcpts`, `_mailproto_imap_folders`, `_mailproto_imap_uids`, `_mailproto_imap_vanished`, `_mailproto_send_log`, `_mailproto_mta_sts`, `_mailproto_webhook_events`, `_mailproto_cursors`, `_mailproto_after_commit` (section 9.3) |
 | `registries` | `mailproto.filters`, `mailproto.delivered`, `mailproto.beforeSend`, `mailproto.extract` (section 23) |
 | `config` | Section 27 |
 | `secrets` | `relay.password`, `postmark.serverToken`, `postmark.webhookSecret`, `rspamd.password` (section 27) |
@@ -636,10 +645,12 @@ In one transaction for each target mailbox:
 
 ### 15.3 After the commit
 
+The work after the commit is durable and runs at least once (controller ruling of 2026-12-18; plan mail-3, ruling 24; section 34). The transaction of the copies also writes one `_mailproto_after_commit` row for each piece of work. A task of the package runs the rows after the reply, and at each start runs the rows that remain. A crash after a call and before the delete of its row runs that call again, so each receiver must accept a repeat.
+
 - The `mailproto.delivered` registry (section 23.2) with the message id and the mailbox. A failure is logged and does not undo the delivery.
 - The iTIP hand-off (section 22.1).
 - The push batch (section 22.2).
-- The IDLE wake-up (section 18.8) comes from `follow()`, so a write by any path wakes the sessions.
+- The IDLE wake-up (section 18.8) comes from `follow()`, so a write by any path wakes the sessions. It has no row.
 
 ### 15.4 Thread summaries
 
@@ -1047,6 +1058,7 @@ When part 2d makes RPCs, the user routes become RPCs with the same bodies.
 | `451 4.7.1` | A filter `tempfail` (ClamAV or rspamd failure with `tempfail`) |
 | `452 4.2.2` | A full mailbox at RCPT |
 | `452 4.5.3` | Too many recipients |
+| `452 4.3.1` | The SMTP spool is full: `spoolBudget` is used up, or the free disk space of the files root is below `spoolFreeMargin` (mail-3, section 34) |
 | `454 4.7.0` | The sign-in throttle; a full hash queue |
 | `501 5.5.4` | A bad argument |
 | `503 5.5.1` | A bad command order |
@@ -1055,9 +1067,10 @@ When part 2d makes RPCs, the user routes become RPCs with the same bodies.
 | `550 5.1.1` | An unknown recipient |
 | `550 5.7.1` | Relay access denied; a DNSBL listing; a DMARC reject; a filter `reject`; a sender or From address not allowed |
 | `552 5.2.2` | Over quota at submission |
-| `552 5.3.4` | Over `maxMessageBytes` |
+| `552 5.3.4` | Over `maxMessageBytes`; on port 25, a header section that is too large: over 256 KiB or over 65,536 fields (owner answer Q4 of mail-3, sections 5.2 and 34) |
 | `554 5.4.6` | A mail loop |
 | `554 5.7.1` | A virus |
+| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11; mail-3, section 34) |
 
 ### 25.2 IMAP responses
 
@@ -1121,6 +1134,8 @@ Each key is `pkg.mailproto.<key>` (env `FERROBASE_PKG_MAILPROTO_<KEY>`). **[hard
 | `outbound` | `direct`, `relay`, `postmark` | required | Section 16.1 |
 | `inbound` | `smtp`, `webhook` | `smtp` | Section 13.1 |
 | `maxMessageBytes` | int | `26214400` | Section 25.4 |
+| `spoolBudget` | int | `419430400` (at least `maxMessageBytes`) | The most bytes of all SMTP spool files at one time (mail-3, section 34) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` (mail-3, section 34) |
 | `maxRecipients` | int | `100` | Section 12.1 |
 | `maxReceivedHeaders` | int | `100` | Section 12.1 |
 | `maxIndexedParts` | int | `256` | Section 10.2 |
@@ -1244,7 +1259,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 2. Ruling: the four listener names `smtp`, `submission`, `submissions`, `imaps`, with their TLS modes in the declaration **[hard]** — the operator writes them in `listeners.bind`; the IANA service names say what each is — a rename breaks each deployment's configuration.
 3. Ruling: the trace headers that the package adds are the same for each recipient of one transaction, and the per-copy address is the index field `delivered_to`, not a `Delivered-To` header **[hard]** — one blob for each received message is the owner's storage rule — a client that reads `Delivered-To` to pick an identity does not find it.
 4. Ruling: an Authentication-Results header with our `authserv-id` is removed before the store — RFC 8601, section 5 requires it, and a forged header would mislead clients that read it — the only change of received bytes; a DKIM signature that covered such a header (very rare) fails a later verification.
-5. Ruling: a message that does not parse is stored with what could be read, never dropped — mail loss is worse than a poor index — a hostile message can make an index row with few fields.
+5. Ruling: a message that does not parse is stored with what could be read, never dropped — mail loss is worse than a poor index — a hostile message can make an index row with few fields. **Changed** by owner answer Q4 of mail-3 (section 34): a header section above 256 KiB is refused on port 25 with `552 5.3.4 Header section too large`; the webhook path stores it as `junk` with the reason `header_too_large`.
 6. Ruling: `used_bytes` is kept by the package in the transaction of each insert and delete of a message — a sum query at each delivery is too slow for a large mailbox — a bug can make the count drift; a repair job (`POST /api/mailproto/reconcile`) computes it again.
 7. Ruling: a copy counts against each mailbox that holds it, although the blob is stored one time — a quota is a promise to the mailbox and must not change when another mailbox deletes its copy — the disk use can be lower than the sum of quotas.
 8. Ruling (changed by the owner decision of 2026-12-22): the state is one row for each message, shared by the members of its mailbox (folder, flags, labels, Sent, snooze and mute); a draft and its row are shared too (owner decision of 2026-12-22, drafts are shared, section 34); `thread_states` is one summary for each thread, derived by the package; the IMAP UID maps are for each mailbox **[hard]** — IMAP flags and folders are for each message; a thread row cannot say which messages are read; one row for each message keeps the cost of a delivery independent of the member count and needs no backfill — members do not keep their own read marks: a read, a move or a delete by one writer is a change for all; this is a parity change from tinycld, which keeps thread state for each user (section 4); the summary lags a web write by one batch.
@@ -1276,7 +1291,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 34. Ruling: the throttle class L counts each accepted connection by address for all mail listeners, also port 25 — one rule for all listeners (3c) — a busy sending server (a large provider) that opens more than 600 connections in 5 minutes from one address is refused for a while and retries; the operator can raise `listen.maxPerAddress` but not class L.
 35. Ruling: a listener's STARTTLS checks that no byte follows the command before the handshake — CVE-2011-0411 — none.
 36. Ruling: the DNSBL list is empty by default — public resolvers are often refused by DNSBL operators, and some zones need an agreement — a new server has no DNSBL until the operator sets one.
-37. Ruling: the push batch buffers are in memory — a restart loses at most one batch of notifications, and a durable buffer costs a write for each message and member — some new mail after a restart gives no push.
+37. **Reversed** by the controller ruling of 2026-12-18 (plan mail-3, rulings 23 and 24; section 34): the push batch is durable. Each entry has a `_mailproto_after_commit` row of kind `push`, written in the transaction of the copy, and a start loads the rows into the batch again. The cost is one insert and one delete for each entry; a crash between a push and the delete of its rows sends that push again. The earlier text, for the record: Ruling: the push batch buffers are in memory — a restart loses at most one batch of notifications, and a durable buffer costs a write for each message and member — some new mail after a restart gives no push.
 
 ## 31. For the owner
 
@@ -1454,7 +1469,56 @@ This section lists what each part builds. Each part adds a "Built in" line and t
     - The duplicate check compares a draft with the drafts of the same mailbox, of any author (section 15.2).
     - The delete gate of a user delete is `writer(mailbox)` only, also for a draft (the open item above).
     - A send with `draft` and a draft `PUT` check, at send or save time, that the row is a draft and that the draft's mailbox is the identity's mailbox; else 404 and the draft stays (section 16.10). With no author term, this check binds the draft id to the caller; with the identity check (a writer, not a guest, else 403 `mail_not_sender`) it makes the caller a writer of the draft's mailbox.
-- mail-3: not built. The result of the `mail-auth` resolver spike goes here.
+- mail-3: built in branch `mail-3` (PR #159; plan `docs/plans/2026-12-18-mail-3.md`). The listener `smtp` serves inbound mail on port 25. Where a decision below differs from the text above, this list decides. The plan's rulings have their full text in the plan.
+  - **The `mail-auth` resolver spike (B1).** The published `mail-auth` 0.17.3 checks a message with no network. Each check takes `Parameters::with_cache`. Before the checks, the package's `DnsBridge::prepare` fills the TXT, MX, A, AAAA and PTR caches from the package's `Dns`. Each message has three cache sets: SPF and iprev; the DKIM and ARC keys; DMARC. The reason: one cache keeps only the first parsed kind of a name. The resolver of `mail-auth` has no name server and reads no hosts file. So a read that the caches do not hold opens no socket and gives `temperror`. There is no vendored copy and no `Lookup` seam (owner answer Q2: no vendoring). The costs:
+    - The walk copies the lookup order of the 0.17.3 code. An upgrade must compare it.
+    - The lookups are sequential.
+    - A message has at most 100 lookups (`MAX_LOOKUPS`). The From domain's DMARC and its aligned SPF and DKIM come first.
+    - A message has one time budget of 30 s (`AUTH_DEADLINE`).
+    - The PTR lookups of SPF (`ptr` and `%{p}`) have a budget of 5 s for each message (`PTR_BUDGET`; B-I2 of the final review). After it, a PTR lookup is "no name", never `temperror`. `mail-auth` reads a PTR error as "no match", so a slow PTR zone cannot stop the DMARC action.
+    - The PTR budget also covers the A and AAAA lookups of the PTR names. A lookup that the budget cut is not kept as failed. A later term that is not PTR-based looks up the name again, under `AUTH_DEADLINE`.
+    - The From domains that `mail-auth` reads stop at `MAX_FROM_DOMAINS` (4).
+  - **DMARC `temperror` (security C41, changed in the final fix round).** The sender controls its own DNS, so it can make any SPF or DKIM lookup time out. A DMARC `temperror` of the From domain with `p=reject` or `p=quarantine` gets `451 4.7.1` on port 25. A `temperror` whose policy is not known (the `_dmarc` lookup failed) gets the same reply. On the webhook path the copy goes to `junk`. The reason is `dmarc_temperror`, and one `info` line `mail_dmarc_temperror` names the message id. A trusted ARC pass clears it. A `temperror` with `p=none` or no record has no action.
+  - Known limit: the SPF void-lookup limit of RFC 7208 4.6.4 (a SHOULD) is not applied. `mail-auth` 0.17.3 has none, and a walk that stops early makes misses.
+  - **Crypto (B2; owner Q2, Q3).** `mail-auth` is `=0.17.3` with `default-features = false` and the features `rust-crypto`, `dns-hickory` and `arc`. `mail-auth` has no `ring` feature since 0.14. Its other provider is `aws-lc-rs` (refused, Q3). 0.17.3 is the first version whose `rust-crypto` uses `rsa` 0.10. So the lock has one `rsa` (0.10.0). `dns-hickory` is needed to compile and uses the workspace `hickory-resolver` 0.26.4 (one version of `hickory-resolver` and of `hickory-proto`). `mail-auth` brings no `aws-lc-rs` and no `openssl`. The DKIM verifier gives `pass` for a 1024-bit and a 2048-bit RSA key and for Ed25519. `smtp-proto` is `=0.2.5`.
+  - **Core change (owner answer Q1).** `PackageFiles::temp()` gives a file of mode 0600 in the temp area of the files root. The file is removed on drop, and at the next start after a crash. DATA and BDAT spool to it. This differs from "no core crate changes" for this part.
+  - **Core change.** `ferrobase-js` has the additive `Pool::call_registry_withheld` (and the `PackagePool` wrapper). A failed entry writes its log line with the registry name and a fixed code. The line has no throw text and no stack. `mailproto.filters`, `mailproto.delivered` and `mailproto.extract` use it (security C50). The other registry calls are not changed.
+  - **The reply `555 5.5.4` (B3, Task 2).** A MAIL or RCPT parameter that the server does not know or offer gets `555 5.5.4` (RFC 5321 4.1.1.11). It does not get `501 5.5.4`. Examples are DSN, `AUTH=`, REQUIRETLS and BINARYMIME. This adds a row to section 25.1. A port-25 `AUTH` gets `502 5.5.1`.
+  - Ruling 5: a command line is at most 4096 bytes with its CRLF; a longer line gets `500 5.5.2` and the connection closes. The end mark of DATA is CRLF-strict (`.` LF and LF `.` CRLF do not end the data).
+  - Ruling 7: DATA and BDAT spool to `PackageFiles::temp()`. Over `maxMessageBytes`, DATA reads and drops the rest and answers `552 5.3.4`. A BDAT chunk that alone is over `maxMessageBytes` gets `552 5.3.4` and the session closes (the bytes of an unread chunk cannot be skipped). At most 4 messages (`MAX_PARALLEL_DATA`) are in memory at the end of the data. The wait for a place has a bound of 5 minutes (`DATA_PLACE_WAIT`, half of the 10 minutes of the client; M3 of the final review), then `451 4.3.0`.
+  - **The spool budget (A-I1 of the final review).** All spool files of the instance hold at most `spoolBudget` bytes at one time (default 400 MiB). A write over the budget ends the message with `452 4.3.1`. When the budget is used up, `DATA` and the first `BDAT` chunk get `452 4.3.1` at once. They also get `452 4.3.1` when the free space of the files root is below `spoolFreeMargin` (default 1 GiB). The free space is read with `statvfs` on a blocking thread. Each remove of a spool file on an async path runs on a blocking thread too (A-I2).
+  - **HELO (A-M2 of the final review).** After `HELO`, the session offers no extension. The `Received` field says `SMTP`. `BDAT` gets `503 5.5.1`, and each `MAIL` parameter gets `555 5.5.4`.
+  - Ruling 10: the checks at RCPT are, in order:
+    - the count (`452 4.5.3`);
+    - the DNSBL (`550 5.7.1`). `postmaster@`, `abuse@`, a sub-address of one and the bare `<Postmaster>` are exempt;
+    - the routing (`550 5.7.1` relay, `550 5.1.1`, `451 4.3.0`);
+    - the quota (`452 4.2.2`). A group is refused only when no member mailbox has room. A failed room read of one member does not refuse the group when another member has room.
+  - Ruling 11 and spec ruling 36: the DNSBL list stays empty by default. An answer in `127.255.255.0/24` is a refused query, not a listing (one `warn` line `mail_dnsbl_refused` for each zone in 10 minutes at most). At most 16 zones. The reason code is `dnsbl_` and the zone, lower case, `_` for each byte outside `[a-z0-9_]`, cut to 64 bytes.
+  - Ruling 14: the built-in scores are constants of `filters/builtin.rs`:
+    - no `Date` 1; no `Message-ID` 1;
+    - a `From` of our domain that fails DMARC 5;
+    - a display name with an address of another domain 2;
+    - an executable attachment name 4;
+    - more than 50 `To` and `Cc` addresses 2;
+    - a body of one IP link 3.
+  - The limits of ruling 14: the IP link must be a dotted IPv4 address or an IPv6 literal. The executable check reads only the file names. Our domains match exactly. Each reason code is made by `ReasonCode::new` (1 to 64 bytes of `[a-z0-9_]`); the step codes use `_` (`clamav_tempfail`, `rspamd_error`, `rspamd_soft_reject`).
+  - Ruling 16: the result keeps the action of a step apart from the score. The thresholds apply one time, after the last step, and never lower an action. On port 25 a `reject`, `tempfail` or `virus` action ends the chain. On the webhook path no action ends it. So ClamAV scans the stored copy of a DMARC reject. The registry sees the copy of an rspamd soft reject or greylist. A ClamAV or rspamd failure with `onError = tempfail` ends the chain on both paths.
+  - Ruling 17: `tempfail` is `451 4.7.1`; `reject` is `550` with the code of the step (default `5.7.1`); `discard` is `250` with nothing stored. `From` fields of more than one domain are always `550 5.7.1 Multiple From domains` (webhook: `junk`).
+  - Ruling 20 (T10-b, T10-c, T10-d, T10-e, M-2): a `mailproto.filters` answer never lowers the action or the score. It sees the verdict before the thresholds, and the auth results after the ARC override. The result check refuses an `smtpCode` whose class differs from the verdict. It also refuses the reserved reason codes: `virus`, `header_too_large`, the DMARC and heuristic codes, and the prefixes `clamav_`, `rspamd_`, `registry_` and `dnsbl_`. The input `headers` is an object of lower-case names, each with its values in message order, unfolded, at most 64 KiB, with no trace block.
+  - **Owner answer Q4 (changes spec ruling 5).** Port 25 refuses a header section above 256 KiB with `552 5.3.4 Header section too large`. The webhook path stores it: the verdict goes up to `junk` (a virus stays), with the reserved reason `header_too_large`, and DMARC is `permerror`. The size, empty and loop checks apply on both paths. A header section of more than 65,536 fields is too large too (B-I1 of the final review): `mail-parser` skips the fields after its limit. The `From` domains that `mail-auth` reads are added to the domains of the index, for the DMARC policy and the count of `From` domains.
+  - **One transaction for all copies (Task 11, carry 1; changes plan ruling 22).** The copies of one message and their after-commit rows are in ONE `PackageData::batch_also`. A failed read or write gives `451 4.3.0`, and no copy stays. The retry of the sender stores each copy one time. There is no "stored copies stay". The blob of a failed try has no index row, and the files trim removes it. The room of each mailbox is read before the transaction. So parallel deliveries can take a mailbox over its quota (accepted, Task 11 M1). The most is `MAX_PARALLEL_DATA` (4) messages plus the webhook calls in flight, each up to `maxMessageBytes`.
+  - **R-MAIL-2 (the dedupe of the inbound path; T11-a, T11-b, M2).** A relay retry has a new trace block, so the blob hash of section 15.2 step 1 does not find it. On the inbound path, a copy is a duplicate only in one case. Its mailbox has an inbound row of the last 7 days with the same `message_id` and `dkim_b`. The key `dkim_b` comes from the first DKIM signature that passes, with these properties:
+    - its `d=` is the From domain or a subdomain;
+    - it has no `l=`;
+    - its `h=` covers `Message-ID` and `From`.
+  - The key is the base64 `b=` of that signature, then `:`. Then comes the SHA-256 (lower-case hex) of the header block of the received bytes. With no key, the copy is always stored. A retry whose copies are all duplicates stores no blob (M1 of the final review). Two copies of one signed message that arrive at the same time can both be stored. This is the safe failure (M10).
+  - **R-MAIL-1** (a router-fronted shard: no greeting, no STARTTLS) is carried to mail-6. `TlsInfo::started_in_front` was not on `main` when Task 3 started.
+  - Ruling 23 and spec ruling 37 (reversed): the push batch is durable. Each entry has a `push` row; the drain deletes the rows after the push call; a start loads the rows again. At most 100 entries of a user keep their text. A refused push is one `warn` line `mail_push_failed`, and its rows are deleted.
+  - Ruling 24 (controller ruling of 2026-12-18; section 15.3): after-commit work is durable and runs at least once. The rows are written in the transaction of the copies. The runner retries a busy row after 1, 5, 15 and 30 minutes, then each hour. It drops a row older than 24 h at a retry (`mail_after_commit_dropped`). A `mailproto.delivered` entry must accept a repeat. `AfterCommitHook` (`kind`, `wants`, `run`) is the hand-off point of mail-8 (iTIP); the list of hooks is empty in this part.
+  - The push drain (C-I1 and M3 of the final review): the drain reads the push users of each mailbox again. It drops the entry of a user who is no longer a member, is a guest or deleted, or has `profiles.notify` other than `all`. A stop ends a drain that runs; its rows stay for the next start.
+  - The stop: the handle stops the listeners before the tasks (Task 13 review m5). So a session in DATA completes while the after-commit runner still runs. The grace of 5 s bounds that wait. A delivery cut after its commit gets no reply, and the client sends it again. An unsigned message can then be stored two times.
+  - Tests: the server-level filter tests (G2-G5, ruling T10-a) and push tests (N4-N6, ruling T12-a) moved to Task 13. The reason: the listener `smtp` was a placeholder until then.
+  - Later parts: the webhook route of `inbound = webhook` is mail-5 (it calls `receive` with `InboundPath::Webhook`); `mailproto.beforeSend` is mail-4 (the send gate, which mail-6 uses).
 - mail-4: not built. The result of the `lettre` low-level spike goes here.
 - mail-5: not built.
 - mail-6: not built.

@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { CLAIM_PATH, startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
 
@@ -148,14 +148,15 @@ it('hooks.settled waits for an after hook', async () => {
         // Not yet.
     }
     let answered = false
-    const settled = server.hooks.settled().then(() => {
+    const settled = server.hooks.settled().then((counts) => {
         answered = true
+        return counts
     })
     for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
     expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
     const opened = await server.fetch('/api/notes/open/w1', { method: 'POST' })
     expect(await opened.json()).toEqual({ opened: true })
-    await settled
+    expect(await settled).toEqual({ afterFailed: 0, afterAttemptsFailed: 0 })
     expect(await mark(server, 'w1')).toBe('done')
 })
 
@@ -392,6 +393,46 @@ it('signIn of a role that is not a role name rejects with the answer of the serv
     await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
 })
 
+it('mail gives a mail of server code with its recipients, headers and attachments, with bcc only in the envelope', async () => {
+    const server = await start()
+    const sent = await server.fetch('/api/notes/mail', { method: 'POST' })
+    expect(sent.status).toBe(200)
+    await sent.body?.cancel()
+    const [mail] = await server.mail({ kind: 'app' })
+    if (mail === undefined) throw new Error('the server captured no mail')
+    expect(mail.recipients?.to).toEqual([{ address: 'ann@example.test', name: 'Ann' }])
+    expect(mail.recipients?.bcc).toEqual([{ address: 'bob@example.test' }])
+    expect(mail.headers).toEqual({ 'Auto-Submitted': 'auto-replied', 'X-Ferrobase-Origin': 'package/notes', 'X-Harness-Loop': 'h.example' })
+    expect(mail.fromName).toBe('Harness')
+    expect(mail.attachments?.[0]).toMatchObject({ name: 'a.txt', type: 'text/plain', bytes: 2 })
+    expect(mail).not.toHaveProperty('from_name')
+})
+
+it('mail rejects a mail with a field of a wrong type', async () => {
+    const server = await start()
+    const good = { to: 'ann@example.test', kind: 'app', subject: 'Hello', text: 'Hi', html: null, link: null, replyTo: null }
+    const answers = [
+        { ...good, attachments: [{ name: 'a.txt', type: 'text/plain', bytes: '2', sha256: 'ab' }] },
+        { ...good, attachments: [{ filename: 'a.txt', content_type: 'text/plain', bytes: 2, sha256: 'ab' }] },
+        { ...good, recipients: { to: [{ address: 1 }] } },
+        { ...good, recipients: { to: [{ email: 'ann@example.test' }] } },
+        { ...good, subject: 3 },
+        { ...good, link: 4 },
+        { ...good, fromName: 5 },
+        { ...good, headers: { 'X-A': 6 } },
+    ]
+    try {
+        for (const mail of answers) {
+            vi.stubGlobal('fetch', async () => Response.json({ mails: [mail], dropped: [] }))
+            await expect(server.mail()).rejects.toThrow(/\/_test\/mail answered/)
+        }
+        vi.stubGlobal('fetch', async () => Response.json({ mails: [good], dropped: [] }))
+        expect(await server.mail()).toEqual([good])
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
 // The Task 5 review of plan test-e2e: each `/_test` call needs the control token of the ready line. A call with no token or
 // with another one is refused with 403 `forbidden`; the harness sends it, so its own calls pass.
 it('a control call with no control token or a wrong one is refused', async () => {
@@ -455,12 +496,22 @@ it('mail, push, stats, records and a browser session', async () => {
     const server = await start()
     for (const to of ['a@example.test', 'b@example.test']) {
         const sent = await server.fetch(`/api/notes/mail/${to}`, { method: 'POST' })
-        expect(await sent.json()).toEqual({ transport: 'capture', code: null })
+        expect(await sent.json()).toEqual({ transport: 'capture', code: null, recipients: 1, refused: [] })
     }
     expect((await server.mail()).map((mail) => mail.to)).toEqual(['a@example.test', 'b@example.test'])
     const toA = await server.mail({ to: 'a@example.test', kind: 'app' })
     expect(toA).toEqual([
-        { to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null },
+        {
+            to: 'a@example.test',
+            kind: 'app',
+            subject: 'Hello',
+            text: 'Hello a@example.test',
+            html: null,
+            link: null,
+            replyTo: null,
+            recipients: { to: [{ address: 'a@example.test' }] },
+            headers: { 'Auto-Submitted': 'auto-generated', 'X-Ferrobase-Origin': 'package/notes' },
+        },
     ])
     expect(await server.mail({ kind: 'invite' })).toEqual([])
     expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 0 })

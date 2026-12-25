@@ -78,9 +78,15 @@ fn schema() -> Schema {
     Schema::from_compiled(&notes(), SCHEMA).unwrap()
 }
 
-/// The limits that `serve` gives a frame call at most: 2 s for the call and 1 s for a place, on the held timer.
+/// The limits that `serve` gives a frame call at most: 2 s of CPU time for the call with a wall backstop of 6 s, and 1 s
+/// for a place, on the held timer.
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(2), stream_call: Duration::from_secs(2), wait: Duration::from_secs(1) }
+    RouteLimits {
+        call: Duration::from_secs(2),
+        call_wall: Duration::from_secs(6),
+        stream_call: Duration::from_secs(2),
+        wait: Duration::from_secs(1),
+    }
 }
 
 fn alice() -> RouteIdentity {
@@ -115,12 +121,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -369,7 +370,9 @@ fn a_slow_function_runs_out_of_time_and_gives_none() {
     let server = server(FORMS);
     let task = server.spawn_policy("/p/forms/slow", limits());
     server.pool.wait_for_requests_for_tests("wait:never", 1);
-    server.timer.advance(Duration::from_secs(3));
+    // The function waits off the CPU, so the wall backstop of the call ends it (ruling 15 of g88): 6 s, three times the
+    // CPU limit of 2 s.
+    server.timer.advance(Duration::from_secs(7));
     server.pool.wake_limits_for_tests();
     assert_eq!(server.finish(task), FrameAncestors::None);
     let failures = server.failures();

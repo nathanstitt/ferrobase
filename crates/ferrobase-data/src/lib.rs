@@ -5,6 +5,7 @@
 //! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
 //! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan, [`Database::query_keys`] and [`Database::query_keys_delta`] for the rows whose key field is one of a set of values, and [`Database::expand_rows`] for the related rows of given rows) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
+mod after_rows;
 pub mod aggregate;
 pub mod audit;
 pub mod audit_read;
@@ -59,6 +60,7 @@ mod users_fields;
 mod wire;
 mod write_key;
 
+pub use after_rows::{AfterSet, HookRef};
 pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
@@ -90,14 +92,14 @@ pub use expand::{
 pub use expr::{Expr, ExprError, SessionField};
 pub use grants::{Capability, Grants, PackageGrants, is_listener_name};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
-pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob, QueuedJob};
+pub use jobs::{ClaimedJob, JobEnd, JobKind, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob, QueuedJob};
 pub use keys::{KeyError, KeyField};
 pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{
     APP_PACKAGE, BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker,
-    UserId, first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
+    UserId, after_run_ulid, first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
 };
 pub use offboard::{
     MAX_COUNT, MAX_COUNT_KEYS, OffboardCounts, OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan, OffboardReport,
@@ -134,7 +136,7 @@ pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
     HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
-    WriteSource, Written, write_error,
+    WriteSource, Written, call_backstop, hook_wall_default, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

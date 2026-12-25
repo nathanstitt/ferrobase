@@ -13,6 +13,7 @@
 //!   chunks.
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -38,7 +39,7 @@ use rolldown::{
         PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
+use rolldown_common::{ImportKind, Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
 use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
@@ -1053,6 +1054,22 @@ impl ServerModulePlugin {
         Some(self.entry_of(ctx, importer, importer_package, specifier, query, &label, judged).await)
     }
 
+    /// The file of the import `specifier` of `importer` for the step of the `after` fingerprints: the resolve of the bundle,
+    /// through this plugin's `resolve_id` (the map of the packages and its refusals), before the step reads the file.
+    /// `None`: the import has no file (it does not resolve, or it is external or virtual).
+    ///
+    /// # Errors
+    /// The refusal of `resolve_id`, which it also records for the report of the build.
+    async fn step_import(&self, ctx: &PluginContext, importer: &Path, specifier: &str) -> anyhow::Result<Option<PathBuf>> {
+        let options = PluginContextResolveOptions { import_kind: ImportKind::Import, skip_self: false, ..Default::default() };
+        let importer = importer.to_string_lossy();
+        let Ok(found) = ctx.resolve(specifier, Some(&importer), Some(options)).await? else { return Ok(None) };
+        if found.external.is_external() || found.id.starts_with('\0') {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(split_query(&found.id).0)))
+    }
+
     /// The judgement of [`Self::entry_step`], before the resolve: the importer as an error names it, the query of the
     /// import (none for `?optional`), and the judgement. `None`: the map does not judge the import.
     fn judged<'s>(
@@ -1390,8 +1407,15 @@ impl Plugin for ServerModulePlugin {
     /// namespace of the entry or `undefined`, and a type-only import of a package of the map is blanked, which the
     /// option `only_remove_type_imports` would keep as a bare import (ruling 18). The lines stay where they are, so the
     /// map of the module is kept.
-    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code, Side::Server) {
+    ///
+    /// Before it, on the same files, the fingerprint step (`after_hooks`, ruling B of g88) gives each
+    /// `hooks.after` call the hash of the source text of its function. It reads the text before TypeScript is removed,
+    /// and it adds no line either.
+    async fn transform(&self, ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        // The two steps each need a text that a quick search finds: the other modules pay no read of the file system.
+        if args.id.starts_with('\0')
+            || !(self.imports.wants_optional_step(args.code, Side::Server) || args.code.contains("ferrobase:server"))
+        {
             return Ok(None);
         }
         let file = Path::new(split_query(args.id).0);
@@ -1401,20 +1425,70 @@ impl Plugin for ServerModulePlugin {
         if importer_package.is_none() && !self.is_shell_file(&canonical) {
             return Ok(None);
         }
-        let label = self.owners.name(&canonical);
-        let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
         // The syntax of the server's own parse: `.js` with no JSX.
         let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
-        match optional::rewrite(source_type, &label, args.code, &judge) {
+        let label = self.owners.name(&canonical);
+        // The step reads the files of the imports that name a hook: each read is a watch file of this module, so an edit
+        // of an imported hook builds this module again, with the new hash.
+        let read = |path: &Path| {
+            ctx.add_watch_file(&path.to_string_lossy());
+            std::fs::read_to_string(path).ok()
+        };
+        // The label of a file in a hash is the name of its canonical path, as `label` above: a symlink in the path of a
+        // module or of an import does not change the hash. The imports still resolve from `file`, as the bundle resolves
+        // them.
+        let name = |path: &Path| self.owners.name(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        // The step is synchronous, and an import resolves as the bundle resolves it (this plugin's `resolve_id`, with
+        // its refusals), which is async. So the step runs again until it asks for no import that is not resolved yet: a
+        // run that asks for one gets no file for it, and its result is not used. Each run resolves one import or more,
+        // and the imports of the files of the app are finite.
+        let mut resolved: BTreeMap<(PathBuf, String), Option<PathBuf>> = BTreeMap::new();
+        let step = loop {
+            let (step, asked) = {
+                let asked = RefCell::new(Vec::new());
+                let resolve = |importer: &Path, specifier: &str| {
+                    let key = (importer.to_path_buf(), specifier.to_string());
+                    let found = resolved.get(&key).cloned();
+                    if found.is_none() {
+                        asked.borrow_mut().push(key);
+                    }
+                    found.flatten()
+                };
+                let step = crate::after_hooks::fingerprint_after_hooks(source_type, args.code, file, &resolve, &read, &name);
+                (step, asked.into_inner())
+            };
+            if asked.is_empty() {
+                break step;
+            }
+            for (importer, specifier) in asked {
+                let found = self.step_import(&ctx, &importer, &specifier).await?;
+                resolved.insert((importer, specifier), found);
+            }
+        };
+        let fingerprinted = match step {
+            Ok(fingerprinted) => fingerprinted,
+            Err(refusal) => {
+                let error = BuildError::AfterHookFunction {
+                    file: label.clone(),
+                    line: refusal.line,
+                    column: refusal.column,
+                    reason: refusal.reason,
+                };
+                return Err(self.refuse_with(&label, "hooks.after", error));
+            }
+        };
+        let code = fingerprinted.as_deref().unwrap_or(args.code);
+        let changed = |text: String| HookTransformOutput { code: Some(text), map: HookTransformOutputMap::Null, ..Default::default() };
+        if !self.imports.wants_optional_step(code, Side::Server) {
+            return Ok(fingerprinted.map(changed));
+        }
+        let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
+        match optional::rewrite(source_type, &label, code, &judge) {
             Ok(Some(rewritten)) => {
                 self.members.transformed(args.id, rewritten.members);
-                Ok((rewritten.code.as_str() != args.code.as_str()).then(|| HookTransformOutput {
-                    code: Some(rewritten.code),
-                    map: HookTransformOutputMap::Null,
-                    ..Default::default()
-                }))
+                Ok((rewritten.code.as_str() != args.code.as_str()).then(|| changed(rewritten.code)))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => Ok(fingerprinted.map(changed)),
             Err(error) => Err(self.refuse_with(&label, "?optional", error)),
         }
     }

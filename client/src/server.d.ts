@@ -540,10 +540,20 @@ declare module 'ferrobase:server' {
         readonly db: Tx
     }
     /**
+     * The stored run of an `after` hook. A run happens at least one time and can happen more than one time. `id` is the
+     * same at each attempt of the run: use it as the key of an effect outside the database (a mail, a `fetch`). `attempt`
+     * is 1 for the first attempt.
+     */
+    export interface AfterRun {
+        readonly id: string
+        readonly attempt: number
+    }
+    /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
      * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
      * wrote with full authority in a client transaction still shows `user` and `client`. The commit of a user delete shows
-     * `offboard`. The writes of the hook's own `db` are a new transaction: their hooks see `server`.
+     * `offboard`. The writes of the hook's own `db` are a new transaction: their hooks see `server`. `record` is the row at
+     * the commit: read the current row with `db.get`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
@@ -551,6 +561,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
@@ -560,6 +571,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
@@ -569,6 +581,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface JobContext<P> {
@@ -1345,13 +1358,121 @@ declare module 'ferrobase:server' {
         delete(id: string): Promise<true>
     }
 
+    /**
+     * An address of `mail.send`: a bare address (`ann@example.test`), or an address with a display name. An address is
+     * ASCII. A name is 1 to 128 bytes of UTF-8 with no `"`, `<`, `>`, line break or hidden character, and no space at its
+     * start, at its end or next to a space; a non-ASCII name, or a name that holds `=?`, is sent as an encoded word. A
+     * hidden character is a control or format character (Unicode Cf), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800,
+     * U+3164, a variation selector or a tag character.
+     */
+    export type MailAddress = string | { readonly address: string; readonly name?: string }
+
+    /**
+     * An attachment of `mail.send`. `name` is the filename: 1 to 255 bytes with no `"`, `<`, `>`, `/`, `\`, line break or
+     * hidden character, and no space at its start, at its end or next to a space; a filename that holds `=?` is sent in
+     * the RFC 2231 form. `type` is a content type `token/token` of at most 127 bytes, with no parameters. `bytes` is the
+     * content: the server reads only the bytes of the view, and the JS makes no copy of them.
+     */
+    export interface MailAttachment {
+        readonly name: string
+        readonly type: string
+        readonly bytes: Uint8Array | ArrayBufferView | ArrayBuffer
+    }
+
+    /**
+     * The value of the header `Auto-Submitted` (RFC 3834). `auto-generated` is the default. Use `no` only for a mail that a
+     * person writes and sends through server code (a message of a user to another user).
+     */
+    export type MailAutoSubmitted = 'auto-generated' | 'auto-replied' | 'auto-forwarded' | 'no'
+
+    /**
+     * One header of the app. `name` is `X-` and then letters, digits or `-`, at most 64 bytes; it is not `X-Ferrobase-…`
+     * and not a header that the server writes. `value` is 1 to 256 bytes of UTF-8 with no line break or hidden character;
+     * a non-ASCII value, or a value that holds `=?`, is sent as encoded words.
+     */
+    export interface MailHeader {
+        readonly name: string
+        readonly value: string
+    }
+
+    /** The limits of `mail.send` on this server: the keys `mail.*` of the same names. */
+    export interface MailLimits {
+        /** The most recipients (`to`, `cc` and `bcc`) of one mail. */
+        readonly maxRecipients: number
+        /** The most attachments of one mail. */
+        readonly maxAttachments: number
+        /** The most bytes of all attachments of one mail, before encoding. */
+        readonly maxAttachmentBytes: number
+        /** The most bytes of one encoded mail. */
+        readonly maxMessageBytes: number
+        /** The most `mail.send` calls of the server in one minute. */
+        readonly sendsPerMinute: number
+        /** The most `mail.send` calls of one package in one minute (the resolved `mail.packageSendsPerMinute`). */
+        readonly packageSendsPerMinute: number
+    }
+
+    /**
+     * The options of `mail.send`. The content is either `template` with an optional `data`, or `subject` and `text` with an
+     * optional `html`.
+     */
+    export interface MailSendOptions {
+        /** One address or a list of them: at least one. */
+        readonly to: MailAddress | readonly MailAddress[]
+        readonly cc?: MailAddress | readonly MailAddress[]
+        /** Only in the envelope of the mail: no header names a bcc address. */
+        readonly bcc?: MailAddress | readonly MailAddress[]
+        /** The `Reply-To` of this mail, in place of `mail.replyTo`. */
+        readonly replyTo?: MailAddress
+        /** The name of the sender, in place of the name of `mail.from`. The address of `mail.from` does not change. */
+        readonly fromName?: string
+        /** One line of at most 512 bytes. */
+        readonly subject?: string
+        /** At most 1 MiB. */
+        readonly text?: string
+        /** At most 1 MiB. */
+        readonly html?: string
+        /** The name of a template of the app in `mail/`, `[a-z][a-z0-9_-]{0,63}`; never a template of auth. */
+        readonly template?: string
+        /** The values of the template: a plain object of at most 64 KiB of JSON. */
+        readonly data?: Record<string, unknown>
+        /** At most `mail.maxAttachments` attachments of at most `mail.maxAttachmentBytes` bytes in all. */
+        readonly attachments?: readonly MailAttachment[]
+        /** The value of `Auto-Submitted`; `auto-generated` when absent. */
+        readonly autoSubmitted?: MailAutoSubmitted
+        /** One header of the app. */
+        readonly header?: MailHeader
+    }
+
     /** The answer of `mail.send`. */
     export interface MailSent {
         /** `smtp` when the server sends mail through an SMTP server, `capture` when it writes the mail to a file. */
         readonly transport: 'smtp' | 'capture'
         /** The SMTP code of the answer of the server, or null when the transport has none. */
         readonly code: number | null
+        /** The number of recipients of the mail: `to`, `cc` and `bcc`. */
+        readonly recipients: number
+        /**
+         * The addresses that the SMTP server refused while it took the mail for the others, in the order of the request
+         * (`to`, then `cc`, then `bcc`). Empty when it refused none, and always empty for `capture`. Each of them got no
+         * mail. A 4xx refusal is temporary: send to that address again later. A 5xx refusal is permanent: a new send to
+         * that address fails again.
+         */
+        readonly refused: readonly string[]
     }
+
+    /** The code of a `FerrobaseError` of `mail.send`. See `mail.send` for when each comes. */
+    export type MailErrorCode =
+        | 'invalid_request'
+        | 'invalid_email'
+        | 'not_found'
+        | 'rate_limited'
+        | 'too_many_recipients'
+        | 'attachment_too_large'
+        | 'limit_exceeded'
+        | 'mail_refused'
+        | 'mail_deferred'
+        | 'mail_failed'
+        | 'unavailable_here'
 
     /**
      * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard, a `before` or
@@ -1359,22 +1480,34 @@ declare module 'ferrobase:server' {
      */
     export const mail: {
         /**
-         * Sends one mail to one address (`to`), from `mail.from` of the server; call it again for each address. The content is
-         * either `template` (the name of a template of the app in `mail/`, `[a-z][a-z0-9_-]{0,63}`) with `data` (a plain object
-         * of at most 64 KiB of JSON), or `subject` (one line, at most 512 bytes) and `text` (at most 1 MiB) with an optional
-         * `html` (at most 1 MiB). `replyTo` is one address. A value that the checks refuse is `invalid_request` (a wrong type is
-         * a `TypeError`); an unknown template is `not_found`; over `mail.sendsPerMinute` is `rate_limited`; a refusal of the
-         * SMTP server (5xx) is `mail_refused`; each other failure (4xx, network, TLS, time, credentials) is `mail_failed`.
+         * Sends one mail from `mail.from` of the server to the recipients of `to`, `cc` and `bcc`. Each mail has the header
+         * `X-Ferrobase-Origin: package/<name>` (the package of the caller) and `Auto-Submitted`. One call counts one mail in
+         * `mail.sendsPerMinute` and one in `mail.packageSendsPerMinute` of its package (by default half of
+         * `mail.sendsPerMinute`, at least 1), all or none, whatever its number of recipients. When the mails in flight fill
+         * the memory budget of the server ((`mail.smtp.pool` + 1) × `mail.maxMessageBytes`), a call waits. A wrong type is a `TypeError` with no code. The codes
+         * (`MailErrorCode`):
+         * - `invalid_request`: a value that the checks refuse: an unknown option, an empty `to` list, one address two times in `to`,
+         *   `cc` and `bcc` (case is ignored), a bad name, filename, type, subject or header, a text that is too large.
+         * - `invalid_email`: an address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address.
+         * - `not_found`: no template of that name.
+         * - `rate_limited`: over `mail.sendsPerMinute` or `mail.packageSendsPerMinute`; the message names the key.
+         * - `too_many_recipients`: more recipients than `mail.maxRecipients` (or 500).
+         * - `attachment_too_large`: more attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do
+         *   not fit the memory of the call (raise `routeMemoryMb` of a route or rpc function).
+         * - `limit_exceeded`: more attachments than `mail.maxAttachments` (or 50), a mail over `mail.maxMessageBytes`, or too
+         *   many mails and fetches of the call in flight.
+         * - `mail_refused`: the SMTP server refused the mail: a 5xx reply to MAIL, to DATA or to the end of the data, or
+         *   each recipient refused with at least one 5xx. Do not try again.
+         * - `mail_deferred`: the mail certainly did not go: a fault before or during the connect, TLS or AUTH (also a 5xx
+         *   reply there and a refused password), a 4xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with a
+         *   4xx. A retry is safe.
+         * - `mail_failed`: the outcome is unknown: the connection closed, failed or timed out after the whole mail was sent.
+         *   A retry can send the mail two times.
+         * - `unavailable_here`: not allowed in this place, or no mail service.
          */
-        send(options: {
-            readonly to: string
-            readonly replyTo?: string
-            readonly subject?: string
-            readonly text?: string
-            readonly html?: string
-            readonly template?: string
-            readonly data?: Record<string, unknown>
-        }): Promise<MailSent>
+        send(options: MailSendOptions): Promise<MailSent>
+        /** The limits of `mail.send` on this server. It throws `unavailable_here` where `mail.send` throws it. */
+        limits(): Promise<MailLimits>
     }
 
     /** The options of `push.send`: the devices (exactly one of `users` and `devices`) and the message. */

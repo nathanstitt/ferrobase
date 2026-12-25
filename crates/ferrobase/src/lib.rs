@@ -1299,6 +1299,8 @@ struct Started {
     operations: Option<Arc<operation::live::Operations>>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
+    /// The after runner (ruling 8 of g88): its drop stops it, before the database closes.
+    after: Arc<Jobs>,
     /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
     /// run); `serve` always has one.
     cron: Option<Arc<Cron>>,
@@ -1826,6 +1828,7 @@ async fn start(
         database,
         pool: _,
         jobs,
+        after,
         cron,
         schema_version: version,
         ledger,
@@ -1844,7 +1847,6 @@ async fn start(
         rust_functions,
         rust_channels,
         started_packages,
-        commit,
         channels,
         // `serve` builds its call service below, on the live generation.
         calls: _,
@@ -2116,6 +2118,7 @@ async fn start(
             convert: convert.clone(),
             thumbs: thumbs.clone(),
             jobs: jobs.clone(),
+            after: after.clone(),
             timer: live.current().pool.hook_timer(),
         };
         let current: server_ops::SeedSource = {
@@ -2150,9 +2153,9 @@ async fn start(
                 convert: Arc::downgrade(&convert),
                 thumbs: thumbs.clone(),
                 jobs: Arc::downgrade(&jobs),
+                after: Arc::downgrade(&after),
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
-                commit: commit.clone(),
                 channels: channels.clone(),
                 dir: operation::steps::DirSettings {
                     server_code: settings.server_code.clone(),
@@ -2238,6 +2241,7 @@ async fn start(
         live,
         operations,
         jobs,
+        after,
         cron,
         hub,
         site,
@@ -2313,6 +2317,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         hook_wall_limit_ms = ms(settings.hook_wall_limit),
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
+        call_wall_limit_ms = ms(settings.call_wall_limit),
         transaction_limit_ms = ms(settings.transaction_limit),
         migration_step_limit_ms = ms(settings.migration_step_limit),
         hook_depth = settings.hook_depth,

@@ -70,9 +70,21 @@ routes.post(
     { public: true }
 )
 
+// A write whose `after` hook throws at each attempt: `/_test/settled` counts its failed attempts and, at its last
+// attempt, its failed run.
+routes.post(
+    '/write-failing/:name',
+    async (_request, ctx) => {
+        await ctx.admin.db.create('kinds/words', { user: ctx.params.name, value: 'fail' })
+        return Response.json({ written: true })
+    },
+    { public: true }
+)
+
 // The hook says that it runs (`mark:started-<name>`), waits at its gate, then sets its mark. Each read of the gate is a
-// request to the server, so the wait is a loop of requests with no timer.
+// request to the server, so the wait is a loop of requests with no timer. A record of `/write-failing` throws.
 hooks.after('kinds/words', 'create', async ({ record }) => {
+    if (record.value === 'fail') throw new Error('the after hook of a failing write throws')
     await kv.set(`mark:started-${record.user}`, 'yes')
     while ((await kv.get(`mark:gate-${record.user}`)) === null) {
         // The gate is closed.
@@ -121,3 +133,24 @@ routes.post(
 
 // The time that server code reads: in `test-server` it is the clock that `clock.advance` moves.
 routes.get('/now', async () => Response.json({ now: Date.now(), date: new Date().getTime(), text: Date().length > 0 }), { public: true })
+
+// A mail to three recipients (to with a name, cc, bcc) with a sender name, one attachment, an `Auto-Submitted` value and
+// one app header, which `/_test/mail` and `server.mail()` read back.
+routes.post(
+    '/mail',
+    async () =>
+        Response.json(
+            await mail.send({
+                to: { address: 'ann@example.test', name: 'Ann' },
+                cc: 'cat@example.test',
+                bcc: ['bob@example.test'],
+                fromName: 'Harness',
+                subject: 'Hello',
+                text: 'Hi',
+                attachments: [{ name: 'a.txt', type: 'text/plain', bytes: new TextEncoder().encode('hi') }],
+                autoSubmitted: 'auto-replied',
+                header: { name: 'X-Harness-Loop', value: 'h.example' },
+            })
+        ),
+    { public: true }
+)

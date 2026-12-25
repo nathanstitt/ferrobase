@@ -578,10 +578,10 @@ fn server_code_part() -> String {
     part.split("\n## ").next().unwrap().to_string()
 }
 
-/// The 29 flags of the server code settings (spec section 13, task 6, the data step of a migration, the wall limit for
-/// hooks, the hold of a read as a user, and the largest memory of a call), the 8 flags of routes and of `fetch` (ruling
-/// 33 of plan 3b), the flag of the log, and the flag of the WAL.
-const SERVER_CODE_FLAGS: [&str; 39] = [
+/// The 30 flags of the server code settings (spec section 13, task 6, the data step of a migration, the wall limit for
+/// hooks, the hold of a read as a user, the largest memory of a call, and the wall backstop of the call limit of plan
+/// g88), the 8 flags of routes and of `fetch` (ruling 33 of plan 3b), the flag of the log, and the flag of the WAL.
+const SERVER_CODE_FLAGS: [&str; 40] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -599,6 +599,7 @@ const SERVER_CODE_FLAGS: [&str; 39] = [
     "--hook-wall-limit-ms",
     "--guard-limit-ms",
     "--call-limit-ms",
+    "--call-wall-limit-ms",
     "--transaction-limit-ms",
     "--migration-step-limit-ms",
     "--read-hold-max-ms",
@@ -879,7 +880,8 @@ fn the_readme_has_a_backups_section() {
     }
 }
 
-/// The part "Email" of README.md names the keys, the secret, the templates, the calls of server code and its limits.
+/// The part "Email" of README.md names the keys (in the order of `KEYS`), the secret, the templates, the calls of server
+/// code, its limits, its headers, its codes and the capture route of `test-server`.
 #[test]
 fn the_readme_has_an_email_section() {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
@@ -903,12 +905,34 @@ fn the_readme_has_an_email_section() {
         "captured-mail.jsonl",
         "|safe",
         "kill -HUP",
+        "`mail.limits()`",
+        "`invalid_email`",
+        "`X-Ferrobase-Origin: package/<name>`",
+        "`Auto-Submitted`",
+        "`bcc`",
+        "`fromName`",
+        "`{ name, type, bytes }`",
+        "mails a minute",
+        "`POST /_test/mail`",
+        "`server.mail({ to?, kind?, settle? })`",
+        "`too_many_recipients`",
+        "`attachment_too_large`",
+        "`routeMemoryMb`",
+        "`autoSubmitted`",
+        "`auto-forwarded`",
+        "`{ transport, code, recipients, refused }`",
+        "The option `header`",
+        "`mail_deferred`",
     ] {
         assert!(section.contains(needle), "the section \"Email\" does not name {needle}");
     }
-    // Each key that the binary registers has a row in the table.
+    // Each key that the binary registers has a row in the table, and the rows come in the order of `KEYS`.
+    let mut before = 0;
     for key in ferrobase::mail_settings::MailSettings::KEYS {
-        assert!(section.contains(&format!("`{}`", key.key)), "the section \"Email\" has no row for {}", key.key);
+        let row = format!("| `{}` |", key.key);
+        let at = section.find(&row).unwrap_or_else(|| panic!("the section \"Email\" has no row for {}", key.key));
+        assert!(at > before, "the row of {} comes before the row of the key before it in KEYS", key.key);
+        before = at;
     }
 }
 

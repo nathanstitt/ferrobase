@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, HookTable, JobCommit, JobWriteKey, MAX_STORED_VALUE_BYTES, Op, Options, Origin, PackageName, Row,
-    Schema, SqlValue, TxReply, TxRequest, User, Value, WriteClaim, WriteError, test_id,
+    AfterSet, Authority, CollectionName, Database, HookRef, HookTable, JobCommit, JobWriteKey, MAX_STORED_VALUE_BYTES, Op, Operation,
+    Options, Origin, PackageName, Row, Schema, SqlValue, TxReply, TxRequest, User, Value, WriteClaim, WriteError, test_id,
 };
 
 use crate::{scripted::Scripted, support};
@@ -161,4 +161,19 @@ fn a_job_transaction_whose_result_is_above_the_limit_is_answer_too_large() {
     let TxReply::Failed(error) = reply else { panic!("the commit passed: {reply:?}") };
     assert_eq!(error.code, "answer_too_large", "{}", error.message);
     assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
+}
+
+/// The row of an `after` run holds `record` and `old`: it can be above the limit when the record itself is not. The
+/// write is then refused as `row_too_large`, not as a server error, and nothing changes.
+#[test]
+fn a_write_whose_after_run_row_is_above_the_limit_is_row_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let big = MAX_STORED_VALUE_BYTES / 2 + 1;
+    db.write(&user(), vec![insert("n1", &[("body", long(big))])]).unwrap();
+    let hook = HookRef { package: PackageName::parse("demo").unwrap(), ordinal: 0, fingerprint: "f".into() };
+    db.set_after_hooks(Arc::new(AfterSet::new([((notes(), Operation::Update), vec![hook])].into())), 1);
+    let updated = db.write(&user(), vec![update("n1", &[("title", long(1))])]);
+    assert_eq!(refused_as(updated, "row_too_large"), None);
+    assert_eq!(db.query(&user(), &notes(), None).unwrap().rows[0].get("title"), Some(&Value::Null), "the update did not run");
 }

@@ -51,9 +51,14 @@ import {
     type NextFrame,
     type DeleteAnswer,
     type OffboardContext,
+    type MailAddress,
+    type MailErrorCode,
+    type MailLimits,
+    type MailSent,
     auth,
     listeners,
     log,
+    mail,
     registries,
     routes,
     rpc,
@@ -253,15 +258,17 @@ hooks.beforeCommit('notes/notes', async ({ changes, db }: BeforeCommitContext<'n
         }
     }
 })
-hooks.after('notes/notes', 'create', async ({ record, seq, db }: AfterCreateContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'create', async ({ record, seq, run, db }: AfterCreateContext<'notes/notes'>) => {
     const full: Db = db
     await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
-    log.info('notes.after', 'made', { seq })
+    const key: string = run.id
+    const attempt: number = run.attempt
+    log.info('notes.after', 'made', { seq, key, attempt })
 })
-hooks.after('notes/notes', 'update', ({ record, old, origin }: AfterUpdateContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'update', ({ record, old, origin, run }: AfterUpdateContext<'notes/notes'>) => {
     // A user delete reassigns rows: no message for each of them.
     if (origin === 'offboard') return
-    log.info('notes.after', 'changed', { from: old.title, to: record.title })
+    log.info('notes.after', 'changed', { from: old.title, to: record.title, run: run.id })
 })
 // Only an `after` hook sees `offboard`, the commit of a user delete: a guard, a `before` and a `beforeCommit` hook never do.
 export const afterOrigin: AfterCreateContext<'notes/notes'>['origin'] = 'offboard'
@@ -271,7 +278,8 @@ export const guardOrigin: GuardCreateContext<'notes/notes'>['origin'] = 'offboar
 export const beforeOrigin: BeforeUpdateContext<'notes/notes'>['origin'] = 'offboard'
 // @ts-expect-error a user delete runs no `beforeCommit` hook
 export const commitOrigin: BeforeCommitContext<'notes/notes'>['origin'] = 'offboard'
-hooks.after('notes/notes', 'delete', ({ record, user, authority }: AfterDeleteContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'delete', ({ record, user, authority, run }: AfterDeleteContext<'notes/notes'>) => {
+    log.info('notes.after', 'attempt', { attempt: run.attempt })
     const caller: UserDb | null = user === null ? null : db.as(user)
     log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null, full: authority === 'full' })
 })
@@ -479,3 +487,36 @@ routes.post('/ping', async () => {
     const sent: PushSent = await push.send({ users: ['u1'], title: 'New note', collapseKey: 'notes', tag: 'note-1' })
     return Response.json({ sent: sent.sent, failed: sent.failed, disabled: sent.disabled })
 })
+
+// `mail.send` with each address form, each `autoSubmitted` value, one app header and attachments of each bytes form;
+// `mail.limits` and the codes of a refusal.
+export async function mailForms(): Promise<void> {
+    const limits: MailLimits = await mail.limits()
+    const most: number = limits.maxRecipients + limits.maxAttachments + limits.maxAttachmentBytes + limits.maxMessageBytes + limits.sendsPerMinute
+    const ann: MailAddress = { address: 'a@b.example', name: 'A' }
+    const sent: MailSent = await mail.send({
+        to: [ann, 'c@b.example'],
+        cc: 'd@b.example',
+        bcc: [{ address: 'e@b.example' }],
+        replyTo: { address: 'support@b.example', name: 'Support' },
+        fromName: 'Notes',
+        subject: 'Hello',
+        text: 'Plain text',
+        html: '<p>Hello</p>',
+        autoSubmitted: 'no',
+        header: { name: 'X-Notes-Id', value: 'n1' },
+        attachments: [
+            { name: 'a.txt', type: 'text/plain', bytes: new Uint8Array([104, 105]) },
+            { name: 'b.bin', type: 'application/octet-stream', bytes: new ArrayBuffer(4) },
+            { name: 'c.bin', type: 'application/octet-stream', bytes: new DataView(new ArrayBuffer(8), 2, 4) },
+        ],
+    })
+    const refused: readonly string[] = sent.refused
+    const count: number = sent.recipients
+    const transport: 'smtp' | 'capture' = sent.transport
+    for (const autoSubmitted of ['auto-generated', 'auto-replied', 'auto-forwarded', 'no'] as const) {
+        await mail.send({ to: 'a@b.example', template: 'welcome', data: { name: 'A' }, autoSubmitted })
+    }
+    const deferred: MailErrorCode = 'mail_deferred'
+    log.info('notes.mail', 'sent', { most, refused: refused.length, count, transport, deferred })
+}

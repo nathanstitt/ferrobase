@@ -76,6 +76,8 @@ pub(crate) struct LiveHandles {
     /// The one thumbnail work of the running server, for `files.get` with `thumb` of a seed.
     pub thumbs: Arc<ThumbWork>,
     pub jobs: Arc<Jobs>,
+    /// The after runner of the backend: it runs the `after` rows of the commits of an in-place run (ruling 45).
+    pub after: Arc<Jobs>,
     /// The timer of the limits of the backend: the seed pool shares it with the writer (a hook deadline of the writer is on
     /// this clock; with the timer of the system it would be a deadline of another clock in a held-limits test).
     pub timer: Arc<dyn HookTimer>,
@@ -94,6 +96,7 @@ impl LiveHandles {
             convert: Arc::downgrade(&self.convert),
             thumbs: self.thumbs.clone(),
             jobs: Arc::downgrade(&self.jobs),
+            after: Arc::downgrade(&self.after),
             timer: self.timer.clone(),
         }
     }
@@ -109,6 +112,7 @@ pub(crate) struct LiveWeak {
     convert: Weak<ferrobase_convert::service::Convert>,
     thumbs: Arc<ThumbWork>,
     jobs: Weak<Jobs>,
+    after: Weak<Jobs>,
     timer: Arc<dyn HookTimer>,
 }
 
@@ -124,6 +128,7 @@ impl LiveWeak {
             convert: self.convert.upgrade()?,
             thumbs: self.thumbs.clone(),
             jobs: self.jobs.upgrade()?,
+            after: self.after.upgrade()?,
             timer: self.timer.clone(),
         })
     }
@@ -359,6 +364,7 @@ async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshP
         files: started.files.clone(),
         pool: started.pool.clone(),
         jobs: started.jobs.clone(),
+        after: started.after.clone(),
         clock: Some(source.clock()),
         env,
         anchor,
@@ -393,6 +399,9 @@ async fn in_place(
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer)
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    // The `after` runs of the commits of this run are those of the pool of the backend (ruling 45): the seed pool does not
+    // replace the set of `after` hooks of the database.
+    pool.defer_after_hooks();
     pool.attach(handles.database.clone());
     let services = Arc::new(AuthSeedServices::new(handles.auth.clone(), handles.database.clone(), &inputs.app));
     pool.attach_seed(services.clone());
@@ -414,6 +423,7 @@ async fn in_place(
         files: handles.files.clone(),
         pool: pool.clone(),
         jobs: handles.jobs.clone(),
+        after: handles.after.clone(),
         clock: None,
         env,
         anchor,
@@ -438,6 +448,8 @@ struct Drive<'a> {
     files: Arc<Files>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    /// The after runner of the backend (ruling 8 of g88): the drain waits for it.
+    after: Arc<Jobs>,
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
     clock: Option<Arc<SeedClock>>,
     env: SeedEnv,
@@ -601,24 +613,30 @@ impl Drive<'_> {
         }
     }
 
-    /// Waits until no call and no `after` run is left. A fresh run also runs the jobs, and moves the seed clock to the next
-    /// wait of a stalled call and to the next waiting job (rulings 9, 32, 33); an in-place run waits for its pool only
-    /// (ruling 45).
+    /// Waits until no `after` run runs or is due. A fresh run also runs the jobs, and moves the seed clock to the next
+    /// wait of a stalled call and to the next waiting job or `after` run (rulings 9, 32, 33); an in-place run waits for
+    /// the after runner of the backend only (ruling 45), and an `after` run that waits for a later retry does not hold it.
     async fn drain(&self) -> anyhow::Result<()> {
         let Some(clock) = &self.clock else {
-            self.pool.settled().await;
+            self.after.idle().await;
             return Ok(());
         };
         loop {
             let quiet = async {
-                self.pool.settled().await;
+                self.after.idle().await;
                 self.jobs.idle().await;
-                self.pool.settled().await;
+                self.after.idle().await;
             };
             tokio::select! {
                 () = quiet => {
                     let database = self.database.clone();
-                    match blocking(move || database.next_job_at()).await?.map_err(|error| anyhow!("the next job was not read: {error}"))? {
+                    let next = blocking(move || -> Result<Option<i64>, ferrobase_data::QueryError> {
+                        let job = database.next_job_at(ferrobase_data::JobKind::Job)?;
+                        let after = database.next_job_at(ferrobase_data::JobKind::After)?;
+                        Ok(job.into_iter().chain(after).min())
+                    })
+                    .await?;
+                    match next.map_err(|error| anyhow!("the next job was not read: {error}"))? {
                         Some(at) => clock.jump_to(at),
                         None => return Ok(()),
                     }
