@@ -259,7 +259,7 @@ fn an_api_token_is_forbidden() {
 }
 
 /// T4b: only the caller of a sign-in session or of an impersonation session reads; each other kind of session (here the
-/// kind `server`, also when the recheck gives it) is `forbidden` and never reaches the service. The twin: an
+/// kinds `server` and `package`, also when the recheck gives it) is `forbidden` and never reaches the service. The twin: an
 /// impersonation caller reaches the service.
 #[test]
 fn only_a_sign_in_or_an_impersonation_session_reads() {
@@ -268,11 +268,13 @@ fn only_a_sign_in_or_an_impersonation_session_reads() {
     let by_kind = RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") };
     let fresh_server =
         rechecked(caller("manager", "admin"), Ok(RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") }));
-    for identity in [by_kind, fresh_server] {
+    // A package session, also of a role that reads with a session of its own: it reads no event, so no operator event.
+    let by_package = RouteIdentity { user: of_kind(SessionKindValue::Package), ..caller("manager", "admin") };
+    for identity in [by_kind, fresh_server, by_package] {
         let answer = server.get("/events", Some(identity.clone()));
         assert_eq!(answer["code"], "forbidden", "{identity:?}: {answer}");
     }
-    assert!(server.events.calls().is_empty(), "no server kind reached the service");
+    assert!(server.events.calls().is_empty(), "no server or package kind reached the service");
     let impersonation = RouteIdentity { user: of_kind(SessionKindValue::Impersonation), ..caller("manager", "admin") };
     assert_eq!(server.get("/events", Some(impersonation))["next"], Json::Null, "the twin");
     assert_eq!(server.events.calls().len(), 1);
