@@ -96,7 +96,7 @@ struct Pending {
 #[derive(Debug)]
 pub struct CallRecord {
     /// The commit sequence of the call, and the mark of a caller that a recheck found gone.
-    seq: CallSeq,
+    seq: Arc<CallSeq>,
     pending: Mutex<Pendings>,
     /// True once the call is over ([`CallRecord::end`] or [`CallRecord::abandon`] ran); [`RustCall::over`] waits on it.
     over: tokio::sync::watch::Sender<bool>,
@@ -114,11 +114,13 @@ impl CallRecord {
     /// A record with no commit.
     #[must_use]
     pub fn new() -> Arc<CallRecord> {
-        Arc::new(CallRecord {
-            seq: CallSeq::default(),
-            pending: Mutex::new(Pendings::default()),
-            over: tokio::sync::watch::channel(false).0,
-        })
+        CallRecord::recording(Arc::default())
+    }
+
+    /// A record whose commit sequence goes into `seq`, which the caller of the call holds too.
+    #[must_use]
+    pub fn recording(seq: Arc<CallSeq>) -> Arc<CallRecord> {
+        Arc::new(CallRecord { seq, pending: Mutex::new(Pendings::default()), over: tokio::sync::watch::channel(false).0 })
     }
 
     /// Opens the claim of one write. The write keeps the sender until its blocking closure ends.

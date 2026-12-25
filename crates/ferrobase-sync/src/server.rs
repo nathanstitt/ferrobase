@@ -3354,15 +3354,18 @@ impl Connection {
             mark: session.mark.clone(),
             binding: session.binding.clone(),
             client: self.client,
+            commits: Arc::default(),
         };
-        // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
+        // A panic of the call future is caught here: the client gets `server_error` with a fixed message, and the `seq`
+        // of what the call committed before.
+        let commits = request.commits.clone();
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
         self.call_ids.insert(id.clone());
         // The task runs in the current span (the connection, in the `org` span of its org).
         ferrobase_spawn::spawn_in(&mut self.calls, async move {
             let answer = running.await.unwrap_or_else(|_| {
                 tracing::error!(call = %shown(&id), "the future of a call panicked");
-                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
+                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), commits.get())
             });
             (id, answer)
         });

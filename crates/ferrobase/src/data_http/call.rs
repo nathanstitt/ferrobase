@@ -7,8 +7,10 @@
 //! `write` needs `read` and `write`: the value of each function is data (ruling 30). The call runs in a task that holds
 //! the place of the credential until the call ends, also when the client goes away.
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
+use ferrobase_data::CallSeq;
 use ferrobase_js::ScopeNeed;
 use ferrobase_sync::auth::Identity;
 use ferrobase_sync::calls::{CallAnswer, CallFuture, CallRequest, FunctionScope};
@@ -70,13 +72,15 @@ pub fn request_of(name: String, args: Value, request_id: &str, identity: Identit
         mark: identity.mark,
         binding: identity.binding,
         client: Some(client),
+        commits: Arc::default(),
     }
 }
 
 /// Runs `call` in a task that holds `place` until the call ends: a client that goes away drops the answer, not the call,
 /// and the place stays taken while the call runs (ruling 21). A call that panics is `500 server_error`. A 500 body has
-/// `requestId`: `request_id`, the id of the request.
-pub async fn run(place: InFlight, call: CallFuture, request_id: &str) -> Response {
+/// `requestId`: `request_id`, the id of the request. `commits` is the record of the commits of `call`
+/// ([`CallRequest::commits`]).
+pub async fn run(place: InFlight, call: CallFuture, commits: Arc<CallSeq>, request_id: &str) -> Response {
     let joined = ferrobase_log::spawn(async move {
         let _held = place;
         call.await
@@ -86,7 +90,7 @@ pub async fn run(place: InFlight, call: CallFuture, request_id: &str) -> Respons
         Ok(answer) => answer_of(answer, request_id),
         Err(error) => {
             tracing::error!(target: "ferrobase::data_api", %error, request_id, "the task of a call stopped with no answer");
-            ApiError::new(500, "server_error", "the function failed").response_of(request_id)
+            ApiError::new(500, "server_error", "the function failed").response_with_seq(request_id, commits.get())
         }
     }
 }
@@ -102,6 +106,9 @@ fn answer_of(answer: CallAnswer, request_id: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use super::super::limit::{CredentialLimits, LimitSettings};
     use super::*;
 
     /// The name of a path is percent-decoded; a path with no name, two segments or bytes that are not UTF-8 is refused.
@@ -111,6 +118,30 @@ mod tests {
         assert_eq!(name_of("/api/ferrobase/v1/call/rmt%2Eecho"), Ok("rmt.echo".to_owned()));
         for path in ["/api/ferrobase/v1/call/", "/api/ferrobase/v1/call/a/b", "/api/ferrobase/v1/call/%FF"] {
             assert_eq!(name_of(path).map_err(|error| error.code), Err("invalid_request".to_owned()), "{path}");
+        }
+    }
+
+    /// A call whose task panicked answers `500 server_error` with the `seq` of what it committed, and with no `seq` when
+    /// it committed nothing.
+    #[tokio::test]
+    async fn a_panicked_call_keeps_the_seq_of_its_commits() {
+        let limits = CredentialLimits::new(LimitSettings::STANDARD);
+        for committed in [Some(7), None] {
+            let commits = Arc::new(CallSeq::new());
+            let record = commits.clone();
+            let call: CallFuture = Box::pin(async move {
+                if let Some(seq) = committed {
+                    record.record(seq);
+                }
+                std::panic::resume_unwind(Box::new("a call that panics"))
+            });
+            let place = limits.admit("t:a", Duration::ZERO).expect("a place");
+            let response = run(place, call, commits, "request-1").await;
+            assert_eq!(response.status(), 500);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("the body");
+            let body: Value = serde_json::from_slice(&body).expect("a JSON body");
+            assert_eq!(body["error"]["code"], "server_error", "{body}");
+            assert_eq!(body["error"]["seq"].as_u64(), committed, "{body}");
         }
     }
 
