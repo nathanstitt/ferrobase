@@ -1,19 +1,19 @@
 //! The router and its shards end to end (plan 9-2, Task 10) [Security]: E1-E6, the checks X1-X3 of the task, and the
-//! numbers of B7.
+//! numbers of B7. E10 is the end to end test of plan 9-3 (Task 12): TLS by ACME, a mail connection and a move.
 //!
 //! The scene is the real router and the real shards with four orgs of one app: `a1`, `a2` and `a3` of the shared plan
 //! `basic` (one shard), and `s1` of the plan `solo`, which does not share (a shard of its own). E1-E4 and E6 run the
 //! router's parts in the test's process (the `World` of `tests/org_ops.rs`), over `Privileged::Direct` or over the
 //! in-process helper of ruling 41, and reach each org through `Front::connection` (an in-memory stream with a loopback
-//! peer): the path of a client. E5 and X1 run the binary `ferrobase-router serve` on a root that a `World` made, and
-//! reach it over TCP on loopback (port 0).
+//! peer): the path of a client. E5, X1 and E10 run the binary `ferrobase-router serve` on a root that a `World` made,
+//! and reach it over TCP on loopback (port 0).
 //!
 //! A row of an org is a note of the app's package `demo` (`POST /api/demo/note`, a public route). An org reads its rows
 //! through a sync socket of its own host (the WebSocket client and the protocol frames of the core tests,
 //! `tokio-tungstenite`), with the token of its first superuser: the link of the create sets the password, and the
 //! sign-in gives the token, each at the org's own host.
 //!
-//! X1, E5 (both tests), E6 and B7 run on Linux only: they read `/proc` (the descriptors and their flags, the command lines
+//! X1, E5 (both tests), E6, E10 and B7 run on Linux only: they read `/proc` (the descriptors and their flags, the command lines
 //! and the start times of processes, the memory of a shard), and the job pid files of R-9-2 exist only on Linux. E1-E4
 //! run on each system.
 //!
@@ -583,6 +583,11 @@ impl Router {
     /// Starts the router of `root` and waits for its ready line. With `fd_nine` a shell starts it with descriptor 9 open
     /// on `/dev/null` with no close-on-exec (X1, checklist 41): a launcher that passes one.
     async fn start(root: &Path, fd_nine: bool) -> Router {
+        Router::start_with(root, fd_nine, &[]).await
+    }
+
+    /// As [`Router::start`], with the more variables `env` in the environment of the router.
+    async fn start_with(root: &Path, fd_nine: bool, env: &[(&str, &Path)]) -> Router {
         use tokio::io::AsyncBufReadExt as _;
         let bin = env!("CARGO_BIN_EXE_ferrobase-router");
         let mut command = if fd_nine {
@@ -596,6 +601,7 @@ impl Router {
             .args(["serve", "--root"])
             .arg(root)
             .env("RUST_LOG", "info")
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -636,6 +642,18 @@ impl Router {
         tokio::time::timeout(HANG_GUARD, wait).await.unwrap_or_else(|_| panic!("a line of {parts:?}"));
     }
 
+    /// Reads the log until each set of `wanted` had a line that holds each of its parts, in any order.
+    async fn wait_logs(&mut self, mut wanted: Vec<Vec<String>>) {
+        let wait = async {
+            while !wanted.is_empty() {
+                let line = self.lines.recv().await.unwrap_or_else(|| panic!("the log of the router ended with no line of {wanted:?}"));
+                wanted.retain(|parts| !parts.iter().all(|part| line.contains(part.as_str())));
+            }
+        };
+        let ended = tokio::time::timeout(HANG_GUARD, wait).await;
+        assert!(ended.is_ok(), "no line of {wanted:?}");
+    }
+
     /// The pid of the router.
     fn pid(&self) -> u32 {
         self.child.id().unwrap()
@@ -647,8 +665,8 @@ impl Router {
         exchange(stream, &request(Some(&format!("{slug}.example.test")), method, path, body)).await
     }
 
-    /// Runs the CLI of the operator with `args` on the root of the router, which must pass.
-    async fn cli(&self, args: &[&str]) {
+    /// Runs the CLI of the operator with `args` on the root of the router, which must pass, and gives its JSON answer.
+    async fn cli(&self, args: &[&str]) -> Value {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
             .arg("--root")
             .arg(&self.root)
@@ -658,6 +676,7 @@ impl Router {
             .output();
         let output = tokio::time::timeout(HANG_GUARD, output).await.expect("the CLI ended").unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("the answer of {args:?}: {output:?}"))
     }
 
     /// Sends SIGTERM and waits for the end: the exit status and the log.
@@ -879,6 +898,165 @@ fn x1_a_shard_of_the_router_binary_holds_no_inherited_descriptor() {
 
         let (status, log) = router.stop().await;
         assert!(status.success(), "the router ended with {status}: {log}");
+    });
+}
+
+/// The ports on which the process `pid` listens with TCP over IPv4: its sockets (`/proc/<pid>/fd`) that
+/// `/proc/net/tcp` has in the state `LISTEN`. The router binds port 0 and names only its web address.
+#[cfg(target_os = "linux")]
+fn listening_ports(pid: u32) -> BTreeSet<u16> {
+    let inodes: BTreeSet<String> = descriptors(pid)
+        .into_values()
+        .filter_map(|(target, _)| target.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string))
+        .collect();
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (_, port) = fields.get(1)?.split_once(':')?;
+            (*fields.get(3)? == "0A" && inodes.contains(*fields.get(9)?)).then(|| u16::from_str_radix(port, 16).unwrap())
+        })
+        .collect()
+}
+
+/// A TLS connection to `address` with the server name `name`, which trusts only `root`: the handshake passes only with
+/// a certificate of `name` that `root` issued.
+#[cfg(target_os = "linux")]
+async fn tls_to(
+    address: std::net::SocketAddr,
+    name: &str,
+    root: &rustls_pki_types::CertificateDer<'static>,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root.clone()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(ferrobase_tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let server_name = rustls_pki_types::ServerName::try_from(name.to_string()).unwrap();
+    let handshake = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config)).connect(server_name, tcp);
+    let stream = tokio::time::timeout(HANG_GUARD, handshake).await.expect("the handshake ended");
+    stream.unwrap_or_else(|error| panic!("the handshake with {name}: {error}"))
+}
+
+/// A connection of the implicit mail port for `slug`, to the listener `fbfrontprobe.imaps` of its shard: `WHO` shows
+/// TLS that the front ended with the server name of the org, and `PEER` the address of the client.
+#[cfg(target_os = "linux")]
+async fn mail_reaches_the_listener(address: std::net::SocketAddr, slug: &str, root: &rustls_pki_types::CertificateDer<'static>) {
+    let name = format!("{slug}.example.test");
+    let mut stream = tls_to(address, &name, root).await;
+    let client = stream.get_ref().0.local_addr().unwrap();
+    let dialog = async {
+        stream.write_all(b"WHO\r\nPEER\r\nQUIT\r\n").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    let answer = tokio::time::timeout(HANG_GUARD, dialog).await.expect("the listener answered");
+    assert_eq!(answer, format!("front {name}\r\n{client}\r\n221 bye\r\n"), "the listener of {slug}");
+}
+
+/// A write of the note `name` of `slug` over TLS at its own host: the status and the body.
+#[cfg(target_os = "linux")]
+async fn https_note(
+    address: std::net::SocketAddr,
+    slug: &str,
+    name: &str,
+    root: &rustls_pki_types::CertificateDer<'static>,
+) -> (u16, String) {
+    let host = format!("{slug}.example.test");
+    let stream = tls_to(address, &host, root).await;
+    exchange(stream, &request(Some(&host), "POST", "/api/demo/note", &note(name))).await
+}
+
+/// The name of the one shard of `shard list` that holds `slug`.
+#[cfg(target_os = "linux")]
+fn shard_of(list: &Value, slug: &str) -> String {
+    let holds = |shard: &&Value| shard["orgs"].as_array().is_some_and(|orgs| orgs.iter().any(|org| org == slug));
+    let found: Vec<&Value> = list["shards"].as_array().expect("a list of shards").iter().filter(holds).collect();
+    let [shard] = found.as_slice() else { panic!("one shard holds {slug}: {list}") };
+    shard["name"].as_str().expect("a name").to_string()
+}
+
+/// E10 (plan 9-3, Task 12): the binaries. A router in `acme` mode against the test ACME server gets a certificate for
+/// each name, serves two orgs over TLS, splices an implicit mail connection to the listener of a Rust package in the
+/// shard of its org, moves one org to another shard, and serves that org there with the rows that it had.
+///
+/// The router reads the roots of the system for its ACME client, so its environment names the root of the test
+/// directory as `SSL_CERT_FILE`. A validation of a name with no route waits, so the routes come after the ready line.
+#[cfg(target_os = "linux")]
+#[test]
+fn e10_tls_mail_move() {
+    use std::io::Write as _;
+
+    let parent = std::sync::Arc::new(crate::common::private_dir());
+    let root = parent.path().join("root");
+    let first = crate::org_ops::runtime();
+    first.block_on(async {
+        let world = World::start_in(Mode::Direct, std::sync::Arc::clone(&parent), true).await;
+        // The app of this test has the Rust package with the implicit TLS listener `imaps`.
+        std::fs::write(parent.path().join("fixture/app/package.json"), r#"{"ferrobase":{"packages":["fbfrontprobe"]}}"#).unwrap();
+        for slug in ["a1", "a2"] {
+            world.create(slug, "basic").await;
+        }
+        stop_world(&world).await;
+    });
+    drop(first);
+
+    let runtime = crate::org_ops::runtime();
+    runtime.block_on(async {
+        let acme = ferrobase_tls::test_acme::AcmeServer::start(std::sync::Arc::new(ferrobase_data::SystemClock)).await;
+        let trusted = parent.path().join("acme-directory.pem");
+        std::fs::write(&trusted, acme.directory_root_pem()).unwrap();
+        let tables = format!(
+            "\n[router.tls]\nmode = \"acme\"\ndirectory = \"{}\"\n\n\
+             [[router.mail.ports]]\nbind = \"127.0.0.1:0\"\nkind = \"implicit\"\nlistener = \"fbfrontprobe.imaps\"\n",
+            acme.directory_url()
+        );
+        let mut settings = std::fs::OpenOptions::new().append(true).open(root.join("router.toml")).unwrap();
+        settings.write_all(tables.as_bytes()).unwrap();
+
+        let mut router = Router::start_with(&root, false, &[("SSL_CERT_FILE", &trusted)]).await;
+        let web = router.http;
+        let ports = listening_ports(router.pid());
+        let mail_ports: Vec<u16> = ports.iter().copied().filter(|port| *port != web.port()).collect();
+        let [mail_port] = mail_ports.as_slice() else { panic!("one mail port beside {web}: {ports:?}") };
+        let mail = std::net::SocketAddr::new(web.ip(), *mail_port);
+        let names = ["example.test", "www.example.test", "a1.example.test", "a2.example.test"];
+        for name in names {
+            acme.route(name, Some(web), None);
+        }
+        router.wait_logs(names.iter().map(|name| vec!["tls_renewed".to_string(), format!("name=\"{name}\"")]).collect()).await;
+        let issuer = acme.issuing_root();
+
+        for slug in ["a1", "a2"] {
+            let (status, text) = https_note(web, slug, &format!("before-{slug}"), &issuer).await;
+            assert_eq!(status, 200, "{slug} over TLS: {text}");
+        }
+        mail_reaches_the_listener(mail, "a1", &issuer).await;
+
+        let before = router.cli(&["shard", "list"]).await;
+        assert_eq!(shard_of(&before, "a1"), shard_of(&before, "a2"), "the two orgs share a shard: {before}");
+        let moved = router.cli(&["org", "move", "a1"]).await;
+        assert_eq!(moved["move"], json!({ "outcome": "done" }), "{moved}");
+        let after = router.cli(&["shard", "list"]).await;
+        assert_ne!(shard_of(&after, "a1"), shard_of(&before, "a1"), "a1 is in another shard: {after}");
+        assert_eq!(shard_of(&after, "a2"), shard_of(&before, "a2"), "a2 stays: {after}");
+
+        // The row of before the move is there (the same id again is refused), and a new row is written.
+        let (status, text) = https_note(web, "a1", "before-a1", &issuer).await;
+        assert_eq!(status, 409, "the row of before the move is in a1: {text}");
+        let (status, text) = https_note(web, "a1", "after-a1", &issuer).await;
+        assert_eq!(status, 200, "a write of a1 after the move: {text}");
+        mail_reaches_the_listener(mail, "a1", &issuer).await;
+
+        let (status, log) = router.stop().await;
+        assert!(status.success(), "the router ended with {status}: {log}");
+        assert_eq!(processes_naming(&root), Vec::<String>::new(), "no process is left: {log}");
     });
 }
 
