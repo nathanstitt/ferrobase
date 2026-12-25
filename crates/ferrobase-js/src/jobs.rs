@@ -637,8 +637,21 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     let span = span_of(&job, &request_id, place.build_id(), claim.pool);
     let started = Instant::now();
     let trigger = trigger_of(&place.registrations(), &job);
+    // An earlier attempt of the job covered its own appends: this one goes on from there.
+    let tried_of = job.key.as_deref().filter(|_| trigger.is_some()).map(DocumentId::from);
+    if let Some(run) = &trigger
+        && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
+    {
+        run.cover(service.trigger_tried(document));
+    }
     let (end, outcome) = run_on_place(&inner, &job, place, request_id, trigger.clone()).instrument(span.clone()).await;
     record_end(&span, started, outcome);
+    // Before the end of the row, for each end: a run that failed for good does not enqueue its own appends again.
+    if let Some(run) = &trigger
+        && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
+    {
+        service.set_trigger_tried(document, run.covered());
+    }
     // The mark comes before the end of the row, so a stop between them runs the job again (at least once, spec 15.3).
     if let Some(run) = &trigger
         && matches!(end, JobEnd::Done)

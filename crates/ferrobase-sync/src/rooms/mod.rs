@@ -34,7 +34,10 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{Clock, CollectionName, Database, SystemClock, User, yjs::DocumentId};
+use ferrobase_data::{
+    Clock, CollectionName, Database, SystemClock, User,
+    yjs::{DocumentId, StoreError},
+};
 use tokio::sync::{Notify, mpsc};
 
 #[cfg(feature = "test-support")]
@@ -213,6 +216,11 @@ struct Hooks {
     text_passes: std::sync::atomic::AtomicUsize,
     /// The trigger passes that ended.
     trigger_passes: std::sync::atomic::AtomicUsize,
+    /// The next read of the state for a trigger of a document with no room fails: `true` for a busy store
+    /// (`fail_next_trigger_read`).
+    trigger_read_fault: Mutex<Option<bool>>,
+    /// The gate that the next trigger pass waits at, after its read and before its enqueue (`hold_next_trigger_enqueue`).
+    held_trigger_enqueue: Mutex<Option<LoadGate>>,
     /// The batches of server code that rooms took into their queues.
     server_batches: std::sync::atomic::AtomicUsize,
     /// The next row write of a text pass is busy (`fail_next_text_write`).
@@ -895,6 +903,16 @@ impl Rooms {
         false
     }
 
+    /// The failure of `fail_next_trigger_read`, once; `None` in production.
+    pub(crate) fn take_trigger_read_fault(&self) -> Option<StoreError> {
+        #[cfg(feature = "test-support")]
+        return locked(&self.hooks.trigger_read_fault)
+            .take()
+            .map(|busy| if busy { StoreError::Busy } else { StoreError::Storage("a test failure".into()) });
+        #[cfg(not(feature = "test-support"))]
+        None
+    }
+
     /// True once after `fail_next_stale_scan`.
     pub(crate) fn take_stale_scan_busy(&self) -> bool {
         #[cfg(feature = "test-support")]
@@ -974,6 +992,25 @@ impl Rooms {
     /// The gate of `hold_next_append`, once.
     fn take_held_append(&self) -> Option<LoadGate> {
         locked(&self.hooks.held_append).take()
+    }
+
+    /// The next read of the state for a trigger of a document with no room finds the store busy, or else fails (a test
+    /// hook).
+    pub fn fail_next_trigger_read(&self, busy: bool) {
+        *locked(&self.hooks.trigger_read_fault) = Some(busy);
+    }
+
+    /// The next trigger pass waits at the gate that this gives, after it read the store and before it enqueues (a test
+    /// hook).
+    pub fn hold_next_trigger_enqueue(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_trigger_enqueue) = Some(gate.clone());
+        gate
+    }
+
+    /// The gate of `hold_next_trigger_enqueue`, once.
+    pub(crate) fn take_held_trigger_enqueue(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_trigger_enqueue).take()
     }
 
     /// The next client apply waits at the gate that this gives, with its weight taken and the work lock of its room held,

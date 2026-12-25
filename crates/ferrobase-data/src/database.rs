@@ -3956,7 +3956,7 @@ fn enqueue_alone(
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
     // One writer: no claim of a job comes between the check and the insert.
-    if unless_running && let Some(id) = crate::jobs::active_on(&tx, job)? {
+    if unless_running && let Some(id) = crate::jobs::active_on(&tx, &job.package, &job.name, job.key.as_deref())? {
         return Ok(crate::jobs::Enqueued { id, added: false });
     }
     let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &new_id())?;

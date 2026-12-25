@@ -112,7 +112,7 @@ fn append(server: &TestServer, name: &str, update: Vec<u8>) -> u64 {
     let batch = AppendBatch {
         document: DocumentId::from(document_of(name)),
         data: update,
-        source: BatchSource::Server { notify_from: None },
+        source: BatchSource::Server,
         expect_seq: None,
         version: None,
         database_id: None,

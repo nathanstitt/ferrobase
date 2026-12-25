@@ -295,13 +295,7 @@ impl Scene {
 
     /// Server code with full authority appends `update` to the document of `name`.
     async fn seed(&self, name: &str, update: Vec<u8>) {
-        let options = AppendOptions {
-            expect_seq: None,
-            version_label: None,
-            notify_from: None,
-            check_server_id: false,
-            source: BatchSource::Server { notify_from: None },
-        };
+        let options = AppendOptions { expect_seq: None, version_label: None, check_server_id: false, source: BatchSource::Server };
         self.built.server.hub.rooms().server_append(&target(name), update, options).await.unwrap();
     }
 

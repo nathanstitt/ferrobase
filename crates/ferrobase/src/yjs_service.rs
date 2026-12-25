@@ -85,7 +85,7 @@ fn cause_of(failure: ServerAppendError) -> YjsErrorCode {
 fn source_of(caller: YjsCaller) -> BatchSource {
     match caller {
         YjsCaller::User(user) => BatchSource::Users(vec![user]),
-        YjsCaller::Full => BatchSource::Server { notify_from: None },
+        YjsCaller::Full => BatchSource::Server,
     }
 }
 
@@ -179,13 +179,7 @@ impl Service {
         run: Option<Arc<TriggerRun>>,
     ) -> Result<u64, YjsCallError> {
         let rooms = self.rooms.clone();
-        let mut options = AppendOptions {
-            expect_seq,
-            version_label: version,
-            notify_from: None,
-            check_server_id: true,
-            source: source_of(caller.clone()),
-        };
+        let mut options = AppendOptions { expect_seq, version_label: version, check_server_id: true, source: source_of(caller.clone()) };
         let small = update.len() <= rooms.slice_bytes();
         let (service, of) = (self.clone(), target.clone());
         let slices = blocking(move || {
@@ -232,7 +226,7 @@ impl Service {
         let source = source_of(caller.clone());
         let (service, of) = (self.clone(), target.clone());
         let state = blocking(move || service.version_state(&caller, &of, &version)).await?;
-        let options = AppendOptions { expect_seq, version_label: None, notify_from: None, check_server_id: false, source };
+        let options = AppendOptions { expect_seq, version_label: None, check_server_id: false, source };
         let seq = self.rooms.server_restore(&target, state.to_vec(), options).await.map_err(refused)?;
         record(run.as_deref(), &target, seq);
         Ok(seq)
@@ -282,6 +276,14 @@ impl AppYjs for HubYjs {
 
     fn trigger_ran(&self, document: DocumentId) {
         self.service.rooms.trigger_ran(&document);
+    }
+
+    fn trigger_tried(&self, document: &DocumentId) -> u64 {
+        self.service.rooms.trigger_tried(document)
+    }
+
+    fn set_trigger_tried(&self, document: &DocumentId, seq: u64) {
+        self.service.rooms.set_trigger_tried(document, seq);
     }
 
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)> {

@@ -175,7 +175,7 @@ impl Fx {
         let batch = AppendBatch {
             document: DocumentId::from(document.to_string()),
             data: b"update".to_vec(),
-            source: BatchSource::Server { notify_from: None },
+            source: BatchSource::Server,
             expect_seq: None,
             version: None,
             database_id: None,

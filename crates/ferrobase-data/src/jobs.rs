@@ -121,10 +121,10 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
 
 /// The id of the job with the name and the key of `job` that waits or runs. The index of `_jobs` dedupes `waiting` rows
 /// only (`Database::enqueue_job_if_idle`).
-pub(crate) fn active_on(conn: &Connection, job: &NewJob) -> Result<Option<String>, DbError> {
+pub(crate) fn active_on(conn: &Connection, package: &str, name: &str, key: Option<&str>) -> Result<Option<String>, DbError> {
     conn.query_row(
         "SELECT id FROM _jobs WHERE package = ?1 AND name = ?2 AND key = ?3 AND state IN ('waiting', 'running') LIMIT 1",
-        params![job.package, job.name, job.key],
+        params![package, name, key],
         |row| row.get(0),
     )
     .optional()

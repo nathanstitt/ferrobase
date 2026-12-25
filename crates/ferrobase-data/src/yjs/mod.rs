@@ -246,12 +246,8 @@ pub enum BatchSource {
     /// A share link (spec 14.5): its row must exist, the share must name the document of the batch, and give the edit
     /// role. Boxed: the share data is large, and an `AppendBatch` is in `TxRequest` (review I2).
     Share(Box<ShareSource>),
-    /// Server code. With `notify_from: Some(s)`, a document whose `notified_seq` is `s` moves its mark to the new
-    /// sequence (the append of the after-append trigger, ruling 19).
-    Server {
-        /// The `notified_seq` that the trigger read.
-        notify_from: Option<u64>,
-    },
+    /// Server code.
+    Server,
 }
 
 /// One batch of updates of one document.

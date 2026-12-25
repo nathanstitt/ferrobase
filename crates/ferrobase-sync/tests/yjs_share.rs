@@ -273,13 +273,8 @@ async fn ack(client: &mut Client, counter: u64) -> u64 {
 /// Server code with the Yjs client id `W_ID` writes the document of `d1`: each connection with it open gets one
 /// `update`, after each frame that the room sent to it before.
 async fn mark(server: &TestServer, clock: u64) {
-    let options = AppendOptions {
-        expect_seq: None,
-        version_label: None,
-        notify_from: None,
-        check_server_id: true,
-        source: ferrobase_data::yjs::BatchSource::Server { notify_from: None },
-    };
+    let options =
+        AppendOptions { expect_seq: None, version_label: None, check_server_id: true, source: ferrobase_data::yjs::BatchSource::Server };
     server.hub.rooms().server_append(&target("d1"), item(W_ID, clock, "w"), options).await.unwrap();
 }
 

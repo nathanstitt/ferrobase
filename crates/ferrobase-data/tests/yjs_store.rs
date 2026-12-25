@@ -142,7 +142,7 @@ fn server(document: &DocumentId, data: &[u8]) -> AppendBatch {
     AppendBatch {
         document: document.clone(),
         data: data.to_vec(),
-        source: BatchSource::Server { notify_from: None },
+        source: BatchSource::Server,
         expect_seq: None,
         version: None,
         database_id: None,
@@ -454,23 +454,6 @@ fn append_in_a_db_transaction_commits_with_the_row() {
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 2);
     assert_eq!(fx.notices.lock().unwrap().len(), 2);
-}
-
-#[test]
-fn the_notify_mark_moves_with_a_trigger_append() {
-    let fx = fx();
-    let document = fx.doc("d1", "alice", "b1");
-    let trigger = |from| AppendBatch { source: BatchSource::Server { notify_from: Some(from) }, ..server(&document, b"t") };
-    assert_eq!(fx.append(vec![trigger(0)]), vec![ok(&document, 1)]);
-    assert_eq!(done(fx.db.yjs_load(&document)).notified_seq, 1);
-    // A client append after the trigger read its mark: the trigger's append does not move the mark past it.
-    fx.append(vec![server(&document, b"client")]);
-    fx.append(vec![trigger(0)]);
-    let loaded = fx.db.yjs_load(&document).unwrap();
-    assert_eq!((loaded.seq, loaded.notified_seq), (3, 1));
-    // An append with no mark does not move it.
-    fx.append(vec![server(&document, b"plain")]);
-    assert_eq!(fx.db.yjs_load(&document).unwrap().notified_seq, 1);
 }
 
 #[test]

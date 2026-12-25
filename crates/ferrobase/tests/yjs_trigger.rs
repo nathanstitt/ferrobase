@@ -87,16 +87,19 @@ async fn scene(mode: &str) -> Scene {
     scene_of(str::to_string, mode, |jobs| jobs).await
 }
 
+/// A scene with the writer started (an append of server code to `d1`) and a second document `d2` with no room.
+async fn scene_with_d2() -> Scene {
+    let scene = scene("").await;
+    scene.append(7).await;
+    let row = json!({"id": test_id("d2"), "body": document("d2").as_str(), "mode": ""});
+    scene.built.server.write_full(json!([{"op": "insert", "collection": "notes/docs", "row": row}])).unwrap();
+    scene
+}
+
 impl Scene {
     /// Server code appends one item of `client` to `d1`; no job makes it.
     async fn append(&self, client: u8) {
-        let options = AppendOptions {
-            expect_seq: None,
-            version_label: None,
-            notify_from: None,
-            check_server_id: false,
-            source: BatchSource::Server { notify_from: None },
-        };
+        let options = AppendOptions { expect_seq: None, version_label: None, check_server_id: false, source: BatchSource::Server };
         guard("an append", self.built.server.hub.rooms().server_append(&target("d1"), item(client), options)).await.unwrap();
         assert!(self.deadline().is_some(), "the append starts the delay");
     }
@@ -106,7 +109,7 @@ impl Scene {
         let batch = AppendBatch {
             document: document(name),
             data: item(client),
-            source: BatchSource::Server { notify_from: None },
+            source: BatchSource::Server,
             expect_seq: None,
             version: None,
             database_id: None,
@@ -296,6 +299,99 @@ async fn appends_during_a_job_that_fails_for_good_make_one_more_job() {
     scene.ended(2).await;
     assert_eq!(scene.marks(), (2, 0));
     assert_eq!(scene.jobs(), vec!["failed".to_string(), "failed".to_string()], "one more job, and no loop");
+}
+
+/// A handler that appends and then fails makes no loop: the failed job's own appends are not enqueued again.
+#[tokio::test]
+async fn a_handler_that_appends_and_fails_for_good_is_not_enqueued_again() {
+    let scene = scene_of(str::to_string, "applyFail", |jobs| JobSettings { attempts: 1, ..jobs }).await;
+    scene.append(7).await;
+    scene.due(1).await;
+    scene.ended(1).await;
+    // The own append started the delay again.
+    scene.due(2).await;
+    assert_eq!(scene.jobs(), vec!["failed".to_string()]);
+    assert_eq!(scene.marks(), (2, 0));
+    // An append of another source gets a job again.
+    scene.append(8).await;
+    scene.due(3).await;
+    scene.ended(2).await;
+    assert_eq!(scene.jobs(), vec!["failed".to_string(), "failed".to_string()]);
+}
+
+/// As above, with a retry: the appends of each attempt are the job's own.
+#[tokio::test]
+async fn the_appends_of_each_attempt_are_the_jobs_own() {
+    let scene = scene_of(str::to_string, "applyFail", |jobs| JobSettings { attempts: 2, ..jobs }).await;
+    scene.append(7).await;
+    scene.due(1).await;
+    scene.ended(1).await;
+    scene.due(2).await;
+    // The second attempt comes after the retry delay.
+    scene.advance(Duration::from_secs(10));
+    scene.ended(2).await;
+    scene.due(3).await;
+    assert_eq!(scene.jobs(), vec!["failed".to_string()]);
+    assert_eq!(scene.marks(), (3, 0));
+}
+
+/// A job that ends while a pass reads the store does not get a second job with its old `fromSeq`.
+#[tokio::test]
+async fn a_job_that_ends_during_a_pass_is_not_enqueued_two_times() {
+    let scene = scene("").await;
+    scene.built.jobs.hold_claims_for_tests();
+    scene.append(7).await;
+    scene.due(1).await;
+    guard("the claim", scene.built.jobs.held_claims_for_tests(1)).await;
+    let rooms = scene.built.server.hub.rooms();
+    let gate = rooms.hold_next_trigger_enqueue();
+    scene.append(8).await;
+    scene.advance(DELAY);
+    // The pass waits at the gate after its read, or it saw the job and ended.
+    guard("the pass", async {
+        tokio::select! {
+            () = gate.reached() => {}
+            () = rooms.until("the second pass", |rooms| rooms.trigger_passes() >= 2) => {}
+        }
+    })
+    .await;
+    scene.built.jobs.release_claims_for_tests();
+    scene.ended(1).await;
+    gate.release();
+    scene.passes(2).await;
+    scene.ended(2).await;
+    assert_eq!(scene.runs(), vec![(1, 0), (2, 1)]);
+}
+
+/// A busy read of a row transaction's append starts the delay: the pass reads again.
+#[tokio::test]
+async fn a_busy_read_of_an_append_starts_the_delay() {
+    let scene = scene_with_d2().await;
+    let rooms = scene.built.server.hub.rooms();
+    rooms.fail_next_trigger_read(true);
+    scene.transaction_append("d2", 7);
+    scene.passes(1).await;
+    assert_eq!(rooms.trigger_deadline(&document("d2")), Some(scene.now() + 30_000));
+}
+
+/// Another failure of that read is logged, with the document and the code only.
+#[tokio::test]
+async fn a_failed_read_of_an_append_is_logged() {
+    let scene = scene_with_d2().await;
+    let rooms = scene.built.server.hub.rooms();
+    rooms.fail_next_trigger_read(false);
+    let (captured, ()) = ferrobase_testlog::capture_async(async {
+        // The runtime has one thread, so the capture gets the events of the writer task, which started before it.
+        scene.transaction_append("d2", 7);
+        scene.passes(1).await;
+    })
+    .await;
+    let events = captured.events_named("the append of a trigger was not read");
+    assert_eq!(events.len(), 1, "{:?}", captured.events);
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    let fields: Vec<(&str, &str)> = events[0].fields.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    assert_eq!(fields, vec![("code", "storage"), ("document", document("d2").as_str())]);
+    assert_eq!(rooms.trigger_deadline(&document("d2")), None);
 }
 
 /// G4: a stop before the job; the next start enqueues it.

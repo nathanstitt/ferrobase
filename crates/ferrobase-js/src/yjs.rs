@@ -85,6 +85,13 @@ impl TriggerRun {
         self.marks().covered
     }
 
+    /// The run covers the sequences up to `seq` from its start: those of the earlier attempts of its job.
+    pub(crate) fn cover(&self, seq: u64) {
+        let mut marks = self.marks();
+        marks.covered = marks.covered.max(seq);
+        marks.pending = marks.covered;
+    }
+
     /// An append of the run to `target` committed with the document sequence `seq`.
     pub fn appended(&self, target: &DocTarget, seq: u64) {
         let mut marks = self.marks();
@@ -146,6 +153,10 @@ pub trait AppYjs: Send + Sync {
     ) -> YjsFuture<u64>;
     /// The job of the trigger of `document` ended: appends during it can make one more job.
     fn trigger_ran(&self, document: DocumentId);
+    /// The sequence that the runs of the job of the trigger of `document` saw or made in this process; 0 with no run.
+    fn trigger_tried(&self, document: &DocumentId) -> u64;
+    /// Sets that sequence after a run. Call it before the end of the job row.
+    fn set_trigger_tried(&self, document: &DocumentId, seq: u64);
     /// Writes a version of the committed state; the answer is its id and its sequence.
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)>;
     /// The versions of the document.
@@ -615,7 +626,7 @@ async fn append_recorded(
 async fn append(tx: &Arc<TxHandle>, caller: &YjsCaller, batch: Batch) -> Result<u64, YjsCallError> {
     let source = match caller {
         YjsCaller::User(user) => BatchSource::Users(vec![user.clone()]),
-        YjsCaller::Full => BatchSource::Server { notify_from: None },
+        YjsCaller::Full => BatchSource::Server,
     };
     let Batch { data, version, database_id, document } = batch;
     let batch = AppendBatch { document, data, source, expect_seq: None, version, database_id };

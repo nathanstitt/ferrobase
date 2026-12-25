@@ -363,13 +363,7 @@ fn target(server: &TestServer, name: &str) -> DocTarget {
 
 /// The options of a server-code `apply` with full authority.
 fn server_options() -> AppendOptions {
-    AppendOptions {
-        expect_seq: None,
-        version_label: None,
-        notify_from: None,
-        check_server_id: true,
-        source: BatchSource::Server { notify_from: None },
-    }
+    AppendOptions { expect_seq: None, version_label: None, check_server_id: true, source: BatchSource::Server }
 }
 
 /// Appends `update` to `document` in the store, as the server and with no room (a commit whose notice has not come).
@@ -377,7 +371,7 @@ fn store_append(server: &TestServer, document: &str, update: Vec<u8>) -> u64 {
     let batch = AppendBatch {
         document: DocumentId::from(document),
         data: update,
-        source: BatchSource::Server { notify_from: None },
+        source: BatchSource::Server,
         expect_seq: None,
         version: None,
         database_id: None,

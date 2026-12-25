@@ -2011,6 +2011,17 @@ async fn start(
         handle: tokio::runtime::Handle::current(),
         help_values,
     }));
+    // A later generation (a reload, an operation) can add the first after-append trigger of a field, and the documents
+    // that have appends already get its job (spec 2d section 15.3). The watch starts here: the start itself enqueued them
+    // (`finish_backend`). The task ends with the live value.
+    let mut replaced = live.replaced();
+    let triggered = Arc::downgrade(&hub);
+    drop(ferrobase_spawn::spawn(async move {
+        while replaced.changed().await.is_ok() {
+            let Some(hub) = triggered.upgrade() else { break };
+            hub.enqueue_pending_triggers();
+        }
+    }));
     let site = Arc::new(static_files::Site::new(site));
     // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).
     let one_run = server_ops::OneRun::new();

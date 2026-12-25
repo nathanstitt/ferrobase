@@ -98,13 +98,7 @@ fn text_update(client: u64, root: &str, text: &str) -> Vec<u8> {
 /// Appends `update` to the document of `name` through its room, and gives the document sequence after the commit.
 async fn append(server: &TestServer, name: &str, update: Vec<u8>) -> u64 {
     let target = DocTarget { collection: docs(), record: RowId::from(test_id(name).as_str()), field: "body".into() };
-    let options = AppendOptions {
-        expect_seq: None,
-        version_label: None,
-        notify_from: None,
-        check_server_id: true,
-        source: BatchSource::Server { notify_from: None },
-    };
+    let options = AppendOptions { expect_seq: None, version_label: None, check_server_id: true, source: BatchSource::Server };
     server.hub.rooms().server_append(&target, update, options).await.unwrap()
 }
 
@@ -277,7 +271,7 @@ fn append_in_store(server: &TestServer, name: &str, update: Vec<u8>) -> Vec<ferr
     let batch = AppendBatch {
         document: document(name),
         data: update,
-        source: BatchSource::Server { notify_from: None },
+        source: BatchSource::Server,
         expect_seq: None,
         version: None,
         database_id: None,

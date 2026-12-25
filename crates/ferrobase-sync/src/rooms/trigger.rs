@@ -4,7 +4,7 @@
 //! of the document waits or runs; then the end of that job ([`Rooms::trigger_ran`]) enqueues the next one. The job marks
 //! the document (`notified_seq`), so a document above its mark is enqueued again at each start: at least once.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -35,6 +35,9 @@ pub(crate) struct Triggers {
     deferred: Mutex<HashSet<DocumentId>>,
     /// Set by `queue_pending_triggers_at_start`; the writer takes it.
     scan: AtomicBool,
+    /// For each document whose job ran in this process: the sequence that its runs saw or made. A document with no
+    /// sequence above it gets no job, so a handler that appends and then fails for good makes no loop.
+    tried: Mutex<HashMap<DocumentId, u64>>,
 }
 
 /// What a pass did.
@@ -47,27 +50,43 @@ enum Pass {
     Again,
 }
 
-/// One pass: the job of `document`, when it has appends that are not notified. `request_id` is of the enqueue: the job
-/// is not of one append.
-fn enqueue(database: &Database, triggers: &[YjsTrigger], document: &DocumentId, request_id: String) -> Result<Pass, StoreError> {
-    let state = database.yjs_text_state(document)?;
-    if state.seq <= state.notified_seq {
-        return Ok(Pass::Done);
+/// What the read of a pass found.
+enum Prepared {
+    /// Nothing to notify.
+    Nothing,
+    /// A job of the document waits or runs.
+    Held,
+    /// The job to enqueue.
+    Job(NewJob),
+}
+
+/// The read of a pass: the job of `document`, when it has appends that are not notified and above `tried`.
+///
+/// The check for an active job comes before the read of the marks. A job sets its mark before its row ends, and only
+/// this task enqueues these jobs: so with no active job, the mark of the last job is in the read.
+fn prepare(database: &Database, triggers: &[YjsTrigger], document: &DocumentId, tried: u64) -> Result<Prepared, StoreError> {
+    let target = database.yjs_text_state(document)?.target;
+    let Some(trigger) = trigger_of(triggers, &target) else { return Ok(Prepared::Nothing) };
+    let package = trigger.collection.package().map_or_else(String::new, |package| package.as_str().to_string());
+    let name = trigger_job_name(&trigger.collection, &trigger.field);
+    if database.job_is_active(&package, &name, document.as_str())? {
+        return Ok(Prepared::Held);
     }
-    let Some(trigger) = trigger_of(triggers, &state.target) else { return Ok(Pass::Done) };
-    let target = &state.target;
+    let state = database.yjs_text_state(document)?;
+    if state.seq <= state.notified_seq.max(tried) {
+        return Ok(Prepared::Nothing);
+    }
     let payload = json!({
         "target": {"collection": target.collection.to_string(), "id": target.record.as_str(), "field": target.field},
         "seq": state.seq,
         "fromSeq": state.notified_seq,
     });
-    let job = NewJob {
-        package: trigger.collection.package().map_or_else(String::new, |package| package.as_str().to_string()),
-        name: trigger_job_name(&trigger.collection, &trigger.field),
-        payload: payload.to_string(),
-        key: Some(document.as_str().to_string()),
-        delay_ms: 0,
-    };
+    let job = NewJob { package, name, payload: payload.to_string(), key: Some(document.as_str().to_string()), delay_ms: 0 };
+    Ok(Prepared::Job(job))
+}
+
+/// The write of a pass. `request_id` is of the enqueue: the job is not of one append.
+fn insert(database: &Database, job: NewJob, request_id: String) -> Result<Pass, StoreError> {
     match database.enqueue_job_if_idle(&Origin::new(request_id, None), job) {
         Ok(true) => Ok(Pass::Done),
         Ok(false) => Ok(Pass::Held),
@@ -118,11 +137,46 @@ impl Rooms {
         }
         let Ok(database) = self.database() else { return };
         let id = document.clone();
-        // A document that is gone has no trigger.
-        let Ok(Ok(state)) = blocking(move || database.yjs_text_state(&id)).await else { return };
-        if let Some(delay) = self.trigger_delay(&state.target) {
-            self.start_trigger(document, delay);
+        let fault = self.take_trigger_read_fault();
+        let read = blocking(move || match fault {
+            Some(failure) => Err(failure),
+            None => database.yjs_text_state(&id),
+        })
+        .await;
+        let code = match read {
+            Ok(Ok(state)) => {
+                if let Some(delay) = self.trigger_delay(&state.target) {
+                    self.start_trigger(document, delay);
+                }
+                return;
+            }
+            // A document that is gone has no trigger.
+            Ok(Err(StoreError::UnknownDocument(_))) => return,
+            // The target is not known, so the delay is the default; the pass reads the document again.
+            Ok(Err(StoreError::Busy)) => {
+                self.start_trigger(document, self.limits().append_delay);
+                None
+            }
+            Ok(Err(error)) => Some(error.code()),
+            Err(_) => Some("server_error"),
+        };
+        if let Some(code) = code {
+            // The id and the code only (ruling 64).
+            tracing::warn!(parent: None, document = %document.as_str(), code, "the append of a trigger was not read");
         }
+        self.count_trigger_pass();
+    }
+
+    /// The sequence that the runs of the job of `document` saw or made in this process; 0 with no run.
+    pub fn trigger_tried(&self, document: &DocumentId) -> u64 {
+        locked(&self.triggers.tried).get(document).copied().unwrap_or(0)
+    }
+
+    /// A run of the job of `document` saw or made the sequences up to `seq`. Call it before the end of the job row.
+    pub fn set_trigger_tried(&self, document: &DocumentId, seq: u64) {
+        let mut tried = locked(&self.triggers.tried);
+        let held = tried.entry(document.clone()).or_insert(seq);
+        *held = (*held).max(seq);
     }
 
     fn trigger_due(&self, document: DocumentId, number: u64) {
@@ -161,7 +215,19 @@ impl Rooms {
         // Before the enqueue: a job that ends during it finds the document.
         locked(&self.triggers.deferred).insert(document.clone());
         let id = document.clone();
-        let passed = blocking(move || enqueue(&database, &triggers, &id, request_id)).await;
+        let (reader, tried) = (database.clone(), self.trigger_tried(&document));
+        let prepared = blocking(move || prepare(&reader, &triggers, &id, tried)).await;
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = self.take_held_trigger_enqueue() {
+            gate.wait().await;
+        }
+        let passed = match prepared {
+            Ok(Ok(Prepared::Job(job))) => blocking(move || insert(&database, job, request_id)).await,
+            Ok(Ok(Prepared::Held)) => Ok(Ok(Pass::Held)),
+            Ok(Ok(Prepared::Nothing)) => Ok(Ok(Pass::Done)),
+            Ok(Err(failure)) => Ok(Err(failure)),
+            Err(failure) => Err(failure),
+        };
         if !matches!(passed, Ok(Ok(Pass::Held))) {
             locked(&self.triggers.deferred).remove(&document);
         }

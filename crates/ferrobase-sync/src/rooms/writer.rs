@@ -43,12 +43,10 @@ pub struct AppendOptions {
     pub expect_seq: Option<u64>,
     /// With a label, a `before_apply` version of the committed state is written first.
     pub version_label: Option<String>,
-    /// The `notified_seq` that the after-append trigger read (ruling 19), for a source of the server.
-    pub notify_from: Option<u64>,
     /// True for an `apply` of server code (ruling 9 check); false for a restore of the room.
     pub check_server_id: bool,
     /// The origin of the batch (ruling 29): `BatchSource::Users(vec![user])` for a user's call (the store checks that
-    /// user's update rule), `BatchSource::Server { notify_from }` for full authority.
+    /// user's update rule), `BatchSource::Server` for full authority.
     pub source: BatchSource,
 }
 
@@ -751,10 +749,7 @@ impl Rooms {
         options: AppendOptions,
         (version, database_id): (Option<VersionWrite>, Option<u64>),
     ) {
-        let source = match options.source {
-            BatchSource::Server { notify_from } => BatchSource::Server { notify_from: notify_from.or(options.notify_from) },
-            other => other,
-        };
+        let source = options.source;
         let id = work.new_id();
         let bytes = entry.update.len();
         let server = ServerPart { source, expect_seq: options.expect_seq, version, database_id };

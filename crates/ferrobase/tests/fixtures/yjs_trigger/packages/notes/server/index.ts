@@ -11,6 +11,10 @@ yjs.onAppend(
         const row = await ctx.db.get('notes/docs', target.id)
         if (row.mode === 'fail' && ctx.job.attempt === 1) throw new Error('the test fails this run')
         if (row.mode === 'apply') await yjs.apply(target, OWN)
+        if (row.mode === 'applyFail') {
+            await yjs.apply(target, OWN)
+            throw new Error('the test fails each run after its own append')
+        }
         if (row.mode === 'applyTx') await ctx.db.transaction(async () => await yjs.apply(target, OWN))
         if (row.mode === 'applyTwice') {
             await yjs.apply(target, OWN)

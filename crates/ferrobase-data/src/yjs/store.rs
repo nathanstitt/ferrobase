@@ -151,7 +151,7 @@ fn refusal_of(
     source: &BatchSource,
 ) -> Result<Option<AppendRefusal>, StoreError> {
     match source {
-        BatchSource::Server { .. } => Ok(None),
+        BatchSource::Server => Ok(None),
         // A batch with no user has no one whose right the rule could check: it is refused, never let pass.
         BatchSource::Users(users) if users.is_empty() => Ok(Some(AppendRefusal::NotAllowed)),
         BatchSource::Users(users) => {
@@ -185,8 +185,7 @@ fn refusal_of(
 }
 
 /// One batch on the open transaction of `conn` (spec 11.2 step 5): the document, the right of its source, `expect_seq`,
-/// the `before_apply` version, the update row and the counters, and the notify mark of a trigger append. A refused batch
-/// writes nothing.
+/// the `before_apply` version, and the update row and the counters. A refused batch writes nothing.
 ///
 /// # Errors
 ///
@@ -213,7 +212,7 @@ pub(crate) fn append_on(
         // A batch with a version is a server append or a restore: it has one user, or none.
         let created_by = match &batch.source {
             BatchSource::Users(users) => users.first().map(|user| user.id.as_str()),
-            BatchSource::Server { .. } | BatchSource::Share(_) => None,
+            BatchSource::Server | BatchSource::Share(_) => None,
         };
         let inserted = insert_version(
             conn,
@@ -238,11 +237,6 @@ pub(crate) fn append_on(
     conn.prepare_cached("UPDATE _yjs_documents SET seq = ?2, log_bytes = log_bytes + ?3, log_rows = log_rows + 1 WHERE id = ?1")
         .and_then(|mut statement| statement.execute(rusqlite::params![batch.document.as_str(), stored(next)?, length]))
         .map_err(storage)?;
-    if let BatchSource::Server { notify_from: Some(from) } = batch.source {
-        conn.prepare_cached("UPDATE _yjs_documents SET notified_seq = ?2 WHERE id = ?1 AND notified_seq = ?3")
-            .and_then(|mut statement| statement.execute(rusqlite::params![batch.document.as_str(), stored(next)?, stored(from)?]))
-            .map_err(storage)?;
-    }
     Ok(Ok(next))
 }
 
@@ -483,6 +477,20 @@ impl Database {
     /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
     pub fn yjs_seq(&self, document: &DocumentId) -> Result<u64, StoreError> {
         self.with_reader(|conn| Ok(known(conn, document).map(|row| row.seq))).map_err(read_failure)?
+    }
+
+    /// True when a job of `package` with the name `name` and the key `key` waits or runs.
+    ///
+    /// # Errors
+    ///
+    /// `storage`; `server_busy` when a stop round stopped the read.
+    pub fn job_is_active(&self, package: &str, name: &str, key: &str) -> Result<bool, StoreError> {
+        self.with_reader(|conn| {
+            Ok(crate::jobs::active_on(conn, package, name, Some(key))
+                .map(|id| id.is_some())
+                .map_err(|error| StoreError::Storage(error.message)))
+        })
+        .map_err(read_failure)?
     }
 
     /// A document in one read transaction: its row, its checkpoint and the log after the checkpoint.

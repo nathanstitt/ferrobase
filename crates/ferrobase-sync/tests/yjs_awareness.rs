@@ -453,7 +453,7 @@ fn big_document(server: &TestServer, name: &str) {
     let batch = AppendBatch {
         document: DocumentId::from(document_of(name)),
         data: item(7, 0, &"q".repeat(20_000)),
-        source: BatchSource::Server { notify_from: None },
+        source: BatchSource::Server,
         expect_seq: None,
         version: None,
         database_id: None,

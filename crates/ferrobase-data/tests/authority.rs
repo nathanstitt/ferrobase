@@ -749,6 +749,7 @@ const ENTRIES: &[(&str, Bound)] = &[
             "reads whether one share row exists, for the sync service that checks a share connection with it; no row data goes out",
         ),
     ),
+    ("yjs::store::Database::job_is_active", Bound::Unruled("reads the state of `_jobs` rows only: no row of a collection")),
     ("yjs::store::Database::yjs_seq", Bound::Unruled("reads the sequence of one `_yjs_documents` row only: no row of a collection")),
     (
         "yjs::store::Database::yjs_load",
