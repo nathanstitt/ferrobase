@@ -333,7 +333,8 @@ impl Room {
             return Ok(());
         };
         // Ruling 52: an id that another principal used in this room is dropped with no error. Ruling 57: the cap of a
-        // share counts for each of its connections; ruling 59: a share binds at most `share_total` ids in all.
+        // share counts for each of its connections; ruling 59: a share binds at most `share_total` ids in all, which the
+        // caller clamps to a quarter of the room cap (ruling 60).
         let Relayed { update: sent, foreign, over_cap, room_full, held_by_other } =
             awareness.apply_as(from, &principal, share.then_some(share_total), update)?;
         if !foreign.is_empty() {

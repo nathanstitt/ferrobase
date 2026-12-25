@@ -402,8 +402,14 @@ impl Connection {
     /// An update that does not decode gets `error` `invalid_message`.
     fn relay_awareness(&mut self, document: [u8; 16], update: &[u8]) {
         let Some(room) = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().room(id)) else { return };
-        // Ruling 59: a share link binds at most 32 ids for each of its connection places.
-        let share_total = self.hub.limits.max_connections_per_user.saturating_mul(ferrobase_yjs::MAX_IDS_PER_PRINCIPAL);
+        // Ruling 59: a share link binds at most 32 ids for each of its connection places. Ruling 60: never more than a
+        // quarter of the room cap, so a high connection limit does not let one link fill the room.
+        let share_total = self
+            .hub
+            .limits
+            .max_connections_per_user
+            .saturating_mul(ferrobase_yjs::MAX_IDS_PER_PRINCIPAL)
+            .min(ferrobase_yjs::MAX_BOUND_IDS / 4);
         if room.relay_awareness(self.id, update, share_total).is_err() {
             tracing::debug!(code = "invalid_message", "refused");
             let message = "the awareness frame does not hold an awareness update";

@@ -875,7 +875,8 @@ async fn cycle_socket(server: &TestServer, watcher: &mut Client, token: &str, fi
     }
 }
 
-/// Ruling 59: one link binds at most 32 x its connection limit ids in all (1,024 at the defaults). A link that cycles
+/// Ruling 59: one link binds at most 32 x its connection limit ids in all (1,024 at the defaults), clamped to a quarter
+/// of the room cap (ruling 60). A link that cycles
 /// through 200 sockets, each with 32 new ids, frees its own oldest idle ids at that cap, so it never fills the room.
 /// The twin: after that, a user still binds a new id.
 #[tokio::test]
@@ -896,7 +897,30 @@ async fn a_link_that_cycles_many_sockets_stays_under_its_total_cap() {
     assert!(ids_until(&mut watcher, 300).await.contains(&300), "a user still binds");
 }
 
-/// Ruling 56 at the room cap (Re-review 2, item 2): a room of 4,096 bound ids. A new socket of the link frees an idle id
+/// Ruling 60: at a connection limit of 200, 32 x the limit is more than the room cap, so the total of a link is clamped
+/// to a quarter of the room cap. A link that opens sockets one after another, each with 32 new ids, stays at or under
+/// that quarter. The twin: after that, a user still binds a new id.
+#[tokio::test]
+async fn a_link_of_a_high_connection_limit_stays_under_a_quarter_of_the_room_cap() {
+    let (server, _clock, verifier) = server_with(many_frames_with(200)).await;
+    let document = document_of("d1");
+    let room = DocumentId::from(document.as_str());
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let token = token(&verifier, false);
+    // 100 sockets try 3,200 ids, about three times the clamp.
+    for socket in 0..100u64 {
+        cycle_socket(&server, &mut watcher, &token, 100_000 + socket * 32, 4).await;
+        let bound = server.hub.rooms().room(&room).unwrap().awareness_bound_of(&share_principal());
+        assert!(bound <= ferrobase_yjs::MAX_BOUND_IDS / 4, "socket {socket}: the link holds {bound} ids");
+    }
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    present(&mut alice, &document, &[300], 1, false).await;
+    assert!(ids_until(&mut watcher, 300).await.contains(&300), "a user still binds");
+}
+
+/// Ruling 56 at the room cap (Re-review 2, item 2): a room of 4,096 bound ids, of alice and four links (one link holds
+/// at most a quarter of the cap, ruling 60). A new socket of the last link, which is under its total, frees an idle id
 /// of its own link, not the idle ids of alice: its frame for alice's id 50 is dropped. A user with no idle id of its own
 /// (bob) gets no new id, with one warn line. The twin: alice uses its id 50 again.
 #[tokio::test]
@@ -910,13 +934,22 @@ async fn at_the_room_cap_a_principal_frees_only_its_own_idle_ids() {
         let mut alice = Client::connect(server.port, &test_id("alice")).await;
         present(&mut alice, &document, &(50..58).collect::<Vec<u64>>(), 1, true).await;
         ids_until(&mut watcher, 57).await;
-        let token = token(&verifier, false);
-        // 4,088 ids of the link: 127 sockets of 32 and one of 24, all idle after their close.
-        for socket in 0..128u64 {
-            let rounds = if socket == 127 { 3 } else { 4 };
-            cycle_socket(&server, &mut watcher, &token, 100_000 + socket * 32, rounds).await;
+        let rows = ["s3", "s4"]
+            .map(|share| json!({"op": "insert", "collection": "notes/shares", "row": {"id": test_id(share), "doc": test_id("d1")}}));
+        write(&server, Value::Array(rows.to_vec())).await;
+        // 4,088 ids of the links, all idle after their close: three links of 32 sockets of 32 ids (1,024, the total of a
+        // link), and the last link with 31 sockets of 32 and one of 24 (1,016).
+        let mut token = String::new();
+        for (link, share) in (1..).zip(["s1", "s2", "s3", "s4"]) {
+            token = format!("share-read-{share}");
+            verifier.issue(&token, claims("d1", false, share, START + 3_600_000));
+            for socket in 0..32u64 {
+                let rounds = if share == "s4" && socket == 31 { 3 } else { 4 };
+                cycle_socket(&server, &mut watcher, &token, link * 100_000 + socket * 32, rounds).await;
+            }
         }
-        assert_eq!(server.hub.rooms().room(&room).unwrap().awareness_bound_of(&share_principal()), 4_088);
+        let last = format!("share:notes/shares/{}", test_id("s4"));
+        assert_eq!(server.hub.rooms().room(&room).unwrap().awareness_bound_of(&last), 1_016);
         let mut sender = share_client(&server, &token).await;
         present(&mut sender, &document, &[9_000], 1, false).await;
         ids_until(&mut watcher, 9_000).await;
