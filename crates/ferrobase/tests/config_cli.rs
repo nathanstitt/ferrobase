@@ -395,3 +395,18 @@ fn serve_has_no_always_reuse_runtimes_flag() {
         assert!(stdout.contains("--always-reuse-runtimes"), "ferrobase {command} --help: {stdout}");
     }
 }
+
+/// Ruling 16 of g88: `show` gives the wall backstop of the call limit that `serve` takes. With no value it is three
+/// times `serverCode.callLimitMs`, and it is marked derived. A given value wins.
+#[test]
+fn x13b_the_wall_limit_of_a_call_follows_the_call_limit() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    let key = "serverCode.callWallLimitMs";
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 30000>  # the default"));
+    config(&data, "[serverCode]\ncallLimitMs = 4000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 12000>  # the default"));
+    let path = config(&data, "[serverCode]\ncallLimitMs = 4000\ncallWallLimitMs = 5000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = 5000  # {} (the configuration file)", path.display()));
+}

@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod absorbed;
+mod after_hooks;
 mod assets;
 mod build_identity;
 mod client_packages;
@@ -44,6 +45,7 @@ mod uniwind;
 pub mod walk;
 mod web;
 
+pub use after_hooks::{after_hook_fingerprint, fingerprint_after_hooks, fingerprint_server_code};
 pub use build_identity::{
     BUILD_COMMIT_ENV, CommitSource, GIT_SMALL_CAP, IdentityEnv, IdentityPackage, PACKED_REFS_CAP, SOURCE_DATE_EPOCH_ENV, git_head,
     read_build_identity,
@@ -99,7 +101,8 @@ pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use resolve::{GENERATED_MARK, GENERATED_TSCONFIG, MissingSet, app_tsconfig_paths};
 pub use routes::{
-    CORE_PATH_FIRST_SEGMENTS, PackageMounts, RESERVED_MOUNTS, Route, RouteKind, RouteScan, package_mounts, route_table_module, scan_routes,
+    CORE_PATH_FIRST_SEGMENTS, PackageMounts, RESERVED_MOUNTS, Route, RouteKind, RouteScan, package_mounts, package_mounts_of,
+    route_table_module, scan_routes,
 };
 pub use schema_bundle::{
     USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,

@@ -15,11 +15,18 @@ use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::package_sessions::{ProofSlot, RouteSessionSlot};
 use crate::pool::Pool;
 use crate::shared::{CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{RouteMatch, TraceContext};
+
+/// The `session` of the input of a route or rpc call: `ctx.session` of the JS side (the package-sessions design, R4).
+/// The kind, and the package and the reason of a session of kind `package` (null for each other kind).
+pub(crate) fn session_input(user: &User) -> Value {
+    json!({ "kind": user.session.kind.as_str(), "package": user.session.package, "reason": user.session.reason })
+}
 
 /// The caller of a route, from the authenticator of 1c.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,13 +188,20 @@ pub struct RouteRequest {
     pub body: Option<RouteBody>,
     /// The id of the request.
     pub request_id: String,
+    /// The session slot of the request, with its client (`RouteSessionSlot::new`): the HTTP side makes one for each
+    /// route request. `None` (a test) leaves `codes.issue` with a proof and `ctx.auth` unavailable.
+    pub session_slot: Option<Arc<RouteSessionSlot>>,
 }
 
 /// The limits of a route call.
 #[derive(Debug, Clone, Copy)]
 pub struct RouteLimits {
-    /// The limit of a route call.
+    /// The CPU limit of a route call, of a call of a function and of a run of a function rule of a channel
+    /// (`--call-limit-ms`).
     pub call: Duration,
+    /// The wall backstop of those calls (`--call-wall-limit-ms`, ruling 16 of g88). A Rust function and a Rust rule
+    /// have no CPU meter: they end at this limit (ruling 15).
+    pub call_wall: Duration,
     /// The limit of a route call of a route with `stream`.
     pub stream_call: Duration,
     /// The longest wait for a place.
@@ -240,6 +254,10 @@ pub(crate) struct RouteScope {
     /// True when the call may use the view `admin` (full authority): a route and a function of `rpc.define`. A function
     /// rule of a channel acts only for its user (ruling 12 of plan 2d-2), so its call has false.
     pub(crate) admin: bool,
+    /// The email proof of this attempt of the call (R7): one for each attempt, made in `Place::attempt`.
+    pub(crate) proof: Arc<ProofSlot>,
+    /// The session slot of the route request: `Some` only in a route call (`RouteChannels::new`).
+    pub(crate) http: Option<Arc<RouteSessionSlot>>,
 }
 
 /// The head of a route answer, from the `respond` request.
@@ -288,7 +306,7 @@ impl HeadSlot {
     }
 
     /// True while the call may still answer.
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         matches!(*self.state(), HeadState::Open(_))
     }
 }
@@ -297,6 +315,8 @@ impl HeadSlot {
 pub struct RouteChannels {
     caller: Option<RouteIdentity>,
     admin: bool,
+    /// The session slot of a route request; `None` for each other call.
+    http: Option<Arc<RouteSessionSlot>>,
     parts: Mutex<Option<(Option<RouteBody>, oneshot::Sender<RouteHead>)>>,
 }
 
@@ -307,32 +327,37 @@ impl std::fmt::Debug for RouteChannels {
 }
 
 impl RouteChannels {
-    fn new(caller: Option<RouteIdentity>, body: Option<RouteBody>, head: oneshot::Sender<RouteHead>) -> RouteChannels {
-        RouteChannels { caller, admin: true, parts: Mutex::new(Some((body, head))) }
+    fn new(
+        caller: Option<RouteIdentity>,
+        body: Option<RouteBody>,
+        head: oneshot::Sender<RouteHead>,
+        http: Option<Arc<RouteSessionSlot>>,
+    ) -> RouteChannels {
+        RouteChannels { caller, admin: true, http, parts: Mutex::new(Some((body, head))) }
     }
 
     /// The channels of a call of `rpc.define`: it has a caller and no body and no head. Its `respond` stays refused
     /// (`HeadState::NotRoute`), because `start` finds no head sender.
     pub(crate) fn for_caller(caller: RouteIdentity) -> RouteChannels {
-        RouteChannels { caller: Some(caller), admin: true, parts: Mutex::new(None) }
+        RouteChannels { caller: Some(caller), admin: true, http: None, parts: Mutex::new(None) }
     }
 
     /// The channels of a run of a function rule of a channel: as [`RouteChannels::for_caller`], with no view `admin`, so
     /// the rule reads and writes only with the rights of its user.
     pub(crate) fn for_rule(caller: RouteIdentity) -> RouteChannels {
-        RouteChannels { caller: Some(caller), admin: false, parts: Mutex::new(None) }
+        RouteChannels { caller: Some(caller), admin: false, http: None, parts: Mutex::new(None) }
     }
 
     /// The channels of a listener call (plan 3c-2): the identity of the connection at the start of the call, or none, and
     /// no body and no head. `ctx.db` acts for the identity, `ctx.admin.db` has full authority, and the global `db` is
     /// refused, as in a route.
     pub(crate) fn for_listener(caller: Option<RouteIdentity>) -> RouteChannels {
-        RouteChannels { caller, admin: true, parts: Mutex::new(None) }
+        RouteChannels { caller, admin: true, http: None, parts: Mutex::new(None) }
     }
 
-    /// The caller, for the primitives of the call.
-    pub(crate) fn scope(&self) -> RouteScope {
-        RouteScope { caller: self.caller.clone(), admin: self.admin }
+    /// The caller, for the primitives of the call, with the email proof `proof` of the attempt.
+    pub(crate) fn scope(&self, proof: Arc<ProofSlot>) -> RouteScope {
+        RouteScope { caller: self.caller.clone(), admin: self.admin, proof, http: self.http.clone() }
     }
 
     /// The first attempt that starts takes the body (it becomes the incoming stream 1 of the attempt) and the head
@@ -496,8 +521,12 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "rejected" | "invalid_row" | "invalid_code" => app(400),
         "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
-        "insufficient_scope" => app(403),
+        // The refusals of `ctx.auth.users.ensure` and `ctx.auth.sessions.start` keep the status of the auth service.
+        "insufficient_scope" | "origin_refused" | "proof_required" | "user_disabled" | "mfa_enrolled" | "mfa_required"
+        | "insecure_transport" => app(403),
+        "seat_refused" => app(402),
         "not_found" => app(404),
+        "invalid_target" | "invalid_email" => app(422),
         "conflict" => app(409),
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
@@ -607,7 +636,8 @@ impl Pool {
     }
 
     /// Runs one route call: waits at most `limits.wait` for a place of `Class::Route` (else `server_busy` 503), runs
-    /// the call with the limit `limits.call` (or `limits.stream_call` for a route with `stream`), and gives the answer
+    /// the call with the CPU limit `limits.call` and the wall backstop `limits.call_wall` (or the wall limit
+    /// `limits.stream_call` alone for a route with `stream`), and gives the answer
     /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
     /// that holds the place. The drop of this future before the head cuts the call.
     pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
@@ -617,7 +647,7 @@ impl Pool {
     /// As [`Pool::route`]; `waiting` is dropped when the call has its place (or when the request is refused): the HTTP side
     /// keeps the bytes of the body that wait for a place in it.
     pub async fn route_holding(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits, waiting: impl Send) -> RouteResponse {
-        let RouteRequest { mut matched, method, url, headers, caller, client, body, request_id } = request;
+        let RouteRequest { mut matched, method, url, headers, caller, client, body, request_id, session_slot } = request;
         let generation = matched.generation;
         let hold = matched.hold.take();
         let entry = &matched.entry;
@@ -659,6 +689,7 @@ impl Pool {
             "params": matched.params,
             "route": entry.pattern.text(),
             "user": user.as_ref().map(|user| json!({ "id": user.id.as_str(), "role": user.role })),
+            "session": user.as_ref().map(session_input),
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let (sender, head) = oneshot::channel();
@@ -667,8 +698,10 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, user) },
             limit: if entry.stream { limits.stream_call } else { limits.call },
+            // A `stream` route counts no CPU time: its limit is wall time alone (ruling 15 of g88).
+            wall_limit: if entry.stream { limits.stream_call } else { limits.call_wall },
             job: None,
-            route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
+            route: Some(Arc::new(RouteChannels::new(caller, body, sender, session_slot))),
             seq: None,
             listener: None,
         };
@@ -760,5 +793,26 @@ mod tests {
         assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
         assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
         assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));
+    }
+
+    /// A refusal of `ctx.auth.users.ensure` or `ctx.auth.sessions.start` that the route does not catch answers with the
+    /// status of the code that the auth service gives it, not 500.
+    #[test]
+    fn an_uncaught_session_refusal_keeps_its_status() {
+        let cases = [
+            ("proof_required", 403),
+            ("invalid_target", 422),
+            ("user_disabled", 403),
+            ("mfa_enrolled", 403),
+            ("mfa_required", 403),
+            ("invalid_email", 422),
+            ("insecure_transport", 403),
+            ("origin_refused", 403),
+            ("seat_refused", 402),
+        ];
+        for (code, status) in cases {
+            assert_eq!(answer(&thrown(code)), (status, code.to_string(), None), "{code}");
+        }
+        assert_eq!(answer(&thrown("no_such_code")), (500, "server_error".to_string(), None), "the twin");
     }
 }

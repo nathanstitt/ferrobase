@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
 use crate::route_call::{
-    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report, session_input,
 };
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
@@ -234,8 +234,8 @@ impl Pool {
     }
 
     /// Runs the function of `found` on a place of the class `Route` with the limits `limits` (the route limits): it waits
-    /// at most `limits.wait` for a place (else `server_busy`), then runs with the limit `limits.call` on the generation
-    /// that `found` held. The drop of this future cuts the call.
+    /// at most `limits.wait` for a place (else `server_busy`), then runs with the CPU limit `limits.call` and the wall
+    /// backstop `limits.call_wall` on the generation that `found` held. The drop of this future cuts the call.
     ///
     /// # Errors
     ///
@@ -260,6 +260,7 @@ impl Pool {
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
+            "session": session_input(&user),
             "call": { "id": call_id },
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
@@ -271,6 +272,7 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
+            wall_limit: limits.call_wall,
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),
             seq: Some(seq.clone()),

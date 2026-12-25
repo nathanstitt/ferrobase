@@ -13,8 +13,8 @@ use std::time::Duration;
 use ferrobase_data::{HookReply, HookTimer};
 use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, RuntimeSettings, TimeoutOf};
 use support::{
-    CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema,
-    pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
+    CALL_MEMORY, CallUntil, HANG_GUARD, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note,
+    pool_schema, pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
 };
 
 /// One hour: the limit of a call that must not end by time.
@@ -195,7 +195,8 @@ fn a_job_that_never_ends_times_out_and_frees_its_place() {
         "jobs.define('loop', () => { __test.mark('loop'); for (;;) {} })\njobs.define('never', async () => { await new Promise(() => {}) })\n",
         settings,
     );
-    // The loop and the wait: the test sees the call at its point, then moves the timer past its limit.
+    // The loop and the wait: the test sees the call at its point, then moves the timer past its limit (for the wait,
+    // which is off the CPU, the wall backstop of the call limit; ruling 14 of g88).
     let cases = [
         ("loop", HOUR, Some("mark:loop"), CallError::Timeout(TimeoutOf::Turn)),
         ("wait-a", short, Some("wait:a"), CallError::Timeout(TimeoutOf::Call)),
@@ -205,7 +206,7 @@ fn a_job_that_never_ends_times_out_and_frees_its_place() {
         let call = spawn_job(&runtime, &pool, name, limit);
         if let Some(point) = point {
             seen(&pool, point);
-            timer.advance(short);
+            timer.advance(ferrobase_js::call_backstop(short));
             pool.wake_limits_for_tests();
         }
         assert_eq!(job_result(&call, name), Err(expected), "{name}");
@@ -626,9 +627,10 @@ fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
 }
 
 /// G105 (b). The load of job X holds the one shared thread at the gate `load` (a load, not a turn: the watchdog ends no
-/// load of a load limit of one hour, but it would end a turn of 5 s that the clock moved past). Job B (limit 10 s) has
-/// its place at 0 s and waits in the mailbox of the thread; it starts at 9 s. Its limit runs from its start, so its run
-/// deadline is 19 s, and its turn (5 s) ends at 14 s: at 15 s it ends by its turn, not by its limit.
+/// load of a load limit of one hour, but it would end a turn of 5 s that the clock moved past). Job B (limit 10 s, so a
+/// wall backstop of 30 s) has its place at 0 s and waits in the mailbox of the thread; it starts at 29 s. Its backstop
+/// runs from its start, so its run deadline is 59 s: at 35 s, 6 s of CPU into its turn (5 s), it ends by its turn, not
+/// by its limit.
 #[test]
 fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     let runtime = tokio_runtime();
@@ -650,22 +652,23 @@ fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     let x = spawn_job(&runtime, &pool, "ok", HOUR);
     seen(&pool, "block:load");
     let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
-    // The timer moves only after the limits of X and B started, else B's 10 s would run from a later time.
+    // The timer moves only after the limits of X and B started, else B's 30 s would run from a later time.
     wait_for_shared(&pool, |counts| counts.started_limits == 2);
-    // 9 s of B's 10 s pass while it waits in the mailbox; then B starts.
-    timer.advance(Duration::from_secs(9));
+    // 29 s of B's 30 s pass while it waits in the mailbox; then B starts.
+    timer.advance(Duration::from_secs(29));
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("\"ok\"".to_string()));
     seen(&pool, "mark:looping");
-    // 6 s into B's run: its turn (5 s) has ended, its limit (10 s from its start) has not.
+    // 6 s into B's run: its turn (5 s) has ended, its backstop (30 s from its start) has not.
     timer.advance(Duration::from_secs(6));
     assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
 }
 
 /// G105 (b), the pool side. Job X blocks the one shared thread in a turn (turn limit one hour). Jobs A and B (limit 10 s
-/// each) have their places at 0 s and wait in the mailbox; they start at 9 s, so the limit of the pool side of each runs
-/// to 19 s. At 12 s (past the first bound of 10 s) the test wakes the held limits and waits until both were checked:
-/// neither ends. Then A gets its answer and ends `Ok`. At 19 s a wake ends B by its limit.
+/// each, so a wall backstop of 30 s) have their places at 0 s and wait in the mailbox; they start at 29 s, so the limit
+/// of the pool side of each runs to 59 s. At 32 s (past the first bound of 30 s) the test wakes the held limits and
+/// waits until both were checked: neither ends. Then A gets its answer and ends `Ok`. At 59 s a wake ends B by its
+/// limit.
 #[test]
 fn the_limit_of_the_pool_side_of_a_started_job_runs_from_its_start() {
     let runtime = tokio_runtime();
@@ -683,27 +686,27 @@ fn the_limit_of_the_pool_side_of_a_started_job_runs_from_its_start() {
     let b = spawn_job(&runtime, &pool, "wait-b", Duration::from_secs(10));
     // The timer moves only after the limits of X, A and B started.
     wait_for_shared(&pool, |counts| counts.started_limits == 3);
-    timer.advance(Duration::from_secs(9));
+    timer.advance(Duration::from_secs(29));
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("\"x\"".to_string()));
-    // A and B started at 9 s: each request comes after the start of its call, so after the rearm of its limit.
+    // A and B started at 29 s: each request comes after the start of its call, so after the rearm of its limit.
     seen(&pool, "wait:a");
     seen(&pool, "wait:b");
     timer.advance(Duration::from_secs(3));
     let woken = pool.shared_counts_for_tests().woken_limits;
     pool.wake_limits_for_tests();
-    // The limits of A and B (the only ones held now) read the clock at 12 s; a limit that ends ends its call in that
+    // The limits of A and B (the only ones held now) read the clock at 32 s; a limit that ends ends its call in that
     // same poll, so A's answer below cannot come before such an end.
     wait_for_shared(&pool, move |counts| counts.woken_limits >= woken + 2);
     pool.open_for_tests("a");
     let a = job_result(&a, "A");
-    timer.advance(Duration::from_secs(7));
+    timer.advance(Duration::from_secs(27));
     pool.wake_limits_for_tests();
     let b = job_result(&b, "B");
     assert_eq!(
         (a, b),
         (Ok("\"a\"".to_string()), Err(CallError::Timeout(TimeoutOf::Call))),
-        "a started job is alive past its first bound (10 s) and ends at its start plus its limit (19 s)"
+        "a started job is alive past its first bound (30 s) and ends at its start plus its backstop (59 s)"
     );
 }
 
@@ -723,15 +726,16 @@ fn a_call_put_back_late_gets_its_limit_from_its_start_on_the_new_thread() {
     let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
     wait_for(&pool, |counts| counts.shared_calls == 2);
     // A's place is counted before A reads the start of its limit: the timer moves only after the limits of X and A
-    // started, else A's 10 s would run from a later time.
+    // started, else A's limit would run from a later time. A waits off the CPU, so its limit is the wall backstop of
+    // its 10 s (30 s, ruling 14 of g88).
     wait_for_shared(&pool, |counts| counts.started_limits == 2);
-    // 9 s of A's 10 s pass before its thread ends; A is put back and waits at its request on the new thread.
-    timer.advance(Duration::from_secs(9));
+    // 29 s of A's 30 s pass before its thread ends; A is put back and waits at its request on the new thread.
+    timer.advance(ferrobase_js::call_backstop(Duration::from_secs(10)) - Duration::from_secs(1));
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
     seen(&pool, "wait:a");
-    // A job's limit runs from its start (G105): A started at 9 s on the new thread, so its limit ends at 19 s.
-    timer.advance(Duration::from_secs(10));
+    // A job's backstop runs from its start (G105): A started at 29 s on the new thread, so its backstop ends at 59 s.
+    timer.advance(ferrobase_js::call_backstop(Duration::from_secs(10)));
     pool.wake_limits_for_tests();
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
@@ -792,10 +796,11 @@ fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
     pool.wait_for_requests_for_tests("block:g", 2);
     pool.hold_requeue_for_tests(false);
     wait_for(&pool, |counts| counts.shared_calls == 2 && counts.waiting_calls == 0);
-    timer.advance(Duration::from_secs(11));
+    timer.advance(Duration::from_secs(31));
     gate.send(()).unwrap();
     assert_eq!(job_result(&y, "Y"), Err(CallError::Recreated("panic")));
-    // On the third thread A comes 11 s after its place request: it never started, and its start bound of 10 s has passed.
+    // On the third thread A comes 31 s after its place request: it never started, and its start bound of 30 s (the wall
+    // backstop of its limit of 10 s, ruling 14 of g88) has passed.
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
     wait_for(&pool, |counts| counts.shared_recreations == 2 && counts.shared_calls == 0);
 }
@@ -897,14 +902,16 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
             let _ = drop_caller.send(());
         }
         // The `limit-wait` call of this round ends by its limit, in the race with the other ends of the round: when it
-        // waits at its gate its limit started, so the timer moves past it and the wake ends it. (The timer moves only
-        // here, so no `limit-wait` call ends before its gate.)
+        // waits at its gate its limit started, so the timer moves past it (the wall backstop of the limit, ruling 14 of
+        // g88: the call waits off the CPU) and the wake ends it. (The timer moves only here, so no `limit-wait` call ends
+        // before its gate.)
         pool.wait_for_requests_for_tests("wait:limit", round + 1);
-        timer.advance(CHURN_LIMIT);
+        timer.advance(ferrobase_js::call_backstop(CHURN_LIMIT));
         pool.wake_limits_for_tests();
     }
-    for handle in handles {
-        let _ = runtime.block_on(handle);
+    for (index, handle) in handles.into_iter().enumerate() {
+        let ended = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, handle).await });
+        assert!(ended.is_ok(), "the churn task {index} did not end in {HANG_GUARD:?}: {:?}", pool.counts());
     }
     wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
     // Each runtime of the engine is free: four calls wait at their gate, and a fifth waits in the pool. The caller of

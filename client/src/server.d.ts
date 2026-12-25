@@ -116,12 +116,28 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The user of a context (`ctx.user`): the id, the role and the session values that a rule reads (`session.kind`,
-     * `session.mfa`; 1c spec section 22a). It never holds a credential, a token or a secret. Server code that acts as a
-     * user (`db.as`) is a session of the kind `server` with no second factor, whatever `session` it is given.
+     * The user of a context (`ctx.user`): the id, the role and the session values (`session.kind`, `session.mfa`; 1c spec
+     * section 22a), with the package and the reason of a session of the kind `package` (null for each other kind). It
+     * never holds a credential, a token or a secret. Server code that acts as a user (`db.as`) is a session of the kind
+     * `server` with no second factor, whatever `session` it is given.
      */
     export interface Caller extends User {
-        readonly session: { readonly kind: 'user' | 'api_token' | 'impersonation' | 'server'; readonly mfa: boolean }
+        readonly session: {
+            readonly kind: 'user' | 'api_token' | 'impersonation' | 'package' | 'server'
+            readonly mfa: boolean
+            readonly package: string | null
+            readonly reason: string | null
+        }
+    }
+
+    /**
+     * `ctx.session` of a route and of a function of `rpc.define`: the kind of the caller's session, and the package that
+     * started a session of the kind `package` and its reason (null for each other kind). Frozen.
+     */
+    export interface CallSession {
+        readonly kind: 'user' | 'api_token' | 'impersonation' | 'package'
+        readonly package: string | null
+        readonly reason: string | null
     }
 
     /** A value of raw SQL. An array or an object binds as its JSON text, for `json_each`. */
@@ -262,14 +278,142 @@ declare module 'ferrobase:server' {
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
-    export interface Db extends Tx {
-        /** The same API with the rules of `user` on every read and write, and `read` outside a transaction. It has no `sql`. */
-        as(user: User): UserReadDb
+
+    /** The operation of a row of the audit log: a record write, or an event of the code (`event`). */
+    export type AuditOp = 'create' | 'update' | 'delete' | 'event'
+
+    /**
+     * A query of `auditLog`. Each field is optional; `undefined`, `null` and an empty list are no filter, and the filters
+     * are ANDed. `actor` is a user id (1 to 255 bytes). `collections` holds at most 64 addresses; `record` (1 to 255
+     * bytes) needs exactly one collection. `from` (inclusive) and `to` (exclusive) are times in ms, and `from` must be
+     * less than `to`. `ops` holds at most 4 operations (a repeated one counts). `kinds` holds at most 64 event kinds
+     * (`^[a-z][a-z0-9_.-]{0,63}$`). `limit` is 1 to 200 (50 when not given). `before` is the `next` of a page, as it
+     * came (the text is opaque): the next page starts after its last row.
+     */
+    export interface AuditQuery {
+        readonly actor?: string | null
+        readonly collections?: readonly Address[] | null
+        readonly record?: string | null
+        readonly from?: number | null
+        readonly to?: number | null
+        readonly ops?: readonly AuditOp[] | null
+        readonly kinds?: readonly string[] | null
+        readonly limit?: number | null
+        readonly before?: string | null
+    }
+
+    /** A row of the audit log: a row of the `audit` collection. */
+    export interface AuditRow {
+        readonly id: string
+        /** The time of the write, in ms. */
+        readonly at: number
+        readonly op: AuditOp
+        /** The address of the collection; null for an event of no collection. */
+        readonly collection: string | null
+        /** The id of the record; null for an event of no record. */
+        readonly record: string | null
+        /** The value of the `parent` field of the registration (the last value for a delete); always null for an event. */
+        readonly parent: string | null
+        /**
+         * `user` (a caller, an API token, an app password, an impersonated write (the target), or a user that
+         * `withActor` named), `job` (a job or a cron run, also through `db.as(user)`), `cli` (the control socket), else
+         * `system` (an `after` hook, a seed, an admin HTTP op of a superuser, and full authority with no `withActor`).
+         */
+        readonly actor_kind: 'user' | 'system' | 'cli' | 'job'
+        /** The user id when `actor_kind` is `user`; else null. */
+        readonly actor: string | null
+        /**
+         * The changed fields of a record write: each name with its old and its new value; null for an event. A redacted
+         * field has the marker `{ _redacted: true }` as its old and its new value.
+         */
+        readonly changes: { readonly [field: string]: readonly [unknown, unknown] } | null
+        /** The kind of an event; null for a record write. */
+        readonly kind: string | null
+        /** The JSON object of an event; null for a record write. */
+        readonly detail: unknown
+        /** The package of the code that wrote an event; null for a record write and for an event of the core. */
+        readonly package: string | null
+        readonly _seq: number
+        readonly _version: number
+    }
+
+    /** A page of the audit log, newest first. `next` is the cursor of the next page; null when this page is the last. */
+    export interface AuditPage {
+        readonly rows: readonly AuditRow[]
+        readonly next: string | null
+    }
+
+    /** The read of the audit log of a `db`. A transaction has none. */
+    export interface AuditDb {
+        /**
+         * A page of the audit log, newest first (by `at`, then `_seq`, then `id`). The `db` of full authority (the module's
+         * `db`, `ctx.admin.db`) reads each row. `db.as(user)` and `ctx.db` of a route read as the reader of the users row of
+         * the user, read again in the read transaction of each page: a superuser reads each row; a manager (a role that is
+         * in `auth.managerRoles` and in `auth.roles`) reads the rows of the collections registered with
+         * `readers: 'managers'` and the events of no collection (a collection of the query that a manager does not read
+         * gives no row); a disabled or deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route
+         * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). This
+         * refusal covers each read path of `audit`: through sync, `db.find`, `db.get` and `db.read`, an API token gets no
+         * row as a manager or as a superuser, only the rows of the records that it can read (and of a deleted record whose
+         * `parent` row it can read). In a route, `ctx.db` and
+         * `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller ended, `server_busy`
+         * when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
+         * `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a
+         * data step, or while a transaction of the call is open). A query that is not a plain object throws a `TypeError`.
+         */
+        auditLog(query?: AuditQuery | null): Promise<AuditPage>
+    }
+
+    /** An event of the code for the audit log (`db.audit.event`). */
+    export interface AuditEvent {
+        /** `^[a-z][a-z0-9_.-]{0,63}$`, for example `invoice.sent`. */
+        readonly kind: string
+        /**
+         * The short name of a collection of this package (or its address `<package>/<short>`), stored as its address. A
+         * collection of another package is refused. An event of a collection that is registered with `readers: 'managers'`
+         * is read by each manager; an event of another registered collection only by a superuser.
+         */
+        readonly collection?: string | null
+        /**
+         * The id of the record that the event is about: 1 to 255 bytes. It needs `collection`. The event counts in the
+         * cap of the rows of that record (`audit.maxPerRecord`). An event never has a `parent`.
+         */
+        readonly record?: string | null
+        /** A JSON object of at most 1024 bytes of JSON text. */
+        readonly detail: { readonly [key: string]: unknown }
+    }
+
+    /** The write of an event of the audit log. Only the `db` of full authority and its transaction have it. */
+    export interface AuditEventDb {
+        readonly audit: {
+            /**
+             * Writes `event` as a row of the audit log (`op` `event`), with the package of this code, the time, the commit
+             * number and the actor of its commit: the caller, the user of `withActor(userId)`, `job` for a job or a cron
+             * run, else `system`. Outside a transaction it is a commit of its own; on the handle of a transaction it joins
+             * that commit, and a rollback leaves no row. The promise settles when the row is written (outside a
+             * transaction) or when the event joined the transaction. A superuser reads each event; a manager reads an event
+             * with no collection or of a `readers: 'managers'` collection; the readers of a record never read an event.
+             * In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does:
+             * a run again does not write it again. Codes:
+             * `audit_event` (a bad kind, detail, collection or record, or more than 64 events in one commit),
+             * `unknown_actor`, `unavailable_here` (in a hook and a guard: an event joins no savepoint). A value that is
+             * not a plain object throws a `TypeError`.
+             */
+            event(event: AuditEvent): Promise<void>
+        }
+    }
+
+    export interface Db extends Tx, AuditDb, AuditEventDb {
+        /**
+         * The same API with the rules of `user` on every read and write, `read` outside a transaction, and the read of the
+         * audit log as `user`. It has no `sql`.
+         */
+        as(user: User): UserReadDb & AuditDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
          */
-        transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
+        transaction<T>(run: (tx: Tx & AuditEventDb) => Promise<T>, options?: WriteOptions): Promise<T>
     }
     /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
     export interface AdminDb extends Db {
@@ -387,10 +531,20 @@ declare module 'ferrobase:server' {
         readonly db: Tx
     }
     /**
+     * The stored run of an `after` hook. A run happens at least one time and can happen more than one time. `id` is the
+     * same at each attempt of the run: use it as the key of an effect outside the database (a mail, a `fetch`). `attempt`
+     * is 1 for the first attempt.
+     */
+    export interface AfterRun {
+        readonly id: string
+        readonly attempt: number
+    }
+    /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
      * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
      * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
-     * are a new transaction: their hooks see `server`.
+     * are a new transaction: their hooks see `server`. `record` is the row at the commit: read the current row with
+     * `db.get`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
@@ -398,6 +552,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
@@ -407,6 +562,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
@@ -416,6 +572,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface JobContext<P> {
@@ -652,6 +809,82 @@ declare module 'ferrobase:server' {
          * that has no caller, or a server with no auth service).
          */
         events(filter?: EventFilter): Promise<EventPage>
+        /** The users that the package signs in. Any package may use it: no capability is necessary. */
+        readonly users: {
+            /**
+             * The user of `email`, or a new one. The route call must first redeem an email-proof code of this package for
+             * this email (`codes.issue` with `proof: 'email'`), else `proof_required`. `role` must be in `auth.roles`, and must
+             * not be a manager role, `owner`, `admin` or `auth.firstRole` (else `invalid_target`, also for a user that
+             * exists). Give a constant role, never a value from the request.
+             * A user that is found (not deleted) comes back as it is, with no change, and `created` is false. A new user
+             * gets `role`, a verified email, no password, and `name` (1 to 200 characters) or the local part of the email;
+             * the seat check of the app (`hooks.beforeSeat`) sees the actor `package`. The event is `user.created`.
+             *
+             * It works only in a route call, outside a transaction (else `unavailable_here`). Other codes:
+             * `invalid_request` (a bad name, an unknown option), `invalid_email`, `invalid_target`, `rate_limited` (class K
+             * of the client address), `not_found` (the package is not installed now), `seat_refused` (402, the message of
+             * the app) and `conflict` (the email is taken outside the users of the server). Options that are not a plain
+             * object, and an `email`, a `role` or a `name` that is not a string, throw a `TypeError` (no code).
+             */
+            ensure(options: { readonly email: string; readonly role: string; readonly name?: string }): Promise<{
+                user: { id: string; role: string; name: string; email: string }
+                created: boolean
+            }>
+        }
+        /** The sessions that the package starts. Any package may use it: no capability is necessary. */
+        readonly sessions: {
+            /**
+             * Starts a session of the kind `package` for the user `userId`, and answers the sign-in answer for the route to
+             * put in its body. A browser request (one with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header)
+             * gets no `refreshToken`: the server adds the refresh cookie `__Host-fb_refresh` to the answer of the route.
+             * Another request gets `refreshToken` in the answer. The route call must first redeem an email-proof code of
+             * this package for the user's email now (`codes.issue` with `proof: 'email'`). With `demo: true` no proof is
+             * necessary, but the demo marker of the user must be this package. Else `proof_required`. A demo start counts
+             * in a fixed ceiling: 600 for one package and one user in 60 minutes. The session never passes
+             * step-up. `reason` is 1 to 200 bytes with no control, format or line character. `ttlMs` is from 300000
+             * (5 minutes) to `auth.sessionMaxDays`; with no `ttlMs` the normal limits hold. When the user has
+             * `auth.packageSessions.maxPerUser` live sessions of the package (default 1000), the oldest ends.
+             *
+             * When the route answers with a status of 500 or more, throws, or answers before the start ends (a start that it
+             * did not await), the session ends and no cookie goes. The promise of a start that the route did not await
+             * never settles.
+             *
+             * It works only in a route call of the method `POST`, `PUT`, `PATCH` or `DELETE`, outside a transaction, before
+             * the route answers, and one time for each call (else `unavailable_here`; `invalid_request` for another method;
+             * a second start is `conflict`). Other codes:
+             * - `invalid_request`: a bad option, `reason`, `ttlMs` or `demo`.
+             * - `origin_refused`: a browser request whose origin is not the app's own.
+             * - `not_found`: the package is not installed now, no such user, or a deleted one.
+             * - `user_disabled`.
+             * - `invalid_target`: a superuser, a manager role, the first role, or a role that is not in `auth.roles`.
+             * - `proof_required`: no email proof of the user in this call, or a demo start of a user without the marker of
+             *   this package.
+             * - `mfa_enrolled`: the user has a second factor.
+             * - `mfa_required`: the org requires a second factor.
+             * - `insecure_transport` and `rate_limited`.
+             *
+             * A `userId` or a `reason` that is not a string, options that are not a plain object, and a `ttlMs` that is
+             * not a whole number, and a `demo` that is not a boolean throw a `TypeError` (no code).
+             */
+            start(
+                userId: string,
+                options: { readonly reason: string; readonly ttlMs?: number; readonly demo?: boolean },
+            ): Promise<{
+                accessToken: string
+                expiresAt: number
+                refreshToken?: string
+                user: {
+                    id: string
+                    name: string
+                    email: string | null
+                    username: string | null
+                    role: string
+                    superuser: boolean
+                    emailVerified: boolean
+                }
+                session: { id: string; kind: 'package'; mfa: false; provedAt: 0; package: string; reason: string }
+            }>
+        }
     }
 
     /**
@@ -661,9 +894,15 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
-        readonly db: CallerDb & ReadDb
+        /** The caller's session; `null` in a public route with no caller. */
+        readonly session: Public extends true ? CallSession | null : CallSession
+        readonly db: CallerDb & ReadDb & AuditDb
         readonly admin: { readonly db: AdminDb }
-        /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
+        /**
+         * The auth of the call: `events` reads the auth event log for the caller (in a public route with no caller, a call
+         * throws `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (any package; a public route
+         * may call them).
+         */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
@@ -746,6 +985,8 @@ declare module 'ferrobase:server' {
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
+        /** The caller's session. */
+        readonly session: CallSession
         /**
          * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
          * write). `read` is a read with SQL as the caller.
@@ -753,7 +994,7 @@ declare module 'ferrobase:server' {
         readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
-        /** The read of the auth event log for the caller. */
+        /** The read of the auth event log for the caller. `users.ensure` and `sessions.start` throw `unavailable_here` in a call. */
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
@@ -913,22 +1154,41 @@ declare module 'ferrobase:server' {
      * record while that user can read the record; a superuser reads all rows.
      *
      * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
-     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
-     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
-     * of the collection. A bundle has at most 64 entries, for all its packages together.
+     * package, when two entries name the same collection, when a field of `fields` or `redact` is not a field of the
+     * collection, is a system column or occurs two times, when a field is in `fields` and in `redact`, when a field of
+     * `fields` has a field read rule, when `fields` and `redact` together have 0 or more than 64 fields, or when
+     * `parent` is not a required relation field of the collection, is in `redact`, has a field read rule (each reader of
+     * a row reads its `parent`), points to a collection of another package, or points to a collection that each
+     * signed-in user reads while not each user reads the record. An entry of a wrong shape (an unknown member, or a
+     * member of a wrong type or value) refuses the bundle with `registry_value`. A bundle has at most 64 entries, for all
+     * its packages together.
      */
     export interface AuditDecl {
         /** The short name of a collection of this package. */
         readonly collection: string
-        /** The fields to record: at least 1, at most 64. */
+        /** The fields to record. `fields` can be empty when `redact` is not. */
         readonly fields: readonly string[]
+        /**
+         * The fields whose change is recorded with no value. The old and the new value of each one is the marker
+         * `{ _redacted: true }`, so a row does not show the value, its length, or whether it is null. A create and a
+         * delete write the marker for each redacted field; an update writes it only for a field that changed. A redacted
+         * field can have a field read rule. Not given: no field.
+         */
+        readonly redact?: readonly string[]
         /**
          * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
          * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
          * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
-         * only a superuser reads the rows of a deleted record.
+         * only a superuser and, with `readers: 'managers'`, each manager read the rows of a deleted record.
          */
         readonly parent?: string
+        /**
+         * Who reads the rows, besides a superuser. `'rule'` (the default): each user who can read the record (or, after
+         * its delete, the parent row). `'managers'`: also each manager (a role that is in `auth.managerRoles` and in
+         * `auth.roles`), for each row of the collection, also after the delete of the record. The server refuses the
+         * bundle at load (`registry_value`) for any other value.
+         */
+        readonly readers?: 'rule' | 'managers'
     }
 
     /**
@@ -1221,9 +1481,28 @@ declare module 'ferrobase:server' {
             readonly digits?: number
         }): Promise<{ id: string; code: string }>
         /**
+         * Makes an email-proof code and mails it: server code never sees the code. `subject` must be an email (else
+         * `invalid_email`); the server keeps its normal form. `ttl` is 1 second to 15 minutes. The mail is plain text only.
+         * `mail.text` holds `{code}` one time, as a word of its own: a space, a tab or a line end (or the start or end of the
+         * text) is on each side of it, so no URL holds the code. The server puts the code there. `mail.subject` is one
+         * line of 1 to 512 bytes. This works only in a route call (else `unavailable_here`). A redeem of the code in a route call proves
+         * the email for that call only (for `ctx.auth`). Each issue counts in class K: by the email (5 in 15 minutes by
+         * default) and by the client address; over the limit it is `rate_limited` and no mail goes. A value out of its
+         * limit is a `TypeError`.
+         */
+        issue(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly ttl: number
+            readonly digits?: number
+            readonly proof: 'email'
+            readonly mail: { readonly subject: string; readonly text: string }
+        }): Promise<{ id: string }>
+        /**
          * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for
          * each other case: no such `id`, another `purpose`, a wrong `code`, a used, ended or expired code, and a `code` that
-         * is not 6 to 10 digits.
+         * is not 6 to 10 digits. In a route call, each redeem checks class T of the client address first (`rate_limited`),
+         * and a wrong code of an email-proof code counts there.
          */
         redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
     }

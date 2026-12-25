@@ -150,12 +150,20 @@ export const user: { readonly id: UserRef; readonly role: UserRef } = Object.fre
 
 /**
  * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
- * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
- * `impersonation` or `server`. A rule can read them; a filter cannot.
+ * factor (false for an API token, impersonation, a package session and server code), and `session.kind` is `user`,
+ * `api_token`, `impersonation`, `package` or `server`. `session.package` is the package that started a package session
+ * and `session.reason` is its reason; both are null for another kind. A rule can read them; a filter cannot.
  */
-export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+export const session: {
+    readonly mfa: SessionRef<boolean>
+    readonly kind: SessionRef<SessionKindName>
+    readonly package: SessionRef<string | null>
+    readonly reason: SessionRef<string | null>
+} = Object.freeze({
     mfa: madeOperand({ session: 'mfa' as const }),
     kind: madeOperand({ session: 'kind' as const }),
+    package: madeOperand({ session: 'package' as const }),
+    reason: madeOperand({ session: 'reason' as const }),
 })
 
 function containsExists(expr: RuleExpr): boolean {
@@ -510,6 +518,12 @@ export function file<O extends FileOptions = {}>(options?: O): FieldSpec<string,
 declare const fieldsType: unique symbol
 
 export interface IndexDefinition {
+    /**
+     * The fields, in index order. A plain index of two or more fields can end with `id` or with `_seq` (the sequence
+     * number of the commit), so that the rows with equal values of the other fields read in that order. Fields can come
+     * after `_seq`: they are not keys, but a read takes their values from the index, with no read of the row. `id` can
+     * come right after `_seq` (the full order), with such fields after it.
+     */
     fields: string[]
     unique?: boolean
 }
@@ -1488,6 +1502,10 @@ function managersOnly(): RuleExpr {
  * ("Alice (deleted)"); a member picker leaves such a row out. A deleted user is also disabled and has no credential,
  * and the state is final.
  *
+ * `demo_package` is the demo marker: the name of the one package whose route can start a session of the user with no
+ * proof, or null. Only auth writes it (`ferrobase auth set-demo`, the admin route, a seed with `demo: true`). A
+ * superuser, a manager and a user of `auth.firstRole` never have it. It is private, as `role` is.
+ *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
  *
@@ -1504,9 +1522,10 @@ function managersOnly(): RuleExpr {
  * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
  * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
  * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
- * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. Its read rule is `auditTarget()`:
- * a user reads the rows of each record that the user reads, and a superuser reads each row. A `sub` or an aggregate on it
- * needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). A row with the op `event` is an event of a package: it
+ * has `kind`, `detail` and `package`, and no `changes`; its `collection` and `record` can be null. Only the server
+ * writes it. Its read rule is `auditTarget()`: a user reads the record rows (not the events) of each record that the user reads, and a
+ * superuser reads each row. A `sub` or an aggregate on it needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1519,8 +1538,9 @@ export const ferrobaseTables: {
             disabled: FieldSpec<boolean, true, true, 'equality'>
             superuser: FieldSpec<boolean, true, true, 'equality'>
             deleted: FieldSpec<boolean, true, true, 'equality'>
+            demo_package: TextSpec<false, false>
         },
-        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
+        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser' | 'demo_package',
         never,
         never
     >
@@ -1549,13 +1569,16 @@ export const ferrobaseTables: {
     readonly audit: CollectionDefinition<
         {
             at: FieldSpec<number, true, false, 'ordered'>
-            op: FieldSpec<'create' | 'update' | 'delete', true, false, 'equality'>
-            collection: TextSpec<true, false>
-            record: TextSpec<true, false>
+            op: FieldSpec<'create' | 'update' | 'delete' | 'event', true, false, 'equality'>
+            collection: TextSpec<false, false>
+            record: TextSpec<false, false>
             parent: TextSpec<false, false>
             actor_kind: FieldSpec<'user' | 'system' | 'cli' | 'job', true, false, 'equality'>
             actor: TextSpec<false, false>
-            changes: FieldSpec<Record<string, [unknown, unknown]>, true, false, 'json'>
+            changes: FieldSpec<Record<string, [unknown, unknown]>, false, false, 'json'>
+            kind: TextSpec<false, false>
+            detail: FieldSpec<unknown, false, false, 'json'>
+            package: TextSpec<false, false>
         },
         never,
         never,
@@ -1572,6 +1595,7 @@ export const ferrobaseTables: {
             disabled: bool({ required: true, default: false }),
             superuser: bool({ required: true, default: false }),
             deleted: bool({ required: true, default: false }),
+            demo_package: text(),
         },
         rules: {
             // Each signed-in user: an `and` of no parts is true.
@@ -1584,6 +1608,7 @@ export const ferrobaseTables: {
             email_verified: { read: userOrManager },
             disabled: { read: userOrManager },
             superuser: { read: userOrManager },
+            demo_package: { read: userOrManager },
         },
     }),
     user_groups: collection({
@@ -1627,19 +1652,38 @@ export const ferrobaseTables: {
     audit: collection({
         fields: {
             at: date({ required: true }),
-            op: enumOf(['create', 'update', 'delete'], { required: true }),
-            collection: text({ required: true }),
-            record: text({ required: true }),
+            op: enumOf(['create', 'update', 'delete', 'event'], { required: true }),
+            // Null for an event of no collection, and for the record of an event.
+            collection: text(),
+            record: text(),
             parent: text(),
             actor_kind: enumOf(['user', 'system', 'cli', 'job'], { required: true }),
             actor: text(),
-            changes: json<Record<string, [unknown, unknown]>>({ required: true }),
+            // A record row has `changes`; an event has `kind`, `detail` and `package` in its place.
+            changes: json<Record<string, [unknown, unknown]>>(),
+            kind: text(),
+            detail: json(),
+            package: text(),
         },
         // A user reads the rows of each record that the user reads (a superuser: each row). No client writes a row: the
         // server does.
         rules: { read: () => auditTarget() },
-        // The history of one record, the history under one parent, and the trim by age.
-        indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
+        // The history of one record, the history under one parent, the newest rows first (also the trim by age), the
+        // newest rows of one collection, the newest rows of one actor, and the newest events of one kind (a filter of a
+        // kind that few rows have must not read each row). The pages read in (`at`, `_seq`, `id`) order: the ids of one
+        // ms have no order, and the rows of one commit share `_seq`. The indexes of the time and of the actor also hold
+        // `collection`: a read of some collections through them takes the collection of each row from the index, with
+        // no read of the row (an actor with many rows and few in those collections; a long list of collections). The
+        // index of a collection has `id` after `_seq` (the full order and each column of the key of a page). The
+        // indexes of the time and of a collection also hold `op`: a filter of ops reads no row that it refuses.
+        indexes: [
+            { fields: ['collection', 'record', 'at'] },
+            { fields: ['collection', 'parent', 'at'] },
+            { fields: ['at', '_seq', 'collection', 'op'] },
+            { fields: ['collection', 'at', '_seq', 'id', 'op'] },
+            { fields: ['actor', 'at', '_seq', 'collection'] },
+            { fields: ['kind', 'at', '_seq'] },
+        ],
     }),
 })
 

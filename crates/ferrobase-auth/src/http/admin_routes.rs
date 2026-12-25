@@ -257,7 +257,8 @@ async fn list_users(State(state): State<HttpState>, bearer: Bearer, RawQuery(que
     Ok(Json(page).into_response())
 }
 
-/// R43: a change of the name, the role, `disabled` or `superuser`. `superuser` needs a superuser and step-up.
+/// R43: a change of the name, the role, `disabled`, `superuser` or the demo marker `demoPackage`. `superuser` and
+/// `demoPackage` need a superuser and step-up.
 async fn change_user(
     State(state): State<HttpState>,
     UlidId(id): UlidId,
@@ -266,7 +267,7 @@ async fn change_user(
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> AuthResult<Response> {
     let (caller, actor, by) = admin_write(&state, &bearer, "R43").await?;
-    if patch.superuser.is_some() {
+    if patch.superuser.is_some() || patch.demo_package.is_some() {
         allow(&state.settings, &actor, None, Act::SetSuperuser)?;
         let step = caller.clone();
         state.auth.blocking(move |auth| auth.require_step_up(&step)).await?;
@@ -284,7 +285,7 @@ async fn create_user(
     JsonBody(args): JsonBody<InviteArgs>,
 ) -> AuthResult<Response> {
     let (_, actor, by) = admin_write(&state, &bearer, "R40").await?;
-    state.auth.mail_limit(client.ip, Some(&args.email))?;
+    state.auth.mail_limit(client.ip, Some(&args.email), crate::mail::MailKind::Invite)?;
     let source = source_of(&request_of(&client));
     let invited = state.auth.blocking(move |auth| auth.invite_from(&actor, by, args, &source)).await?;
     Ok(Json(invited).into_response())
@@ -308,7 +309,7 @@ async fn invite_again(
             state.auth.blocking(move |auth| Ok(auth.user_view(&user).ok().and_then(|view| view.email))).await?
         }
     };
-    state.auth.mail_limit(client.ip, to.as_deref())?;
+    state.auth.mail_limit(client.ip, to.as_deref(), crate::mail::MailKind::Invite)?;
     let source = source_of(&request_of(&client));
     let issued = state.auth.blocking(move |auth| auth.invite_again_from(&actor, by, &id, send, &source)).await?;
     Ok(Json(json!({"invite": InviteAnswer::from(issued)})).into_response())
@@ -333,7 +334,7 @@ async fn reset_link(
             state.auth.blocking(move |auth| Ok(auth.user_view(&user).ok().and_then(|view| view.email))).await?
         }
     };
-    state.auth.mail_limit(client.ip, to.as_deref())?;
+    state.auth.mail_limit(client.ip, to.as_deref(), crate::mail::MailKind::Reset)?;
     let source = source_of(&request_of(&client));
     let issued = state.auth.blocking(move |auth| auth.password_reset_link_from(&actor, by, &id, send, &source)).await?;
     Ok(Json(json!({"reset": InviteAnswer::from(issued)})).into_response())

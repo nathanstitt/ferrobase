@@ -21,7 +21,7 @@ use std::{
 
 use ferrobase::{ServerCodeFlags, ServerCodeSettings};
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageName, Schema, User, Value};
-use ferrobase_js::{Bundle, Pool, RouteLimits, RouteLookup, RouteRequest, RouteResponse};
+use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, RouteLimits, RouteLookup, RouteRequest, RouteResponse};
 use ferrobase_sync::test_support::HANG_GUARD;
 
 /// The size of the built bundle of the burst, at least: TinyCld's server code (578 KB, of which zod is 190 KB). The
@@ -63,13 +63,14 @@ pub struct BuiltBundle {
 /// What a burst did. `ok_runs` is the KV counter `n` after the settle: each `after` run that ended well added 1 to it in
 /// its own `db.transaction`, so a run that never started or never ended is not in it. `probes` counts the statuses of
 /// the route probes; `probe_ms` is the median and the largest time of one probe; `settle_ms` is the time from the first
-/// write to the settle of the pool; `cpu_s` is the user and system time of the process in the burst.
+/// write to the settle of the after runner; `failed` and `failed_attempts` are its `after_failures` (runs that ended
+/// `failed`, and failed attempts, which a later attempt can make good); `cpu_s` is the user and system time of the
+/// process in the burst.
 #[derive(Debug)]
 pub struct BurstOutcome {
     pub ok_runs: i64,
-    pub failed: usize,
-    pub lost: usize,
-    pub dropped: usize,
+    pub failed: u64,
+    pub failed_attempts: u64,
     pub abandoned: usize,
     pub probes: BTreeMap<u16, usize>,
     pub probe_ms: (f64, f64),
@@ -104,7 +105,7 @@ const User = z.object({
 const parts: Record<string, () => string> = {}
 const count = () => db.transaction(async () => { const n = (await kv.get('n')) ?? 0; await kv.set('n', n + 1) })
 hooks.after('burst/users', 'create', count)
-hooks.after('burst/users', 'create', count)
+hooks.after('burst/users', 'create', () => count())
 routes.get('/ping', () => Response.json({ ok: User.safeParse({ id: 'a', name: 'b' }).success, parts: Object.keys(parts).length }), {
     public: true,
 })
@@ -179,6 +180,16 @@ fn cpu_seconds() -> f64 {
     span(usage.user_time()).saturating_add(span(usage.system_time())).as_secs_f64()
 }
 
+/// The limits of a route call with `settings`, as `serve` takes them.
+fn limits_of(settings: &ServerCodeSettings) -> RouteLimits {
+    RouteLimits {
+        call: settings.call_limit,
+        call_wall: settings.call_wall_limit,
+        stream_call: settings.route_stream_limit,
+        wait: settings.route_wait,
+    }
+}
+
 /// The probe `index` of `GET /ping`: its status and its time. Each probe has its own request id, as each call of `POST
 /// /tx` has.
 async fn probe(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> (u16, Duration) {
@@ -195,6 +206,7 @@ async fn probe(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> (u16, Dur
         client: None,
         body: None,
         request_id: format!("burst-probe-{index}"),
+        session_slot: None,
     };
     let began = Instant::now();
     let status = match pool.route(request, limits).await {
@@ -230,12 +242,7 @@ impl Server {
         let schema = Schema::from_compiled(&package(), SCHEMA).unwrap_or_else(|error| panic!("the schema: {error}"));
         let pool = Pool::start(bundle, Arc::new(schema.clone()), settings.pool()).unwrap_or_else(|error| panic!("the pool: {error}"));
         let dir = ferrobase_testlog::private_tempdir();
-        let options = Options {
-            durability: Durability::Off,
-            hook_limits: settings.hooks(),
-            on_commit: Box::new(pool.after_listener()),
-            ..Options::default()
-        };
+        let options = Options { durability: Durability::Off, hook_limits: settings.hooks(), ..Options::default() };
         let mut ddl = Vec::new();
         for name in schema.collections.keys() {
             ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).unwrap_or_else(|error| panic!("the DDL: {error}")));
@@ -257,21 +264,21 @@ impl Server {
 ///
 /// # Panics
 ///
-/// A step of the set-up fails, a write fails, or the pool does not settle in `HANG_GUARD` (with its counts).
+/// A step of the set-up fails, a write fails, or the after runs do not settle in `HANG_GUARD` (with the counts of the
+/// pool).
 pub fn run_burst(burst: &Burst) -> BurstOutcome {
-    let events = ferrobase_testlog::Capturing::start();
     let Server { settings, pool, db, _dir } = Server::start(&burst.flags, burst.bundle.clone());
-    let dispatch = events.dispatch().clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .on_thread_start(move || {
-            // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
-            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
-        })
         .build()
         .unwrap_or_else(|error| panic!("the runtime: {error}"));
-    let limits = RouteLimits { call: settings.call_limit, stream_call: settings.route_stream_limit, wait: settings.route_wait };
+    let after = {
+        let _entered = runtime.enter();
+        Jobs::start(pool.clone(), db.clone(), JobSettings::for_after(pool.settings()))
+            .unwrap_or_else(|error| panic!("the after runner: {error:?}"))
+    };
+    let limits = limits_of(&settings);
     let done = Arc::new(AtomicBool::new(false));
     let (probe_pool, probe_done) = (pool.clone(), done.clone());
     let probes = ferrobase_log::spawn_on(runtime.handle(), async move {
@@ -301,7 +308,7 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
         }
     });
     runtime.block_on(async {
-        if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", pool.counts());
         }
     });
@@ -323,15 +330,11 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
     times.sort_unstable();
     let ms = |time: Option<&Duration>| time.map_or(0.0, |time| time.as_secs_f64() * 1000.0);
     let probe_ms = (ms(times.get(times.len() / 2)), ms(times.last()));
-    let runs = |event: &ferrobase_testlog::Event| match event.field("runs").map(str::parse::<usize>) {
-        Some(Ok(runs)) => runs,
-        _ => panic!("an after_hook_dropped event with no count of runs: {event:?}"),
-    };
+    let (failed, failed_attempts) = after.after_failures();
     BurstOutcome {
         ok_runs: kv_counter(&db),
-        failed: events.named("after_hook_failed").len(),
-        lost: events.named("after_hook_lost").len(),
-        dropped: events.named("after_hook_dropped").iter().map(runs).sum(),
+        failed,
+        failed_attempts,
         abandoned: pool.counts().abandoned,
         probes: statuses,
         probe_ms,
@@ -400,6 +403,7 @@ async fn tx_call(pool: &Arc<Pool>, limits: RouteLimits, index: usize) -> u16 {
         client: None,
         body: None,
         request_id: format!("burst-tx-{index}"),
+        session_slot: None,
     };
     match pool.route(request, limits).await {
         RouteResponse::Head { status, .. } | RouteResponse::Error { status, .. } => status,
@@ -418,7 +422,7 @@ pub fn run_tx_burst(burst: &TxBurst) -> TxOutcome {
         .enable_all()
         .build()
         .unwrap_or_else(|error| panic!("the runtime: {error}"));
-    let limits = RouteLimits { call: settings.call_limit, stream_call: settings.route_stream_limit, wait: settings.route_wait };
+    let limits = limits_of(&settings);
     let taken = runtime.block_on(async {
         let calls = (0..burst.calls).map(|index| tx_call(&pool, limits, index));
         match tokio::time::timeout(HANG_GUARD, futures_util::future::join_all(calls)).await {

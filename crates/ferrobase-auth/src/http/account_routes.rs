@@ -116,7 +116,7 @@ async fn verify_request(
     let caller = caller(&state, &bearer, "R15").await?;
     let user = caller.user.to_string();
     let email = state.auth.blocking(move |auth| Ok(auth.user_view(&user).ok().and_then(|view| view.email))).await?;
-    state.auth.mail_limit(client.ip, email.as_deref())?;
+    state.auth.mail_limit(client.ip, email.as_deref(), crate::mail::MailKind::Verify)?;
     state.auth.blocking(move |auth| auth.email_verify_request(&caller)).await?;
     Ok(accepted())
 }
@@ -143,7 +143,7 @@ async fn change_request(
     let step = caller.clone();
     state.auth.blocking(move |auth| auth.require_step_up(&step)).await?;
     let new = names::email(&body.email)?;
-    state.auth.mail_limit(client.ip, Some(&new))?;
+    state.auth.mail_limit(client.ip, Some(&new), crate::mail::MailKind::EmailChange)?;
     let source = source_of(&request_of(&client));
     state.auth.blocking(move |auth| auth.email_change_request_from(&caller, &new, &source)).await?;
     Ok(accepted())

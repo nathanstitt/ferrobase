@@ -446,12 +446,13 @@ fn grants_offline(data: &Path, name: &str) -> anyhow::Result<Result<Value, crate
 /// One line for each capability: what the package asks and what it has.
 fn grants_text(shown: &Value) -> String {
     let field = |name: &str| shown[name].as_str().unwrap_or_default().to_owned();
-    let mut text = format!("{}  {}  {}  granted by {}\n", field("package"), field("kind"), field("origin"), field("grantedBy"));
+    let mut lines = vec![format!("{}  {}  {}  granted by {}", field("package"), field("kind"), field("origin"), field("grantedBy"))];
     for capability in ferrobase_data::grants::Capability::ALL {
         let name = capability.name();
-        text.push_str(&format!("  {name}  asked {}  granted {}\n", shown["capabilities"][name], shown["grants"][name]));
+        lines.push(format!("  {name}  asked {}  granted {}", shown["capabilities"][name], shown["grants"][name]));
     }
-    ferrobase_build::printable(&text)
+    // Each line is made printable on its own: `printable` escapes a line break, which would make the listing one line.
+    lines.iter().map(|line| format!("{}\n", ferrobase_build::printable(line))).collect()
 }
 
 /// `ferrobase package grants <name> --data <dir> [--json]` (ruling 13): what the package asks, what it has, and who gives

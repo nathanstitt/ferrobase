@@ -136,13 +136,12 @@ fn main() {
     println!("bundle bytes={} unpadded_bytes={} build_ms={}", built.bytes, built.unpadded_bytes, began.elapsed().as_millis());
     let outcome = run_burst(&Burst { users: args.users, writers: WRITERS, flags, bundle: built.bundle });
     println!(
-        "load={before}/{} users={} {settings} ok_runs={} failed={} lost={} dropped={} abandoned={} probes={:?} probe_ms={:.1}/{:.1} settle_ms={} cpu_s={:.1}",
+        "load={before}/{} users={} {settings} ok_runs={} failed={} failed_attempts={} abandoned={} probes={:?} probe_ms={:.1}/{:.1} settle_ms={} cpu_s={:.1}",
         load(),
         args.users,
         outcome.ok_runs,
         outcome.failed,
-        outcome.lost,
-        outcome.dropped,
+        outcome.failed_attempts,
         outcome.abandoned,
         outcome.probes,
         outcome.probe_ms.0,

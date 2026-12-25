@@ -320,6 +320,7 @@ pub const OPS: &[&str] = &[
     "user.set_password",
     "user.set_role",
     "user.set_superuser",
+    "user.set_demo",
     "user.disable",
     "user.enable",
     "user.delete",
@@ -489,6 +490,14 @@ struct RoleArgs {
     role: String,
 }
 
+/// The args of `user.set_demo`: `package` is the package name of the demo marker; `null` clears it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoArgs {
+    user: String,
+    package: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SuperuserArgs {
@@ -620,6 +629,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
         "user.set_superuser" => {
             let SuperuserArgs { user, on } = args(&op, given)?;
             let view = auth.blocking(move |auth| ops::user_set_superuser(auth, &actor, &user, on)).await?;
+            Ok(json!({"user": view}))
+        }
+        "user.set_demo" => {
+            let DemoArgs { user, package } = args(&op, given)?;
+            let view = auth.blocking(move |auth| ops::user_set_demo(auth, &actor, &user, package.as_deref())).await?;
             Ok(json!({"user": view}))
         }
         "user.disable" | "user.enable" => {

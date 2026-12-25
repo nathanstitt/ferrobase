@@ -163,7 +163,6 @@ fn stack() -> Stack {
         durability: Durability::Off,
         hook_timer: timer,
         clock: Arc::new(TestClock::at(START_MS)),
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access())),
         ..Options::default()
     };
@@ -211,8 +210,14 @@ impl Stack {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         match tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await {
             Ok(response) => response,
             Err(_) => panic!("the route {path} did not answer in {HANG_GUARD:?}"),

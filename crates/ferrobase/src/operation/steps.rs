@@ -810,7 +810,7 @@ async fn plan_inner(
             OpRefused::new("plan_internal_error", format!("the module tree of the new packages cannot be made: {error:#}"))
         })?;
     }
-    let mut new_app = App::load_in(app_dir, data, &dir.auth.manager_roles, rust.clone(), &operator)
+    let mut new_app = App::load_in(app_dir, data, &crate::core_package::ManagerRoles::of(&dir.auth), rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).

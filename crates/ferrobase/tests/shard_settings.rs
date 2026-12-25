@@ -514,7 +514,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
 
     let org = Org::built(example_copy_with_no_js_listener());
     let instance = open(org.spec(org.layers("").with_sizes(&shard.org))).await.unwrap().instance;
-    let (pool, readers, idle) = instance.sizes_for_tests();
+    let (pool, readers) = instance.sizes_for_tests();
     let mib = 1024 * 1024;
     assert_eq!(pool.write_runtimes, 3);
     assert_eq!(pool.shared_threads, 2);
@@ -522,6 +522,10 @@ async fn org_sizes_reach_the_pool_and_readers() {
     assert_eq!(pool.shared_call_memory_bytes, 8 * mib);
     assert_eq!(pool.shared_thread_memory_bytes, 40 * mib);
     assert_eq!(readers, ferrobase_data::Readers { open: 3, max_idle: 3 }, "Options::readers");
+    // The reads of the org after its open hold readers at times: the count is taken when no read holds one. The wait
+    // blocks, so it leaves this worker of the runtime to the other tasks.
+    let idle = tokio::task::block_in_place(|| instance.idle_readers_when_free_for_tests(HANG_GUARD));
+    let idle = idle.unwrap_or_else(|| panic!("a read still holds a reader after {HANG_GUARD:?}"));
     assert!((1..=3).contains(&idle), "the pool of readers keeps at most 3: {idle}");
     close(instance).await;
 }
@@ -542,7 +546,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
     let org = Org::built(example_copy_with_no_js_listener());
     let opened = open(org.spec(org.layers(""))).await;
     let instance = opened.unwrap_or_else(|error| panic!("the default sizes open the example: {error:#}")).instance;
-    let (pool, readers, _) = instance.sizes_for_tests();
+    let (pool, readers) = instance.sizes_for_tests();
     assert_eq!(OrgSizes::default(), expected, "ruling 11, with 2 write runtimes");
     assert_eq!((pool.write_runtimes, pool.server_sessions, pool.shared_threads), (2, 1, 1), "the pool of the defaults");
     assert_eq!(pool.runtime.memory_bytes, 64 * 1024 * 1024);

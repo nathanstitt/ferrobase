@@ -296,7 +296,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
         let package = find_package(&packages, &args.app, &args.package)?;
         (package.name.clone(), migrations_of(package)?, package.local_dir(), format!("packages/{}/migrations", package.name))
     };
-    let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
+    let schema = crate::schema::compiled_schemas(&args.app, &packages, &crate::core_package::ManagerRoles::NONE).await?.0;
     let all = all_migrations(&args.app, &packages)?;
     let mut current = Current::build(owners(&packages), &all)?;
     let generated = if app_owned {
@@ -487,7 +487,7 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
         Some(name) => vec![find_package(&packages, app, name)?],
         None => packages.iter().collect(),
     };
-    let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
+    let schema = crate::schema::compiled_schemas(app, &packages, &crate::core_package::ManagerRoles::NONE).await?.0;
     let all = all_migrations(app, &packages)?;
     let app_has_files = all.iter().any(|migrations| migrations.package.is_app() && !migrations.files.is_empty());
     let current = Current::build(owners(&packages), &all)?;
@@ -665,7 +665,9 @@ pub(crate) async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::s
     // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c); the npm ones
     // load from the tree of the lock, which `down` made before it opened the database.
     let operator = crate::operation::record::operator_rows(data)?;
-    let app = crate::app::App::load_in(app, data, &[], crate::rust_packages::compiled_in()?, &operator).await?;
+    let app =
+        crate::app::App::load_in(app, data, &crate::core_package::ManagerRoles::NONE, crate::rust_packages::compiled_in()?, &operator)
+            .await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
@@ -826,7 +828,7 @@ pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Re
     refuse_core(package)?;
     let package = packages.iter().find(|candidate| candidate.name.as_str() == package).ok_or_else(|| no_such_package(app, package))?;
     // The text of a Rust package can hold the manager marker: with no roles given, the print fills it with an empty list.
-    let (_, texts) = crate::schema::compiled_schemas(app, &packages, &[]).await?;
+    let (_, texts) = crate::schema::compiled_schemas(app, &packages, &crate::core_package::ManagerRoles::NONE).await?;
     let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {
         bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
     };

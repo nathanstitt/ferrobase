@@ -11,8 +11,9 @@ process.env.FERROBASE_E2E_DATA ??= `/tmp/fbe2e-data-${port}`
 // One worker: the tests share one server and one database. Each test uses its own note titles.
 export default defineConfig({
     testDir: '.',
-    // The storage tests need no Ferrobase server and run in three browsers: playwright.storage.config.ts.
-    testIgnore: 'storage/**',
+    // The storage tests need no Ferrobase server and run in three browsers: playwright.storage.config.ts. The specs of
+    // `@ferrobase/playwright` start their own servers: playwright.fixture.config.ts.
+    testIgnore: ['storage/**', 'fixture/**'],
     workers: 1,
     fullyParallel: false,
     // The line reporter for the terminal, and every result with its full failure message in a file, so that a run whose

@@ -69,7 +69,7 @@ impl Org {
 fn layers_of<'a, 'b>(spec: &'b mut InstanceSpec<'a>) -> &'b mut ferrobase::shard_settings::OrgLayers {
     match &mut spec.embedding {
         Embedding::Supervised { layers, .. } => layers,
-        Embedding::Standalone { .. } => panic!("the spec is not supervised"),
+        Embedding::Standalone { .. } | Embedding::Bound { .. } => panic!("the spec is not supervised"),
     }
 }
 
@@ -237,4 +237,51 @@ async fn kept_full_ends_when_the_counts_pass_their_bound() {
     }
     tokio::time::timeout(HANG_GUARD, kept).await.expect("kept_full ends past the bound");
     close(instance).await;
+}
+
+/// Task 1 of plan test-e2e (ruling 1a): an instance opened with `Embedding::Bound` binds no HTTP socket; the slot of
+/// `test-server` serves it on a listener of the caller. A request and a WebSocket upgrade go through the forward to the
+/// router of the instance, `open_sockets` reads the hub of that instance, and the close of the slot closes its sockets in
+/// order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_instance_serves_through_the_slot_of_the_test_server() {
+    let org = Org::example();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let spec = InstanceSpec {
+        app_dir: org.app.path(),
+        data: org.data.path(),
+        prebuilt: Some(org.prebuilt.path()),
+        source_maps: false,
+        settings: Settings {
+            backup: backup_in(org.data.path()),
+            // As `test-server`: the server's own address, with no config file of the machine.
+            auth: ferrobase::AuthStart {
+                flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())],
+                no_config: true,
+                ..ferrobase::AuthStart::default()
+            },
+            ..Settings::default()
+        },
+        auth: AuthServe::product(),
+        engine_counts: EngineCounts::new(),
+        embedding: Embedding::Bound { port },
+    };
+    let Opened { instance, ready } = open(spec).await.unwrap();
+    assert_eq!(ready["url"], format!("http://127.0.0.1:{port}"), "the url is the one of the caller's listener: {ready}");
+    let slot = ferrobase::test_server::Slot::new(instance);
+    let served = ferrobase_log::spawn(slot.serve(tcp));
+    let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
+    let response = client.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let index = response.text().await.unwrap();
+    assert!(index.contains("<script type=\"module\""), "the forward gives the web app of the instance: {index}");
+    assert_eq!(slot.open_sockets().await, 0);
+    let (mut alice, _) = common::connect_as(port, org.data.path(), "alice", None).await;
+    assert_eq!(slot.open_sockets().await, 1, "the upgrade went through the forward to the hub of the instance");
+    let closed = tokio::time::timeout(HANG_GUARD, slot.close(1001)).await.expect("the close ends");
+    assert!(closed.is_ok(), "the close stops in order: {closed:?}");
+    assert_eq!(alice.read_close().await, Some((1001, "the server stops".to_string())));
+    assert_eq!(slot.open_sockets().await, 0, "no instance after the close");
+    served.abort();
 }

@@ -27,6 +27,7 @@ use crate::{
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, Refusal, allow, check_in},
     names,
+    package_sessions::demo_role_check_in,
     password::{UserNames, Verified},
     random,
     secrets::{MasterKey, PackageWrapped},
@@ -242,8 +243,12 @@ pub(crate) fn checked(
     let refusal = Refusal::default();
     let (settings, actor, target, kept) = (auth.settings.clone(), actor.clone(), target.to_string(), refusal.clone());
     let timer = auth.timer.clone();
+    // A password that another person sets for a demo user is refused (the package-sessions design, R10).
+    let password = matches!(act, Act::ResetPassword);
     let first = move |tx: &Transaction<'_>| {
-        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms()).map_err(|error| kept.refuse(error))
+        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms())
+            .and_then(|()| if password { crate::package_sessions::demo_password_check_in(tx, &target) } else { Ok(()) })
+            .map_err(|error| kept.refuse(error))
     };
     (refusal, first)
 }
@@ -295,7 +300,7 @@ const FORMAT_CHARS: &[(char, char)] = &[
 ];
 
 /// True for a control character (Cc) or a format character (Cf).
-fn is_control_or_format(c: char) -> bool {
+pub(crate) fn is_control_or_format(c: char) -> bool {
     c.is_control() || FORMAT_CHARS.iter().any(|(first, last)| (*first..=*last).contains(&c))
 }
 
@@ -510,8 +515,22 @@ impl Auth {
         source: &Source,
         reason: Option<&str>,
     ) -> AuthResult<(UserView, usize, bool)> {
-        if patch.name.is_none() && patch.role.is_none() && patch.disabled.is_none() && patch.superuser.is_none() {
-            return Err(invalid_request("give at least one of name, role, disabled and superuser"));
+        let others = patch.name.is_some() || patch.role.is_some() || patch.disabled.is_some() || patch.superuser.is_some();
+        if let Some(marker) = &patch.demo_package {
+            // The marker is its own write with its own events (R10), so a patch with it has no other field.
+            if others {
+                return Err(invalid_request("demoPackage is the one field of its patch"));
+            }
+            let package = marker
+                .as_deref()
+                .map(ferrobase_data::PackageName::parse)
+                .transpose()
+                .map_err(|_| invalid_request("demoPackage is a package name or null"))?;
+            let ended = self.set_demo_package_from(actor, id, package.as_ref(), source)?;
+            return Ok((self.user_view(id)?, ended.unwrap_or(0), ended.is_some()));
+        }
+        if !others {
+            return Err(invalid_request("give at least one of name, role, disabled, superuser and demoPackage"));
         }
         if let Some(name) = &patch.name {
             check_name(name)?;
@@ -523,6 +542,7 @@ impl Auth {
         let given_role = patch.role.clone();
         let change = patch.name.is_some() || patch.disabled == Some(false);
         let (disabling, set_superuser) = (patch.disabled == Some(true), patch.superuser.is_some());
+        let granting_superuser = patch.superuser == Some(true);
         // For each actor: a deleted row is `not_found` (spec 6a, ruling 5), also for a patch that would change nothing,
         // such as a disable of the row that a delete disabled.
         let target = self.target_row(id)?;
@@ -588,6 +608,8 @@ impl Auth {
                 if disable == Some(true) {
                     disable_check_in(tx, &target).map_err(|error| refusal.refuse(error))?;
                 }
+                demo_role_check_in(&settings, tx, &target, given_role.as_deref(), granting_superuser)
+                    .map_err(|error| refusal.refuse(error))?;
                 Ok(())
             }
         };
@@ -652,6 +674,15 @@ pub struct UserPatch {
     /// The flag `superuser`.
     #[serde(default)]
     pub superuser: Option<bool>,
+    /// The demo marker (the package-sessions design, R10): absent does not change it, `null` clears it, a package name
+    /// sets it. A superuser only, with step-up; it is the one field of its patch.
+    #[serde(default, deserialize_with = "present")]
+    pub demo_package: Option<Option<String>>,
+}
+
+/// A field that is in the JSON, also as `null`: `Some` of its value. An absent field takes the `default` (`None`).
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// `user.create` (spec 26.2, 26.3): a user with a password (hashed here) or an imported Argon2id PHC text. It is
@@ -818,8 +849,9 @@ pub struct SeedUserValues {
     pub role: String,
     /// True for a superuser.
     pub superuser: bool,
-    /// The password; zeroed at its drop.
-    pub password: Zeroizing<String>,
+    /// The password; zeroed at its drop. `None` (a demo user of a seed, the package-sessions design) keeps the
+    /// credential as it is.
+    pub password: Option<Zeroizing<String>>,
 }
 
 impl fmt::Debug for SeedUserValues {
@@ -878,13 +910,14 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
         .map_err(storage)?
         .ok_or_else(not_found)?;
     let name = values.name.clone().unwrap_or_else(|| old.name.clone());
-    let accepted = matches!(auth.hasher.verify(&values.password, phc.as_deref()).await?, Verified::Right { .. });
-    let new_phc = if accepted {
-        None
-    } else {
-        let names = UserNames { email: Some(&email), username: old.username.as_deref(), name: &name };
-        auth.hasher.check_rules(&values.password, &names)?;
-        Some(auth.hasher.hash(&values.password).await?)
+    let new_phc = match &values.password {
+        None => None,
+        Some(password) if matches!(auth.hasher.verify(password, phc.as_deref()).await?, Verified::Right { .. }) => None,
+        Some(password) => {
+            let names = UserNames { email: Some(&email), username: old.username.as_deref(), name: &name };
+            auth.hasher.check_rules(password, &names)?;
+            Some(auth.hasher.hash(password).await?)
+        }
     };
     let mut set = Row::new();
     let mut notes: Vec<(&'static str, Value)> = Vec::new();
@@ -917,13 +950,21 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
     let ops = if set.is_empty() { Vec::new() } else { vec![Op::Update { collection: users()?, id: id.to_string().into(), set }] };
     let (service, target, now) = (auth.arc()?, id.to_string(), auth.timer.now_ms());
     let email_changed = notes.iter().any(|(event, _)| *event == "email.changed");
+    // A seed that gives a demo user a manager role, the first role or the flag of a superuser is `demo_user_role`, as
+    // R43 is (the package-sessions design, R10).
+    let refusal = Refusal::default();
+    let first = {
+        let (settings, target, kept) = (auth.settings.clone(), id.to_string(), refusal.clone());
+        let (role, superuser) = (values.role.clone(), values.superuser);
+        move |tx: &Transaction<'_>| demo_role_check_in(&settings, tx, &target, Some(&role), superuser).map_err(|error| kept.refuse(error))
+    };
     let ended = auth
         .blocking(move |auth| {
             auth.admin_write_step();
             let cause = update_cause(&Actor::System);
             let (_, ended) = auth
                 .db
-                .system_write_seated(cause, no_check, ops, move |tx| {
+                .system_write_seated(cause, first, ops, move |tx| {
                     let user = ferrobase_data::UserId::from(target.clone());
                     let mut ended = Vec::new();
                     if email_changed {
@@ -954,7 +995,7 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
                     }
                     Ok(ended)
                 })
-                .map_err(map_guard)?;
+                .map_err(|error| refusal.or(error, map_guard))?;
             Ok(ended)
         })
         .await?;
@@ -962,12 +1003,83 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
     Ok(SeedUserReset { user: auth.user_view(id)?, password_set })
 }
 
-/// `user.set_password`: the password rules, a new hash, the end of each session and pending step of the user, and the
-/// delete of each app password of the user, with the event `password.set`. Returns the count of the sessions that ended.
+/// The values of a demo user that a seed makes with no password (the package-sessions design, R10; controller ruling).
+#[derive(Debug, Clone)]
+pub struct SeedDemoUser {
+    /// The id (a ULID).
+    pub id: String,
+    /// The email address.
+    pub email: String,
+    /// The shown name.
+    pub name: Option<String>,
+    /// The username.
+    pub username: Option<String>,
+    /// The role: not a manager role and not `auth.firstRole`.
+    pub role: String,
+}
+
+/// A new demo user of the seed of `package`, with no password: the `users` row with the demo marker `package`, and a
+/// `_credentials` row with no password and the mark `package_made_at`, so the user is no pending invite. The seat check of
+/// the app sees the kind `seed` and the package as the actor (ruling 7 of the seat refusal). The event is
+/// `user.demo_set` with the actor `system`.
 ///
 /// # Errors
 ///
-/// `not_found`, `weak_password`, `invalid_request`, `busy`, `storage`.
+/// `invalid_request` (an id that is not a ULID, a bad name), `invalid_email`, `invalid_username`, `invalid_role`,
+/// `invalid_target` (a manager role or the first role), `conflict`, `seat_refused`, `seat_check_failed`, `busy`, `storage`.
+pub async fn seed_demo_user_create(auth: &Auth, package: &ferrobase_data::PackageName, user: SeedDemoUser) -> AuthResult<UserView> {
+    let email = names::email(&user.email)?;
+    let username = user.username.as_deref().map(names::username).transpose()?;
+    if let Some(name) = &user.name {
+        check_name(name)?;
+    }
+    check_role(&auth.settings, &user.role)?;
+    auth.check_demo_target(&user.role, false)?;
+    if !ferrobase_data::is_ulid(&user.id) {
+        return Err(invalid_request("id must be a ULID"));
+    }
+    let mut row: Row = [
+        ("id".to_string(), DataValue::Text(user.id.clone())),
+        ("email".to_string(), DataValue::Text(email.clone())),
+        ("username".to_string(), username.clone().map_or(DataValue::Null, DataValue::Text)),
+        ("role".to_string(), DataValue::Text(user.role.clone())),
+        ("superuser".to_string(), DataValue::Bool(false)),
+        ("disabled".to_string(), DataValue::Bool(false)),
+        ("demo_package".to_string(), DataValue::Text(package.as_str().to_string())),
+    ]
+    .into_iter()
+    .collect();
+    if let Some(name) = &user.name {
+        row.insert("name".to_string(), DataValue::Text(name.clone()));
+    }
+    let cause = SeatCause { kind: SeatKind::Seed, actor: SeatActor::Package(package.clone()) };
+    let (now, target, marker) = (auth.timer.now_ms(), user.id.clone(), package.as_str().to_string());
+    auth.blocking(move |auth| {
+        let ops = vec![Op::Insert { collection: users()?, row }];
+        auth.db
+            .system_write_seated(cause, no_check, ops, move |tx| {
+                // `password_at` is 0 for no password, as for an invite.
+                tx.execute(
+                    "INSERT INTO _credentials (user, email, username, password, password_at, package_made_at) \
+                     VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+                    params![target, email, username, now],
+                )?;
+                note(tx, "user.demo_set", Some(&target), &Actor::System, now, json!({"package": marker}))
+            })
+            .map_err(map_guard)?;
+        Ok(())
+    })
+    .await?;
+    auth.user_view(&user.id)
+}
+
+/// `user.set_password`: the password rules, a new hash, the end of each session and pending step of the user, and the
+/// delete of each app password of the user, with the event `password.set`. Returns the count of the sessions that ended.
+/// A demo user is refused inside the write (R10).
+///
+/// # Errors
+///
+/// `not_found`, `weak_password`, `invalid_request`, `demo_user_password` (409), `busy`, `storage`.
 pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password: &str) -> AuthResult<usize> {
     let id = auth.resolve_user(user)?;
     auth.permit(actor, &id, Act::ResetPassword)?;
@@ -1036,6 +1148,20 @@ pub fn user_set_role(auth: &Auth, actor: &Actor, user: &str, role: &str) -> Auth
 pub fn user_set_superuser(auth: &Auth, actor: &Actor, user: &str, on: bool) -> AuthResult<UserView> {
     let patch = UserPatch { superuser: Some(on), ..UserPatch::default() };
     auth.change_user(actor, user, &patch).map(|(view, _)| view)
+}
+
+/// `user.set_demo` (the package-sessions design, R10): sets the demo marker of `user` (an id or an email) to `package`,
+/// or clears it with `None`, with the events `user.demo_set` and `user.demo_cleared`.
+///
+/// # Errors
+///
+/// `invalid_request` (not a package name), `not_found`, `invalid_target`, `forbidden`, `conflict`, `storage`.
+pub fn user_set_demo(auth: &Auth, actor: &Actor, user: &str, package: Option<&str>) -> AuthResult<UserView> {
+    let package =
+        package.map(ferrobase_data::PackageName::parse).transpose().map_err(|_| invalid_request("package is a package name or null"))?;
+    let id = auth.resolve_user(user)?;
+    auth.set_demo_package(actor, &id, package.as_ref())?;
+    auth.user_view(&id)
 }
 
 /// `user.disable` and `user.enable`: a disable ends each session and pending step of the user (spec 29a). Returns the
@@ -1304,15 +1430,18 @@ enum Deleter {
 fn actor_user(tx: &Transaction<'_>, actor: &Actor) -> AuthResult<Option<ferrobase_data::User>> {
     let Actor::User { id, session, role, api_token, .. } = actor else { return Ok(None) };
     if *api_token {
-        return Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), SessionKind::ApiToken, false)));
+        return Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), SessionKind::ApiToken, false, None, None)));
     }
-    let found: Option<(String, bool)> = tx
-        .query_row("SELECT kind, mfa_at IS NOT NULL FROM _sessions WHERE id = ?1", [session], |row| Ok((row.get(0)?, row.get(1)?)))
+    let found: Option<(String, bool, Option<String>, Option<String>)> = tx
+        .query_row("SELECT kind, mfa_at IS NOT NULL, package, reason FROM _sessions WHERE id = ?1", [session], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()
         .map_err(storage)?;
-    let (kind, mfa) = found.ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?;
-    let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-    Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), kind, mfa)))
+    let (kind, mfa, package, reason) = found.ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?;
+    // An unknown kind text fails closed: the steps never see a caller of a kind that the server does not know.
+    let kind = SessionKind::parse(&kind).ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?;
+    Ok(Some(ferrobase_sync::auth::session_user(id.clone(), role.clone(), kind, mfa, package, reason)))
 }
 
 /// The check of the deleter in the write, in the auth scope, before any write of the delete: the deleter is read again
@@ -1831,7 +1960,8 @@ pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, by: Option<User>, 
 pub fn session_token(auth: &Auth, actor: &Actor, user: &str, refresh: bool) -> AuthResult<SessionAnswer> {
     let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
     let request = cli_request();
-    let new = NewSession { user: &id, kind: SessionKind::User, method: "cli", mfa: false, request: &request, actor: Some(actor) };
+    let new =
+        NewSession { user: &id, kind: SessionKind::User, method: "cli", mfa: false, request: &request, actor: Some(actor), package: None };
     let mut answer =
         auth.start_session(Grant::Cli, new).map_err(|error| if error.code == "invalid_credentials" { not_found() } else { error })?;
     if !refresh {

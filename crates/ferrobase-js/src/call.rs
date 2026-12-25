@@ -129,14 +129,15 @@ pub struct CallStart {
     /// for the start: a call that did not start by it ends `Timeout(Call)` with no start.
     pub deadline: Instant,
     /// The limit of the run of the call from its start on a shared thread (G105): at the start the engine sets the
-    /// deadline of the call to the start plus this limit. The pool gives it to an `after` run and to a job, whose limit
-    /// does not include a wait in the mailbox of the thread. `None`: `deadline` is the end of the run (each other call,
-    /// and each call of a write runtime).
+    /// deadline of the call to the start plus this limit. The pool gives it (the wall backstop of the call) to an `after`
+    /// run and to a job, whose limit does not include a wait in the mailbox of the thread. `None`: `deadline` is the end
+    /// of the run (each other call, and each call of a write runtime).
     pub run_limit: Option<Duration>,
-    /// The CPU budget of the call (a hook call of a lease), on the thread CPU clock of the thread's `HookTimer`: the CPU
-    /// time of the turns of the call and of its nested calls, and the charges that come with its answers. A nested call
-    /// shares the budget of the outermost call of its chain, and its own is not read. `None`: no CPU budget (a call of
-    /// a shared thread, a data step). A call with a budget sends `CallEvent::Used` just before its end.
+    /// The CPU budget of the call, on the thread CPU clock of the thread's `HookTimer`. For a hook call of a lease: the
+    /// CPU time of the turns of the call and of its nested calls, and the charges that come with its answers; a nested
+    /// call shares the budget of the outermost call of its chain, and its own is not read. For a call of a shared thread:
+    /// the CPU time of its own turns (ruling 14 of g88). `None`: no CPU budget (a `stream` route, a seed, a data step).
+    /// A call with a budget sends `CallEvent::Used` just before its end.
     pub cpu: Option<Duration>,
     /// The channel of the events of the call.
     pub events: EventSink,

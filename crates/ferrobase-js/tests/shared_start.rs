@@ -285,13 +285,7 @@ impl TxServer {
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
         let dir = ferrobase_testlog::private_tempdir();
         let hook_limits = HookLimits { record: HOUR, commit: HOUR, transaction: HOUR, wall: HOUR, db_transaction, ..HookLimits::default() };
-        let options = Options {
-            durability: Durability::Off,
-            hook_timer: timer.clone(),
-            hook_limits,
-            on_commit: Box::new(pool.after_listener()),
-            ..Options::default()
-        };
+        let options = Options { durability: Durability::Off, hook_timer: timer.clone(), hook_limits, ..Options::default() };
         let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
         let ddl = data_support::ddl(&schema);
         db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

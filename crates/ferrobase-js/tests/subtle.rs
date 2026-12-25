@@ -67,13 +67,8 @@ fn server(body: &str) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
-        hook_timer: timer.clone(),
-        clock: Arc::new(TestClock::at(0)),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(TestClock::at(0)), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

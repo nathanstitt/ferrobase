@@ -6,8 +6,8 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The limits of the calls
 //! and of the hooks are held by a `TestTimer` that only the test moves; the jobs have a `TestClock`. A test waits on a
-//! request that the pool recorded, on a count of the pool, on `Jobs::idle()`, `Jobs::ended_for_tests` or
-//! `Pool::settled()`. `HANG_GUARD` is a failure path only.
+//! request that the pool recorded, on a count of the pool, on `Jobs::idle()` (of the job runner or of the after
+//! runner) or `Jobs::ended_for_tests`. `HANG_GUARD` is a failure path only.
 use crate::data_support;
 use crate::support;
 
@@ -169,6 +169,7 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     logs: Capturing,
@@ -200,7 +201,6 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
             ..hook_limits
         },
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -211,7 +211,8 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
     pool.hold_limits_for_tests();
     let job_settings = JobSettings { concurrency: 9, ..JobSettings::for_pool(&pool_settings) };
     let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, logs }
+    let after = support::after_runner(&pool, &db);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, logs }
 }
 
 type Sent = Receiver<Result<Written, WriteError>>;
@@ -248,7 +249,7 @@ impl Server {
     }
 
     async fn settle(&self) {
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", self.pool.counts());
         }
     }
@@ -419,8 +420,8 @@ async fn criterion_1_a_cut_call_runs_no_js() {
     first_turn.send(()).unwrap();
     seen(&server.pool, "wait:cut");
     server.pool.wake_limits_for_tests();
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.events("job_attempt_failed")[0].field("outcome"), Some("timeout"));
@@ -535,7 +536,7 @@ impl Server {
             "each after run wrote its row: {names:?}"
         );
         assert!(
-            self.events("after_hook_lost").is_empty() && self.events("after_hook_failed").is_empty(),
+            self.events("after_hook_attempt_failed").is_empty() && self.events("after_hook_failed").is_empty(),
             "{:?}",
             self.logs.all().iter().filter(|event| matches!(event.level, tracing::Level::WARN | tracing::Level::ERROR)).collect::<Vec<_>>()
         );
@@ -558,12 +559,13 @@ fn cut_spec(cut: Cut) -> serde_json::Value {
 async fn cut_a_job_with_eight_others_in_flight(cut: Cut, outcome: &str) {
     let server = server();
     // A claim needs the writer, which the held hook of a client write holds: the cut job starts before the client writes.
-    // A wait is cut by the limit of its call (10 s). The calls that start later have their limit 10 s after the time that
-    // they start, so the clock moves 6 s before the others start.
+    // A wait is off the CPU, so it is cut by the wall backstop of the limit of its call (30 s, ruling 14 of g88). The
+    // calls that start later have their backstop 30 s after the time that they start, so the clock moves 26 s before the
+    // others start.
     let cut_job = server.work(cut_spec(cut));
     seen(&server.pool, if matches!(cut, Cut::Wait) { "wait:cut-wait" } else { "wait:cut" });
     if matches!(cut, Cut::Wait) {
-        server.timer.advance(Duration::from_secs(6));
+        server.timer.advance(Duration::from_secs(26));
     }
     let jobs = server.start_jobs_and_after_runs().await;
     let writes = server.start_gated_writes(0);
@@ -621,8 +623,10 @@ async fn a_job_that_can_never_end_ends_no_other_call() {
 }
 
 /// Subject 4, the fifth cut: a job that calls `__test.panic()`. The thread ends with each call on it: the 4 client writes
-/// commit, the 2 jobs have one failed attempt (`recreated`, `panic`), and the 2 `after` runs are lost with their events.
-/// Mutation: a panic in a primitive ends only its own call → the 2 jobs go on, and no `after_hook_lost` event comes.
+/// commit, the 2 jobs have one failed attempt (`recreated`, `panic`), and the 2 `after` runs have one failed attempt each
+/// (`after_hook_attempt_failed`; their rows wait for a retry, ruling 9 of g88).
+/// Mutation: a panic in a primitive ends only its own call → the 2 jobs go on, and no `after_hook_attempt_failed` event
+/// comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let server = server();
@@ -632,7 +636,7 @@ async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let writes = server.start_gated_writes(0);
     server.pool.open_for_tests("cut");
     // The ends of the jobs need the writer, which a held hook holds: wait for the end of the thread.
-    wait_for(&server.pool, |counts| counts.shared_calls == 0 && counts.after_running == 0);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
     for name in ["w1", "w2", "w3", "w4"] {
         server.pool.open_for_tests(name);
     }
@@ -650,9 +654,10 @@ async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let mut wanted: Vec<(&str, &str, &str)> = jobs.iter().chain([&cut_job]).map(|job| (job.as_str(), "recreated", "panic")).collect();
     wanted.sort_unstable();
     assert_eq!(ended, wanted, "each job of the thread has one failed attempt");
-    let lost = server.events("after_hook_lost");
-    assert_eq!(lost.len(), 2, "each after run is lost with its event: {lost:?}");
-    assert!(lost.iter().all(|event| event.field("reason") == Some("panic")), "{lost:?}");
+    let again = server.events("after_hook_attempt_failed");
+    assert_eq!(again.len(), 2, "each after run has one failed attempt: {again:?}");
+    assert!(again.iter().all(|event| event.field("reason") == Some("panic")), "{again:?}");
+    assert!(server.events("after_hook_failed").is_empty(), "no after run is failed at its first attempt");
     assert_eq!(server.pool.counts().write_recreations, 0);
 }
 
@@ -776,8 +781,8 @@ async fn a_job_cut_inside_db_transaction_frees_the_writer_after_one_statement_at
     seen(&server.pool, "mark:tx:3");
     fourth_turn.send(()).unwrap();
     seen(&server.pool, "wait:tx-cut");
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.pool.counts().abandoned, 0, "the cut of a call that waits abandons no thread");

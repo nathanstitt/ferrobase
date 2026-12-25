@@ -2,9 +2,12 @@
 //! helper modules are declared once here.
 mod after;
 mod audit_actor;
+mod audit_event;
+mod audit_log;
 mod audit_registry;
 mod auth_delete;
 mod auth_events;
+mod call_limits;
 mod capabilities;
 mod channels;
 mod convert;
@@ -18,6 +21,7 @@ mod hook_cpu;
 mod job_keys;
 mod jobs;
 mod js_bytes;
+mod kept_timeouts;
 mod kv;
 mod limits;
 mod listeners_call;

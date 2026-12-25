@@ -593,6 +593,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
+        // It follows `serverCode.callLimitMs` (ruling 16 of g88).
+        "serverCode.callWallLimitMs" => derived(millis(code.call_wall_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
         "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),

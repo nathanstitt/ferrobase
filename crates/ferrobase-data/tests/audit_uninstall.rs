@@ -43,7 +43,8 @@ fn schema_of(packages: &[(&str, &str)], audited: &[&str]) -> Schema {
     for (name, compiled) in packages {
         schema.merge(Schema::from_compiled(&package(name), compiled).unwrap()).unwrap();
     }
-    let entry = || AuditEntry { fields: vec!["title".into()], parent: None };
+    let entry =
+        || AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers: ferrobase_data::AuditReaders::Rule };
     schema.set_audit(AuditSet::new(audited.iter().map(|collection| (address(collection), entry()))));
     schema.validate().unwrap();
     schema

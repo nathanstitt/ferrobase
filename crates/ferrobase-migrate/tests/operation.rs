@@ -671,7 +671,7 @@ fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
     db.with_writer(|conn| {
         conn.execute_batch(
             r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;
-               CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;"#,
+               CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT, "package" TEXT) STRICT;"#,
         )
     })
     .expect("writer")
