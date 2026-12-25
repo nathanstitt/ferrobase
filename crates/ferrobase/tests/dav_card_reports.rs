@@ -583,6 +583,61 @@ fn card_hook_refuses(app: &Path) {
     std::fs::write(&file, old + hook).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// P16 (Task 4b fix round 5, B1): a `PROPFIND` with `Depth: 1` of Ann's book lists a web-made card that the `read` hook
+/// refuses (its href, with no text), but its name is not kept: a later web change of the card leaves the `getctag` and
+/// the `sync-token` as they are. The twin: the listed card that the hook passes moves them.
+#[test]
+fn a_listing_keeps_no_name_of_a_refused_card() {
+    let (dav, log) = DavApp::start_names_logged(card_hook_refuses);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = book(ann, &seeded.ann_book);
+    let insert =
+        |key: &str, name: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&seeded.ann_book, key, name) });
+    web_write(&dav, ann, json!([insert("p16-refused", "Refused"), insert("p16-passed", "Lunch")]));
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+    let answer = client.send("PROPFIND", &path, &[("Depth", "1"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(answer.xml().contains(&test_id("p16-refused")), "the listing shows the href: {}", shown(&answer));
+    let done = log.names_done();
+    assert!(done["fields"]["written"].as_u64().is_some_and(|written| written > 0), "{done}");
+
+    let note =
+        |key: &str, text: &str| json!([{ "op": "update", "collection": "contacts/cards", "id": test_id(key), "set": { "note": text } }]);
+    let refused = || web_write(&dav, ann, note("p16-refused", "changed"));
+    assert_eq!(as_user_step(&client, &path, "a change of a listed refused card", false, refused), BTreeMap::new());
+    let passed = || web_write(&dav, ann, note("p16-passed", "changed"));
+    let want = BTreeMap::from([(card(ann, &seeded.ann_book, &format!("{}.vcf", test_id("p16-passed"))), OK.to_string())]);
+    assert_eq!(as_user_step(&client, &path, "the twin: a change of a listed card that the hook passes", true, passed), want);
+}
+
+/// P17 (Task 4b fix round 5, B2): the horizon of the cards is set at the first DAV request, so each card made before it
+/// is at or below the horizon. A first sync gives those rows in one page, so it checks each of them, past the bound of
+/// the hook refusals. A new book with a passed web card and 60 refused ones in two commits, all made before the first
+/// DAV request: the first sync is a whole 207 with the passed card only.
+#[test]
+fn a_first_sync_checks_each_row_below_the_horizon() {
+    let dav = DavApp::start_edited(card_hook_refuses, &[]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let new_book = test_id("p17-book");
+    let row = json!({ "id": new_book, "owner": ann, "name": "P17" });
+    web_write(&dav, ann, json!([{ "op": "insert", "collection": "contacts/books", "row": row }]));
+    let insert = |key: &str, name: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&new_book, key, name) });
+    web_write(&dav, ann, json!([insert("p17-passed", "Lunch")]));
+    let refused = |from: usize, to: usize| Value::Array((from..to).map(|n| insert(&format!("p17-r{n}"), "Refused")).collect());
+    web_write(&dav, ann, refused(0, 30));
+    web_write(&dav, ann, refused(30, 60));
+
+    let path = book(ann, &new_book);
+    let answer = report(&client, &path, None);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let xml = answer.xml();
+    assert!(!xml.contains("HTTP/1.1 507 ") && !xml.contains("p17-r") && !xml.contains("Refused"), "{}", shown(&answer));
+    let want = BTreeMap::from([(card(ann, &new_book, &format!("{}.vcf", test_id("p17-passed"))), OK.to_string())]);
+    assert_eq!(statuses(&responses_with_status(&answer)), want);
+}
+
 /// P13 (Task 4b; S33): a web-made card that the `read` hook refuses is a card that the user cannot read: Ann's `getctag`
 /// and `sync-token` of her book stay after its add, and a sync from the token gives no member. The twin, a web-made card
 /// whose hook passes, moves them and is in the sync.
@@ -671,6 +726,8 @@ fn a_first_commit_above_max_tree_items_is_503() {
     let path = book(ann, &new_book);
     let insert = |key: &str, name: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&new_book, key, name) });
     web_write(&dav, ann, json!([insert("p15-passed", "Lunch")]));
+    // The first DAV request: it sets the horizon H of the cards, at the number of the passed card. So the property is
+    // H here, and it stays H after the bound is passed below.
     let passed = values(&client, &path);
     let refused = |from: usize, to: usize| Value::Array((from..to).map(|n| insert(&format!("p15-r{n}"), "Refused")).collect());
 
@@ -688,7 +745,9 @@ fn a_first_commit_above_max_tree_items_is_503() {
 
     web_write(&dav, ann, refused(0, 60));
     let token = step(&passed.1, false);
-    assert_eq!(token, values(&client, &path).1, "the twin: a whole answer has the token of the property");
+    // Past the bound the search gives 0, and the property is the horizon H, the number of `passed`.
+    assert_eq!(values(&client, &path), passed, "the property is the horizon");
+    assert_eq!(token, passed.1, "the twin: a whole answer has the token of the property");
 
     // The page from `token` holds the commit of 60 (checked whole) and the commit of 61: it is cut after the first. The
     // page after it starts with the commit of 61, which is above `maxTreeItems`.

@@ -11,7 +11,7 @@ use crate::methods::{Target, xml_body};
 use crate::path::{DavPath, Href, Root};
 use crate::props::prop_values;
 use crate::resolve::{Resource, members};
-use crate::sync::{listed_names, note_listed};
+use crate::sync::note_listing;
 use crate::xml::read::{PropRequest, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus};
 
@@ -65,8 +65,8 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
         responses.push(MsResponse::Props { href: href_of(root, path, resource), propstats });
     }
     walker.report("PROPFIND", &crate::locks::lock_path(path));
-    if let Some((scope, names)) = targets.get(1..).and_then(|listed| listed_names(resource, listed)) {
-        note_listed(state, user, &scope, names);
+    if let Some(listed) = targets.get(1..) {
+        note_listing(target, listed);
     }
     Ok(Multistatus { responses, sync_token: None }.to_response())
 }

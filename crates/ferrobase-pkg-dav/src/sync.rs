@@ -40,6 +40,7 @@ use crate::error::{DavError, Precondition};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
 use crate::methods::lock::Walker;
+use crate::names::HookCheck;
 use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::parent::data_of;
 use crate::path::{DavPath, Href};
@@ -315,9 +316,35 @@ pub(crate) fn new_names(listed: Vec<(String, Known)>, known: &BTreeMap<String, K
     listed.into_iter().filter(|(id, name)| known.get(id) != Some(name) && ids.insert(id.clone())).collect()
 }
 
-/// The scope and the names of the members `listed` of a `PROPFIND` with `Depth: 1` of `resource`, for
-/// [`note_listed`]: a folder, a calendar or an address book has a scope; another collection has none.
-pub(crate) fn listed_names(resource: &Resource, listed: &[(DavPath, Resource)]) -> Option<(SyncScope, Vec<(String, Known)>)> {
+/// Keeps the names of the members `listed` of a `PROPFIND` with `Depth: 1` of the collection of `target`, in a task
+/// (`crate::names`). An object row with no stored text is kept only when its `read` hook passes it (Task 4b fix round 5,
+/// B1): the listing shows its href, but not its text.
+pub(crate) fn note_listing(target: &Target<'_>, listed: &[(DavPath, Resource)]) {
+    let Some((scope, names, objects)) = listed_names(target.resource, listed) else { return };
+    let check = objects
+        .map(|entry| {
+            let rows = listed
+                .iter()
+                .filter_map(|(_, member)| match member {
+                    Resource::CalObject(_, row) | Resource::Card(_, row) if entry.raw_of(row).is_empty() => {
+                        Some((text_of(row, "id")?.to_string(), row.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            HookCheck { state: target.state.clone(), user: target.user.clone(), mapping: target.mapping.clone(), entry, rows }
+        })
+        .filter(|check| !check.rows.is_empty());
+    let (state, user) = (target.state, target.user);
+    state.names.note(state.cx.db(), user.id.as_str(), &scope, names, check, state.clock.now_ms());
+}
+
+/// The scope of a listing, the names of its members by id, and the object entry of a calendar or a book.
+type Listing = (SyncScope, Vec<(String, Known)>, Option<ObjectEntry>);
+
+/// The [`Listing`] of the members `listed` of a `PROPFIND` with `Depth: 1` of `resource`: a folder, a calendar or an
+/// address book has a scope; another collection has none.
+fn listed_names(resource: &Resource, listed: &[(DavPath, Resource)]) -> Option<Listing> {
     let scope = match resource {
         Resource::Folder(entry, row) => SyncScope::of_folder(entry, text_of(row, "id")?),
         Resource::Calendar(calendar) => SyncScope::of_calendar(calendar),
@@ -345,13 +372,13 @@ pub(crate) fn listed_names(resource: &Resource, listed: &[(DavPath, Resource)]) 
             Some((text_of(row, "id")?.to_string(), (name, folder)))
         })
         .collect();
-    Some((scope, names))
+    Some((scope, names, objects))
 }
 
 /// Keeps the names of the members of `scope` that a listing gave `user` (Task 4b fix rounds 1 and 2, I3), in a task that
-/// the listing does not wait for (`crate::names`).
+/// the listing does not wait for (`crate::names`). A query and a multiget give only the members that they answer.
 pub(crate) fn note_listed(state: &DavState, user: &VerifiedUser, scope: &SyncScope, listed: Vec<(String, Known)>) {
-    state.names.note(state.cx.db(), user.id.as_str(), scope, listed, state.clock.now_ms());
+    state.names.note(state.cx.db(), user.id.as_str(), scope, listed, None, state.clock.now_ms());
 }
 
 /// What one sync reads in `spawn_blocking`: the database id, the newest number, the horizon of the scope, and the rows
@@ -493,8 +520,11 @@ async fn read_page(
     let mut seen: Vec<bool> = Vec::with_capacity(read.events.len());
     let mut bounded = false;
     // The first commit of the page is checked whole, past the bound of the hook refusals, so that each page gets past
-    // at least one commit (Task 4b fix round 4). Its bound is `maxTreeItems`: a larger one is checked in the bound.
-    let first = first_commit(&read.events);
+    // at least one commit (Task 4b fix round 4). Its bound is `maxTreeItems`: a larger one is checked in the bound. Each
+    // row at or below the horizon is checked whole too (fix round 5, B2): a first sync gives them in one page, as a token
+    // below the horizon is not valid, and `first_rows` refuses more than `maxTreeItems` rows.
+    let below = read.horizon.map_or(0, |horizon| read.events.iter().take_while(|event| event.1 <= horizon).count());
+    let first = first_commit(&read.events).max(below);
     if first <= most {
         for group in read.events[..first].to_vec().chunks(PAGE_ROWS) {
             let flags = checker.whole_flags(group).await?;
@@ -549,12 +579,13 @@ fn first_commit(events: &[Event]) -> usize {
 
 /// The end of a page whose event `unchecked` was not checked (the bound of the hook refusals; Task 4b fix round 3): the
 /// start of the commit of that event, so each commit before it was checked whole. `None` when no commit was checked
-/// whole, or when the last one is below `floor` (the horizon): its token would not be valid.
+/// whole, or when that commit is at or below `floor` (the horizon): the token of the page is at least the horizon
+/// (`Read::page_seq`), so a page must hold each event at or below it (fix round 5, B2).
 fn bound_cut(events: &[Event], unchecked: usize, floor: Option<u64>) -> Option<usize> {
     let seq = events.get(unchecked)?.1;
     let start = events[..unchecked].iter().rposition(|event| event.1 != seq).map_or(0, |index| index + 1);
-    let last = events.get(start.checked_sub(1)?)?.1;
-    floor.is_none_or(|floor| last >= floor).then_some(start)
+    start.checked_sub(1)?;
+    floor.is_none_or(|floor| seq > floor).then_some(start)
 }
 
 /// The cut of the events of a read (Task 4b fix round 1, I1): `seen` flags each event that the user sees, and only those
@@ -1135,8 +1166,10 @@ mod tests {
         assert_eq!(bound_cut(&list, 1, None), Some(1));
         assert_eq!(bound_cut(&list, 0, None), None, "no commit was checked whole");
         assert_eq!(bound_cut(&events(&[("a", 4), ("b", 4)]), 1, None), None, "one commit, not whole");
-        assert_eq!(bound_cut(&list, 3, Some(5)), None, "the last whole commit is below the horizon");
+        assert_eq!(bound_cut(&list, 3, Some(5)), None, "the commit 5 is at the horizon: it must be in the page");
         assert_eq!(bound_cut(&list, 3, Some(4)), Some(3));
+        let below = events(&[("a", 3), ("b", 4), ("c", 6)]);
+        assert_eq!(bound_cut(&below, 2, Some(5)), Some(2), "each event at or below the horizon is in the page");
     }
 
     #[test]

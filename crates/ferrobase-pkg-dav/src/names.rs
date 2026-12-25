@@ -12,12 +12,36 @@
 //! of the server waits for; a test of the crate waits with `NameWrites::settled`.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use ferrobase_auth::basic::VerifiedUser;
+use ferrobase_data::Row;
 use ferrobase_data::package_scope::PackageDb;
 
+use crate::error::DavError;
+use crate::mapping::Mapping;
+use crate::object::ObjectEntry;
+use crate::object::get::read_hook_hides;
 use crate::resolve::blocking;
+use crate::seen::HOOK_REFUSALS;
+use crate::state::DavState;
 use crate::sync::{Known, SyncScope, known_names, new_names, write_names};
+
+/// The listed object rows with no stored text: the `read` hook decides if the user sees them, so their names are kept
+/// only when it passes them (Task 4b fix round 5, B1). The task checks them, at most `HOOK_REFUSALS` refusals; the
+/// rest is not kept, with the warn log `dav_listed_names_unchecked`.
+pub struct HookCheck {
+    /// The state of the package instance.
+    pub(crate) state: Arc<DavState>,
+    /// The user of the listing.
+    pub(crate) user: VerifiedUser,
+    /// The mapping of the listing.
+    pub(crate) mapping: Arc<Mapping>,
+    /// The object entry of the listed collection.
+    pub(crate) entry: ObjectEntry,
+    /// The rows to check, by id, as the user read them.
+    pub(crate) rows: BTreeMap<String, Row>,
+}
 
 /// The most name tasks that run at one time.
 pub const MOST_TASKS: usize = 64;
@@ -50,8 +74,9 @@ fn key_of(scope: &SyncScope) -> String {
 
 impl NameWrites {
     /// Keeps the names `listed` of `scope` for the user `user` in a task, unless the names are empty, the collection has a
-    /// task that runs, [`MOST_TASKS`] run, or the writes are stopped. `now` is the time of the record.
-    pub fn note(&self, db: &PackageDb, user: &str, scope: &SyncScope, listed: Vec<(String, Known)>, now: i64) {
+    /// task that runs, [`MOST_TASKS`] run, or the writes are stopped. `check` gives the rows that the `read` hook must
+    /// pass first. `now` is the time of the record.
+    pub fn note(&self, db: &PackageDb, user: &str, scope: &SyncScope, listed: Vec<(String, Known)>, check: Option<HookCheck>, now: i64) {
         if listed.is_empty() {
             return;
         }
@@ -66,7 +91,7 @@ impl NameWrites {
             return;
         }
         let (db, user, scope) = (db.clone(), user.to_string(), scope.clone());
-        inner.tasks.insert(key, ferrobase_spawn::spawn(keep(db, user, scope, listed, now)));
+        inner.tasks.insert(key, ferrobase_spawn::spawn(keep(db, user, scope, listed, check, now)));
     }
 
     /// The outcome of the task of `scope`, when the task waits for it (a test seam: a test waits here, so it does not
@@ -93,20 +118,10 @@ impl NameWrites {
     }
 }
 
-/// The work of one name task: the read of the kept names, the write of the new ones, and the log lines.
-async fn keep(db: PackageDb, user: String, scope: SyncScope, listed: Vec<(String, Known)>, now: i64) -> Outcome {
-    let outcome = blocking(move || {
-        let ids = listed.iter().map(|(id, _)| id.clone()).collect();
-        let known = known_names(&db, &user, &scope, ids)?;
-        let new = new_names(listed, &known);
-        let count = new.len();
-        Ok(match write_names(&db, &user, &scope, new, now) {
-            Ok(()) => Outcome::Kept(count),
-            Err(error) => Outcome::NotKept(error.code().to_string()),
-        })
-    })
-    .await
-    .unwrap_or_else(|error| Outcome::NotKept(format!("{error:?}")));
+/// The work of one name task: the read of the kept names, the hook checks of the new ones, the write of those that are
+/// left, and the log lines.
+async fn keep(db: PackageDb, user: String, scope: SyncScope, listed: Vec<(String, Known)>, check: Option<HookCheck>, now: i64) -> Outcome {
+    let outcome = write_new(db, user, scope, listed, check, now).await.unwrap_or_else(|error| Outcome::NotKept(format!("{error:?}")));
     match &outcome {
         Outcome::Kept(written) => tracing::debug!(event = "dav_listed_names_done", written, "a name task ended"),
         Outcome::NotKept(code) => {
@@ -115,6 +130,68 @@ async fn keep(db: PackageDb, user: String, scope: SyncScope, listed: Vec<(String
         }
     }
     outcome
+}
+
+/// Reads the kept names, checks the new ones with `check`, and writes those that are left.
+async fn write_new(
+    db: PackageDb,
+    user: String,
+    scope: SyncScope,
+    listed: Vec<(String, Known)>,
+    check: Option<HookCheck>,
+    now: i64,
+) -> Result<Outcome, DavError> {
+    let (read_db, read_user, read_scope) = (db.clone(), user.clone(), scope.clone());
+    let new = blocking(move || {
+        let ids = listed.iter().map(|(id, _)| id.clone()).collect();
+        let known = known_names(&read_db, &read_user, &read_scope, ids)?;
+        Ok(new_names(listed, &known))
+    })
+    .await?;
+    let new = match check {
+        Some(check) => passed(new, &check).await?,
+        None => new,
+    };
+    blocking(move || {
+        let count = new.len();
+        Ok(match write_names(&db, &user, &scope, new, now) {
+            Ok(()) => Outcome::Kept(count),
+            Err(error) => Outcome::NotKept(error.code().to_string()),
+        })
+    })
+    .await
+}
+
+/// The names of `names` that the user sees: a row of `check` is kept only when its `read` hook passes it, while
+/// refusals are left ([`HOOK_REFUSALS`]); past that bound the rows of `check` are not kept.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of a hook call that is not a refusal or a failure.
+async fn passed(names: Vec<(String, Known)>, check: &HookCheck) -> Result<Vec<(String, Known)>, DavError> {
+    let mut refusals = HOOK_REFUSALS;
+    let mut dropped = 0usize;
+    let mut kept = Vec::with_capacity(names.len());
+    for (id, name) in names {
+        let Some(row) = check.rows.get(&id) else {
+            kept.push((id, name));
+            continue;
+        };
+        if refusals == 0 {
+            dropped = dropped.saturating_add(1);
+        } else if read_hook_hides(&check.state, &check.user, &check.mapping, &check.entry, row).await? {
+            refusals -= 1;
+        } else {
+            kept.push((id, name));
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            event = "dav_listed_names_unchecked",
+            dropped,
+            "the read hook bound is passed: these names of a listing are not kept"
+        );
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -165,13 +242,13 @@ mod tests {
         let (database, db, _dir) = db();
         let writes = NameWrites::default();
         runtime.block_on(async {
-            writes.note(&db, "u1", &scope(), listed(), 1);
+            writes.note(&db, "u1", &scope(), listed(), None, 1);
             assert_eq!(writes.settled(&scope()).await, Some(Outcome::Kept(1)));
-            writes.note(&db, "u1", &scope(), listed(), 2);
+            writes.note(&db, "u1", &scope(), listed(), None, 2);
             assert_eq!(writes.settled(&scope()).await, Some(Outcome::Kept(0)));
             database.enter_read_only().await.expect("read-only");
             let other = vec![("c2".to_string(), ("c2.vcf".to_string(), false))];
-            writes.note(&db, "u1", &scope(), other, 3);
+            writes.note(&db, "u1", &scope(), other, None, 3);
             assert_eq!(writes.settled(&scope()).await, Some(Outcome::NotKept("read_only".to_string())));
         });
     }
@@ -195,10 +272,10 @@ mod tests {
                 })
             });
             ferrobase_spawn::spawn_blocking(move || writer_held.recv()).await.expect("join").expect("the writer is held");
-            writes.note(&db, "u1", &scope(), listed(), 1);
-            writes.note(&db, "u1", &scope(), vec![("c9".to_string(), ("c9.vcf".to_string(), false))], 1);
+            writes.note(&db, "u1", &scope(), listed(), None, 1);
+            writes.note(&db, "u1", &scope(), vec![("c9".to_string(), ("c9.vcf".to_string(), false))], None, 1);
             let other = SyncScope { scope: "b2".into(), ..scope() };
-            writes.note(&db, "u1", &other, listed(), 1);
+            writes.note(&db, "u1", &other, listed(), None, 1);
             drop(release);
             waiting.await.expect("join").expect("the held write");
             assert_eq!(writes.settled(&scope()).await, Some(Outcome::Kept(1)));
