@@ -1,0 +1,15 @@
+Message-ID: <many-1@b.test>
+Date: Wed, 23 Dec 2026 10:00:00 +0000
+From: Bob Sender <bob@b.test>
+To: r01@c.test, r02@c.test, r03@c.test, r04@c.test, r05@c.test, r06@c.test, r07@c.test, r08@c.test,
+ r09@c.test, r10@c.test, r11@c.test, r12@c.test, r13@c.test, r14@c.test, r15@c.test, r16@c.test,
+ r17@c.test, r18@c.test, r19@c.test, r20@c.test, r21@c.test, r22@c.test, r23@c.test, r24@c.test,
+ r25@c.test, r26@c.test, r27@c.test, r28@c.test, r29@c.test, r30@c.test
+Cc: r31@c.test, r32@c.test, r33@c.test, r34@c.test, r35@c.test, r36@c.test, r37@c.test, r38@c.test,
+ r39@c.test, r40@c.test, r41@c.test, r42@c.test, r43@c.test, r44@c.test, r45@c.test, r46@c.test,
+ r47@c.test, r48@c.test, r49@c.test, r50@c.test, r51@c.test
+Subject: News
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+The news of this week.

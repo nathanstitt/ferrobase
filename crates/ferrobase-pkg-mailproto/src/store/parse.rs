@@ -8,7 +8,7 @@
 //! it are then in the decoded bytes, not in the raw input (plan B6). The parser here does not open such a part
 //! (`max_encoded_nesting(0)`): it is one leaf entry whose range is its encoded body in the raw input.
 
-use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, PartFlags, PartId, Source};
+use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, MessageRef, PartFlags, PartId, Source};
 
 use crate::http::html::html_text;
 
@@ -39,6 +39,10 @@ pub const SNIPPET_CHARS: usize = 200;
 
 /// The most addresses of `to_addresses` and of `cc_addresses`.
 pub const MAX_LIST_ADDRESSES: usize = 1_000;
+
+/// The most domains of [`ParsedMessage::from_domains`]: two show a From of two domains, and the auth checks look up
+/// the DMARC policy of each one (ruling 28), so a sender cannot add lookups with more.
+pub const MAX_FROM_DOMAINS: usize = 4;
 
 /// The type of a part that the parser could not read: the whole input, or the bytes after the part limit.
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -110,6 +114,10 @@ pub struct ParsedMessage {
     pub from_name: String,
     /// The address of the first `From` mailbox, lower case.
     pub from_address: String,
+    /// The different domains of the mailboxes of all `From` fields, in order, in A-label form (lower case, punycode for
+    /// an IDN) with no last dot, at most
+    /// [`MAX_FROM_DOMAINS`]. More than one is the DMARC cause `two_domains` (ruling 28).
+    pub from_domains: Vec<String>,
     /// The first `Reply-To` address, lower case.
     pub reply_to: String,
     /// The display form of `To`, at most [`MAX_ADDRESS_TEXT_CHARS`].
@@ -135,12 +143,21 @@ pub struct ParsedMessage {
     pub snippet: String,
     /// A part with disposition `attachment`, or a named part that is not `text/*` (ruling 16).
     pub has_attachments: bool,
+    /// Each file name of each entry of the part list: the `filename` and the `name` of Content-Disposition and of
+    /// Content-Type (each one that is given, one time), decoded (RFC 2231, RFC 2047). A name above [`MAX_ID_BYTES`] keeps its
+    /// last bytes, so its extension stays. The built-in filter reads them (ruling 14, `executable_attachment`); a client
+    /// can show and save either name.
+    pub file_names: Vec<String>,
     /// The number of `Received` headers of the message.
     pub received_count: usize,
     /// The first `text/calendar` part of the message, with its method.
     pub calendar: Option<CalendarPart>,
     /// Whether the parser read the message. When false, one part covers the input and the header fields are empty.
     pub parse_ok: bool,
+    /// True when the parser skipped a field of the top header block (`PartFlags::HEADER_LIMIT` of the root part: more
+    /// than the 65,536 fields of `mail-parser`, or a block over [`MAX_HEADER_BLOCK_BYTES`]). A skipped field can be a
+    /// `From` that `mail-auth` still reads, so such a block counts as too large (B-I1 of the final review).
+    pub header_limit: bool,
 }
 
 /// Never fails. Input above `max_message_bytes` is indexed as one part (no parse). `MessageParser::max_parts` is set from
@@ -177,6 +194,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         calendar_part(part, limits.max_text_bytes)
     });
     let has_attachments = walked.iter().any(|item| is_attachment(&item.entry));
+    let file_names = walked.iter().flat_map(|item| item.names.iter().cloned()).collect();
     let html_part = entry_id(html);
     let mut parts: Vec<PartEntry> = walked.into_iter().map(|item| item.entry).collect();
     if parts.is_empty() {
@@ -198,6 +216,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         subject,
         from_name: from.and_then(|mailbox| mailbox.name()).map_or_default(|name| cut_chars(name, MAX_SUBJECT_CHARS)),
         from_address: from.and_then(|mailbox| mailbox.address()).map_or_default(address_key),
+        from_domains: from_domains(root),
         reply_to: root.reply_to().and_then(|list| list.first()).and_then(|mailbox| mailbox.address()).map_or_default(address_key),
         to_text: root.to().map_or_default(display_text),
         cc_text: root.cc().map_or_default(display_text),
@@ -210,9 +229,29 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         html_part,
         other_parts,
         has_attachments,
+        file_names,
         received_count: headers.all(HeaderName::Received).count(),
         calendar,
         parse_ok: true,
+        header_limit: root.root_part().flags().contains(PartFlags::HEADER_LIMIT),
+    }
+}
+
+impl ParsedMessage {
+    /// The parse of the same bytes after a prefix of `len` bytes (plan mail-3, ruling 28: the trace block above the
+    /// received bytes). Each part range moves by `len`; the top-level header block (a range that starts at 0) stays at 0
+    /// and grows by `len`, so it holds the prefix.
+    #[must_use]
+    pub fn with_prefix(mut self, len: u64) -> ParsedMessage {
+        for part in &mut self.parts {
+            if part.header[0] == 0 {
+                part.header[1] = part.header[1].saturating_add(len);
+            } else {
+                part.header[0] = part.header[0].saturating_add(len);
+            }
+            part.body[0] = part.body[0].saturating_add(len);
+        }
+        self
     }
 }
 
@@ -295,6 +334,31 @@ fn address_key(address: &str) -> String {
     cut_bytes(&address.to_lowercase(), MAX_ID_BYTES)
 }
 
+/// The different domains of the mailboxes of all `From` fields of `root` ([`ParsedMessage::from_domains`]).
+fn from_domains(root: MessageRef<'_>) -> Vec<String> {
+    let mut domains: Vec<String> = Vec::new();
+    for list in root.all_from() {
+        for address in list.mailboxes().filter_map(|mailbox| mailbox.address()) {
+            let Some((_, domain)) = address.rsplit_once('@') else {
+                continue;
+            };
+            // The A-label form, so that the Unicode form and the punycode form of one domain are one domain.
+            let domain = cut_bytes(&a_label(domain), MAX_ID_BYTES);
+            if domains.len() < MAX_FROM_DOMAINS && !domains.contains(&domain) {
+                domains.push(domain);
+            }
+        }
+    }
+    domains
+}
+
+/// The A-label form of a domain, in lower case, with no last dot (the form of the DMARC names of `mail-auth`). A domain
+/// that IDNA refuses is kept in lower case.
+pub(crate) fn a_label(domain: &str) -> String {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_ascii() { domain.to_ascii_lowercase() } else { idna::domain_to_ascii(domain).unwrap_or_else(|_| domain.to_lowercase()) }
+}
+
 /// The addresses of a list, lower case.
 fn addresses(list: AddressList<'_>) -> Vec<String> {
     list.mailboxes().filter_map(|mailbox| mailbox.address()).take(MAX_LIST_ADDRESSES).map(address_key).collect()
@@ -335,6 +399,8 @@ fn display_name(name: &str) -> String {
 /// One entry of the part list, with the part that it came from.
 struct Walked {
     entry: PartEntry,
+    /// The file names of the part ([`ParsedMessage::file_names`]).
+    names: Vec<String>,
     part: PartId,
     /// The part is inside a `message/rfc822` part of the message.
     in_message: bool,
@@ -364,13 +430,41 @@ fn walk<'m>(raw: &[u8], root: MessagePart<'m>, max_parts: usize) -> Vec<Walked> 
         let Some(entry) = entry(raw, part, id.clone()) else {
             continue;
         };
-        out.push(Walked { entry, part: part.id(), in_message });
+        out.push(Walked { entry, names: file_names(part), part: part.id(), in_message });
         if let Some(nested) = part.nested() {
             let inner = nested.root_part();
             stack.push((inner, slot(id, inner), true));
         }
     }
     out
+}
+
+/// The file names of `part`: the `filename` and the `name` of Content-Disposition and of Content-Type (a sender can put
+/// either parameter on either header, and a client can show either), each one not empty, each cut to its last
+/// [`MAX_ID_BYTES`] bytes (the extension is at the end). The same name two times is kept one time.
+fn file_names(part: MessagePart<'_>) -> Vec<String> {
+    let disposition = part.content_disposition();
+    let content_type = part.content_type();
+    let fields = [
+        disposition.and_then(|disposition| disposition.attribute("filename")),
+        disposition.and_then(|disposition| disposition.attribute("name")),
+        content_type.and_then(|content_type| content_type.attribute("name")),
+        content_type.and_then(|content_type| content_type.attribute("filename")),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for name in fields.into_iter().flatten().filter(|name| !name.is_empty()) {
+        let name = cut_front(name, MAX_ID_BYTES);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The last at most `max` bytes of the text, from a character boundary.
+fn cut_front(text: &str, max: usize) -> String {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max));
+    text.get(start..).unwrap_or_default().to_string()
 }
 
 /// The id of a part that is the root of a message: the prefix itself for a multipart, else `<prefix>.1` (or `1` at the
@@ -445,6 +539,7 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
         thread_key: String::new(),
         from_name: String::new(),
         from_address: String::new(),
+        from_domains: Vec::new(),
         reply_to: String::new(),
         to_text: String::new(),
         cc_text: String::new(),
@@ -457,9 +552,11 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
         other_parts: Vec::new(),
         snippet: String::new(),
         has_attachments: false,
+        file_names: Vec::new(),
         received_count: 0,
         calendar: None,
         parse_ok: false,
+        header_limit: false,
     }
 }
 
@@ -565,4 +662,40 @@ fn calendar_part(part: MessagePart<'_>, max_bytes: usize) -> Option<CalendarPart
     };
     let method = cut_bytes(from_type.or_else(from_text)?.trim(), 64).to_ascii_uppercase();
     (!method.is_empty()).then_some(CalendarPart { method, ical })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+
+    /// The id, the header range and the body range of each entry.
+    fn ranges(parsed: &ParsedMessage) -> Vec<(String, [u64; 2], [u64; 2])> {
+        parsed.parts.iter().map(|part| (part.id.clone(), part.header, part.body)).collect()
+    }
+
+    /// Ruling 28: the ranges of `with_prefix` are the ranges of a parse of the prefix and the bytes, for a message of one
+    /// part (its header block starts at 0 and holds the prefix), a multipart message and a message that does not parse.
+    #[test]
+    fn with_prefix_gives_the_ranges_of_the_stored_bytes() {
+        let prefix = b"Return-Path: <x@b.test>\r\nReceived: from c.test by mx.a.test; 1 Jan 2027 00:00:00 +0000\r\n";
+        let len = u64::try_from(prefix.len()).unwrap_or(u64::MAX);
+        let single = b"From: a@b.test\r\nSubject: one\r\n\r\nhello\r\n".as_slice();
+        let multi = b"From: a@b.test\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+                      one\r\n--b\r\nContent-Type: application/pdf\r\n\r\nPDF\r\n--b--\r\n"
+            .as_slice();
+        for raw in [single, multi] {
+            let moved = parse_message(raw, &LIMITS).with_prefix(len);
+            let stored = parse_message(&[prefix.as_slice(), raw].concat(), &LIMITS);
+            assert!(!moved.parts.is_empty());
+            assert_eq!(ranges(&moved), ranges(&stored), "{}", String::from_utf8_lossy(raw));
+        }
+        let moved = parse_message(single, &LIMITS).with_prefix(len);
+        assert_eq!(moved.parts[0].header[0], 0, "the top-level header block starts at 0");
+        assert_eq!(moved.parts[0].header[1], len + 32, "and holds the prefix");
+
+        let unparsed = parse_message(b"no header line\n", &LIMITS).with_prefix(len);
+        assert_eq!((unparsed.parts[0].header, unparsed.parts[0].body), ([0, len], [len, 15]));
+    }
 }

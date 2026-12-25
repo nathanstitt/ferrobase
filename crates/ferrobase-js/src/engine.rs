@@ -275,14 +275,24 @@ fn in_package(package: &PackageName, error: LoadError) -> LoadError {
     }
 }
 
-/// What a turn runs first.
+/// What a turn runs first. It holds no JS value: each JS value that Rust holds of a runtime is in the `State` of the
+/// runtime (the rule of the drop, step 1), never in a frame of the engine. A turn can end its call before its JS runs
+/// (a call past its end at the start of the turn); the end makes the write runtime again while the action is still in
+/// that frame, and a JS value in it would keep the runtime aside (G132).
 enum Action {
     /// Calls the function of the target with the input.
     Enter { target: CallTarget, input: String },
-    /// Resolves the promise of a request with its answer: the text, or for `native.requestBytes` (`pair`) the array
-    /// `[text, buffer]` with a new `ArrayBuffer` of `bytes`, or `null` for no bytes.
-    Resolve { resolve: Persistent<Function<'static>>, text: String, bytes: Option<::bytes::Bytes>, pair: bool },
+    /// Resolves the promise of the open request `request` of the call with its answer: the text, or for
+    /// `native.requestBytes` (`pair` of the request) the array `[text, buffer]` with a new `ArrayBuffer` of `bytes`, or
+    /// `null` for no bytes. The resolve function stays in the open requests of the `State` until the turn runs.
+    Resolve { request: u64, text: String, bytes: Option<::bytes::Bytes> },
 }
+
+/// A `Persistent` is not `Send` (no `parallel` feature of `rquickjs`, workspace Cargo.toml), so this fails to compile
+/// when an `Action` holds a JS value. With the `parallel` feature this guard checks nothing.
+const _: () = holds_no_js_value::<Action>();
+
+const fn holds_no_js_value<T: Send>() {}
 
 /// The answer of `native.requestBytes`: the array `[text, buffer]`. The buffer is a copy that counts against the memory
 /// limit of the runtime. `prop` defines the elements, so a setter that a script put on `Array.prototype` does not see
@@ -298,15 +308,16 @@ fn answer_pair<'js>(ctx: &Ctx<'js>, text: String, bytes: Option<::bytes::Bytes>)
     Ok(pair)
 }
 
-/// What a turn did.
+/// What a turn did. It holds no JS value (as `Action`): the promise of a call that `Action::Enter` starts goes to the
+/// `State` of the runtime.
 struct Ran {
-    /// The promise of the call, for `Action::Enter`.
-    promise: Option<Persistent<Promise<'static>>>,
     /// The end of the call when the first step threw an error that JS cannot catch.
     failed: Option<CallEnd>,
     /// The first error of a job of the turn.
     job_error: Option<CallEnd>,
 }
+
+const _: () = holds_no_js_value::<Ran>();
 
 /// The state of the promise of a call.
 enum Judged {
@@ -582,30 +593,35 @@ impl Unit {
     /// Runs `action`, then the job queue until it is empty or the interrupt fired. `idle()` returns at the first job
     /// that throws and leaves the later jobs (facts file, section 13.1, J9), so it is called again; the first job
     /// error is kept. After an interrupt no more JS runs: a job of the queue could run thousands of steps before its
-    /// first poll of the handler.
-    async fn run(&self, action: Action) -> Ran {
-        let (promise, failed) = self
+    /// first poll of the handler. The promise of a call that `Action::Enter` starts goes to the `State` (`set_promise`).
+    async fn run(&self, call: u64, action: Action) -> Ran {
+        let failed = self
             .context
             .with(|ctx| match action {
                 Action::Enter { target, input } => {
                     let Some(entry) = self.state.entry() else {
-                        return (None, Some(CallEnd::LoadFailed("the runtime has no entry function".to_string())));
+                        return Some(CallEnd::LoadFailed("the runtime has no entry function".to_string()));
                     };
                     let (kind, index) = target.parts();
                     let called = entry.restore(&ctx).and_then(|entry| entry.call::<_, Promise>((kind, index, input)));
                     match called {
-                        Ok(promise) => (Some(Persistent::save(&ctx, promise)), None),
-                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
+                        Ok(promise) => {
+                            self.state.set_promise(call, Persistent::save(&ctx, promise));
+                            None
+                        }
+                        Err(error) => Some(call_end_of_error(&ctx, error)),
                     }
                 }
-                Action::Resolve { resolve, text, bytes, pair } => {
+                Action::Resolve { request, text, bytes } => {
+                    // The engine takes the request out only here: until this turn runs, an end of the call drops it with the
+                    // other open requests of the call. `answer` checked that it is open, with no await before this turn,
+                    // so the `None` arm is never taken.
+                    let Open { resolve, reject, pair, .. } = self.state.take_request(call, request)?;
+                    drop(reject);
                     let called = resolve.restore(&ctx).and_then(|resolve| {
                         if pair { resolve.call::<_, ()>((answer_pair(&ctx, text, bytes)?,)) } else { resolve.call::<_, ()>((text,)) }
                     });
-                    match called {
-                        Ok(()) => (None, None),
-                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
-                    }
+                    called.err().map(|error| call_end_of_error(&ctx, error))
                 }
             })
             .await;
@@ -624,7 +640,7 @@ impl Unit {
         // A dropped job leaves the call waiting with no request open; it ran out of memory, so it ends `OutOfMemory`,
         // not `NeverEnds`.
         self.take_dropped_job().await;
-        Ran { promise, failed, job_error }
+        Ran { failed, job_error }
     }
 
     /// At the memory limit QuickJS can drop a promise job that it has no memory to queue (`JS_EnqueueJob` in a promise
@@ -644,11 +660,15 @@ impl Unit {
         }
     }
 
-    /// The state of the promise of a call, and its end when it settled.
-    async fn judge(&self, promise: &Persistent<Promise<'static>>) -> Judged {
+    /// The state of the promise of the call `call`, and its end when it settled. A call with no promise (its first
+    /// turn did not start its function) is pending.
+    async fn judge(&self, call: u64) -> Judged {
         self.context
             .with(|ctx| {
-                let promise = match promise.clone().restore(&ctx) {
+                let Some(promise) = self.state.promise(call) else {
+                    return Judged::Pending;
+                };
+                let promise = match promise.restore(&ctx) {
                     Ok(promise) => promise,
                     Err(error) => return Judged::Settled(call_end_of_error(&ctx, error)),
                 };
@@ -738,9 +758,11 @@ impl Unit {
 /// context, so the count is above 0 for that cause (facts file, section 13.1, J10); the drop frees those exceptions
 /// before the runtime. In both cases the count cannot tell a leftover value, so the engine itself must leave none.
 ///
-/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop (step 1 removes each one that it
-/// holds: the open requests, the entry function, the promise of each call). A value that is left beside a pending or
-/// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
+/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop. Each one is in the `State` of the
+/// runtime (the open requests, the promise of each call, the entry function, the getters of `DataView`), and step 1
+/// removes each of them; no frame of the engine holds one across an end of a call (`Action` and `Ran` hold none). A
+/// value that is left beside a pending or a failed job is not seen, and the drop aborts the process
+/// (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
     let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
     state.clear_values();
@@ -832,10 +854,9 @@ fn canonical(registration: &RawRegistration) -> String {
 /// A call that sent `Started`.
 struct Call {
     begun: Begun,
-    /// On a shared thread: the runtime of the call.
+    /// On a shared thread: the runtime of the call. The promise of the function of the call and its open requests are
+    /// in the `State` of its runtime.
     unit: Option<Unit>,
-    /// The promise of the function of the call.
-    promise: Option<Persistent<Promise<'static>>>,
     /// The log budget of the call, when it is a top-level call.
     budget: Budget,
     /// The first error of a job of the call.
@@ -896,7 +917,7 @@ impl Meter {
 
 impl Call {
     fn new(begun: Begun) -> Call {
-        Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
+        Call { begun, unit: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
     }
 
     /// The CPU time of the runtime thread that the call used, with the thread CPU clock `read` and the clock of the ends
@@ -1422,15 +1443,12 @@ impl Engine {
         *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
-        let ran = unit.run(action).await;
+        let ran = unit.run(id, action).await;
         let stopped = unit.fired();
-        if let Some(call) = self.calls.get_mut(&id) {
-            if ran.promise.is_some() {
-                call.promise = ran.promise;
-            }
-            if call.job_error.is_none() {
-                call.job_error = ran.job_error;
-            }
+        if let Some(call) = self.calls.get_mut(&id)
+            && call.job_error.is_none()
+        {
+            call.job_error = ran.job_error;
         }
         let mut ids: Vec<u64> = match self.start.kind {
             RuntimeKind::Write => self.calls.keys().copied().collect(),
@@ -1499,10 +1517,7 @@ impl Engine {
         // A call that awaits a request of any kind is not `NeverEnds`; only work in flight (not a timer) makes it `Floating`.
         let open = unit.state.has_requests(id);
         let work = unit.state.has_work_in_flight(id);
-        let judged = match &call.promise {
-            Some(promise) => unit.judge(promise).await,
-            None => Judged::Pending,
-        };
+        let judged = unit.judge(id).await;
         let floating = |end: CallEnd| if work { CallEnd::Floating(Box::new(end)) } else { end };
         let end = match (call.job_error.clone(), judged) {
             (Some(error), Judged::Pending) => Some(error),
@@ -1551,18 +1566,17 @@ impl Engine {
         }
     }
 
-    /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
-    /// through the rule of the drop (or to the idle list after a clean end); a write runtime is made again when the
-    /// end needs it and the runtime has no other call. Then `Ended` goes to the caller.
+    /// Ends the call `id` with `end`: its promise and its open requests are dropped (`State::drop_call`), so no JS of it
+    /// runs again and Rust holds no JS value of it; its runtime goes through the rule of the drop (or to the idle list
+    /// after a clean end); a write runtime is made again when the end needs it and the runtime has no other call. Then
+    /// `Ended` goes to the caller.
     async fn finish_one(&mut self, id: u64, end: CallEnd) -> Flow {
         let Some(mut call) = self.calls.remove(&id) else {
             return Flow::Go;
         };
         self.control.forget_answers(id);
-        let promise = call.promise.take();
-        drop(promise);
         if let Some(unit) = call.unit.as_ref().or(self.write.as_ref()) {
-            unit.state.drop_requests(id);
+            unit.state.drop_call(id);
         }
         if matches!(end, CallEnd::Floating(_)) {
             tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
@@ -1664,11 +1678,10 @@ impl Engine {
         let Some(unit) = self.unit_of(id).filter(|_| self.calls.contains_key(&id)) else {
             return Flow::Go;
         };
-        let Some(Open { resolve, reject, pair, .. }) = unit.state.take_request(id, request) else {
+        if !unit.state.has_request(id, request) {
             return Flow::Go;
-        };
-        drop(reject);
-        self.turn(id, Action::Resolve { resolve, text, bytes, pair }).await
+        }
+        self.turn(id, Action::Resolve { request, text, bytes }).await
     }
 
     /// A cut: a call that waits for its start ends with no `Started`; a call that started ends at once.
@@ -1687,12 +1700,11 @@ impl Engine {
     pub(crate) async fn stop(mut self) {
         let mut units = Vec::new();
         for (id, mut call) in std::mem::take(&mut self.calls) {
-            drop(call.promise.take());
             if let Some(unit) = call.unit.take() {
-                unit.state.drop_requests(id);
+                unit.state.drop_call(id);
                 units.push(unit);
             } else if let Some(unit) = &self.write {
-                unit.state.drop_requests(id);
+                unit.state.drop_call(id);
             }
             self.control.forget(id);
         }
