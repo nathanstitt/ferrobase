@@ -313,7 +313,9 @@ fn ctx_db_cannot_aggregate_a_field_with_a_read_rule_and_admin_db_can() {
     const query = { groupBy: ['title'], measures: [{ fn: 'count', as: 'n' }] }
     let caller = 'none'
     try { await ctx.db.aggregate('notes/ledger', query) } catch (error) { caller = error.code }
-    return Response.json({ caller, admin: await ctx.admin.db.aggregate('notes/ledger', query) })
+    let admin
+    try { admin = await ctx.admin.db.aggregate('notes/ledger', query) } catch (error) { admin = error.code }
+    return Response.json({ caller, admin })
 })",
     );
     server.insert("notes/ledger", "l1", "mine", Some(&alice_id()));
