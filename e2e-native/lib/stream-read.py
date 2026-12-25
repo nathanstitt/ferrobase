@@ -1,17 +1,21 @@
 """stream-read.py <file> <after> [--guard=<seconds>] [--hang-guard=<seconds>]: prints each whole line of <file> after
 its first <after> lines (lib/wait.sh). --hang-guard only names the runner's whole guard in the message.
 
-When the file has no whole line after them, it waits for the file to grow: a kernel event (kqueue, EVFILT_VNODE with
-NOTE_WRITE and NOTE_EXTEND), no poll. A line is whole when it ends with a line feed. macOS (and BSD) only.
+When the file has no whole line after them, it waits for the file to grow: a kernel event (lib/watch.py), no poll. A
+line is whole when it ends with a line feed.
 
 --guard is a hang guard, not a time limit of a check: when the file has no new whole line in that time (a writer that
 hangs and does not end), it exits 4 (as the guard of assert-log.py wait).
 """
 
 import os
-import select
 import sys
 import time
+
+# `python3 -I` has no script directory in sys.path. No bytecode file in the source tree.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import watch  # noqa: E402
 
 # The exit when the hang guard ended the wait.
 GUARD_EXIT = 4
@@ -41,11 +45,10 @@ def main() -> int:
         return 2
     path, after = args[0], int(args[1])
     deadline = None if guard is None else time.monotonic() + guard
-    queue = select.kqueue()
+    events = watch.Watch()
     fd = os.open(path, os.O_RDONLY)
     try:
-        queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                                     select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
+        events.file(fd)
         while True:
             lines = new_lines(path, after)
             if lines:
@@ -53,15 +56,15 @@ def main() -> int:
                 return 0
             # Blocks until the file grows; with a guard, at most until the guard's end.
             if deadline is None:
-                queue.control(None, 1)
+                events.wait()
                 continue
             left = deadline - time.monotonic()
-            if (left <= 0 or not queue.control(None, 1, left)) and not new_lines(path, after):
+            if (left <= 0 or events.wait(left) is None) and not new_lines(path, after):
                 print(f'hang guard: no line ended the read of {path} in HANG_GUARD={named} s', file=sys.stderr)
                 return GUARD_EXIT
     finally:
         os.close(fd)
-        queue.close()
+        events.close()
 
 
 if __name__ == '__main__':

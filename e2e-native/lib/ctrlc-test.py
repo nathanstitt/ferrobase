@@ -9,6 +9,7 @@ Prints `runner got INT`, `wrapper status 130` and `lock free` when each holds; t
 import fcntl
 import os
 import pty
+import signal
 import subprocess
 import sys
 
@@ -29,6 +30,10 @@ os.mkfifo(never)
 env = dict(os.environ, FERROBASE_DEVICE_LOCK_DIR=os.path.join(work, "ctrlc-lock"))
 pid, fd = pty.fork()
 if pid == 0:
+    # A terminal session has these at their default. A detached job (nohup, a background job of a script) ignores them,
+    # its children inherit that, and a shell cannot trap a signal that was ignored at its start: ^C would do nothing.
+    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
     os.execvpe("bash", ["bash", "-c", f"{runner}; echo wrapper-after-runner $?"], env)
 
 

@@ -162,6 +162,22 @@ python3 -I "$HERE/assert-log.py" wait "$WORK/no-such-file" 0 'x' "$$" > /dev/nul
 if [ "$missing" = 5 ] && grep -q "^log file missing: .*no-such-file" "$WORK/missing.err"; then status=0; else status=1; fi
 check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: $(tail -1 "$WORK/missing.err"))" "$status"
 
+# 3e2. A group leader that ended, whose number is still the number of its group (a member lives), is an ended process:
+# the guard of the device lock waits for such a runner. The member waits for a line of the FIFO `hold`.
+mkfifo "$WORK/hold"
+exec 4<> "$WORK/hold"
+set -m
+bash -c 'read -r _ <&4 &' &
+leader=$!
+set +m
+wait "$leader"
+ended=0
+python3 -I "$HERE/wait-pid.py" "$leader" 2> "$WORK/leader.err" || ended=$?
+echo go >&4
+exec 4>&-
+check "wait-pid.py takes a reaped group leader with a live group as ended (exit $ended: $(tail -1 "$WORK/leader.err"))" \
+    "$([ "$ended" = 0 ] && echo 0)"
+
 # 3f. The hang guard: the stream stays open (the server runs, as a dev server that hangs) and never gives the line.
 # The read must end with 1 and hang-guard after HANG_GUARD seconds (1 here: the guard is what this check tests). The
 # read runs in a subshell; the test waits for its result line with assert-log.py, whose own guard (30 s) ends a read
