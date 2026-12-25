@@ -196,7 +196,6 @@ async fn passed(names: Vec<(String, Known)>, check: &HookCheck) -> Result<Vec<(S
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
 
     use ferrobase_data::package_scope::PackageScope;
@@ -206,8 +205,7 @@ mod tests {
 
     /// A database with the private table `_dav_sync_names`, and its directory.
     fn db() -> (Arc<Database>, PackageDb, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let dir = ferrobase_testlog::private_tempdir();
         let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
         let package = PackageName::parse("dav").expect("name");
         let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
