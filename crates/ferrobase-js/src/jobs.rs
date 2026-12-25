@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use crate::after::AfterRun;
+use crate::shared::PlaceWait;
 use crate::trace::{Outcome, record_end};
 use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
 
@@ -625,7 +626,7 @@ async fn run_loop(inner: Arc<Inner>) {
             }
             continue;
         }
-        let Some((place, key)) = place_of(&inner).await else { return };
+        let Some((place, key)) = place_of(&inner, None).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
         // A commit can store an `after` row between the check above and this place: the run goes first (ruling 32), so the
@@ -668,15 +669,17 @@ async fn run_loop(inner: Arc<Inner>) {
                 // The job takes its generation after its claim (review 7 of 3a, item 2): a place that a swap made old
                 // while the claim ran is given back for a place of the current generation. A place held through the
                 // claim keeps the job within the job concurrency. A place of a pool that the source no longer gives goes
-                // back too: the run takes a place of the current pool (ruling 16 of plan 4c).
+                // back too: the run takes a place of the current pool (ruling 16 of plan 4c). An `after` run whose row
+                // values are large gives its place back for one with more memory.
                 let (mut place, mut key) = (place, key);
                 loop {
                     let pool = inner.pool();
-                    if pool.key() == key && place.generation().number == pool.current_generation() {
+                    let memory = memory_of(&pool, &job);
+                    if pool.key() == key && place.generation().number == pool.current_generation() && place.memory() == memory {
                         break;
                     }
                     drop((place, pool));
-                    let Some((next, next_key)) = place_of(&inner).await else { return };
+                    let Some((next, next_key)) = place_of(&inner, Some(&job)).await else { return };
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
@@ -758,8 +761,9 @@ async fn wait_for_next(
 
 /// A place of the class of the runner's kind (`Job`, or `After` for an after runner) of the pool that the source gives,
 /// and the key of that pool. When the pool ends before it gives a place (an old pool that a drain retired), the source
-/// is read again; `None` when the pool of the source itself ended (the stop of the server).
-async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
+/// is read again; `None` when the pool of the source itself ended (the stop of the server). With the claimed row `job`,
+/// the place has the memory of its run (`memory_of`).
+async fn place_of(inner: &Inner, job: Option<&ClaimedJob>) -> Option<(Place, PoolKey)> {
     let class = match inner.settings.kind {
         RunnerKind::Job => Class::Job,
         RunnerKind::After => Class::After,
@@ -767,12 +771,31 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
     loop {
         let pool = inner.pool();
         let key = pool.key();
-        if let Some(place) = pool.place(class).await {
-            return Some((place, key));
+        match job.and_then(|job| memory_of(&pool, job)) {
+            None => {
+                if let Some(place) = pool.place(class).await {
+                    return Some((place, key));
+                }
+            }
+            Some(memory) => match pool.place_wait_with_memory(class, pool.current_generation(), Some(memory)).await {
+                PlaceWait::Place(place) => return Some((place, key)),
+                // A swap ended the threads of the generation that the wait named: the next wait names the current one.
+                PlaceWait::Gone => continue,
+                PlaceWait::Closed => {}
+            },
         }
         if Arc::ptr_eq(&inner.pool(), &pool) {
             return None;
         }
+    }
+}
+
+/// The memory limit of the run of the claimed row `job` on `pool`; `None` for the memory of a place (each job, and an
+/// `after` run with small row values).
+fn memory_of(pool: &Pool, job: &ClaimedJob) -> Option<usize> {
+    match job.kind {
+        JobKind::Job => None,
+        JobKind::After => pool.after_memory_of(job.payload.len()),
     }
 }
 

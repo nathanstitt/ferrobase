@@ -1877,6 +1877,14 @@ impl Pool {
         shared::place_of_memory(&self.shared, class, generation, memory).await
     }
 
+    /// The memory limit of an `after` run whose context has `input` bytes of JSON text; `None` (the memory of a place)
+    /// for a small one. The run holds the text and the values that it parses from it, each at most 2 bytes for one byte
+    /// of the text, so it gets 4 bytes for each above the memory of a call, at most [`route_memory_ceiling`].
+    pub(crate) fn after_memory_of(&self, input: usize) -> Option<usize> {
+        let call = self.settings.shared_call_memory_bytes;
+        (input > call / 8).then(|| input.saturating_mul(4).saturating_add(call).min(route_memory_ceiling(&self.settings)))
+    }
+
     /// The memory limit of a route call or an `rpc.define` call of the registration `index` in the generation
     /// `generation`: the route memory of
     /// its package (`Bundle::route_memory`, which the pool cut), or `None` for a package with none (the memory of a

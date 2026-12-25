@@ -868,6 +868,11 @@ impl Place {
     pub(crate) fn generation(&self) -> &Arc<Generation> {
         &self.generation
     }
+
+    /// The memory limit that the place was given for (`None`: the one of the thread).
+    pub(crate) fn memory(&self) -> Option<usize> {
+        self.memory
+    }
 }
 
 impl Drop for Place {

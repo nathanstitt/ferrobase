@@ -161,6 +161,23 @@ struct AfterRowRead {
     mark: (Option<String>, Option<String>, Option<String>),
 }
 
+/// The stored context of the row `id` of `_jobs` with the `record` and `old` of its rows of `_after_values`.
+fn with_values(conn: &rusqlite::Connection, id: &str, payload: &str) -> Json {
+    let mut context: Json = serde_json::from_str(payload).unwrap();
+    assert!(context.get("record").is_none() && context.get("old").is_none(), "a row value is in the row of _jobs");
+    let mut statement = conn.prepare("SELECT part, text FROM _after_values WHERE job = ?1 ORDER BY part, piece").unwrap();
+    let pieces = statement.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+    let mut values = BTreeMap::<String, String>::new();
+    for piece in pieces {
+        let (part, text) = piece.unwrap();
+        values.entry(part).or_default().push_str(&text);
+    }
+    for (part, text) in values {
+        context[part] = serde_json::from_str(&text).unwrap();
+    }
+    context
+}
+
 /// The `after` rows of `_jobs` in id order, read on the writer thread after each command before this one. Each row of
 /// another kind is counted in the second value.
 fn after_rows(fx: &Fx) -> (Vec<AfterRowRead>, i64) {
@@ -175,11 +192,12 @@ fn after_rows(fx: &Fx) -> (Vec<AfterRowRead>, i64) {
             let rows = statement
                 .query_map([], |r| {
                     let payload: String = r.get(3)?;
+                    let id: String = r.get(0)?;
                     Ok(AfterRowRead {
-                        id: r.get(0)?,
+                        payload: with_values(conn, &id, &payload),
+                        id,
                         package: r.get(1)?,
                         name: r.get(2)?,
-                        payload: serde_json::from_str(&payload).unwrap(),
                         key: r.get(4)?,
                         state: r.get(5)?,
                         attempts: r.get(6)?,

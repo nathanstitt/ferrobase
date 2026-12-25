@@ -1352,3 +1352,48 @@ hooks.before('notes/authors', 'create', async ({ record }) => {
     server.settle().await;
     assert_eq!(server.names(), ["one:hooked"]);
 }
+
+/// The bytes of one MiB.
+const MIB: usize = 1024 * 1024;
+
+/// The durable run keeps `old` and `record` apart, so each may be near the store limit of one row: the write of a row
+/// with an `after` hook is not refused, and the hook gets both values whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_of_a_12_mib_row_gives_the_after_hook_the_whole_old_and_record() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'update', async ({ record, old }) => {
+    const whole = (row, letter) => `${row.title.length}:${row.title.indexOf(letter)}:${row.title.endsWith(letter)}`
+    await db.create('notes/authors', { name: `${whole(old, 'a')} ${whole(record, 'b')}` })
+})
+",
+    );
+    let size = 12 * MIB;
+    server.write(&alice(), vec![insert_note("n1", &"a".repeat(size), "alice")]).unwrap();
+    let set = [("title".to_string(), text(&"b".repeat(size)))].into();
+    server.write(&alice(), vec![Op::Update { collection: notes(), id: RowId::from(test_id("n1")), set }]).unwrap();
+    server.settle().await;
+    let states: Vec<(String, i64)> = server.after_rows().into_iter().map(|(_, _, state, tries)| (state, tries)).collect();
+    assert_eq!(server.names(), [format!("{size}:0:true {size}:0:true")], "{states:?}");
+    assert!(states.is_empty(), "a done run deletes its row");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_15_mib_row_gives_the_after_hook_the_whole_record() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'delete', async ({ record }) => {
+    await db.create('notes/authors', { name: `${record.title.length}:${record.title.endsWith('a')}` })
+})
+",
+    );
+    let size = 15 * MIB;
+    server.write(&alice(), vec![insert_note("n1", &"a".repeat(size), "alice")]).unwrap();
+    server.write(&alice(), vec![Op::Delete { collection: notes(), id: RowId::from(test_id("n1")) }]).unwrap();
+    server.settle().await;
+    let states: Vec<(String, i64)> = server.after_rows().into_iter().map(|(_, _, state, tries)| (state, tries)).collect();
+    assert_eq!(server.names(), [format!("{size}:true")], "{states:?}");
+    assert!(states.is_empty(), "a done run deletes its row");
+}

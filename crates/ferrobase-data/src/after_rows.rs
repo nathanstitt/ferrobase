@@ -90,22 +90,24 @@ fn user_value(user: &crate::scalar::User) -> Json {
     })
 }
 
-/// The part of the context that is the same for each hook of one change: `record`, `old` (for an update only),
-/// `user`, `authority`, `origin`, `seq`, `chain`, `depth` and `request_id`. `chain` and `depth` are those of the commit:
-/// the writes of the run are one level deeper, with the collection of the change added to the chain.
-fn change_context(
-    change: &RecordChange,
-    origin: &Origin,
-    authority: HookAuthority,
-    seq: u64,
-) -> Result<Map<String, Json>, serde_json::Error> {
-    let mut context = Map::new();
+/// The row values of one change as JSON texts: `record`, and `old` for an update only.
+struct Values {
+    record: String,
+    old: Option<String>,
+}
+
+fn change_values(change: &RecordChange) -> Result<Values, serde_json::Error> {
     // The record of a delete is its last row, as the listener of the JS runtime gives it.
-    let record = change.record.as_ref().or(change.old.as_ref());
-    context.insert("record".to_string(), serde_json::to_value(record)?);
-    if change.operation == Operation::Update {
-        context.insert("old".to_string(), serde_json::to_value(change.old.as_ref())?);
-    }
+    let record = serde_json::to_string(&change.record.as_ref().or(change.old.as_ref()))?;
+    let old = (change.operation == Operation::Update).then(|| serde_json::to_string(&change.old)).transpose()?;
+    Ok(Values { record, old })
+}
+
+/// The part of the context that is the same for each hook of one change, without its row values: `user`, `authority`,
+/// `origin`, `seq`, `chain`, `depth` and `request_id`. `chain` and `depth` are those of the commit: the writes of the
+/// run are one level deeper, with the collection of the change added to the chain.
+fn change_context(origin: &Origin, authority: HookAuthority, seq: u64) -> Map<String, Json> {
+    let mut context = Map::new();
     context.insert("user".to_string(), origin.caller.as_ref().map_or(Json::Null, user_value));
     context.insert("authority".to_string(), Json::String(authority_text(authority).to_string()));
     context.insert("origin".to_string(), Json::String(source_text(origin.source).to_string()));
@@ -113,7 +115,7 @@ fn change_context(
     context.insert("chain".to_string(), Json::Array(origin.chain.iter().map(|name| Json::String(name.to_string())).collect()));
     context.insert("depth".to_string(), json!(origin.depth));
     context.insert("request_id".to_string(), Json::String(origin.request_id.clone()));
-    Ok(context)
+    context
 }
 
 /// The chain of the runs of a commit for the log: the chain of the commit and the collection of the first run.
@@ -133,11 +135,11 @@ fn log_skipped(collection: &CollectionName, operation: Operation, origin: &Origi
     );
 }
 
-/// One run before its row: the collection and the operation of its change, its context, and its hook.
+/// One run before its row: the collection and the operation of its change, the values of its change, and its hook.
 struct Run<'a> {
     collection: &'a CollectionName,
     operation: Operation,
-    context: &'a Map<String, Json>,
+    values: &'a Values,
     hook: &'a HookRef,
 }
 
@@ -153,8 +155,7 @@ struct Run<'a> {
 ///
 /// # Errors
 ///
-/// `row_too_large` when the row of a run is above the store limit; `storage` when an insert fails for another cause, or
-/// when the sequence number or the index of a run is out of range: the commit fails.
+/// `storage` when an insert fails, or when the sequence number or the index of a run is out of range: the commit fails.
 pub(crate) fn write_rows(
     tx: &rusqlite::Transaction<'_>,
     feed: &Feed<'_>,
@@ -168,15 +169,15 @@ pub(crate) fn write_rows(
         return Ok(0);
     }
     let number = u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
-    let mut contexts = Vec::new();
+    let mut changes = Vec::new();
     for hooked in hooked_changes(feed, commit.schema, |collection| feed.after.has_collection(collection)) {
         match hooked {
             HookedChange::Read { collection, change } => {
                 if feed.after.hooks_of(&collection, change.operation).is_empty() {
                     continue;
                 }
-                match change_context(&change, origin, authority, number) {
-                    Ok(context) => contexts.push((collection, change.operation, context)),
+                match change_values(&change) {
+                    Ok(values) => changes.push((collection, change.operation, values)),
                     Err(_) => log_skipped(&collection, change.operation, origin, seq),
                 }
             }
@@ -187,10 +188,10 @@ pub(crate) fn write_rows(
             }
         }
     }
-    let runs: Vec<Run<'_>> = contexts
+    let runs: Vec<Run<'_>> = changes
         .iter()
-        .flat_map(|(collection, operation, context)| {
-            feed.after.hooks_of(collection, *operation).iter().map(move |hook| Run { collection, operation: *operation, context, hook })
+        .flat_map(|(collection, operation, values)| {
+            feed.after.hooks_of(collection, *operation).iter().map(move |hook| Run { collection, operation: *operation, values, hook })
         })
         .collect();
     let Some(first) = runs.first() else { return Ok(0) };
@@ -208,23 +209,23 @@ pub(crate) fn write_rows(
         );
         return Ok(0);
     }
+    let context = change_context(origin, authority, number);
     for (index, run) in runs.iter().enumerate() {
         let index = u32::try_from(index).map_err(|e| write_storage(format!("the commit {seq} has too many after runs: {e}")))?;
-        let mut payload = run.context.clone();
+        let mut payload = context.clone();
         payload.insert("hook".to_string(), json!({ "ordinal": run.hook.ordinal, "fingerprint": run.hook.fingerprint }));
         let payload = serde_json::to_string(&Json::Object(payload))
             .map_err(|e| write_storage(format!("the context of an after run does not convert to JSON: {e}")))?;
         let row = AfterRow {
-            package: run.hook.package.as_str().to_string(),
-            name: format!("{}:{}:{}", run.collection, run.operation.as_str(), run.hook.ordinal),
-            payload,
+            package: run.hook.package.as_str(),
+            name: &format!("{}:{}:{}", run.collection, run.operation.as_str(), run.hook.ordinal),
+            payload: &payload,
+            record: &run.values.record,
+            old: run.values.old.as_deref(),
         };
         let id = new_after_id(number, index, commit.seed, commit.next_id);
-        // The row holds `record` and `old`, so it can pass the store limit when the record itself does not.
-        insert_after_on(tx, &row, origin, at, &id).map_err(|error| match error.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::TooBig) => WriteError::RowTooLarge { collection: run.collection.clone(), field: None },
-            _ => WriteError::Storage(format!("an after run could not be stored: {error}")),
-        })?;
+        insert_after_on(tx, &row, origin, at, &id)
+            .map_err(|error| WriteError::Storage(format!("an after run could not be stored: {error}")))?;
     }
     Ok(runs.len())
 }

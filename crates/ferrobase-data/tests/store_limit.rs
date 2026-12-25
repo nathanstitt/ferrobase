@@ -163,17 +163,33 @@ fn a_job_transaction_whose_result_is_above_the_limit_is_answer_too_large() {
     assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
 }
 
-/// The row of an `after` run holds `record` and `old`: it can be above the limit when the record itself is not. The
-/// write is then refused as `row_too_large`, not as a server error, and nothing changes.
+/// An `after` hook refuses no write: the values of its run are not in one row, also when the JSON text of one value is
+/// longer than the limit (an escape of a control character takes 6 bytes). The values go with the row of their run.
 #[test]
-fn a_write_whose_after_run_row_is_above_the_limit_is_row_too_large() {
+fn a_write_with_an_after_hook_stores_values_longer_than_the_store_limit() {
     let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let big = MAX_STORED_VALUE_BYTES / 2 + 1;
-    db.write(&user(), vec![insert("n1", &[("body", long(big))])]).unwrap();
+    db.write(&user(), vec![insert("n1", &[("body", Value::Text("\u{1}".repeat(big)))])]).unwrap();
     let hook = HookRef { package: PackageName::parse("demo").unwrap(), ordinal: 0, fingerprint: "f".into() };
     db.set_after_hooks(Arc::new(AfterSet::new([((notes(), Operation::Update), vec![hook])].into())), 1);
-    let updated = db.write(&user(), vec![update("n1", &[("title", long(1))])]);
-    assert_eq!(refused_as(updated, "row_too_large"), None);
-    assert_eq!(db.query(&user(), &notes(), None).unwrap().rows[0].get("title"), Some(&Value::Null), "the update did not run");
+    db.write(&user(), vec![update("n1", &[("title", long(1))])]).unwrap();
+    let stored = || {
+        db.with_writer(|conn| {
+            conn.query_row(
+                "SELECT count(*), coalesce(sum(length(CAST(text AS BLOB))), 0), coalesce(max(length(CAST(text AS BLOB))), 0) \
+                 FROM _after_values",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)),
+            )
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let (rows, total, longest) = stored();
+    assert!(total > 2 * 6 * big, "the old row and the new row are stored: {total}");
+    assert!(longest < MAX_STORED_VALUE_BYTES, "{longest}");
+    assert!(rows > 2, "a value longer than one row is in pieces: {rows}");
+    db.with_writer(|conn| conn.execute("DELETE FROM _jobs", [])).unwrap().unwrap();
+    assert_eq!(stored(), (0, 0, 0));
 }
