@@ -572,6 +572,7 @@ jobs:
                   fi
                   command -v gdb || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
                   cat > "$RUNNER_TEMP/crash.gdb" <<'EOF'
+                  set print thread-events off
                   handle SIGPIPE nostop noprint pass
                   run
                   if $_isvoid($_exitcode)
@@ -580,7 +581,10 @@ jobs:
                   end
                   quit $_exitcode
                   EOF
-                  gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
+                  for run in 1 2 3 4 5 6 7 8; do
+                      echo "dev numbers: run $run of 8"
+                      gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
+                  done
             - name: dev-session-numbers
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
