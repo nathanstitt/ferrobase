@@ -18,6 +18,7 @@ pub mod if_header;
 pub mod locks;
 pub mod mapping;
 pub mod methods;
+pub mod names;
 pub mod object;
 pub(crate) mod parent;
 pub mod path;
@@ -215,7 +216,12 @@ impl RustPackage for Dav {
             };
             state.walks.start("resume", tracing::Instrument::instrument(resume, span.clone()));
             state.walks.start("trim", tracing::Instrument::instrument(trim::daily(state.clone()), span));
-            Ok(PackageHandle::new(move || Box::pin(async move { state.walks.stop().await })))
+            Ok(PackageHandle::new(move || {
+                Box::pin(async move {
+                    state.walks.stop().await;
+                    state.names.stop().await;
+                })
+            }))
         })
     }
 

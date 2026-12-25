@@ -372,6 +372,6 @@ async fn query_body_xml(target: &Target<'_>, book: &BookRef, path_user: &str, bo
         }
     }
     walker.report("REPORT", &crate::locks::lock_path(path));
-    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_book(book), listed).await;
+    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_book(book), listed);
     Ok(parts.into_string())
 }

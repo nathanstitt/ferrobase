@@ -9,6 +9,7 @@ use ferrobase_packages::rust_package::PackageContext;
 use crate::DavError;
 use crate::locks::LockTable;
 use crate::mapping::MappingCache;
+use crate::names::NameWrites;
 use crate::resolve::blocking;
 use crate::settings::DavSettings;
 use crate::tree::Walks;
@@ -26,6 +27,8 @@ pub struct DavState {
     pub clock: Arc<dyn Clock>,
     /// The tasks of the walks below deleted folders; the stop of the package ends them.
     pub walks: Walks,
+    /// The tasks that keep the names of listings (`crate::names`); the stop of the package ends them.
+    pub names: NameWrites,
     /// The gate of a MOVE: the check of the folders above its target and its write run under it (Task 9 fix round 1, M1).
     pub moves: Gate,
     /// The gate of a MKCALENDAR: the second count of the calendar limit (P12) and the insert run under it, so two
@@ -51,6 +54,7 @@ impl DavState {
             mapping: MappingCache::default(),
             clock: Arc::new(SystemClock),
             walks: Walks::default(),
+            names: NameWrites::default(),
             moves: Gate::default(),
             new_calendars: Gate::default(),
             objects: Gate::default(),

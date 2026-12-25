@@ -24,7 +24,8 @@
 //! - at most [`HOOK_REFUSALS`] rows are refused by a `read` hook.
 //!
 //! Past a bound the value is 0, which the scope row and the horizon then raise (a sync from a lower token lists more,
-//! never less).
+//! never less). A row past the bound of the hook refusals is [`Flag::Unchecked`]: it is never counted as seen or as
+//! hidden, and a sync that meets one fails closed (`crate::sync`).
 
 use std::collections::BTreeMap;
 

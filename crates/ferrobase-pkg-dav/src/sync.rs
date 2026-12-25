@@ -50,6 +50,9 @@ use crate::xml::names::PropName;
 use crate::xml::read::PropRequest;
 use crate::xml::write::{MsResponse, PropStat, PropValue, response_xml};
 
+/// The `Retry-After` of a sync that passes the bound of the read hook refusals (`crate::seen::HOOK_REFUSALS`), in seconds.
+const HOOK_BOUND_RETRY_AFTER: u64 = 30;
+
 /// The text before the parts of a token.
 const PREFIX: &str = "urn:ferrobase:dav:sync:";
 
@@ -281,7 +284,7 @@ fn keep_names(
 }
 
 /// The upsert of [`keep_names`]: no write for no member.
-fn write_names(
+pub(crate) fn write_names(
     db: &ferrobase_data::package_scope::PackageDb,
     user: &str,
     scope: &SyncScope,
@@ -306,7 +309,7 @@ fn write_names(
 }
 
 /// The members of `listed` whose name `known` does not keep (a new member, or a new name), each id once.
-fn new_names(listed: Vec<(String, Known)>, known: &BTreeMap<String, Known>) -> Vec<(String, Known)> {
+pub(crate) fn new_names(listed: Vec<(String, Known)>, known: &BTreeMap<String, Known>) -> Vec<(String, Known)> {
     let mut ids = BTreeSet::new();
     listed.into_iter().filter(|(id, name)| known.get(id) != Some(name) && ids.insert(id.clone())).collect()
 }
@@ -344,33 +347,10 @@ pub(crate) fn listed_names(resource: &Resource, listed: &[(DavPath, Resource)]) 
     Some((scope, names))
 }
 
-/// Keeps the names of the members of `scope` that a listing gave `user` (Task 4b fix round 1, I3): a `PROPFIND` with
-/// `Depth: 1`, a query or a multiget. The user then knows the member, so each later change of its row, also its delete,
-/// moves the ctag (spec 17.3), and a later sync sends it as gone. Only a new or changed name is written; when the table
-/// keeps each name, there is no write. The record never fails the listing: when the write cannot run (a busy writer,
-/// the read-only mode, a fault of the storage), the answer is given, with a warn log.
-pub(crate) async fn note_listed(state: &DavState, user: &VerifiedUser, scope: &SyncScope, listed: Vec<(String, Known)>) {
-    if listed.is_empty() {
-        return;
-    }
-    let db = state.cx.db().clone();
-    let (user_id, names_scope, now) = (user.id.as_str().to_string(), scope.clone(), state.clock.now_ms());
-    let outcome = blocking(move || {
-        let ids = listed.iter().map(|(id, _)| id.clone()).collect();
-        let known = known_names(&db, &user_id, &names_scope, ids)?;
-        let new = new_names(listed, &known);
-        let count = new.len();
-        Ok(write_names(&db, &user_id, &names_scope, new, now).map(|()| count))
-    })
-    .await;
-    match outcome {
-        Ok(Ok(0)) => {}
-        Ok(Ok(count)) => tracing::info!(event = "dav_listed_names_kept", count, "the names of a listing were kept"),
-        Ok(Err(error)) => {
-            tracing::warn!(event = "dav_listed_names_not_kept", code = error.code(), "the names of a listing cannot be kept");
-        }
-        Err(error) => tracing::warn!(event = "dav_listed_names_not_kept", code = ?error, "the names of a listing cannot be kept"),
-    }
+/// Keeps the names of the members of `scope` that a listing gave `user` (Task 4b fix rounds 1 and 2, I3), in a task that
+/// the listing does not wait for (`crate::names`).
+pub(crate) fn note_listed(state: &DavState, user: &VerifiedUser, scope: &SyncScope, listed: Vec<(String, Known)>) {
+    state.names.note(state.cx.db(), user.id.as_str(), scope, listed, state.clock.now_ms());
 }
 
 /// What one sync reads in `spawn_blocking`: the database id, the newest number, the horizon of the scope, and the rows
@@ -489,7 +469,8 @@ fn changes_after(
 /// change read.
 ///
 /// # Errors
-/// The refusals of [`sync_collection`]; 500 for a fault of a hook call.
+/// The refusals of [`sync_collection`]; 500 for a fault of a hook call; 503 `busy` with `Retry-After` past the bound of
+/// the hook refusals (`crate::seen::HOOK_REFUSALS`; Task 4b fix round 2): a row that is not checked is never counted.
 async fn read_page(
     state: &DavState,
     user: &VerifiedUser,
@@ -509,8 +490,14 @@ async fn read_page(
         while seen.len() < read.events.len() {
             let end = seen.len().saturating_add(PAGE_ROWS).min(read.events.len());
             let group = read.events[seen.len()..end].to_vec();
-            // A row past the bound of the hook refusals is not checked: it counts as seen, so the page stays bounded.
-            seen.extend(checker.flags(&group, false).await?.into_iter().map(|flag| flag != Flag::Hidden));
+            let flags = checker.flags(&group, false).await?;
+            // A row past the bound of the hook refusals is not checked. It is not counted as seen or as hidden (either
+            // would tell the user about a row that the hook can refuse): the sync fails closed (Task 4b fix round 2).
+            if flags.contains(&Flag::Unchecked) {
+                tracing::warn!(event = "dav_sync_hook_bound", "a sync passes the bound of the read hook refusals");
+                return Err(DavError::Busy { retry_after: HOOK_BOUND_RETRY_AFTER });
+            }
+            seen.extend(flags.into_iter().map(|flag| flag == Flag::Seen));
         }
         let count = seen.iter().filter(|seen| **seen).count();
         let Some(after) = read.events.last().map(|event| event.1).filter(|_| read.more && count < cap && read.events.len() < most) else {

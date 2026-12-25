@@ -472,12 +472,13 @@ fn an_sql_only_migration_refuses_old_tokens_and_lists_raw_rows() {
 /// `Depth: 1`): a departure moves the ctag of a user who got the row from a listing (Task 4b fix round 1, I3).
 #[test]
 fn ctag_moves_with_each_change() {
-    let dav = DavApp::start();
+    let (dav, log) = DavApp::start_names_logged(|_| {});
     let ann = dav.client(ANN);
     let base = ann_shared(&dav);
     let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
     let listing = ann.send("PROPFIND", &base, &[("Depth", "1"), ("Content-Type", "application/xml")], body.as_bytes());
     assert!(listing.status == 207 && listing.xml().contains(&format!("{base}b.txt")), "{}", shown(&listing));
+    assert_eq!(log.names_done()["fields"]["written"], json!(3), "the listing keeps its names");
     let first = ctag(&ann, &base);
     let (database, _) = first.split_once('-').unwrap_or_else(|| panic!("not a ctag: {first}"));
     assert_eq!(database.parse::<u64>().unwrap(), database_id(&dav), "{first}");

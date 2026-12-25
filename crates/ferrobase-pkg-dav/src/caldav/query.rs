@@ -501,7 +501,7 @@ async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: 
         }
     }
     walker.report("REPORT", &crate::locks::lock_path(target.path));
-    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_calendar(calendar), listed).await;
+    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_calendar(calendar), listed);
     Ok(parts.into_string())
 }
 

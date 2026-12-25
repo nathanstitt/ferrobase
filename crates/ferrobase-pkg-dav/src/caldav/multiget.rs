@@ -135,7 +135,7 @@ pub(crate) async fn multiget_answer(
         run.group(asked, &scope, group).await?;
     }
     run.walker.report("REPORT", &crate::locks::lock_path(target.path));
-    crate::sync::note_listed(target.state, target.user, &asked.sync_scope(), run.listed).await;
+    crate::sync::note_listed(target.state, target.user, &asked.sync_scope(), run.listed);
     Ok(multistatus_close(run.body.into_string()))
 }
 

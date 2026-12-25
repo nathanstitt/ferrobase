@@ -66,7 +66,7 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     }
     walker.report("PROPFIND", &crate::locks::lock_path(path));
     if let Some((scope, names)) = targets.get(1..).and_then(|listed| listed_names(resource, listed)) {
-        note_listed(state, user, &scope, names).await;
+        note_listed(state, user, &scope, names);
     }
     Ok(Multistatus { responses, sync_token: None }.to_response())
 }

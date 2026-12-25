@@ -601,6 +601,44 @@ fn a_card_that_the_read_hook_refuses_does_not_move_the_ctag() {
     assert_eq!(as_user_step(&client, &path, "the twin: an add of a card that the hook passes", true, passed), want);
 }
 
+/// P14 (Task 4b fix round 2, M2 and concern 4): one computation checks at most 50 rows that the `read` hook refuses. In
+/// a new book with a passed web card and 49 refused ones above it, the ctag is that of the passed card. With 50 refused
+/// ones the passed card is past the bound: the ctag is not computed from it, and falls to the book row. A sync from the
+/// token of the passed card is 207 with no member over 50 refused cards, and 503 with `Retry-After` over 51: it fails
+/// closed, and never counts a row that it did not check.
+#[test]
+fn the_read_hook_refusals_are_bounded() {
+    let dav = DavApp::start_edited(card_hook_refuses, &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let new_book = test_id("p14-book");
+    let row = json!({ "id": new_book, "owner": ann, "name": "P14" });
+    web_write(&dav, ann, json!([{ "op": "insert", "collection": "contacts/books", "row": row }]));
+    let path = book(ann, &new_book);
+    let empty = values(&client, &path);
+    let insert = |key: &str, name: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&new_book, key, name) });
+    web_write(&dav, ann, json!([insert("p14-passed", "Lunch")]));
+    let passed = values(&client, &path);
+    assert_ne!(passed, empty, "the passed card");
+    let refused = |from: usize, to: usize| Value::Array((from..to).map(|n| insert(&format!("p14-r{n}"), "Refused")).collect());
+
+    web_write(&dav, ann, refused(0, 49));
+    assert_eq!(values(&client, &path), passed, "49 refused cards: the passed card is checked");
+    let (members, token) = sync(&client, &path, Some(&passed.1));
+    assert!(members.is_empty(), "{members:?}");
+    assert_eq!(token, passed.1);
+
+    web_write(&dav, ann, refused(49, 50));
+    assert_eq!(values(&client, &path), empty, "50 refused cards: the passed card is past the bound");
+    let (members, _) = sync(&client, &path, Some(&passed.1));
+    assert!(members.is_empty(), "50 refusals are in the bound: {members:?}");
+
+    web_write(&dav, ann, refused(50, 51));
+    let answer = report(&client, &path, Some(&passed.1));
+    assert_eq!(answer.status, 503, "51 refusals: {}", shown(&answer));
+    assert_eq!(answer.header("Retry-After"), Some("30"), "{}", shown(&answer));
+}
+
 /// The hrefs of the responses of `answer` whose `address-data` is a 404 propstat (the short form of ruling T9c-A).
 fn short_forms(answer: &DavAnswer) -> BTreeSet<String> {
     response_blocks(answer)

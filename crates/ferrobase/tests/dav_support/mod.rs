@@ -219,6 +219,14 @@ impl DavApp {
         (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log)
     }
 
+    /// As [`DavApp::start_logged`], with the debug line at the end of each name task of a listing
+    /// (`dav_listed_names_done`), which [`ServerLog::names_done`] waits for.
+    pub fn start_names_logged(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog) {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let (server, log) = DavApp::serve_logged(&app, &data, &[("RUST_LOG", "info,ferrobase_pkg_dav::names=debug")]);
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log)
+    }
+
     /// As [`DavApp::restart`], with the log of the new server in JSON, which the second value gives.
     pub fn restart_logged(self, env: &[(&str, &str)]) -> (DavApp, ServerLog) {
         let DavApp { app, data, server, seeded, seed_log } = self;
@@ -502,6 +510,13 @@ impl ServerLog {
                 Err(error) => panic!("no line of {events:?} in the log: {error}"),
             }
         }
+    }
+
+    /// The line at the end of the next name task of a listing (`dav_listed_names_done`, with `written` or `code`), or of
+    /// a listing whose names were dropped (`dav_listed_names_dropped`). A server of [`DavApp::start_names_logged`] writes
+    /// it; a test waits here after a listing, so the next step does not race the write.
+    pub fn names_done(&self) -> Value {
+        self.first_of(&["dav_listed_names_done", "dav_listed_names_dropped"])
     }
 
     /// Stops `app` in order and gives each line of its log. A log that does not end fails at the hang guard.

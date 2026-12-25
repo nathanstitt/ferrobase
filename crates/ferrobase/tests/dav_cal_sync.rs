@@ -190,7 +190,7 @@ fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
 /// to a value that it did not have before.
 #[test]
 fn the_ctag_moves() {
-    let dav = DavApp::start();
+    let (dav, log) = DavApp::start_names_logged(|_| {});
     let seeded = &dav.seeded;
     let (ann, client) = (&seeded.ann, dav.client(ANN));
     let work = calendar(ann, &seeded.work);
@@ -202,6 +202,7 @@ fn the_ctag_moves() {
     let after_put = ctag(&client, &work);
     assert_ne!(after_put, first, "a PUT");
     assert!(listing(&client, &work).contains(&object(ann, &seeded.work, "h4-new.ics")));
+    assert!(log.names_done()["fields"]["written"].as_u64().is_some_and(|written| written > 0), "the listing keeps its names");
     let new_id = event_id(&dav, ann, &seeded.work, "h4-new.ics");
     web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/events", "id": new_id }]));
     let after_delete = ctag(&client, &work);
@@ -363,7 +364,7 @@ fn the_ctag_and_the_token_of_a_calendar_are_the_users() {
 /// not move it.
 #[test]
 fn a_listing_keeps_its_names_once() {
-    let (dav, log) = DavApp::start_logged(dav_support::hide_titled_from_members);
+    let (dav, log) = DavApp::start_names_logged(dav_support::hide_titled_from_members);
     let seeded = &dav.seeded;
     let (ann, bob) = (&seeded.ann, &seeded.bob);
     let (ann_client, client) = (dav.client(ANN), dav.client(BOB));
@@ -372,19 +373,25 @@ fn a_listing_keeps_its_names_once() {
     put(&ann_client, &object(ann, &seeded.home, "newest.ics"), &fixture("sync", "h4-new.ics"));
     put(&ann_client, &object(ann, &seeded.home, "hidden.ics"), &fixture("put", "u04-hidden.ics"));
     let listed = object(bob, &seeded.home, "listed.ics");
+    // The listing does not wait for its name task; the test waits for the end of each task.
+    let written = || log.names_done()["fields"]["written"].clone();
     let first = listing(&client, &path);
     assert!(first.contains(&listed) && !first.contains("hidden.ics"), "{first}");
+    assert_eq!(written(), json!(3), "the first listing writes the three names that Bob reads");
     assert_eq!(listing(&client, &path), first, "a second listing");
+    assert_eq!(written(), json!(0), "a second listing");
     let query = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query {NAMESPACES}><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"/></C:filter></C:calendar-query>"#
     );
     let answer = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], query.as_bytes());
     assert!(answer.status == 207 && answer.xml().contains(&listed), "{}", shown(&answer));
+    assert_eq!(written(), json!(0), "a calendar-query");
     let multiget = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-multiget {NAMESPACES}><D:prop><D:getetag/></D:prop><D:href>{listed}</D:href></C:calendar-multiget>"#
     );
     let answer = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], multiget.as_bytes());
     assert!(answer.status == 207 && answer.xml().contains("<D:getetag>"), "{}", shown(&answer));
+    assert_eq!(written(), json!(0), "a multiget");
 
     let delete = |name: &str| {
         let answer = ann_client.send("DELETE", &object(ann, &seeded.home, name), &[], b"");
@@ -399,11 +406,6 @@ fn a_listing_keeps_its_names_once() {
     let (members, token) = sync(&client, &path, Some(&before.1));
     assert_eq!(statuses(&members), expect(bob, &seeded.home, &[("listed.ics", NOT_FOUND)]));
     assert_eq!(token, after.1);
-
-    let lines = log.stop(dav);
-    let kept: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_listed_names_kept").collect();
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(kept[0]["fields"]["count"], json!(3), "{}", kept[0]);
 }
 
 /// H5, the twin of K10 (D6): a file sync token of `drive` made while the calendar entry is not valid (so not watched)
