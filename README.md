@@ -1499,7 +1499,7 @@ Each command takes `--context <name>`, `--json` and `--verbose`. `--ndjson` is f
 - **Dry run.** `--dry-run` runs each step of the write and then rolls back (see "The v1 API"). A dry run has no key: `--dry-run` with `--idempotency-key` is a usage error.
 - **The record of a write.** The server reads it after the commit, so it can show a later write of another user. With a token that has no `read`, the document has no `record` or `records` key, and a note on stderr says so.
 - **Decisions.** The client never asks a question. `record delete` without `--yes` stops with exit 3 (`decision_needed`) and sends nothing.
-- **Calls.** The client never sends a call again. The server gives `seq` in the error of a call that committed before it failed (see "The v1 API"), but the error document of the client does not show it. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
+- **Calls.** The client never sends a call again. A failed call that committed before it failed has its `seq` in the error document: that write stayed. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
 - **Routes.** The path must be below `/api/<package>/`, and not below `/api/ferrobase/`. The client sends a `GET` or `HEAD` again after a network error, and never another method. The scope rule of package routes applies (see "The scopes of an API token").
 - **Output files.** `route --output <file>` and `file download --output <file>` refuse a file that exists (`file_exists`, exit 1); `--force` replaces it. `file download` with no `--output` writes to the current directory with the name that the server gives. The user who uploaded the file chose that name, so the client removes each path part, puts a `_` before a name that starts with `.` (`.bashrc` gives `_.bashrc`), and never replaces a file that exists: `--force` with no `--output` is a usage error (exit 2). The bytes go to a temp file (mode 0600) beside the target, which is renamed at the end and removed after an error. `--output -` writes the bytes to stdout; it cannot be used with `--json`.
 
@@ -1562,7 +1562,7 @@ When the server cannot be reached, `logout` keeps the local copy and gives exit 
 | 9 | The result is not known: the connection ended after the request was sent |
 
 - stdout holds the result only. Notes, warnings and the text of an error go to stderr.
-- With `--json`, stdout has exactly one JSON document, also for an error and for a usage error. A success document has `"format": 1`. An error document is `{"error": {"code", "message", "hint", "status", "requestId"}}`, and each of the five keys is always there (`null` when the client does not know the value). A usage error has the code `usage`.
+- With `--json`, stdout has exactly one JSON document, also for an error and for a usage error. A success document has `"format": 1`. An error document is `{"error": {"code", "message", "hint", "status", "requestId", "seq"}}`, and each of the six keys is always there (`null` when the client does not know the value). `seq` is the commit sequence of a request that wrote before it failed (the `seq` of the error body, or the `Ferrobase-Seq` header of a route). A usage error has the code `usage`.
 - `record list --all --ndjson` writes one line `{"record": …}` for each record. The last line is `{"end": {"format": 1, "count": n}}` or `{"error": …}`, so a cut stream is visible. `--all` with `--json` is a usage error that names `--ndjson`.
 - Without `--json`, `status`, `login`, `logout` and `context use` and `remove` print one `key: value` line for each key; the other commands print the document as indented JSON with no `format`. A control character of a text from the server is printed as an escape.
 - **Version rule.** A new key can come at any time, and a reader must ignore a key that it does not know. A removed key, or a new meaning of a key, is a new `format`. The error document follows the same rule.
@@ -1582,7 +1582,7 @@ When the server cannot be reached, `logout` keeps the local copy and gives exit 
 | `record batch` | `seq`, `ids`, `records` |
 | A record write with `--dry-run` | The same keys with `dryRun: true` in place of `seq` |
 | `call` | `value`, `seq` (null when the call wrote nothing) |
-| `route` | `status`, `contentType`, and `body` (JSON or text), `bodyBase64` (bytes that are not UTF-8) or `path` |
+| `route` | `status`, `contentType`, `seq` (the `Ferrobase-Seq` of the answer; null when the route wrote nothing), and `body` (JSON or text), `bodyBase64` (bytes that are not UTF-8) or `path` |
 | `file upload` | `file` (`id`, `name`, `size`, `type`) |
 | `file download` | `file` (`id`, `name`, `size`, `type`), `path` |
 
@@ -2314,6 +2314,8 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - *Panics.* A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. After a panic in a predicate, that claim sends each later request of the generation to the web shell with no run of the predicate. The panic hook of the process still prints the panic and sends it to Sentry.
 
 **The client address.** Before a route of `/api/<package>/`, a top-level path or a shared path gets its request, the server inserts `ferrobase_js::ClientAddress` (`address`, `network`) into the request extensions. A route reads it with `request.extensions().get::<ClientAddress>()`. It is the address of the class-R limit of that request, with the rule of "Behind a reverse proxy". A Rust package must never read `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP` itself to find the client: an untrusted peer can write each of them. The server does not remove these headers from the request of a Rust package, because a Rust package is compiled-in code that the server trusts.
+
+**No `Ferrobase-Seq`.** A JS route answer has the header `Ferrobase-Seq` after a commit, so that a Ferrobase client can wait until it reads its own write. A route or a top-level path of a Rust package does not get it: these serve clients outside Ferrobase (DAV, mail clients), which do not read it.
 
 **The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 

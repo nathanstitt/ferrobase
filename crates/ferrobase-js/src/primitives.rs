@@ -148,8 +148,8 @@ pub(crate) struct Outside {
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
     /// requests of `ctx.put` take them from here, never from the text of the request.
     pub(crate) seed: Option<crate::seed::SeedRunInfo>,
-    /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
-    /// other call.
+    /// The record of the call (`TopCall::seq`): each commit of the call records its sequence here. `None` for a call
+    /// that has no record.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The memory limit of the runtime of the call: the route memory of its package for a route call or an `rpc.define`
     /// call of a package with `routeMemoryMb`, else the memory of a call on a shared thread

@@ -68,6 +68,29 @@ routes.post('/writes/:status', async (_request, ctx) => {
     return new Response('done', { status: Number(ctx.params.status) })
 })
 routes.post('/forged-seq', async () => new Response('forged', { headers: { 'ferrobase-seq': '999' } }))
+routes.get('/writes-get', async (_request, ctx) => {
+    await ctx.admin.db.create('notes/notes', { title: 'stored' })
+    return new Response('done')
+})
+
+// Public routes with no caller that write: their answers name no seq (owner ruling Q1).
+routes.post(
+    '/public-writes/:how',
+    async (_request, ctx) => {
+        await ctx.admin.db.create('notes/notes', { title: 'stored' })
+        if (ctx.params.how === 'fails') throw new Error('x')
+        return new Response('done')
+    },
+    { public: true }
+)
+
+// Cross-origin answers after a commit: the server exposes Ferrobase-Seq, and keeps the route's own expose list.
+routes.post('/cors/:own', async (_request, ctx) => {
+    await ctx.admin.db.create('notes/notes', { title: 'stored' })
+    const headers: Record<string, string> = { 'access-control-allow-origin': 'https://app.example' }
+    if (ctx.params.own === 'own') headers['access-control-expose-headers'] = 'X-Own'
+    return new Response('done', { headers })
+})
 
 // A running call that holds its place after it read its body (the timers of the tests are held).
 routes.post('/park', async (request) => {

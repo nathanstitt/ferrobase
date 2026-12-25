@@ -126,6 +126,32 @@ async fn a_cut_call_route_or_upload_is_unknown() {
     }
 }
 
+/// Owner decision D13: a route answer gives the `Ferrobase-Seq` of the server as `seq` (null with no header); an error
+/// gives the `seq` of its body, or of its header, in the error document. A failed call gives the `seq` of its body.
+#[tokio::test]
+async fn the_seq_of_an_answer_is_in_the_document() {
+    let server = FakeServer::start(vec![
+        Reply::raw(200, &[("content-type", "text/plain"), ("ferrobase-seq", "7")], b"done"),
+        Reply::raw(200, &[("content-type", "text/plain")], b"done"),
+        Reply::raw(409, &[("content-type", "application/json"), ("ferrobase-seq", "8")], br#"{"error":{"code":"conflict","message":"m"}}"#),
+        Reply::raw(500, &[("content-type", "application/json")], br#"{"error":{"code":"server_error","message":"m","seq":9}}"#),
+    ])
+    .await;
+    let ran = run_on(&server, &["route", "POST", "/api/notes/export", "--json"]).await;
+    assert_eq!((ran.code, &ran.document()["seq"]), (0, &json!(7)), "{}", ran.stderr);
+    let ran = run_on(&server, &["route", "POST", "/api/notes/export", "--json"]).await;
+    assert_eq!((ran.code, &ran.document()["seq"]), (0, &Value::Null), "{}", ran.stderr);
+    let ran = run_on(&server, &["route", "POST", "/api/notes/export", "--json"]).await;
+    assert_eq!(ran.document()["error"]["seq"], json!(8), "the seq of the header of an error: {}", ran.stderr);
+    let ran = run_on(&server, &["route", "POST", "/api/notes/export", "--json"]).await;
+    assert_eq!(ran.document()["error"]["seq"], json!(9), "the seq of the body of an error: {}", ran.stderr);
+
+    let body = json!({"error": {"code": "rejected", "message": "m", "seq": 11}});
+    let server = FakeServer::start(vec![Reply::json(422, &body, "r1")]).await;
+    let ran = run_on(&server, &["call", "rmt.touch", "--json"]).await;
+    assert_eq!(ran.document()["error"]["seq"], json!(11), "{}", ran.stderr);
+}
+
 /// The names of the files in `dir`.
 fn names_in(dir: &std::path::Path) -> BTreeSet<String> {
     std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()

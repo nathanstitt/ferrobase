@@ -1891,3 +1891,42 @@ routes.post('/quiet', async () => new Response('quiet'))",
     }
     assert_eq!(seq_of(server.route("POST", "/quiet", Some(alice()))), (200, None));
 }
+
+/// Owner ruling Q1 of Task 5: a call with no signed-in caller never names its commits. A public route with no caller
+/// that writes through `ctx.admin.db` has no seq in its own answer, and none in its error answer.
+#[test]
+fn a_route_with_no_caller_names_no_seq() {
+    let server = server(&format!(
+        "routes.post('/public/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'fails') throw new Error('x')
+    return new Response('done')
+}}, {{ public: true }})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/public/answers", None) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, None)),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
+    match server.route("POST", "/public/fails", None) {
+        RouteResponse::Error { status, seq, .. } => assert_eq!((status, seq), (500, None)),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    }
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// The seq of a route answer can come from the commit of a `db.transaction`, not only from a write outside one.
+#[test]
+fn a_route_answer_has_the_seq_of_a_transaction_commit() {
+    let server = server(&format!(
+        "routes.post('/tx', async (request, ctx) => {{
+    await ctx.admin.db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{bob}', title: 'in tx' }}) }})
+    return new Response('done')
+}})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/tx", Some(alice())) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, Some(server.db.seq().unwrap()))),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
+}

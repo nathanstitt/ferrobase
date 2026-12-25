@@ -220,6 +220,12 @@ jobs.define('diverge', async ({ payload }) => {
         return [e.code, e.seq]
     }
 })
+// As `diverge`, with a raw read after the divergence: the job returns the answer text of serve_outside as it is.
+jobs.define('diverge-read', async ({ payload }) => {
+    await db.create('notes/notes', { title: payload.first })
+    if (payload.fail) throw new Error('again')
+    return await __test.request(JSON.stringify({ op: 'get', name: 'x', view: 'global', as: null, collection: 'notes/notes', id: payload.id }))
+})
 // A record with text that is not ASCII reads back equal (the reply escapes it as \\uXXXX).
 jobs.define('non-ascii', async ({ payload }) => {
     const made = await db.create('notes/notes', { title: payload.text, data: { text: payload.text } })
@@ -768,6 +774,23 @@ fn a_diverged_run_catches_written_not_sent_for_a_wide_char_reply() {
     assert_eq!(answer, json!(["written_not_sent", server.db.seq().unwrap()]), "the seq of the update, the last commit");
     let record = server.db.get_record(&Authority::Full, &notes(), &RowId::from(id)).unwrap().expect("the row");
     assert_eq!(record.get("_version"), Some(&Value::Int(2)), "the update is stored");
+}
+
+/// Ruling R44, through `serve_outside`: after a run again diverges, a read answer has `"diverged":true` and keeps the
+/// default form: its text that is not ASCII stays raw UTF-8, not `\uXXXX`.
+#[test]
+fn a_diverged_read_answer_keeps_its_raw_text() {
+    let server = server();
+    let id = test_id("read");
+    server.seed(std::slice::from_ref(&id), None);
+    server.set_title(&id, "é € 😀".to_string());
+    let first = server.run("diverge-read", &json!({ "id": id, "first": "one", "fail": true }));
+    assert!(matches!(&first, Err(CallError::Thrown { message, .. }) if message == "again"), "{first:?}");
+    let answer = json_of(server.run("diverge-read", &json!({ "id": id, "first": "two", "fail": false })));
+    let text = answer.as_str().unwrap_or_else(|| panic!("the job gives the answer text: {answer}"));
+    assert!(text.contains("é € 😀"), "the read keeps raw UTF-8: {text}");
+    let parsed: Json = serde_json::from_str(text).unwrap();
+    assert_eq!((&parsed["diverged"], &parsed["record"]["title"]), (&json!(true), &json!("é € 😀")), "{text}");
 }
 
 /// The ASCII escape of the reply loses nothing: text with é, € and an emoji reads back equal, in a text field and in a

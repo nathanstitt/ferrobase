@@ -649,6 +649,12 @@ fn request_id_of(headers: &HeaderMap) -> Option<String> {
     headers.get(REQUEST_ID).and_then(|value| value.to_str().ok()).map(str::to_owned)
 }
 
+/// The `Ferrobase-Seq` of `headers`: the commit sequence of the last write of a route call, when it is a number.
+#[must_use]
+pub fn seq_of(headers: &HeaderMap) -> Option<u64> {
+    headers.get("ferrobase-seq").and_then(|value| value.to_str().ok()).and_then(|text| text.parse().ok())
+}
+
 /// The status of an outcome with an answer.
 fn status_of(outcome: Outcome) -> u16 {
     match outcome {
@@ -707,7 +713,11 @@ fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, body: Opt
     }
     let bytes = body.unwrap_or_default();
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    let error = RemoteError::from_answer(status, &body, request_id);
+    let mut error = RemoteError::from_answer(status, &body, request_id);
+    // A route's error answer can name its commit in the header only (owner decision D13).
+    if error.seq.is_none() {
+        error.seq = seq_of(&headers);
+    }
     let detail =
         |key: &str| body.get("error").and_then(|error| error.get(key)).and_then(Value::as_str).map(|text| format!("{key}: {text}"));
     let hint: Vec<String> = ["field", "reason"].into_iter().filter_map(detail).collect();

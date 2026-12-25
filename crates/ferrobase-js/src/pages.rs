@@ -81,6 +81,7 @@ impl Pool {
             job: None,
             // No caller (a page document has no session), and the view `admin` with full authority; no body, no head.
             route: Some(Arc::new(RouteChannels::for_listener(None))),
+            // No seq: a call with no signed-in caller never names its commits (owner ruling Q1 of Task 5).
             seq: None,
             listener: None,
         };

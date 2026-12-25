@@ -109,12 +109,14 @@ fn package_path(client: &Client, path: &str) -> Result<(), RemoteError> {
     Ok(())
 }
 
-/// The document of an answer: `{status, contentType}`, and `path` (the body is in that file), or the body.
+/// The document of an answer: `{status, contentType, seq}`, and `path` (the body is in that file), or the body. `seq`
+/// is the `Ferrobase-Seq` of the server: the commit of the last write of the route before its answer, or null.
 fn document(answer: &RawAnswer, path: Option<String>) -> Map<String, Value> {
     let content_type = answer.headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).map(str::to_owned);
     let mut doc = Map::new();
     doc.insert("status".to_owned(), Value::from(answer.status));
     doc.insert("contentType".to_owned(), content_type.clone().map_or(Value::Null, Value::String));
+    doc.insert("seq".to_owned(), crate::http::seq_of(&answer.headers).map_or(Value::Null, Value::from));
     if let Some(path) = path {
         doc.insert("path".to_owned(), Value::String(path));
         return doc;

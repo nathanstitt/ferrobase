@@ -215,8 +215,9 @@ pub enum RouteResponse {
         headers: Vec<(String, String)>,
         /// The body.
         body: RouteResponseBody,
-        /// The sequence of the last commit of the call before the head; `None` for no commit. A commit after the head
-        /// (a stream, work after `respond`) cannot be in it: the head is already sent.
+        /// The sequence of the last commit that the call recorded when the server took the head. Each commit that the
+        /// route awaited before its head is in it; a commit after the head (a stream, work after `respond`) may not be.
+        /// `None` for no commit, and for a call with no signed-in caller (owner ruling Q1 of Task 5).
         seq: Option<u64>,
     },
     /// An answer of ruling 13. `message` is the text for the client: fixed for `server_error`.
@@ -234,7 +235,8 @@ pub enum RouteResponse {
         /// The seconds after which the client may send the request again: a 503 and a 429 have it (ruling 13).
         retry_after: Option<u64>,
         /// The sequence of the last commit of a route call that failed after it wrote; `None` for a call with no
-        /// commit. The rule of the RPC error body (`ErrorBody::seq`): the client can see that a write stayed.
+        /// commit, and for a call with no signed-in caller (owner ruling Q1). The rule of the RPC error body
+        /// (`ErrorBody::seq`): the client can see that a write stayed.
         seq: Option<u64>,
     },
 }
@@ -705,8 +707,11 @@ impl Pool {
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let (sender, head) = oneshot::channel();
-        // The commits of the call: an error answer with no head names the last one (owner decision D5).
+        // The commits of the call: each answer names the last one (owner decision D5, ruling (4)). A call with no
+        // signed-in caller names none: an anonymous client must not learn the commit rate of the server (ruling Q1).
         let commits = Arc::new(CallSeq::new());
+        let signed_in = caller.is_some();
+        let named = || commits.get().filter(|_| signed_in);
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
@@ -746,7 +751,7 @@ impl Pool {
             span.record("status", head.status);
             // A write records its commit before its reply reaches JS, so each commit that the route awaited before its
             // head is in the record now (owner ruling (4) of Task 5).
-            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body, seq: commits.get() };
+            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body, seq: named() };
         }
         // No head: the call ended with no `respond`, or is about to end (its sender went away).
         let ended = match ended {
@@ -762,7 +767,7 @@ impl Pool {
         if let RouteResponse::Error { status, .. } = &answer {
             span.record("status", *status);
         }
-        with_seq(answer, commits.get())
+        with_seq(answer, named())
     }
 }
 

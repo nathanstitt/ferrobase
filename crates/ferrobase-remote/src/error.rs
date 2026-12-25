@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use crate::exit::Exit;
 
-/// An error of a remote command. With `--json` it is the document `{"error": {code, message, hint, status, requestId}}`
-/// (see [`crate::output::ErrorDoc`]).
+/// An error of a remote command. With `--json` it is the document
+/// `{"error": {code, message, hint, status, requestId, seq}}` (see [`crate::output::ErrorDoc`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteError {
     /// The code: a client code (`usage`, `not_signed_in`, …) or the code that the server gave.
@@ -21,6 +21,9 @@ pub struct RemoteError {
     pub status: Option<u16>,
     /// The `X-Request-Id` of the answer that gave the error, when there was one.
     pub request_id: Option<String>,
+    /// The commit sequence of the last write of a request that failed after it wrote (the `seq` of the error body, or
+    /// the `Ferrobase-Seq` header of a route answer); `None` when the server gave none. The write stayed.
+    pub seq: Option<u64>,
     /// The exit code of the class of the error.
     pub exit: Exit,
 }
@@ -29,7 +32,7 @@ impl RemoteError {
     /// An error with no hint, status and request id.
     #[must_use]
     pub fn new(code: &str, message: impl Into<String>, exit: Exit) -> RemoteError {
-        RemoteError { code: code.to_owned(), message: message.into(), hint: None, status: None, request_id: None, exit }
+        RemoteError { code: code.to_owned(), message: message.into(), hint: None, status: None, request_id: None, seq: None, exit }
     }
 
     /// The same error with the hint `hint`.
@@ -76,7 +79,8 @@ impl RemoteError {
     }
 
     /// The error of an answer with the error status `status` and the JSON body `body` (`{"error": {code, message}}`).
-    /// A body with no error object gives the code `invalid_answer`. The exit code comes from the status.
+    /// A body with no error object gives the code `invalid_answer`. The exit code comes from the status. A `seq` of the
+    /// error object is kept.
     #[must_use]
     pub fn from_answer(status: u16, body: &Value, request_id: Option<String>) -> RemoteError {
         let error = body.get("error");
@@ -86,7 +90,8 @@ impl RemoteError {
             (Some(code), None) => (code.clone(), format!("the server refused the request: {code}")),
             _ => ("invalid_answer".to_owned(), format!("the server answered {status} with no error document")),
         };
-        RemoteError { code, message, hint: None, status: Some(status), request_id, exit: Exit::of_status(status) }
+        let seq = error.and_then(|error| error.get("seq")).and_then(Value::as_u64);
+        RemoteError { code, message, hint: None, status: Some(status), request_id, seq, exit: Exit::of_status(status) }
     }
 }
 
