@@ -491,13 +491,17 @@ async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: 
     let asked =
         Asked { by: By::Query, target, calendar, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props, zone };
     let mut pages = Pages::new(candidates(&objects, &calendar.parent_id, &filter));
+    let mut listed = Vec::new();
     while let Some(rows) = pages.next(&data_handle, &objects).await? {
         for row in rows {
+            let member = text_of(&row, "id").map(|id| (id.to_string(), (objects.name_of(&row), false)));
             let Some(part) = row_part(&asked, row, &mut budget, &mut walker).await? else { continue };
             parts.push(&part)?;
+            listed.extend(member);
         }
     }
     walker.report("REPORT", &crate::locks::lock_path(target.path));
+    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_calendar(calendar), listed).await;
     Ok(parts.into_string())
 }
 

@@ -125,11 +125,17 @@ pub(crate) async fn multiget_answer(
     let settings = &target.state.settings;
     let [path_user, path_entry, path_parent] = path;
     let scope = Scope { asked, headers, roots: target.mapping.roots(), path_user, path_entry, segments: [path_parent, asked.parent_id()] };
-    let mut run = Run { budget: Budget::of(settings), walker: Walker::default(), body: AnswerBody::new(settings.max_answer_bytes) };
+    let mut run = Run {
+        budget: Budget::of(settings),
+        walker: Walker::default(),
+        body: AnswerBody::new(settings.max_answer_bytes),
+        listed: Vec::new(),
+    };
     for group in hrefs.chunks(PAGE_ROWS) {
         run.group(asked, &scope, group).await?;
     }
     run.walker.report("REPORT", &crate::locks::lock_path(target.path));
+    crate::sync::note_listed(target.state, target.user, &asked.sync_scope(), run.listed).await;
     Ok(multistatus_close(run.body.into_string()))
 }
 
@@ -153,11 +159,13 @@ impl Scope<'_> {
     }
 }
 
-/// The state of one REPORT: the expansion budget, the lock walker, the answer body and its bound (`maxAnswerBytes`).
+/// The state of one REPORT: the expansion budget, the lock walker, the answer body and its bound (`maxAnswerBytes`), and
+/// the id and the name of each object that the answer gives (`crate::sync::note_listed`).
 struct Run {
     budget: Budget,
     walker: Walker,
     body: AnswerBody,
+    listed: Vec<(String, crate::sync::Known)>,
 }
 
 impl Run {
@@ -231,11 +239,13 @@ impl Run {
             for row in rows {
                 let name = objects.name_of(&row);
                 let Some(hrefs) = wanted.get(&name) else { continue };
-                if !names.insert(name) {
+                if !names.insert(name.clone()) {
                     continue;
                 }
                 let path = asked.path_of(&row);
+                let member = crate::resolve::text_of(&row, "id").map(|id| (id.to_string(), (name.clone(), false)));
                 let Some(propstats) = asked.propstats(&path, row, &mut self.budget, &mut self.walker).await? else { continue };
+                self.listed.extend(member);
                 for href in hrefs {
                     let part = response_of((*href).clone(), propstats.clone());
                     *held = held.saturating_add(part.len());

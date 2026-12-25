@@ -139,6 +139,14 @@ fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change:
         assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
     } else {
         assert_eq!(after, before, "{what}: the ctag and the token stay");
+        // A page counts only the changes that the user sees (Task 4b fix round 1, I1): no cut page names a hidden change.
+        let token = &before.1;
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection {NAMESPACES}><D:sync-token>{token}</D:sync-token><D:sync-level>1</D:sync-level><D:limit><D:nresults>1</D:nresults></D:limit><D:prop><D:getetag/></D:prop></D:sync-collection>"#
+        );
+        let answer = client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes());
+        assert_eq!(answer.status, 207, "{}", shown(&answer));
+        assert_eq!(token_of(&answer.xml()), after.1, "{what}: the token of a sync with nresults 1");
     }
     let (members, token) = sync(client, path, Some(&before.1));
     assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
@@ -273,7 +281,7 @@ fn the_limit_is_507() {
     let found = responses_with_status(&five);
     assert_eq!(found.len(), 5, "{}", shown(&five));
     assert!(found.values().all(|(status, etag, _)| status == OK && etag.is_some()), "{}", shown(&five));
-    assert!(!five.xml().contains("507"), "{}", shown(&five));
+    assert!(!five.xml().contains("HTTP/1.1 507 "), "{}", shown(&five));
 }
 
 /// An edit for [`DavApp::start_edited`]: the read rule of `contacts/cards` hides each card whose full name is `Hidden`,
@@ -398,7 +406,7 @@ fn a_hidden_card_is_no_match_for_the_limit() {
     let found: BTreeMap<String, String> = responses_with_status(&one).into_iter().map(|(href, (status, ..))| (href, status)).collect();
     let want = BTreeMap::from([(card(bob, &seeded.shared_book, "shared-card.vcf"), OK.to_string())]);
     assert_eq!(found, want, "{}", shown(&one));
-    assert!(!one.xml().contains("507") && !one.xml().contains("Hidden"), "{}", shown(&one));
+    assert!(!one.xml().contains("HTTP/1.1 507 ") && !one.xml().contains("Hidden"), "{}", shown(&one));
 
     put(&ann_client, &card(ann, &seeded.shared_book, "added.vcf"), &fixture("put", "p01-new.vcf"));
     let twin = uid_query_limited(&client, &path, 1);
@@ -458,7 +466,11 @@ fn the_ctag_and_the_token_of_a_book_are_the_users() {
     assert_eq!(as_user_step(&client, &path, "a new card", true, seen), want(&[("seen.vcf", OK)]));
 
     let insert = |key: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&seeded.shared_book, key, "Hidden") });
-    let hidden = || web_write(&dav, ann, json!([insert("p12-a"), insert("p12-b")]));
+    // Two commits: a sync with `nresults` 1 would cut after the first one if it counted the hidden changes.
+    let hidden = || {
+        web_write(&dav, ann, json!([insert("p12-a")]));
+        web_write(&dav, ann, json!([insert("p12-b")]));
+    };
     assert_eq!(as_user_step(&client, &path, "an add of hidden cards", false, hidden), BTreeMap::new());
     let set = |key: &str, set: Value| json!([{ "op": "update", "collection": "contacts/cards", "id": key, "set": set }]);
     let change = || web_write(&dav, ann, set(&test_id("p12-a"), json!({ "note": "changed" })));
@@ -671,7 +683,8 @@ fn a_failed_read_hook_and_the_answer_bound() {
     web_write(&dav, ann, Value::Array(inserts));
     let answer = report(&client, &path, Some(&token));
     assert_eq!(answer.status, 207, "{}", shown(&answer));
-    assert!(!answer.xml().contains("507"), "{}", shown(&answer));
+    // The status line, not the digits: an ETag in hex can hold "507".
+    assert!(!answer.xml().contains("HTTP/1.1 507 "), "{}", shown(&answer));
     let members = responses_with_status(&answer);
     let want: BTreeMap<String, String> =
         keys.iter().map(|key| (card(ann, &new_book, &format!("{}.vcf", test_id(key))), OK.to_string())).collect();

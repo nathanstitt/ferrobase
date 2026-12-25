@@ -11,9 +11,13 @@
 //! A gone member is a `response` with the href that the client knows. A departure has only the id of the row, and the row
 //! can be gone, renamed or hidden from the user, so `dav` keeps the name that it gave each user for each member of a
 //! scope in the private table `_dav_sync_names` (Task 11): the href of a gone member is that name, and a member whose
-//! name changed also gets a 404 for its old name. A gone row with no stored name for the user is left out: the user
-//! never got it from a sync, and a name read now could be the name of a row that the user cannot read, or of another
-//! member.
+//! name changed also gets a 404 for its old name. A listing (a `PROPFIND` with `Depth: 1`, a query, a multiget) keeps
+//! the names that it gives too (`note_listed`; Task 4b fix round 1, I3). A gone row with no stored name for the user
+//! is left out: the user never got it from a sync or a listing, and a name read now could be the name of a row that the
+//! user cannot read, or of another member.
+//!
+//! A page of a sync counts only the changes that the user sees (`crate::seen`; Task 4b fix round 1, I1): the token of a
+//! cut page is the number of the commit of its last change that the user sees, so it tells nothing of the other rows.
 //!
 //! A calendar's changed rows are read as the user with `find_within` in pages (`calendar_sync`; S1, S16): a page of
 //! object texts has a byte bound, and the answer body is one buffer within `maxAnswerBytes`.
@@ -38,9 +42,9 @@ use crate::methods::Target;
 use crate::methods::lock::Walker;
 use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::parent::data_of;
-use crate::path::Href;
+use crate::path::{DavPath, Href};
 use crate::resolve::{Reread, Resource, blocking, read_error, reread, text_of};
-use crate::seen::{ScopeKind, user_seq};
+use crate::seen::{Checker, Flag, ScopeKind, user_seq};
 use crate::state::DavState;
 use crate::xml::names::PropName;
 use crate::xml::read::PropRequest;
@@ -190,7 +194,7 @@ pub(crate) fn changes_of(state: &DavState) -> Result<PackageChanges, DavError> {
 }
 
 /// One change of a scope: the row id, its sequence number, and true for a row of the scope (false: a departure).
-type Event = (String, u64, bool);
+pub(crate) type Event = (String, u64, bool);
 
 /// The events of one page (spec 17.2): the rows and the departures in sequence order, cut at `cap` events on the end of
 /// a commit. A page never splits one commit, so it holds the first commit at or above `floor` whole. Each event below
@@ -232,7 +236,7 @@ fn page(changed: &[(String, u64)], departed: &[(String, u64)], full: (bool, bool
 }
 
 /// The name of a member as `_dav_sync_names` keeps it: its name and true for a folder.
-type Known = (String, bool);
+pub(crate) type Known = (String, bool);
 
 /// The names that `dav` gave `user` for the rows `ids` of `scope`.
 pub(crate) fn known_names(
@@ -267,6 +271,23 @@ fn keep_names(
     members: Vec<(String, Known)>,
     now: i64,
 ) -> Result<(), DavError> {
+    write_names(db, user, scope, members, now).map_err(|error| {
+        if matches!(error, WriteError::Busy) {
+            return DavError::Busy { retry_after: 1 };
+        }
+        tracing::error!(event = "dav_sync_names_failed", code = error.code(), "the names of a sync answer cannot be kept");
+        server_error()
+    })
+}
+
+/// The upsert of [`keep_names`]: no write for no member.
+fn write_names(
+    db: &ferrobase_data::package_scope::PackageDb,
+    user: &str,
+    scope: &SyncScope,
+    members: Vec<(String, Known)>,
+    now: i64,
+) -> Result<(), WriteError> {
     if members.is_empty() {
         return Ok(());
     }
@@ -282,13 +303,74 @@ fn keep_names(
         }
         Ok(())
     })
-    .map_err(|error| {
-        if matches!(error, WriteError::Busy) {
-            return DavError::Busy { retry_after: 1 };
-        }
-        tracing::error!(event = "dav_sync_names_failed", code = error.code(), "the names of a sync answer cannot be kept");
-        server_error()
+}
+
+/// The members of `listed` whose name `known` does not keep (a new member, or a new name), each id once.
+fn new_names(listed: Vec<(String, Known)>, known: &BTreeMap<String, Known>) -> Vec<(String, Known)> {
+    let mut ids = BTreeSet::new();
+    listed.into_iter().filter(|(id, name)| known.get(id) != Some(name) && ids.insert(id.clone())).collect()
+}
+
+/// The scope and the names of the members `listed` of a `PROPFIND` with `Depth: 1` of `resource`, for
+/// [`note_listed`]: a folder, a calendar or an address book has a scope; another collection has none.
+pub(crate) fn listed_names(resource: &Resource, listed: &[(DavPath, Resource)]) -> Option<(SyncScope, Vec<(String, Known)>)> {
+    let scope = match resource {
+        Resource::Folder(entry, row) => SyncScope::of_folder(entry, text_of(row, "id")?),
+        Resource::Calendar(calendar) => SyncScope::of_calendar(calendar),
+        Resource::Book(book) => SyncScope::of_book(book),
+        _ => return None,
+    };
+    let objects = match resource {
+        Resource::Calendar(calendar) => Some(ObjectEntry::of_calendar(&calendar.entry)),
+        Resource::Book(book) => Some(ObjectEntry::of_book(&book.entry)),
+        _ => None,
+    };
+    let names = listed
+        .iter()
+        .filter_map(|(path, member)| {
+            let (row, folder) = match member {
+                Resource::Folder(_, row) => (row, true),
+                Resource::File(_, row, _) | Resource::CalObject(_, row) | Resource::Card(_, row) => (row, false),
+                _ => return None,
+            };
+            let name = match (path, &objects) {
+                (DavPath::Files { names, .. }, _) => names.last()?.clone(),
+                (_, Some(objects)) => objects.name_of(row),
+                _ => return None,
+            };
+            Some((text_of(row, "id")?.to_string(), (name, folder)))
+        })
+        .collect();
+    Some((scope, names))
+}
+
+/// Keeps the names of the members of `scope` that a listing gave `user` (Task 4b fix round 1, I3): a `PROPFIND` with
+/// `Depth: 1`, a query or a multiget. The user then knows the member, so each later change of its row, also its delete,
+/// moves the ctag (spec 17.3), and a later sync sends it as gone. Only a new or changed name is written; when the table
+/// keeps each name, there is no write. The record never fails the listing: when the write cannot run (a busy writer,
+/// the read-only mode, a fault of the storage), the answer is given, with a warn log.
+pub(crate) async fn note_listed(state: &DavState, user: &VerifiedUser, scope: &SyncScope, listed: Vec<(String, Known)>) {
+    if listed.is_empty() {
+        return;
+    }
+    let db = state.cx.db().clone();
+    let (user_id, names_scope, now) = (user.id.as_str().to_string(), scope.clone(), state.clock.now_ms());
+    let outcome = blocking(move || {
+        let ids = listed.iter().map(|(id, _)| id.clone()).collect();
+        let known = known_names(&db, &user_id, &names_scope, ids)?;
+        let new = new_names(listed, &known);
+        let count = new.len();
+        Ok(write_names(&db, &user_id, &names_scope, new, now).map(|()| count))
     })
+    .await;
+    match outcome {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => tracing::info!(event = "dav_listed_names_kept", count, "the names of a listing were kept"),
+        Ok(Err(error)) => {
+            tracing::warn!(event = "dav_listed_names_not_kept", code = error.code(), "the names of a listing cannot be kept");
+        }
+        Err(error) => tracing::warn!(event = "dav_listed_names_not_kept", code = ?error, "the names of a listing cannot be kept"),
+    }
 }
 
 /// What one sync reads in `spawn_blocking`: the database id, the newest number, the horizon of the scope, and the rows
@@ -302,10 +384,10 @@ struct Read {
 }
 
 impl Read {
-    /// The number of the new token when the whole page is answered: the number of the last event of a cut page, else the
-    /// newest number read before the change read.
+    /// The number of the new token when the whole page is answered: the number of the last event of a cut page (at least
+    /// the horizon, so that the token is valid), else the newest number read before the change read.
     fn page_seq(&self) -> u64 {
-        if self.more { self.events.last().map_or(self.newest, |event| event.1) } else { self.newest }
+        if self.more { self.events.last().map_or(self.newest, |event| event.1).max(self.horizon.unwrap_or(0)) } else { self.newest }
     }
 }
 
@@ -343,7 +425,8 @@ fn first_rows(changes: &PackageChanges, scope: &SyncScope, most: usize) -> Resul
     }
 }
 
-/// Checks `token` for `scope` and reads one page of its changes after the token (all the rows of the scope with no token).
+/// Checks `token` for `scope` and reads one page of at most about `cap` of its changes after the token (all the rows of
+/// the scope with no token, at most `most`).
 fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>, cap: usize, most: usize) -> Result<Read, DavError> {
     let database = changes.database_id().map_err(|error| query_error(&error))?;
     let horizon = changes.horizon(&scope.collection, &scope.scope_column).map_err(|error| read_error(&error))?;
@@ -361,15 +444,29 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
             Some(token.seq)
         }
     };
-    let read_limit = cap.saturating_add(1);
-    let (collection, column, folder) = (&scope.collection, &scope.scope_column, &scope.scope);
     let Some(after) = after else {
         // A first sync lists the members only: a client with no token knows no member that could be gone. A cut page must
-        // end at or above the horizon, else its token would be refused at once: the rows below it come in one page.
+        // end at or above the horizon, else its token would be refused at once: the rows below it come in one page. Each
+        // row comes here (at most `most`); [`seen_cut`] cuts the page.
         let rows = first_rows(changes, scope, most)?;
-        let (events, more) = page(&rows, &[], (false, false), cap, horizon);
+        let (events, more) = page(&rows, &[], (false, false), most, horizon);
         return Ok(Read { database, newest, horizon, events, more });
     };
+    let (events, more) = changes_after(changes, scope, after, cap, horizon)?;
+    Ok(Read { database, newest, horizon, events, more })
+}
+
+/// One page of at most about `cap` changes of `scope` after the number `after`, cut on the end of a commit, and true when
+/// changes are left for a later page.
+fn changes_after(
+    changes: &PackageChanges,
+    scope: &SyncScope,
+    after: u64,
+    cap: usize,
+    horizon: Option<u64>,
+) -> Result<(Vec<Event>, bool), DavError> {
+    let read_limit = cap.saturating_add(1);
+    let (collection, column, folder) = (&scope.collection, &scope.scope_column, &scope.scope);
     // No bound on the rest of the last commit: a valid token is at or above the horizon, which is above each `_seq` that no
     // commit gave, so the rest is the rows of one commit, and a page that cut it would lose rows.
     let changed = changes.changed(collection, column, folder, Some(after), read_limit, None).map_err(|error| read_error(&error))?;
@@ -381,20 +478,93 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
         .map(|(id, seq)| (id.as_str().to_string(), seq))
         .collect();
     let full = (changed.len() >= read_limit, departed.len() >= read_limit);
-    let (events, more) = page(&changed, &departed, full, cap, horizon);
-    Ok(Read { database, newest, horizon, events, more })
+    Ok(page(&changed, &departed, full, cap, horizon))
 }
 
-/// Checks `token` for `scope` and reads one page of its changes (spec 17.2): at most `limit` (at most 1000) changes, cut
-/// on the end of a commit (S18).
+/// Checks `token` for `scope` and reads one page of its changes (spec 17.2): at most `limit` (at most 1000) changes that
+/// `user` sees, cut on the end of a commit (S18; Task 4b fix round 1, I1). The changes are read in pages of
+/// [`MAX_SCOPE_READ`] and checked as the user (`crate::seen`); a page with too few changes that the user sees is read on
+/// in the same request, at most to `maxTreeItems` changes. A cut page ends at the commit of its last change that the user
+/// sees, so its token tells nothing of the other changes; past the bound with no such change, it ends at the last
+/// change read.
 ///
 /// # Errors
-/// The refusals of [`sync_collection`].
-async fn read_page(state: &DavState, scope: &SyncScope, token: Option<&str>, limit: Option<usize>) -> Result<Read, DavError> {
-    let changes = changes_of(state)?;
+/// The refusals of [`sync_collection`]; 500 for a fault of a hook call.
+async fn read_page(
+    state: &DavState,
+    user: &VerifiedUser,
+    kind: ScopeKind<'_>,
+    scope: &SyncScope,
+    token: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Read, DavError> {
     let cap = limit.unwrap_or(MAX_SCOPE_READ).clamp(1, MAX_SCOPE_READ);
-    let (read_scope, token, most) = (scope.clone(), token.map(str::to_string), state.settings.max_tree_items);
-    blocking(move || read_changes(&changes, &read_scope, token.as_deref(), cap, most)).await
+    let most = state.settings.max_tree_items;
+    let changes = changes_of(state)?;
+    let (read_scope, token) = (scope.clone(), token.map(str::to_string));
+    let mut read = blocking(move || read_changes(&changes, &read_scope, token.as_deref(), MAX_SCOPE_READ, most)).await?;
+    let mut checker = Checker::new(state, user, kind, scope);
+    let mut seen: Vec<bool> = Vec::with_capacity(read.events.len());
+    loop {
+        while seen.len() < read.events.len() {
+            let end = seen.len().saturating_add(PAGE_ROWS).min(read.events.len());
+            let group = read.events[seen.len()..end].to_vec();
+            // A row past the bound of the hook refusals is not checked: it counts as seen, so the page stays bounded.
+            seen.extend(checker.flags(&group, false).await?.into_iter().map(|flag| flag != Flag::Hidden));
+        }
+        let count = seen.iter().filter(|seen| **seen).count();
+        let Some(after) = read.events.last().map(|event| event.1).filter(|_| read.more && count < cap && read.events.len() < most) else {
+            break;
+        };
+        let (changes, read_scope, horizon) = (changes_of(state)?, scope.clone(), read.horizon);
+        let (events, more) = blocking(move || changes_after(&changes, &read_scope, after, MAX_SCOPE_READ, horizon)).await?;
+        read.events.extend(events);
+        read.more = more;
+    }
+    let (keep, more) = seen_cut(&read.events, &seen, cap, read.horizon, read.more);
+    read.events.truncate(keep);
+    read.more = more;
+    Ok(read)
+}
+
+/// The cut of the events of a read (Task 4b fix round 1, I1): `seen` flags each event that the user sees, and only those
+/// count to `cap`. The page is cut on the end of a commit; its first commit with a counted event is whole, and the events
+/// below `floor` (the horizon) do not count. A page that is cut, or after which changes are left (`more`), ends at the
+/// commit of its last event that the user sees, so its token is a number that the user sees (with no such event: at the
+/// last event, past the bound of the read). Gives the number of events of the page and true when changes are left.
+fn seen_cut(events: &[Event], seen: &[bool], cap: usize, floor: Option<u64>, more: bool) -> (usize, bool) {
+    let mut counted = 0usize;
+    let mut index = 0;
+    let mut last_seen = None;
+    let mut cut = false;
+    while index < events.len() {
+        let seq = events[index].1;
+        let end = events[index..].iter().position(|event| event.1 != seq).map_or(events.len(), |offset| index + offset);
+        let old = floor.is_some_and(|floor| seq < floor);
+        let count = seen.get(index..end).map_or(0, |flags| flags.iter().filter(|seen| **seen).count());
+        if !old && counted > 0 && counted.saturating_add(count) > cap {
+            cut = true;
+            break;
+        }
+        if !old {
+            counted = counted.saturating_add(count);
+        }
+        if count > 0 {
+            last_seen = Some(end);
+        }
+        index = end;
+    }
+    if !cut && !more {
+        return (events.len(), false);
+    }
+    (last_seen.unwrap_or(index), true)
+}
+
+/// The number of the token of a whole sync answer (spec 17.2, 17.3): the number of the `sync-token` property (`user`), at
+/// most the newest number that the change read began at (`newest`), so that a commit during the read comes again at the
+/// next sync.
+fn whole_seq(user: u64, newest: u64) -> u64 {
+    user.min(newest)
 }
 
 /// Spec 17.2: the members since `token` (or all, with no token), the new token, and `truncated` when a limit cut it.
@@ -416,7 +586,7 @@ pub async fn sync_collection(
     limit: Option<usize>,
 ) -> Result<(Vec<SyncMember>, SyncToken, bool), DavError> {
     let first = token.is_none();
-    let read = read_page(state, scope, token, limit).await?;
+    let read = read_page(state, user, ScopeKind::Folder(entry), scope, token, limit).await?;
 
     let in_scope: BTreeSet<String> = read.events.iter().filter(|event| event.2).map(|event| event.0.clone()).collect();
     let mut ids: Vec<String> = Vec::new();
@@ -481,7 +651,7 @@ async fn answer_seq(
         return Ok(read.page_seq());
     }
     let (_, seq) = user_seq(state, user, kind, scope, parents).await?;
-    Ok(seq.min(read.newest))
+    Ok(whole_seq(seq, read.newest))
 }
 
 /// The `getctag` and the `sync-token` property of the folder `folder` of `entry` for the user of `target` (spec 17.3;
@@ -747,16 +917,17 @@ async fn object_sync(
     limit: Option<usize>,
     wants_data: bool,
 ) -> Result<String, DavError> {
-    let Target { state, user, root, path, .. } = *asked.target();
+    let Target { state, user, root, path, mapping, .. } = *asked.target();
     let first = token.is_none();
-    let read = read_page(state, scope, token, limit).await?;
+    let objects = asked.objects();
+    let kind = ScopeKind::Objects(objects, mapping);
+    let read = read_page(state, user, kind, scope, token, limit).await?;
     let items = calendar_items(&read.events);
     let ids: Vec<String> = items.iter().map(|(_, id, _)| id.clone()).collect();
     let db = state.cx.db().clone();
     let (user_id, names_scope) = (user.id.as_str().to_string(), scope.clone());
     let known = blocking(move || known_names(&db, &user_id, &names_scope, ids)).await?;
 
-    let objects = asked.objects();
     let data_name = wants_data.then(|| asked.data_name());
     let gone_href =
         |name: &str| response_xml(&MsResponse::Status { href: Href::of(root, &asked.path_named(name)), status: 404, error: None });
@@ -772,6 +943,9 @@ async fn object_sync(
         let Some(&(seq, ..)) = commit.first() else { continue };
         let rows: Vec<&String> = commit.iter().filter(|(_, _, row)| *row).map(|(_, id, _)| id).collect();
         let mut members: BTreeSet<String> = BTreeSet::new();
+        // True when the commit gives the user a response: only such a commit is a cut point, so the token of a cut answer
+        // is a number that the user sees (Task 4b fix round 1, I1).
+        let mut answered = false;
         for group in rows.chunks(PAGE_ROWS) {
             let mut terms = live_in(objects, asked.parent_id());
             terms.push(Expr::In(Box::new(Expr::Field("id".to_string())), group.iter().map(|id| Scalar::Text((*id).clone())).collect()));
@@ -792,6 +966,7 @@ async fn object_sync(
                     {
                         break 'commits;
                     }
+                    answered = true;
                     let href = Href::of(root, &path);
                     let response = if propstats.is_empty() {
                         MsResponse::Status { href, status: 200, error: None }
@@ -815,13 +990,14 @@ async fn object_sync(
         // A row of the commit that is not a member now (hidden, soft-deleted, of another calendar, no text) and each
         // departure is gone at the name that the user got before; with no such name it is left out.
         for (_, id, _) in commit.iter().filter(|(_, id, _)| !first && !members.contains(id)) {
-            if let Some((name, _)) = known.get(id)
-                && !answer.gone(name.clone(), gone_href(name))
-            {
-                break 'commits;
+            if let Some((name, _)) = known.get(id) {
+                if !answer.gone(name.clone(), gone_href(name)) {
+                    break 'commits;
+                }
+                answered = true;
             }
         }
-        answer.commit_end(seq, read.horizon.is_some_and(|horizon| seq >= horizon));
+        answer.commit_end(seq, answered && read.horizon.is_some_and(|horizon| seq >= horizon));
     }
     // A cut answer's token is the number of its last cut point.
     let cut = answer.cut_point.filter(|_| answer.cut).map(|(commit, ..)| commit);
@@ -889,6 +1065,49 @@ mod tests {
         let (events, more) = page(&ids(&[("a", 5), ("b", 5), ("c", 5)]), &[], (false, false), 1, None);
         assert_eq!(events.len(), 3, "a commit over the cap is whole");
         assert!(!more);
+    }
+
+    fn events(list: &[(&str, u64)]) -> Vec<Event> {
+        list.iter().map(|(id, seq)| ((*id).to_string(), *seq, true)).collect()
+    }
+
+    /// Only the events that the user sees count to the cap, and a cut page ends at the commit of its last such event
+    /// (Task 4b fix round 1, I1).
+    #[test]
+    fn a_page_counts_only_the_seen_events() {
+        let list = events(&[("h1", 3), ("s1", 4), ("h2", 5), ("h3", 6), ("s2", 7), ("h4", 8)]);
+        let seen = [false, true, false, false, true, false];
+        // One seen event per page: the hidden commits 5, 6 and 8 never end a page.
+        assert_eq!(seen_cut(&list, &seen, 1, None, false), (2, true));
+        assert_eq!(seen_cut(&list, &seen, 2, None, false), (6, false));
+        // Changes are left after the read: the page ends at its last seen commit.
+        assert_eq!(seen_cut(&list, &seen, 2, None, true), (5, true));
+        // Past the bound with no seen event, the page ends at its last event.
+        assert_eq!(seen_cut(&list[..1], &seen[..1], 1, None, true), (1, true));
+        // A commit with seen events over the cap is whole; the events below the floor do not count.
+        let list = events(&[("a", 1), ("b", 2), ("c", 2), ("d", 3)]);
+        assert_eq!(seen_cut(&list, &[true, true, true, true], 1, None, false), (1, true));
+        assert_eq!(seen_cut(&list, &[true, true, true, true], 2, Some(2), false), (3, true));
+    }
+
+    #[test]
+    fn a_whole_answer_has_at_most_the_newest_number() {
+        assert_eq!(whole_seq(7, 9), 7);
+        assert_eq!(whole_seq(9, 7), 7);
+    }
+
+    /// A listing writes only the names that the table does not keep (Task 4b fix round 1, I3).
+    #[test]
+    fn a_listing_writes_only_new_names() {
+        let name = |text: &str| (text.to_string(), false);
+        let listed = vec![("a".to_string(), name("a.ics")), ("b".to_string(), name("b.ics")), ("b".to_string(), name("b.ics"))];
+        let mut known = BTreeMap::new();
+        assert_eq!(new_names(listed.clone(), &known), listed[..2].to_vec());
+        known.insert("a".to_string(), name("a.ics"));
+        known.insert("b".to_string(), name("old.ics"));
+        assert_eq!(new_names(listed.clone(), &known), vec![("b".to_string(), name("b.ics"))]);
+        known.insert("b".to_string(), name("b.ics"));
+        assert!(new_names(listed, &known).is_empty());
     }
 
     /// A list whose read hit its limit ends the page at its last number: the events after it were not read.

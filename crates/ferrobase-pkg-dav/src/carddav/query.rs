@@ -115,6 +115,14 @@ impl AnyAsked<'_> {
         }
     }
 
+    /// The sync scope of the calendar or the book.
+    pub(crate) fn sync_scope(&self) -> crate::sync::SyncScope {
+        match self {
+            AnyAsked::Calendar(asked) => crate::sync::SyncScope::of_calendar(asked.calendar),
+            AnyAsked::Book(asked) => crate::sync::SyncScope::of_book(asked.book),
+        }
+    }
+
     /// The id of the parent row: the calendar or the book.
     pub(crate) fn parent_id(&self) -> &str {
         match self {
@@ -347,18 +355,23 @@ async fn query_body_xml(target: &Target<'_>, book: &BookRef, path_user: &str, bo
     let asked = CardAsked { by: By::Query, target, book, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props };
     let mut count = 0usize;
     let mut pages = Pages::new(candidates(&objects, &book.parent_id));
+    let mut listed = Vec::new();
     'pages: while let Some(rows) = pages.next(&data_handle, &objects).await? {
         for row in rows {
-            let path = asked.path_named(&objects.name_of(&row));
+            let name = objects.name_of(&row);
+            let member = text_of(&row, "id").map(|id| (id.to_string(), (name.clone(), false)));
+            let path = asked.path_named(&name);
             let Some(propstats) = card_propstats(&asked, &path, row, &mut walker).await? else { continue };
             if limit.is_some_and(|limit| count >= limit) {
                 parts.push_reserved(&cut_part);
                 break 'pages;
             }
             parts.push(&response_of(Href::of(root, &path), propstats))?;
+            listed.extend(member);
             count += 1;
         }
     }
     walker.report("REPORT", &crate::locks::lock_path(path));
+    crate::sync::note_listed(state, user, &crate::sync::SyncScope::of_book(book), listed).await;
     Ok(parts.into_string())
 }

@@ -1,11 +1,12 @@
-//! The newest change of a scope that a user sees (spec 17.3; plan dav-4, Task 4b): the number of the `getctag` and of
-//! the `sync-token` of a folder, a calendar and an address book, computed as the user.
+//! The changes of a scope that a user sees (spec 17.3; plan dav-4, Task 4b): the number of the `getctag` and of the
+//! `sync-token` of a folder, a calendar and an address book, computed as the user, and the check that a sync page counts
+//! only the changes that the user sees.
 //!
 //! A change of a scope is an event: a row of the scope (its `_seq`) or a departure (the `seq` of the row that left). A
 //! user sees an event when:
 //!
-//! - its id has a name for the user in `_dav_sync_names`: the user got the member from a sync, so each later change of
-//!   the row is a change for the user, also a change that hides the row, and so is its departure;
+//! - its id has a name for the user in `_dav_sync_names`: the user got the member from a sync or a listing, so each later
+//!   change of the row is a change for the user, also a change that hides the row, and so is its departure;
 //! - else, it is a row of the scope that the user reads now: the read rule as the user, and for an object with no stored
 //!   text its `read` hook (S33). A hook that fails does not hide the row.
 //!
@@ -14,11 +15,18 @@
 //!
 //! The events are read with full authority (ids and numbers only), from the newest down, in windows of sequence numbers
 //! that grow twice at each step; the events of a window are checked as the user in groups of [`PAGE_ROWS`], newest first,
-//! and the first event that the user sees ends the search. Usually that is the newest event: one window, one group. At
-//! most `maxTreeItems` events are checked, and a window keeps at most that many; past the bound the value is 0, which the
-//! scope row and the horizon then raise (a sync from a lower token lists more, never less).
+//! and the first event that the user sees ends the search. Usually that is the newest event: one window, one group. Three
+//! bounds hold (review I2, M2):
+//!
+//! - at most `maxTreeItems` events are checked, and a window read stops after the events that are left to check;
+//! - a window that holds more events than are left starts again at one commit, and at most four times `maxTreeItems`
+//!   events are read in all;
+//! - at most [`HOOK_REFUSALS`] rows are refused by a `read` hook.
+//!
+//! Past a bound the value is 0, which the scope row and the horizon then raise (a sync from a lower token lists more,
+//! never less).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::departures::MAX_SCOPE_READ;
@@ -33,10 +41,14 @@ use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::parent::data_of;
 use crate::resolve::{Reread, blocking, read_error, reread, text_of};
 use crate::state::DavState;
-use crate::sync::{SyncScope, changes_of, known_names};
+use crate::sync::{Event, SyncScope, changes_of, known_names};
 
 /// The width of the first window of sequence numbers.
 const FIRST_WINDOW: u64 = 64;
+
+/// The most rows that a `read` hook refuses in one computation (review M2). Another user who writes rows that the hook
+/// refuses to a user cannot make one ctag call the hook more often.
+pub(crate) const HOOK_REFUSALS: usize = PAGE_ROWS;
 
 /// What decides if a user reads a row of a scope.
 #[derive(Clone, Copy)]
@@ -47,8 +59,16 @@ pub(crate) enum ScopeKind<'a> {
     Objects(&'a ObjectEntry, &'a Mapping),
 }
 
-/// One event of a scope: the row id, its sequence number, and true for a row of the scope (false: a departure).
-type Event = (String, u64, bool);
+/// What the check of one event found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flag {
+    /// The user sees the event.
+    Seen,
+    /// The user does not see the event.
+    Hidden,
+    /// The row needs a `read` hook call, and [`HOOK_REFUSALS`] rows were refused before: it was not checked.
+    Unchecked,
+}
 
 /// The number of the `getctag` and of the `sync-token` of `scope` for `user` (spec 17.3): the largest of the newest event
 /// that the user sees, the `_seq` of the scope row (the row `scope.scope` of `parents`, which the user reads: it is the
@@ -79,120 +99,214 @@ pub(crate) async fn user_seq(
     Ok((database, seen.max(parent_seq).max(horizon.unwrap_or(0))))
 }
 
-/// The number of the newest event of `scope` at or below `top` that `user` sees; 0 for none.
+/// The number of the newest event of `scope` at or below `top` that `user` sees; 0 for none and past a bound.
 async fn newest_seen(state: &DavState, user: &VerifiedUser, kind: ScopeKind<'_>, scope: &SyncScope, top: u64) -> Result<u64, DavError> {
-    let most = state.settings.max_tree_items;
-    let mut high = top;
-    let mut width = FIRST_WINDOW;
-    let mut checked = 0usize;
-    while high > 0 {
-        let low = high.saturating_sub(width);
+    let mut checker = Checker::new(state, user, kind, scope);
+    let mut search = Search::new(top, state.settings.max_tree_items);
+    while let Some((low, high, limit)) = search.next_window() {
         let changes = changes_of(state)?;
         let read_scope = scope.clone();
-        let (events, trimmed) = blocking(move || window(&changes, &read_scope, low, high, most)).await?;
+        let read =
+            blocking(move || window(&ScopeEvents { changes: &changes, scope: &read_scope }, low, high, limit, MAX_SCOPE_READ)).await?;
+        let events = match read {
+            Window::Events { events, read } => {
+                search.read(read);
+                events
+            }
+            Window::Over { read } => {
+                if !search.over(read) {
+                    return Ok(0);
+                }
+                continue;
+            }
+        };
         for group in events.chunks(PAGE_ROWS) {
-            if let Some(seq) = first_seen(state, user, kind, scope, group).await? {
-                return Ok(seq);
-            }
-            checked = checked.saturating_add(group.len());
-            if checked >= most {
-                return Ok(0);
+            let flags = checker.flags(group, true).await?;
+            for ((_, seq, _), flag) in group.iter().zip(flags) {
+                match flag {
+                    Flag::Seen => return Ok(*seq),
+                    Flag::Unchecked => return Ok(0),
+                    Flag::Hidden => {}
+                }
             }
         }
-        // The older events of a trimmed window were not read: the search ends at the bound.
-        if trimmed {
-            return Ok(0);
-        }
-        high = low;
-        width = width.saturating_mul(2);
+        search.checked(low, events.len());
     }
     Ok(0)
 }
 
-/// The events of `scope` with a number above `low` and at or below `high`, newest first, at most `cap` of them, and true
-/// when older events of the window were left out. The reads are pages of [`MAX_SCOPE_READ`] in sequence order; a page
-/// never splits one commit, so the next page starts after its last number. Only the newest `cap` rows and `cap`
-/// departures are kept while the pages are read, so a large window does not fill the memory.
-fn window(changes: &PackageChanges, scope: &SyncScope, low: u64, high: u64, cap: usize) -> Result<(Vec<Event>, bool), DavError> {
-    let (collection, column, id) = (&scope.collection, &scope.scope_column, &scope.scope);
-    let mut rows: VecDeque<Event> = VecDeque::new();
-    let mut trimmed = false;
-    let mut keep = |list: &mut VecDeque<Event>, event: Event| {
-        list.push_back(event);
-        if list.len() > cap {
-            list.pop_front();
-            trimmed = true;
-        }
-    };
-    let mut after = low;
-    loop {
-        let page = changes.changed(collection, column, id, Some(after), MAX_SCOPE_READ, None).map_err(|error| read_error(&error))?;
-        let (full, last) = (page.rows.len() >= MAX_SCOPE_READ, page.rows.last().map(|(_, seq)| *seq));
-        for (row, seq) in page.rows.into_iter().filter(|(_, seq)| *seq <= high) {
-            keep(&mut rows, (row.as_str().to_string(), seq, true));
-        }
-        match last {
-            Some(last) if full && last < high => after = last,
-            _ => break,
-        }
-    }
-    let mut departed: VecDeque<Event> = VecDeque::new();
-    let mut after = low;
-    loop {
-        let page = changes.departed(collection, column, id, after, MAX_SCOPE_READ).map_err(|error| read_error(&error))?;
-        let (full, last) = (page.len() >= MAX_SCOPE_READ, page.last().map(|(_, seq)| *seq));
-        for (row, seq) in page.into_iter().filter(|(_, seq)| *seq <= high) {
-            keep(&mut departed, (row.as_str().to_string(), seq, false));
-        }
-        match last {
-            Some(last) if full && last < high => after = last,
-            _ => break,
-        }
-    }
-    let mut events: Vec<Event> = rows.into_iter().chain(departed).collect();
-    events.sort_by(|a, b| (b.1, &b.0, b.2).cmp(&(a.1, &a.0, a.2)));
-    if events.len() > cap {
-        events.truncate(cap);
-        trimmed = true;
-    }
-    Ok((events, trimmed))
+/// The steps of the search of [`newest_seen`], with no reads: the windows from `top` down and the bounds (review I2).
+#[derive(Debug)]
+struct Search {
+    high: u64,
+    width: u64,
+    checked: usize,
+    reads: usize,
+    most: usize,
 }
 
-/// The number of the first event of `group` (newest first) that `user` sees, if any.
-async fn first_seen(
-    state: &DavState,
-    user: &VerifiedUser,
-    kind: ScopeKind<'_>,
-    scope: &SyncScope,
-    group: &[Event],
-) -> Result<Option<u64>, DavError> {
-    let mut ids: Vec<String> = group.iter().map(|(id, _, _)| id.clone()).collect();
-    ids.sort();
-    ids.dedup();
-    let db = state.cx.db().clone();
-    let (user_id, names_scope) = (user.id.as_str().to_string(), scope.clone());
-    let known = blocking(move || known_names(&db, &user_id, &names_scope, ids)).await?;
-    let mut rows: Vec<String> = group.iter().filter(|(id, _, row)| *row && !known.contains_key(id)).map(|(id, _, _)| id.clone()).collect();
-    rows.sort();
-    rows.dedup();
-    let mut readable = readable_rows(state, user, kind, scope, rows).await?;
-    for (id, seq, row) in group {
-        if known.contains_key(id) {
-            return Ok(Some(*seq));
+impl Search {
+    fn new(top: u64, most: usize) -> Search {
+        Search { high: top, width: FIRST_WINDOW, checked: 0, reads: 0, most }
+    }
+
+    /// The next window: its low number (not in it), its high number, and the most events to read in it. `None` when the
+    /// search ends: at the number 0, or at a bound.
+    fn next_window(&self) -> Option<(u64, u64, usize)> {
+        if self.high == 0 || self.checked >= self.most || self.reads >= self.most.saturating_mul(4) {
+            return None;
         }
-        if !*row {
-            continue;
+        let width = self.width.min(u64::try_from(self.most).unwrap_or(u64::MAX)).max(1);
+        Some((self.high.saturating_sub(width), self.high, self.most - self.checked))
+    }
+
+    /// `read` events were read.
+    fn read(&mut self, read: usize) {
+        self.reads = self.reads.saturating_add(read);
+    }
+
+    /// The window held more events than are left to check, after `read` events: it starts again at one commit. False when
+    /// it was one commit: the search ends.
+    fn over(&mut self, read: usize) -> bool {
+        self.read(read);
+        if self.width <= 1 {
+            return false;
         }
-        let Some(read) = readable.remove(id) else { continue };
-        let hidden = match (kind, read) {
-            (ScopeKind::Objects(entry, mapping), Some(read)) => read_hook_hides(state, user, mapping, entry, &read).await?,
-            _ => false,
-        };
-        if !hidden {
-            return Ok(Some(*seq));
+        self.width = 1;
+        true
+    }
+
+    /// The `events` of the window above `low` were checked, and the user sees none: the next window is below it, two
+    /// times as wide.
+    fn checked(&mut self, low: u64, events: usize) {
+        self.checked = self.checked.saturating_add(events);
+        self.high = low;
+        self.width = self.width.saturating_mul(2);
+    }
+}
+
+/// The pages of the events of one scope, in sequence order, after a number.
+trait EventPages {
+    /// At most about `limit` rows after `after` (a page never splits one commit), at most `most` + 1 in all.
+    fn rows(&self, after: u64, limit: usize, most: usize) -> Result<Vec<(String, u64)>, DavError>;
+    /// At most about `limit` departures after `after` (a page never splits one commit).
+    fn departures(&self, after: u64, limit: usize) -> Result<Vec<(String, u64)>, DavError>;
+}
+
+/// The events of `scope` in `changes`.
+struct ScopeEvents<'a> {
+    changes: &'a PackageChanges,
+    scope: &'a SyncScope,
+}
+
+impl EventPages for ScopeEvents<'_> {
+    fn rows(&self, after: u64, limit: usize, most: usize) -> Result<Vec<(String, u64)>, DavError> {
+        let (collection, column, id) = (&self.scope.collection, &self.scope.scope_column, &self.scope.scope);
+        let page = self.changes.changed(collection, column, id, Some(after), limit, Some(most)).map_err(|error| read_error(&error))?;
+        Ok(page.rows.into_iter().map(|(row, seq)| (row.as_str().to_string(), seq)).collect())
+    }
+
+    fn departures(&self, after: u64, limit: usize) -> Result<Vec<(String, u64)>, DavError> {
+        let (collection, column, id) = (&self.scope.collection, &self.scope.scope_column, &self.scope.scope);
+        let page = self.changes.departed(collection, column, id, after, limit).map_err(|error| read_error(&error))?;
+        Ok(page.into_iter().map(|(row, seq)| (row.as_str().to_string(), seq)).collect())
+    }
+}
+
+/// What one window read gave.
+#[derive(Debug, PartialEq, Eq)]
+enum Window {
+    /// Each event of the window, newest first, and the number of events read.
+    Events { events: Vec<Event>, read: usize },
+    /// The window holds more than the limit of events; `read` events were read before the read stopped.
+    Over { read: usize },
+}
+
+/// The events of a window: the numbers above `low` and at or below `high`, newest first. The reads are pages of `page`
+/// events in sequence order; the read stops when the window holds more than `limit` events (review I2), so one window
+/// reads at most `limit` events and one page more.
+fn window(source: &impl EventPages, low: u64, high: u64, limit: usize, page: usize) -> Result<Window, DavError> {
+    let mut events: Vec<Event> = Vec::new();
+    let mut read = 0usize;
+    for is_row in [true, false] {
+        let mut after = low;
+        loop {
+            let left = limit.saturating_sub(events.len());
+            let list = if is_row { source.rows(after, page, left)? } else { source.departures(after, page)? };
+            read = read.saturating_add(list.len());
+            let (full, last) = (list.len() >= page, list.last().map(|(_, seq)| *seq));
+            events.extend(list.into_iter().filter(|(_, seq)| *seq <= high).map(|(id, seq)| (id, seq, is_row)));
+            if events.len() > limit {
+                return Ok(Window::Over { read });
+            }
+            match last {
+                Some(last) if full && last < high => after = last,
+                _ => break,
+            }
         }
     }
-    Ok(None)
+    events.sort_by(|a, b| (b.1, &b.0, b.2).cmp(&(a.1, &a.0, a.2)));
+    Ok(Window::Events { events, read })
+}
+
+/// The checks of one computation as one user: the scope, and the hook refusals that are left ([`HOOK_REFUSALS`]).
+pub(crate) struct Checker<'a> {
+    state: &'a DavState,
+    user: &'a VerifiedUser,
+    kind: ScopeKind<'a>,
+    scope: &'a SyncScope,
+    refusals: usize,
+}
+
+impl<'a> Checker<'a> {
+    /// The checks of `scope` as `user`.
+    pub(crate) fn new(state: &'a DavState, user: &'a VerifiedUser, kind: ScopeKind<'a>, scope: &'a SyncScope) -> Checker<'a> {
+        Checker { state, user, kind, scope, refusals: HOOK_REFUSALS }
+    }
+
+    /// The flag of each event of `group`, in its order. With `first`, the checks stop at the first event that is not
+    /// [`Flag::Hidden`]: each later event is `Hidden`, and runs no hook.
+    ///
+    /// # Errors
+    /// 503 for a stopped read; 500 for a fault of the storage or of a hook call.
+    pub(crate) async fn flags(&mut self, group: &[Event], first: bool) -> Result<Vec<Flag>, DavError> {
+        let mut ids: Vec<String> = group.iter().map(|(id, _, _)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let db = self.state.cx.db().clone();
+        let (user_id, names_scope) = (self.user.id.as_str().to_string(), self.scope.clone());
+        let known = blocking(move || known_names(&db, &user_id, &names_scope, ids)).await?;
+        let mut rows: Vec<String> =
+            group.iter().filter(|(id, _, row)| *row && !known.contains_key(id)).map(|(id, _, _)| id.clone()).collect();
+        rows.sort();
+        rows.dedup();
+        let readable = readable_rows(self.state, self.user, self.kind, self.scope, rows).await?;
+        let mut flags = Vec::with_capacity(group.len());
+        let mut done = false;
+        for (id, _, row) in group {
+            let flag = match (done, known.contains_key(id), *row, readable.get(id)) {
+                (true, ..) | (false, false, false, _) | (false, false, true, None) => Flag::Hidden,
+                (false, true, ..) | (false, false, true, Some(None)) => Flag::Seen,
+                (false, false, true, Some(Some(read))) => self.hook_flag(read).await?,
+            };
+            done = first && flag != Flag::Hidden;
+            flags.push(flag);
+        }
+        Ok(flags)
+    }
+
+    /// The flag of the readable object row `row`: the `read` hook decides (S33), while refusals are left.
+    async fn hook_flag(&mut self, row: &Row) -> Result<Flag, DavError> {
+        let ScopeKind::Objects(entry, mapping) = self.kind else { return Ok(Flag::Seen) };
+        if self.refusals == 0 && entry.raw_of(row).is_empty() {
+            return Ok(Flag::Unchecked);
+        }
+        if read_hook_hides(self.state, self.user, mapping, entry, row).await? {
+            self.refusals = self.refusals.saturating_sub(1);
+            return Ok(Flag::Hidden);
+        }
+        Ok(Flag::Seen)
+    }
 }
 
 /// The rows `ids` of `scope` that the read rule lets `user` read as members, by id: for an object entry with the row as
@@ -231,4 +345,87 @@ async fn readable_rows(
         }
     }
     Ok(readable)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// A page source on fixed lists, which counts its page reads.
+    struct Fake {
+        rows: Vec<(String, u64)>,
+        departures: Vec<(String, u64)>,
+        pages: Cell<usize>,
+    }
+
+    impl Fake {
+        fn new(rows: &[u64], departures: &[u64]) -> Fake {
+            let list = |seqs: &[u64], tag: &str| seqs.iter().enumerate().map(|(n, seq)| (format!("{tag}{n}"), *seq)).collect();
+            Fake { rows: list(rows, "r"), departures: list(departures, "d"), pages: Cell::new(0) }
+        }
+
+        fn page_of(&self, list: &[(String, u64)], after: u64, limit: usize) -> Vec<(String, u64)> {
+            self.pages.set(self.pages.get() + 1);
+            let mut page: Vec<(String, u64)> = list.iter().filter(|(_, seq)| *seq > after).take(limit).cloned().collect();
+            // A page never splits one commit.
+            let last = page.last().map(|(_, seq)| *seq);
+            let rest: Vec<(String, u64)> = list.iter().filter(|item| Some(item.1) == last && !page.contains(item)).cloned().collect();
+            page.extend(rest);
+            page
+        }
+    }
+
+    impl EventPages for Fake {
+        fn rows(&self, after: u64, limit: usize, most: usize) -> Result<Vec<(String, u64)>, DavError> {
+            let mut page = self.page_of(&self.rows, after, limit);
+            page.truncate(most.saturating_add(1));
+            Ok(page)
+        }
+
+        fn departures(&self, after: u64, limit: usize) -> Result<Vec<(String, u64)>, DavError> {
+            Ok(self.page_of(&self.departures, after, limit))
+        }
+    }
+
+    #[test]
+    fn a_window_gives_its_events_newest_first() {
+        let fake = Fake::new(&[2, 5, 9], &[4, 12]);
+        let Ok(Window::Events { events, read }) = window(&fake, 3, 10, 10, 2) else { panic!("no events") };
+        let seqs: Vec<(u64, bool)> = events.iter().map(|(_, seq, row)| (*seq, *row)).collect();
+        assert_eq!(seqs, vec![(9, true), (5, true), (4, false)]);
+        assert_eq!(read, 4);
+    }
+
+    #[test]
+    fn a_window_read_stops_past_its_limit() {
+        // 10,000 rows of one window: the read stops one row past the limit, not at the end of the window.
+        let rows: Vec<u64> = (1..=10_000).collect();
+        let fake = Fake::new(&rows, &[]);
+        let answer = window(&fake, 0, 10_000, 25, 10);
+        assert_eq!(answer.ok(), Some(Window::Over { read: 26 }));
+        assert_eq!(fake.pages.get(), 3);
+    }
+
+    #[test]
+    fn a_search_starts_again_at_one_commit_and_ends_at_its_bounds() {
+        let mut search = Search::new(1000, 100);
+        assert_eq!(search.next_window(), Some((936, 1000, 100)));
+        assert!(search.over(150));
+        assert_eq!(search.next_window(), Some((999, 1000, 100)));
+        // One commit over the limit ends the search.
+        assert!(!search.over(150));
+        let mut search = Search::new(1000, 100);
+        search.checked(936, 60);
+        assert_eq!(search.next_window(), Some((836, 936, 40)));
+        search.checked(836, 40);
+        assert_eq!(search.next_window(), None);
+        // The width is at most `maxTreeItems`, and the reads in all at most four times it.
+        let mut search = Search::new(1_000_000, 100);
+        search.width = 1 << 20;
+        assert_eq!(search.next_window(), Some((999_900, 1_000_000, 100)));
+        search.read(400);
+        assert_eq!(search.next_window(), None);
+    }
 }

@@ -58,6 +58,24 @@ fn report_props(client: &DavClient, path: &str, token: Option<&str>, props: &str
     client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes())
 }
 
+/// The token of a sync of `path` from `token` with `nresults` 1, for `getetag`.
+fn sync_one(client: &DavClient, path: &str, token: &str) -> String {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection {NAMESPACES}><D:sync-token>{token}</D:sync-token><D:sync-level>1</D:sync-level><D:limit><D:nresults>1</D:nresults></D:limit><D:prop><D:getetag/></D:prop></D:sync-collection>"#
+    );
+    let answer = client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    token_of(&answer.xml())
+}
+
+/// The multistatus of a `PROPFIND` with `Depth: 1` of `path` for `getetag`.
+fn listing(client: &DavClient, path: &str) -> String {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+    let answer = client.send("PROPFIND", path, &[("Depth", "1"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    answer.xml()
+}
+
 /// One member of a sync answer: its status, its `getetag` and its `calendar-data`.
 type Member = (String, Option<String>, Option<String>);
 
@@ -167,8 +185,9 @@ fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
 }
 
 /// H4 (spec 17.3; B5): the `getctag` of `Work` is `<database id>-<seq>`; it changes after a PUT, after a web delete and
-/// after a PROPPATCH of `displayname` (the calendar row), and not after a change in `Home`. Ann syncs after the PUT: a
-/// delete moves the ctag of a user who got the row from a sync (Task 4b), to a value that it did not have before.
+/// after a PROPPATCH of `displayname` (the calendar row), and not after a change in `Home`. Ann lists `Work` after the PUT
+/// (`PROPFIND` with `Depth: 1`): a delete moves the ctag of a user who got the row from a listing (Task 4b fix round 1, I3),
+/// to a value that it did not have before.
 #[test]
 fn the_ctag_moves() {
     let dav = DavApp::start();
@@ -182,8 +201,7 @@ fn the_ctag_moves() {
     put(&client, &object(ann, &seeded.work, "h4-new.ics"), &fixture("sync", "h4-new.ics"));
     let after_put = ctag(&client, &work);
     assert_ne!(after_put, first, "a PUT");
-    let (members, _) = sync(&client, &work, None);
-    assert!(members.contains_key(&object(ann, &seeded.work, "h4-new.ics")), "{members:?}");
+    assert!(listing(&client, &work).contains(&object(ann, &seeded.work, "h4-new.ics")));
     let new_id = event_id(&dav, ann, &seeded.work, "h4-new.ics");
     web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/events", "id": new_id }]));
     let after_delete = ctag(&client, &work);
@@ -267,6 +285,8 @@ fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change:
         assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
     } else {
         assert_eq!(after, before, "{what}: the ctag and the token stay");
+        // A page counts only the changes that the user sees (Task 4b fix round 1, I1): no cut page names a hidden change.
+        assert_eq!(sync_one(client, path, &before.1), after.1, "{what}: the token of a sync with nresults 1");
     }
     let (members, token) = sync(client, path, Some(&before.1));
     assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
@@ -334,6 +354,56 @@ fn the_ctag_and_the_token_of_a_calendar_are_the_users() {
         assert_eq!(answer.status, 201, "{}", shown(&answer));
     };
     assert_eq!(as_user_step(&client, &path, "a move out of a seen event", true, move_out), want(&[("seen.ics", NOT_FOUND)]));
+}
+
+/// H13 (Task 4b fix round 1, I3; spec 17.2, 17.3): a listing keeps the names that it gives Bob, once. The first `PROPFIND`
+/// with `Depth: 1` of Ann's `Home` writes the three names that Bob reads; a second one, a `calendar-query` and a
+/// `calendar-multiget` of the same events write nothing. Then the delete of a listed event that Bob never got from a sync
+/// moves his ctag, and a sync from the token before it gives the event as gone (404); the delete of a hidden event does
+/// not move it.
+#[test]
+fn a_listing_keeps_its_names_once() {
+    let (dav, log) = DavApp::start_logged(dav_support::hide_titled_from_members);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, client) = (dav.client(ANN), dav.client(BOB));
+    let path = calendar(bob, &seeded.home);
+    put(&ann_client, &object(ann, &seeded.home, "listed.ics"), &fixture("sync", "h5-new.ics"));
+    put(&ann_client, &object(ann, &seeded.home, "newest.ics"), &fixture("sync", "h4-new.ics"));
+    put(&ann_client, &object(ann, &seeded.home, "hidden.ics"), &fixture("put", "u04-hidden.ics"));
+    let listed = object(bob, &seeded.home, "listed.ics");
+    let first = listing(&client, &path);
+    assert!(first.contains(&listed) && !first.contains("hidden.ics"), "{first}");
+    assert_eq!(listing(&client, &path), first, "a second listing");
+    let query = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query {NAMESPACES}><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"/></C:filter></C:calendar-query>"#
+    );
+    let answer = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], query.as_bytes());
+    assert!(answer.status == 207 && answer.xml().contains(&listed), "{}", shown(&answer));
+    let multiget = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-multiget {NAMESPACES}><D:prop><D:getetag/></D:prop><D:href>{listed}</D:href></C:calendar-multiget>"#
+    );
+    let answer = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], multiget.as_bytes());
+    assert!(answer.status == 207 && answer.xml().contains("<D:getetag>"), "{}", shown(&answer));
+
+    let delete = |name: &str| {
+        let answer = ann_client.send("DELETE", &object(ann, &seeded.home, name), &[], b"");
+        assert_eq!(answer.status, 204, "{}", shown(&answer));
+    };
+    let before = values(&client, &path);
+    delete("hidden.ics");
+    assert_eq!(values(&client, &path), before, "a delete of a hidden event");
+    delete("listed.ics");
+    let after = values(&client, &path);
+    assert!(after.0 != before.0 && after.1 != before.1, "a delete of a listed event: {before:?} {after:?}");
+    let (members, token) = sync(&client, &path, Some(&before.1));
+    assert_eq!(statuses(&members), expect(bob, &seeded.home, &[("listed.ics", NOT_FOUND)]));
+    assert_eq!(token, after.1);
+
+    let lines = log.stop(dav);
+    let kept: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_listed_names_kept").collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["fields"]["count"], json!(3), "{}", kept[0]);
 }
 
 /// H5, the twin of K10 (D6): a file sync token of `drive` made while the calendar entry is not valid (so not watched)
@@ -502,7 +572,7 @@ fn insert_keyed(dav: &DavApp, calendar_id: &str, keys: &[String]) -> Vec<String>
 
 /// True when the answer has the 507 `response` of RFC 6578 3.6 for the request URI `path`.
 fn is_cut(answer: &DavAnswer, path: &str) -> bool {
-    response_blocks(answer).iter().any(|block| block.contains(&format!("<D:href>{path}</D:href>")) && block.contains("507"))
+    response_blocks(answer).iter().any(|block| block.contains(&format!("<D:href>{path}</D:href>")) && block.contains("HTTP/1.1 507 "))
 }
 
 /// The hrefs of the responses of `answer` whose `calendar-data` is a 404 propstat (the short form of ruling T9c-A).

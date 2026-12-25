@@ -158,6 +158,10 @@ fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change:
         assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
     } else {
         assert_eq!(after, before, "{what}: the ctag and the token stay");
+        // A page counts only the changes that the user sees (Task 4b fix round 1, I1): no cut page names a hidden change.
+        let answer = report(client, path, Some(&before.1), "1", Some(1));
+        assert_eq!(answer.status, 207, "{}", shown(&answer));
+        assert_eq!(token_of(&answer.xml()), after.1, "{what}: the token of a sync with nresults 1");
     }
     let (members, token) = sync(client, path, Some(&before.1));
     assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
@@ -464,15 +468,16 @@ fn an_sql_only_migration_refuses_old_tokens_and_lists_raw_rows() {
 }
 
 /// Y6 (spec 17.3): the `getctag` of `Shared/` changes after an update of a child, after a departure and after a change of
-/// the folder row itself, and not after a change in another folder. Ann syncs the folder first: a departure moves the
-/// ctag of a user who got the row from a sync (Task 4b).
+/// the folder row itself, and not after a change in another folder. Ann lists the folder first (`PROPFIND` with
+/// `Depth: 1`): a departure moves the ctag of a user who got the row from a listing (Task 4b fix round 1, I3).
 #[test]
 fn ctag_moves_with_each_change() {
     let dav = DavApp::start();
     let ann = dav.client(ANN);
     let base = ann_shared(&dav);
-    let (members, _) = sync(&ann, &base, None);
-    assert_eq!(members, expect(&base, &[("a.txt", 200), ("b.txt", 200), ("c.pdf", 200)]));
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+    let listing = ann.send("PROPFIND", &base, &[("Depth", "1"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert!(listing.status == 207 && listing.xml().contains(&format!("{base}b.txt")), "{}", shown(&listing));
     let first = ctag(&ann, &base);
     let (database, _) = first.split_once('-').unwrap_or_else(|| panic!("not a ctag: {first}"));
     assert_eq!(database.parse::<u64>().unwrap(), database_id(&dav), "{first}");
