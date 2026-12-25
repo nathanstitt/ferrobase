@@ -443,6 +443,41 @@ fn a_listed_node_still_reads_the_link_of_its_child() {
     assert_eq!(json_keys(author), set(&["id", "name", "owner", "secret", "_version"]));
 }
 
+/// Ruling R6 below the first level: a node at depth 2 with its own list, and a back node with a list and a child node,
+/// give only their listed fields. No link column that is not listed is returned, and `expand` is there where a child is.
+#[test]
+fn deeper_nodes_and_a_back_node_with_a_child_give_only_their_fields() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let lists: NodeLists<'_> = &[("note", &["title"]), ("note.author", &["name"])];
+    let rows = find_expanded(&db, &Authority::Full, "comments", &["note.author"], Some(&["body"]), lists).unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(keys(row), set(&["id", "body", "_version", "expand"]), "{row:?}");
+        let note = &expand_of(row)["note"];
+        assert_eq!(json_keys(note), set(&["id", "title", "_version", "expand"]), "{row:?}");
+        assert_eq!(json_keys(&note["expand"]["author"]), set(&["id", "name", "_version"]), "{row:?}");
+    }
+    // The back node `notes_via_author` groups its rows by `author`, which its list does not hold.
+    let paths = &["notes_via_author.comments_via_note"];
+    let lists: NodeLists<'_> = &[("notes_via_author", &["title"])];
+    let rows = find_expanded(&db, &Authority::Full, "authors", paths, Some(&["name"]), lists).unwrap();
+    assert_eq!(rows.len(), 2);
+    let mut seen = 0;
+    for row in &rows {
+        assert_eq!(keys(row), set(&["id", "name", "_version", "expand"]), "{row:?}");
+        for note in expand_of(row)["notes_via_author"].as_array().unwrap() {
+            assert_eq!(json_keys(note), set(&["id", "title", "_version", "expand"]), "{row:?}");
+            // The child has no list: it comes in full.
+            for comment in note["expand"]["comments_via_note"].as_array().unwrap() {
+                assert_eq!(json_keys(comment), set(&["id", "body", "note", "_version"]), "{row:?}");
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 3);
+}
+
 /// A guard: it passes on the stub, which reads every node in full.
 #[test]
 fn a_node_with_no_list_comes_in_full() {
