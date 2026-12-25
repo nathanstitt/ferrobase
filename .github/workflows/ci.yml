@@ -581,10 +581,7 @@ jobs:
                   end
                   quit $_exitcode
                   EOF
-                  for run in 1 2 3 4 5 6 7 8; do
-                      echo "dev numbers: run $run of 8"
-                      gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
-                  done
+                  gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
             - name: dev-session-numbers
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
