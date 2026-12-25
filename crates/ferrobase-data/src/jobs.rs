@@ -196,6 +196,7 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Or
             mark.map(|mark| mark.user.as_str()),
         ],
     )?;
+    // A raw write to a core table, with no validated save: each value is derived from a row that the commit validated.
     let mut insert = conn.prepare_cached(INSERT_AFTER_VALUE)?;
     for (part, text) in [("record", Some(row.record)), ("old", row.old)] {
         for (piece, text) in (0_i64..).zip(pieces(text.unwrap_or_default(), AFTER_PIECE_BYTES)) {
@@ -206,10 +207,11 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Or
 }
 
 /// The read of the values of the `after` row `?1`, in the order of their pieces.
-const AFTER_VALUES: &str = "SELECT part, text FROM _after_values WHERE job = ?1 ORDER BY part, piece";
+const AFTER_VALUES: &str = "SELECT part, piece, text FROM _after_values WHERE job = ?1 ORDER BY part, piece";
 
 /// The context of the claimed `after` row `id`: its stored `payload` (a JSON object) with the fields `record` and `old`
-/// from the rows of its values. A value with no row adds no field, and the runner then refuses the run.
+/// from the rows of its values. A value with no row adds no field, and the runner then refuses the run. So it does when
+/// the piece numbers of a value are not 0, 1, 2, ...: a piece is lost, and no value is added.
 fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::Result<String> {
     let mut statement = conn.prepare_cached(AFTER_VALUES)?;
     let mut rows = statement.query([id])?;
@@ -217,14 +219,20 @@ fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::
         // Not an object: the runner refuses the text as it is.
         return Ok(payload);
     }
-    let mut last = String::new();
+    let context = payload.len();
+    let (mut last, mut next) = (String::new(), 0_i64);
     while let Some(row) = rows.next()? {
         let part: String = row.get(0)?;
         if part != last {
             payload.push_str(if part == "old" { ",\"old\":" } else { ",\"record\":" });
-            last = part;
+            (last, next) = (part, 0);
         }
-        payload.push_str(row.get_ref(1)?.as_str()?);
+        if row.get::<_, i64>(1)? != next {
+            payload.truncate(context);
+            break;
+        }
+        next += 1;
+        payload.push_str(row.get_ref(2)?.as_str()?);
     }
     payload.push('}');
     Ok(payload)
@@ -696,8 +704,30 @@ pub(crate) fn fallback_random(fallback: &std::sync::atomic::AtomicU64) -> [u8; 1
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::{fallback_random, new_after_id};
+    use super::{fallback_random, new_after_id, pieces};
     use crate::seed::SeedSource;
+
+    /// A piece ends at a character boundary, also when a character of 2, 3 or 4 bytes is on the cut: it starts the next
+    /// piece. The pieces joined are the text.
+    #[test]
+    fn a_piece_ends_at_a_character_boundary() {
+        for (character, width) in [("é", 2), ("€", 3), ("𝄞", 4)] {
+            assert_eq!(character.len(), width);
+            for before in 1..width {
+                // The cut at 8 bytes is inside the character, after `before` of its bytes.
+                let head = "a".repeat(8 - before);
+                let text = format!("{head}{character}bbbbbbbbbb");
+                let cut: Vec<&str> = pieces(&text, 8).collect();
+                assert_eq!(cut[0], head, "{character} {before}");
+                assert!(cut[1].starts_with(character), "{character} {before}: {cut:?}");
+                assert!(cut.iter().all(|piece| !piece.is_empty() && piece.len() <= 8), "{cut:?}");
+                assert_eq!(cut.concat(), text);
+            }
+        }
+        // A character that ends on the cut stays in its piece.
+        assert_eq!(pieces("aaaaaaébbbb", 8).collect::<Vec<_>>(), ["aaaaaaé", "bbbb"]);
+        assert_eq!(pieces("", 8).count(), 0);
+    }
 
     /// The id of an after row: 16 hex digits of the seq, 8 of the index, 8 random, all lowercase.
     #[test]

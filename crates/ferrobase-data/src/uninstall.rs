@@ -264,6 +264,9 @@ pub fn uninstall_on(
     report.deleted.insert("_files".into(), report.files_freed);
 
     let by = package.as_str();
+    // An operation runs this with foreign keys off, so no cascade removes the values of the `after` rows: they go here,
+    // before their rows of `_jobs`, which name them.
+    conn.execute("DELETE FROM _after_values WHERE job IN (SELECT id FROM _jobs WHERE package = ?1)", params![by])?;
     for (table, _, delete) in BY_PACKAGE {
         report.deleted.insert(table.to_string(), deleted(conn, delete, params![by])?);
     }

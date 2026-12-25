@@ -1246,9 +1246,11 @@ async fn run_after(inner: &Inner, job: &ClaimedJob, place: Place, pool: Option<P
 
 /// The call of the hook of the `after` run `run` on its place: how its row ends, and the outcome of its span. A hook
 /// that the table of the place's generation does not have ends the row `Done`, with the `warn` event `after_hook_gone`
-/// (ruling 2 of g88): another hook never runs in its place.
+/// (ruling 2 of g88): another hook never runs in its place. A run that ends `out_of_memory` with less than the most
+/// memory of an `after` run runs again at once with that memory, one time in its attempt: the size of a context does not
+/// tell the memory that its values take. Its writes have the same keys, so a write that committed is not repeated.
 async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: Place) -> (JobEnd, Outcome) {
-    let call = TopCall {
+    let call = || TopCall {
         target: TopTarget::After { hook: run.hook.clone(), collection: run.collection.clone(), operation: run.operation },
         input: run.input_text(&job.id, job.attempts, job.created_at_ms),
         origin: run.origin.clone(),
@@ -1262,7 +1264,16 @@ async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: 
         listener: None,
     };
     let entries = inner.database.read_only().entries();
-    let result = place.run(call).await;
+    let (pool, memory) = (place.pool(), place.memory());
+    let mut result = place.run(call()).await;
+    if matches!(result, Err(CallError::OutOfMemory))
+        && let Some(pool) = pool
+        && let Some(memory) = pool.after_memory_above(memory)
+        && let Some(place) = larger_after_place(&pool, memory).await
+    {
+        tracing::debug!(run_id = %job.id, memory_bytes = memory, "after_hook_memory_raised: the run runs again with the most memory");
+        result = place.run(call()).await;
+    }
     let outcome = Outcome::of_result(&result);
     match result {
         Ok(_) => (JobEnd::Done, outcome),
@@ -1279,13 +1290,34 @@ async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: 
     }
 }
 
+/// A place of the class `After` of `pool` with the memory `memory`, on its current generation; `None` when the pool
+/// ended.
+async fn larger_after_place(pool: &Arc<Pool>, memory: usize) -> Option<Place> {
+    loop {
+        match pool.place_wait_with_memory(Class::After, pool.current_generation(), Some(memory)).await {
+            PlaceWait::Place(place) => return Some(place),
+            // A swap ended the threads of the generation that the wait named: the next wait names the current one.
+            PlaceWait::Gone => {}
+            PlaceWait::Closed => return None,
+        }
+    }
+}
+
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the attempts
 /// `limit`, `failed` and the `error` event `job_failed`; for the `after` run `after`, the events `after_hook_attempt_failed`
 /// and `after_hook_failed` (ruling 8 of g88). `entries` is the count of the enters of the read-only mode at the start of
 /// the run.
 fn failed_attempt(inner: &Inner, limit: u32, (job, entries): (&ClaimedJob, u64), failure: &CallError, after: Option<&AfterRun>) -> JobEnd {
     // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
-    let (text, stack) = (error_text(failure), stack_of(failure));
+    let out_of_memory = after.is_some() && matches!(failure, CallError::OutOfMemory);
+    // An `after` run that has no more memory to get: its reason names what an operator can change.
+    let text = if out_of_memory {
+        let bytes = job.payload.len();
+        format!("out_of_memory: the context of the run has {bytes} bytes; --call-memory-max-mb sets the most memory of a run")
+    } else {
+        error_text(failure)
+    };
+    let stack = stack_of(failure);
     let read_only = inner.database.read_only();
     // The code alone is not enough: server code can throw `read_only` itself. The run met the mode only when the mode is
     // on now or an enter came during the run (server state).
@@ -1299,7 +1331,8 @@ fn failed_attempt(inner: &Inner, limit: u32, (job, entries): (&ClaimedJob, u64),
     let (outcome, attempt) = (failure.outcome(), job.attempts);
     let last = attempt >= limit;
     if let Some(run) = after {
-        let (reason, detail) = (failure.reason().unwrap_or_default(), crate::after::detail(failure));
+        let reason = failure.reason().unwrap_or_default();
+        let detail = if out_of_memory { text.clone() } else { crate::after::detail(failure) };
         let (collection, operation, seq) = (run.collection.to_string(), run.operation.as_str(), run.seq);
         if last {
             tracing::error!(

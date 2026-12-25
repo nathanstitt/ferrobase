@@ -869,6 +869,11 @@ impl Place {
         &self.generation
     }
 
+    /// The pool of the place; `None` after the drop of the pool began.
+    pub(crate) fn pool(&self) -> Option<Arc<crate::Pool>> {
+        self.shared.pool.get().and_then(Weak::upgrade)
+    }
+
     /// The memory limit that the place was given for (`None`: the one of the thread).
     pub(crate) fn memory(&self) -> Option<usize> {
         self.memory

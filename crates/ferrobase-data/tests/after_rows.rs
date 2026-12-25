@@ -630,6 +630,44 @@ fn the_payload_has_no_token_of_the_user() {
     }
 }
 
+/// The claimed context of the next due `after` row.
+fn claimed(fx: &Fx) -> Json {
+    let row = fx.db.claim_job(ferrobase_data::JobKind::After, "[]").unwrap().expect("a due after row");
+    serde_json::from_str(&row.payload).unwrap()
+}
+
+/// A value whose JSON text is longer than one row: the claim joins its pieces to the value, also with characters of 2, 3
+/// and 4 bytes and escapes of 6 bytes.
+#[test]
+fn a_claim_joins_each_piece_of_a_long_value() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("notes", Operation::Update, vec![hook(0, "fu")])]), 1);
+    // 16 bytes of value and 45 of JSON text: 18 MiB of text for each value, so each has two pieces.
+    let unit = "é€𝄞\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}";
+    let (old, new) = (unit.repeat(400_000), format!("x{}", unit.repeat(400_000)));
+    client_write(&fx, "c0", vec![insert_note("n1", &old)]);
+    client_write(&fx, "c1", vec![update_note("n1", &new)]);
+    let pieces: i64 = fx.db.with_writer(|conn| conn.query_row("SELECT count(*) FROM _after_values", [], |r| r.get(0))).unwrap().unwrap();
+    assert_eq!(pieces, 4, "two pieces for each value");
+    let context = claimed(&fx);
+    // `assert!`: a failure must not print the values.
+    assert!(context["record"]["title"].as_str() == Some(new.as_str()), "the record is not the new value");
+    assert!(context["old"]["title"].as_str() == Some(old.as_str()), "old is not the old value");
+}
+
+/// A value whose piece numbers are not 0, 1, 2, ... has lost a piece: the claim gives no value, so the run fails closed.
+#[test]
+fn a_claim_gives_no_value_when_a_piece_number_is_missing() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("notes", Operation::Update, vec![hook(0, "fu")])]), 1);
+    client_write(&fx, "c0", vec![insert_note("n1", "one")]);
+    client_write(&fx, "c1", vec![update_note("n1", "two")]);
+    fx.db.with_writer(|conn| conn.execute("UPDATE _after_values SET piece = 1 WHERE part = 'record'", [])).unwrap().unwrap();
+    let context = claimed(&fx);
+    assert!(context.get("record").is_none() && context.get("old").is_none(), "{context}");
+    assert_eq!(context["hook"]["fingerprint"], "fu", "the context stays");
+}
+
 #[test]
 fn an_older_after_set_does_not_replace_a_newer_one() {
     let fx = open();

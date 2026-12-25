@@ -600,6 +600,38 @@ fn the_writer_forgets_the_watches_of_an_uninstall() {
     assert_eq!(departures_of(&fx.db, "extra/items"), 0, "no departure of a removed watch");
 }
 
+/// An operation uninstalls in the migration transaction, with foreign keys off: no cascade runs, so the uninstall
+/// deletes the values of the package's after rows itself.
+#[test]
+fn an_uninstall_with_foreign_keys_off_removes_the_after_values_of_the_package() {
+    let fx = full();
+    let (extra, collections, fields) = (name("extra"), collections(), file_fields());
+    fx.db
+        .with_writer(move |conn| {
+            for job in ["extra-after", "extras-after", "demo-after"] {
+                for part in ["record", "old"] {
+                    conn.execute("INSERT INTO _after_values (job, part, piece, text) VALUES (?1, ?2, 0, '{}')", params![job, part])
+                        .unwrap();
+                }
+            }
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            let tx = conn.transaction().unwrap();
+            uninstall_on(&tx, &extra, &collections, &fields, NOW).unwrap();
+            tx.commit().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+            let left: Vec<String> = conn
+                .prepare("SELECT job FROM _after_values ORDER BY job, part")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(left, ["demo-after", "demo-after", "extras-after", "extras-after"]);
+            assert_eq!(count(conn, "SELECT count(*) FROM pragma_foreign_key_check('_after_values')"), 0);
+        })
+        .unwrap();
+}
+
 /// The uninstall ends each live watch of the package on a collection of another package; the watch keeps its stored
 /// horizon, answers none, and makes no more departures.
 #[test]

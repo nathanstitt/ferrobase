@@ -1885,6 +1885,13 @@ impl Pool {
         (input > call / 8).then(|| input.saturating_mul(4).saturating_add(call).min(route_memory_ceiling(&self.settings)))
     }
 
+    /// The most memory of an `after` run ([`route_memory_ceiling`]) when a run with the memory `memory` (`None`: the
+    /// memory of a place) had less; else `None`.
+    pub(crate) fn after_memory_above(&self, memory: Option<usize>) -> Option<usize> {
+        let ceiling = route_memory_ceiling(&self.settings);
+        (memory.unwrap_or(self.settings.shared_call_memory_bytes) < ceiling).then_some(ceiling)
+    }
+
     /// The memory limit of a route call or an `rpc.define` call of the registration `index` in the generation
     /// `generation`: the route memory of
     /// its package (`Bundle::route_memory`, which the pool cut), or `None` for a package with none (the memory of a
