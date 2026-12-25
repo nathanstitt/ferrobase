@@ -1746,6 +1746,21 @@ jobs.define('cycle', async () => {
     assert_eq!(server.job_rows().len(), 1, "the cycle wrote no row");
 }
 
+/// G115: the cycle check of the one pass looks only at the ancestors: an object that two keys share, with no cycle,
+/// still passes.
+#[test]
+fn enqueue_keeps_a_shared_object_with_no_cycle() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { const s = { n: 1 }; await jobs.enqueue('j', { a: s, b: [s, s] }); return 'ok' })
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok(r#""ok""#.to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":{"n":1},"b":[{"n":1},{"n":1}]}"#);
+}
+
 /// E7 (Review Focus 5): a `delay` that is negative, `NaN`, not finite, above 30 days or not a number is a `TypeError` that
 /// names `delay`; 0 and 30 days pass. A `key` of 0 or 256 bytes is a `TypeError` that names `key`.
 #[test]
