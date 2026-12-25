@@ -469,6 +469,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (27, "7c758773659ddfaf12b96014577809d01a1b36790f98cbf8bf6fea26e890b6b3"),
     // 28: ClientPackage has public_routes (G33): a test literal of react_compiler.rs changed; the step is the same.
     (28, "81b754cf34c6e5c8bc842c7adf3f50e848e1fa1c9b19380eb1b95f34decc26f9"),
+    // 29: the JSON parses of the step go through ferrobase_json (the serde_json token keys are refused).
+    (29, "a1addfba007d8b3d23f2974d72bdf105f8a8d2143bc8f2e2c8a245cca3b96f0c"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
