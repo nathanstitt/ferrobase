@@ -691,7 +691,7 @@ pub(crate) fn serve_transaction(
     // Task 2B; the primitive looks it up at the begin first): a stored key rolls the transaction back and answers its
     // stored number, or its stored refusal.
     let stop = match stop {
-        Stop::Commit(reply, claim, Some(store)) if !store.keyed.replace => {
+        Stop::Commit(reply, claim, Some(store)) if store.keyed.replace.is_none() => {
             let stored = match stored_key(&tx, &store.keyed) {
                 Ok(None) => None,
                 Ok(Some(Ok(seq))) => Some(TxReply::Committed(seq)),

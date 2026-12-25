@@ -925,6 +925,52 @@ fn after_a_divergence_a_create_with_an_id_of_the_app_updates_the_row_of_the_run(
     assert_eq!(server.title("other"), Some(Value::Text("theirs".to_string())));
 }
 
+/// The job of the two tests below: a write whose title can differ, then, when the run does not stop between them, a
+/// create with no id. `wrap` puts each write in the form of one path.
+fn server_of_a_later_create(wrap: fn(&str) -> String) -> Server {
+    let (n1, owner) = (id("n1"), id("alice"));
+    let first = wrap(&format!("create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: payload.title }})"));
+    let later = wrap(&format!("create('notes/notes', {{ owner: '{owner}', private: false, title: 'later' }})"));
+    server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    {first}
+    if (payload.stop) throw new Error('the run stops after its first write')
+    {later}
+    if (payload.fail) throw new Error('the run stops after its second write')
+    return 'ok'
+}})
+"
+    ))
+}
+
+/// Run 1 stops after its first write. Run 2 diverges there, so its create with no id is new work with a random id, and
+/// it stops after that commit. Run 3 gets that id for its create, so it replays run 2 and makes no second row.
+fn a_run_again_takes_the_id_of_the_diverged_run(server: &Server) {
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"stop\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let (after, keys) = (server.seq(), server.job_keys());
+    assert_eq!((server.count(&notes()), keys.len()), (2, 2));
+    for _ in 0..2 {
+        let events = collect_events();
+        assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+        assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+        assert_eq!((server.count(&notes()), server.seq(), server.job_keys()), (2, after, keys.clone()));
+    }
+}
+
+/// G130 (ruling b), the record path. Mutation: run 3 takes the id of its own label → a second row.
+#[test]
+fn a_run_again_takes_the_ids_of_a_replaced_record_key() {
+    a_run_again_takes_the_id_of_the_diverged_run(&server_of_a_later_create(|write| format!("await db.{write}")));
+}
+
+/// G130 (ruling b), the `db.transaction` path.
+#[test]
+fn a_run_again_takes_the_ids_of_a_replaced_transaction_key() {
+    let wrap = |write: &str| format!("await db.transaction(async (tx) => {{ await tx.{write} }})");
+    a_run_again_takes_the_id_of_the_diverged_run(&server_of_a_later_create(wrap));
+}
+
 /// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same
 /// row with full authority: that is another write, so the replay stops, and the new write updates the row of the run.
 /// Mutation: the hash has the ops only → run 2 replays the write of alice and returns `ok`.

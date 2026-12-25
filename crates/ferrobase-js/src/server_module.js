@@ -1674,7 +1674,11 @@ function writeScope(view, key) {
     return `w:${nextOrder++}`
 }
 
-/** Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from its label. */
+/**
+ * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
+ * its label. In a job run such a create says so (`generated`): at a place whose key a diverged run replaced, Rust gives
+ * it the id of that run (spec 11.4).
+ */
 function assignIds(view, ops, scope) {
     let index = 0
     for (let i = 0; i < ops.length; i++) {
@@ -1684,6 +1688,7 @@ function assignIds(view, ops, scope) {
         if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
         else if (scope !== null) label = `${scope}:${index++}`
         defineValue(op.record, 'id', makeId(label))
+        if (jobRun) defineValue(op, 'generated', true)
     }
 }
 

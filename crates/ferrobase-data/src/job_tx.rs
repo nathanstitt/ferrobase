@@ -22,6 +22,27 @@ const TAG: &[u8; 8] = b"fbjobtx\0";
 /// The start of the collection text of a delete in `_writes.created`: no collection name has it, so no create matches it.
 const DELETED: char = '-';
 
+/// The start of the collection text of the ids of a replaced key in `_writes.created`, in their order: no collection
+/// name has it, so no create and no delete matches it.
+const REUSE: char = '*';
+
+/// The `_writes.created` list of a replaced key: `created` of the key that it replaces and of the new one, so that the
+/// rows of the run stay its rows, then the ids `ids` that a run again takes at this place. The first of these entries is
+/// empty and says that the key replaced one, also with no id.
+pub(crate) fn replaced_list(created: impl IntoIterator<Item = (String, String)>, ids: &[(String, String)]) -> Vec<(String, String)> {
+    let kept: BTreeSet<(String, String)> = created.into_iter().filter(|(collection, _)| !collection.starts_with(REUSE)).collect();
+    let marked = |collection: &str, id: &str| (format!("{REUSE}{collection}"), id.to_string());
+    let reused = std::iter::once(marked("", "")).chain(ids.iter().map(|(collection, id)| marked(collection, id)));
+    kept.into_iter().chain(reused).collect()
+}
+
+/// The ids that [`replaced_list`] put in `created`; `None` for a key that replaced none.
+pub(crate) fn reused_ids(created: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+    let mut marked = created.into_iter().filter_map(|(collection, id)| Some((collection.strip_prefix(REUSE)?.to_string(), id)));
+    marked.next()?;
+    Some(marked.collect())
+}
+
 /// The `(collection, id)` of each create and of each delete of a transaction.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Touched {
@@ -39,7 +60,7 @@ impl Touched {
     /// The reverse of [`Touched::stored`].
     pub(crate) fn parse(stored: Vec<(String, String)>) -> Touched {
         let mut touched = Touched::default();
-        for (collection, id) in stored {
+        for (collection, id) in stored.into_iter().filter(|(collection, _)| !collection.starts_with(REUSE)) {
             match collection.strip_prefix(DELETED) {
                 Some(collection) => touched.deleted.insert((collection.to_string(), id)),
                 None => touched.created.insert((collection, id)),
@@ -232,6 +253,16 @@ mod tests {
         for other in [user_read("b", "member"), user_read("a", "admin"), raw_read()] {
             assert_ne!(base, hash_of(vec![(other, false)]));
         }
+    }
+
+    #[test]
+    fn a_replaced_key_keeps_its_ids_in_order_apart_from_its_rows() {
+        let pair = |name: &str| ("demo/docs".to_string(), name.to_string());
+        let first = replaced_list([pair("b")], &[pair("z"), pair("a")]);
+        assert_eq!(reused_ids(first.clone()), Some(vec![pair("z"), pair("a")]));
+        assert_eq!(Touched::parse(first.clone()).created, [pair("b")].into());
+        assert_eq!(reused_ids(replaced_list(first, &[])), Some(Vec::new()));
+        assert_eq!(reused_ids(vec![pair("b")]), None);
     }
 
     #[test]

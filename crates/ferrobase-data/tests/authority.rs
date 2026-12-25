@@ -393,6 +393,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         ),
     ),
     (
+        "database::Database::stored_job_ids",
+        Bound::Unruled("reads `_writes` only (the ids that a replaced job key stores for a run again), a table of the server"),
+    ),
+    (
         "database::Database::stored_job_answer",
         Bound::Unruled(
             "reads `_writes` only (the stored answer of a job key; the authority is part of the key's hash), a table of the server",

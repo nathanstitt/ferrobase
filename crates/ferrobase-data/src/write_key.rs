@@ -97,6 +97,9 @@ pub enum JobWriteKey {
         number: u32,
         /// The hash of what the code sent.
         written: PayloadHash,
+        /// The `(collection, id)` of each create of the write whose id the server made, in order: the key stores them,
+        /// and a run again takes them at this place (`Database::stored_job_ids`).
+        ids: Vec<(String, String)>,
     },
 }
 
@@ -120,12 +123,21 @@ impl JobWriteKey {
         self.replacing(PayloadHash::default())
     }
 
+    /// This key with the ids of a replaced key (`Replace::ids`); each other key stores none.
+    #[must_use]
+    pub fn with_ids(mut self, made: Vec<(String, String)>) -> JobWriteKey {
+        if let JobWriteKey::Replace { ids, .. } = &mut self {
+            *ids = made;
+        }
+        self
+    }
+
     /// An own key is checked by the key only, so it stays as it is.
     fn replacing(&self, written: PayloadHash) -> JobWriteKey {
         match self {
             JobWriteKey::Own { .. } => self.clone(),
             JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => {
-                JobWriteKey::Replace { job: job.clone(), number: *number, written }
+                JobWriteKey::Replace { job: job.clone(), number: *number, written, ids: Vec::new() }
             }
         }
     }
