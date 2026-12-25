@@ -1610,6 +1610,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
 
 - **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
+- **Package sources.** A `packages` holder sees the `source` of each package in `GET packages`. For an operator package from a directory, this is the path on the server.
 - **Settings.** `GET settings` gives the settings that the start of the server used, with the secrets of the server.
   - The first part of a key is its section. For `pkg.<name>.<key>`, the section is `pkg.<name>`.
   - A key is in the answer when the user holds `settings:<section>`. A secret needs `secrets:<section>`.
@@ -1648,7 +1649,7 @@ A run is the record of one long operator function. No function makes a run yet. 
 - **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
 - **Long-poll.** `GET runs/<id>` answers at once. With `?since=<rev>`, it answers at once when the run has a greater `rev`. Else it answers when the run changes. After at most 25 s, it answers `200` with the same run. A client then sends the request again with the `rev` that it got. After a wait, the server checks the credential again. An ended session or token, or a lost right, gets the answer of a new request, with no run.
 - **Limits.** A poll holds one of the 16 requests in flight of its credential while it waits. The server holds at most 256 waiting polls. A poll past this limit gets 503 `server_busy` with `Retry-After: 1`.
-- **List.** `GET runs` gives `{runs, next}`. `limit` is 1 to 100, and the default is 50. `group` keeps one operator group. `before` takes a run id, and `next` is the `before` of the next page, or `null`. Another key is 400 `invalid_request`.
+- **List.** `GET runs` gives `{runs, next}`. `limit` is 1 to 100, and the default is 50. `group` keeps one operator group. `before` takes a run id, and `next` is the `before` of the next page, or `null`. The value of `before` must be a `next` value of an earlier page. Another key is 400 `invalid_request`.
 - **Start marks.** At each start of `serve`, a `queued` or `running` run ends. A run of an ended package operation gets the state of that operation. Each other run becomes `interrupted`. The server writes one `warn` line `operator_run_interrupted` for each run. A read-only app writes one `warn` line `operator_runs_not_marked`, and the next start marks the runs. `dev` marks no runs.
 - **Retention.** The server deletes ended runs that are older than 90 days, and ended runs past the newest 10,000. It does this at each start and at each new run. It never deletes an active run.
 
