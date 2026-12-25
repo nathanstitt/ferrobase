@@ -102,7 +102,8 @@ pub fn verify(token: &str, keys: &JwkSet, expected: &Expected<'_>) -> Result<Str
     let parts: Vec<&str> = token.split('.').collect();
     let [header, payload, signature] = parts.as_slice() else { return Err(IdTokenFault::Malformed) };
     let header = object_of(header).ok_or(IdTokenFault::Malformed)?;
-    object_of(payload).ok_or(IdTokenFault::Malformed)?;
+    // The claims are read from this parse through ferrobase_json, which refuses the token keys of serde_json.
+    let claims = object_of(payload).ok_or(IdTokenFault::Malformed)?;
     BASE64URL_NOPAD.decode(signature.as_bytes()).map_err(|_| IdTokenFault::Malformed)?;
     // The `alg` is read by hand before any key is used: `none` and an HMAC algorithm never reach a verifier.
     let alg_name = header.get("alg").and_then(Value::as_str).ok_or(IdTokenFault::Alg)?;
@@ -135,7 +136,9 @@ pub fn verify(token: &str, keys: &JwkSet, expected: &Expected<'_>) -> Result<Str
     validation.validate_exp = false;
     validation.validate_nbf = false;
     validation.required_spec_claims = ["iss", "aud", "sub"].iter().map(ToString::to_string).collect::<HashSet<_>>();
-    let claims = jsonwebtoken::decode::<Value>(token, &key, &validation).map_err(|error| match error.kind() {
+    // `jsonwebtoken` checks the signature and the claims of the spec only; its own parse of the claims builds no
+    // `Value` (`IgnoredAny`), and the checks below read `claims`.
+    jsonwebtoken::decode::<serde::de::IgnoredAny>(token, &key, &validation).map_err(|error| match error.kind() {
         ErrorKind::InvalidSignature | ErrorKind::InvalidEcdsaKey | ErrorKind::InvalidEddsaKey | ErrorKind::InvalidRsaKey(_) => {
             IdTokenFault::Signature
         }
@@ -152,7 +155,6 @@ pub fn verify(token: &str, keys: &JwkSet, expected: &Expected<'_>) -> Result<Str
         },
         _ => IdTokenFault::Malformed,
     })?;
-    let claims = claims.claims;
     // `azp`: required to be the client when `aud` has more than one value; never another client.
     let audiences = match claims.get("aud") {
         Some(Value::Array(list)) => list.len(),
