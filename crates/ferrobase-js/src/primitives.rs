@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use ferrobase_data::{
     AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, FindQuery,
-    HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName,
-    Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User,
-    UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
+    HookSession, JobChecked, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants,
+    PackageName, Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply,
+    TxRequest, User, UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -1758,6 +1758,33 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 CallScope::InTransaction { published, .. } => published,
                 _ => Vec::new(),
             };
+            // G130: a transaction at an order number compares its writes with its stored key before it commits.
+            let transaction_key = match transaction_key {
+                Some(key @ JobWriteKey::Order { .. }) => {
+                    match on_handle_unclaimed(tx.clone(), TxRequest::JobCheck { key: key.clone() }).await {
+                        TxReply::JobChecked(JobChecked::New) => Some(key),
+                        TxReply::JobChecked(JobChecked::Differs) => {
+                            if let Some(run) = &outside.job {
+                                run.diverges(&key, &error("key_reused", "other writes at this place"));
+                            }
+                            None
+                        }
+                        TxReply::JobChecked(JobChecked::Same(stored)) => {
+                            // The publishes of this run go with its writes: the first run sent them.
+                            return match on_handle(tx, TxRequest::Rollback, outside).await {
+                                TxReply::Done => Answer::Replayed(stored),
+                                other => Answer::Reply(other),
+                            };
+                        }
+                        TxReply::JobChecked(JobChecked::Refused(refusal)) => {
+                            let _rolled_back = on_handle(tx, TxRequest::Rollback, outside).await;
+                            return Answer::Reply(TxReply::Failed(refusal));
+                        }
+                        other => return Answer::Reply(other),
+                    }
+                }
+                own => own,
+            };
             let commit = transaction_key.map(|key| JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) });
             let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
             if matches!(reply, TxReply::Committed(_)) {
@@ -1781,8 +1808,17 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             };
             match begin(outside, actor.as_ref(), bound.is_some()).await {
                 Ok(tx) => {
-                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
-                    TxReply::Done
+                    let tx = Arc::new(tx);
+                    let marked = match &job_key {
+                        Some(key @ JobWriteKey::Order { .. }) => {
+                            on_handle_unclaimed(tx.clone(), TxRequest::JobBegin { key: key.clone() }).await
+                        }
+                        _ => TxReply::Done,
+                    };
+                    if marked == TxReply::Done {
+                        *scope = CallScope::InTransaction { tx, key: job_key, bound, published: Vec::new() };
+                    }
+                    marked
                 }
                 Err(refusal) => TxReply::Failed(refusal),
             }
@@ -2023,8 +2059,9 @@ enum Stored {
 }
 
 /// Looks the key of a `db.transaction` of a job run up at its begin, before its callback runs (spec 11.4), on a reader
-/// connection: a stored answer is the answer, and the callback does not run again; a stored refusal is the refusal; a
-/// record write at the order number is a divergence, and the transaction begins with no key.
+/// connection: for an own key a stored answer is the answer, and the callback does not run again; a stored refusal is
+/// the refusal. A record write at an order number is a divergence, and the transaction begins with no key. A stored
+/// transaction at an order number runs again, and its writes are compared at its commit (G130).
 async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Result<Stored, DbError> {
     let (Some(key), Some(run)) = (key, outside.job.clone()) else {
         return Ok(Stored::Begin(None));
@@ -2051,6 +2088,12 @@ async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> 
     let answer = blocking(move || Ok(tx.request_claimed(request, held))).await.unwrap_or_else(TxReply::Failed);
     drop(claim);
     answer
+}
+
+/// A request of a job transaction that changes nothing (`JobBegin`, `JobCheck`), with no claim: the claim of the
+/// request of the call begins one time, and the `Commit` or the `Rollback` after it takes it.
+async fn on_handle_unclaimed(tx: Arc<TxHandle>, request: TxRequest) -> TxReply {
+    blocking(move || Ok(tx.request(request))).await.unwrap_or_else(TxReply::Failed)
 }
 
 /// The refusal of a session that did not come in time.
@@ -2278,6 +2321,10 @@ async fn outside_request(
         }
         // As the seed requests: `parse` makes it only as `Request::BuildDone`.
         TxRequest::BuildDone { .. } => Err(unavailable("db", ONLY_A_BUILD_HOOK)),
+        // As the seed requests: `parse` makes none; `serve_parsed` sends them on the handle of a job's transaction.
+        TxRequest::JobBegin { .. } | TxRequest::JobCheck { .. } => {
+            Err(unavailable("db", "the requests of a job transaction work only in that transaction"))
+        }
     };
     answer.unwrap_or_else(TxReply::Failed)
 }
@@ -2551,6 +2598,8 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
+        // Served by the commit of `serve_parsed`: server code sends no such request.
+        TxReply::JobChecked(_) => Ok(error_value(&error("server_error", "the check of a job transaction was not served"))),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value

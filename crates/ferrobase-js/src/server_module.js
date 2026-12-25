@@ -2791,9 +2791,11 @@ function inCallOnly(name, run) {
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
  * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
- * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B), which Rust looks up at the begin: when the
- * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
- * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
+ * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B; spec 11.4). When an own key holds an
+ * answer, `run` does not run again. At an order number `run` runs again, and Rust compares its writes at the commit
+ * (G130): the same writes are rolled back, and other writes commit. In both replays the result is the JSON value of
+ * `run`'s result in the run that committed. So in a job run the result of `run` must be JSON: the commit stores it with
+ * the key.
  */
 function transactionOf(P, view, caller, fullName, actor = null) {
     // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
@@ -2829,7 +2831,9 @@ function transactionOf(P, view, caller, fullName, actor = null) {
         }
         openTransactions--
         txScope = null
-        await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        const committed = await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        // A run again that wrote what the first run wrote was rolled back: the result is that of the first run.
+        if (committed.replayed !== undefined) return JSONParse(committed.replayed)
         return result
     }
 }

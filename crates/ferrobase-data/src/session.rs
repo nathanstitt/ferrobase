@@ -677,6 +677,32 @@ pub enum TxRequest {
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
+    /// The first request of the transaction of a job run at an order number (G130): the writer keeps the hash of each
+    /// write of the transaction for its key, and when the key is stored (a run again), a create of a row that the first
+    /// run created here updates it and a delete of a row that is gone does nothing. The answer is [`TxReply::Done`].
+    JobBegin {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+    /// Before the commit of such a transaction: compares its writes with the stored key. The answer is
+    /// [`TxReply::JobChecked`].
+    JobCheck {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+}
+
+/// What the key of a `db.transaction` of a job run says about the writes of its run again (G130).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobChecked {
+    /// The key is not stored: commit with it.
+    New,
+    /// The same writes are stored: roll back. The answer is the stored JSON text of the result of the callback.
+    Same(String),
+    /// The same writes are stored as a refusal: roll back and give it.
+    Refused(DbError),
+    /// Other writes are stored: the run diverged. Commit with no key.
+    Differs,
 }
 
 impl TxRequest {
@@ -688,7 +714,9 @@ impl TxRequest {
             | TxRequest::Find { .. }
             | TxRequest::Aggregate { .. }
             | TxRequest::Check { .. }
-            | TxRequest::SeedOwned { .. } => OpKind::Read,
+            | TxRequest::SeedOwned { .. }
+            | TxRequest::JobBegin { .. }
+            | TxRequest::JobCheck { .. } => OpKind::Read,
             TxRequest::Kv(op) if !op.writes() => OpKind::Read,
             TxRequest::Write { .. }
             | TxRequest::Sql { .. }
@@ -728,6 +756,8 @@ pub enum TxReply {
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).
     Committed(u64),
+    /// The answer of `JobCheck`.
+    JobChecked(JobChecked),
     /// The request failed.
     Failed(DbError),
 }

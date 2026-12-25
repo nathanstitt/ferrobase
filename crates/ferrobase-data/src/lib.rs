@@ -25,6 +25,7 @@ pub mod files;
 pub mod grants;
 pub mod guard;
 pub mod hook_input;
+mod job_tx;
 mod jobs;
 pub mod keys;
 mod kv;
@@ -140,8 +141,8 @@ pub use seat::{SeatHook, SeatScript};
 pub use server_read::{ByteStop, FindQuery, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
-    HookTable, JobCommit, Limit, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest,
-    TxServer, WriteSource, Written, call_backstop, hook_wall_default, write_error,
+    HookTable, JobChecked, JobCommit, Limit, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply,
+    TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

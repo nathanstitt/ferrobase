@@ -1236,12 +1236,15 @@ pub(crate) fn raw_on_writer(
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
     ends: &Ends,
-) -> Result<Vec<SqlRow>, RawFailure> {
+) -> Result<(Vec<SqlRow>, bool), RawFailure> {
     let start = feed.capture.recorded();
+    let mut writes = false;
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
     let triggers = scope.map(|scope| (scope, feed.triggers));
-    let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers)
-        .and_then(|prepared| prepared.run(Some(feed.capture)));
+    let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers).and_then(|prepared| {
+        writes = !prepared.readonly();
+        prepared.run(Some(feed.capture))
+    });
     // Over the cap the capture keeps no more rows, so this comes before each read of them.
     feed.capture.check().map_err(RawFailure::Fatal)?;
     let result = result
@@ -1258,7 +1261,7 @@ pub(crate) fn raw_on_writer(
     match result {
         Ok(rows) => {
             conn.execute_batch(&format!("RELEASE {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-            Ok(rows)
+            Ok((rows, writes))
         }
         Err(error) => {
             conn.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
@@ -1308,7 +1311,7 @@ pub(crate) fn run_sql_command(
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
     let statement = (command.text.as_str(), command.params.as_slice(), command.scope.as_ref());
-    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, &Ends::default()).map_err(RawFailure::into_db_error)?;
+    let (rows, _) = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, &Ends::default()).map_err(RawFailure::into_db_error)?;
     if !has_net_change(feed) {
         // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
         // is dropped.

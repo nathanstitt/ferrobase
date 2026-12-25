@@ -328,8 +328,8 @@ fn an_own_key_takes_no_number() {
     assert_eq!(server.count(&authors()), 1);
 }
 
-/// K5: a `db.transaction` is one write with one key: in a run again its key is found at the begin, the callback does
-/// not run, and nothing is written (one n4, one job of the enqueue).
+/// K5: a `db.transaction` is one write with one key: a run again that writes the same ops writes nothing (one n4, one
+/// job of the enqueue).
 #[test]
 fn a_transaction_is_one_write_keyed_at_its_commit() {
     let (n4, owner) = (id("n4"), id("alice"));
@@ -337,7 +337,7 @@ fn a_transaction_is_one_write_keyed_at_its_commit() {
         "jobs.define('other', () => {{}})
 jobs.define('tx', async () => {{
     await db.transaction(async (tx) => {{
-        if ((await tx.get('notes/notes', '{n4}')) === null) await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
+        await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
         await jobs.enqueue('other', {{}})
     }})
     return 'ok'
@@ -520,12 +520,12 @@ fn an_own_key_is_checked_by_the_key_only() {
     assert_eq!((server.count(&authors()), server.seq()), (1, after));
 }
 
-/// P4 (review of Task 2B; spec 11.4): the key of a `db.transaction` is looked up at its begin. A stored answer is the
-/// answer: the callback does not run again, so no hook and no guard of its writes runs again, and `db.transaction`
-/// returns the result of the first run. Mutation: the key is looked up at the commit only → the callback runs again
-/// (two marks `body`).
+/// P4 (review of Task 2B; spec 11.4): the job's own key of a `db.transaction` is looked up at its begin. A stored
+/// answer is the answer: the callback does not run again, so no hook and no guard of its writes runs again, and
+/// `db.transaction` returns the result of the first run. Mutation: the key is looked up at the commit only → the
+/// callback runs again (two marks `body`).
 #[test]
-fn a_transaction_with_a_stored_key_does_not_run_its_callback_again() {
+fn a_transaction_with_a_stored_own_key_does_not_run_its_callback_again() {
     let (n4, owner) = (id("n4"), id("alice"));
     let server = server(&format!(
         "hooks.before('notes/notes', 'create', async () => {{ __test.mark('hook') }})
@@ -534,7 +534,7 @@ jobs.define('tx', async ({{ payload }}) => {{
         __test.mark('body')
         await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
         return {{ made: 'n4' }}
-    }})
+    }}, {{ key: 'own-tx-write-key-0001' }})
     if (payload.fail) throw new Error('the run fails after its transaction')
     return result
 }})
@@ -546,6 +546,111 @@ jobs.define('tx', async ({{ payload }}) => {{
     assert_eq!(server.run("tx", "{\"fail\":false}"), Ok("{\"made\":\"n4\"}".to_string()));
     assert_eq!((server.marks("body"), server.marks("hook")), (1, 1), "the callback or its hook ran again");
     assert_eq!((server.count(&notes()), server.seq()), (1, after));
+}
+
+/// G130: a loop that reads what remains and deletes it, one `db.transaction` for each batch, is cut at the time limit of
+/// its call. The run again reads other rows at the same places: each transaction is new work and commits. Mutation: the
+/// place alone answers for a transaction → the run again skips the first ten batches of the remaining rows.
+#[test]
+fn a_job_loop_cut_at_its_limit_and_run_again_deletes_every_row() {
+    const BATCH: usize = 1000;
+    const ROWS: usize = 20 * BATCH;
+    let call_limit = Duration::from_secs(1);
+    let server = server_with(
+        &format!(
+            "jobs.define('sweep', async ({{ payload }}) => {{
+    let after = ''
+    for (let batch = 0; ; batch++) {{
+        if (payload.cut && batch === 10) await __test.wait('cut')
+        const rows = await db.find('notes/notes', {{ where: {{ id: {{ _gt: after }} }}, orderBy: [{{ field: 'id', direction: 'asc' }}], limit: {BATCH} }})
+        if (rows.length === 0) return 'ok'
+        await db.transaction(async (tx) => {{ await tx.batch(rows.map((row) => ({{ delete: 'notes/notes', id: row.id }}))) }})
+        after = rows[rows.length - 1].id
+    }}
+}})
+"
+        ),
+        PoolSettings { call_limit, ..settings() },
+    );
+    for first in (0..ROWS).step_by(BATCH) {
+        let rows = (first..first + BATCH).map(|number| note(&format!("row{number}"), "row")).collect();
+        server.db.write_as(&Authority::Full, rows).unwrap();
+    }
+    let runtime = tokio_runtime();
+    let job = server.job_run(&runtime, JOB, "sweep", "{\"cut\":true}");
+    seen(&server.pool, "wait:cut");
+    server.timer.advance_wall(ferrobase_js::call_backstop(call_limit));
+    server.pool.wake_limits_for_tests();
+    assert_eq!(within_guard(&job, "the end of run 1"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(server.count(&notes()), ROWS - 10 * BATCH);
+    assert_eq!(server.run("sweep", "{\"cut\":false}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.count(&notes()), 0, "rows remain after the run again");
+}
+
+/// G130: a run again whose transaction writes the same ops runs its callback, commits nothing and gets the stored
+/// answer: also for a create with an id of the run or of the app, and for a delete of the row that the first run deleted.
+#[test]
+fn a_rerun_that_writes_the_same_ops_does_not_write_twice() {
+    let (old, own, owner) = (id("old"), id("own"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('same', async ({{ payload }}) => {{
+    const result = await db.transaction(async (tx) => {{
+        __test.mark('body')
+        await tx.create('notes/notes', {{ owner: '{owner}', private: false, title: 'run id' }})
+        await tx.create('notes/notes', {{ id: '{own}', owner: '{owner}', private: false, title: 'app id' }})
+        await tx.delete('notes/notes', '{old}')
+        return {{ run: payload.run }}
+    }})
+    if (payload.run === 1) throw new Error('the run fails after its transaction')
+    return result
+}})
+"
+    ));
+    server.db.write_as(&Authority::Full, vec![note("old", "old")]).unwrap();
+    assert!(matches!(server.run("same", "{\"run\":1}"), Err(CallError::Thrown { .. })));
+    let (after, keys) = (server.seq(), server.job_keys());
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "same", "{\"run\":2}"), Ok("{\"run\":1}".to_string()));
+    assert_eq!((server.marks("body"), server.seq()), (2, after));
+    assert_eq!((server.count(&notes()), server.job_keys()), (2, keys));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+}
+
+/// G130: transactions with the same ops replay; the first one with other ops diverges, one time, and it and each later
+/// one commit. Its create has the id that the first run made at that place, so it updates that row (spec 11.4).
+#[test]
+fn a_rerun_with_some_same_and_some_new_transactions() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "jobs.define('some', async ({{ payload }}) => {{
+    for (const title of payload.titles) {{
+        await db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{owner}', private: false, title }}) }})
+    }}
+    if (payload.fail) throw new Error('the run fails after its transactions')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("some", "{\"titles\":[\"a\",\"b\",\"c\"],\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let keys = server.job_keys();
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "some", "{\"titles\":[\"a\",\"b\",\"x\",\"d\"],\"fail\":false}"), Ok("\"ok\"".to_string()));
+    let mut titles: Vec<String> = server
+        .db
+        .find_records(&Authority::Full, &notes(), None, &[], None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.get("title") {
+            Some(Value::Text(title)) => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["a", "b", "d", "x"]);
+    assert_eq!(server.job_keys(), keys, "a transaction after the divergence stored a key");
+    let diverged = events.named("job_replay_diverged");
+    assert_eq!(diverged.len(), 1, "{:?}", events.all());
+    assert_eq!(diverged[0].field("place"), Some("2"));
 }
 
 /// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same

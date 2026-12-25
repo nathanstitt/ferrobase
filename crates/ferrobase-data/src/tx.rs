@@ -20,13 +20,17 @@ use crate::{
     database::{
         Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
         aggregate_on, apply, begin_batch, check_answer_size, finish_batch, log_slow, run_before_commit, store_keyed_refusal,
-        store_unchanged, stored_key, transaction_gone, write_storage,
+        store_unchanged, stored_key, stored_transaction_on, transaction_gone, write_storage,
     },
+    job_tx::{self, JobTx},
     names::{CollectionName, PackageName, RowId},
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{FindQuery, find_shaped_on, get_on},
-    session::{DbError, HookAuthority, HookSession, Limit, OpKind, Origin, TxReply, TxRequest, TxServer, WriteSource},
+    session::{
+        DbError, HookAuthority, HookSession, JobChecked, JobCommit, Limit, OpKind, Origin, TxReply, TxRequest, TxServer, WriteSource,
+    },
+    write_key::JobWriteKey,
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -100,6 +104,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             {
                 Some(unavailable("a guard reads only as its caller: use the caller's view"))
             }
+            TxRequest::JobBegin { .. } | TxRequest::JobCheck { .. } => Some(unavailable("a guard has no key of a job transaction")),
             TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Aggregate { .. } | TxRequest::Check { .. } => None,
         }
     }
@@ -157,7 +162,67 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::AuditEvent(event) => self.event(event),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
+            TxRequest::JobBegin { .. } | TxRequest::JobCheck { .. } if self.outer.is_some() => {
+                unavailable("a hook has no key of a job transaction")
+            }
+            TxRequest::JobBegin { key } => match stored_transaction_on(conn, &key) {
+                Ok(stored) => {
+                    self.w.batch.job = Some(JobTx::new(stored.map(|stored| stored.created)));
+                    TxReply::Done
+                }
+                Err(error) => self.failure(error),
+            },
+            TxRequest::JobCheck { key } => self.job_check(&key),
         }
+    }
+
+    /// Compares the writes of the transaction with what `key` stores (G130).
+    fn job_check(&mut self, key: &JobWriteKey) -> TxReply {
+        let writes = self.w.batch.job.as_ref().map_or_else(|| JobTx::default().hash(), JobTx::hash);
+        let keyed = Keyed::job_transaction(key, writes);
+        let checked = match stored_key(self.w.conn, &keyed) {
+            Ok(None) => JobChecked::New,
+            Ok(Some(Ok(_))) => match stored_transaction_on(self.w.conn, key) {
+                Ok(stored) => JobChecked::Same(stored.map_or_else(|| "null".to_string(), |stored| stored.result)),
+                Err(error) => return self.failure(error),
+            },
+            Ok(Some(Err(WriteError::KeyReused))) => {
+                if let Some(updates) = self.w.batch.job.as_ref().map(|job| job.as_updates).filter(|updates| *updates > 0) {
+                    tracing::warn!(
+                        request_id = %self.origin.request_id,
+                        creates = updates,
+                        "job_create_as_update: creates of a transaction of a run again met rows of the run; they update those rows"
+                    );
+                }
+                JobChecked::Differs
+            }
+            Ok(Some(Err(refusal))) => JobChecked::Refused(DbError::from(&refusal)),
+            Err(error) => return self.failure(error),
+        };
+        TxReply::JobChecked(checked)
+    }
+
+    /// `dispatch_in_time` of a request of an explicit transaction of a job run: its writes go into the hash of its key.
+    /// The requests of a hook (`outer` is set) are no writes of the job.
+    fn dispatch_of_job(&mut self, mut request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        if self.outer.is_some() || self.w.batch.job.is_none() {
+            return self.dispatch_in_time(request, session);
+        }
+        let written = job_tx::written(&request);
+        let raw = matches!(request, TxRequest::Sql { .. }).then_some(self.w.batch.raw_writes);
+        if let Some(mut job) = self.w.batch.job.take() {
+            job.adjust(self.w, &mut request);
+            self.w.batch.job = Some(job);
+        }
+        let reply = self.dispatch_in_time(request, session);
+        let read_only = raw.is_some_and(|before| before == self.w.batch.raw_writes);
+        if let (Some(job), Some(written)) = (self.w.batch.job.as_mut(), written)
+            && !read_only
+            && !matches!(reply, TxReply::Failed(_))
+        {
+            job.add(written);
+        }
+        reply
     }
 
     /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
@@ -229,7 +294,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
         let start = self.w.feed.capture.recorded();
         match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer, &self.w.ends) {
-            Ok(rows) => TxReply::SqlRows(rows),
+            Ok((rows, writes)) => {
+                self.w.batch.raw_writes += usize::from(writes);
+                TxReply::SqlRows(rows)
+            }
             Err(RawFailure::Refused(error)) => {
                 // The savepoint undid the statement's changes, and the capture forgot them.
                 self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
@@ -413,7 +481,7 @@ impl TxServer for TxScope<'_, '_, '_> {
         let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
         let reply = match injected {
             Some(error) => self.failure(error),
-            None => self.dispatch_in_time(request, session),
+            None => self.dispatch_of_job(request, session),
         };
         match transaction_gone(self.w.conn) {
             Some(gone) => self.fail(gone),
@@ -464,10 +532,27 @@ pub(crate) enum Ended {
 
 /// Why the loop of an explicit transaction stopped.
 enum Stop {
-    /// The commit, with the claim of its request, and the key of the transaction of a job run with the JSON text of the
-    /// result of its callback (the answer that the key stores).
-    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<(Keyed, String)>),
+    /// The commit, with the claim of its request, and for the transaction of a job run what its key stores.
+    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<Box<JobStore>>),
     Rollback(Option<Sender<TxReply>>),
+}
+
+/// What the key of the transaction of a job run stores at its commit.
+struct JobStore {
+    keyed: Keyed,
+    /// The JSON text of the result of the callback: the answer of the key.
+    result: String,
+    /// The creates, for a key at an order number (`job_answers_hold`).
+    created: Option<String>,
+}
+
+/// The [`JobStore`] of `commit` with the writes `job`.
+fn job_store(commit: JobCommit, job: &JobTx) -> Result<Box<JobStore>, WriteError> {
+    let created = matches!(commit.key, JobWriteKey::Order { .. })
+        .then(|| serde_json::to_string(&job.created))
+        .transpose()
+        .map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
+    Ok(Box::new(JobStore { keyed: Keyed::job_transaction(&commit.key, job.hash()), result: commit.result, created }))
 }
 
 /// Rolls `tx` back and logs a failure. The writer loop then checks that the connection has no open transaction.
@@ -561,7 +646,15 @@ pub(crate) fn serve_transaction(
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
                     let _ = reply.send(answer);
                 }
-                None => break Stop::Commit(reply, claim, key.map(|commit| (Keyed::job_transaction(&commit.key), commit.result))),
+                None => {
+                    let job = w.batch.job.take().unwrap_or_default();
+                    match key.map(|commit| job_store(commit, &job)).transpose() {
+                        Ok(store) => break Stop::Commit(reply, claim, store),
+                        Err(error) => {
+                            let _ = reply.send(TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(error))));
+                        }
+                    }
+                }
             },
             // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
             TxRequest::Rollback => break Stop::Rollback(Some(reply)),
@@ -575,8 +668,8 @@ pub(crate) fn serve_transaction(
     // Task 2B; the primitive looks it up at the begin first): a stored key rolls the transaction back and answers its
     // stored number, or its stored refusal.
     let stop = match stop {
-        Stop::Commit(reply, claim, Some((keyed, result))) => {
-            let stored = match stored_key(&tx, &keyed) {
+        Stop::Commit(reply, claim, Some(store)) => {
+            let stored = match stored_key(&tx, &store.keyed) {
                 Ok(None) => None,
                 Ok(Some(Ok(seq))) => Some(TxReply::Committed(seq)),
                 Ok(Some(Err(error))) | Err(error) => Some(TxReply::Failed(DbError::from(&error))),
@@ -586,7 +679,7 @@ pub(crate) fn serve_transaction(
                 let _ = reply.send(answer);
                 return Ended::RolledBack;
             }
-            Stop::Commit(reply, claim, Some((keyed, result)))
+            Stop::Commit(reply, claim, Some(store))
         }
         stop => stop,
     };
@@ -615,7 +708,7 @@ pub(crate) fn serve_transaction(
     };
     // The key of a job transaction stores the result of its callback: one that does not fit fails the transaction.
     let refused = match (&stop, refused) {
-        (Stop::Commit(_, _, Some((_, result))), None) => check_answer_size(Some(result), None).err(),
+        (Stop::Commit(_, _, Some(store)), None) => check_answer_size(Some(&store.result), store.created.as_deref()).err(),
         (_, refused) => refused,
     };
     log_slow(&batch.clock, &limits, origin);
@@ -629,8 +722,8 @@ pub(crate) fn serve_transaction(
             tracing::warn!(request_id = %origin.request_id, code = error.code(), "{cause}; it is rolled back");
             roll_back(tx, origin);
             // A decided refusal is the answer of the key, as for a record write.
-            if let Some((keyed, _)) = keyed.filter(|_| error.is_decided()) {
-                store_keyed_refusal(conn, &keyed, at, &error);
+            if let Some(store) = keyed.filter(|_| error.is_decided()) {
+                store_keyed_refusal(conn, &store.keyed, at, &error);
             }
             let _ = reply.send(TxReply::Failed(DbError::from(&error)));
             Ended::RolledBack
@@ -656,8 +749,8 @@ pub(crate) fn serve_transaction(
             });
             match number {
                 Ok(seq) => {
-                    if let Some((keyed, result)) = keyed {
-                        store_unchanged(conn, &keyed, seq, Some(&result), at);
+                    if let Some(store) = keyed {
+                        store_unchanged(conn, &store.keyed, seq, Some(&store.result), at);
                     }
                     Ended::Unchanged { seq, reply }
                 }
@@ -669,13 +762,16 @@ pub(crate) fn serve_transaction(
         }
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
         (Stop::Commit(reply, claim, keyed), None) => {
-            let (key, result) = keyed.map_or((None, None), |(keyed, result)| (Some(keyed), Some(result)));
             let stamp_end = Some((end, tools.timer.as_ref()));
-            // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
-            let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
+            // A transaction stores its callback's result, and its creates.
+            let stored = crate::database::StoredAnswer {
+                answer: keyed.as_ref().map(|store| store.result.as_str()),
+                created: keyed.as_ref().and_then(|store| store.created.as_deref()),
+            };
+            let key = keyed.as_ref().map(|store| &store.keyed);
             let actor = crate::audit::AuditActor::of(origin);
             let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit, origin, authority) {
+            match finish_batch(tx, feed, batch.seq, at, key, stored, stamp_end, claim.as_deref(), audit, origin, authority) {
                 Ok(seq) => Ended::Committed { seq, reply },
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.

@@ -59,7 +59,6 @@ use crate::{
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
     write_key::{JobWriteKey, PayloadHash, WriteKey, job_write_hash, own_key_hash, payload_hash},
 };
-use sha2::{Digest, Sha256};
 
 /// The readers that the open makes, by default ([`Readers::open`]).
 const READERS: usize = 4;
@@ -2273,6 +2272,10 @@ pub(crate) struct Batch {
     /// The events of packages that the commit writes as audit rows (`crate::audit::write_rows`): the transaction commits
     /// when it has one, also with no other change. At most [`crate::audit::MAX_AUDIT_EVENTS`].
     pub(crate) events: Vec<crate::audit::AuditEvent>,
+    /// The writes of the explicit transaction of a job run at an order number (`TxRequest::JobBegin`).
+    pub(crate) job: Option<crate::job_tx::JobTx>,
+    /// The raw statements of the transaction that can write: a raw statement that only reads is no write of a job.
+    pub(crate) raw_writes: usize,
 }
 
 impl Batch {
@@ -2288,6 +2291,8 @@ impl Batch {
             seeded_written: 0,
             build_marks: 0,
             events: Vec::new(),
+            job: None,
+            raw_writes: 0,
         }
     }
 
@@ -3185,12 +3190,12 @@ impl Keyed {
         Keyed::job(key, hash)
     }
 
-    /// The key of a `db.transaction` of a job run: an own key is checked by the key only; an order number by a fixed
-    /// hash (`transaction_hash`), so that a record write at its place is another write.
-    pub(crate) fn job_transaction(key: &JobWriteKey) -> Keyed {
+    /// The key of a `db.transaction` of a job run: an own key is checked by the key only; an order number by the hash
+    /// `writes` of what the transaction wrote (`crate::job_tx`; G130).
+    pub(crate) fn job_transaction(key: &JobWriteKey, writes: PayloadHash) -> Keyed {
         let hash = match key {
             JobWriteKey::Own { .. } => own_key_hash(),
-            JobWriteKey::Order { .. } => transaction_hash(),
+            JobWriteKey::Order { .. } => writes,
         };
         Keyed::job(key, hash)
     }
@@ -3223,17 +3228,35 @@ pub(crate) fn stored_key(conn: &Connection, keyed: &Keyed) -> Result<Option<Resu
     }))
 }
 
+/// What the key of a `db.transaction` of a job run at an order number holds, read on the writer.
+pub(crate) struct StoredTransaction {
+    /// The `(collection, id)` of each create of the run that committed it.
+    pub(crate) created: BTreeSet<(String, String)>,
+    /// The JSON text of the result of its callback (`null` for none).
+    pub(crate) result: String,
+}
+
+/// The [`StoredTransaction`] of the key `key`: `None` when the key is not stored.
+pub(crate) fn stored_transaction_on(conn: &Connection, key: &JobWriteKey) -> Result<Option<StoredTransaction>, WriteError> {
+    let keyed = Keyed::job_transaction(key, PayloadHash::default());
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row("SELECT created, answer FROM _writes WHERE user = ?1 AND key = ?2", [keyed.user.id.as_str(), keyed.key.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(write_storage)?;
+    let Some((created, result)) = row else { return Ok(None) };
+    let created = match created {
+        Some(text) => ferrobase_json::from_str(&text)
+            .map_err(|error| write_storage(format!("the stored creates of a job write key do not parse: {error}")))?,
+        None => BTreeSet::new(),
+    };
+    Ok(Some(StoredTransaction { created, result: result.unwrap_or_else(|| "null".to_string()) }))
+}
+
 /// `store_refusal` of the key `keyed`.
 pub(crate) fn store_keyed_refusal(conn: &mut Connection, keyed: &Keyed, at: i64, error: &WriteError) {
     store_refusal(conn, &keyed.user, &keyed.key, &keyed.hash, at, error);
-}
-
-/// The payload hash of the key of a `db.transaction` of a job run: a fixed value. What a transaction writes can depend on
-/// what it reads, which a run again changes (a row that the first run made), so the key of a transaction says only that
-/// it committed; a record write at the same place has another hash (`job_write_hash`) and is `key_reused`, which the
-/// job run takes as a divergence (spec 11.4).
-fn transaction_hash() -> PayloadHash {
-    Sha256::digest(b"ferrobase job transaction").into()
 }
 
 /// How a batch ended.
@@ -10364,10 +10387,9 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
-    /// True when a create of a stored record write of the job `job` made the record `id` of `collection` (review 4 of
-    /// 3a, item 1; review 5, items 3 and 4): the row was made by a run of this job. Only the creates of a record write
-    /// count (`_writes.created`): the answer of an update, of a find or of a transaction never counts, also when it
-    /// holds the id, and a create in another collection does not count. The keys are read at the order numbers 0, 1,
+    /// True when a create of a stored record write or transaction of the job `job` made the record `id` of `collection`
+    /// (review 4 of 3a, item 1; review 5, items 3 and 4): the row was made by a run of this job. Only creates count (`_writes.created`): the answer of an update, of a find or of a callback never counts,
+    /// also when it holds the id, and a create in another collection does not count. The keys are read at the order numbers 0, 1,
     /// 2, … up to the first number with no stored key. A write that failed with an error that is not stored
     /// (`server_error`, for example) leaves a gap: the rows of the writes after it are not found, and a create of such
     /// an id stays a create (it fails with the error that the id exists; it never overwrites a row).
@@ -10436,20 +10458,26 @@ impl Database {
         }))
     }
 
-    /// The stored answer of the key `key` of a `db.transaction` of a job run, read on a reader connection: `None` when
-    /// the key is not stored; else the JSON text of the result of the transaction's callback (`null` when none is
-    /// stored), or the stored refusal (as [`WriteError::Stored`]), or `KeyReused` when another write is stored at the
-    /// order number. The primitive reads it at the begin, so that a run again does not run the callback (spec 11.4).
+    /// What the key `key` of a `db.transaction` of a job run holds at its begin, read on a reader connection. An own key
+    /// that is stored gives the JSON text of the result of the transaction's callback (`null` when none is stored), or
+    /// the stored refusal (as [`WriteError::Stored`]): the callback does not run again. An order number gives
+    /// `KeyReused` when a record write or an event write is stored there; else `None`, also for a stored transaction,
+    /// whose callback runs again (`TxRequest::JobCheck`; G130).
     ///
     /// # Errors
     ///
     /// As [`Database::stored_answer`].
     pub fn stored_job_transaction(&self, key: &JobWriteKey) -> Result<Option<Result<String, WriteError>>, QueryError> {
-        let keyed = Keyed::job_transaction(key);
-        Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| {
-            let result = stored.answer.clone().unwrap_or_else(|| "null".to_string());
-            replay(stored, &keyed.hash).map(|_| result)
-        }))
+        let keyed = Keyed::job_transaction(key, PayloadHash::default());
+        let Some(stored) = self.read_stored(&keyed.user, &keyed.key)? else { return Ok(None) };
+        Ok(match key {
+            JobWriteKey::Own { .. } => {
+                let result = stored.answer.clone().unwrap_or_else(|| "null".to_string());
+                Some(replay(stored, &keyed.hash).map(|_| result))
+            }
+            JobWriteKey::Order { .. } if crate::job_tx::is_transaction_hash(&stored.hash) => None,
+            JobWriteKey::Order { .. } => Some(Err(WriteError::KeyReused)),
+        })
     }
 
     /// Stores `error`, a refusal of a guard of a job write of `ops` with `authority`, under the job key `key`, as
