@@ -1871,10 +1871,14 @@ fn mark_watches(watches: &mut BTreeMap<String, Watch>, commit: &Commit, schema: 
     if watches.is_empty() {
         return false;
     }
+    // A bulk commit has many rows of one collection: each watched collection is checked one time.
     let touched: BTreeSet<&CollectionName> = commit
         .changes
         .iter()
         .map(|change| &change.collection)
+        .filter(|collection| watches.values().any(|watch| watch.names.contains(*collection)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .filter(|collection| watch_refusal(schema, collection, user).is_none())
         .collect();
     let mut marked = false;
@@ -4771,18 +4775,25 @@ impl Connection {
         vec![ServerMessage::Watching { id, refused }]
     }
 
-    /// The end of a window of change signals: one `changed` for each watch with a commit in it.
+    /// The end of a window of change signals: one `changed` for each watch with a commit in it. The rules can change
+    /// while the window is open, so each name is checked again (`watch_refusal`); with no database, nothing goes out.
     fn signal_frames(&mut self) -> Vec<ServerMessage> {
         self.signal_due = None;
+        let Ok(database) = self.database() else { return Vec::new() };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let schema = database.schema();
+        let user = &session.user;
         session
             .watches
             .iter_mut()
-            .filter(|(_, watch)| !watch.pending.is_empty())
-            .map(|(id, watch)| {
-                let mut collections: Vec<String> = std::mem::take(&mut watch.pending).iter().map(ToString::to_string).collect();
+            .filter_map(|(id, watch)| {
+                let mut collections: Vec<String> = std::mem::take(&mut watch.pending)
+                    .iter()
+                    .filter(|name| watch_refusal(&schema, name, user).is_none())
+                    .map(ToString::to_string)
+                    .collect();
                 collections.sort_unstable();
-                ServerMessage::Changed { id: id.clone(), collections }
+                (!collections.is_empty()).then(|| ServerMessage::Changed { id: id.clone(), collections })
             })
             .collect()
     }

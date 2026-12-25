@@ -5,7 +5,7 @@
 //! `changed` is of that write.
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, NextGeneration};
+use ferrobase_data::{CollectionName, NextGeneration, Schema};
 use ferrobase_js::PoolSettings;
 use ferrobase_sync::{
     auth::SessionKind,
@@ -235,9 +235,7 @@ async fn a_read_rule_that_refuses_the_user_is_forbidden() {
 #[tokio::test]
 async fn a_spared_socket_gets_no_signal_after_an_operation_removes_its_read_rule() {
     let server = serve().await;
-    let mut alice = Client::connect_raw(server.port).await;
-    alice.send(json!({"t": "hello", "protocol": 9, "token": TestAuthenticator::token(&test_id("alice")), "platform": "ios"})).await;
-    assert_eq!(alice.next().await["t"], "ready");
+    let mut alice = connect_ios(&server).await;
     watched(&mut alice, "w1", &[NOTES, MARKS, PINS]).await;
     server.write_full(insert(NOTES, "n1", "alice")).unwrap();
     assert_eq!(after_commits(&mut alice).await, changed("w1", &[NOTES]));
@@ -247,6 +245,24 @@ async fn a_spared_socket_gets_no_signal_after_an_operation_removes_its_read_rule
     let admins = schema.collections[&CollectionName::parse(STAFF).unwrap()].rules.read.clone();
     schema.collections.get_mut(&CollectionName::parse(NOTES).unwrap()).unwrap().rules.read = None;
     schema.collections.get_mut(&CollectionName::parse(MARKS).unwrap()).unwrap().rules.read = admins;
+    change_schema(&server, schema).await;
+
+    server.write_full(insert(NOTES, "n2", "alice")).unwrap();
+    server.write_full(insert(MARKS, "m1", "alice")).unwrap();
+    server.write_full(insert(PINS, "p1", "alice")).unwrap();
+    assert_eq!(after_commits(&mut alice).await, changed("w1", &[PINS]));
+}
+
+/// A socket of alice that says that it is an iOS app: an operation with no iOS release spares it.
+async fn connect_ios(server: &TestServer) -> Client {
+    let mut alice = Client::connect_raw(server.port).await;
+    alice.send(json!({"t": "hello", "protocol": 9, "token": TestAuthenticator::token(&test_id("alice")), "platform": "ios"})).await;
+    assert_eq!(alice.next().await["t"], "ready");
+    alice
+}
+
+/// An operation that gives `schema` and spares the iOS sockets.
+async fn change_schema(server: &TestServer, schema: Schema) {
     let (database, hub) = (server.database.clone(), server.hub.clone());
     let operation = ferrobase_spawn::spawn_blocking(move || {
         database.operation(
@@ -256,11 +272,29 @@ async fn a_spared_socket_gets_no_signal_after_an_operation_removes_its_read_rule
         )
     });
     operation.await.unwrap().unwrap();
+}
 
-    server.write_full(insert(NOTES, "n2", "alice")).unwrap();
-    server.write_full(insert(MARKS, "m1", "alice")).unwrap();
+/// A name that a commit marked before a rule change does not go out at the end of the window.
+#[tokio::test]
+async fn a_marked_name_that_the_rules_refuse_at_the_end_of_the_window_does_not_go_out() {
+    let server = start_with_signal_window(SCHEMA, Duration::from_secs(3600)).await;
+    let mut alice = connect_ios(&server).await;
+    watched(&mut alice, "w1", &[NOTES, PINS]).await;
+    watched(&mut alice, "w2", &[NOTES]).await;
+    server.write_full(insert(NOTES, "n1", "alice")).unwrap();
     server.write_full(insert(PINS, "p1", "alice")).unwrap();
-    assert_eq!(after_commits(&mut alice).await, changed("w1", &[PINS]));
+    for _ in 0..2 {
+        assert_eq!(alice.next().await["t"], "commit");
+    }
+
+    let mut schema = (*server.database.schema()).clone();
+    schema.collections.get_mut(&CollectionName::parse(NOTES).unwrap()).unwrap().rules.read = None;
+    change_schema(&server, schema).await;
+
+    server.hub.end_signal_windows();
+    assert_eq!(alice.next().await, changed("w1", &[PINS]));
+    // `w2` has no name left, so it gets no frame.
+    assert_pong(&mut alice).await;
 }
 
 #[tokio::test]
