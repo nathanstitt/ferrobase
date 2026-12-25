@@ -171,12 +171,26 @@ bash -c 'read -r _ <&4 &' &
 leader=$!
 set +m
 wait "$leader"
-ended=0
-python3 -I "$HERE/wait-pid.py" "$leader" 2> "$WORK/leader.err" || ended=$?
+: > "$WORK/leader.out"
+# A wait-pid.py that waits for the group would wait for the member, which waits for this test: the guard of 3f (30 s).
+(
+    code=0
+    python3 -I "$HERE/wait-pid.py" "$leader" 2> "$WORK/leader.err" || code=$?
+    echo "code=$code" >> "$WORK/leader.out"
+) &
+waiter=$!
+outer=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/leader.out" 0 '^code=' "$waiter" --guard=30 > /dev/null 2>&1 || outer=$?
+if [ "$outer" = 4 ]; then
+    pkill -P "$waiter" 2> /dev/null
+    kill "$waiter" 2> /dev/null
+fi
+wait "$waiter" 2> /dev/null
 echo go >&4
 exec 4>&-
-check "wait-pid.py takes a reaped group leader with a live group as ended (exit $ended: $(tail -1 "$WORK/leader.err"))" \
-    "$([ "$ended" = 0 ] && echo 0)"
+result=$(head -1 "$WORK/leader.out")
+check "wait-pid.py takes a reaped group leader with a live group as ended (outer guard exit $outer; got: ${result:-nothing} $(tail -1 "$WORK/leader.err"))" \
+    "$([ "$result" = code=0 ] && echo 0)"
 
 # 3f. The hang guard: the stream stays open (the server runs, as a dev server that hangs) and never gives the line.
 # The read must end with 1 and hang-guard after HANG_GUARD seconds (1 here: the guard is what this check tests). The

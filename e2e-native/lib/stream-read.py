@@ -45,9 +45,10 @@ def main() -> int:
         return 2
     path, after = args[0], int(args[1])
     deadline = None if guard is None else time.monotonic() + guard
-    events = watch.Watch()
     fd = os.open(path, os.O_RDONLY)
+    events = None
     try:
+        events = watch.Watch()
         events.file(fd)
         while True:
             lines = new_lines(path, after)
@@ -64,7 +65,8 @@ def main() -> int:
                 return GUARD_EXIT
     finally:
         os.close(fd)
-        events.close()
+        if events:
+            events.close()
 
 
 if __name__ == '__main__':

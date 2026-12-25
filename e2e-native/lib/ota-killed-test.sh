@@ -121,6 +121,10 @@ run_step staged-then-started 2 0 "$START_E
 $GATE
 $FETCHED
 $STAGED" "$HANG"
+# The client reloads, but H does not hang: a failed check, and no second launch.
+run_step reload-no-hang 1 1 "$START_E
+$FETCHED
+$RELOAD"
 # Neither order: a failed check, and no second launch.
 run_step no-fetch 1 1 "$START_E"
 # Staged, but the second launch does not start H: a failed check.

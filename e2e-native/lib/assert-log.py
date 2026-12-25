@@ -87,8 +87,9 @@ def wait_for(path, pids, test, guard=None):
         fd = os.open(path, os.O_RDONLY)
     except OSError as error:
         raise NoFile(error.strerror) from error
-    events = watch.Watch()
+    events = None
     try:
+        events = watch.Watch()
         events.file(fd)
         ended = None
         deadline = None if guard is None else time.monotonic() + guard
@@ -115,7 +116,8 @@ def wait_for(path, pids, test, guard=None):
                 ended = pid
     finally:
         os.close(fd)
-        events.close()
+        if events:
+            events.close()
 
 
 # The exit of `wait` when a line matches the stop pattern before a line matches the pattern.

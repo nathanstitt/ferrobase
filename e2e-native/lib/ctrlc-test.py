@@ -32,7 +32,8 @@ pid, fd = pty.fork()
 if pid == 0:
     # A terminal session has these at their default. A detached job (nohup, a background job of a script) ignores them,
     # its children inherit that, and a shell cannot trap a signal that was ignored at its start: ^C would do nothing.
-    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
+    # Python itself ignores PIPE and XFSZ.
+    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGPIPE, signal.SIGXFSZ):
         signal.signal(number, signal.SIG_DFL)
     os.execvpe("bash", ["bash", "-c", f"{runner}; echo wrapper-after-runner $?"], env)
 

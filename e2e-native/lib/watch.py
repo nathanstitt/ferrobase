@@ -2,11 +2,14 @@
 end of a process. Each is a kernel event: no poll and no time. Linux: inotify (IN_MODIFY) and pidfd. macOS (and BSD):
 kqueue (EVFILT_VNODE with NOTE_WRITE and NOTE_EXTEND, EVFILT_PROC with NOTE_EXIT).
 
+A truncate of the file wakes a wait on Linux, not on macOS (no NOTE_ATTRIB): truncate no file while a wait runs on it.
+
 Register each watch before the first read of the state that it watches: an event after the registration is then not
 lost.
 """
 
 import ctypes
+import errno
 import math
 import os
 import select
@@ -37,10 +40,11 @@ class _Inotify:
     def process(self, pid):
         try:
             pidfd = os.pidfd_open(pid)
-        except OSError:
+        except OSError as error:
             # A reaped process gives ESRCH, but EINVAL (ENOENT on newer kernels) while its number is still the number
             # of its group or session: /proc has no entry for it then.
-            if pid > 0 and not os.path.exists(f'/proc/{pid}'):
+            ended = error.errno in (errno.ESRCH, errno.EINVAL, errno.ENOENT)
+            if ended and pid > 0 and not os.path.exists(f'/proc/{pid}'):
                 return False
             raise
         self._pidfds[pidfd] = pid
