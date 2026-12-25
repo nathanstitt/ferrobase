@@ -10,10 +10,10 @@
 //!   409 `no-uid-conflict` with the href of the source: the copy would have the UID of the source.
 //! - A MOVE updates `parent` and `href` of the row with the row version. The rule of the update as the user and
 //!   `can_create` of the row in the target calendar hold (403 `need-privileges`), the UID is free in the target calendar
-//!   (409 `no-uid-conflict`), each member of a group card names a card of the target book that the user reads (403
-//!   `dav_group_member_invalid`; dav-4 ruling 11), the locks of the source, the target and the two calendars pass, the
-//!   `beforeWrite` hook of the target and the `beforeDelete` hook of a replaced row pass. The UID check runs again under the gate of the write
-//!   (S22). A stale row is read and checked again one time, then 409.
+//!   (409 `no-uid-conflict`), the locks of the source, the target and the two calendars pass, each member of a group card
+//!   names a card of the target book that the user reads (403 `dav_group_member_invalid`; dav-4 ruling 11; after the
+//!   rule), the `beforeWrite` hook of the target and the `beforeDelete` hook of a replaced row pass. The UID check runs
+//!   again under the gate of the write (S22). A stale row is read and checked again one time, then 409.
 //!
 //! With `Overwrite: F` a row at the target is 412; with `Overwrite: T` the row is removed in the same transaction, with
 //! the checks of a DELETE. The answer is 201, or 204 when a row was replaced.
@@ -193,7 +193,6 @@ impl Mover<'_> {
                 return Err(uid_conflict(self.target, entry, place, &other));
             }
         }
-        self.check_members(row, &parent).await?;
         // The lock check (spec 13.4): the source and its calendar (an unbind), the target and its calendar (a bind).
         let mut writes = vec![lock::written(self.target.path, &source.resource)];
         writes.extend(lock::written_parent(self.target.path, &source.resource));
@@ -214,6 +213,8 @@ impl Mover<'_> {
             set.extend(index_columns(entry, values, mark));
         }
         self.check_rule(&id, row, &set).await?;
+        // After the rule: a user with no write right learns nothing of the members.
+        self.check_members(row, &parent).await?;
         let replaced: Option<ObjectRemoval> = match existing {
             Some(existing) => Some(removal(self.target, entry, existing).await?),
             None => None,

@@ -7,14 +7,13 @@
 //! 2. The check of the codec: the structure check, the parse, the preconditions of spec 14.4 or 15 and the index.
 //! 3. The place: the parent of the path (404 when it is missing or not readable) and the live row at the name.
 //! 4. `If-Match` and `If-None-Match` against the ETag of the row (412).
-//! 5. The UID in the parent, read as the user (409 `no-uid-conflict` with the href of the other row; ruling 9). For a
-//!    group card, each member names a live card of the same book that the user reads (403 `need-privileges`
-//!    `dav_group_member_invalid`; dav-4 ruling 11).
+//! 5. The UID in the parent, read as the user (409 `no-uid-conflict` with the href of the other row; ruling 9).
 //! 6. The mark of the index values (ruling 6).
 //!
 //! Then the lock check (`If`: 412 or 423), the rule of the write as the user (403 `need-privileges`; a refused write
-//! runs no hook), and the `beforeWrite` hook (step 7). Step 8 writes the raw text, the mark, the href, each mapped index
-//! column and the `set` of the hook as the user, with the row version that the place read: a new row, or the update of
+//! runs no hook), for a group card the member check (each member names a live card of the same book that the user reads:
+//! 403 `need-privileges` `dav_group_member_invalid`; dav-4 ruling 11), and the `beforeWrite` hook (step 7). Step 8
+//! writes the raw text, the mark, the href, each mapped index column and the `set` of the hook as the user, with the row version that the place read: a new row, or the update of
 //! the row. A soft-deleted row that the user reads and that holds the name loses its href in the same batch (P4). Under
 //! the gate `objects` of the state, the UID check runs again just before the write, so two writes of one UID at two
 //! hrefs cannot both pass (S22). A stale row is 412 with `If-Match`; else the steps from 3 run one more time (the place,
@@ -459,14 +458,6 @@ impl Store<'_> {
         if let Some(other) = blocking(move || other_of_uid(&data, &entry, &read_parent, &uid, &read_own)).await? {
             return Err(uid_conflict(self.target, self.entry, place, &other));
         }
-        // Ruling 11 (S1): each member of a group names a live card of this book that the user reads, read as the user.
-        if !checked.members.is_empty() {
-            let (data, entry, read_parent, members) =
-                (user_data(state, user)?, self.entry.clone(), parent.clone(), checked.members.clone());
-            if !blocking(move || members_readable(&data, &entry, &read_parent, &members)).await? {
-                return Err(group_member_invalid());
-            }
-        }
         let at_target = lock::written(&place.path, &place.resource);
         let replaced_target = at_target.target.clone();
         let mut writes = vec![at_target];
@@ -481,6 +472,15 @@ impl Store<'_> {
             Mode::Copy { .. } => None,
         };
         self.check_rule(update.as_deref(), &columns).await?;
+        // Ruling 11 (S1): each member of a group names a live card of this book that the user reads, read as the user.
+        // After the rule: a user with no write right learns nothing of the members.
+        if !checked.members.is_empty() {
+            let (data, entry, read_parent, members) =
+                (user_data(state, user)?, self.entry.clone(), parent.clone(), checked.members.clone());
+            if !blocking(move || members_readable(&data, &entry, &read_parent, &members)).await? {
+                return Err(group_member_invalid());
+            }
+        }
         let replaced: Option<ObjectRemoval> = match (self.mode, existing) {
             (Mode::Copy { .. }, Some(row)) => Some(removal(self.target, self.entry, row).await?),
             _ => None,

@@ -542,6 +542,30 @@ fn a_moved_group_needs_its_members_in_the_target() {
     assert_eq!(team["book"], json!(seeded.shared_book), "the group moved");
 }
 
+/// The rule runs before the member check: Bob, a `reader` of `Shared`, who sends there a group with a member that is no
+/// card of `Shared` (a MOVE and a COPY of his group, and a PUT) gets the refusal of the rule, so he learns nothing of
+/// the members. The twin of the member check for a user who can write is `a_moved_group_needs_its_members_in_the_target`.
+#[test]
+fn a_reader_learns_nothing_of_the_members_of_a_group() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (bob, client) = (&seeded.bob, dav.client(BOB));
+    let source = card(bob, &seeded.bob_book, "bob-group.vcf");
+    let destination = card(bob, &seeded.shared_book, "group.vcf");
+    let answers = [
+        ("MOVE", client.send("MOVE", &source, &[("Destination", &destination)], b"")),
+        ("COPY", client.send("COPY", &source, &[("Destination", &destination)], b"")),
+        ("PUT", put(&client, &destination, &fixture("g03-member-none.vcf"), &[])),
+    ];
+    for (method, answer) in answers {
+        assert_eq!(answer.status, 403, "{method}: {}", shown(&answer));
+        let xml = answer.xml();
+        assert!(xml.contains("need-privileges") && !xml.contains("dav_group_member_invalid"), "{method}: {xml}");
+    }
+    let group = card_row(&dav, bob, &seeded.bob_group).unwrap_or_else(|| panic!("no group"));
+    assert_eq!(group["book"], json!(seeded.bob_book), "the group did not move");
+}
+
 /// A web card of the book `book` with the test id of `key`, the `.vcf` text of the fixture `file` and the `kind` column
 /// `kind`.
 fn web_vcf_card(book: &str, key: &str, file: &str, kind: &str) -> Value {
