@@ -462,7 +462,66 @@ fn a_cycle_that_a_hook_makes_in_a_json_value_is_refused() {
 
 #[test]
 fn a_reading_hook_of_9000_small_actions_counts_them() {
-    let server = server(&before_both("({ record }) => { record.count = record.actions.length }"), HookLimits::default());
+    // Not a time test (D10): the limit is far above the run, so that a slow machine does not fail it (ruling R47).
+    let limits = HookLimits { record: Duration::from_secs(10), ..HookLimits::default() };
+    let server = server(&before_both("({ record }) => { record.count = record.actions.length }"), limits);
     server.create("n1", &[("actions", json(&actions()))]).unwrap();
     assert_eq!(server.row("n1")["count"], Value::Int(9000));
+}
+
+/// The update of the `data` of the note `id` from `{"a":[1]}` to `{"a":[2]}`.
+fn change_data(server: &Server, id: &str) -> Result<Written, WriteError> {
+    server.seed(id, r#"{"a":[1]}"#);
+    let set: Row = [("data".to_string(), json(r#"{"a":[2]}"#))].into();
+    server.write(&alice(), Op::Update { collection: notes(), id: RowId::from(test_id(id)), set })
+}
+
+/// The titles of the marks.
+fn mark_titles(server: &Server) -> Vec<Value> {
+    let marks = server.db.find_records(&Authority::Full, &marks(), None, &[], None).unwrap();
+    marks.iter().map(|mark| mark["title"].clone()).collect()
+}
+
+#[test]
+fn a_guard_reads_the_json_of_values_and_old() {
+    let server = server(
+        "import { reject } from 'ferrobase:server'
+hooks.guard('notes/notes', 'update', ({ values, old }) => {
+    throw reject('seen', values.data.a[0] + ':' + old.data.a[0])
+})
+",
+        HookLimits::default(),
+    );
+    let refused = change_data(&server, "n1");
+    let Err(WriteError::Rejected { reason, message, .. }) = refused else { panic!("the write passed: {refused:?}") };
+    assert_eq!((reason.as_str(), message.as_str()), ("seen", "2:1"));
+}
+
+#[test]
+fn a_before_commit_hook_reads_the_json_of_record_and_old() {
+    let server = server(
+        "hooks.beforeCommit('notes/notes', async ({ changes, db }) => {
+    for (const { operation, record, old } of changes) {
+        if (operation === 'update') await db.create('notes/marks', { title: record.data.a[0] + ':' + old.data.a[0] })
+    }
+})
+",
+        HookLimits::default(),
+    );
+    change_data(&server, "n1").unwrap();
+    assert_eq!(mark_titles(&server), [text("2:1")]);
+}
+
+#[tokio::test]
+async fn an_after_hook_reads_the_json_of_record_and_old() {
+    let server = server(
+        "hooks.after('notes/notes', 'update', async ({ record, old }) => {
+    await db.create('notes/marks', { title: record.data.a[0] + ':' + old.data.a[0] })
+})
+",
+        HookLimits::default(),
+    );
+    change_data(&server, "n1").unwrap();
+    tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+    assert_eq!(mark_titles(&server), [text("2:1")]);
 }
