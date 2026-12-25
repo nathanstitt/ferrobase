@@ -109,6 +109,11 @@ export const docsNav: DocSection[] = [
                 description: 'Read rows together with the rows that they refer to.',
             },
             {
+                slug: 'the-size-limit-of-a-text',
+                label: 'The size limit of a text',
+                description: 'Set the most bytes that a text field can have.',
+            },
+            {
                 slug: 'aggregates',
                 label: 'Aggregates',
                 description: 'Subscribe to values that the server computes over rows.',
