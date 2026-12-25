@@ -15,11 +15,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{Database, Durability, HookLimits, Options};
-use ferrobase_js::{CallError, Class, Pool, PoolSettings, RuntimeSettings, TimeoutOf};
+use ferrobase_js::{CallError, Class, Pool, PoolSettings, RuntimeSettings, THREAD_GRACE, TimeoutOf, call_backstop};
 use support::{TestTimer, job_result, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for_shared};
 
 /// One hour: the limit of a call that must not end by time.
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// The limit of a call that a test moves the clock past; its wall backstop is `call_backstop` of it.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// How far before or past an end the clock stops.
+const MARGIN: Duration = Duration::from_secs(1);
 
 /// The bundle of these tests: a top-level gate `load` that holds the one load that takes it (the first load of the
 /// thread runs before the test makes the gate, so it throws there; so does each load after the one that took the gate),
@@ -28,9 +34,9 @@ const BODY: &str = "try { __test.block('load') } catch {}
 jobs.define('ok', () => 'ok')
 ";
 
-/// G105 (a). The load of job X holds the one shared thread at the gate `load`; a route-class call R (limit 10 s) waits
-/// in the mailbox of the thread. The clock moves 13 s: past R's deadline and past its deadline plus the grace of the
-/// watchdog. Then the gate opens. R must end `timeout` before any load of its own, and the watchdog must not abandon
+/// G105 (a). The load of job X holds the one shared thread at the gate `load`; a route-class call R (limit `LIMIT`)
+/// waits in the mailbox of the thread. The clock moves past R's deadline (its wall backstop) and past that deadline plus
+/// the grace of the watchdog. Then the gate opens. R must end `timeout` before any load of its own, and the watchdog must not abandon
 /// the thread for R. The load limit is one hour, so X's load is never past its own end.
 #[test]
 fn a_call_that_waited_past_its_limit_does_not_abandon_its_thread() {
@@ -42,9 +48,9 @@ fn a_call_that_waited_past_its_limit_does_not_abandon_its_thread() {
     let loads = pool.shared_loads_for_tests(0);
     let x = spawn_job(&runtime, &pool, "ok", HOUR);
     seen(&pool, "block:load");
-    let r = spawn_call(&runtime, &pool, "ok", Duration::from_secs(10), Class::Route);
+    let r = spawn_call(&runtime, &pool, "ok", LIMIT, Class::Route);
     wait_for_shared(&pool, |counts| counts.begun_calls == 2);
-    timer.advance(Duration::from_secs(13));
+    timer.advance(call_backstop(LIMIT) + THREAD_GRACE + MARGIN);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("\"ok\"".to_string()));
     let r = job_result(&r, "R");
@@ -97,9 +103,10 @@ const RACE_ROUNDS: usize = 8;
 
 /// One round of the race of review Minor 1 of g105: the attempt of job J sees its `Started` and the end of its start
 /// bound in the same poll. The calls run on a current-thread tokio runtime that only the test drives, so the attempt
-/// of J is not polled between the two events. Job A holds the one thread at its gate; J (limit 10 s) has its place at
-/// 0 s and waits in the mailbox. At 9 s the gate of A opens; the thread starts J (before its bound), and J sends
-/// `Started` and then its end. The clock moves to 11 s (past the bound of 10 s) and the test wakes the held limits.
+/// of J is not polled between the two events. Job A holds the one thread at its gate; J (limit `LIMIT`, so a start
+/// bound of `call_backstop(LIMIT)`) has its place at 0 s and waits in the mailbox. `MARGIN` before the bound the gate of
+/// A opens; the thread starts J, and J sends `Started` and then its end. The clock moves to `MARGIN` past the bound and
+/// the test wakes the held limits.
 /// Only then does the runtime run again: the attempt must take the start, and J ends `Ok`, not `Timeout(Call)`.
 fn start_and_bound_at_once() -> Result<String, CallError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -107,7 +114,7 @@ fn start_and_bound_at_once() -> Result<String, CallError> {
     pool.hold_limits_for_tests();
     let gates: Vec<_> = ["a", "j"].iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
     let a = spawn_job(&runtime, &pool, "block-a", HOUR);
-    let j = spawn_job(&runtime, &pool, "block-j", Duration::from_secs(10));
+    let j = spawn_job(&runtime, &pool, "block-j", LIMIT);
     let waiter = pool.clone();
     runtime
         .block_on(ferrobase_log::spawn_blocking_on(runtime.handle(), move || {
@@ -116,14 +123,14 @@ fn start_and_bound_at_once() -> Result<String, CallError> {
         }))
         .unwrap();
     // The runtime does not run from here: the attempt of J reads no event until the test drives it again.
-    timer.advance(Duration::from_secs(9));
-    // The gate of J opens first, so J runs to its end with no wait. Then A ends, J starts at 9 s and ends, and the thread
-    // parks: J's `Started` and its end wait in its channel. The record of `block:j` is made by the attempt of J, which
+    timer.advance(call_backstop(LIMIT) - MARGIN);
+    // The gate of J opens first, so J runs to its end with no wait. Then A ends, J starts before its bound and ends, and
+    // the thread parks: J's `Started` and its end wait in its channel. The record of `block:j` is made by the attempt of J, which
     // does not run now, so the test waits for the park of the thread.
     gates[1].send(()).unwrap();
     gates[0].send(()).unwrap();
     pool.wait_for_shared_parked_for_tests(0);
-    timer.advance(Duration::from_secs(2));
+    timer.advance(MARGIN + MARGIN);
     {
         // The wake needs the handle of the runtime, but it does not run the runtime.
         let _context = runtime.enter();

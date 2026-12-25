@@ -20,6 +20,16 @@ use support::{
 /// One hour: the limit of a call that must not end by time.
 const HOUR: Duration = Duration::from_secs(3600);
 
+/// The limit of a call that a test moves the clock past; `BACKSTOP` is its wall backstop.
+const LIMIT: Duration = Duration::from_secs(10);
+const BACKSTOP: Duration = ferrobase_js::call_backstop(LIMIT);
+
+/// The turn limit of the tests that end a turn while the backstop of its call has not passed.
+const SHORT_TURN: Duration = Duration::from_secs(5);
+
+/// How far before or past an end the clock stops.
+const MARGIN: Duration = Duration::from_secs(1);
+
 /// Jobs of the tests: `wait-a`, `wait-b`, `wait-c`, `wait-d`, `wait-e` await the gate of their letter and return it; `ok`
 /// returns `'ok'`.
 const WAITERS: &str =
@@ -627,10 +637,10 @@ fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
 }
 
 /// G105 (b). The load of job X holds the one shared thread at the gate `load` (a load, not a turn: the watchdog ends no
-/// load of a load limit of one hour, but it would end a turn of 5 s that the clock moved past). Job B (limit 10 s, so a
-/// wall backstop of 30 s) has its place at 0 s and waits in the mailbox of the thread; it starts at 29 s. Its backstop
-/// runs from its start, so its run deadline is 59 s: at 35 s, 6 s of CPU into its turn (5 s), it ends by its turn, not
-/// by its limit.
+/// load of a load limit of one hour, but it would end a turn of `SHORT_TURN` that the clock moved past). Job B (limit
+/// `LIMIT`, so a wall backstop of `BACKSTOP`) has its place at 0 s and waits in the mailbox of the thread; it starts
+/// `MARGIN` before `BACKSTOP`. Its backstop runs from its start: `MARGIN` past its turn limit, which is past `BACKSTOP`
+/// from its place, it ends by its turn, not by its limit.
 #[test]
 fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     let runtime = tokio_runtime();
@@ -640,7 +650,7 @@ fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     );
     let clock: Arc<dyn HookTimer> = timer.clone();
     let settings = PoolSettings {
-        turn_limit: Duration::from_secs(5),
+        turn_limit: SHORT_TURN,
         runtime: RuntimeSettings { load_limit: HOUR, ..RuntimeSettings::default() },
         ..shared_settings(1, 2)
     };
@@ -651,24 +661,24 @@ fn the_limit_of_a_job_runs_from_its_start_on_its_thread() {
     let gate = pool.shared_gate_for_tests(0, "load");
     let x = spawn_job(&runtime, &pool, "ok", HOUR);
     seen(&pool, "block:load");
-    let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
-    // The timer moves only after the limits of X and B started, else B's 30 s would run from a later time.
+    let b = spawn_job(&runtime, &pool, "mark-loop", LIMIT);
+    // The timer moves only after the limits of X and B started, else B's backstop would run from a later time.
     wait_for_shared(&pool, |counts| counts.started_limits == 2);
-    // 29 s of B's 30 s pass while it waits in the mailbox; then B starts.
-    timer.advance(Duration::from_secs(29));
+    // All of B's backstop but `MARGIN` passes while it waits in the mailbox; then B starts.
+    timer.advance(BACKSTOP - MARGIN);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("\"ok\"".to_string()));
     seen(&pool, "mark:looping");
-    // 6 s into B's run: its turn (5 s) has ended, its backstop (30 s from its start) has not.
-    timer.advance(Duration::from_secs(6));
+    // B's turn has ended, its backstop from its start has not; its backstop from its place has.
+    timer.advance(SHORT_TURN + MARGIN);
     assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
 }
 
-/// G105 (b), the pool side. Job X blocks the one shared thread in a turn (turn limit one hour). Jobs A and B (limit 10 s
-/// each, so a wall backstop of 30 s) have their places at 0 s and wait in the mailbox; they start at 29 s, so the limit
-/// of the pool side of each runs to 59 s. At 32 s (past the first bound of 30 s) the test wakes the held limits and
-/// waits until both were checked: neither ends. Then A gets its answer and ends `Ok`. At 59 s a wake ends B by its
-/// limit.
+/// G105 (b), the pool side. Job X blocks the one shared thread in a turn (turn limit one hour). Jobs A and B (limit
+/// `LIMIT` each, so a wall backstop of `BACKSTOP`) have their places at 0 s and wait in the mailbox; they start `MARGIN`
+/// before `BACKSTOP`, so the limit of the pool side of each runs `BACKSTOP` from there. `MARGIN` past the first bound
+/// (`BACKSTOP`) the test wakes the held limits and waits until both were checked: neither ends. Then A gets its answer
+/// and ends `Ok`. At the start plus `BACKSTOP` a wake ends B by its limit.
 #[test]
 fn the_limit_of_the_pool_side_of_a_started_job_runs_from_its_start() {
     let runtime = tokio_runtime();
@@ -682,31 +692,32 @@ fn the_limit_of_the_pool_side_of_a_started_job_runs_from_its_start() {
     let gate = pool.shared_gate_for_tests(0, "g");
     let x = spawn_job(&runtime, &pool, "block", HOUR);
     seen(&pool, "block:g");
-    let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
-    let b = spawn_job(&runtime, &pool, "wait-b", Duration::from_secs(10));
+    let a = spawn_job(&runtime, &pool, "wait-a", LIMIT);
+    let b = spawn_job(&runtime, &pool, "wait-b", LIMIT);
     // The timer moves only after the limits of X, A and B started.
     wait_for_shared(&pool, |counts| counts.started_limits == 3);
-    timer.advance(Duration::from_secs(29));
+    timer.advance(BACKSTOP - MARGIN);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Ok("\"x\"".to_string()));
-    // A and B started at 29 s: each request comes after the start of its call, so after the rearm of its limit.
+    // A and B started before their first bound: each request comes after the start of its call, so after the rearm of its limit.
     seen(&pool, "wait:a");
     seen(&pool, "wait:b");
-    timer.advance(Duration::from_secs(3));
+    timer.advance(MARGIN + MARGIN);
     let woken = pool.shared_counts_for_tests().woken_limits;
     pool.wake_limits_for_tests();
-    // The limits of A and B (the only ones held now) read the clock at 32 s; a limit that ends ends its call in that
+    // The limits of A and B (the only ones held now) read the clock past their first bound; a limit that ends ends its call in that
     // same poll, so A's answer below cannot come before such an end.
     wait_for_shared(&pool, move |counts| counts.woken_limits >= woken + 2);
     pool.open_for_tests("a");
     let a = job_result(&a, "A");
-    timer.advance(Duration::from_secs(27));
+    // The rest of the backstop from the start, which was `MARGIN + MARGIN` ago.
+    timer.advance(BACKSTOP - (MARGIN + MARGIN));
     pool.wake_limits_for_tests();
     let b = job_result(&b, "B");
     assert_eq!(
         (a, b),
         (Ok("\"a\"".to_string()), Err(CallError::Timeout(TimeoutOf::Call))),
-        "a started job is alive past its first bound (30 s) and ends at its start plus its backstop (59 s)"
+        "a started job is alive past its first bound and ends at its start plus its backstop"
     );
 }
 
@@ -723,19 +734,20 @@ fn a_call_put_back_late_gets_its_limit_from_its_start_on_the_new_thread() {
     let gate = pool.shared_gate_for_tests(0, "g");
     let x = spawn_job(&runtime, &pool, "panic", HOUR);
     seen(&pool, "block:g");
-    let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
+    let a = spawn_job(&runtime, &pool, "wait-a", LIMIT);
     wait_for(&pool, |counts| counts.shared_calls == 2);
     // A's place is counted before A reads the start of its limit: the timer moves only after the limits of X and A
-    // started, else A's limit would run from a later time. A waits off the CPU, so its limit is the wall backstop of
-    // its 10 s (30 s, ruling 14 of g88).
+    // started, else A's limit would run from a later time. A waits off the CPU, so its limit is the wall backstop
+    // `BACKSTOP` (ruling 14 of g88).
     wait_for_shared(&pool, |counts| counts.started_limits == 2);
-    // 29 s of A's 30 s pass before its thread ends; A is put back and waits at its request on the new thread.
-    timer.advance(ferrobase_js::call_backstop(Duration::from_secs(10)) - Duration::from_secs(1));
+    // All of A's backstop but `MARGIN` passes before its thread ends; A is put back and waits at its request on the new
+    // thread.
+    timer.advance(BACKSTOP - MARGIN);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
     seen(&pool, "wait:a");
-    // A job's backstop runs from its start (G105): A started at 29 s on the new thread, so its backstop ends at 59 s.
-    timer.advance(ferrobase_js::call_backstop(Duration::from_secs(10)));
+    // A job's backstop runs from its start (G105), so it ends `BACKSTOP` after the start on the new thread.
+    timer.advance(BACKSTOP);
     pool.wake_limits_for_tests();
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
@@ -746,8 +758,8 @@ fn a_call_that_waits_long_for_its_first_place_gets_its_full_limit() {
     let timer = TestTimer::new();
     let body = format!("{POOL_PRELUDE}{WAITERS}jobs.define('mark-loop', () => {{ __test.mark('looping'); for (;;) {{}} }})\n");
     let clock: Arc<dyn HookTimer> = timer.clone();
-    // A turn limit of 5 s on the test clock: B's turn ends by it only while B's own limit (10 s) has not passed.
-    let settings = PoolSettings { turn_limit: Duration::from_secs(5), ..shared_settings(1, 1) };
+    // A short turn limit on the test clock: B's turn ends by it only while B's own backstop has not passed.
+    let settings = PoolSettings { turn_limit: SHORT_TURN, ..shared_settings(1, 1) };
     let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), settings, clock)
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     pool.hold_limits_for_tests();
@@ -756,15 +768,19 @@ fn a_call_that_waits_long_for_its_first_place_gets_its_full_limit() {
     // (`engine.rs::a_request_reaches_its_caller_after_its_turn_ended`), so the clock below never moves inside a turn of
     // A, and the watchdog cannot find a turn of A past its end (races, item 1).
     seen(&pool, "wait:a");
-    let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
+    let b = spawn_job(&runtime, &pool, "mark-loop", LIMIT);
     wait_for(&pool, |counts| counts.waiting_calls == 1);
-    // B waits 11 s for its first place: longer than its limit.
-    timer.advance(Duration::from_secs(11));
+    // B waits for its first place longer than its backstop: that wait is not in it.
+    timer.advance(BACKSTOP + MARGIN);
     pool.open_for_tests("a");
     assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
-    seen(&pool, "mark:looping");
-    // 6 s into B's first attempt: its turn (5 s) has ended, its limit (10 s from the attempt) has not.
-    timer.advance(Duration::from_secs(6));
+    // B runs its JS, or it ends with none: the wait takes both, so the assertion says which.
+    let looping = |pool: &Pool| pool.requests_for_tests().iter().any(|request| request == "mark:looping");
+    let waiter = pool.clone();
+    wait_for(&pool, move |counts| looping(&waiter) || (counts.shared_calls == 0 && counts.waiting_calls == 0));
+    assert!(looping(&pool), "B started: its wait for the first place is not in its limit");
+    // B's turn has ended, its backstop from its first attempt has not.
+    timer.advance(SHORT_TURN + MARGIN);
     assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
 }
 
@@ -783,7 +799,7 @@ fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
     let gate = pool.shared_gate_for_tests(0, "g");
     let x = spawn_job(&runtime, &pool, "panic", HOUR);
     seen(&pool, "block:g");
-    let a = spawn_job(&runtime, &pool, "loop", Duration::from_secs(10));
+    let a = spawn_job(&runtime, &pool, "loop", LIMIT);
     wait_for(&pool, |counts| counts.shared_calls == 2);
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
@@ -796,11 +812,11 @@ fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
     pool.wait_for_requests_for_tests("block:g", 2);
     pool.hold_requeue_for_tests(false);
     wait_for(&pool, |counts| counts.shared_calls == 2 && counts.waiting_calls == 0);
-    timer.advance(Duration::from_secs(31));
+    timer.advance(BACKSTOP + MARGIN);
     gate.send(()).unwrap();
     assert_eq!(job_result(&y, "Y"), Err(CallError::Recreated("panic")));
-    // On the third thread A comes 31 s after its place request: it never started, and its start bound of 30 s (the wall
-    // backstop of its limit of 10 s, ruling 14 of g88) has passed.
+    // On the third thread A comes `MARGIN` after its start bound `BACKSTOP` (the wall backstop of its limit, ruling 14
+    // of g88): it never started.
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
     wait_for(&pool, |counts| counts.shared_recreations == 2 && counts.shared_calls == 0);
 }
