@@ -572,19 +572,25 @@ The web app writes the index columns (a title, a start), not the raw text. Then 
 ### 17.2 `sync-collection`
 
 - `sync-level` 1 only. `infinite` gives 403 with `DAV:sync-traversal-supported`. A file folder supports `sync-collection` at level 1 too.
-- No token: the answer lists each member, and the new token is `newest_seq()` read before the list.
+- No token: the answer lists each member, and the new token is as in the last item of this list.
 - A token: `dav` checks it. A token of another database, entry or scope, a malformed token, a `seq` below `horizon(collection, scope_column)`, or a `seq` above `newest_seq()`: 403 with `DAV:valid-sync-token`. A token at the horizon is valid: each departure above the horizon is kept, so it misses nothing (dav-2). The client then does a full sync (RFC 6578 section 3.2).
 - A first sync (no token) of a folder with more than `maxTreeItems` members: 507 with `DAV:number-of-matches-within-limits` and no token. The client can list the folder with PROPFIND (RFC 6578 section 3.8) (dav-2).
 - The href of a departed member is the name that `dav` gave that user for it in an earlier `sync-collection` answer, kept in `_dav_sync_names`, so no hidden row is read. A member whose name the client learned only by PROPFIND gets no 404 for its departure (dav-2).
 - A valid token: the members with `_seq > seq` (`changed`), and a 404 `response` for each departure with `seq > seq` (`departed`). A member that a departure and a newer row both name is changed, not gone. A member that the user can no longer read (a rule change) is reported as gone: `dav` reads the changed rows through the act-as-user handle, and each departed or hidden id is a 404.
 - `DAV:limit` with `nresults` gives a partial answer with 507 for the request URI (RFC 6578 section 3.6). `dav` also limits one answer to 1000 changes in this way.
-- The new token is the `newest_seq()` that `dav` read before the change read (so a commit during the read is reported again at the next sync, never lost).
+- The new token of an answer that is not cut has the number of the user's `sync-token` property (17.3), read after the answer, but never above the `newest_seq()` that `dav` read before the change read (so a commit during the read is reported again at the next sync, never lost). A client that compares the property with the token of its last sync is then done. A cut answer has the number of its last change (dav-3 ruling T9c-A for a cut of the bytes) (dav-4 Task 4b).
 
 ### 17.3 The ctag
 
-`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, the `_seq` of the parent row, and the horizon of the scope. Two reads of an index and one read of `_horizons`. The horizon is in the ctag because after a change with no sequence number (a migration, an uninstall), the rows keep their old `_seq`; only the number of the database and the horizon move. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client. The value is opaque: `"<database id>-<seq>"`. A file folder has a `getctag` of the same form (dav-2).
+The `getctag` of a file folder, a calendar and an address book is computed as the user (dav-4 Task 4b). It is the largest of: the newest change of the scope that the user sees, the `_seq` of the parent row, and the horizon of the scope. A change is a row of the scope (its `_seq`) or a departure (its `seq`). The user sees a change when its id has a name for the user in `_dav_sync_names` (the user got the member from a sync: a later change of the row, also a change that hides it, and its departure are changes for the user), or when it is a row of the scope that the user reads now (the read rule as the user, and for an object with no stored text its `read` hook; a failed hook does not hide the row). The changes are read with full authority, ids and numbers only, from the newest down in windows of sequence numbers that grow twice at each step; each window is checked as the user in groups of 50 ids, and the first change that the user sees ends the read. Usually that is one window and one group. At most `maxTreeItems` changes are checked; past them the newest change that the user sees counts as 0.
 
-The reads of the ctag and of the `sync-token` property have full authority, so a change of a row that the user cannot read also changes the user's ctag. It shows only that something changed, never a name or an id.
+The horizon is in the ctag because after a change with no sequence number (a migration, an uninstall), the rows keep their old `_seq`; only the number of the database and the horizon move. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client. The value is opaque: `"<database id>-<seq>"`.
+
+The `sync-token` property is the token (17.1) of the same `seq`. A sync from it lists each change that the user sees after it, because each such change gets a higher commit number. A change of a row that the user cannot read and never got from a sync, and its departure, moves neither value. Limits:
+
+- A user who never syncs (a client that uses only `getctag` and PROPFIND) has no names, so a delete or a move out of a row that is not the newest change that the user sees does not move that user's ctag. The next change that the user sees moves it, and the PROPFIND then shows the delete.
+- A row that the user got from a sync and can no longer read moves the user's values when it changes again, but gives no name, id or content.
+- A row that becomes readable through a change of another row (for example a new share) keeps its `_seq`: the values do not move for it, and a sync from an older token does not list it, as before this rule.
 
 ### 17.4 Retention
 

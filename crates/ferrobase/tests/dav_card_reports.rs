@@ -109,8 +109,8 @@ fn token_of(xml: &str) -> String {
     token.unwrap_or_else(|| panic!("no sync-token in {xml}")).to_string()
 }
 
-/// The `getctag` of the book `path`, read by PROPFIND `Depth: 0`; the `sync-token` property must be there too.
-fn ctag(client: &DavClient, path: &str) -> String {
+/// The `getctag` and the `sync-token` property of the book `path`, read by PROPFIND `Depth: 0`.
+fn values(client: &DavClient, path: &str) -> (String, String) {
     let body = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><D:propfind {NAMESPACES}><D:prop><CS:getctag/><D:sync-token/></D:prop></D:propfind>"#
     );
@@ -118,11 +118,31 @@ fn ctag(client: &DavClient, path: &str) -> String {
     assert_eq!(answer.status, 207, "{}", shown(&answer));
     let xml = answer.xml();
     let text = |open: &str, close: &str| xml.split(open).nth(1).and_then(|rest| rest.split(close).next()).map(str::to_string);
-    assert!(
-        text("<D:sync-token>", "</D:sync-token>").is_some_and(|token| token.starts_with("urn:ferrobase:dav:sync:")),
-        "no sync-token: {xml}"
-    );
-    text("<CS:getctag>", "</CS:getctag>").unwrap_or_else(|| panic!("no getctag: {xml}"))
+    let token = text("<D:sync-token>", "</D:sync-token>").unwrap_or_else(|| panic!("no sync-token: {xml}"));
+    assert!(token.starts_with("urn:ferrobase:dav:sync:"), "not a sync-token: {xml}");
+    (text("<CS:getctag>", "</CS:getctag>").unwrap_or_else(|| panic!("no getctag: {xml}")), token)
+}
+
+/// The `getctag` of the book `path`, read by PROPFIND `Depth: 0`; the `sync-token` property must be there too.
+fn ctag(client: &DavClient, path: &str) -> String {
+    values(client, path).0
+}
+
+/// One step of the as-user values (Task 4b): the `getctag` and the `sync-token` property of `path` for `client` before and
+/// after `change`. Both move when `moves`, else both stay. Then a sync from the property token before the change gives
+/// the statuses of its members, and its token is the property token after it (a client that compares them is done).
+fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change: impl FnOnce()) -> BTreeMap<String, String> {
+    let before = values(client, path);
+    change();
+    let after = values(client, path);
+    if moves {
+        assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
+    } else {
+        assert_eq!(after, before, "{what}: the ctag and the token stay");
+    }
+    let (members, token) = sync(client, path, Some(&before.1));
+    assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
+    statuses(&members)
 }
 
 /// The GET answer of each of `hrefs` as a REPORT gives it: its ETag and its body (an XML reader changes CRLF to LF).
@@ -271,19 +291,7 @@ fn hide_named_from_members(app: &Path) {
 /// The edit of [`hide_named`], with `shown` (a rule text that starts with a comma, or empty): a further term that lets a
 /// user read a `Hidden` card.
 fn hide_named_with(app: &Path, shown: &str) {
-    let schema = app.join("packages/contacts/schema.ts");
-    let mut text = std::fs::read_to_string(&schema).unwrap_or_else(|e| panic!("{e}"));
-    let read = format!("read: (card): RuleExpr =>\n            and(or(isNull(card.full_name), ne(card.full_name, 'Hidden'){shown}), or(");
-    let edits = [
-        ("import { and,", "import { and, isNull, ne,"),
-        ("read: (card): RuleExpr =>\n            or(", read.as_str()),
-        ("\n            ),\n        create: (card)", "\n            )),\n        create: (card)"),
-    ];
-    for (from, to) in edits {
-        assert!(text.contains(from), "the schema has no {from}");
-        text = text.replacen(from, to, 1);
-    }
-    std::fs::write(&schema, text).unwrap_or_else(|e| panic!("{e}"));
+    dav_support::hide_hidden(app, "contacts", "card", "full_name", "create: (card)", shown);
 }
 
 /// P4 (Review Focus 3; S1, S3, S6): Bob, a reader of Ann's `Shared`, sends a multiget on `Shared` that names its card,
@@ -429,6 +437,63 @@ fn a_change_of_a_hidden_card_is_no_change_for_the_sync() {
     assert_eq!(statuses(&members), want, "the twin");
 }
 
+/// P12 (Task 4b; spec 17.3; S1): Bob's `getctag` and `sync-token` of Ann's `Shared` are computed as Bob. They stay after
+/// an add, a change, a delete and a move out of a card that he cannot read (Ann, the owner, reads it), and a sync from
+/// the token gives no member (the red of a sync that reads with full authority is the change step). They move after a
+/// change of a card that he reads, after a card that he saw becomes hidden and readable again, and after a delete and a
+/// move out of a card that he saw; a sync from the token of the property before each change gives that change.
+#[test]
+fn the_ctag_and_the_token_of_a_book_are_the_users() {
+    let dav = DavApp::start_edited(hide_named_from_members, &[]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, client) = (dav.client(ANN), dav.client(BOB));
+    let path = book(bob, &seeded.shared_book);
+    let want = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+        entries.iter().map(|(name, status)| (card(bob, &seeded.shared_book, name), (*status).to_string())).collect()
+    };
+    let (members, _) = sync(&client, &path, None);
+    assert_eq!(statuses(&members), want(&[("shared-card.vcf", OK)]));
+    let seen = || put(&ann_client, &card(ann, &seeded.shared_book, "seen.vcf"), &fixture("put", "p01-new.vcf"));
+    assert_eq!(as_user_step(&client, &path, "a new card", true, seen), want(&[("seen.vcf", OK)]));
+
+    let insert = |key: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(&seeded.shared_book, key, "Hidden") });
+    let hidden = || web_write(&dav, ann, json!([insert("p12-a"), insert("p12-b")]));
+    assert_eq!(as_user_step(&client, &path, "an add of hidden cards", false, hidden), BTreeMap::new());
+    let set = |key: &str, set: Value| json!([{ "op": "update", "collection": "contacts/cards", "id": key, "set": set }]);
+    let change = || web_write(&dav, ann, set(&test_id("p12-a"), json!({ "note": "changed" })));
+    assert_eq!(as_user_step(&client, &path, "a change of a hidden card", false, change), BTreeMap::new());
+    let delete = || web_write(&dav, ann, json!([{ "op": "delete", "collection": "contacts/cards", "id": test_id("p12-a") }]));
+    assert_eq!(as_user_step(&client, &path, "a delete of a hidden card", false, delete), BTreeMap::new());
+    let move_out = || web_write(&dav, ann, set(&test_id("p12-b"), json!({ "book": seeded.ann_book })));
+    assert_eq!(as_user_step(&client, &path, "a move out of a hidden card", false, move_out), BTreeMap::new());
+
+    // The card that changes, becomes hidden or leaves is never the newest change that Bob sees before the step (the
+    // newest one would move the values also with no name for it).
+    let shared = &seeded.shared_card;
+    let change = || web_write(&dav, ann, set(shared, json!({ "note": "changed" })));
+    assert_eq!(as_user_step(&client, &path, "a change", true, change), want(&[("shared-card.vcf", OK)]));
+    let seen_id = dav.sync_rows(ann, "contacts/cards").into_iter().find(|row| row["dav_name"] == "seen.vcf");
+    let seen_id = seen_id.and_then(|row| row["id"].as_str().map(str::to_string)).unwrap_or_else(|| panic!("no card seen.vcf"));
+    let hide = || web_write(&dav, ann, set(&seen_id, json!({ "full_name": "Hidden" })));
+    assert_eq!(as_user_step(&client, &path, "a seen card becomes hidden", true, hide), want(&[("seen.vcf", NOT_FOUND)]));
+    let show = || web_write(&dav, ann, set(&seen_id, json!({ "full_name": "Pia Shown" })));
+    assert_eq!(as_user_step(&client, &path, "the card becomes readable", true, show), want(&[("seen.vcf", OK)]));
+    let delete = || {
+        let answer = ann_client.send("DELETE", &card(ann, &seeded.shared_book, "shared-card.vcf"), &[], b"");
+        assert_eq!(answer.status, 204, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a delete of a seen card", true, delete), want(&[("shared-card.vcf", NOT_FOUND)]));
+    let newest = || put(&ann_client, &card(ann, &seeded.shared_book, "newest.vcf"), &fixture("report", "r01-percent.vcf"));
+    assert_eq!(as_user_step(&client, &path, "a newer card", true, newest), want(&[("newest.vcf", OK)]));
+    let move_out = || {
+        let destination = card(ann, &seeded.ann_book, "seen.vcf");
+        let answer = ann_client.send("MOVE", &card(ann, &seeded.shared_book, "seen.vcf"), &[("Destination", &destination)], b"");
+        assert_eq!(answer.status, 201, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a move out of a seen card", true, move_out), want(&[("seen.vcf", NOT_FOUND)]));
+}
+
 /// P6 (spec 17.2, 17.3; S1): Bob's sync of Ann's `Shared` sees an add (a PUT of Ann), a web change, a delete and a move
 /// of a card from Ann's book to `Shared`, each with the token of the sync before; the `getctag` of `Shared` moves after
 /// each, and not after a change in Ann's other book.
@@ -492,6 +557,36 @@ fn card_hook_throws(app: &Path) {
         return { ok: true }\n\
     })\n";
     std::fs::write(&file, old + hook).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// An edit for [`DavApp::start_edited`]: the `read` hook of the contacts entry refuses each card whose full name is
+/// `Refused` (S33: the card has no text for the user), and gives no change for each other card.
+fn card_hook_refuses(app: &Path) {
+    let file = app.join("packages/contacts/server/index.ts");
+    let old = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}"));
+    let hook = "\nregistries.provide('dav.hooks', async (input) => {\n\
+        if (input.event === 'read' && input.row?.full_name === 'Refused') return { refuse: { status: 403, reason: 'refused' } }\n\
+        return { ok: true }\n\
+    })\n";
+    std::fs::write(&file, old + hook).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// P13 (Task 4b; S33): a web-made card that the `read` hook refuses is a card that the user cannot read: Ann's `getctag`
+/// and `sync-token` of her book stay after its add, and a sync from the token gives no member. The twin, a web-made card
+/// whose hook passes, moves them and is in the sync.
+#[test]
+fn a_card_that_the_read_hook_refuses_does_not_move_the_ctag() {
+    let dav = DavApp::start_edited(card_hook_refuses, &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = book(ann, &seeded.ann_book);
+    let insert =
+        |key: &str, name: &str| json!([{ "op": "insert", "collection": "contacts/cards", "row": web_card(&seeded.ann_book, key, name) }]);
+    let refused = || web_write(&dav, ann, insert("p13-refused", "Refused"));
+    assert_eq!(as_user_step(&client, &path, "an add of a refused card", false, refused), BTreeMap::new());
+    let passed = || web_write(&dav, ann, insert("p13-passed", "Lunch"));
+    let want = BTreeMap::from([(card(ann, &seeded.ann_book, &format!("{}.vcf", test_id("p13-passed"))), OK.to_string())]);
+    assert_eq!(as_user_step(&client, &path, "the twin: an add of a card that the hook passes", true, passed), want);
 }
 
 /// The hrefs of the responses of `answer` whose `address-data` is a 404 propstat (the short form of ruling T9c-A).

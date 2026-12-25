@@ -167,7 +167,8 @@ fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
 }
 
 /// H4 (spec 17.3; B5): the `getctag` of `Work` is `<database id>-<seq>`; it changes after a PUT, after a web delete and
-/// after a PROPPATCH of `displayname` (the calendar row), and not after a change in `Home`.
+/// after a PROPPATCH of `displayname` (the calendar row), and not after a change in `Home`. Ann syncs after the PUT: a
+/// delete moves the ctag of a user who got the row from a sync (Task 4b), to a value that it did not have before.
 #[test]
 fn the_ctag_moves() {
     let dav = DavApp::start();
@@ -181,10 +182,12 @@ fn the_ctag_moves() {
     put(&client, &object(ann, &seeded.work, "h4-new.ics"), &fixture("sync", "h4-new.ics"));
     let after_put = ctag(&client, &work);
     assert_ne!(after_put, first, "a PUT");
+    let (members, _) = sync(&client, &work, None);
+    assert!(members.contains_key(&object(ann, &seeded.work, "h4-new.ics")), "{members:?}");
     let new_id = event_id(&dav, ann, &seeded.work, "h4-new.ics");
     web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/events", "id": new_id }]));
     let after_delete = ctag(&client, &work);
-    assert_ne!(after_delete, after_put, "a web delete");
+    assert!(after_delete != after_put && after_delete != first, "a web delete: {first} {after_put} {after_delete}");
     web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.dst_series, "set": { "title": "Else" } }]));
     assert_eq!(ctag(&client, &work), after_delete, "a change in Home");
     let body = format!(
@@ -251,6 +254,86 @@ fn a_row_that_the_rule_hides_is_gone() {
     let want = [("work-allday.ics", NOT_FOUND), ("shown.ics", OK)];
     assert_eq!(statuses(&responses_with_status(&answer)), expect(ann, &seeded.work, &want));
     assert!(!answer.xml().contains("Hidden") && !answer.xml().contains("q06-hidden"), "{}", shown(&answer));
+}
+
+/// One step of the as-user values (Task 4b): the `getctag` and the `sync-token` property of `path` for `client` before and
+/// after `change`. Both move when `moves`, else both stay. Then a sync from the property token before the change gives
+/// the statuses of its members, and its token is the property token after it (a client that compares them is done).
+fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change: impl FnOnce()) -> BTreeMap<String, String> {
+    let before = values(client, path);
+    change();
+    let after = values(client, path);
+    if moves {
+        assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
+    } else {
+        assert_eq!(after, before, "{what}: the ctag and the token stay");
+    }
+    let (members, token) = sync(client, path, Some(&before.1));
+    assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
+    statuses(&members)
+}
+
+/// H12 (Task 4b; spec 17.3; S1): Bob's `getctag` and `sync-token` of Ann's `Home` are computed as Bob. They stay after an
+/// add, a change, a move out and a delete of an event that he cannot read (Ann, the owner, reads it), and a sync from the
+/// token gives no member (the red of a sync that reads with full authority is the change step). They move after a change
+/// of an event that he reads, after an event that he saw becomes hidden and readable again, and after a delete and a move
+/// out of an event that he saw; a sync from the token of the property before each change gives that change.
+#[test]
+fn the_ctag_and_the_token_of_a_calendar_are_the_users() {
+    let dav = DavApp::start_edited(dav_support::hide_titled_from_members, &[]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, client) = (dav.client(ANN), dav.client(BOB));
+    let path = calendar(bob, &seeded.home);
+    let want = |entries: &[(&str, &str)]| expect(bob, &seeded.home, entries);
+    let (members, _) = sync(&client, &path, None);
+    assert_eq!(statuses(&members), want(&[("home-dst-series.ics", OK)]));
+    let seen = || put(&ann_client, &object(ann, &seeded.home, "seen.ics"), &fixture("sync", "h5-new.ics"));
+    assert_eq!(as_user_step(&client, &path, "a new event", true, seen), want(&[("seen.ics", OK)]));
+
+    let hidden = || {
+        put(&ann_client, &object(ann, &seeded.home, "hidden-a.ics"), &fixture("put", "u04-hidden.ics"));
+        put(&ann_client, &object(ann, &seeded.home, "hidden-b.ics"), &fixture("query", "q06-hidden.ics"));
+    };
+    assert_eq!(as_user_step(&client, &path, "an add of hidden events", false, hidden), BTreeMap::new());
+    let set = |id: &str, set: Value| json!([{ "op": "update", "collection": "calendar/events", "id": id, "set": set }]);
+    let change = || web_write(&dav, ann, set(&event_id(&dav, ann, &seeded.home, "hidden-a.ics"), json!({ "description": "changed" })));
+    assert_eq!(as_user_step(&client, &path, "a change of a hidden event", false, change), BTreeMap::new());
+    let move_out = || {
+        let destination = object(ann, &seeded.work, "hidden-a.ics");
+        let answer = ann_client.send("MOVE", &object(ann, &seeded.home, "hidden-a.ics"), &[("Destination", &destination)], b"");
+        assert_eq!(answer.status, 201, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a move out of a hidden event", false, move_out), BTreeMap::new());
+    let delete = || {
+        let answer = ann_client.send("DELETE", &object(ann, &seeded.home, "hidden-b.ics"), &[], b"");
+        assert_eq!(answer.status, 204, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a delete of a hidden event", false, delete), BTreeMap::new());
+
+    // The event that changes, becomes hidden or leaves is never the newest change that Bob sees before the step (the
+    // newest one would move the values also with no name for it).
+    let series = &seeded.dst_series;
+    let change = || web_write(&dav, ann, set(series, json!({ "description": "changed" })));
+    assert_eq!(as_user_step(&client, &path, "a change", true, change), want(&[("home-dst-series.ics", OK)]));
+    let seen_id = event_id(&dav, ann, &seeded.home, "seen.ics");
+    let hide = || web_write(&dav, ann, set(&seen_id, json!({ "title": "Hidden" })));
+    assert_eq!(as_user_step(&client, &path, "a seen event becomes hidden", true, hide), want(&[("seen.ics", NOT_FOUND)]));
+    let show = || web_write(&dav, ann, set(&seen_id, json!({ "title": "Shown" })));
+    assert_eq!(as_user_step(&client, &path, "the event becomes readable", true, show), want(&[("seen.ics", OK)]));
+    let delete = || {
+        let answer = ann_client.send("DELETE", &object(ann, &seeded.home, "home-dst-series.ics"), &[], b"");
+        assert_eq!(answer.status, 204, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a delete of a seen event", true, delete), want(&[("home-dst-series.ics", NOT_FOUND)]));
+    let newest = || put(&ann_client, &object(ann, &seeded.home, "newest.ics"), &fixture("sync", "h4-new.ics"));
+    assert_eq!(as_user_step(&client, &path, "a newer event", true, newest), want(&[("newest.ics", OK)]));
+    let move_out = || {
+        let destination = object(ann, &seeded.work, "seen.ics");
+        let answer = ann_client.send("MOVE", &object(ann, &seeded.home, "seen.ics"), &[("Destination", &destination)], b"");
+        assert_eq!(answer.status, 201, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&client, &path, "a move out of a seen event", true, move_out), want(&[("seen.ics", NOT_FOUND)]));
 }
 
 /// H5, the twin of K10 (D6): a file sync token of `drive` made while the calendar entry is not valid (so not watched)

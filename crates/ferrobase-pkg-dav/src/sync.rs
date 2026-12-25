@@ -1,5 +1,6 @@
 //! The sync token (spec 17.1), `sync-collection` (spec 17.2; plan rulings 12 and dav-3 14) and the ctag (spec 17.3) of a
-//! file folder and of a calendar.
+//! file folder, a calendar and an address book. The number of the ctag, of the `sync-token` property and of the token of
+//! a whole answer is computed as the user (`crate::seen`; plan dav-4, Task 4b).
 //!
 //! A scope is one folder: the rows of `items` whose `parent` is the folder id; or one calendar: the rows of the objects
 //! collection whose scope column (`objects.parent`) is the calendar id. The core gives the ids of the rows of the
@@ -39,6 +40,7 @@ use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::parent::data_of;
 use crate::path::Href;
 use crate::resolve::{Reread, Resource, blocking, read_error, reread, text_of};
+use crate::seen::{ScopeKind, user_seq};
 use crate::state::DavState;
 use crate::xml::names::PropName;
 use crate::xml::read::PropRequest;
@@ -171,7 +173,7 @@ fn invalid_token() -> DavError {
 }
 
 /// The refusal of a failed read of the change handle: 503 for a stopped read, else 500.
-fn query_error(error: &QueryError) -> DavError {
+pub(crate) fn query_error(error: &QueryError) -> DavError {
     if matches!(error, QueryError::Stopped) {
         return DavError::Busy { retry_after: 1 };
     }
@@ -179,7 +181,8 @@ fn query_error(error: &QueryError) -> DavError {
     server_error()
 }
 
-fn changes_of(state: &DavState) -> Result<PackageChanges, DavError> {
+/// The change handle of the package; 500 when the binary gave none.
+pub(crate) fn changes_of(state: &DavState) -> Result<PackageChanges, DavError> {
     state.cx.changes().ok_or_else(|| {
         tracing::error!(event = "dav_no_data", "the binary gave the package no change handle");
         server_error()
@@ -232,7 +235,7 @@ fn page(changed: &[(String, u64)], departed: &[(String, u64)], full: (bool, bool
 type Known = (String, bool);
 
 /// The names that `dav` gave `user` for the rows `ids` of `scope`.
-fn known_names(
+pub(crate) fn known_names(
     db: &ferrobase_data::package_scope::PackageDb,
     user: &str,
     scope: &SyncScope,
@@ -414,7 +417,6 @@ pub async fn sync_collection(
 ) -> Result<(Vec<SyncMember>, SyncToken, bool), DavError> {
     let first = token.is_none();
     let read = read_page(state, scope, token, limit).await?;
-    let new_token = token_of(&read, scope, read.page_seq());
 
     let in_scope: BTreeSet<String> = read.events.iter().filter(|event| event.2).map(|event| event.0.clone()).collect();
     let mut ids: Vec<String> = Vec::new();
@@ -453,74 +455,79 @@ pub async fn sync_collection(
     let db = state.cx.db().clone();
     let (user_id, names_scope, now) = (user.id.as_str().to_string(), scope.clone(), state.clock.now_ms());
     blocking(move || keep_names(&db, &user_id, &names_scope, keep, now)).await?;
-    Ok((members, new_token, read.more))
+    let seq = answer_seq(state, user, ScopeKind::Folder(entry), scope, &entry.items, &read, None).await?;
+    Ok((members, token_of(&read, scope, seq), read.more))
 }
 
-/// Spec 17.3: `"<database id>-<seq>"`: the largest of the newest `_seq` of the rows of the scope, the newest `seq` of its
-/// departures, `parent_seq`, and the horizon of the scope. The horizon is in it because after a change with no sequence
-/// number (a migration, an uninstall), the rows keep their old `_seq`, and only the number of the database and the horizon
-/// move: without the horizon, the ctag would not change, and a client would not sync.
-/// A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client.
+/// The number of the token of a sync answer (spec 17.2, 17.3; Task 4b). A cut answer has the number of its last cut point
+/// (`cut`, the commit of a cut of the bytes) or of its last event (a cut page). A whole answer has the number of the
+/// `sync-token` property ([`crate::seen::user_seq`], read after the names of the answer are kept), so a client that
+/// compares the two is done; it is at most the newest number that the change read began at, so that a commit during the
+/// read comes again at the next sync. A sync from it lists each change that the user sees after it: such a change has a
+/// higher number.
+async fn answer_seq(
+    state: &DavState,
+    user: &VerifiedUser,
+    kind: ScopeKind<'_>,
+    scope: &SyncScope,
+    parents: &str,
+    read: &Read,
+    cut: Option<u64>,
+) -> Result<u64, DavError> {
+    if let Some(commit) = cut {
+        return Ok(commit);
+    }
+    if read.more {
+        return Ok(read.page_seq());
+    }
+    let (_, seq) = user_seq(state, user, kind, scope, parents).await?;
+    Ok(seq.min(read.newest))
+}
+
+/// The `getctag` and the `sync-token` property of the folder `folder` of `entry` for the user of `target` (spec 17.3;
+/// Task 4b): see [`scope_values`]. The scope row is the folder row.
 ///
 /// # Errors
 /// 503 for a stopped read; 500 for a fault of the storage.
-pub async fn ctag(state: &DavState, scope: &SyncScope, parent_seq: u64) -> Result<String, DavError> {
-    let changes = changes_of(state)?;
-    let scope = scope.clone();
-    blocking(move || {
-        let database = changes.database_id().map_err(|error| query_error(&error))?;
-        let newest = changes.newest_in_scope(&scope.collection, &scope.scope_column, &scope.scope).map_err(|error| read_error(&error))?;
-        let horizon = changes.horizon(&scope.collection, &scope.scope_column).map_err(|error| read_error(&error))?;
-        Ok(format!("{database}-{}", newest.max(parent_seq).max(horizon.unwrap_or(0))))
-    })
-    .await
+pub(crate) async fn folder_values(target: &Target<'_>, entry: &FileEntry, folder: &str) -> Result<(String, String), DavError> {
+    scope_values(target, ScopeKind::Folder(entry), &SyncScope::of_folder(entry, folder), &entry.items).await
 }
 
-/// The `getctag` and the `sync-token` property of the folder `folder` of `entry` (spec 17.3): the ctag with the `_seq` of
-/// the folder row (the newest number of the scope `id` = folder id, which only that row is in), and the token of the
-/// newest number of the database.
+/// The `getctag` and the `sync-token` property of the calendar `calendar` for the user of `target` (spec 17.3; B5; Task
+/// 4b): see [`scope_values`]. The scope row is the calendar row.
 ///
 /// # Errors
-/// 503 for a stopped read; 500 for a fault of the storage.
-pub async fn folder_values(state: &DavState, entry: &FileEntry, folder: &str) -> Result<(String, String), DavError> {
-    scope_values(state, &SyncScope::of_folder(entry, folder), &entry.items).await
+/// 503 for a stopped read; 500 for a fault of the storage or of a hook call.
+pub(crate) async fn calendar_values(target: &Target<'_>, calendar: &CalendarRef) -> Result<(String, String), DavError> {
+    let objects = ObjectEntry::of_calendar(&calendar.entry);
+    let kind = ScopeKind::Objects(&objects, target.mapping);
+    scope_values(target, kind, &SyncScope::of_calendar(calendar), &calendar.entry.parent.collection).await
 }
 
-/// The `getctag` and the `sync-token` property of the calendar `calendar` (spec 17.3; B5): the ctag with the `_seq` of
-/// the calendar row, and the token of the newest number of the database. Both are read with full authority (spec 17.3:
-/// they show only that something changed).
+/// The `getctag` and the `sync-token` property of the address book `book` for the user of `target` (spec 17.3; Task 4b):
+/// see [`scope_values`]. The scope row is the book row.
 ///
 /// # Errors
-/// 503 for a stopped read; 500 for a fault of the storage.
-pub async fn calendar_values(state: &DavState, calendar: &CalendarRef) -> Result<(String, String), DavError> {
-    scope_values(state, &SyncScope::of_calendar(calendar), &calendar.entry.parent.collection).await
+/// 503 for a stopped read; 500 for a fault of the storage or of a hook call.
+pub(crate) async fn book_values(target: &Target<'_>, book: &BookRef) -> Result<(String, String), DavError> {
+    let objects = ObjectEntry::of_book(&book.entry);
+    let kind = ScopeKind::Objects(&objects, target.mapping);
+    scope_values(target, kind, &SyncScope::of_book(book), &book.entry.parent.collection).await
 }
 
-/// The `getctag` and the `sync-token` property of the address book `book` (spec 17.3), as those of a calendar: the ctag
-/// with the `_seq` of the book row, and the token of the newest number of the database, both read with full authority
-/// (spec 17.3: they show only that something changed).
+/// Spec 17.3: the ctag `"<database id>-<seq>"` and the `sync-token` property of `scope` (the token of the same `seq`),
+/// whose scope row is the row `scope.scope` of `parents`. `seq` is computed as the user ([`crate::seen::user_seq`]): the
+/// largest of the newest change of the scope that the user sees, the `_seq` of the scope row, and the horizon of the
+/// scope. A change of a row that the user cannot read and never got does not move them.
 ///
-/// # Errors
-/// 503 for a stopped read; 500 for a fault of the storage.
-pub async fn book_values(state: &DavState, book: &BookRef) -> Result<(String, String), DavError> {
-    scope_values(state, &SyncScope::of_book(book), &book.entry.parent.collection).await
-}
-
-/// The ctag and the `sync-token` property of `scope`, whose scope row is the row `scope.scope` of `parents`: its `_seq` is
-/// the newest number of the scope `id` = scope id of `parents`, which only that row is in.
-async fn scope_values(state: &DavState, scope: &SyncScope, parents: &str) -> Result<(String, String), DavError> {
-    let changes = changes_of(state)?;
-    let (read_scope, parents) = (scope.clone(), parents.to_string());
-    let (parent_seq, database, newest) = blocking(move || {
-        let parent_seq = changes.newest_in_scope(&parents, "id", &read_scope.scope).map_err(|error| read_error(&error))?;
-        let database = changes.database_id().map_err(|error| query_error(&error))?;
-        let newest = changes.newest_seq().map_err(|error| query_error(&error))?;
-        Ok((parent_seq, database, newest))
-    })
-    .await?;
-    let tag = ctag(state, scope, parent_seq).await?;
-    let token = SyncToken { database, entry: scope.entry.clone(), scope: scope.scope.clone(), seq: newest };
-    Ok((tag, token.to_uri()))
+/// The horizon is in it because after a change with no sequence number (a migration, an uninstall), the rows keep their
+/// old `_seq`, and only the number of the database and the horizon move: without the horizon, the ctag would not change,
+/// and a client would not sync. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT
+/// for each client. A sync answer that is not cut has the same token (`answer_seq`).
+async fn scope_values(target: &Target<'_>, kind: ScopeKind<'_>, scope: &SyncScope, parents: &str) -> Result<(String, String), DavError> {
+    let (database, seq) = user_seq(target.state, target.user, kind, scope, parents).await?;
+    let token = SyncToken { database, entry: scope.entry.clone(), scope: scope.scope.clone(), seq };
+    Ok((format!("{database}-{seq}"), token.to_uri()))
 }
 
 /// The `sync-token` element of `token`.
@@ -702,7 +709,7 @@ pub(crate) async fn calendar_sync(
         props: &props,
         zone: calendar.zone(),
     });
-    object_sync(&asked, &SyncScope::of_calendar(calendar), token, limit, wants_data).await
+    object_sync(&asked, &SyncScope::of_calendar(calendar), &calendar.entry.parent.collection, token, limit, wants_data).await
 }
 
 /// `sync-collection` of the address book `book` (spec 17.2; plan dav-4, Task 4; S1, S16, S18), as [`calendar_sync`]:
@@ -727,14 +734,15 @@ pub(crate) async fn book_sync(
     let data = Arc::new(data);
     let asked =
         AnyAsked::Book(CardAsked { by: By::Sync, target, book, path_user, objects: &objects, filter: None, data: &data, props: &props });
-    object_sync(&asked, &SyncScope::of_book(book), token, limit, wants_data).await
+    object_sync(&asked, &SyncScope::of_book(book), &book.entry.parent.collection, token, limit, wants_data).await
 }
 
-/// The sync of the objects of a calendar or a book (`asked`) in `scope`, as [`calendar_sync`] tells. `wants_data` is true
-/// when the request asks for the data property.
+/// The sync of the objects of a calendar or a book (`asked`) in `scope`, whose scope row is a row of `parents`, as
+/// [`calendar_sync`] tells. `wants_data` is true when the request asks for the data property.
 async fn object_sync(
     asked: &AnyAsked<'_>,
     scope: &SyncScope,
+    parents: &str,
     token: Option<&str>,
     limit: Option<usize>,
     wants_data: bool,
@@ -815,11 +823,9 @@ async fn object_sync(
         }
         answer.commit_end(seq, read.horizon.is_some_and(|horizon| seq >= horizon));
     }
-    let (seq, truncated) = match answer.cut_point.filter(|_| answer.cut) {
-        // A cut answer's token is the number of its last cut point.
-        Some((commit, ..)) => (commit, true),
-        None => (read.page_seq(), read.more),
-    };
+    // A cut answer's token is the number of its last cut point.
+    let cut = answer.cut_point.filter(|_| answer.cut).map(|(commit, ..)| commit);
+    let truncated = cut.is_some() || read.more;
     let Answer { mut body, gone, keep, .. } = answer;
     for (_, part) in gone_to_send(first, &keep, gone) {
         body.push_str(&part);
@@ -827,11 +833,13 @@ async fn object_sync(
     if truncated {
         body.push_str(&cut_part);
     }
-    body.push_str(&token_xml(&token_of(&read, scope, seq)));
     walker.report("REPORT", &crate::locks::lock_path(path));
     let db = state.cx.db().clone();
-    let (user_id, now, scope) = (user.id.as_str().to_string(), state.clock.now_ms(), scope.clone());
-    blocking(move || keep_names(&db, &user_id, &scope, keep, now)).await?;
+    let (user_id, now, names_scope) = (user.id.as_str().to_string(), state.clock.now_ms(), scope.clone());
+    blocking(move || keep_names(&db, &user_id, &names_scope, keep, now)).await?;
+    let kind = ScopeKind::Objects(objects, asked.target().mapping);
+    let seq = answer_seq(state, user, kind, scope, parents, &read, cut).await?;
+    body.push_str(&token_xml(&token_of(&read, scope, seq)));
     Ok(body)
 }
 

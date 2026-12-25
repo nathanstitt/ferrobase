@@ -561,11 +561,11 @@ pub(crate) async fn prop_values_with(
     let wants_sync = named(request).iter().any(|name| FOLDER_NAMES.iter().any(|(ns, local)| name.ns == *ns && name.local == *local));
     let sync = match resource {
         Resource::Folder(entry, row) if wants_sync => match text_of(row, "id") {
-            Some(id) => Some(crate::sync::folder_values(state, entry, id).await?),
+            Some(id) => Some(crate::sync::folder_values(target, entry, id).await?),
             None => None,
         },
-        Resource::Calendar(calendar) if wants_sync => Some(crate::sync::calendar_values(state, calendar).await?),
-        Resource::Book(book) if wants_sync => Some(crate::sync::book_values(state, book).await?),
+        Resource::Calendar(calendar) if wants_sync => Some(crate::sync::calendar_values(target, calendar).await?),
+        Resource::Book(book) if wants_sync => Some(crate::sync::book_values(target, book).await?),
         _ => None,
     };
     let names_it = |ns: &str, local: &str| named(request).iter().any(|name| name.ns == ns && name.local == local);

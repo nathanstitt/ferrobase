@@ -110,22 +110,34 @@ fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
     std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
+/// An edit for [`DavApp::start_edited`]: the read rule of the collection of `packages/<package>/schema.ts` whose rule is
+/// `read: (<var>): RuleExpr =>` with an `or(` hides each row whose `field` is `Hidden`. `shown` is a rule text that
+/// starts with a comma (a further term that lets a user read a `Hidden` row), or empty (no user reads it). `close` is the
+/// start of the line after the end of the read rule (`create: (<var>)`). The schema must not import `isNull` or `ne`.
+pub fn hide_hidden(app: &Path, package: &str, var: &str, field: &str, close: &str, shown: &str) {
+    let schema = format!("packages/{package}/schema.ts");
+    replace_in(app, &schema, "import { and,", "import { and, isNull, ne,");
+    let read = format!("read: ({var}): RuleExpr =>\n            ");
+    replace_in(
+        app,
+        &schema,
+        &format!("{read}or("),
+        &format!("{read}and(or(isNull({var}.{field}), ne({var}.{field}, 'Hidden'){shown}), or("),
+    );
+    replace_in(app, &schema, &format!("\n            ),\n        {close}"), &format!("\n            )),\n        {close}"));
+}
+
 /// An edit for [`DavApp::start_edited`]: the read rule of `calendar/events` hides each event whose title is `Hidden`,
 /// from each user.
 pub fn hide_titled(app: &Path) {
-    replace_in(app, "packages/calendar/schema.ts", "import { and,", "import { and, isNull, ne,");
-    replace_in(
-        app,
-        "packages/calendar/schema.ts",
-        "read: (event): RuleExpr =>\n            or(",
-        "read: (event): RuleExpr =>\n            and(or(isNull(event.title), ne(event.title, 'Hidden')), or(",
-    );
-    replace_in(
-        app,
-        "packages/calendar/schema.ts",
-        "\n            ),\n        create: (event)",
-        "\n            )),\n        create: (event)",
-    );
+    hide_hidden(app, "calendar", "event", "title", "create: (event)", "");
+}
+
+/// An edit for [`DavApp::start_edited`]: as [`hide_titled`], but the owner of the calendar reads the event, so the owner
+/// can change it while it stays hidden from each member.
+pub fn hide_titled_from_members(app: &Path) {
+    let owner = ", exists(calendars, (calendar) => and(eq(calendar.id, event.calendar), eq(calendar.owner, user.id)))";
+    hide_hidden(app, "calendar", "event", "title", "create: (event)", owner);
 }
 
 /// An edit for [`DavApp::start_edited`]: the `read` hook of the calendar entry throws for each event whose title is

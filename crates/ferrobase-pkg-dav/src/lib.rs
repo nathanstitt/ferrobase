@@ -27,6 +27,7 @@ pub mod props;
 mod registries;
 pub mod resolve;
 pub mod router;
+pub(crate) mod seen;
 mod settings;
 pub mod state;
 pub mod sync;

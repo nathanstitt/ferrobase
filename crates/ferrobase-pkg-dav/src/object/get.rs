@@ -166,6 +166,29 @@ pub async fn book_text(target: &Target<'_>, book: &BookRef, row: &Row) -> Result
     object_text(target.state, target.user, target.mapping, &entry, None, &full).await
 }
 
+/// True when the `read` hook of the package of `entry` refuses `row` to `user` (S33): the user gets no text of the row,
+/// so it is not a member for the user. Only a row with no stored text runs the hook, as in [`object_text`]. A failed hook
+/// does not hide the row: it is a fault, not a refusal (final review A, I1).
+///
+/// # Errors
+/// Each fault of the hook call other than a failed hook.
+pub(crate) async fn read_hook_hides(
+    state: &DavState,
+    user: &VerifiedUser,
+    mapping: &Mapping,
+    entry: &ObjectEntry,
+    row: &Row,
+) -> Result<bool, DavError> {
+    if !entry.raw_of(row).is_empty() {
+        return Ok(false);
+    }
+    match read_hook(state, user, mapping, entry, row, values_of(entry, row)).await {
+        Ok(_) | Err(DavError::HookFailed { .. }) => Ok(false),
+        Err(DavError::HookRefused { .. }) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// The index values that a built text of `row` uses: `current` with the `index` of the `read` hook of the entry's package
 /// (spec 9.5, ruling 17). The hook gets the kind, the entry, the user, the row id, the row as the user reads it, and the
 /// index values. `call_hook` checks the type of each `index` value (S8).
