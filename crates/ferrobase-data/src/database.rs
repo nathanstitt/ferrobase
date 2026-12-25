@@ -4343,6 +4343,9 @@ pub struct Database {
     /// The readers that `take_reader` opened (`Database::readers_opened_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     readers_opened: AtomicU64,
+    /// [`Database::refuse_job_ends_for_tests`].
+    #[cfg(any(test, feature = "test-support"))]
+    refuse_job_ends: AtomicBool,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
     /// The check of the reader of a user of the audit log (`Database::attach_audit_reader`); `None` until the auth service
@@ -7081,6 +7084,8 @@ impl Database {
             stats,
             #[cfg(any(test, feature = "test-support"))]
             readers_opened: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            refuse_job_ends: AtomicBool::new(false),
             seat_code: Mutex::new(None),
             audit_reader: Mutex::new(None),
         })
@@ -7651,10 +7656,20 @@ impl Database {
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
     pub fn end_job(&self, id: &str, end: crate::jobs::JobEnd) -> Result<Option<String>, WriteError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.refuse_job_ends.load(Ordering::SeqCst) {
+            return Err(write_storage("refused for the test".to_string()));
+        }
         match self.job_command(crate::jobs::JobCommand::End { id: id.to_string(), end })? {
             crate::jobs::JobAnswer::Ended(replaced_by) => Ok(replaced_by),
             other => Err(write_storage(format!("the end of a job got the answer {other:?}"))),
         }
+    }
+
+    /// While `on`, [`Database::end_job`] answers a storage error and does not touch the row.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_job_ends_for_tests(&self, on: bool) {
+        self.refuse_job_ends.store(on, Ordering::SeqCst);
     }
 
     /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(package, name)`

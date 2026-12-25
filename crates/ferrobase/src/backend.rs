@@ -1101,6 +1101,11 @@ pub(crate) fn finish_backend(
                 Arc::new(move || pool.clone())
             }
         };
+        // A test of a refused end of a job run, in a child process of a test build.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("FERROBASE_TEST_REFUSE_JOB_ENDS").is_some() {
+            database.refuse_job_ends_for_tests(true);
+        }
         let jobs = Jobs::start_with_source(source.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.

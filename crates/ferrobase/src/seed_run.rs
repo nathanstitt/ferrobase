@@ -629,17 +629,21 @@ impl Drive<'_> {
         }
         let database = self.database.clone();
         let failed = blocking(move || database.failed_jobs()).await?.map_err(|error| anyhow!("the failed jobs were not read: {error}"))?;
-        if failed.is_empty() {
+        // A run whose end the writer refused left its row `running`, so it is in no failed row.
+        let unended = self.jobs.unended();
+        let total = failed.len() + usize::try_from(self.jobs.unended_total()).unwrap_or(usize::MAX - failed.len());
+        if total == 0 {
             return Ok(());
         }
         let named: Vec<String> = failed
             .iter()
-            .take(MAX_JOBS_NAMED)
             .map(|(package, name, attempts, error)| format!("{package}/{name} (after {attempts} attempts: {error})"))
+            .chain(unended.iter().map(|run| format!("{}/{} (the end of its run was not stored: {})", run.package, run.name, run.error)))
+            .take(MAX_JOBS_NAMED)
             .collect();
-        let more = failed.len().saturating_sub(MAX_JOBS_NAMED);
+        let more = total.saturating_sub(named.len());
         let rest = if more > 0 { format!("; and {more} more") } else { String::new() };
-        bail!("seed_job_failed: {} job(s) failed: {}{rest}", failed.len(), named.join("; "))
+        bail!("seed_job_failed: {total} job(s) failed: {}{rest}", named.join("; "))
     }
 
     /// Deletes the rows that this run no longer seeds, the packages in reverse order (rulings 27, 44, 52). A user goes

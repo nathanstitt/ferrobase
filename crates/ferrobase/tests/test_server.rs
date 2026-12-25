@@ -629,6 +629,8 @@ struct Stub {
     settled_mails: Arc<std::sync::atomic::AtomicBool>,
     /// The time of `now_ms`, the clock of the claim codes; a test moves it.
     now: std::sync::atomic::AtomicI64,
+    /// `jobs_idle` is refused, as after a refused end of a run.
+    unended: bool,
 }
 
 impl Control for Stub {
@@ -636,8 +638,14 @@ impl Control for Stub {
         Box::pin(async {})
     }
 
-    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async {})
+    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
+        let answer = if self.unended {
+            let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            Err(UserRefusal { status, code: "job_end_failed".to_string(), message: "an end was not stored".to_string() })
+        } else {
+            Ok(())
+        };
+        Box::pin(async { answer })
     }
 
     fn advance(&self, by_ms: i64) -> Option<i64> {
@@ -694,6 +702,27 @@ impl Control for Stub {
         self.records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(json!({})) })
     }
+}
+
+#[tokio::test]
+async fn jobs_idle_answers_job_end_failed_after_a_refused_end() {
+    let token = ControlToken::generate().unwrap();
+    let router = control_router(Arc::new(Stub { unended: true, ..Stub::default() }), GUARD_PORT, token.clone());
+    let (status, body) = through(&router, "127.0.0.1:1", "/_test/jobs-idle", "{}", &right_headers(token.text())).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("\"code\":\"job_end_failed\""), "{body}");
+}
+
+/// The real instance behind the route: a test build of the server refuses each end of a job run.
+#[test]
+fn a_refused_end_fails_jobs_idle_of_a_test_server() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server_with_env(&harness().app, &harness().web, tmp.path(), &[("FERROBASE_TEST_REFUSE_JOB_ENDS", "1")]);
+    assert_eq!(server.post("/api/notes/later/j1")["queued"], true);
+    server.control("/_test/clock", &json!({"advanceMs": 60_000}));
+    let (status, body) = control_of(&server, "/_test/jobs-idle", "{}");
+    assert_eq!((status, body["error"]["code"].as_str()), (500, Some("job_end_failed")), "{body}");
+    assert!(body["error"]["message"].as_str().is_some_and(|message| message.contains("notes/mark")), "{body}");
 }
 
 /// Each route of `control_router` with a body that it takes. `RESET_PATH` is on the outer router of test-server.

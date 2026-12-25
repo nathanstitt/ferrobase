@@ -1043,6 +1043,7 @@ States: `waiting` (also between retries), `running`, `failed`, `replaced`. A job
 - Outside a transaction it is its own small write transaction.
 - **`key`.** The insert is `INSERT OR IGNORE`, and the unique index refuses the second row. A second enqueue with the same name and key while the first waits does nothing and returns the id of the first. When the first runs already, the second makes a new waiting row: the running job may have read the state before the change.
 - After a commit that added a job, the writer wakes the runner.
+- **Another package.** `{ package }` enqueues a job of another installed package: the row is of that package, so the run and the `key` are too. Rust checks the pair (package, job) on each path (else `unknown_job`), and logs `job_enqueued_cross`.
 
 ### 11.3 The runner and the claim
 
@@ -1064,6 +1065,7 @@ RETURNING id, name, payload, attempts, origin
 
 - A run is one call of the job's function, a top-level call with the 10 s limit ("a job step"). Long work is a chain of steps: a step does a part and enqueues the next step, with its progress in the payload. A step that writes its progress and enqueues the next step in one `db.transaction` moves forward exactly one time.
 - A run that ends well deletes the row.
+- When the writer refuses the end of a run (other than in read-only mode, which is waited out), the row stays `running` until the next start (section 11.5), and the runner logs `job_end_failed` and keeps the run (`Jobs::unended`).
 - A run that throws, times out (the call limit, or the turn limit of section 7.4), reaches the memory limit of its own runtime, or is ended because its thread started again or was abandoned (section 7.4) is a failure. For the memory limit the stored error is `out_of_memory`; for a thread that started again it is `runtime_recreated: <reason>`; for an abandoned thread it is `runtime_thread_abandoned`. The error is logged at `warn` with the mapped stack. If `attempts` is below the limit (default 5; `jobs.define` can set it), the row goes back to `waiting` with `run_at = now + min(10 s × 2^(attempts − 1), 1 h)`: 10 s, 20 s, 40 s, 80 s. Else the row becomes `failed`, and the log gets an `error` event `job_failed`.
 - **At least one run.** A job's function can run more than one time for one enqueue (a failure after a part of the work, a stop of the server). A job can also run again though its own code has no fault: another call on its runtime can end it, and that run counts as an attempt. It must be safe to run again.
 - **The write keys of a run.** Each write of a job run has a write key, so that a run again gets the stored answer of each write that committed, and that write does nothing (no guard, no hook, no commit). One write is a record write outside a transaction (`db.create`, `db.update`, `db.delete`, `db.batch`, and the same of `db.as(user)`) or one `db.transaction`. The key is the job id and the order number of the write in the attempt: the writes count from 0 in the order in which their requests come, and a read takes no number. A write that a hook makes is part of the write of its hook; a raw write of `db.sql` outside a transaction and an enqueue outside a transaction have no key (an enqueue has its own `key`). A decided refusal (a guard's `rejected`, for example) is stored with the key, and a run again gets it again.
@@ -1083,7 +1085,7 @@ RETURNING id, name, payload, attempts, origin
 
 ### 11.6 Events for tests
 
-`Jobs::idle()` is a future that resolves when no job runs and no waiting job is due at the clock's time. It is the Rust side of `jobs.idle()` of part 3b.
+`Jobs::idle()` is a future that resolves when no job runs and no waiting job is due at the clock's time. It is the Rust side of `jobs.idle()` of part 3b. It resolves also after a refused end: `/_test/jobs-idle` and a fresh seed read `Jobs::unended` and fail (`job_end_failed`, `seed_job_failed`).
 
 ## 12. Logging
 

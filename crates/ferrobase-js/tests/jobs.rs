@@ -260,6 +260,24 @@ async fn a_job_runs_one_time_and_its_row_is_deleted() {
     assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
 }
 
+/// The writer refuses the end: the run is reported, and its row stays `running` for the recovery of the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_end_is_reported_and_the_row_stays_running() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.db.refuse_job_ends_for_tests(true);
+    let id = server.enqueue("record", "{}");
+    server.idle().await;
+    let unended = server.jobs.unended();
+    assert_eq!(unended.len(), 1, "{unended:?}");
+    assert_eq!((unended[0].id.as_str(), unended[0].package.as_str(), unended[0].name.as_str()), (id.as_str(), "notes", "record"));
+    assert!(unended[0].error.contains("refused for the test"), "{unended:?}");
+    let rows = server.job_rows();
+    assert_eq!(rows.iter().map(|row| row.state.as_str()).collect::<Vec<_>>(), ["running"], "{rows:?}");
+    let events = server.events.named("job_end_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].level, tracing::Level::ERROR, "{events:?}");
+}
+
 /// R2: the twin of the last step sees the run, so the steps with no run prove that the run waits for its time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_job_runs_only_after_the_clock_reaches_its_time() {

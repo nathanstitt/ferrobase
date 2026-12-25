@@ -83,7 +83,7 @@ pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};
-pub use jobs::{JobSettings, Jobs, JobsPoolSource};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource, UnendedRun};
 pub use lease::Lease;
 pub use listener_call::{
     ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,

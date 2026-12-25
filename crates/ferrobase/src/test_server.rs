@@ -169,8 +169,9 @@ struct GuardState {
 pub trait Control: Send + Sync {
     /// Resolves when no `after` hook runs or waits.
     fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-    /// Resolves when no schedule is due, no job runs and no job is due.
-    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Resolves when no schedule is due, no job runs and no job is due. Refused with `job_end_failed` when the end of a
+    /// run since the start was not stored.
+    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>>;
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
@@ -1180,17 +1181,17 @@ impl Control for Running {
         Box::pin(self.pool.settled())
     }
 
-    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
         let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
         // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
         // while a test still waits stops the runner at the end of that request. The stop waits for that request at most
         // `STOP_LIMIT` (ruling 3b, `Slot::clear_router`); a reset waits for it with no bound (ruling 3a).
         Box::pin(async move {
-            let Some(jobs) = jobs.upgrade() else { return };
+            let Some(jobs) = jobs.upgrade() else { return Ok(()) };
             let cron = match cron {
                 Some(cron) => match cron.upgrade() {
                     Some(cron) => Some(cron),
-                    None => return,
+                    None => return Ok(()),
                 },
                 None => None,
             };
@@ -1206,6 +1207,7 @@ impl Control for Running {
                     "/_test/jobs-idle: jobs or schedules were still pending after the last round; it answers anyway"
                 );
             }
+            job_ends(&jobs)
         })
     }
 
@@ -1479,6 +1481,15 @@ async fn session_answer(auth: &Arc<Auth>, email: String, refresh: bool) -> Resul
     .map_err(refuse)
 }
 
+/// `job_end_failed` when the end of a run since the start was not stored: the state of the jobs is then not what the
+/// test made.
+fn job_ends(jobs: &Jobs) -> Result<(), UserRefusal> {
+    let Some(last) = jobs.unended().pop() else { return Ok(()) };
+    let message =
+        format!("the end of {} job run(s) was not stored; the last: {}/{} ({})", jobs.unended_total(), last.package, last.name, last.error);
+    Err(UserRefusal { status: StatusCode::INTERNAL_SERVER_ERROR, code: "job_end_failed".to_string(), message })
+}
+
 /// The most rounds that `/_test/jobs-idle` waits (`until_quiet`).
 const IDLE_ROUNDS: usize = 16;
 
@@ -1621,9 +1632,11 @@ async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Va
     Json(json!({}))
 }
 
-async fn jobs_idle(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {
-    control.jobs_idle().await;
-    Json(json!({}))
+async fn jobs_idle(State(control): State<Arc<dyn Control>>) -> Response {
+    match control.jobs_idle().await {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(refusal) => refused(refusal),
+    }
 }
 
 #[derive(Deserialize)]

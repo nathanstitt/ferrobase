@@ -77,7 +77,10 @@ export interface TestServer {
      */
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
-        /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
+        /**
+         * Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. Rejects with
+         * `job_end_failed` when the server could not store the end of a run.
+         */
         idle(): Promise<void>
     }
     readonly hooks: {

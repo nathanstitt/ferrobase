@@ -7,6 +7,7 @@
 //! place (`Place::run`); its end deletes the row, sets it back to `waiting` at its retry time, or sets it to `failed`.
 //!
 //! The lock order is the one of the pool: the place, then a write runtime (inside the call), then the writer.
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,6 +79,29 @@ impl Default for JobSettings {
     }
 }
 
+/// A run whose end the writer refused: its row stays `running` until the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnendedRun {
+    /// The id of the job.
+    pub id: String,
+    /// The package of the job.
+    pub package: String,
+    /// The name of the job.
+    pub name: String,
+    /// Why the end was not stored.
+    pub error: String,
+}
+
+/// The most runs that [`Jobs::unended`] keeps.
+const UNENDED_KEPT: usize = 20;
+
+/// The runs whose end was not stored, since the start of the runner: their count, and the last [`UNENDED_KEPT`].
+#[derive(Default)]
+struct UnendedRuns {
+    total: u64,
+    last: VecDeque<UnendedRun>,
+}
+
 /// The job runner of one database and one pool. Its drop stops the runner and each run (a run that the drop cuts stays
 /// `running` on disk; the next start recovers it, spec 11.5).
 pub struct Jobs {
@@ -109,6 +133,8 @@ struct Inner {
     ended: AtomicU64,
     /// The claims that failed.
     claims_failed: AtomicU64,
+    /// The runs whose end the writer refused.
+    unended: std::sync::Mutex<UnendedRuns>,
     /// The claims that waited for the `after` runs (`JobSettings::wait_for_after`).
     waits_for_after: AtomicU64,
     /// The waits of the runner for the end of the read-only mode, before a claim.
@@ -179,6 +205,7 @@ impl Jobs {
             runs: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
+            unended: std::sync::Mutex::new(UnendedRuns::default()),
             waits_for_after: AtomicU64::new(0),
             read_only_waits: AtomicU64::new(0),
             state: watch::Sender::new(0),
@@ -259,6 +286,18 @@ impl Jobs {
     #[must_use]
     pub fn ended(&self) -> u64 {
         self.inner.ended.load(Ordering::SeqCst)
+    }
+
+    /// The last runs since the start whose end was not stored, the oldest first (at most 20).
+    #[must_use]
+    pub fn unended(&self) -> Vec<UnendedRun> {
+        self.inner.unended().last.iter().cloned().collect()
+    }
+
+    /// The count of all runs since the start whose end was not stored.
+    #[must_use]
+    pub fn unended_total(&self) -> u64 {
+        self.inner.unended().total
     }
 
     /// Resolves when at least `count` runs ended (their row was changed after the run).
@@ -592,6 +631,19 @@ impl Inner {
         self.state.send_modify(|value| *value += 1);
     }
 
+    fn unended(&self) -> std::sync::MutexGuard<'_, UnendedRuns> {
+        self.unended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn keep_unended(&self, run: UnendedRun) {
+        let mut unended = self.unended();
+        unended.total += 1;
+        if unended.last.len() == UNENDED_KEPT {
+            unended.last.pop_front();
+        }
+        unended.last.push_back(run);
+    }
+
     /// The pool of the source now.
     fn pool(&self) -> Arc<Pool> {
         (self.source)()
@@ -671,10 +723,14 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
             job_id = %job.id, by = %twin, package = %job.package, name = %job.name,
             "job_replaced: a waiting job of the package {} with the same name and key runs in the place of this job", job.package
         ),
-        Err(error) => tracing::error!(
-            job_id = %job.id, name = %job.name, error = %error,
-            "the end of a job run was not stored; the row stays running until the next start"
-        ),
+        Err(error) => {
+            tracing::error!(
+                job_id = %job.id, package = %job.package, name = %job.name, error = %error,
+                "job_end_failed: the end of a job run was not stored; the row stays running until the next start"
+            );
+            // Before the count of the run goes: a wait that sees the runner quiet sees this too.
+            inner.keep_unended(UnendedRun { id: job.id.clone(), package: job.package.clone(), name: job.name.clone(), error });
+        }
     });
     inner.ended.fetch_add(1, Ordering::SeqCst);
     inner.run_ends.send_modify(|value| *value += 1);

@@ -1121,6 +1121,22 @@ fn a_failed_job_stops_the_run_before_the_next_seed() {
     assert!(!ids.contains(&seed_row_id("extra", "test", "e1").unwrap()), "the seed of extra did not run");
 }
 
+/// A job whose end the writer refuses fails the run: its row stays `running`, so it is no failed job.
+#[test]
+fn a_refused_end_of_a_job_fails_the_run() {
+    let app = fixture_app();
+    let server = "import { hooks, jobs } from 'ferrobase:server'\n\
+        hooks.after('demo/notes', 'create', async ({ record }) => { await jobs.enqueue('log', { title: record.title }) })\n\
+        jobs.define('log', async () => {})\n";
+    std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let output = run(seed_command(app.path(), dir.path(), "test", &[]).env("FERROBASE_TEST_REFUSE_JOB_ENDS", "1"));
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{stderr}");
+    let error = &stderr[stderr.find("seed_job_failed").unwrap_or_else(|| panic!("no seed_job_failed: {stderr}"))..];
+    assert!(error.contains("demo/log (the end of its run was not stored"), "{error}");
+}
+
 /// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which no seed
 /// call fits).
 #[test]
