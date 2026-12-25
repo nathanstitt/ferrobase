@@ -2,9 +2,9 @@
 //! ledger of the bench (20,000 lines, most of them in one company), the plan of a trial balance, a detail read and a
 //! statement of 20 blocks has no `SCAN` and no `AUTOMATIC` index that the no-rule form lacks, before and after
 //! `ANALYZE`. The unary `+` of the column form is what keeps it: without it, statistics turn an index search into a scan.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use ferrobase_data::{Database, Options, PackageName, Schema, SqlValue, User, Value};
+use ferrobase_data::{Database, Expr, Options, PackageAccess, PackageName, Piece, Schema, SqlScope, SqlValue, User, Value};
 
 use crate::{
     read_fragment::{Insert, insert_all, ledger_json, name, open_ledger},
@@ -243,6 +243,94 @@ fn assert_same_plan(db: &Database, user: &User, when: &str) {
             );
         }
     }
+}
+
+/// The plan of the statement of `pieces` as `db.read` makes it, with its scan and its barrier.
+fn read_plan(db: &Database, user: &User, pieces: &[Piece]) -> (String, Vec<String>) {
+    let books = PackageName::parse("books").unwrap();
+    let scope = SqlScope { package: books.clone(), access: Arc::new(PackageAccess::single(books)) };
+    let rows = db.explain_once_for_tests(user, &scope, pieces, &[]).unwrap_or_else(|error| panic!("{pieces:?}: {}", error.message));
+    let lines: Vec<String> = rows.iter().map(|row| serde_json::to_string(row).unwrap()).collect();
+    let details = rows
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap()["detail"].as_str().unwrap_or_else(|| panic!("no detail: {lines:?}")).to_string())
+        .collect();
+    (lines.join("\n"), details)
+}
+
+fn filter(json: serde_json::Value) -> Expr {
+    serde_json::from_value(json).unwrap()
+}
+
+/// A statement that can raise has a barrier, and a filter given to `read.table` still uses the index of the table: no
+/// scan of `lines`. A joined table with no filter of its own is read whole, one time.
+#[test]
+fn a_statement_with_a_barrier_keeps_the_index_of_a_seek() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_ledger(dir.path(), true);
+    fill(&db);
+    let reader = ferrobase_data::test_user("u000".to_string(), "member");
+    // One month: with statistics a range of almost all rows of the big company is a scan, rightly.
+    let seek = serde_json::json!({ "_and": [
+        { "company": { "_eq": "c00" } }, { "date": { "_gte": "2025-06-01" } }, { "date": { "_lte": "2025-06-30" } }
+    ] });
+    let balance = [
+        Piece::Text("SELECT l.account AS account, sum(l.amount) AS total, count(*) AS n FROM ".into()),
+        Piece::TableWhere(name("lines"), filter(seek)),
+        Piece::Text("AS l GROUP BY l.account".into()),
+    ];
+    let mut statement = Vec::new();
+    for i in 0..3 {
+        let union = if i > 0 { "UNION ALL " } else { "" };
+        let seek = serde_json::json!({ "_and": [
+            { "company": { "_eq": "c00" } }, { "account": { "_eq": account(0, i) } },
+            { "date": { "_gte": "2016-01-01" } }, { "date": { "_lt": "2026-01-01" } }
+        ] });
+        statement.extend([
+            Piece::Text(format!("{union}SELECT a.code AS code, sum(l.amount) AS total FROM")),
+            Piece::TableWhere(name("lines"), filter(seek)),
+            Piece::Text("AS l JOIN".into()),
+            Piece::Table(name("accounts")),
+            Piece::Text("AS a ON a.id = l.account GROUP BY a.code".into()),
+        ]);
+    }
+    for analyzed in [false, true] {
+        if analyzed {
+            db.with_writer(|conn| conn.execute_batch("ANALYZE")).unwrap().unwrap();
+        }
+        for (read, pieces) in [("trial balance", &balance[..]), ("statement", &statement[..])] {
+            let (plan, details) = read_plan(&db, &reader, pieces);
+            let lines: Vec<&String> = details.iter().filter(|line| line.starts_with("SEARCH r ") || line.starts_with("SCAN r")).collect();
+            assert!(lines.iter().any(|line| line.starts_with("SEARCH r USING INDEX")), "{read}, analyzed {analyzed}: {plan}");
+            // The statement also reads `accounts`, with no filter of its own; the trial balance reads only `lines`.
+            if read == "trial balance" {
+                assert!(lines.iter().all(|line| line.starts_with("SEARCH r USING INDEX")), "analyzed {analyzed}: {plan}");
+            }
+            assert!(details.iter().any(|line| line.starts_with("CO-ROUTINE") || line.starts_with("MATERIALIZE")), "{plan}");
+            if read == "statement" {
+                assert!(details.iter().any(|line| line == "MATERIALIZE a"), "analyzed {analyzed}: {plan}");
+                assert!(details.iter().any(|line| line.contains("AUTOMATIC COVERING INDEX")), "analyzed {analyzed}: {plan}");
+            }
+        }
+    }
+}
+
+/// A statement that cannot raise has no barrier: each fragment is read as the table itself.
+#[test]
+fn a_statement_that_cannot_raise_has_no_barrier() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_ledger(dir.path(), true);
+    fill(&db);
+    let reader = ferrobase_data::test_user("u000".to_string(), "member");
+    let pieces = [
+        Piece::Text("SELECT a.code AS code, l.date AS date, l.amount AS amount FROM".into()),
+        Piece::Table(name("lines")),
+        Piece::Text("AS l JOIN".into()),
+        Piece::Table(name("accounts")),
+        Piece::Text("AS a ON a.id = l.account WHERE l.company = 'c00' ORDER BY a.code, l.date".into()),
+    ];
+    let (plan, details) = read_plan(&db, &reader, &pieces);
+    assert!(!details.iter().any(|line| line.starts_with("CO-ROUTINE") || line.starts_with("MATERIALIZE")), "{plan}");
 }
 
 /// `ledger_json` with a `branch` on `members`, `lines`, `accounts` and `entries`, and `lines` read by a member of its

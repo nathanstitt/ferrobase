@@ -32,8 +32,13 @@
 //!    table, or a schema table of SQLite (`sqlite_master`, `sqlite_schema` and their `temp` forms).
 //!
 //! Each refusal names the word, the index of the piece and the byte position in the piece.
+//!
+//! A scan with no refusal also says whether the text can raise an error for the values of a row
+//! ([`ScanFacts::can_raise`]). It is an allow-list: a function is raising unless it is total.
 use std::collections::BTreeSet;
 use std::fmt;
+
+use crate::raw_sql::{ALLOWED_SQL_FUNCTIONS, TOTAL_SQL_FUNCTIONS};
 
 /// The words of a write or of a change of the connection (the write pass). Each is compared in ASCII case.
 pub const WRITE_WORDS: [&str; 18] = [
@@ -167,19 +172,131 @@ impl fmt::Display for ScanRefusal {
 
 impl std::error::Error for ScanRefusal {}
 
+/// What [`scan_pieces`] found in the text of a statement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanFacts {
+    /// True when the text holds a construct that can give an error for the values of a row: then each fragment of the
+    /// statement needs a barrier.
+    pub can_raise: bool,
+}
+
+/// The operators that are words and can raise (`LIKE` and `GLOB` on a long pattern, `REGEXP` and `MATCH` always).
+const RAISING_WORDS: [&str; 4] = ["like", "glob", "regexp", "match"];
+
+/// The table-valued functions: `x IN json_each` calls one with no parenthesis.
+const TABLE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "jsonb_tree"];
+
+/// The words of SQL that a `(` can follow and that name no function.
+const WORDS_BEFORE_PARENTHESIS: [&str; 29] = [
+    "all",
+    "and",
+    "as",
+    "between",
+    "by",
+    "case",
+    "cast",
+    "distinct",
+    "else",
+    "except",
+    "exists",
+    "filter",
+    "from",
+    "having",
+    "in",
+    "intersect",
+    "is",
+    "join",
+    "limit",
+    "materialized",
+    "not",
+    "offset",
+    "on",
+    "or",
+    "over",
+    "then",
+    "union",
+    "when",
+    "where",
+];
+
+fn one_of(word: &str, list: &[&str]) -> bool {
+    list.iter().any(|listed| word.eq_ignore_ascii_case(listed))
+}
+
+/// True when the statement of `pieces` can give an error for the values of a row. It can when the text holds:
+///
+/// - a call of a function that is not on [`TOTAL_SQL_FUNCTIONS`] (a word or a quoted name before `(`);
+/// - `LIKE`, `GLOB`, `REGEXP`, `MATCH`, `||`, `->` or `->>`;
+/// - the name of a table-valued function, also as a string (`x IN 'json_each'`);
+/// - a `SELECT` or a `VALUES` inside parentheses: an error of a subquery (its `LIMIT`, a window frame, a record that is
+///   too long) comes only when the subquery runs.
+///
+/// Each other error of SQLite comes from the prepare or does not depend on a row. The pieces are read as one text, with
+/// white space between each two, so a name and its `(` can be in two pieces.
+fn can_raise(pieces: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    // The word or the quoted name just before, over white space and comments: a `(` after it calls it.
+    let mut callee: Option<String> = None;
+    for text in pieces {
+        for (at, token) in Tokens::new(text).map_while(Result::ok) {
+            let rest = text.get(at..).unwrap_or_default();
+            match token {
+                Token::Plain if is_trivia(rest) => continue,
+                Token::Word(word) => {
+                    let subquery = depth > 0 && one_of(word, &["select", "values"]);
+                    if subquery || one_of(word, &RAISING_WORDS) || one_of(word, &TABLE_FUNCTIONS) {
+                        return true;
+                    }
+                    callee = (!one_of(word, &WORDS_BEFORE_PARENTHESIS)).then(|| word.to_ascii_lowercase());
+                    continue;
+                }
+                Token::Name(name) => {
+                    if one_of(&name, &TABLE_FUNCTIONS) {
+                        return true;
+                    }
+                    callee = Some(name.to_ascii_lowercase());
+                    continue;
+                }
+                Token::Text(content) if one_of(&content, &TABLE_FUNCTIONS) => return true,
+                Token::Plain if rest.starts_with("||") || rest.starts_with("->") => return true,
+                Token::Plain if rest.starts_with('(') => {
+                    if callee.take().is_some_and(|name| !TOTAL_SQL_FUNCTIONS.contains(&name.as_str())) {
+                        return true;
+                    }
+                    depth = depth.saturating_add(1);
+                }
+                Token::Plain if rest.starts_with(')') => depth = depth.saturating_sub(1),
+                Token::Text(_) | Token::Mark(_) | Token::Plain => {}
+            }
+            callee = None;
+        }
+    }
+    false
+}
+
+/// True when a quoted name is the name of a function that a statement may call and that can raise.
+pub(crate) fn names_raising_function(name: &str) -> bool {
+    one_of(name, &TABLE_FUNCTIONS) || (one_of(name, ALLOWED_SQL_FUNCTIONS) && !one_of(name, TOTAL_SQL_FUNCTIONS))
+}
+
+/// True when the [`Token::Plain`] at the start of `rest` is white space or a comment, which SQLite skips.
+fn is_trivia(rest: &str) -> bool {
+    rest.starts_with(|c: char| c <= ' ' || c == '\u{feff}') || rest.starts_with("--") || rest.starts_with("/*")
+}
+
 /// Scans the text pieces of one statement: the write pass over all pieces, then the pass of each piece.
 ///
 /// # Errors
 ///
 /// The first refusal of the write pass, else the first refusal of the pass of the pieces.
-pub fn scan_pieces(pieces: &[&str], names: &TableNames) -> Result<(), ScanRefusal> {
+pub fn scan_pieces(pieces: &[&str], names: &TableNames) -> Result<ScanFacts, ScanRefusal> {
     for (piece, text) in pieces.iter().enumerate() {
         write_pass(piece, text)?;
     }
     for (piece, text) in pieces.iter().enumerate() {
         scan_piece(piece, text, names)?;
     }
-    Ok(())
+    Ok(ScanFacts { can_raise: can_raise(pieces) })
 }
 
 /// The pass of one piece (not the write pass): the end of the piece, the parameter marks and the names.
@@ -290,6 +407,10 @@ impl<'a> Tokens<'a> {
         let open = |word: &str| Open { at, word: word.to_owned() };
         let byte = bytes.get(at).copied().unwrap_or(b' ');
         let next = bytes.get(at + 1).copied();
+        // At the start of a token, SQLite reads a byte order mark as white space, not as the start of a word.
+        if text.get(at..).is_some_and(|rest| rest.starts_with('\u{feff}')) {
+            return Ok((Token::Plain, at + '\u{feff}'.len_utf8()));
+        }
         match byte {
             b'\'' => closed(text, at, 1, b'\'', true).map(|(content, end)| (Token::Text(content), end)).ok_or_else(|| open("'")),
             b'"' => closed(text, at, 1, b'"', true).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("\"")),

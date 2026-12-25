@@ -519,9 +519,9 @@ fn read_number(message: &Map<String, Value>, name: &str) -> Result<u64, DbError>
     message.get("read").and_then(Value::as_u64).ok_or_else(|| invalid_read(name, "the request names no read"))
 }
 
-/// One piece of a statement as the JS half sends it: a text, `{ p: index }`, `{ t: collection }`, `{ f: [collection,
-/// field] }` or `{ a: alias }`. A piece is data: a text piece goes through the scan, and a name is checked against the
-/// schema when the statement is made.
+/// One piece of a statement as the JS half sends it: a text, `{ p: index }`, `{ t: collection }`,
+/// `{ tw: [collection, filter] }`, `{ f: [collection, field] }` or `{ a: alias }`. A piece is data: a text piece goes
+/// through the scan, and a name and a filter are checked against the schema when the statement is made.
 fn piece_of(at: usize, value: &Value, name: &str) -> Result<Piece, DbError> {
     let bad = || invalid_read(name, &format!("piece {at} is not a piece of read.sql"));
     let collection = |text: &str| CollectionName::parse(text).map_err(|cause| invalid_read(name, &format!("piece {at}: {cause}")));
@@ -535,6 +535,14 @@ fn piece_of(at: usize, value: &Value, name: &str) -> Result<Piece, DbError> {
             index.as_u64().and_then(|index| usize::try_from(index).ok()).map(Piece::Value).ok_or_else(bad)
         }
         Some((key, Value::String(text))) if key == "t" => collection(text).map(Piece::Table),
+        Some((key, Value::Array(pair))) if key == "tw" => match pair.as_slice() {
+            [Value::String(owner), filter] => {
+                let filter = condition_from_str(&filter.to_string())
+                    .map_err(|cause| invalid_read(name, &format!("the filter of read.table is not valid: {cause}")))?;
+                Ok(Piece::TableWhere(collection(owner)?, filter))
+            }
+            _ => Err(bad()),
+        },
         Some((key, Value::Array(pair))) if key == "f" => match pair.as_slice() {
             [Value::String(owner), Value::String(field)] => Ok(Piece::Field(collection(owner)?, field.clone())),
             _ => Err(bad()),

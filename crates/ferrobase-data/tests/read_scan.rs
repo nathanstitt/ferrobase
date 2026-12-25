@@ -13,7 +13,7 @@ fn refused(piece: usize, text: &str) -> ScanRefusal {
     let mut pieces = vec![""; piece];
     pieces.push(text);
     match scan_pieces(&pieces, &names()) {
-        Ok(()) => panic!("piece {text:?} was accepted"),
+        Ok(_) => panic!("piece {text:?} was accepted"),
         Err(refusal) => refusal,
     }
 }
@@ -196,6 +196,76 @@ fn the_refusal_names_the_word_the_piece_and_the_byte() {
     assert_eq!(refusal.why.reason(), None);
     let message = refusal.to_string();
     assert!(message.starts_with("the word \"users\" of piece 1 at byte 5 "), "{message}");
+}
+
+/// SQLite reads a byte order mark at the start of a token as white space, so the name after it is the name of the
+/// table: the scan must read it the same way.
+#[test]
+fn a_byte_order_mark_does_not_hide_a_name() {
+    let conn = connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE books_lines (a); INSERT INTO books_lines VALUES (7);").unwrap();
+    let found: i64 = conn.query_row("SELECT a FROM \u{feff}books_lines", [], |row| row.get(0)).unwrap();
+    assert_eq!(found, 7, "SQLite skips the mark");
+    assert_eq!(refused(0, "SELECT * FROM \u{feff}books_lines").why, ScanWhy::TableName);
+    assert_eq!(refused(0, "SELECT * FROM \u{feff}\u{feff}sqlite_schema").why, ScanWhy::InternalName);
+    assert!(can_raise(&["SELECT 1 IN (\u{feff}SELECT 1)"]), "a mark does not hide a subquery");
+}
+
+/// Whether the statement of `pieces` can raise an error on the values of a row.
+fn can_raise(pieces: &[&str]) -> bool {
+    scan_pieces(pieces, &names()).unwrap_or_else(|refusal| panic!("{pieces:?} was refused: {refusal}")).can_raise
+}
+
+/// Each construct that can raise on a value marks the statement: a function that is not total, an operator that grows a
+/// text or reads JSON, a table-valued function and a subquery. Text that only looks like one does not.
+#[test]
+fn the_scan_marks_each_raising_construct() {
+    for text in [
+        "SELECT abs(x)",
+        "SELECT \"ABS\"(x)",
+        "SELECT [abs] (x)",
+        "SELECT `abs`(x)",
+        "SELECT Sum (x)",
+        "SELECT abs/* a comment */(x)",
+        "SELECT abs -- a comment\n(x)",
+        "SELECT upper(x)",
+        "SELECT trim(x, y)",
+        "SELECT printf('%d', x)",
+        "SELECT json_each(x)",
+        "x LIKE y",
+        "x glob y",
+        "x REGEXP y",
+        "x MATCH y",
+        "a || b",
+        "j -> '$'",
+        "j ->> '$'",
+        "1 IN json_each",
+        "1 IN \"json_tree\"",
+        "1 IN 'jsonb_each'('x')",
+        "a = (SELECT 1 LIMIT 'x')",
+        "a IN (VALUES (1))",
+        "EXISTS (select 1)",
+        "WITH c AS (SELECT 1) SELECT * FROM c",
+        "SELECT sum(x) OVER (ORDER BY y)",
+    ] {
+        assert!(can_raise(&[text]), "{text:?} can raise");
+    }
+    // Two pieces are joined with a space: a name and its parenthesis, and a parenthesis and its subquery.
+    for pieces in [["SELECT abs", "(x)"], ["a IN (", "SELECT 1)"], ["a = ((1", ") + (SELECT 2))"]] {
+        assert!(can_raise(&pieces), "{pieces:?} can raise");
+    }
+    for text in [
+        "SELECT count(*), coalesce(a, b), CAST(a AS INTEGER), date(x), iif(a, b, c)",
+        "SELECT a + b, a / 0, x - 1, x - -1, x | y, -x",
+        "SELECT 'abs(x)', 'a || b', '->'",
+        "SELECT 1 -- abs(x) || y\n",
+        "SELECT 1 /* abs(x) (SELECT 2) */",
+        "SELECT sum, a.abs, likes FROM t WHERE a IN (1, 2) AND (b OR c) AND NOT (d) GROUP BY a ORDER BY (a) LIMIT 5",
+        "SELECT count(*) FILTER (WHERE a) OVER (PARTITION BY b) FROM t",
+        "SELECT 1 UNION ALL SELECT 2",
+    ] {
+        assert!(!can_raise(&[text]), "{text:?} cannot raise");
+    }
 }
 
 /// The bytes that the random pieces are made of: quotes, comment openers, word bytes, marks and space.

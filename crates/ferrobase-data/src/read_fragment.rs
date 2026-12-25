@@ -9,15 +9,16 @@
 //!
 //! The columns of a fragment are `id` and the fields of the collection; it has no `_version` and no `_seq` column.
 //!
-//! A fragment whose rule keeps a correlated subquery after the fold (an `exists` of the correlated form,
-//! `_auditTarget`) ends with `LIMIT -1` ([`BARRIER`]). SQLite then does not flatten it and pushes no outer term into it.
-//! So an outer expression does not run on a row that the rule hides.
+//! A barrier is `LIMIT -1` at the end of a fragment ([`BARRIER`]). SQLite then does not flatten the fragment and pushes
+//! no outer term into it, so an outer expression does not run on a row that the rule hides. A fragment has a barrier in
+//! two cases: its rule keeps a correlated subquery after the fold (an `exists` of the correlated form, `_auditTarget`),
+//! or the text of the statement can raise an error (`read_scan::ScanFacts::can_raise`) and the folded rule is not true.
+//! Without the barrier, an error of an outer term on a hidden row would tell that the row exists.
 //!
-//! The other fragments (the column form, the `json_each` form, a pure rule) have no barrier. This is a known limit. An
-//! outer term can run on a hidden row when the outer query reads the table through an index on a column that the rule
-//! does not read: SQLite codes the terms that the index covers first. An error of that term (for example an integer
-//! overflow) then tells that the hidden row exists. The term never gives a value of a hidden row as a row. A barrier on
-//! these fragments stops the push-down of the outer terms, and the reads lose their index plans (`read_plans`).
+//! A statement that cannot raise has no barrier on its other fragments, so that its filters are pushed down and keep the
+//! index plans (`read_plans`). Its terms can then run on a hidden row, but no term of it can raise, so the row changes
+//! nothing that the caller sees. A statement that can raise keeps an index with a seek ([`fragment_where`]): a filter
+//! inside the barrier. A timing difference is not covered.
 //!
 //! The rule parts are the SQL of the rule compiler (`rule_sql.rs`, `Expr::condition_sql`), with two changes, both
 //! answered on the connection of the read (one snapshot) and kept in the [`FragmentCache`] of that read only:
@@ -52,17 +53,12 @@ use crate::{
     schema::Schema,
 };
 
-/// The end of a fragment whose folded rule holds a correlated subquery. SQLite codes a term with a correlated subquery
-/// after the other terms of its loop. So in a flattened fragment (or one with the outer terms pushed down) an outer term
-/// runs on a row before the rule hides it, and an error of that term tells that the hidden row exists. SQLite does not
-/// flatten a subquery with a `LIMIT` into an outer query with a `WHERE`, a join, an aggregate, `DISTINCT` or a `LIMIT`.
-/// It pushes no outer term into it. So each outer term sees only the rows that the rule passes. `LIMIT -1` has no row
-/// limit.
-///
-/// The column form, the `json_each` form and a pure rule get no barrier, so that the outer terms on an index are
-/// pushed down and keep the index plan (`read_plans`). Their limit: when the outer query uses an index that does not
-/// hold the rule column, SQLite codes the outer terms that the index covers before the rule term. Then an outer
-/// expression can run on a hidden row (see the module text).
+/// The barrier of a fragment (the module text says which fragments have one). SQLite codes the terms of one loop in no
+/// promised order: a term that an index covers first, a term with a subquery last. So in a flattened fragment (or one
+/// with the outer terms pushed down) an outer term can run on a row before the rule hides it. SQLite does not flatten a
+/// subquery with a `LIMIT` into an outer query with a `WHERE`, a join, an aggregate, `DISTINCT` or a `LIMIT`, and it
+/// pushes no outer term into it. `LIMIT -1` has no row limit. A test keeps this true for the bundled SQLite
+/// (`the_barrier_is_still_a_barrier_on_the_bundled_sqlite`).
 const BARRIER: &str = " LIMIT -1";
 
 /// The most grant tuples (for one row field, values) that the tuple form lists as parameters; above it, one JSON value
@@ -173,12 +169,14 @@ pub(crate) struct ReadScope {
     user: User,
     params: Params,
     cache: FragmentCache,
+    /// The text of the statement can raise an error: each fragment with a rule gets a barrier.
+    barrier: bool,
 }
 
 impl ReadScope {
-    /// The scope of a new read of `user`: no value and an empty cache.
+    /// The scope of a new read of `user`: no value, an empty cache and no barrier.
     pub(crate) fn new(user: User) -> ReadScope {
-        ReadScope { user, params: Params::default(), cache: FragmentCache::default() }
+        ReadScope { user, params: Params::default(), cache: FragmentCache::default(), barrier: false }
     }
 
     /// The number of `value` among the values of the statement (see [`Params::number`]): a value of the statement shares
@@ -190,10 +188,12 @@ impl ReadScope {
     /// Starts the values of the next statement of the read: no value, and no cached fragment text (its numbers are those
     /// of the statement before). The grant lists and the folded `exists` answers stay: they belong to the snapshot of
     /// the read, and the next fragments use them with no new statement on the reader. So each statement binds only its
-    /// own values, and the limit of 32,766 values holds for each statement, not for the read.
-    pub(crate) fn next_statement(&mut self) {
+    /// own values, and the limit of 32,766 values holds for each statement, not for the read. `barrier`: the text of
+    /// the statement can raise an error.
+    pub(crate) fn next_statement(&mut self, barrier: bool) {
         self.params = Params::default();
         self.cache.by_collection.clear();
+        self.barrier = barrier;
     }
 
     /// The values of the read, in the order of their numbers (`?1` first).
@@ -222,10 +222,39 @@ pub(crate) fn fragment(
     collection: &CollectionName,
     scope: &mut ReadScope,
 ) -> Result<Fragment, QueryError> {
-    let ReadScope { user, params, cache } = scope;
-    if let Some(found) = cache.by_collection.get(collection) {
+    if let Some(found) = scope.cache.by_collection.get(collection) {
         return Ok(found.clone());
     }
+    let made = make(conn, schema, collection, None, scope)?;
+    scope.cache.by_collection.insert(collection.clone(), made.clone());
+    Ok(made)
+}
+
+/// [`fragment`] with the filter `seek` of the statement inside the barrier: `WHERE (<read rule>) AND (<seek>)`. The
+/// seek has no `+`, so the index of the table serves it. The caller has checked `seek`: it names only fields of the
+/// collection that have no field read rule. The text is not cached: each use has its own filter.
+///
+/// # Errors
+///
+/// As [`fragment`].
+pub(crate) fn fragment_where(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    seek: &Expr,
+    scope: &mut ReadScope,
+) -> Result<Fragment, QueryError> {
+    make(conn, schema, collection, Some(seek), scope)
+}
+
+fn make(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    seek: Option<&Expr>,
+    scope: &mut ReadScope,
+) -> Result<Fragment, QueryError> {
+    let ReadScope { user, params, cache, barrier: raising } = scope;
     let own = schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
     let columns = Columns::Alias(ROW_ALIAS);
     let context = Context { schema, own, own_name: collection, user, columns: &columns, exclude: None, prefix: "main." };
@@ -239,14 +268,17 @@ pub(crate) fn fragment(
     }
     let rule = fold.row_rule(own.rules.read.as_ref())?;
     // After the fold: an `exists` that the fold dropped (`_or` with a true part) gives no barrier.
-    let barrier = if matches!(rule, Part::Correlated(_)) { BARRIER } else { "" };
-    let condition = numbered(rule.into_sql(), params)?;
+    let hides = !matches!(rule, Part::Known(Truth::True));
+    let barrier = if matches!(rule, Part::Correlated(_)) || (*raising && hides) { BARRIER } else { "" };
+    let mut condition = numbered(rule.into_sql(), params)?;
+    if let Some(seek) = seek {
+        let filter = numbered(seek.condition_sql(None, &columns), params)?;
+        condition = format!("({condition}) AND ({filter})");
+    }
     let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition}{barrier})", select.join(", "));
     let mut collections = BTreeSet::from([collection.clone()]);
     collections.extend(schema.read_dependencies(collection));
-    let made = Fragment { sql, tables: fold.tables, collections };
-    cache.by_collection.insert(collection.clone(), made.clone());
-    Ok(made)
+    Ok(Fragment { sql, tables: fold.tables, collections })
 }
 
 /// A part of a rule after folding: its exact value, or SQL that reads the row, with a `?` for each of its values. The
@@ -984,7 +1016,7 @@ mod tests {
         assert!(reads > 0, "the grant is read once");
         let fragment_values = scope.values()[1..].to_vec();
         assert!(!fragment_values.is_empty(), "the fragment binds the grant list");
-        scope.next_statement();
+        scope.next_statement(false);
         assert!(scope.values().is_empty());
         let second = fragment(&conn, &schema, &items(), &mut scope).unwrap();
         assert_eq!(scope.reads(), reads, "the grant answer of the read is used again");

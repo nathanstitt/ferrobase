@@ -20,6 +20,12 @@
 //!    raw table of a fragment of the statement, with no rule).
 //! 4. The made text is at most [`MAX_READ_STATEMENT_BYTES`]: the assembly stops as soon as it passes it.
 //!
+//! The barrier. A statement can raise an error when its text can (`read_scan::ScanFacts::can_raise`), when a
+//! `read.field` or a `read.alias` has the name of a function that can, or when a bound text is long. Then each fragment
+//! with a rule has a barrier (`read_fragment`), so no expression of the statement runs on a hidden row. The filter of
+//! `read.table` ([`Piece::TableWhere`]) is inside the barrier, so it uses the index of the table. It names only fields
+//! with no field read rule, and its values are bound.
+//!
 //! The error of a statement that SQLite cannot prepare or run holds SQLite's message only, never the made text: the text
 //! holds the rules of the fragments and the facts of the user that they fold, and server code can forward an error.
 //! `EXPLAIN` (in `read.all`) and `read.explain` show the structure of the fragments (their tables, indexes and
@@ -75,15 +81,16 @@ use rusqlite::{
 use crate::{
     authorizer,
     database::{Deadline, HookTimer, QueryError, ReadRegistry, ReaderLease, storage, write_storage},
+    expr::Expr,
     names::CollectionName,
     raw_sql::{
         ALLOWED_SQL_FUNCTIONS, Fence, MAX_SQL_RESULT_BYTES, RawFailure, SqlRow, SqlScope, SqlValue, check_text, first_statement, forbidden,
         json_value, message_detail, one_statement, refused, step_error, stopped_read,
     },
-    read_fragment::{ReadScope, fragment},
-    read_scan::{ScanRefusal, TableNames, name_check, scan_pieces},
+    read_fragment::{ReadScope, fragment, fragment_where},
+    read_scan::{ScanRefusal, TableNames, name_check, names_raising_function, scan_pieces},
     scalar::User,
-    schema::Schema,
+    schema::{Collection, Schema},
     session::{DbError, Limit},
 };
 
@@ -108,7 +115,7 @@ const MAX_LIKE_PATTERN_BYTES: i32 = 1000;
 const MAX_ALIAS_TAIL: usize = 63;
 
 /// One piece of a read statement, as the JS half sends it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
     /// SQL text of server code; it goes through the scan.
     Text(String),
@@ -116,6 +123,8 @@ pub enum Piece {
     Value(usize),
     /// The fragment of a collection: the rows and the values that the user may read.
     Table(CollectionName),
+    /// The fragment of a collection, with a filter on its own fields.
+    TableWhere(CollectionName, Expr),
     /// The quoted name of a field of a collection.
     Field(CollectionName, String),
     /// A quoted alias.
@@ -196,6 +205,31 @@ fn invalid(message: String) -> DbError {
     error("invalid_request", message)
 }
 
+/// The most bytes of a bound text of a statement with no barrier. SQLite builds a record of the values of an `IN` list
+/// only when the term runs, so a longer value can pass the length limit for one row and not for another.
+const MAX_QUIET_VALUE_BYTES: usize = 64 * 1024;
+
+/// True for a piece that can raise and that the scan of the text pieces does not see: a long bound text, and a quoted
+/// name of the assembly (`read.field`, `read.alias`) that is the name of a function that can raise (with a `(` after
+/// it, it calls that function).
+fn raises(piece: &Piece, values: &[SqlValue]) -> bool {
+    match piece {
+        Piece::Value(at) => matches!(values.get(*at), Some(SqlValue::Text(text)) if text.len() > MAX_QUIET_VALUE_BYTES),
+        Piece::Field(_, name) | Piece::Alias(name) => names_raising_function(name),
+        Piece::Text(_) | Piece::Table(_) | Piece::TableWhere(..) => false,
+    }
+}
+
+/// Checks the filter of `read.table`, which runs inside the barrier: fields of the collection (no `json` field), no
+/// user value, and no field with a field read rule (the number of rows would tell its hidden value).
+fn check_seek(collection: &Collection, seek: &Expr) -> Result<(), String> {
+    seek.check(&collection.fields, false).map_err(|error| format!("is not valid: {error}"))?;
+    match seek.row_fields().into_iter().find(|name| collection.fields.get(*name).is_some_and(|field| field.read.is_some())) {
+        Some(name) => Err(format!("names the field \"{name}\", which has a read rule")),
+        None => Ok(()),
+    }
+}
+
 /// The error of a refusal of the scan; `texts` maps the index of a text piece to its index in the piece list.
 fn scan_error(mut refusal: ScanRefusal, texts: &[usize]) -> DbError {
     refusal.piece = texts.get(refusal.piece).copied().unwrap_or(refusal.piece);
@@ -220,7 +254,6 @@ fn alias_shape(alias: &str) -> bool {
 /// word of the scan; `collection_not_a_peer`; `storage` for a failed read of the table names or of a grant (the
 /// statement never runs without its rule).
 pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadContext<'_>) -> Result<Statement, DbError> {
-    ctx.read.next_statement();
     if pieces.len() > MAX_READ_PIECES {
         return Err(invalid(format!("the statement has more than {MAX_READ_PIECES} pieces")));
     }
@@ -237,7 +270,8 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
         return Err(invalid(format!("the text of the statement is longer than {MAX_READ_TEXT_BYTES} bytes")));
     }
     let names = ctx.names()?;
-    scan_pieces(&texts, &names).map_err(|refusal| scan_error(refusal, &indexes))?;
+    let facts = scan_pieces(&texts, &names).map_err(|refusal| scan_error(refusal, &indexes))?;
+    ctx.read.next_statement(facts.can_raise || pieces.iter().any(|piece| raises(piece, values)));
     let mut text = String::with_capacity(length + 64);
     let mut tables = BTreeSet::new();
     let mut collections = BTreeSet::new();
@@ -254,10 +288,16 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
                 let number = ctx.read.number(value.clone());
                 let _ = write!(text, "?{number}");
             }
-            Piece::Table(collection) => {
-                ctx.collection(collection)?;
-                let made =
-                    fragment(ctx.conn, &ctx.schema, collection, &mut ctx.read).map_err(|error| fragment_error(collection, &error))?;
+            Piece::Table(collection) | Piece::TableWhere(collection, _) => {
+                let own = ctx.collection(collection)?;
+                let made = match piece {
+                    Piece::TableWhere(_, seek) => {
+                        check_seek(own, seek).map_err(|why| invalid(format!("the filter of read.table of {collection} {why}")))?;
+                        fragment_where(ctx.conn, &ctx.schema, collection, seek, &mut ctx.read)
+                    }
+                    _ => fragment(ctx.conn, &ctx.schema, collection, &mut ctx.read),
+                }
+                .map_err(|error| fragment_error(collection, &error))?;
                 text.push_str(&made.sql);
                 tables.extend(made.tables);
                 collections.extend(made.collections);

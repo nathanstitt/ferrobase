@@ -101,6 +101,60 @@ pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
 /// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
 pub const MAX_SQL_TEXT_BYTES: usize = 256 * 1024;
 
+/// The functions that give no error for any value, under the limits of a read. A read statement that calls another
+/// function has a barrier on its fragments (`read_scan`, `read_fragment`): else the error of a call on a hidden row
+/// would tell that the row exists. A function is here only with a reason, and `each_total_function_never_raises` calls
+/// each one. Not here, for example: `abs` and `sum` (integer overflow), `like`, `glob` and the json functions (a bad
+/// argument), `concat`, `replace`, `printf` and their kin (a result above the length limit), `upper`, `lower` and
+/// `trim` (their own buffers pass the length limit).
+pub const TOTAL_SQL_FUNCTIONS: &[&str] = &[
+    // No argument: a flag of the connection.
+    "ferrobase_auth_scope",
+    // No argument: one setting.
+    "ferrobase_owner_role",
+    "avg",               // Sums integers as a float on overflow: no error.
+    "changes",           // No argument: a counter of the connection.
+    "coalesce",          // Gives one of its arguments.
+    "count",             // Counts rows.
+    "cume_dist",         // A position in the window: no value of a row.
+    "current_date",      // No argument: the clock.
+    "current_time",      // No argument: the clock.
+    "current_timestamp", // No argument: the clock.
+    "date",              // A bad time value gives NULL; the result is short.
+    "datetime",          // As `date`.
+    "dense_rank",        // A position in the window.
+    "first_value",       // Gives a value of a row of the window.
+    "if",                // Gives one of its arguments.
+    "ifnull",            // Gives one of its arguments.
+    "iif",               // Gives one of its arguments.
+    "instr",             // Gives a position: it makes no text.
+    "julianday",         // As `date`; the result is a number.
+    "last_insert_rowid", // No argument: a counter of the connection.
+    "last_value",        // Gives a value of a row of the window.
+    "length",            // Gives a number.
+    "likelihood",        // Gives its argument; a bad second argument fails the prepare, before any row.
+    "likely",            // Gives its argument.
+    "max",               // Gives one of its arguments.
+    "min",               // Gives one of its arguments.
+    "nullif",            // Gives its first argument or NULL.
+    "octet_length",      // Gives a number.
+    "percent_rank",      // A position in the window.
+    "random",            // No argument: a number.
+    "rank",              // A position in the window.
+    "round",             // Clamps its digit count, and its text is short.
+    "row_number",        // A position in the window.
+    "sign",              // Gives -1, 0, 1 or NULL.
+    "substr",            // The result is never longer than the argument.
+    "substring",         // The same function as `substr`.
+    "time",              // As `date`.
+    "total",             // Sums as a float: no error.
+    "total_changes",     // No argument: a counter of the connection.
+    "typeof",            // Gives a short name.
+    "unicode",           // Gives a number.
+    "unixepoch",         // As `date`; the result is a number.
+    "unlikely",          // Gives its argument.
+];
+
 /// The functions that a raw statement may call: SQLite's built-in functions that read only their arguments, the
 /// database and the clock. The lists cover each function of the bundled SQLite (`pragma_function_list`); a test
 /// fails when a new SQLite adds one, until it is put in one of the two lists.
@@ -1269,6 +1323,8 @@ pub(crate) fn run_sql_command(
 mod tests {
     use std::time::Duration;
 
+    use rusqlite::types::Value;
+
     use super::*;
     use crate::database::SystemTimer;
 
@@ -1476,6 +1532,96 @@ mod tests {
         assert_eq!(later.limit(), Some(Limit::DbTransaction), "an end at 6 s is later than the end below at 5 s");
         let earlier = ends.push(&conn, (moved.at(3), Limit::Guard), &timer);
         assert_eq!(earlier.limit(), Some(Limit::Guard), "an earlier end keeps its own limit");
+    }
+
+    /// A statement that calls only functions of `TOTAL_SQL_FUNCTIONS` gets no barrier: no call of one of them may give
+    /// an error, for any value and under the limits of a read.
+    #[test]
+    fn each_total_function_never_raises() {
+        const CAP: usize = 64 * 1024;
+        let conn = crate::connection::open_in_memory().unwrap();
+        crate::guard::register_scope_function(&conn, crate::guard::ScopeFlag::default()).unwrap();
+        crate::guard::register_owner_role_function(&conn, crate::guard::OwnerRole::default()).unwrap();
+        let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
+        let values: Vec<Value> = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(-1),
+            Value::Integer(0),
+            Value::Real(1e308),
+            Value::Text("x{".into()),
+            Value::Text(r#"{"a":1}"#.into()),
+            Value::Blob(vec![0x00, 0xFF]),
+            Value::Text("x".repeat(CAP - 16)),
+            Value::Text("x".repeat(CAP)),
+            Value::Text("now".into()),
+            Value::Text("localtime".into()),
+            Value::Text("unixepoch".into()),
+        ]
+        .into();
+        assert!(!TOTAL_SQL_FUNCTIONS.is_empty());
+        let window_only = ["cume_dist", "dense_rank", "first_value", "last_value", "percent_rank", "rank", "row_number"];
+        for name in TOTAL_SQL_FUNCTIONS {
+            let mut list = conn.prepare("SELECT DISTINCT narg FROM pragma_function_list WHERE name = ?1").unwrap();
+            let listed: Vec<i64> = list.query_map([name], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+            // The `current_*` words are keywords: they take no parentheses.
+            let keyword = name.starts_with("current_");
+            assert!(!listed.is_empty(), "{name} is no function");
+            let over = if window_only.contains(name) { " OVER ()" } else { "" };
+            let mut called = 0;
+            for arity in 0..=3_u32 {
+                if !listed.iter().any(|narg| *narg < 0 || *narg == i64::from(arity)) {
+                    continue;
+                }
+                let marks: Vec<String> = (1..=arity).map(|at| format!("?{at}")).collect();
+                let call = if keyword { (*name).to_string() } else { format!("\"{name}\"({})", marks.join(", ")) };
+                // A test text: the name is a constant of this file, and each value is bound.
+                let call = if keyword { call } else { call.replacen(&format!("\"{name}\""), name, 1) };
+                let mut statement = match conn.prepare(&format!("SELECT {call}{over}")) {
+                    Ok(statement) => statement,
+                    Err(error) => {
+                        // `likelihood` refuses a second argument that is no constant, before it reads a row.
+                        let text = error.to_string();
+                        let refused = text.contains("wrong number of arguments") || text.contains("second argument to likelihood()");
+                        assert!(refused, "{call}: {error}");
+                        continue;
+                    }
+                };
+                for tuple in 0..values.len().pow(arity) {
+                    let bound: Vec<&Value> = (0..arity).map(|at| &values[tuple / values.len().pow(at) % values.len()]).collect();
+                    // A window keeps its rows in records, and the record of a value of the whole limit is above the
+                    // limit, for any window function. Only a row that passed `WHERE` is in a window.
+                    if !over.is_empty() && bound.iter().any(|value| matches!(value, Value::Text(text) if text.len() == CAP)) {
+                        continue;
+                    }
+                    let outcome = statement.query(rusqlite::params_from_iter(bound)).and_then(|mut rows| rows.next().map(drop));
+                    assert!(outcome.is_ok(), "{call} with the tuple {tuple}: {outcome:?}");
+                    called += 1;
+                }
+            }
+            assert!(called > 0 || *name == "likelihood", "{name} was never called");
+        }
+    }
+
+    /// Each function of `TOTAL_SQL_FUNCTIONS` is one that a statement may call.
+    #[test]
+    fn every_total_function_is_allowed() {
+        let unknown: Vec<&&str> = TOTAL_SQL_FUNCTIONS.iter().filter(|name| !ALLOWED_SQL_FUNCTIONS.contains(name)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// Why `upper` and `trim` are not total: their own buffers can pass the length limit of a read.
+    #[test]
+    fn upper_and_trim_raise_at_the_length_limit() {
+        const CAP: usize = 64 * 1024;
+        let conn = crate::connection::open_in_memory().unwrap();
+        let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
+        let long = "x".repeat(CAP);
+        for text in ["SELECT length(upper(?1))", "SELECT length(lower(?1))", "SELECT length(trim('x', ?1))"] {
+            let outcome: rusqlite::Result<i64> = conn.query_row(text, [&long], |row| row.get(0));
+            assert!(outcome.is_err(), "{text}: {outcome:?}");
+        }
     }
 
     /// The fence sets each limit of `raw_limits` while it lives, and puts the old value back after a refusal, a

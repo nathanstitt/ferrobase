@@ -372,6 +372,32 @@ fn a_route_streams_its_body_from_read_stream() {
     assert!(server.readers_free(), "the read gave its reader back after the last batch");
 }
 
+/// `read.table(c, where)` gives the rows of the filter that the read rule also passes. A filter that names no field of
+/// the collection, the user or a value that no field holds is `invalid_request`.
+#[test]
+fn a_table_with_a_where_gives_the_rows_of_the_filter() {
+    let server = server(
+        "jobs.define('where', async ({ payload }) => db.as(payload.alice).read(async (read) => {
+    const sum = async (where) => {
+        try {
+            const rows = await read.all(read.sql`SELECT sum(l.amount) AS total FROM ${read.table('books/lines', where)} AS l`)
+            return rows[0].total
+        } catch (error) { return error.code === undefined ? error.name : error.code }
+    }
+    return [
+        await sum({ amount: { _gt: 5 } }),
+        await sum({ _or: [{ amount: { _eq: 5 } }, { amount: { _eq: 7 } }] }),
+        await sum({ company: { _eq: payload.c2 } }),
+        await sum(undefined),
+        await sum({ nope: { _eq: 1 } }),
+        await sum({ amount: { _eq: { _user: 'id' } } }),
+        await sum({ _exists: { _collection: 'members', _on: {} } }),
+    ]
+}))",
+    );
+    assert_eq!(server.ran("where"), json!([10, 5, null, 15, "invalid_request", "invalid_request", "invalid_request"]));
+}
+
 /// An unknown collection, field or alias, and a collection of a package that is no peer, throw at once, in the turn of
 /// the call: no request goes to Rust for them.
 #[test]

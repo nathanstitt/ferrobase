@@ -109,8 +109,8 @@ pub use order::{
 pub use package_lock::LockRow;
 pub use packages::{PackageAccess, PackageRow};
 pub use raw_sql::{
-    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TriggerMap,
-    run_unstamped,
+    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TOTAL_SQL_FUNCTIONS,
+    TriggerMap, run_unstamped,
 };
 pub use read_only::{READ_ONLY_MESSAGE, READ_ONLY_RETRY_AFTER_SECONDS, ReadOnly};
 pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};

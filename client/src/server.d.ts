@@ -239,8 +239,12 @@ declare module 'ferrobase:server' {
     export interface Read {
         /** A fragment: the text parts are SQL text; a `${fragment}` is joined; each other `${value}` is a bound value. */
         sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
-        /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
-        table(collection: Address): Fragment
+        /**
+         * The rows of the collection that the read rule of the user allows; a field that a field rule hides is null.
+         * `where` filters them by fields of the collection that have no field read rule. It can use the index of the
+         * table, also in a statement that can raise an error.
+         */
+        table<A extends Address>(collection: A, where?: Where<NoInfer<A>>): Fragment
         /** The quoted column of a field of the collection, or of its `id`. */
         field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
         /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */

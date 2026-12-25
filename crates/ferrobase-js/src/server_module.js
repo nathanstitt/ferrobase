@@ -2090,7 +2090,7 @@ function statementOf(parts) {
         else if (part.kind === 'value') {
             append(pieces, { p: values.length })
             append(values, part.value)
-        } else if (part.kind === 'table') append(pieces, { t: part.collection })
+        } else if (part.kind === 'table') append(pieces, part.where === null ? { t: part.collection } : { tw: [part.collection, part.where] })
         else if (part.kind === 'field') append(pieces, { f: [part.collection, part.field] })
         else append(pieces, { a: part.alias })
     }
@@ -2233,10 +2233,11 @@ function newReadSession(P, id, as, send) {
         sql(strings, ...values) {
             return readSql('read.sql', strings, values)
         },
-        table(collection) {
+        table(collection, where) {
             if (typeof collection !== 'string') throw typeError('read.table', "the collection must be a text: read.table('pkg/name')")
             checkReadName(P, 'read.table', collection, null)
-            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection })])
+            const filter = where === undefined || where === null ? null : whereValue('read.table', collection, where)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection, where: filter })])
         },
         field(collection, field) {
             if (typeof collection !== 'string' || typeof field !== 'string') {

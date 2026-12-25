@@ -919,22 +919,15 @@ fn a_two_field_grant_gives_the_rows_of_the_rule_path() {
     assert!(found.len() == 1 && found.iter().all(|row| row.contains(r#""h":"Abc","#)), "{found:?}");
 }
 
-/// The documented limit: a fragment of the column form (a parameter list or `json_each`, also through a join step) or
-/// of a pure rule has no barrier, so that an outer term on an index keeps the index (`read_plans`). When the outer
-/// query reads the table through an index on a column that the rule does not read, SQLite codes the terms that the
-/// index covers first, so an outer expression can run on a hidden row. Its error then tells that the row exists. It never
-/// gives a value of a hidden row as a row: each answer is the answer with no hidden row, or that error.
+/// A statement that can raise has a barrier on each fragment with a rule, so no outer term runs on a hidden row: each
+/// answer is the answer with no hidden row. The fragment of a statement that cannot raise keeps its form without
+/// `LIMIT`, so an outer term on an index keeps the index (`read_plans`).
 #[test]
-fn an_outer_error_can_tell_a_hidden_row_of_a_fragment_with_no_barrier() {
-    for collection in HIDDEN.into_iter().filter(|collection| !CORRELATED.contains(collection)) {
-        let mut errors = 0;
+fn no_outer_error_tells_a_hidden_row() {
+    for collection in HIDDEN {
         for (pieces, found, expected) in hidden_answers(collection) {
-            if found != expected {
-                assert!(matches!(&found, Err(error) if error.contains("integer overflow")), "{collection}: {pieces:?}: {found:?}");
-                errors += 1;
-            }
+            assert_eq!(found, expected, "{collection}: {pieces:?}");
         }
-        assert!(errors > 0, "{collection}: no outer term reaches a hidden row; the limit in the docs is gone");
     }
     let dir = ferrobase_testlog::private_tempdir();
     let db = hidden_rows_db(dir.path(), true);
