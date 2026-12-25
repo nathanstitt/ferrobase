@@ -1106,7 +1106,7 @@ async fn an_html_download_keeps_its_policy_through_the_dev_layer() {
     assert_eq!(policies, ["sandbox; default-src 'none'"], "{headers:?}");
     assert!(headers.get("x-frame-options").is_none(), "{headers:?}");
     assert!(headers.get("cross-origin-resource-policy").is_none(), "{headers:?}");
-    assert_eq!(headers.get("x-content-type-options").map(|value| value.as_bytes()), Some(&b"nosniff"[..]), "{headers:?}");
+    assert_eq!(headers.get("x-content-type-options").map(axum::http::HeaderValue::as_bytes), Some(&b"nosniff"[..]), "{headers:?}");
     h.stop().await;
 }
 
