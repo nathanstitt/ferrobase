@@ -186,6 +186,21 @@ fn seeded() -> (tempfile::TempDir, tempfile::TempDir) {
     (app, dir)
 }
 
+/// An in-place run starts its backend with the default settings, and its seed pool uses the operator's server-code
+/// settings: so it logs no `server_code_settings` event (and no `fetch_allow_cidr_sensitive` warn) of the backend's
+/// defaults, which would name values that the run does not use. Only a backend start of `dev` logs them (g105 Task 9).
+#[test]
+fn an_in_place_run_logs_no_settings_of_server_code() {
+    let (app, dir) = seeded();
+    let output = in_place(app.path(), dir.path(), "test");
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("database open"), "the run logs its start at info: {stderr}");
+    for event in ["server_code_settings", "fetch_allow_cidr_sensitive"] {
+        assert!(!stderr.contains(event), "the run logged {event}: {stderr}");
+    }
+}
+
 /// R6: an in-place run sets back the rows that it seeded and the seeded user, deletes the row that it no longer seeds, and
 /// leaves a note of a user. The visitor's edits are static writes to the file while no backend runs: the run is what is
 /// tested, and a visitor's write through a server is the same row change.
