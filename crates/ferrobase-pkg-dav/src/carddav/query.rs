@@ -3,10 +3,9 @@
 //! (`card_propstats`).
 //!
 //! 1. The candidates are the live cards of the book, read as the user (`as_user`, S1) with `find_within` in pages of
-//!    `PAGE_ROWS` rows and `PAGE_BYTES` stored bytes (P7). The data core has no text operator (B2, R-C1), so only an
-//!    `equals` in `i;octet` on FN narrows the read, with the `fullName` column (`candidates`); each other filter reads
-//!    each live card of the book. A query on EMAIL never reads the `email` column: it holds only the preferred email
-//!    (ruling 9).
+//!    `PAGE_ROWS` rows and `PAGE_BYTES` stored bytes (P7). No index column narrows the read (R-C1, fix round 1): a query
+//!    never misses a matching card. The `fullName` column holds only the first FN and the `email` column only the
+//!    preferred email (ruling 9), so a card with more values is found only by the test of its text.
 //! 2. Each candidate's text is the text that GET answers (`object_text`: the merged text when the web app changed the
 //!    row, the built text when it made it). The parse, the filter and the `address-data` of a row run in
 //!    `resolve::blocking` (S35). A query leaves out a text that does not parse, with one `warn` line that names the row
@@ -19,10 +18,10 @@ use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use axum::response::Response;
-use ferrobase_data::{Expr, Row, Scalar};
+use ferrobase_data::{Expr, Row};
 
 use super::address_data::{AddressDataRequest, address_data_of, render_card, unsupported_address_data};
-use super::filter::{CardFilter, CardPropFilter, Collation, MatchType, Test, card_filter_of, card_matches, limit_of};
+use super::filter::{CardFilter, card_filter_of, card_matches, limit_of};
 use super::home::BookRef;
 use super::index::parse_card;
 use crate::caldav::query::{
@@ -277,51 +276,11 @@ pub(crate) async fn card_propstats(
     Ok(Some(propstats))
 }
 
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn text(value: &str) -> Box<Expr> {
-    Box::new(Expr::Value(Scalar::Text(value.to_string())))
-}
-
-/// The value of an `equals` in `i;octet` on FN that each match of `filter` must hold (R-C1), when there is one: the
-/// filter is that one `prop-filter`, or an `allof` that holds it; and in the `prop-filter` the `text-match` is the only
-/// condition, or one of an `allof`.
-fn fn_equals(filter: &CardFilter) -> Option<&str> {
-    let required: &[CardPropFilter] = match (filter.test, filter.props.as_slice()) {
-        (Test::AllOf, props) => props,
-        (Test::AnyOf, [only]) => std::slice::from_ref(only),
-        (Test::AnyOf, _) => &[],
-    };
-    required.iter().filter(|prop| prop.name == "FN" && !prop.is_not_defined).find_map(|prop| {
-        let alone = prop.texts.len() == 1 && prop.params.is_empty();
-        if prop.test != Test::AllOf && !alone {
-            return None;
-        }
-        prop.texts
-            .iter()
-            .find(|text| text.match_type == MatchType::Equals && text.collation == Collation::Octet && !text.negate)
-            .map(|text| text.value.as_str())
-    })
-}
-
-/// The candidate filter of R-C1 for `filter`: the live cards of the book; for an `equals` in `i;octet` on FN, when the
-/// entry maps `fullName`, also the cards whose `fullName` is that value, or whose GET text does not come from the column
-/// alone: a `fullName` that is null (a built card takes its FN from the given and family names) or a card with no raw
-/// text (the `read` hook can give a built card another FN). The filter is a superset: the exact test decides.
-fn candidates(objects: &ObjectEntry, parent: &str, filter: &CardFilter) -> Expr {
-    let mut terms = live_in(objects, parent);
-    if let (Some(value), Some(column)) = (fn_equals(filter), objects.map.index.get("fullName")) {
-        let raw = &objects.map.raw;
-        terms.push(Expr::Or(vec![
-            Expr::Eq(field(column), text(value)),
-            Expr::IsNull(field(column)),
-            Expr::IsNull(field(raw)),
-            Expr::Eq(field(raw), text("")),
-        ]));
-    }
-    Expr::And(terms)
+/// The candidates of a query (R-C1, fix round 1): the live cards of the book. No index column narrows the read: a
+/// column holds one value (the first FN, the preferred email), and a card can have more, so a narrowing would drop a
+/// true match. `card_matches` on the parsed GET text decides.
+fn candidates(objects: &ObjectEntry, parent: &str) -> Expr {
+    Expr::And(live_in(objects, parent))
 }
 
 /// The parts of an `addressbook-query` body.
@@ -387,7 +346,7 @@ async fn query_body_xml(target: &Target<'_>, book: &BookRef, path_user: &str, bo
     }
     let asked = CardAsked { by: By::Query, target, book, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props };
     let mut count = 0usize;
-    let mut pages = Pages::new(candidates(&objects, &book.parent_id, &filter));
+    let mut pages = Pages::new(candidates(&objects, &book.parent_id));
     'pages: while let Some(rows) = pages.next(&data_handle, &objects).await? {
         for row in rows {
             let path = asked.path_named(&objects.name_of(&row));

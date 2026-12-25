@@ -1,5 +1,5 @@
 //! The CardDAV reports: `addressbook-query`, `addressbook-multiget`, `sync-collection` of an address book and its
-//! `getctag` (plan dav-4, Task 4, P1-P8; DAV spec 15, 17; RFC 6352 8.6, 8.7; RFC 6578; plan rulings 9, 10, R-C1; plan
+//! `getctag` (plan dav-4, Task 4, P1-P11; DAV spec 15, 17; RFC 6352 8.6, 8.7; RFC 6578; plan rulings 9, 10, R-C1; plan
 //! dav-3 rulings T9-A, T9c-A, FR-1; S1, S3, S6, S16). Each `.vcf` input is a file in
 //! `crates/ferrobase-pkg-dav/tests/fixtures/vcard/` or a seed card of `example/packages/contacts/seed-assets/`.
 //!
@@ -173,8 +173,8 @@ fn not_found_blocks(answer: &DavAnswer, hrefs: &[String]) -> Vec<String> {
 
 /// P1 (spec 15; RFC 6352 8.6; ruling 9, R-C1): a query on the name gives the matching cards of the book only, each with
 /// the ETag and the bytes of its GET. A `contains` with no collation (`i;unicode-casemap`) matches without case; an
-/// `equals` in `i;octet` (the index read of R-C1) matches the exact name only, also for a web-made card whose name is
-/// built from its given and family names. `Depth: 0` queries the book itself: an empty 207.
+/// `equals` in `i;octet` matches the exact name only, also for a web-made card whose name is built from its given and
+/// family names (no `fullName` value). `Depth: 0` queries the book itself: an empty 207.
 #[test]
 fn a_query_on_the_name() {
     let dav = DavApp::start();
@@ -259,14 +259,24 @@ fn the_limit_is_507() {
 /// An edit for [`DavApp::start_edited`]: the read rule of `contacts/cards` hides each card whose full name is `Hidden`,
 /// from each user.
 fn hide_named(app: &Path) {
+    hide_named_with(app, "");
+}
+
+/// An edit for [`DavApp::start_edited`]: as [`hide_named`], but the owner of the book reads the card, so the owner can
+/// change it while it stays hidden from each member.
+fn hide_named_from_members(app: &Path) {
+    hide_named_with(app, ", exists(books, (book) => and(eq(book.id, card.book), eq(book.owner, user.id)))");
+}
+
+/// The edit of [`hide_named`], with `shown` (a rule text that starts with a comma, or empty): a further term that lets a
+/// user read a `Hidden` card.
+fn hide_named_with(app: &Path, shown: &str) {
     let schema = app.join("packages/contacts/schema.ts");
     let mut text = std::fs::read_to_string(&schema).unwrap_or_else(|e| panic!("{e}"));
+    let read = format!("read: (card): RuleExpr =>\n            and(or(isNull(card.full_name), ne(card.full_name, 'Hidden'){shown}), or(");
     let edits = [
         ("import { and,", "import { and, isNull, ne,"),
-        (
-            "read: (card): RuleExpr =>\n            or(",
-            "read: (card): RuleExpr =>\n            and(or(isNull(card.full_name), ne(card.full_name, 'Hidden')), or(",
-        ),
+        ("read: (card): RuleExpr =>\n            or(", read.as_str()),
         ("\n            ),\n        create: (card)", "\n            )),\n        create: (card)"),
     ];
     for (from, to) in edits {
@@ -323,10 +333,9 @@ fn multiget_hides_what_the_user_cannot_read() {
 }
 
 /// P5 (B2, R-C1): the data core has no text operator, so `%` and `_` of a `text-match` are literal text: a `contains` of
-/// `50%_off` finds only the card whose FN holds that text, not the card `50xxoff`; so does an `equals` in `i;octet` (the
-/// index read).
+/// `50%_off` finds only the card whose FN holds that text, not the card `50xxoff`; so does an `equals` in `i;octet`.
 #[test]
-fn the_index_read_and_its_escape() {
+fn percent_and_underscore_are_literal() {
     let dav = DavApp::start();
     let seeded = &dav.seeded;
     let (ann, client) = (&seeded.ann, dav.client(ANN));
@@ -340,6 +349,84 @@ fn the_index_read_and_its_escape() {
     assert_eq!(responses(&answer).into_keys().collect::<Vec<_>>(), [percent], "{}", shown(&answer));
     let answer = query(&client, &path, &text_filter("FN", "", "50xxoff"));
     assert_eq!(responses(&answer).len(), 1, "the twin: {}", shown(&answer));
+}
+
+/// P9 (fix round 1, I1): a query never misses a matching card. A card with two FN lines is found by an `equals` in
+/// `i;octet` on its second FN, which the `fullName` column does not hold. The twin: the first FN finds it too.
+#[test]
+fn a_query_finds_the_second_name_of_a_card() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let two = card(ann, &seeded.ann_book, "two-names.vcf");
+    put(&client, &two, &fixture("report", "r03-two-names.vcf"));
+    let path = book(ann, &seeded.ann_book);
+    let octet = r#" collation="i;octet" match-type="equals""#;
+    let answer = query(&client, &path, &text_filter("FN", octet, "Annie Two"));
+    assert_eq!(lf_responses(&answer), gets(&client, std::slice::from_ref(&two)), "{}", shown(&answer));
+    let answer = query(&client, &path, &text_filter("FN", octet, "Ann A"));
+    assert_eq!(lf_responses(&answer), gets(&client, std::slice::from_ref(&two)), "the twin: {}", shown(&answer));
+}
+
+/// The query of `path` for each card with a UID, with `limit` `count`.
+fn uid_query_limited(client: &DavClient, path: &str, count: usize) -> DavAnswer {
+    let rest = format!(r#"<C:filter><C:prop-filter name="UID"/></C:filter><C:limit><C:nresults>{count}</C:nresults></C:limit>"#);
+    query_at(client, path, "1", "<D:getetag/>", &rest)
+}
+
+/// P10 (fix round 1, M1; S1): a card that the user cannot read is no match for the `limit`. Bob's query of `Shared`
+/// with `limit` 1 matches its card and a hidden card: one response and no 507. The twin: a second card that Bob reads
+/// gives the 507.
+#[test]
+fn a_hidden_card_is_no_match_for_the_limit() {
+    let dav = DavApp::start_edited(hide_named, &[]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let ann_client = dav.client(ANN);
+    put(&ann_client, &card(ann, &seeded.shared_book, "hidden.vcf"), &fixture("put", "h03-hidden.vcf"));
+    let client = dav.client(BOB);
+    let path = book(bob, &seeded.shared_book);
+    let one = uid_query_limited(&client, &path, 1);
+    let found: BTreeMap<String, String> = responses_with_status(&one).into_iter().map(|(href, (status, ..))| (href, status)).collect();
+    let want = BTreeMap::from([(card(bob, &seeded.shared_book, "shared-card.vcf"), OK.to_string())]);
+    assert_eq!(found, want, "{}", shown(&one));
+    assert!(!one.xml().contains("507") && !one.xml().contains("Hidden"), "{}", shown(&one));
+
+    put(&ann_client, &card(ann, &seeded.shared_book, "added.vcf"), &fixture("put", "p01-new.vcf"));
+    let twin = uid_query_limited(&client, &path, 1);
+    let found = responses_with_status(&twin);
+    assert_eq!(found.get(&path).map(|(status, ..)| status.as_str()), Some("HTTP/1.1 507 Insufficient Storage"), "{}", shown(&twin));
+}
+
+/// P11 (fix round 1, M1; S1): a change of a card that the user cannot read gives Bob's sync of `Shared` an empty diff.
+/// Ann, the owner, reads the hidden card and changes it ([`hide_named_from_members`]; with [`hide_named`] no user could
+/// change it). The twin: a change of the card that Bob reads is in the next diff.
+#[test]
+fn a_change_of_a_hidden_card_is_no_change_for_the_sync() {
+    let dav = DavApp::start_edited(hide_named_from_members, &[]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let ann_client = dav.client(ANN);
+    put(&ann_client, &card(ann, &seeded.shared_book, "hidden.vcf"), &fixture("put", "h03-hidden.vcf"));
+    let client = dav.client(BOB);
+    let path = book(bob, &seeded.shared_book);
+    let (members, token) = sync(&client, &path, None);
+    assert_eq!(statuses(&members), BTreeMap::from([(card(bob, &seeded.shared_book, "shared-card.vcf"), OK.to_string())]));
+
+    let rows = dav.sync_rows(ann, "contacts/cards");
+    let id_of = |name: &str| {
+        let row = rows.iter().find(|row| row["dav_name"] == name);
+        row.and_then(|row| row["id"].as_str()).unwrap_or_default().to_string()
+    };
+    let note = |id: String, text: &str| json!([{ "op": "update", "collection": "contacts/cards", "id": id, "set": { "note": text } }]);
+    web_write(&dav, ann, note(id_of("hidden.vcf"), "changed"));
+    let (members, token) = sync(&client, &path, Some(&token));
+    assert!(members.is_empty(), "{members:?}");
+
+    web_write(&dav, ann, note(id_of("shared-card.vcf"), "changed"));
+    let (members, _) = sync(&client, &path, Some(&token));
+    let want = BTreeMap::from([(card(bob, &seeded.shared_book, "shared-card.vcf"), OK.to_string())]);
+    assert_eq!(statuses(&members), want, "the twin");
 }
 
 /// P6 (spec 17.2, 17.3; S1): Bob's sync of Ann's `Shared` sees an add (a PUT of Ann), a web change, a delete and a move
