@@ -325,9 +325,13 @@ const CLAIM_KIND: &str = "mail-domain";
 
 /// Blocking. Tells the supervisor the `active` domain names that changed since the last call (plan 9-3, ruling 34): a
 /// `Release` for each name that left, then a `Claim` for each new name. The releases come first, so a supervisor that
-/// sees two names as one does not remove the name that it just got. A failed read sends nothing and keeps the set.
+/// sees two names as one does not remove the name that it just got. A name is in lower case with no last dot, so two
+/// rows that differ in that only are one name. A failed read and a stopped instance send nothing and keep the set.
 /// Only one run at a time calls it (the run lock), so the events keep the order of the runs.
 fn claim_domains(inst: &MailInstance) {
+    if inst.stopped() {
+        return;
+    }
     let Some(data) = inst.cx.system() else { return };
     let rows = match find_all(&data, DOMAINS, eq("status", "active")) {
         Ok(rows) => rows,
@@ -336,7 +340,8 @@ fn claim_domains(inst: &MailInstance) {
             return;
         }
     };
-    let active: BTreeSet<String> = rows.iter().filter_map(|row| text(row, "name")).map(str::to_string).collect();
+    let active: BTreeSet<String> =
+        rows.iter().filter_map(|row| text(row, "name")).map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()).collect();
     let supervisor = inst.cx.supervisor();
     let mut claimed = inst.reconcile.claimed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for name in claimed.difference(&active) {

@@ -146,6 +146,10 @@ async fn a_failed_read_releases_nothing() {
     h.break_reads();
     reconcile(&inst, ReconcileReason::Changes).await.expect_err("the reads fail");
     assert_eq!(events.take(), []);
+    // The set was kept: when the reads pass again, the name is not claimed a second time.
+    h.database().script_reads_for_tests(&[]);
+    run(&inst).await;
+    assert_eq!(events.take(), []);
 }
 
 /// A server with no supervisor (`serve`, the default context): the run with an `active` domain ends as before.
@@ -153,7 +157,36 @@ async fn a_failed_read_releases_nothing() {
 async fn no_event_with_no_supervisor() {
     let h = MailHarness::start(&[]).await;
     domain(&h, "dom-a", "example.com", "active");
-    run(&instance(&h)).await;
+    h.make_user_with("ann", "member", Some("ann@example.com"), None);
+    let count = reconcile(&instance(&h), ReconcileReason::Changes).await.expect("the reconcile run");
+    assert_eq!((count.profiles, count.mailboxes), (1, 1), "{count:?}");
+}
+
+/// Two rows that differ only in case or in a last dot are one name of the router: one claim, and no release while one of
+/// the rows stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_that_differ_in_case_are_one_name() {
+    let (h, events) = harness().await;
+    let upper = domain(&h, "dom-a", "Example.com.", "active");
+    domain(&h, "dom-b", "example.com", "active");
+    let inst = instance(&h);
+    run(&inst).await;
+    assert_eq!(events.take(), [claim("example.com")]);
+    h.system().delete(DOMAINS, &upper, None).expect("the delete");
+    run(&inst).await;
+    assert_eq!(events.take(), []);
+}
+
+/// A run of a stopped instance sends no event: its supervisor is closing the org.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_run_sends_no_event() {
+    let (h, events) = harness().await;
+    domain(&h, "dom-a", "example.com", "active");
+    let inst = instance(&h);
+    inst.stop();
+    let stopped = reconcile(&inst, ReconcileReason::Changes).await;
+    assert_eq!(stopped.map_err(|error| error.code), Err("mail_reconcile_stopped"));
+    assert_eq!(events.take(), []);
 }
 
 /// The first run of an open (a new instance) claims each `active` name again.

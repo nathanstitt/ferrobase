@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{Row, Value, test_id};
-use ferrobase_listen::{Accepted, ChannelAccept, ConnThrottle, ListenLimits, Listener, MailTls, TlsMode};
+use ferrobase_listen::{Accepted, ChannelAccept, ConnThrottle, FrontTls, ListenLimits, Listener, MailTls, TlsMode};
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::smtp::{Envelope, InboundHandler};
 use ferrobase_pkg_mailproto::test_support::{MailHarness, SmtpClient};
@@ -366,4 +366,32 @@ async fn a_failed_handshake_ends_with_no_plain_reply() {
     let rest = client.rest().await;
     assert!(rest.first().is_none_or(|byte| *byte == ALERT), "no clear-text reply after the go reply: {:?}", String::from_utf8_lossy(&rest));
     assert!(fx.envelopes().is_empty(), "no transaction");
+}
+
+/// A connection of the pipe source whose TLS a front ended; `started` is true when the front ran STARTTLS.
+async fn behind_a_front(fx: &Fx, started: bool) -> SmtpClient {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let peer: SocketAddr = "192.0.2.9:2525".parse().expect("an address");
+    let front_tls = Some(FrontTls { server_name: Some(NAME.to_owned()), started });
+    fx.pipes.send(Accepted { stream: Box::new(server), peer, front_tls }).await.expect("the listener takes the pipe");
+    SmtpClient::over(client)
+}
+
+/// S8 (plan 9-3, ruling 33): behind a front that ran STARTTLS, the front sent the greeting, so the session sends none:
+/// the first reply is the reply to `EHLO`. `STARTTLS` is not offered and gets `503`, and the transaction has TLS. Twin:
+/// behind a front that ended implicit TLS, the session greets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_second_greeting_after_a_front_ran_starttls() {
+    let fx = tls_fixture(&[]).await;
+    let mut client = behind_a_front(&fx, true).await;
+    let ehlo = ask(&mut client, "EHLO c.test\r\n").await;
+    assert_eq!((ehlo.0, lines(&ehlo)), (250, EHLO_PLAIN[..7].to_vec()), "the first reply is the EHLO reply");
+    assert_eq!(codes(&ask(&mut client, "STARTTLS\r\n").await), (503, "5.5.1"));
+    transaction(&mut client).await;
+    let envelopes = fx.envelopes();
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0].protocol(), "ESMTPS");
+
+    let mut implicit = behind_a_front(&fx, false).await;
+    assert_eq!(implicit.reply().await, (220, "mx.example.test ESMTP".to_string()), "twin: implicit TLS gets the greeting");
 }
