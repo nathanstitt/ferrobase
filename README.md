@@ -4111,6 +4111,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 - With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
+- The tabs of a browser use one refresh cookie. When a refresh gives the session of another user, the client does not use that token. Each request that waits rejects with `user_changed` (the request is not sent), each connection of the user before stops with `user_changed`, and the state is `signedOut`. The offline queue of the user before stays. `signOut()` and `signOutAll()` then send nothing: `server.error.code` is `user_changed`, because the sessions of that user on this browser are already gone.
 - `auth.signOut()` always signs out on this device, and does not throw. Its result has `server`, a promise of `{ serverEnded, error }` that tells whether the server ended the session (R4), and `storage`, a promise of the result of the writes of the stores. When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
 
 ### The answers of the server
@@ -4140,6 +4141,7 @@ A write that was never sent has no age limit: it cannot be applied twice. The ag
 | `queue_full` | The write | The queue holds 10 000 writes or 64 MiB |
 | `queue_storage` | The write; `onProtocolError` one time | The storage refused the write (a full quota, a failed transaction), or the open, the load, a removal or a close of the store failed. The stored writes stay for the next start |
 | `signed_out` | The write | `signOut` ended it before the answer |
+| `user_changed` | The write | An auth refresh gave the session of another user. The stored write stays for its own user |
 | `closed` | The write; a load that waits at `close()` | `close()` ended it before the answer. The stored write stays. A subscription that waits for its first answer at `close()` ends with no rows and no error; a call after `close()` gets `offline` |
 | `discarded` | The write | The app called `discard` |
 | `discard_refused` | `discard` | The write is on the wire |

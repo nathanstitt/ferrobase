@@ -2554,8 +2554,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
 
     // The connection stops for good and keeps the store: the queued writes reject with `closed` (`message`), the store
     // closes, and the rest fails with `error`.
-    function stopEnded(error: FerrobaseError, message: string) {
-        endQueuedWrites(new FerrobaseError('closed', message))
+    function stopEnded(error: FerrobaseError, message: string, queuedCode = 'closed') {
+        endQueuedWrites(new FerrobaseError(queuedCode, message))
         failPermanently(error)
         void core
             ?.close()
@@ -3602,7 +3602,17 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         })
         // An impersonation starts or ends (1c spec section 25): the connection connects again with the new token.
         const stopIdentity = link?.onIdentityChange(switchIdentity)
+        const stopLost = link?.onUserChanged(() => {
+            if (!stopped) {
+                stopEnded(
+                    new FerrobaseError('user_changed', 'A refresh gave the session of another user; the connection of the user before stopped'),
+                    'A refresh gave the session of another user; the write stays in the queue of its own user',
+                    'user_changed'
+                )
+            }
+        })
         stopUserWatch = () => {
+            stopLost?.()
             stopSubscription()
             stopIdentity?.()
         }

@@ -468,6 +468,7 @@ export class FerrobaseError extends Error {
      * The codes of the offline write queue (`connect({ queue })`): `queue_full` (the queue holds `MAX_QUEUE_ENTRIES`
      * writes or `MAX_QUEUE_BYTES`), `queue_storage` (the storage refused the write, or the open, the load, a removal or
      * the close failed; also reported one time), `signed_out` (`signOut()` ended the write before the server answered),
+     * `user_changed` (an auth refresh gave the session of another user: nothing is sent with that token),
      * `discarded` (the app called `queue.discard`), `closed` (`close()` ended the connection before the server answered;
      * the write stays in the store; a subscription that waits for its first answer gets it too, and the adapters then
      * end its load with no rows and no error), `discard_refused` (`queue.discard` of a write that is on the wire), `not_queued`

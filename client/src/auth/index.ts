@@ -119,6 +119,9 @@ export interface LocalSignOut {
  * network (review of Task 17) or for a store (review of Task 18). The state is `signedOut` then. `server` resolves when
  * the server answered (or the request failed); `storage` resolves when the stores are written (or a write failed).
  * Neither rejects.
+ *
+ * `server.error.code` is `user_changed` when a refresh gave the session of another user (another tab signed in): the
+ * sessions of the user on this browser are already gone, and nothing was sent for the sign-out.
  */
 export interface SignOutResult {
     server: Promise<ServerSignOut>
@@ -231,7 +234,8 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
      * gets a new token and tries one time more; when it gets none (the session ended, or a sign-out came), it rejects with
      * `signed_out`, not with the 401 answer. With no user signed in it rejects with `signed_out`. When a refresh while
      * it waits gives the session of another user (another tab signed in: the tabs share the refresh cookie), it rejects
-     * with `other_user` and does not send the request with that user's token. The bearer routes of this object do the same.
+     * with `user_changed`, the request is not sent with that user's token, and the state is `signedOut`. A sign-in of
+     * another user with this object while it waits gives `other_user`. The bearer routes of this object do the same.
      */
     fetch(input: string, init?: RequestInit): Promise<Response>
     /** Lets `accessToken()` use the `token` frame of `connection`. `connect({ auth })` calls it. */
@@ -330,10 +334,20 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
     // never signs a user in again after a sign-out, or mixes two users (review of Task 16).
     let generation = 0
-    // The generation that the last change of the user made (G45): a refresh can give the session of another user, as a
-    // browser's tabs share the refresh cookie. A call that began before it ends with `other_user`, so that it never sends
-    // its request with the token of the other user.
+    // The generation that the last change of the user by a sign-in made (G45). A call that began before it ends with
+    // `other_user`, so that it never sends its request with the token of the other user.
     let userChangedAt = 0
+    // A refresh can give the session of another user, as a browser's tabs share the refresh cookie (G131): that token is
+    // never used. `userLostAt` is the generation that this made, for the calls that waited. `userLost` stays until a
+    // session is accepted: the cookie is of the other user, so a sign-out sends nothing and leaves the stores to them.
+    let userLostAt = 0
+    let userLost = false
+    const userLostListeners = new Set<() => void>()
+    const userChanged = () =>
+        new FerrobaseError(
+            'user_changed',
+            'A refresh gave the session of another user: the sessions of the user on this browser are already gone, and nothing was sent'
+        )
     const signedOutKey = signedOutKeyOf(base)
     const baseUrl = new URL(base)
 
@@ -387,6 +401,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return began === generation
         })
         if (!kept || began !== generation) return false
+        userLost = false
         // At an offline cold start `lastUserId` is the user of the session.
         const before = store.fields.user?.id ?? store.fields.lastUserId
         if (before !== null && before !== answer.user.id) {
@@ -409,6 +424,33 @@ export function createAuth(options: CreateAuthOptions): Auth {
         await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
     }
 
+    // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
+    // read of `lastUserId`, taken before a sign-out can clear the store.
+    async function refreshUser(): Promise<string | null> {
+        const known = queueUserNow()
+        if (known !== null || lastUserReadDone) return known
+        await lastUserRead.catch(() => undefined)
+        return queueUserNow()
+    }
+
+    const isAnotherUser = (session: SessionAnswer, user: string | null) => user !== null && session.user.id !== user
+
+    // The client acts as signed out for its user. No store write of a sign-out (the mark, `lastUserId`): the stores are
+    // shared with the tab of the other user. The connections stop first, so that their pending requests get the cause.
+    async function loseUser(): Promise<void> {
+        generation += 1
+        userLostAt = generation
+        userLost = true
+        for (const listener of [...userLostListeners]) {
+            try {
+                listener()
+            } catch (error) {
+                globalThis.reportError?.(error)
+            }
+        }
+        await ended()
+    }
+
     // R3, one at a time. A request that loses its answer (the network) is sent one time more with the same token: the
     // grace time of the server gives the same pair (plan Correction 13). Null when the session is gone.
     // After a local sign-out no refresh runs until a new sign-in, also in a new process (review of Task 16): on web the
@@ -420,6 +462,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
+            const user = await refreshUser()
             const token = await storage.get(keys.refresh)
             const body = token === null ? {} : { refreshToken: token }
             let answer: unknown
@@ -438,6 +481,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 throw error
             }
             const session = sessionAnswerOf(answer)
+            if (isAnotherUser(session, user)) {
+                if (began === generation) await loseUser()
+                return null
+            }
             // A sign-in or a sign-out that came while the request ran, or while the store wrote, drops the answer: it is
             // of the session before it.
             return (await accept(session, began)) ? session.accessToken : null
@@ -469,13 +516,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // `began` is the generation at the start of the call: a retry after `token_expired` passes it, as the user can change
     // while the first request is on the network.
     async function renew(began = generation): Promise<string | null> {
+        // The call waited through `loseUser`: no other refresh, whose cookie is of the other user.
+        if (userLostAt > began) return null
         const token = await renewShared()
         return began === generation ? token : null
     }
 
-    // The error of a call that began at the generation `began` and got no token: `other_user` after a change of the
-    // user, else `signed_out`.
+    // The error of a call that began at the generation `began` and got no token: `user_changed` after a refresh that gave
+    // another user, `other_user` after a sign-in of another user, else `signed_out`.
     function noToken(began: number): FerrobaseError {
+        if (userLostAt > began) return userChanged()
         return userChangedAt > began
             ? new FerrobaseError('other_user', 'Another user signed in while the call waited: it was not sent with the token of that user')
             : new FerrobaseError('signed_out', 'No user is signed in')
@@ -552,7 +602,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // ruling R-d), then `signedOut`. The stores are written after it, in order after each earlier write: the mark that
     // keeps the next start from a silent sign-in, the refresh token, and `lastUserId`. The result's `server` and
     // `storage` give the answers when they come.
-    async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
+    async function signedOut(serverCall: () => Promise<unknown>, writeStores: () => Promise<LocalSignOut> = () => inOrder(writeSignedOut)): Promise<SignOutResult> {
         generation += 1
         access = null
         // The server ends the impersonation with the own session (R4, R5): here it ends at once.
@@ -576,7 +626,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
             generation += 1
             store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
         }
-        return { server, storage: inOrder(writeSignedOut) }
+        return { server, storage: writeStores() }
+    }
+
+    // A sign-out after `loseUser`: the local part only. No request goes with the cookie of the other user, and the shared
+    // stores stay as they are, so the mark is in memory only.
+    function signedOutAlready(): Promise<SignOutResult> {
+        return signedOut(
+            () => Promise.reject(userChanged()),
+            async () => ({ stored: true, error: null, markInMemoryOnly: true })
+        )
     }
 
     // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
@@ -613,8 +672,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return read
     }
 
-    async function bearerForSignOut(token: string | null): Promise<string> {
-        return sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } })).accessToken
+    async function bearerForSignOut(token: string | null, user: string | null): Promise<string> {
+        const session = sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } }))
+        if (isAnotherUser(session, user)) {
+            userLost = true
+            throw userChanged()
+        }
+        return session.accessToken
     }
 
     // Keeps the answer of a route that signs a user in (R2, R20, R21; a request that began at the generation `began`):
@@ -763,6 +827,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         admin: adminHelpers(authed),
         push: pushHelpers(authed),
         async signOut() {
+            if (userLost) return signedOutAlready()
             const bearer = access?.token
             // The stored token is read with the server call, in the background: the local sign-out waits for no store
             // (review of Task 18). The read starts now, before the sign-out's own writes.
@@ -775,10 +840,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
         async signOutAll(options = {}) {
             // The tokens come first, from memory and the store: the local sign-out waits for no request and no store.
             // With no live access token, the background call gets one with R3 before R5.
+            if (userLost) return signedOutAlready()
             const live = liveToken()
+            // Read before the sign-out clears the user.
+            const user = refreshUser()
             const token = readRefresh()
             return signedOut(async () => {
-                const bearer = live ?? (await bearerForSignOut(await token))
+                const bearer = live ?? (await bearerForSignOut(await token, await user))
                 return route({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true }, bearer })
             })
         },
@@ -845,6 +913,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
             })
         },
         sessionEnded: ended,
+        onUserChanged(listener) {
+            userLostListeners.add(listener)
+            return () => {
+                userLostListeners.delete(listener)
+            }
+        },
         onIdentityChange: (listener) => acting.onIdentityChange(listener),
         impersonationEnded: () => acting.drop(),
         queueUser() {
