@@ -74,7 +74,7 @@ impl Fixture {
     /// `ferrobase seed --env test --production-seed` through the server.
     fn seed(&self) -> Run {
         let mut command = ferrobase(&["seed", "--data", self.data().to_str().unwrap(), "--app", self.app().to_str().unwrap()]);
-        command.args(["--env", "test", "--production-seed", "--json"]).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL);
+        command.args(["--env", "test", "--production-seed", "--json", "--test-held-limits"]).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL);
         Run::of(&mut command)
     }
 
