@@ -971,7 +971,8 @@ pub struct WireLimits {
     pub key_set_bytes: usize,
     /// The most key values of all key subscriptions of one connection.
     pub connection_key_values: usize,
-    /// The longest time that a server function runs, in milliseconds (`serverCode.callLimitMs`).
+    /// The longest time that a server function runs, in milliseconds: the wall backstop of the call limit
+    /// (`serverCode.callWallLimitMs`; ruling 16 of g88).
     pub call_limit_ms: u64,
     /// The most calls of one connection that have no answer yet.
     pub max_calls_in_flight: usize,

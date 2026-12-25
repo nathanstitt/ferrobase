@@ -3,8 +3,8 @@
 //! the full authority of the `db`. An actor that is no enabled, not-deleted user is refused with `unknown_actor`.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each server has a
-//! `TestClock` that only the test moves and a held `TestTimer`. A test waits on `Pool::settled()`, `Cron::idle()` and
-//! `Jobs::idle()`. `HANG_GUARD` is a failure path only.
+//! `TestClock` that only the test moves and a held `TestTimer`. A test waits on `Cron::idle()` and `Jobs::idle()`
+//! of the job runner and of the after runner. `HANG_GUARD` is a failure path only.
 use crate::data_support;
 use crate::support;
 
@@ -65,8 +65,8 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     clock: TestClock,
-    pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     cron: Arc<Cron>,
 }
 
@@ -76,13 +76,7 @@ fn server(code: &str) -> Server {
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer,
-        clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer, clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -102,8 +96,9 @@ fn server(code: &str) -> Server {
     let db = Arc::new(db);
     pool.attach(db.clone());
     let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let after = support::after_runner(&pool, &db);
     let cron = Cron::start(pool.clone(), db.clone()).unwrap();
-    Server { _dir: dir, db, clock, pool, jobs, cron }
+    Server { _dir: dir, db, clock, jobs, after, cron }
 }
 
 impl Server {
@@ -121,9 +116,7 @@ impl Server {
         if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
             panic!("the job runner did not become idle in {HANG_GUARD:?}");
         }
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
-            panic!("the after runs did not settle in {HANG_GUARD:?}");
-        }
+        support::settle(&self.after).await;
     }
 
     /// Each audit row in commit order, as (collection, op, actor_kind, actor).
