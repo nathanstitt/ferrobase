@@ -215,6 +215,9 @@ pub enum RouteResponse {
         headers: Vec<(String, String)>,
         /// The body.
         body: RouteResponseBody,
+        /// The sequence of the last commit of the call before the head; `None` for no commit. A commit after the head
+        /// (a stream, work after `respond`) cannot be in it: the head is already sent.
+        seq: Option<u64>,
     },
     /// An answer of ruling 13. `message` is the text for the client: fixed for `server_error`.
     Error {
@@ -741,7 +744,9 @@ impl Pool {
         guard.0 = None;
         if let Some(head) = head {
             span.record("status", head.status);
-            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body };
+            // A write records its commit before its reply reaches JS, so each commit that the route awaited before its
+            // head is in the record now (owner ruling (4) of Task 5).
+            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body, seq: commits.get() };
         }
         // No head: the call ended with no `respond`, or is about to end (its sender went away).
         let ended = match ended {

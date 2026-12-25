@@ -485,6 +485,21 @@ async fn the_error_body_of_a_route_that_committed_has_its_seq() {
     assert!(body["error"].get("seq").is_none(), "no commit, no seq key: {body}");
 }
 
+/// Owner ruling (4) of Task 5: a route's own answer of any status after a commit has the header `Ferrobase-Seq`, the
+/// seq of the last commit before its head. A route with no commit has no such header, also when it sets one itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_answer_after_a_commit_has_the_seq_header() {
+    let served = serve_routes().await;
+    let post = |path: String| guard("a POST", served.request(reqwest::Method::POST, &path, Some("t-alice")).send());
+    for status in [200_u16, 409] {
+        let answer = post(format!("/writes/{status}")).await.unwrap();
+        let seq = served.built.server.database.seq().unwrap().to_string();
+        assert_eq!((answer.status().as_u16(), header(answer.headers(), "ferrobase-seq")), (status, Some(seq.as_str())));
+    }
+    let forged = post("/forged-seq".to_string()).await.unwrap();
+    assert_eq!((forged.status().as_u16(), header(forged.headers(), "ferrobase-seq")), (200, None), "a route cannot set the seq");
+}
+
 /// Yields until `ready`; a condition that never comes fails the test at `HANG_GUARD`.
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     guard(what, async {

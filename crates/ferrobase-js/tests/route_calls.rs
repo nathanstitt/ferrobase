@@ -219,7 +219,7 @@ impl Server {
 /// The status, the headers and the whole body of a `Head` answer.
 fn head(server: &Server, answer: RouteResponse) -> (u16, Vec<(String, String)>, Vec<u8>) {
     match answer {
-        RouteResponse::Head { status, headers, body } => {
+        RouteResponse::Head { status, headers, body, .. } => {
             let bytes = server.runtime.block_on(read_all(body)).expect("the body of the answer is whole");
             (status, headers, bytes)
         }
@@ -1867,4 +1867,27 @@ routes.post('/early', async () => {{ throw new Error('x') }})",
     let rejected = seq_of(server.route("POST", "/written/rejected", Some(alice())));
     assert_eq!(rejected, (400, "rejected".to_string(), Some(server.db.seq().unwrap())));
     assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// Owner ruling (4) of Task 5: the route's own `Response` of any status, after a commit, has the seq of the last commit
+/// before its head; one with no commit has none.
+#[test]
+fn a_route_response_after_a_commit_has_its_seq() {
+    let server = server(&format!(
+        "routes.post('/answer/:status', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    return new Response('done', {{ status: Number(ctx.params.status) }})
+}})
+routes.post('/quiet', async () => new Response('quiet'))",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Head { status, seq, .. } => (status, seq),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    };
+    for status in [200_u16, 409] {
+        let answer = seq_of(server.route("POST", &format!("/answer/{status}"), Some(alice())));
+        assert_eq!(answer, (status, Some(server.db.seq().unwrap())), "the seq of the create, status {status}");
+    }
+    assert_eq!(seq_of(server.route("POST", "/quiet", Some(alice()))), (200, None));
 }

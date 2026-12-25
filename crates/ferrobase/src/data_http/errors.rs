@@ -67,9 +67,19 @@ impl ApiError {
     /// answer (one id for each request), so that an operator finds the log line of the fault.
     #[must_use]
     pub fn response_of(&self, request_id: &str) -> Response {
+        self.response_with_seq(request_id, None)
+    }
+
+    /// As [`ApiError::response_of`], with `seq` in the body when the request committed before it failed: the writes
+    /// stayed, and the client must know (owner ruling (5) of Task 5, the rule of the RPC error body).
+    #[must_use]
+    pub fn response_with_seq(&self, request_id: &str, seq: Option<u64>) -> Response {
         let mut error = self.body();
         if self.status == 500 {
             error["requestId"] = json!(request_id);
+        }
+        if let Some(seq) = seq {
+            error["seq"] = json!(seq);
         }
         error_answer(self.status, &error, self.retry_after)
     }

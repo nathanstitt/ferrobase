@@ -61,6 +61,14 @@ routes.post('/fails-early', async () => {
     throw new Error('x')
 })
 
+// A route that commits and answers with its own Response of the status in the path: the answer has `Ferrobase-Seq`.
+// The route `/forged-seq` writes nothing and sets the header itself: the server drops it.
+routes.post('/writes/:status', async (_request, ctx) => {
+    await ctx.admin.db.create('notes/notes', { title: 'stored' })
+    return new Response('done', { status: Number(ctx.params.status) })
+})
+routes.post('/forged-seq', async () => new Response('forged', { headers: { 'ferrobase-seq': '999' } }))
+
 // A running call that holds its place after it read its body (the timers of the tests are held).
 routes.post('/park', async (request) => {
     await request.arrayBuffer()

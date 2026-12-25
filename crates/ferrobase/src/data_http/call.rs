@@ -92,11 +92,11 @@ pub async fn run(place: InFlight, call: CallFuture, request_id: &str) -> Respons
 }
 
 /// The answer of a call that ended: `{value, seq}` (`seq` is `null` when the call wrote nothing), or the error body with
-/// the status of its code (a 500 body with `requestId`).
+/// the status of its code (a 500 body with `requestId`, and `seq` when the call committed before it failed).
 fn answer_of(answer: CallAnswer, request_id: &str) -> Response {
     match answer.outcome {
         Ok(value) => json_answer(&json!({"value": value, "seq": answer.seq})),
-        Err(body) => of_call(&body).response_of(request_id),
+        Err(body) => of_call(&body).response_with_seq(request_id, answer.seq),
     }
 }
 
