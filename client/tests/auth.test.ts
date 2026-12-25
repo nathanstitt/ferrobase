@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { type SecureStorageOptions, secureStorage } from '../src/auth/native.ts'
-import { keysOf, sha256Hex } from '../src/auth/storage.ts'
+import { keysOf, localStorageOf, memoryStorage as memoryTokenStorage, sha256Hex, type TokenStorage } from '../src/auth/storage.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { FakeSocket, fakeSockets } from './fake-socket.ts'
@@ -50,6 +50,11 @@ vi.mock('react-native-keychain', () => ({
         const service = options?.service ?? ''
         keychain.calls.push(['get', service])
         const password = keychain.items.get(service)
+        // Android decrypts after it finds the item: a delete or a write that lands in that time fails the read (G141).
+        await new Promise((resolve) => setImmediate(resolve))
+        if (keychain.items.get(service) !== password) {
+            throw new Error('Empty key extracted!')
+        }
         return password === undefined ? false : { username: service, password, service, storage: 'fake' }
     },
     async setGenericPassword(username: string, password: string, options?: { service?: string; accessible?: string; securityLevel?: string }) {
@@ -295,6 +300,72 @@ describe('the keys of the stores', () => {
             user: `ferrobase.user.${sha256Hex('https://app.example.com').slice(0, 16)}`,
             refresh: `ferrobase.refresh.${sha256Hex('https://app.example.com').slice(0, 16)}`,
         })
+    })
+})
+
+describe('the contract of each token storage: the calls of one key run in order (G141)', () => {
+    const local = new Map<string, string>()
+    const adapters: [string, () => TokenStorage][] = [
+        ['memoryStorage', memoryTokenStorage],
+        [
+            'localStorageOf',
+            () => {
+                vi.stubGlobal('localStorage', {
+                    getItem: (key: string) => local.get(key) ?? null,
+                    setItem: (key: string, value: string) => local.set(key, value),
+                    removeItem: (key: string) => local.delete(key),
+                })
+                const storage = localStorageOf()
+                if (storage === null) throw new Error('no localStorage')
+                return storage
+            },
+        ],
+        [
+            'secureStorage on iOS',
+            () => {
+                keychain.platform = 'ios'
+                return secureStorage({ platform: 'ios' })
+            },
+        ],
+        [
+            'secureStorage on Android',
+            () => {
+                keychain.platform = 'android'
+                keychain.level = 'SECURE_HARDWARE'
+                return secureStorage({ platform: 'android' })
+            },
+        ],
+    ]
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+    })
+
+    for (const [name, make] of adapters) {
+        it(`${name}: a get that started before a set or a delete gives the old value and does not throw`, async () => {
+            const storage = make()
+            const key = `ferrobase.refresh.${name}`
+            for (const next of ['new', null]) {
+                await storage.set(key, 'old')
+                const read = storage.get(key)
+                const write = storage.set(key, next)
+                const readAfter = storage.get(key)
+                await expect(read).resolves.toBe('old')
+                await write
+                await expect(readAfter).resolves.toBe(next)
+            }
+        })
+    }
+
+    it('a failed call does not stop the next call of its key', async () => {
+        keychain.platform = 'ios'
+        keychain.refuseNextSet = true
+        const storage = secureStorage({ platform: 'ios' })
+        const refused = storage.set('ferrobase.refresh.f', 'token')
+        const next = storage.set('ferrobase.refresh.f', 'token 2')
+        await expect(refused).rejects.toThrow(FerrobaseError)
+        await next
+        await expect(storage.get('ferrobase.refresh.f')).resolves.toBe('token 2')
     })
 })
 

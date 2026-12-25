@@ -384,6 +384,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return run
     }
 
+    // Settles when each read of the refresh token that started has ended. A removal waits for it: a delete during the
+    // read of a sign-out made that read fail, and the server call did not go out (G141). Each read has the time limit of
+    // `storage`, so the wait has a bound.
+    let refreshReads: Promise<unknown> = Promise.resolve()
+    function getRefresh(): Promise<string | null> {
+        const read = storage.get(keys.refresh)
+        refreshReads = Promise.allSettled([refreshReads, read]).then(() => undefined)
+        return read
+    }
+    const removeRefresh = () => refreshReads.then(() => storage.set(keys.refresh, null))
+
     // Keeps a session answer of the generation `began`: the refresh token (when the body has one) in `storage` and the
     // user in `plainStorage`, then the access token in memory and the state. The generation is checked before the
     // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
@@ -395,7 +406,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (answer.refreshToken !== undefined) {
                 await storage.set(keys.refresh, answer.refreshToken)
                 if (began !== generation) {
-                    await storage.set(keys.refresh, null)
+                    await removeRefresh()
                     return false
                 }
             }
@@ -424,7 +435,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         access = null
         acting.drop()
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
-        await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
+        await inOrder(removeRefresh).catch((error: unknown) => globalThis.reportError?.(error))
     }
 
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
@@ -469,7 +480,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
-            const token = await storage.get(keys.refresh)
+            const token = await getRefresh()
             const body = token === null ? {} : { refreshToken: token }
             let answer: unknown
             try {
@@ -689,7 +700,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             }
         }
         const marked = await step(async () => plainStorage.set(signedOutKey, (await user) ?? '1'))
-        await step(() => storage.set(keys.refresh, null))
+        await step(removeRefresh)
         // The id of another user is of their tab, which signed in since: it stays.
         await step(async () => {
             const own = await user
@@ -702,11 +713,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return { stored: false, error: first instanceof FerrobaseError ? first : new FerrobaseError('storage', message), markInMemoryOnly: !marked }
     }
 
-    // An access token for R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the session.
     // The stored refresh token, for the server call of a sign-out. A store that fails makes the call fail with `storage`,
     // which the result's `server` reports (review of Task 18).
     function readRefresh(): Promise<string | null> {
-        const read = storage.get(keys.refresh).catch((error: unknown) => {
+        const read = getRefresh().catch((error: unknown) => {
             throw new FerrobaseError('storage', `The refresh token cannot be read: ${error instanceof Error ? error.message : String(error)}`)
         })
         // The server call awaits it; until then a failure is not an unhandled rejection.
@@ -714,6 +724,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return read
     }
 
+    // An access token for R4 or R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the
+    // session.
     async function bearerForSignOut(token: string | null, user: string | null, foundOther: () => void): Promise<SessionAnswer> {
         const session = sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } }))
         if (isAnotherUser(session, user)) {
@@ -837,7 +849,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 // Nothing to refresh with: no stored token (native, a script), and no user of an earlier session in this
                 // store (web: no cookie of ours is likely). R3 would answer `invalid_refresh` (a 401, which a browser
                 // reports as a console error), so the state is `signedOut` with no request.
-                if (store.fields.lastUserId === null && (await storage.get(keys.refresh)) === null) {
+                if (store.fields.lastUserId === null && (await getRefresh()) === null) {
                     if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
                     return
                 }

@@ -72,24 +72,39 @@ export function secureStorage(options: SecureStorageOptions): TokenStorage {
         )
         return level
     }
+    // The end of the last call of each key that runs. The key store does not order the calls: on Android a delete that
+    // runs during a read makes the read throw (G141).
+    const last = new Map<string, Promise<void>>()
+    const inKeyOrder = <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        const run = (last.get(key) ?? Promise.resolve()).then(call)
+        const forget = () => {
+            if (last.get(key) === end) last.delete(key)
+        }
+        // A failure is the caller's (`run`); the next call of the key runs after it too.
+        const end: Promise<void> = run.then(forget, forget)
+        last.set(key, end)
+        return run
+    }
     return {
-        async get(key) {
-            const found = await getGenericPassword({ service: key })
-            return found === false ? null : found.password
-        },
-        async set(key, value) {
-            if (value === null) {
-                await resetGenericPassword({ service: key })
-                return
-            }
-            const stored = await setGenericPassword(key, value, {
-                service: key,
-                accessible: ACCESSIBLE.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-                securityLevel: await securityLevel(),
-            })
-            if (stored === false) {
-                throw new FerrobaseError('storage', 'The OS key store did not keep the value')
-            }
-        },
+        get: (key) =>
+            inKeyOrder(key, async () => {
+                const found = await getGenericPassword({ service: key })
+                return found === false ? null : found.password
+            }),
+        set: (key, value) =>
+            inKeyOrder(key, async () => {
+                if (value === null) {
+                    await resetGenericPassword({ service: key })
+                    return
+                }
+                const stored = await setGenericPassword(key, value, {
+                    service: key,
+                    accessible: ACCESSIBLE.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+                    securityLevel: await securityLevel(),
+                })
+                if (stored === false) {
+                    throw new FerrobaseError('storage', 'The OS key store did not keep the value')
+                }
+            }),
     }
 }

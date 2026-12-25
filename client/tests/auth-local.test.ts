@@ -970,6 +970,80 @@ describe('the sign-out and the key store (review of Task 18)', () => {
     })
 })
 
+/**
+ * A store like the Android key store: a held read fails when a write of its key came while it ran. `failGet` fails each
+ * read.
+ */
+function lateReadStorage() {
+    const inner = memoryStorage()
+    const control = { hold: null as ReturnType<typeof deferred<void>> | null, failGet: false }
+    return {
+        control,
+        values: inner.values,
+        async get(key: string) {
+            if (control.failGet) throw new Error('E_CRYPTO_FAILED')
+            const before = await inner.get(key)
+            if (control.hold !== null) await control.hold.promise
+            if ((await inner.get(key)) !== before) throw new Error('Empty key extracted!')
+            return before
+        },
+        set: inner.set,
+    }
+}
+
+describe('a sign-out and the read of its refresh token (G141)', () => {
+    const signOuts = [
+        [(auth: Auth) => auth.signOut(), '/api/auth/sign-out'],
+        [(auth: Auth) => auth.signOutAll(), '/api/auth/sign-out-all'],
+    ] as const
+
+    async function signedInNative() {
+        const refreshBodies: unknown[] = []
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1')),
+            '/api/auth/refresh': (_path, init) => {
+                refreshBodies.push(JSON.parse(String(init?.body)))
+                return json(answer('A', 's2'))
+            },
+        })
+        const storage = lateReadStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        return { auth, storage, fake, refreshBodies }
+    }
+
+    it('the local delete of the refresh token starts after the read ended: the server call goes out', async () => {
+        for (const [signOut, path] of signOuts) {
+            const { auth, storage, fake, refreshBodies } = await signedInNative()
+            const hold = deferred<void>()
+            storage.control.hold = hold
+            const result = await signOut(auth)
+            // Each step of the local sign-out that does not wait for the read runs now.
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            hold.resolve()
+            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            expect(refreshBodies).toEqual([{ refreshToken: 'fb_rt_s1' }])
+            expect(fake.count(path)).toBe(1)
+            expect((await result.storage).stored).toBe(true)
+            expect([...storage.values.keys()]).toEqual([])
+        }
+    })
+
+    it('a read that fails: nothing is sent, the server result says storage, and the token is still deleted', async () => {
+        for (const [signOut] of signOuts) {
+            const { auth, storage, fake } = await signedInNative()
+            storage.control.failGet = true
+            const sentBefore = fake.seen.length
+            const result = await signOut(auth)
+            const server = await result.server
+            expect([server.serverEnded, server.error?.code]).toEqual([false, 'storage'])
+            expect(fake.seen.length).toBe(sentBefore)
+            expect((await result.storage).stored).toBe(true)
+            expect([...storage.values.keys()]).toEqual([])
+        }
+    })
+})
+
 describe('the stores of the auth module (review of Task 19)', () => {
     afterEach(() => {
         vi.useRealTimers()

@@ -2,7 +2,13 @@
 // a script in `storage` (a store for secrets: the OS key store on native), and the id of the last signed-in user in
 // `plainStorage` (not a secret). On web the refresh token is in the HttpOnly cookie, so `storage` holds nothing.
 
-/** A key-value store of text. `set(key, null)` removes the key. */
+/**
+ * A key-value store of text. `set(key, null)` removes the key.
+ *
+ * The calls of one key run in order: a `set` of a key waits for a `get` of it that runs. So a `get` that started before a
+ * `set` gives the old value, and it does not throw because of that `set` (G141: a delete that ran during a read of the
+ * Android key store made the read fail).
+ */
 export interface TokenStorage {
     get(key: string): Promise<string | null>
     set(key: string, value: string | null): Promise<void>
