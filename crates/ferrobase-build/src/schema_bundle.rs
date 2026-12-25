@@ -186,7 +186,7 @@ fn extends_chain(tsconfig: &Path, files: &mut BTreeSet<PathBuf>) {
         if json_strip_comments::strip(&mut text).is_err() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let Ok(value) = ferrobase_json::from_str::<serde_json::Value>(&text) else { continue };
         let bases: Vec<&str> = match value.get("extends") {
             Some(serde_json::Value::String(base)) => vec![base.as_str()],
             Some(serde_json::Value::Array(bases)) => bases.iter().filter_map(serde_json::Value::as_str).collect(),

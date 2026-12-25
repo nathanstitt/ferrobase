@@ -39,7 +39,7 @@ pub(crate) fn not_installed(name: &str) -> OpRefused {
 
 /// What the stored manifest of `row` asks.
 fn asked_of_row(row: &PackageRow) -> anyhow::Result<Grants> {
-    let manifest: CompiledManifest = serde_json::from_str(&row.manifest)
+    let manifest: CompiledManifest = ferrobase_json::from_str(&row.manifest)
         .with_context(|| format!("the column manifest of the package {} is not a compiled manifest", row.name))?;
     Ok(asked_of(&manifest))
 }

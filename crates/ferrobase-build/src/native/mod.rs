@@ -1836,7 +1836,7 @@ pub(crate) fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>)
     let text = std::fs::read_to_string(app.join("package.json"))
         .map_err(|error| BuildError::NativeAppName { reason: format!("cannot be read: {error}") })?;
     let package: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| BuildError::NativeAppName { reason: format!("not valid JSON: {error}") })?;
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::NativeAppName { reason: format!("not valid JSON: {error}") })?;
     let configured = match ferrobase_config::app_key(&package, ferrobase_config::AppKey::NativeAppName)
         .map_err(|_| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?
     {

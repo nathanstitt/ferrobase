@@ -370,7 +370,7 @@ async fn operator_packages(
             continue;
         }
         let source: serde_json::Value =
-            serde_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
+            ferrobase_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
         if let Some(npm) = source.get("npm").and_then(serde_json::Value::as_str) {
             found.push(npm_operator_package(app, data, row, npm, name).await?);
             continue;
@@ -467,8 +467,8 @@ fn read_package_json(dir: &Path, package: &str, label: &str) -> Result<PackageJs
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PackageJson::default()),
         Err(error) => return Err(refuse("package_exports", String::new(), format!("{label} cannot be read: {error}"))),
     };
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| refuse("package_exports", String::new(), format!("{label} is not JSON: {error}")))?;
+    let json: serde_json::Value = ferrobase_json::from_str(&text)
+        .map_err(|error| refuse("package_exports", String::new(), format!("{label} is not JSON: {error}")))?;
     let name = match json.get("name") {
         None => None,
         Some(serde_json::Value::String(name)) => {
@@ -510,7 +510,7 @@ fn app_package_json(dir: &Path) -> anyhow::Result<Option<serde_json::Value>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
-    serde_json::from_str(&text).map(Some).with_context(|| format!("{} is not JSON", file.display()))
+    ferrobase_json::from_str(&text).map(Some).with_context(|| format!("{} is not JSON", file.display()))
 }
 
 /// The field of the app's client-only folders.
@@ -956,7 +956,7 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Name
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Named::default()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
-    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+    let json: serde_json::Value = ferrobase_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
     // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
     let Ok(Some(packages)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::Packages) else {
         return Ok(Named::default());
@@ -1030,7 +1030,7 @@ fn npm_package_dir(app: &Path, npm: &NpmName) -> Result<PathBuf, ManifestError> 
     }
     let Ok(dir) = linked.canonicalize() else { return Err(missing("does not exist")) };
     let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { return Err(missing("has no package.json")) };
-    let name = serde_json::from_str::<serde_json::Value>(&text)
+    let name = ferrobase_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|json| json.get("name").and_then(serde_json::Value::as_str).map(str::to_string));
     if name.as_deref() != Some(npm.as_str()) {
@@ -1059,7 +1059,7 @@ pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
-    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+    let json: serde_json::Value = ferrobase_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
     let Some(dependencies) = json.get("dependencies").and_then(serde_json::Value::as_object) else {
         return Ok(Vec::new());
     };
@@ -1071,7 +1071,7 @@ pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
             path.push(part);
         }
         let Ok(installed) = std::fs::read_to_string(path.join("package.json")) else { continue };
-        let version = serde_json::from_str::<serde_json::Value>(&installed)
+        let version = ferrobase_json::from_str::<serde_json::Value>(&installed)
             .ok()
             .and_then(|json| json.get("version").and_then(serde_json::Value::as_str).map(str::to_string))
             .and_then(|text| ferrobase_packages::npm::NpmVersion::parse(&text).ok());

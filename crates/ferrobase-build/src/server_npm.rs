@@ -148,7 +148,7 @@ impl Package {
         let file = root.join("package.json");
         let text = std::fs::read_to_string(&file).map_err(io("read", &file))?;
         let manifest: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| io("read", &file)(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+            ferrobase_json::from_str(&text).map_err(|e| io("read", &file)(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         let name = manifest
             .get("name")
             .and_then(serde_json::Value::as_str)

@@ -667,7 +667,7 @@ fn verified(
     // file again. The list of files comes from `native.json`, which the verification then reads again.
     let listed: Vec<(String, Option<std::fs::Metadata>)> = std::fs::read_to_string(dir.join("native.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<NativeManifest>(&text).ok())
+        .and_then(|text| ferrobase_json::from_str::<NativeManifest>(&text).ok())
         .map_or_else(Vec::new, |native| {
             native.files.keys().map(|path| (path.clone(), std::fs::symlink_metadata(dir.join(path)).ok())).collect()
         });

@@ -163,7 +163,6 @@ async fn build_and_run(
         tokio::select! {
             status = child.wait() => break status.context("cannot wait for the end of Playwright")?,
             Some(()) = signals.term.recv() => {
-                tracing::info!(event = "sigterm", "SIGTERM: sent to Playwright; ferrobase waits for Playwright");
                 forward_term(child.id());
             }
             Some(()) = signals.int.recv() => {
@@ -180,8 +179,10 @@ async fn build_and_run(
 /// Sends SIGTERM to the child `pid` (`None`: the child has been waited for already, so there is no process to stop).
 fn forward_term(pid: Option<u32>) {
     let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else { return };
-    if let Err(error) = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM) {
-        tracing::warn!(error = %error, "cannot send SIGTERM to Playwright");
+    // The success line comes after the call: its reader knows that the signal is at Playwright (a test depends on it).
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM) {
+        Ok(()) => tracing::info!(event = "sigterm", "SIGTERM: sent to Playwright; ferrobase waits for Playwright"),
+        Err(error) => tracing::warn!(error = %error, "cannot send SIGTERM to Playwright"),
     }
 }
 

@@ -200,7 +200,7 @@ impl ProviderHttp {
                 }
                 body.extend_from_slice(&chunk);
             }
-            serde_json::from_slice::<Value>(&body).map_err(|error| format!("the body is not JSON: {error}"))
+            ferrobase_json::from_slice::<Value>(&body).map_err(|error| format!("the body is not JSON: {error}"))
         };
         // A relative wait of the timer (the ruling of the Task 2 review): a test moves it, and a change of the wall
         // clock does not stretch it.

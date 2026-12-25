@@ -43,7 +43,7 @@ pub fn args_of(body: &Bytes) -> Result<Value, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(body).map_err(|_| ApiError::invalid_request("the body of a call is not one JSON value"))
+    ferrobase_json::from_slice(body).map_err(|_| ApiError::invalid_request("the body of a call is not one JSON value"))
 }
 
 /// The scope that a call of a function of `scope` needs (ruling 30): its value is data, so each function needs `read`,

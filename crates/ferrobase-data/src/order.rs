@@ -52,7 +52,7 @@ pub fn server_code_order(value: &serde_json::Value) -> Result<Vec<OrderTerm>, se
         direction: Direction,
         nulls: Option<Nulls>,
     }
-    let terms: Vec<Term> = serde_json::from_value(value.clone())?;
+    let terms: Vec<Term> = ferrobase_json::from_value(value.clone())?;
     Ok(terms
         .into_iter()
         .map(|term| OrderTerm { field: term.field, direction: term.direction, nulls: term.nulls.unwrap_or(Nulls::First) })

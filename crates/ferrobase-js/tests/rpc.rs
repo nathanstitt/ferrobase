@@ -26,7 +26,8 @@ const SCHEMA: &str = r#"{
         "notes": {
             "fields": {
                 "title": { "type": "text", "required": false },
-                "owner": { "type": "text", "required": true }
+                "owner": { "type": "text", "required": true },
+                "data": { "type": "json", "required": false }
             },
             "indexes": [],
             "rules": {
@@ -1036,4 +1037,71 @@ fn the_hooks_of_an_rpc_write_see_the_caller_and_the_authority_of_the_write() {
         .collect();
         assert_eq!(server.vault_titles(), vault, "{name}");
     }
+}
+
+/// The functions of the token tests: each builds an object in JS whose key is `key`, with the JSON text of `{"a":1}` as
+/// its value. `notes.tokenRow` writes it in the json field `data` and gives the code and the message of a refusal;
+/// `notes.tokenResult` gives it as the result.
+const TOKENS: &str = "
+rpc.define('notes.tokenRow', async ({ key, title }, ctx) => {
+    try {
+        await ctx.db.create('notes/notes', { owner: ctx.user.id, title, data: { [key]: '{\"a\":1}' } })
+        return 'stored'
+    } catch (error) {
+        return { code: error.code, message: error.message }
+    }
+})
+rpc.define('notes.tokenResult', ({ key }) => ({ [key]: '{\"a\":1}' }))
+";
+
+impl Server {
+    /// The stored text of the json field `data` of each row of the title `title`.
+    fn data_of(&self, title: &str) -> Vec<Option<String>> {
+        let title = title.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare("SELECT data FROM \"notes_notes\" WHERE title = ?1")?;
+                statement.query_map([title], |row| row.get(0))?.collect::<Result<Vec<Option<String>>, _>>()
+            })
+            .unwrap()
+    }
+}
+
+/// A row whose json field holds the serde_json `RawValue` token object, built in JS, is refused as each db request that
+/// is not a JSON object is (`server_error`, a defect of the request), and no row is stored: the parse of the request must
+/// not put the JSON of the string in its place. A key that only looks like the token is stored as it is.
+#[test]
+fn a_db_request_with_the_raw_value_token_key_is_refused() {
+    let server = server(TOKENS);
+    let refused = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue", "title": "token" })).value;
+    assert_eq!(refused["code"], "server_error", "the token key: {refused}");
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the request is not a JSON object"), "{message}");
+    assert!(message.contains("the JSON has a key that is reserved"), "{message}");
+    assert!(server.data_of("token").is_empty(), "the token key stored no row");
+
+    let similar = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue ", "title": "similar" })).value;
+    assert_eq!(similar, json!("stored"));
+    let stored = server.data_of("similar");
+    let values: Vec<Json> = stored.iter().flatten().map(|text| serde_json::from_str(text).unwrap()).collect();
+    assert_eq!(values, vec![json!({ "$serde_json::private::RawValue ": "{\"a\":1}" })], "a similar key is stored as it is");
+}
+
+/// An rpc result that holds the `RawValue` token object reaches the caller as the failure of a result that cannot be
+/// read (`server_error` with the fixed message, a `rpc_failed` line), never as the JSON of its string. A key that only
+/// looks like the token is the result as it is.
+#[test]
+fn an_rpc_result_with_the_raw_value_token_key_is_a_failure() {
+    let server = server(TOKENS);
+    let result = server.call("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue" }), alice());
+    assert!(result.is_err(), "the token key must fail; it gave {result:?}");
+    let (code, reason, field, message) = thrown(&result.unwrap_err());
+    assert_eq!(code.as_deref(), Some("server_error"));
+    assert_eq!((reason, field), (None, None));
+    assert_eq!(message, "the server could not answer this request");
+    let failed = server.events.named("rpc_failed");
+    assert!(failed.iter().any(|event| event.message.contains("the result of a function is not JSON")), "{:?}", server.events.all());
+
+    let similar = server.ok("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue " })).value;
+    assert_eq!(similar, json!({ "$serde_json::private::RawValue ": "{\"a\":1}" }));
 }

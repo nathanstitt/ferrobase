@@ -384,7 +384,7 @@ pub(crate) fn own_package_root(file: &Path) -> Option<PathBuf> {
         .find(|dir| {
             std::fs::read_to_string(dir.join("package.json"))
                 .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|text| ferrobase_json::from_str::<serde_json::Value>(&text).ok())
                 .is_some_and(|json| json.get("name").and_then(serde_json::Value::as_str).is_some_and(|n| !n.is_empty()))
         })
         .map(Path::to_path_buf)
@@ -403,7 +403,7 @@ pub(crate) fn linked_package_label(file: &Path) -> Option<String> {
 
 fn package_json_name(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let json: serde_json::Value = ferrobase_json::from_str(&text).ok()?;
     json.get("name").and_then(serde_json::Value::as_str).filter(|n| !n.is_empty()).map(String::from)
 }
 

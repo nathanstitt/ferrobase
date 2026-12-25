@@ -379,7 +379,7 @@ impl Auth {
                         api_token: row.get(5)?,
                         ip: row.get(6)?,
                         user_agent: row.get(7)?,
-                        detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+                        detail: ferrobase_json::from_str(&detail).unwrap_or(Value::Null),
                     })
                 })?
                 .collect()

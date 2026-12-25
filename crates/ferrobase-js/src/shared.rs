@@ -2050,7 +2050,7 @@ impl Place {
             let answer = match text.strip_prefix("wait:") {
                 Some(name) => Some((Some(name.to_string()), "null".to_string(), None)),
                 None if side_kind(text) == Some(SideKind::TestEcho) => {
-                    let options: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                    let options: serde_json::Value = ferrobase_json::from_str(text).unwrap_or_default();
                     let echoed = match options["answer_bytes"].as_u64().and_then(|size| usize::try_from(size).ok()) {
                         Some(size) => Some(::bytes::Bytes::from(vec![0_u8; size])),
                         None => bytes,
@@ -2322,7 +2322,7 @@ impl Threads {
             self.keep_outgoing(body);
             streams.add_outgoing(outgoing)
         } else {
-            let spec: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            let spec: serde_json::Value = ferrobase_json::from_str(text).unwrap_or_default();
             let chunks = spec["chunks"].as_array().cloned().unwrap_or_default();
             let (sender, receiver) = tokio::sync::mpsc::channel(chunks.len() + 1);
             for chunk in &chunks {

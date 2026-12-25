@@ -565,7 +565,7 @@ fn json_list<T: Serialize>(items: &[T]) -> Result<Option<String>, AuditLogError>
 /// The JSON value of a stored JSON text.
 fn json_of(text: Option<String>) -> rusqlite::Result<Option<serde_json::Value>> {
     text.map(|text| {
-        serde_json::from_str(&text)
+        ferrobase_json::from_str(&text)
             .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
     })
     .transpose()

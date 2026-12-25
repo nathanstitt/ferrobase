@@ -376,7 +376,7 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
     let Some(package) = context.fetch.package.clone() else {
         return Err(unavailable_here(format!("{name} works only in the call of a package")));
     };
-    let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+    let Some(serde_json::Value::Object(json)) = ferrobase_json::from_str::<serde_json::Value>(text).ok() else {
         return Err(error_message("invalid_request", &format!("a request of {name} is a JSON object")));
     };
     if let Some(field) = json.keys().find(|field| !ENSURE_NAMES.contains(&field.as_str())) {
@@ -437,7 +437,7 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
     if !http.client().start_method {
         return Err(invalid(START_METHODS));
     }
-    let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+    let Some(serde_json::Value::Object(json)) = ferrobase_json::from_str::<serde_json::Value>(text).ok() else {
         return Err(invalid("a request is a JSON object"));
     };
     if let Some(field) = json.keys().find(|field| !START_NAMES.contains(&field.as_str())) {

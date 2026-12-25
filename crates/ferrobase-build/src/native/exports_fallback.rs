@@ -211,7 +211,7 @@ fn has_exports(dir: &Path) -> bool {
     let Some(text) = crate::resolve::read_package_json(&dir.join("package.json"), std::slice::from_ref(&dir.to_path_buf())) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|json| json.get("exports").is_some_and(|exports| !exports.is_null()))
+    ferrobase_json::from_str::<serde_json::Value>(&text).is_ok_and(|json| json.get("exports").is_some_and(|exports| !exports.is_null()))
 }
 
 /// Whether Metro warns when the `exports` of the copy `package` (canonical) give no file for `subpath`. With Expo's

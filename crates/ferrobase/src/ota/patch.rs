@@ -143,7 +143,7 @@ fn workspace_root(app: &Path) -> PathBuf {
 
 /// The entries of `pnpm.patchedDependencies` of a `package.json`. No such key: no entries.
 fn package_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
-    let package: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
+    let package: serde_json::Value = ferrobase_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
     let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) else { return Ok(vec![]) };
     let wrong = || "pnpm.patchedDependencies must map package names to patch files".to_string();
     map.as_object().ok_or_else(wrong)?.iter().map(|(key, value)| Ok((key.clone(), value.as_str().ok_or_else(wrong)?.to_string()))).collect()

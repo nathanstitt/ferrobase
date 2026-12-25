@@ -427,7 +427,7 @@ fn auto_submitted_of(json: &Value) -> Result<MailAutoSubmitted, String> {
 fn header_of(json: &Value) -> Result<Option<MailHeader>, String> {
     let Some(text) = optional_text(json, "header")? else { return Ok(None) };
     let shape = || invalid("header is the JSON text of an object with a text name and a text value");
-    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&text) else { return Err(shape()) };
+    let Ok(Value::Object(object)) = ferrobase_json::from_str::<Value>(&text) else { return Err(shape()) };
     if object.len() != 2 {
         return Err(shape());
     }
@@ -502,7 +502,7 @@ fn recipient_of(value: &Value, field: &str, index: Option<usize>) -> Result<Mail
 /// it is absent or null.
 fn recipient_list(json: &Value, field: &str) -> Result<Vec<MailRecipient>, String> {
     let Some(text) = optional_text(json, field)? else { return Ok(Vec::new()) };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+    let Ok(Value::Array(items)) = ferrobase_json::from_str::<Value>(&text) else {
         return Err(invalid(&format!("{field} is the JSON text of a list of recipients")));
     };
     items.iter().enumerate().map(|(index, item)| recipient_of(item, field, Some(index))).collect()
@@ -538,7 +538,7 @@ fn declared_of(value: &Value, index: usize) -> Result<Declared, String> {
 /// The attachment list: the JSON text of a list of attachments, or `None` when it is absent or null.
 fn declared_list(json: &Value) -> Result<Option<Vec<Declared>>, String> {
     let Some(text) = optional_text(json, "attachments")? else { return Ok(None) };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+    let Ok(Value::Array(items)) = ferrobase_json::from_str::<Value>(&text) else {
         return Err(invalid("attachments is the JSON text of a list of attachments"));
     };
     items.iter().enumerate().map(|(index, item)| declared_of(item, index)).collect::<Result<Vec<_>, _>>().map(Some)
@@ -612,7 +612,7 @@ fn content(json: &Value) -> Result<AppMailContent, String> {
             None => Value::Object(serde_json::Map::new()),
             Some(text) => {
                 let text = sized("data", text, 0, MAX_DATA_BYTES)?;
-                serde_json::from_str::<Value>(&text)
+                ferrobase_json::from_str::<Value>(&text)
                     .ok()
                     .filter(Value::is_object)
                     .ok_or_else(|| invalid("data is a JSON object of well-formed text"))?
@@ -642,7 +642,7 @@ fn content(json: &Value) -> Result<AppMailContent, String> {
 /// declared lengths.
 /// Only then is the buffer sliced, with no copy.
 fn read(text: &str, bytes: Option<Bytes>, package: &PackageName) -> Result<AppMailRequest, String> {
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a mail request is a JSON object"));
     };
     if json.as_object().is_some_and(|object| object.keys().any(|key| !REQUEST_KEYS.contains(&key.as_str()))) {
@@ -657,7 +657,7 @@ fn read(text: &str, bytes: Option<Bytes>, package: &PackageName) -> Result<AppMa
     let reply_to = match optional_text(&json, "replyTo")? {
         None => None,
         Some(text) => {
-            let value = serde_json::from_str::<Value>(&text).map_err(|_| invalid("replyTo is the JSON text of a recipient"))?;
+            let value = ferrobase_json::from_str::<Value>(&text).map_err(|_| invalid("replyTo is the JSON text of a recipient"))?;
             Some(recipient_of(&value, "replyTo", None)?)
         }
     };

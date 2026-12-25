@@ -86,7 +86,7 @@ fn op_id(op: &Op) -> Option<String> {
 /// key, and an insert with no text `id`; `unknown_collection` for an address that does not parse, as on the socket.
 pub fn prepare(bytes: &Bytes, headers: &HeaderMap) -> Result<Prepared, ApiError> {
     let body: WriteBody =
-        serde_json::from_slice(bytes).map_err(|error| ApiError::invalid_request(&format!("the write is not of the form: {error}")))?;
+        ferrobase_json::from_slice(bytes).map_err(|error| ApiError::invalid_request(&format!("the write is not of the form: {error}")))?;
     // Two keys name no one write: the first one must not win in silence (review of Task 14, M3).
     if headers.get_all(IDEMPOTENCY_KEY).iter().nth(1).is_some() {
         return Err(ApiError::invalid_request("a write has one Idempotency-Key header"));
