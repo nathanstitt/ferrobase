@@ -959,10 +959,31 @@ describe('maxBytes of a text field', () => {
         expect(writes(socket)).toEqual([])
     })
 
+    it('refuses an update above the limit before a frame is sent', async () => {
+        const { socket, rows } = things()
+        rows.insert({ id: testId('t1'), body: 'short' })
+        await socket.sentFrame((frame) => frame.t === 'write')
+        const sent = socket.sent.length
+        const transaction = rows.update(testId('t1'), (row) => {
+            row.body = '01234567890'
+        })
+        const outcome = await Promise.race([
+            transaction.when('settled').then(
+                () => 'settled',
+                (error: unknown) => error
+            ),
+            socket.sentFrame((frame) => frame.t === 'write', sent).then(() => 'a write frame was sent'),
+        ])
+        expect(outcome).toBeInstanceOf(FerrobaseError)
+        expect(outcome).toMatchObject({ code: 'invalid_row', message: 'collection "kinds/things": field "body" is 11 bytes of text; the most is 10' })
+        expect(writes(socket)).toHaveLength(1)
+    })
+
     it.each([
         ['10 bytes of ASCII', { body: '0123456789' }],
         ['two characters of 4 bytes each at a limit of 8', { tiny: '😀😀' }],
-        ['a lone surrogate at the limit', { body: '0123456\uD800' }],
+        // The count of the client only: the server refuses a frame that holds a lone surrogate (`invalid_message`).
+        ['a text that the client check counts at the limit, with a lone surrogate', { body: '0123456\uD800' }],
         ['a surrogate pair after 6 bytes', { body: '012345😀' }],
     ])('sends %s', async (_name, values) => {
         const { socket, rows } = things()

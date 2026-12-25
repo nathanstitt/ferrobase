@@ -652,8 +652,8 @@ const MAX_DATE = 8_640_000_000_000_000
 const MAX_INT = Number.MAX_SAFE_INTEGER
 
 /**
- * The bytes of `text` as UTF-8, as the server counts them: a lone surrogate counts 3, the bytes of U+FFFD, which the
- * server stores for it.
+ * The bytes of `text` as UTF-8. A lone surrogate counts 3, the bytes of U+FFFD: server code can write such a text, and
+ * the server stores U+FFFD for it. A client write that holds one is refused as a whole frame (`invalid_message`).
  */
 function utf8Bytes(text: string): number {
     let bytes = 0

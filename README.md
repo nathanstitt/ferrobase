@@ -4542,7 +4542,7 @@ Limits that an app can see:
 
 `text({ maxBytes: 10_000 })` sets the most bytes that the text of a field can have. It is an integer from 1 to 2^53 - 1. With no `maxBytes`, the field has no limit of its own.
 
-- **The count is UTF-8 bytes, not characters.** `é` is 2 bytes and most emoji are 4 bytes or more. A limit of characters in the user interface is the job of the app. A lone surrogate counts 3 bytes, because the server stores U+FFFD for it.
+- **The count is UTF-8 bytes, not characters.** `é` is 2 bytes and most emoji are 4 bytes or more. A limit of characters in the user interface is the job of the app. A lone surrogate counts 3 bytes, the bytes of U+FFFD: when server code writes such a text, the server stores U+FFFD for it. The server refuses a client write that holds a lone surrogate, as a whole frame (`invalid_message`).
 - **Each write is checked.** A text above the limit is `invalid_row`. The client refuses it before it sends the write. The server checks each write again, also a write of server code. The database has a `CHECK`, which also binds raw SQL.
 - **A `default`** above the limit is refused when the server loads the schema.
 - **Migrations.** A migration that lowers the limit, or adds one, fails when a stored text is above it, and rolls back. No text is cut. A down migration back to a lower limit fails in the same way.

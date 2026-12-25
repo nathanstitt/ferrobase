@@ -1179,8 +1179,8 @@ fn id_field() -> Field {
 fn field_problem(field: &Field) -> Option<String> {
     // The compiler makes neither case; a field that code builds fails closed here.
     if let Some(max_bytes) = field.max_bytes {
-        if !matches!(field.field_type, FieldType::Text | FieldType::File(_)) {
-            return Some("\"maxBytes\" is only for a field of type text or file".into());
+        if !matches!(field.field_type, FieldType::Text) {
+            return Some("\"maxBytes\" is only for a field of type text; the limit of a file is in its options".into());
         }
         if max_bytes == 0 {
             return Some(format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"));

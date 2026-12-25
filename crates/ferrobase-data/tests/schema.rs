@@ -1610,7 +1610,11 @@ fn a_text_field_takes_max_bytes_and_another_type_does_not() {
 
 #[test]
 fn a_field_built_in_code_with_a_bad_max_bytes_is_refused_by_validate() {
-    let json = one(r#""body":{"type":"text","required":false},"size":{"type":"int","required":false}"#, "", "null");
+    let fields = concat!(
+        r#""body":{"type":"text","required":false},"size":{"type":"int","required":false},"#,
+        r#""cover":{"type":"file","required":false,"public":false,"maxBytes":null,"types":[],"thumbs":[]}"#,
+    );
+    let json = one(fields, "", "null");
     let loaded = Schema::from_compiled(&package("notes"), &json).unwrap();
     let validated = |field: &str, max_bytes: u64| {
         let mut schema = loaded.clone();
@@ -1620,7 +1624,9 @@ fn a_field_built_in_code_with_a_bad_max_bytes_is_refused_by_validate() {
     };
     assert_eq!(validated("body", 1), Ok(()));
     for (field, max_bytes, what) in [
-        ("size", 10, "\"maxBytes\" is only for a field of type text or file"),
+        ("size", 10, "\"maxBytes\" is only for a field of type text"),
+        // The limit of a file is in its options, so a limit here would bind nothing.
+        ("cover", 10, "\"maxBytes\" is only for a field of type text"),
         ("body", 0, "\"maxBytes\" must be null or an integer from 1 to 9007199254740991"),
     ] {
         let error = validated(field, max_bytes).expect_err(field);
