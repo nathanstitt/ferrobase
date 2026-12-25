@@ -285,6 +285,18 @@ struct EntryCall<'a> {
     input: &'a Value,
     caller: Option<&'a User>,
     limit: Duration,
+    /// What the log line of a failed or refused entry holds of the text of the entry.
+    text: EntryText,
+}
+
+/// What the log line of an entry that failed or gave a refused result holds of the text that the entry made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryText {
+    /// The `detail` and `stack` of a failure, and the `path` and `why` of a refused result.
+    Logged,
+    /// None of them: only the registry, the place of the entry, and the outcome and reason codes. For a consumer whose
+    /// input holds private data (for example the text of a message), which a throw of the entry can copy.
+    Withheld,
 }
 
 impl Pool {
@@ -302,17 +314,35 @@ impl Pool {
         input: &Value,
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
-        self.call_function_entries(name, None, input, caller).await
+        self.call_function_entries(name, None, input, caller, EntryText::Logged).await
     }
 
-    /// The body of `call_registry` and `call_registry_of`: with `only`, the entries of that package. `entry` stays the
-    /// place among all entries of the registry, so a package sees the same `ctx.entry` in both calls.
+    /// `call_registry`, but the log line of an entry that fails or gives a refused result holds no text that the entry
+    /// made: no `detail`, `stack`, `path` or `why`; only the registry, the place of the entry, and the codes. The span of
+    /// the entry is the same. For a consumer whose input holds private data, which a throw of the entry can copy.
+    ///
+    /// # Errors
+    ///
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry_withheld(
+        self: &Arc<Self>,
+        name: &str,
+        input: &Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.call_function_entries(name, None, input, caller, EntryText::Withheld).await
+    }
+
+    /// The body of `call_registry`, `call_registry_withheld` and `call_registry_of`: with `only`, the entries of that
+    /// package. `entry` stays the place among all entries of the registry, so a package sees the same `ctx.entry` in
+    /// both calls.
     async fn call_function_entries(
         self: &Arc<Self>,
         name: &str,
         only: Option<&PackageName>,
         input: &Value,
         caller: Option<&User>,
+        text: EntryText,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
         let decl = self.registry_decl(name)?;
         if decl.form != RegistryForm::Function {
@@ -329,8 +359,8 @@ impl Pool {
             if only.is_some_and(|only| *only != package) {
                 continue;
             }
-            let outcome =
-                self.call_entry(EntryCall { decl: &decl, package: &package, entry, index, generation, input, caller, limit }).await;
+            let call = EntryCall { decl: &decl, package: &package, entry, index, generation, input, caller, limit, text };
+            let outcome = self.call_entry(call).await;
             outcomes.push(RegistryAnswer { package, outcome });
         }
         drop(hold);
@@ -350,7 +380,7 @@ impl Pool {
         input: &Value,
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
-        self.call_function_entries(name, Some(package), input, caller).await
+        self.call_function_entries(name, Some(package), input, caller, EntryText::Logged).await
     }
 
     /// Waits for a place of `Class::Registry` on the generation `generation`: at most `registry_wait`; with a held timer
@@ -379,7 +409,7 @@ impl Pool {
             Ok(place) => place,
             Err(outcome) => {
                 record_end(&span, started, span_outcome(&outcome));
-                span.in_scope(|| report(call.decl.name, call.entry, &outcome));
+                span.in_scope(|| report(call.decl.name, call.entry, &outcome, call.text));
                 return outcome;
             }
         };
@@ -410,7 +440,7 @@ impl Pool {
             Err(error) => EntryOutcome::Failed(error),
         };
         record_end(&span, started, span_outcome(&outcome));
-        span.in_scope(|| report(call.decl.name, call.entry, &outcome));
+        span.in_scope(|| report(call.decl.name, call.entry, &outcome, call.text));
         outcome
     }
 }
@@ -456,10 +486,23 @@ fn registry_span(package: &PackageName, registry: &str, entry: usize, caller: Op
 /// `registry_result_invalid` (warn, with the path), `registry_busy` or `registry_unavailable` (warn). A line holds no
 /// value of an entry and no result. The path and the reason of a fault can hold text of server code, so they are cut (at
 /// a border of a character); `detail` and `stack` are the texts of a failure, as in `after_hook_failed`. No field is
-/// escaped here: the text formatter of the log escapes each field one time.
-fn report(registry: &str, entry: usize, outcome: &EntryOutcome) {
+/// escaped here: the text formatter of the log escapes each field one time. With `EntryText::Withheld` the lines of a
+/// failure and of a refused result hold none of these texts.
+fn report(registry: &str, entry: usize, outcome: &EntryOutcome, text: EntryText) {
     match outcome {
         EntryOutcome::Answered(_) => {}
+        EntryOutcome::Invalid(_) if text == EntryText::Withheld => tracing::warn!(
+            registry,
+            entry,
+            "registry_result_invalid: an entry of a registry gave a result that its registry does not accept; the consumer drops it"
+        ),
+        EntryOutcome::Failed(error) if text == EntryText::Withheld => tracing::error!(
+            registry,
+            entry,
+            outcome = error.outcome(),
+            reason = error.reason().unwrap_or_default(),
+            "registry_entry_failed: an entry of a registry failed; the other entries still answer"
+        ),
         EntryOutcome::Busy => {
             tracing::warn!(registry, entry, "registry_busy: an entry of a registry found no place in time; the consumer gets server_busy");
         }

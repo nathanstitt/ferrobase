@@ -2728,7 +2728,7 @@ The specification has the full list (`docs/specs/2026-12-17-dav-package-design.m
 
 ## The mail protocols package (mailproto)
 
-The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it stores and serves mail that its own code delivers, and it keeps the members and addresses up to date. SMTP, submission, IMAP and outbound delivery come in later versions. Its listeners close each connection with `421` or `* BYE` "not yet served" until then. The design is in `docs/specs/2026-12-17-mail-package-design.md`.
+The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it receives mail for its domains on port 25 (see "Inbound mail on port 25" below), stores and serves the mail, and keeps the members and addresses up to date. Submission, IMAP and outbound delivery come in later versions. Until then the listeners `submission`, `submissions` and `imaps` close each connection with `421` or `* BYE` "not yet served". The design is in `docs/specs/2026-12-17-mail-package-design.md`.
 
 The name is `mailproto`, not `mail`, so that an app can have its own JS package `mail`. These names keep `mail`: the app-password scope `mail`, the core settings `mail.*` (see "Email"), the error and log codes `mail_*`.
 
@@ -2759,6 +2759,8 @@ A bad value stops the start of the package with `mail_setting_invalid` and the m
 | `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
 | `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
 | `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `spoolBudget` | int | `419430400` | The most bytes of all SMTP spool files at one time (at least `maxMessageBytes`) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` |
 | `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
 | `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
 | `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
@@ -2884,6 +2886,175 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
+**Inbound mail on port 25.** The items below, from "Bind the listener" to "Push of new mail", tell how the package receives mail.
+
+**Bind the listener.** To receive mail, bind the listener `mailproto.smtp` and set the MX record of each domain to `hostname`:
+
+```toml
+[listeners]
+bind = ["mailproto.smtp"]
+```
+
+- The form `mailproto.smtp` binds each address of `tls.bind` on port 25, in the STARTTLS mode. This form needs TLS: with `tls.mode = "off"` the start fails with `listener_needs_tls`. See "Listeners" for the other forms.
+- Port 25 is below 1024. On Linux, a process that is not root needs `CAP_NET_BIND_SERVICE` (see "Ports below 1024").
+- An active package with no bind of `smtp` serves no port 25. An inactive package binds nothing: the start writes one `listener_not_bound` line.
+- `inbound = "webhook"` does not stop a bound `smtp`: the listener still serves.
+- The caps `listen.maxConnections` and `listen.maxPerAddress` apply to the listener. A connection over a cap closes with no byte.
+
+**The session.** `EHLO` lists `PIPELINING`, `SIZE <maxMessageBytes>`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING` (BDAT) and, on a TLS bind, `STARTTLS`.
+
+- STARTTLS is offered, not required. A client that does not upgrade still delivers. The `Received` field of its message says `ESMTP`; after the upgrade it says `ESMTPS` and the TLS version (`TLSv1.3`).
+- After `HELO` (not `EHLO`), the session offers no extension. The `Received` field says `SMTP`. `BDAT` gets `503 5.5.1`, and a `MAIL` parameter (for example `SIZE`) gets `555 5.5.4`.
+- A bind in the `/plain` form offers no STARTTLS.
+- Port 25 has no `AUTH`: the reply is `502 5.5.1`.
+- A HELO or EHLO name is a domain name of 1 to 255 bytes (letters, digits, `-`, `.`) or an address literal. A name with `_` is refused with `501 5.5.4`.
+- A command line can have 4096 bytes with its CRLF. A longer line gets `500 5.5.2` and the connection closes.
+- The end of the data is CRLF-strict: only a line `.` CRLF after a CRLF ends it. `.` LF and LF `.` CRLF do not end it.
+- After `smtpIdle` with no command, the session sends `421 4.4.2` and closes.
+- At a stop, a session between commands gets `421 4.3.2`. A session in DATA completes its transaction first. The listeners stop before the tasks of the package, so a message in DATA completes while the after-commit work still runs. The grace is 5 s.
+- The grace of 5 s bounds the wait for a session in DATA. A delivery that is still running after it is cut. When the cut comes after the commit, the client gets no reply and sends the message again. A signed message is then a duplicate and is not stored again, but an unsigned message is stored two times.
+
+**The spool.** The session writes the data of a message to a spool file below the files root.
+
+- The bytes of all spool files at one time are at most `spoolBudget` (default 400 MiB, 16 messages of the default `maxMessageBytes`). A message that does not fit gets `452 4.3.1`, and the client sends it again later.
+- When the budget is used up, `DATA` and the first `BDAT` chunk of a message get `452 4.3.1` at once.
+- When the free space of the disk of the files root is below `spoolFreeMargin` (default 1 GiB), `DATA` and the first `BDAT` chunk get `452 4.3.1`. The margin keeps room for the database and its other writes.
+- The session removes each spool file at the end of its message, at a reset, at STARTTLS and at a close.
+
+**The replies.** Each reply of port 25 (spec 25.1):
+
+| Reply | When |
+|---|---|
+| `250 2.0.0 Ok <id>` | The message is stored, is a duplicate (see "Duplicates"), or a filter discarded it. `<id>` is the transaction id. The `Received` field and each log line of the transaction name it |
+| `421 4.3.2` | The package stops |
+| `421 4.4.2` | The idle limit |
+| `451 4.3.0` | A database or storage failure, or a failed lookup. Nothing is stored |
+| `451 4.7.1` | A filter `tempfail` |
+| `452 4.2.2` | A full mailbox at RCPT |
+| `452 4.5.3` | More than `maxRecipients` recipients |
+| `452 4.3.1` | The spool is full: `spoolBudget` is used up, or the free disk space is below `spoolFreeMargin` |
+| `500 5.5.2` | An unknown command, or a line that is too long |
+| `501 5.5.4` | A bad argument |
+| `502 5.5.1` | A command that port 25 does not serve (`AUTH`, `EXPN`) |
+| `503 5.5.1` | A bad command order, or `BDAT` after `HELO` |
+| `550 5.1.1` | An unknown recipient |
+| `550 5.7.1` | Relay access denied, a DNSBL listing, a DMARC reject, `From` fields of more than one domain, a filter `reject` |
+| `552 5.3.4` | Over `maxMessageBytes`, or a header section that is too large: over 256 KiB, or over 65,536 fields |
+| `554 5.4.6` | More than `maxReceivedHeaders` `Received` fields (a mail loop) |
+| `554 5.6.0` | An empty message |
+| `554 5.7.1` | A virus |
+| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11), or any `MAIL` parameter after `HELO` |
+
+- Over `maxMessageBytes` in DATA, the session reads the rest of the data, drops it, and answers `552 5.3.4`.
+- A BDAT chunk that alone is over `maxMessageBytes` gets `552 5.3.4`, and the session closes. The session cannot skip the bytes of a chunk that it does not read.
+- A refused recipient does not stop the transaction: the message goes to the recipients that got `250`.
+
+**Recipients.** The checks at RCPT are, in this order: the recipient count; the DNSBL; the routing (see "Routing"); the quota of each target mailbox, with the `SIZE` of `MAIL` (0 with no `SIZE`). A group address is refused only when no member mailbox has room. At the end of the data, the package reads the room of each target mailbox again:
+
+- A mailbox at or above its quota is left out, with one `info` line `mail_copy_skipped_full`.
+- A mailbox below its quota takes the copy, also when the copy puts it above the quota (the grace of spec 10.7).
+- When no mailbox is left, the reply is the reply of the first recipient that was left out (for example `452 4.2.2`).
+
+**DNSBL.** Set the zones in `dnsbl.zones` (at most 16; a repeated zone counts one time). The list is empty by default: public resolvers are often refused by DNSBL operators, and some zones need an agreement (spec ruling 36). So a new server has no DNSBL until the operator sets one.
+
+- The lookups start at the first accepted `MAIL FROM` of a connection, all zones at once. The first RCPT reply waits for them, at most 10 s for all zones. The answer holds for the connection, also after STARTTLS.
+- An answer in `127.0.0.0/8` is "listed". An answer in `127.255.255.0/24` is a refused query (Spamhaus): it is "not listed", with at most one `warn` line `mail_dnsbl_refused` for each zone in 10 minutes. Each other answer, a failure and a time-out are "not listed" (one `debug` line `mail_dnsbl_failed`).
+- `dnsbl.action = reject` (the default) refuses each recipient with `550 5.7.1 Client address listed by <zone>`. `postmaster@`, `abuse@`, a sub-address of one, and the bare `<Postmaster>` still get the mail.
+- `dnsbl.action = score` adds `dnsbl.score` for each zone that lists the client, with the reason `dnsbl_<zone>`.
+
+**Auth results.** At the end of the data, the package checks SPF, DKIM, DMARC, ARC and iprev with `mail-auth`, through the DNS of the package (`dns.servers`). The results go into the `Authentication-Results` field of the trace block and into the `auth` field of the index row.
+
+- All checks of one message have one time limit of 30 s and at most 100 DNS lookups. A lookup after the limit fails, and that check gives `temperror`. The DMARC record of the `From` domain and its aligned SPF and DKIM lookups come first, so a slow lookup that the sender chooses cannot stop the DMARC action.
+- A failed lookup gives `temperror`, never `none`, `pass` or `fail`.
+- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. The budget also covers the A and AAAA lookups of the PTR names. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. A later term that is not PTR-based looks up the same name again, under the 30 s limit. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
+- A message with no `From` field gives DMARC `permerror`.
+- The `From` domains are the domains of the parse of the package and of `mail-auth` together. A message whose two parsers see different `From` domains counts as `From` fields of more than one domain.
+- **Known limit:** the SPF void-lookup limit of RFC 7208 4.6.4 (more than 2 void lookups gives `permerror`, a SHOULD) is not applied. `mail-auth` 0.17.3 does not have it.
+- The ARC check looks up at most 10 key names. A valid chain that needs more gives ARC `permerror`, never `temperror`. Only the first 10 DKIM signatures of a message are checked; each later one is `neutral`.
+- A DMARC fail with `p=reject` gets `550 5.7.1 DMARC policy of <domain> rejects the message`; with `dmarcReject = junk`, or with `p=quarantine`, the message goes to `junk`. An ARC `pass` whose newest sealer is in `arcTrustedSealers` turns this action off.
+- A DMARC `temperror` with `p=reject` or `p=quarantine`, or with a policy that is not known (the `_dmarc` lookup failed), gets `451 4.7.1` on port 25 and goes to `junk` (reason `dmarc_temperror`) on the webhook path. A trusted ARC `pass` turns this action off. A `temperror` with `p=none` or no record has no action.
+- `From` fields of more than one domain always get `550 5.7.1 Multiple From domains`, with each policy.
+
+**The trace block.** The package puts these fields above the received bytes, in this order:
+
+```text
+Return-Path: <mail from>
+Received: from <helo> (<PTR name or "unknown"> [<ip>])
+	by <hostname> with <SMTP|ESMTP|ESMTPS> (<TLS version> <cipher>) id <transaction id>;
+	<date>
+Authentication-Results: <hostname>; <results>
+```
+
+- The TLS clause is only on a TLS session. Behind a front that ended the TLS, it is `(TLS terminated in front)`.
+- There is no `for <recipient>` clause and no `Delivered-To`: one blob serves each recipient of a transaction. The address of each copy is the index field `delivered_to`.
+- Before the store, the package removes each `Authentication-Results` field of the received bytes that has our `hostname` as its id. A sender cannot forge our results.
+
+**The filter chain.** The chain runs at the end of the data, after the auth checks. Its steps are, in this order:
+
+1. The built-in filter: the heuristics, the DNSBL score and the DMARC action.
+2. ClamAV, when `clamav.address` is set.
+3. rspamd, when `rspamd.url` is set.
+4. The registry `mailproto.filters` of the apps.
+
+The built-in heuristics and their scores:
+
+| Reason | Score | When |
+|---|---|---|
+| `no_date` | 1 | No `Date` field |
+| `no_message_id` | 1 | No `Message-ID` field |
+| `own_domain_dmarc_fail` | 5 | A `From` of one of our domains that fails DMARC |
+| `display_name_address` | 2 | The display name holds an address of another domain than the `From` address |
+| `executable_attachment` | 4 | An attachment name that ends in `.exe`, `.scr`, `.js`, `.vbs`, `.bat`, `.cmd`, `.com`, `.pif`, `.jar`, `.msi`, `.lnk` or `.iso` |
+| `many_recipients` | 2 | More than 50 addresses in `To` and `Cc` |
+| `ip_link_only` | 3 | The body text is only one `http(s)://` link to an IP address |
+
+- **Limits of the heuristics.** `ip_link_only` sees a dotted IPv4 address or an IPv6 literal only, not an address in integer or hex form. `executable_attachment` reads only the file name (`name` and `filename` of `Content-Type` and `Content-Disposition`), not the type or the bytes, and it does not open archives. "Our domains" are the exact domain names of `domains`: a subdomain does not count.
+- After the last step, a score above `rejectScore` (15) gives `reject`, and a score above `junkScore` (6) gives `junk`. The score never lowers the action of a step.
+- ClamAV: a virus gets `554 5.7.1 Virus found`, and no later step runs. A failure or a time-out (`clamav.timeout`) follows `clamav.onError` (default `tempfail`: `451 4.7.1`).
+- rspamd: its score replaces the score. `reject` gives `reject`, `soft reject` and `greylist` give `tempfail`, `add header` and `rewrite subject` give `junk`. Each action except `no action` adds the reason `rspamd_<action>`. A failure follows `rspamd.onError` (default `accept`).
+- A step failure with `accept` adds the reason `<step>_error`; with `tempfail` it adds `<step>_tempfail`.
+- A `discard` stores nothing and answers `250`, with one `info` line `mail_discarded`.
+
+**The registry `mailproto.filters`.** An app adds a filter with a function entry (5 s). The entries run in catalogue order.
+
+- The input is `MailprotoFilterInput` (see `mailproto-registries.d.ts`): `envelope` (`from`, `to`, `clientAddress`, `helo`, `tls`), `headers`, `auth`, `verdict`, `score`, `reasons`, `size`, `parts` (`type`, `name`, `size`) and `text` (the first 64 KiB of the body text).
+- `headers` is an object: each key is a field name in lower case, and each value is the list of the values of that name, in message order, unfolded. The fields go in until 64 KiB (names and values); the field that does not fit and each field after it are left out. The trace block is not in it.
+- `verdict` is the verdict before the thresholds `junkScore` and `rejectScore` apply: a high score alone still shows `accept`. `auth` is after the ARC override.
+- The result is `undefined`, or `{ verdict?, score?, reason?, smtpCode? }`. `verdict` is `accept`, `junk`, `reject`, `discard` or `tempfail`. `smtpCode` (for example `5.7.26`) goes only with `reject` (class 5) or `tempfail` (class 4), and it replaces the default `5.7.1` or `4.7.1` of the reply.
+- A filter never lowers an action or the score. A verdict sets the action only when it is stronger. `accept` cannot clear a `reject`, `junk`, `discard` or `tempfail`, and a virus stays a virus. A `score` applies only when it is higher.
+- `reason` is 1 to 64 characters of `[a-z0-9_]`. These codes are reserved for the steps of the chain, and the check refuses them: `virus`, `header_too_large`, `dmarc_quarantine`, `dmarc_reject`, the reasons of the built-in heuristics, and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`.
+- An entry that throws, times out, has no place, or gives a result that the check refuses, follows `filterFailure` (`accept`: no change, reason `registry_error`; `tempfail`: `451 4.7.1`, reason `registry_tempfail`). The `error` line `mail_filter_failed` names the package and a fixed code only. It never holds the text of the throw.
+
+**Delivery.** The package stores one blob for each message (the trace block above the received bytes) and one copy for each target mailbox. All copies of one message are in one transaction. When a read or a write fails, no copy stays, and the answer is `451 4.3.0`. The retry of the sender then stores each copy one time. The blob of a failed try has no index row, and the files trim removes it.
+
+- A copy with the verdict `junk` goes to the `junk` folder, each other copy to the inbox. A `virus` copy goes to the inbox with its parts blocked.
+- `postmaster@` or `abuse@` with no row gets no copy when no manager has a personal mailbox at the end of the data. The package writes one `info` line `mail_copy_skipped_no_admin`. When no other copy is left, the reply is `550 5.1.1`.
+- **The quota race (accepted).** The room of each mailbox is read before the transaction, not in it. Deliveries that run at the same time can each see room. So a mailbox can go over its quota by at most 4 messages of port 25 (`MAX_PARALLEL_DATA`), plus the webhook calls in flight, each of up to `maxMessageBytes`.
+
+**Duplicates.** A copy is a duplicate (`250`, not stored) only when its mailbox has an inbound row of the last 7 days with the same `Message-ID` and the same signature key. The signature key comes from the first DKIM signature that passes, whose `d=` is the `From` domain or a subdomain of it, that has no `l=`, and whose `h=` covers `Message-ID` and `From`. The key is the base64 `b=` of that signature, then `:`, then the SHA-256 (hex) of the header block of the received bytes. A message with no such signature, or with no `Message-ID`, is always stored. A copy with an added field that the signature does not cover gets another key, so it is stored. Two copies of one signed message that arrive at the same time can both be stored: the check reads before the write, and a second stored copy is the safe failure. A retry whose copies are all duplicates stores no blob.
+
+**The webhook path.** The webhook inbound (`inbound = "webhook"`) comes in a later version; its route is not served now. It uses the same delivery. The provider accepted the message already, so a `reject` or a `tempfail` is stored as `junk`, and a header section over 256 KiB is stored as `junk` with the reason `header_too_large`. The size, empty and loop checks stay.
+
+**After the commit.** The work after the commit of a copy is durable. In the transaction of the copies, the package writes one row of the private table `_mailproto_after_commit` for each piece of work: one `delivered` row for each copy, and one `push` row for each user who gets a push. A task of the package runs the rows after the reply.
+
+- The work runs **at least once**. A crash after a call and before the delete of its row runs that call again at the next start. So a `mailproto.delivered` entry must accept a repeat of the same message.
+- A `Busy` or `Unavailable` answer, or no JS pool, keeps the row. It runs again after 1, 5, 15 and 30 minutes, then each hour. A row older than 24 h at a retry is deleted with one `warn` line `mail_after_commit_dropped`.
+- A failed call (a throw, an invalid answer) deletes the row with one `warn` line `mail_delivered_failed`. The line holds no text of the throw. The delivery stays.
+- A row whose message is gone is deleted with no call.
+
+**The registry `mailproto.delivered`.** An app learns of new mail with a function entry (5 s). The input is `{ message, mailbox, thread, users, verdict }`: the ids of the message, the mailbox and the thread, the member users of the mailbox (no guests), and the verdict. The input has no headers. The result is ignored.
+
+**Push of new mail.** Each member user of the mailbox whose `profiles.notify` is `all` gets new mail in a push batch. A `junk` copy gives no push. Each `notifyBatch` (default `2m`), the batch sends one push for each user (see "Push"):
+
+- An entry whose message is no longer in the inbox, is `seen`, or is gone, is dropped.
+- The drain reads the members of each mailbox again. An entry of a user who is no longer a member, is a guest or deleted now, or whose `profiles.notify` is no longer `all`, is dropped.
+- A stop ends a drain that runs. Its entries stay, and their rows go back into the batch at the next start.
+- One entry gives the title `New mail from <sender name, else address>` and the subject as the body. More entries give the title `<n> new messages` and no body.
+- The push has the collapse key `mail` and the data `{ mailbox, message }` of the newest entry.
+- At most 100 entries of a user keep the sender and the subject; more entries count only.
+- The batch is durable: at a start, the `push` rows go back into the batch. A crash between a push and the delete of its rows sends that push again.
+- A refused push gives one `warn` line `mail_push_failed`, and its rows are deleted.
+
 **The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one draft of the owner of `support`, shared by the members of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
@@ -2896,6 +3067,44 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 | `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
 | `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner, or with only guest owners |
 | `mail_extract_failed` | `debug` line | No text for one part |
+| `mail_listener_failed` | stops the start | The listener `smtp` cannot be served |
+| `mail_inbound_failed` | `warn` line | A read or a write of a delivery failed (`451 4.3.0`). It names a code and the transaction id |
+| `mail_filter_failed` | `error` line | A `mailproto.filters` entry or call failed. It names the package and a code, never the text of a throw |
+| `mail_delivered_failed` | `warn` line | A `mailproto.delivered` entry or call failed. Its row is deleted |
+| `mail_after_commit_dropped` | `warn` line | A row of after-commit work was older than 24 h at a retry |
+| `mail_push_failed` | `warn` line | The push service refused a push of new mail |
+| `mail_dnsbl_refused` | `warn` line | A DNSBL zone refused a query (at most one line for each zone in 10 minutes) |
+| `mail_dnsbl_failed` | `debug` line | A DNSBL lookup failed or timed out |
+| `mail_discarded` | `info` line | A filter discarded a message |
+| `mail_copy_skipped_full` | `info` line | A full mailbox was left out at the end of the data |
+| `mail_copy_skipped_no_admin` | `info` line | A role address had no manager with a personal mailbox at the end of the data |
+| `mail_virus_found` | `info` line | ClamAV found a virus. The line has no virus name |
+| `mail_after_commit_failed` | `warn` line | A row of after-commit work cannot read its message, or a push row was not parked |
+| `mail_hook_failed` | `warn` line | An after-commit hook failed, or its `wants` check panicked |
+| `mail_auth_failed` | `warn` line | The auth checks of a message did not run. It names the transaction id and a code |
+| `mail_dmarc_temperror` | `info` line | A DMARC `temperror` with a policy that applies, or with no known policy, gave `451 4.7.1` (or `junk` on the webhook path). It names the transaction id and the policy |
+| `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
+| `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
+| `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |
+| `mail_smtp_spool_full` | `debug` line | The data of a message did not fit in `spoolBudget` (`452 4.3.1`) |
+| `mail_smtp_data_refused`, `mail_smtp_rcpt_refused`, `mail_smtp_data_accepted` | `debug` line | A refused message (with the reply code), a refused recipient, an accepted message |
+| `mail_smtp_admins_failed`, `mail_smtp_quota_failed`, `mail_smtp_id_failed` | `warn` line | A read at RCPT, or the transaction id, failed (`451 4.3.0`) |
+| `mail_smtp_session`, `mail_smtp_session_end`, `mail_smtp_tls_failed`, `mail_smtp_starttls_idle`, `mail_smtp_write_idle` | `debug` line | A session started or ended, a STARTTLS handshake failed, or a write or STARTTLS took longer than the idle limit |
+| `mail_route_lookup_failed`, `mail_address_no_target`, `mail_member_role_unknown` | `warn` line | A read of the routing failed, an address has no mailbox and no group, or a member row has a role that is not known |
+| `mail_reconcile_failed`, `mail_reconcile_route_failed`, `mail_profile_failed`, `mail_specials_failed`, `mail_coverage_failed`, `mail_address_taken`, `mail_counters_failed`, `mail_email_name_invalid`, `mail_name_free_failed` | `warn` line | A step of the reconcile failed |
+| `mail_follow_failed`, `mail_follow_start_failed`, `mail_follow_step_failed`, `mail_follow_missing`, `mail_threads_failed` | `warn` line | A step of the follow of the data failed |
+| `mail_follow_lagged`, `mail_follow_resync` | `info` line | The follow fell behind and does a full pass, or starts again from the newest number |
+| `mail_pass_skipped` | `debug` line | A pass found no data handle |
+| `mail_extract_message_failed`, `mail_extract_scan_failed` | `warn` line | The text of a message, or the scan of the messages with no text, failed |
+| `mail_extract_registry_failed`, `mail_extract_no_queue`, `mail_extract_queue_full` | `debug` line | A `mailproto.extract` entry gave no text, or the extraction queue is taken or full (the start scan finds the message) |
+| `mail_delete_summary_failed` | `warn` line | The thread summary after a delete was not computed again |
+| `mail_html_cache_failed`, `mail_html_open_failed`, `mail_html_read_failed`, `mail_html_marker_left` | `warn` line | A step of the HTML view failed |
+| `mail_html_cache_stale` | `debug` line | The row changed; the next read makes the HTML cache |
+| `mail_message_read_failed`, `mail_raw_open_failed`, `mail_part_open_failed`, `mail_blob_read_failed` | `warn` line | A read of a message, its blob or a part failed |
+| `mail_push_skipped` | `debug` line | The context has no push service |
+| `mail_placeholder_closed`, `mail_router_no_instance` | `debug` line | A placeholder connection ended with an error, or the router made no instance |
+| `mail_state_mismatch` | `error` line | The start has another context than the router: it gets a new instance |
+| `mail_task_failed` | `warn` line | A task of the package ended with a panic |
 
 ## Packages: client code
 
