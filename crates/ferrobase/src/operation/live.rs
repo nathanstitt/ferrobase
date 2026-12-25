@@ -1349,8 +1349,13 @@ impl Operations {
         }
 
         // The build hooks of the new build (G67), after the swap: a request of the new build can come before they end. A
-        // failed hook does not change the result of the operation.
-        pool.run_build_hooks().await;
+        // failed hook does not change the result of the operation. A stop drops the run: that cuts the call, its
+        // transaction rolls back, there is no mark, and the next start runs the hook again.
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            () = pool.run_build_hooks() => {}
+            _ = stop.wait_for(|stopped| *stopped) => {}
+        }
 
         // Step 7: the end of the release (the hold made it), then the drain of the old pool (ruling 30). A stop cuts the
         // drain (ruling 51); it cannot skip the release, which the hold ran.

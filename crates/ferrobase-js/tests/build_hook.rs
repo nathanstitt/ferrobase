@@ -7,9 +7,9 @@ use crate::support;
 
 use std::sync::Arc;
 
-use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
+use ferrobase_data::{Database, Durability, HookLimits, Options, PackageName, Schema};
 use ferrobase_js::{LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread};
-use support::{HANG_GUARD, TestTimer, bundle};
+use support::{HANG_GUARD, TestTimer, bundle, seen};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -76,4 +76,51 @@ async fn build_done_from_another_call_kind_is_refused() {
     assert_eq!(result, r#"["unavailable_here","unavailable_here"]"#);
     let marks: i64 = db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _package_builds", [], |row| row.get(0))).unwrap();
     assert_eq!(marks, 0);
+}
+
+/// The transaction of the hook passes its limit while the hook waits, and the hook itself throws nothing: the data
+/// layer refuses what comes after the limit, so the row and the mark are both absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_past_the_transaction_limit_leaves_no_row_and_no_mark() {
+    let code = r#"
+        import { hooks } from 'ferrobase:server'
+        hooks.build(async ({ db }) => {
+            await db.create('notes/notes', { title: 'late' })
+            await __test.wait('hold')
+        })
+        "#;
+    let timer = TestTimer::held();
+    let settings = PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: support::CALL_MEMORY,
+        shared_thread_memory_bytes: 8 * support::CALL_MEMORY,
+        ..PoolSettings::default()
+    };
+    let pool = Pool::start_with_timer(bundle(code), Arc::new(schema()), settings, timer.clone())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    let dir = ferrobase_testlog::private_tempdir();
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    pool.gate_hooks_for_tests("hold");
+
+    let running = pool.clone();
+    let run = ferrobase_log::spawn(async move { running.run_build_hooks().await });
+    seen(&pool, "wait:hold");
+    timer.advance_wall(HookLimits::default().db_transaction);
+    pool.open_for_tests("hold");
+    tokio::time::timeout(HANG_GUARD, run).await.unwrap().unwrap();
+
+    let counts: (i64, i64) = db
+        .read_for_tests(|conn| {
+            let sql = "SELECT (SELECT count(*) FROM notes_notes), (SELECT count(*) FROM _package_builds)";
+            conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0), "(rows, marks)");
 }

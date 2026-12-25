@@ -84,6 +84,20 @@ fn a_build_hook_runs_once_before_the_first_request() {
     assert_eq!(stop(server, lines), Vec::<String>::new(), "no second run");
 }
 
+/// A hook with no work to do writes no row, so its transaction has only the done-mark: the mark must still commit.
+#[test]
+fn a_hook_that_writes_nothing_leaves_its_mark() {
+    let app = app_of("import { hooks } from 'ferrobase:server'\n\nhooks.build(() => {})\n");
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, lines, build) = serve(app.path(), data.path(), &[]);
+    let first = stop(server, lines);
+    assert!(first.iter().any(|line| line.contains("ferrobase.build_hook")), "{first:?}");
+    assert_eq!(marks(data.path()), [("notes".to_string(), build)]);
+
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    assert_eq!(stop(server, lines), Vec::<String>::new(), "no second run");
+}
+
 #[test]
 fn a_new_build_runs_it_again_with_the_previous_id() {
     let app = app_of(&code("one", ""));

@@ -64,6 +64,7 @@ impl Pool {
             listener: None,
         };
         let result = async {
+            // This wait has no limit of its own. It ends, because each call that holds a place has a limit.
             match self.place(Class::Job).await {
                 Some(place) => place.run(call).await,
                 None => Err(CallError::Recreated("thread_ended")),
@@ -78,7 +79,7 @@ impl Pool {
                     event = "build_hook_failed",
                     package = package.as_str(),
                     error = %crate::jobs::error_text(&failure),
-                    "build_hook_failed: the build hook did not end well; its writes are rolled back, and it runs again at the next start"
+                    "build_hook_failed: the build hook did not end well; if it did not commit, its writes are rolled back and it runs again at the next start"
                 );
             });
         }

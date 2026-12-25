@@ -382,7 +382,35 @@ async fn an_install_on_a_running_server_serves_the_new_collection() {
     assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
 }
 
-/// G67: an install and an upgrade on a running server run the build hook of a package of the new build, after the swap.
+/// G67: a stop of `serve` cuts the build hook of an operation that runs after the swap. The hook never ends by itself
+/// (`--test-held-limits`), so it is the stop that ends it: its write rolls back, it leaves no mark, and the operation is
+/// done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_cuts_the_build_hook_of_an_operation() {
+    let fixture = Arc::new(Fixture::new());
+    let code = fixture.root.path().join("extra-1.0.0/server/index.ts");
+    let hooked = std::fs::read_to_string(&code).unwrap().replace("import { routes }", "import { hooks, routes }")
+        + "hooks.build(async ({ db }) => { await db.create('extra/items', { title: 'cut' }); console.log('hook_spins'); for (;;) {} })\n";
+    std::fs::write(&code, hooked).unwrap();
+    let mut serving = fixture.serve(&[], &[]);
+    let install = ferrobase_log::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    serving.wait_line(|line| line.contains("hook_spins"));
+    serving.signal(nix::sys::signal::Signal::SIGTERM);
+    let (status, log) = serving.exit();
+    assert!(status.success(), "{status}");
+    drop(install.await.unwrap());
+    let failed: Vec<&String> = log.iter().filter(|line| line.contains("build_hook_failed")).collect();
+    assert!(failed.is_empty(), "the stop cut the hook, the hook did not run to a limit: {failed:?}");
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done".into(), cli_actor()]]);
+    let conn = database(fixture.data());
+    assert_eq!(strings(&conn, "SELECT title FROM extra_items", []), Vec::<Vec<String>>::new());
+    assert_eq!(strings(&conn, "SELECT package FROM _package_builds", []), Vec::<Vec<String>>::new());
+}
+
+/// G67: an install on a running server runs the build hook of a package of the new build, after the swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_live_operation_runs_the_hook_of_the_new_build() {
     let fixture = Arc::new(Fixture::new());
