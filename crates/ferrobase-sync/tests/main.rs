@@ -53,5 +53,6 @@ mod yjs_awareness;
 mod yjs_rooms;
 mod yjs_schema;
 mod yjs_share;
+mod yjs_text;
 mod yjs_wire;
 mod yjs_write;

@@ -11,7 +11,7 @@ use std::{
 
 use ferrobase_data::{
     Database,
-    yjs::{Compacted, DocTarget, DocumentId, StoreError},
+    yjs::{Compacted, DocTarget, DocumentId, Loaded, StoreError},
 };
 use ferrobase_yjs::{ReadLimits, UpdateScan, YDoc, clocks_of, server_client_id};
 
@@ -135,16 +135,25 @@ pub(crate) fn checkpoint(
         return Ok(None);
     }
     after_read();
+    let seq = loaded.seq;
+    let (doc, _weight) = committed_copy(loaded, limits, budget)?;
+    let state = doc.encode_state().map_err(|_| StoreError::Storage("the committed state of the document does not encode".into()))?;
+    let bytes = len_of(&state);
+    let compacted = database.yjs_compact(document, seq, state)?;
+    Ok(compacted.written.then_some((bytes, compacted)))
+}
+
+/// A copy of the committed state that `loaded` holds, for a read of it (a checkpoint, the derived text): it makes no
+/// edit. It takes the apply weight of its stored parts from `budget` before it is built; a full budget is
+/// `StoreError::Busy`. The weight goes back when the caller drops it.
+pub(crate) fn committed_copy(loaded: Loaded, limits: &ReadLimits, budget: &Arc<ApplyBudget>) -> Result<(YDoc, Weight), StoreError> {
     let parts = loaded.checkpoint.iter().chain(loaded.log.iter().map(|(_, update)| update)).map(Vec::as_slice);
-    let Some(_weight) = budget.take(weight_of_parts(parts, limits)) else { return Err(StoreError::Busy) };
+    let Some(weight) = budget.take(weight_of_parts(parts, limits)) else { return Err(StoreError::Busy) };
     let log: Vec<Vec<u8>> = loaded.log.into_iter().map(|(_, update)| update).collect();
     // The client id of the copy is never used: the copy makes no edit.
     let doc = YDoc::load_with_limits(0, limits.clone(), loaded.checkpoint.as_deref(), &log)
         .map_err(|_| StoreError::Storage("the committed state of the document does not load".into()))?;
-    let state = doc.encode_state().map_err(|_| StoreError::Storage("the committed state of the document does not encode".into()))?;
-    let bytes = len_of(&state);
-    let compacted = database.yjs_compact(document, loaded.seq, state)?;
-    Ok(compacted.written.then_some((bytes, compacted)))
+    Ok((doc, weight))
 }
 
 /// The apply budget of the hub (`yjs.applyBudgetBytes`, ruling 32): the estimated memory of the applies that run now.

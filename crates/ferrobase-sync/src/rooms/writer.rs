@@ -170,9 +170,16 @@ impl Rooms {
     async fn writer_round(self: Arc<Self>) -> bool {
         let notices = self.take_notices();
         let parks = self.take_parks();
-        let mut worked = !notices.is_empty() || !parks.is_empty();
+        let texts = self.take_texts();
+        let mut worked = !notices.is_empty() || !parks.is_empty() || !texts.is_empty();
         for document in notices {
-            let Some(room) = self.room(&document) else { continue };
+            // A notice is an append (a row transaction) or a reload: the text waits its delay again. A document with no
+            // room has no field to read here; the pass reads it.
+            let Some(room) = self.room(&document) else {
+                self.arm_text(&document);
+                continue;
+            };
+            self.arm_room_text(&room);
             if room.opened().is_err() {
                 continue;
             }
@@ -183,7 +190,12 @@ impl Rooms {
             })
             .await;
         }
+        for document in texts {
+            self.write_text(document).await;
+        }
         for document in parks {
+            self.cancel_text(&document);
+            self.write_text(document.clone()).await;
             self.park_checkpoint(document).await;
         }
         let queued = self.take_queue();
@@ -291,6 +303,8 @@ impl Rooms {
                 }
                 work.log_bytes = work.log_bytes.saturating_add(len_of(merged));
                 work.log_rows = work.log_rows.saturating_add(1);
+                // Before the answers: a sender that has its ack finds the timer running.
+                self.arm_room_text(room);
                 self.send_commit(room, batch, seq, merged);
                 if std::mem::take(&mut work.flight_dropped) {
                     self.rebuild(room, &mut work);

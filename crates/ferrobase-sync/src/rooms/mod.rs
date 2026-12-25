@@ -19,6 +19,7 @@ pub(crate) mod open;
 mod room;
 pub mod share;
 pub(crate) mod socket;
+mod text;
 mod writer;
 
 use std::{
@@ -199,6 +200,8 @@ struct Hooks {
     decodes: std::sync::atomic::AtomicUsize,
     poisons: std::sync::atomic::AtomicUsize,
     checkpoints: std::sync::atomic::AtomicUsize,
+    /// The text passes that ended.
+    text_passes: std::sync::atomic::AtomicUsize,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
     /// The room frames that came to a connection before its `state_reply` went out whole.
@@ -235,6 +238,10 @@ pub struct Rooms {
     notices: Mutex<Vec<DocumentId>>,
     /// The documents of the rooms that parked, whose checkpoints the writer writes.
     parks: Mutex<Vec<DocumentId>>,
+    /// The running text timers (`text`).
+    text_timers: Mutex<text::TextTimers>,
+    /// The documents whose text the writer writes (spec 17).
+    texts: Mutex<Vec<DocumentId>>,
     /// Wakes the writer.
     wake: Arc<Notify>,
     /// Set once the writer task and the recheck task run.
@@ -294,6 +301,8 @@ impl Rooms {
             queue: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             parks: Mutex::new(Vec::new()),
+            text_timers: Mutex::default(),
+            texts: Mutex::new(Vec::new()),
             wake: Arc::new(Notify::new()),
             writer: OnceLock::new(),
             rechecks: Mutex::new(std::collections::VecDeque::new()),
@@ -783,6 +792,13 @@ impl Rooms {
         self.notify_changed();
     }
 
+    /// Counts a text pass that ended (a test reading).
+    fn count_text_pass(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.text_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
     /// Counts a checkpoint of a compaction or a park (a test reading).
     fn count_checkpoint(&self) {
         #[cfg(feature = "test-support")]
@@ -954,6 +970,12 @@ impl Rooms {
     #[must_use]
     pub fn checkpoints(&self) -> usize {
         self.hooks.checkpoints.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The text passes (spec 17) that ended so far.
+    #[must_use]
+    pub fn text_passes(&self) -> usize {
+        self.hooks.text_passes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The room frames so far that came to a connection before its `state_reply` went out whole, and the `closed` frames
