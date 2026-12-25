@@ -155,6 +155,7 @@ fn passing() -> AuthResults {
             aligned: Aligned::None,
             cause: None,
             r#override: None,
+            policy_unknown: false,
         },
         arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
         iprev: IprevResult { result: AuthResult::Pass, name: Some("mx.b.test".to_string()) },

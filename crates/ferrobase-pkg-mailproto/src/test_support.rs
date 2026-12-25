@@ -963,6 +963,27 @@ impl SmtpClient {
         std::mem::take(&mut self.buffer)
     }
 
+    /// [`SmtpClient::rest`], but a reset of the connection is `Err(ConnectionReset)`, not an end of the stream.
+    ///
+    /// # Errors
+    /// `ConnectionReset` when the server reset the connection.
+    ///
+    /// # Panics
+    /// The server does not end the stream in the hang guard, or the read fails in another way.
+    pub async fn rest_or_reset(&mut self) -> Result<Vec<u8>, std::io::ErrorKind> {
+        use tokio::io::AsyncReadExt as _;
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = self.stream.io().read(&mut chunk);
+            match tokio::time::timeout(CLIENT_HANG_GUARD, read).await.expect("the server ends the stream in the hang guard") {
+                Ok(0) => return Ok(std::mem::take(&mut self.buffer)),
+                Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return Err(error.kind()),
+                Err(error) => panic!("the client read failed: {error}"),
+            }
+        }
+    }
+
     /// Sends `STARTTLS`, then runs [`SmtpClient::upgrade`].
     ///
     /// # Panics

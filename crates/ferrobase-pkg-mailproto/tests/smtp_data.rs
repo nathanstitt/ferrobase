@@ -152,11 +152,14 @@ async fn too_large_is_552_and_dropped() {
     assert_eq!(client.rest().await, b"", "the session closes: it does not read the chunk");
 
     // M1 of the final review: the bytes of the chunk that came with the command are read before the close, so the
-    // close does not reset the connection, and the client reads the reply and the end of the stream.
+    // close does not reset the connection, and the client reads the reply and the end of the stream. The chunk is
+    // 16 KiB, more than one read of the connection (4 KiB), so bytes stay in the socket after the command line. Known
+    // limit: on Linux loopback the session sends its FIN before the reset, so the client reads the reply and a clean
+    // end also with no drain. This test does not fail when `discard_ready` is removed (final fix round 2, item 4).
     let mut client = in_transaction(&fx).await;
-    client.send(&[&b"BDAT 101 LAST\r\n"[..], &[b'a'; 101]].concat()).await;
+    client.send(&[&b"BDAT 16384 LAST\r\n"[..], &[b'a'; 16384]].concat()).await;
     assert_eq!(codes(&client.reply().await), (552, "5.3.4"), "a chunk above the limit, with its bytes");
-    assert_eq!(client.rest().await, b"", "a clean end of the stream");
+    assert_eq!(client.rest_or_reset().await, Ok(Vec::new()), "a clean end of the stream, not a reset");
 }
 
 /// T5 (C22, ruling 13): with `maxReceivedHeaders = 3`, 4 `Received` fields are `554 5.4.6`; 3 pass.
@@ -445,10 +448,11 @@ async fn the_spool_budget_bounds_the_spools() {
     let mut late = in_transaction(&fx).await;
     let spools = fx.inst.spool_paths().borrow().len();
     assert_eq!(ask(&mut late, "DATA\r\n").await, (452, "4.3.1 Insufficient system storage".to_string()), "no 354");
-    assert_eq!(fx.inst.spool_paths().borrow().len(), spools + 1, "the refused spool was made");
-    assert!(!last_spool(&fx).exists(), "the refused spool is gone");
+    // Minor 6 of the final re-review: a used-up budget refuses before the spool file is made.
+    assert_eq!(fx.inst.spool_paths().borrow().len(), spools, "the refused DATA made no spool");
     late.send(&[&b"BDAT 10 LAST\r\n"[..], &[b'a'; 10]].concat()).await;
     assert_eq!(late.reply().await, (452, "4.3.1 Insufficient system storage".to_string()), "a first chunk");
+    assert_eq!(fx.inst.spool_paths().borrow().len(), spools, "the refused chunk made no spool");
     assert_eq!(codes(&ask(&mut late, "BDAT 0 LAST\r\n").await), (503, "5.5.1"), "the 452 of a chunk ended the transaction");
 
     first.send(b".\r\n").await;

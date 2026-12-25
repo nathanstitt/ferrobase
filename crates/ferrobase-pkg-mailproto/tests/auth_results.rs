@@ -222,7 +222,7 @@ async fn dkim_results() {
 }
 
 fn dmarc(result: AuthResult, policy: DmarcPolicy, domain: &str, aligned: Aligned) -> DmarcResult {
-    DmarcResult { result, policy, domain: domain.to_string(), aligned, cause: None, r#override: None }
+    DmarcResult { result, policy, domain: domain.to_string(), aligned, cause: None, r#override: None, policy_unknown: false }
 }
 
 /// A3 (B5): `pass` aligned by DKIM only, `pass` by both, `fail` with `p=reject` and with `p=quarantine`. The policy of
@@ -642,6 +642,58 @@ async fn a_slow_ptr_zone_does_not_stop_dmarc() {
         assert_eq!(results.spf.result, AuthResult::Pass, "hold {hold}: {results:?}");
         assert_eq!(results.dmarc, dmarc(AuthResult::Pass, DmarcPolicy::Reject, "a.test", Aligned::Spf), "hold {hold}: {results:?}");
     }
+}
+
+/// Important 1 of the final re-review (B-I2): the PTR name of `OTHER` is `mx.a.test`, a host of the From domain's
+/// record `v=spf1 ptr a:mx.a.test -all`. With `hold`, the first A lookup of `mx.a.test` (from the `ptr` term) does not
+/// end, so `PTR_BUDGET` cuts it. The later term `a:mx.a.test` then sends its own A lookup: SPF `fail` and DMARC `fail`
+/// with `p=reject`, not `temperror`. Twin: with no hold, one A lookup and the same results. The clock of Tokio is paused.
+#[tokio::test(start_paused = true)]
+async fn a_cut_ptr_name_is_looked_up_again() {
+    for hold in [true, false] {
+        let mut table = table();
+        table["txt"]["a.test"] = json!(["v=spf1 ptr a:mx.a.test -all"]);
+        table["a"]["mx.a.test"] = json!([GOOD]);
+        table["ptr"][OTHER] = json!(["mx.a.test"]);
+        let mut dns = FakeDns::from_json(&table).expect("the table");
+        if hold {
+            dns.hold_first_a("mx.a.test");
+        }
+        let dns = Arc::new(dns);
+        let checked = tokio::time::timeout(HANG_GUARD, check_on(&dns, BODY, &envelope(OTHER, "ann@a.test"), AUTH_DEADLINE)).await;
+        let Ok((results, queries)) = checked else {
+            panic!("hold {hold}: the checks did not end at the deadline of {AUTH_DEADLINE:?}");
+        };
+        let a_queries = queries.iter().filter(|query| *query == &("a".to_string(), "mx.a.test".to_string())).count();
+        assert_eq!(a_queries, if hold { 2 } else { 1 }, "hold {hold}: {queries:?}");
+        assert_eq!(results.spf.result, AuthResult::Fail, "hold {hold}: {results:?}");
+        assert_eq!(results.dmarc, dmarc(AuthResult::Fail, DmarcPolicy::Reject, "a.test", Aligned::None), "hold {hold}: {results:?}");
+    }
+}
+
+/// Security C41 (as changed in mail-3): the aligned SPF record of `a.test` names `slow.a.test`, whose A lookup is held
+/// to the deadline (the clock of Tokio is paused). DMARC is `temperror` with the kept policy `reject`, and the policy is
+/// known. When the `_dmarc` lookup of the From domain times out, DMARC is `temperror` and the policy is not known.
+/// Twin: no hold gives SPF and DMARC `fail` with `p=reject`.
+#[tokio::test(start_paused = true)]
+async fn a_held_spf_lookup_keeps_the_policy() {
+    for hold in [true, false] {
+        let mut table = table();
+        table["txt"]["a.test"] = json!(["v=spf1 a:slow.a.test -all"]);
+        let mut dns = FakeDns::from_json(&table).expect("the table");
+        let held = hold.then(|| dns.hold_a("slow.a.test"));
+        let dns = Arc::new(dns);
+        let checked = tokio::time::timeout(HANG_GUARD, check_on(&dns, BODY, &envelope(OTHER, "ann@a.test"), AUTH_DEADLINE)).await;
+        drop(held);
+        let Ok((results, _)) = checked else { panic!("hold {hold}: the checks did not end") };
+        let expected = if hold { AuthResult::TempError } else { AuthResult::Fail };
+        assert_eq!(results.dmarc, dmarc(expected, DmarcPolicy::Reject, "a.test", Aligned::None), "hold {hold}: {results:?}");
+    }
+    let mut table = table();
+    table["fail"]["_dmarc.a.test"] = json!("timeout");
+    let dns = Arc::new(FakeDns::from_json(&table).expect("the table"));
+    let (results, _) = check_on(&dns, BODY, &envelope(OTHER, "ann@a.test"), AUTH_DEADLINE).await;
+    assert_eq!((results.dmarc.result, results.dmarc.policy_unknown), (AuthResult::TempError, true), "{results:?}");
 }
 
 /// The deadline and a slow lookup that the sender chooses: the SPF record of the HELO name `helo.evil.test` names

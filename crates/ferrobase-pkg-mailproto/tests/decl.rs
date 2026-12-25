@@ -279,7 +279,7 @@ fn the_decl_compiles() {
         assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
     }
     // M3 of the final review: the text names each fixed reserved reason code of the steps of the chain.
-    for code in ["virus", "header_too_large", "dmarc_reject", "dmarc_quarantine"] {
+    for code in ["virus", "header_too_large", "dmarc_reject", "dmarc_quarantine", "dmarc_temperror"] {
         assert!(ferrobase_pkg_mailproto::filters::is_reserved_reason(code), "{code} is reserved");
         assert!(text.contains(&format!("`{code}`")), "the types text names the reserved code {code}");
     }

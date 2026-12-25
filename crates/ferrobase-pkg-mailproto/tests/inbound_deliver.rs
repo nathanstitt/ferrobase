@@ -858,6 +858,48 @@ async fn a_header_block_over_the_field_limit_is_too_large() {
     assert!(!reasons.contains("header_too_large"), "{reasons}");
 }
 
+/// D6e (security C41, as changed in mail-3): the sender controls its own DNS, so the aligned SPF lookup of
+/// `slow.<domain>` times out and DMARC is `temperror`. With `p=reject` or `p=quarantine`, port 25 answers
+/// `451 4.7.1` and stores nothing, and the webhook path stores the copy as `junk` with `dmarc_temperror`. A policy that
+/// is not known (the `_dmarc` lookup of the From domain timed out) is `451 4.7.1` too. Twin: with `p=none` the
+/// message is delivered.
+#[tokio::test]
+async fn a_dmarc_temperror_is_not_accepted() {
+    let mut dns = table();
+    for domain in ["rt.test", "qt.test", "nt.test", "ut.test"] {
+        dns["txt"][domain] = json!([format!("v=spf1 a:slow.{domain} -all")]);
+        dns["fail"][format!("slow.{domain}")] = json!("timeout");
+    }
+    dns["txt"]["_dmarc.rt.test"] = json!(["v=DMARC1; p=reject"]);
+    dns["txt"]["_dmarc.qt.test"] = json!(["v=DMARC1; p=quarantine"]);
+    dns["txt"]["_dmarc.nt.test"] = json!(["v=DMARC1; p=none"]);
+    dns["fail"]["_dmarc.ut.test"] = json!("timeout");
+    let fx = fixture_dns(&[], Arc::new(FakeDns::from_json(&dns).expect("the table")) as Arc<dyn Dns>).await;
+    let from = |domain: &str| {
+        let mut envelope = envelope(vec![ann()]);
+        envelope.mail_from = format!("x@{domain}");
+        envelope
+    };
+    for domain in ["rt.test", "qt.test", "ut.test"] {
+        let raw = message(&format!("d6e-{domain}@b.test"), &format!("x@{domain}"));
+        let smtp = receive(&fx.inst, from(domain), Bytes::from(raw.clone()), InboundPath::Smtp).await;
+        assert!(matches!(&smtp, InboundOutcome::Tempfail { reply: 451, code, .. } if code == "4.7.1"), "{domain}: {smtp:?}");
+        assert!(fx.messages(&ann_box()).is_empty(), "{domain}: port 25 stores nothing");
+    }
+    let raw = message("d6e-webhook@b.test", "x@rt.test");
+    let webhook = receive(&fx.inst, from("rt.test"), Bytes::from(raw), InboundPath::Webhook).await;
+    let (verdict, reasons, dmarc) = verdict_reasons_dmarc(&fx, &one_id(&webhook));
+    assert_eq!(verdict, "junk", "the webhook path: {dmarc}");
+    assert!(reasons.split(' ').any(|reason| reason == "dmarc_temperror"), "{reasons}");
+
+    let raw = message("d6e-none@b.test", "x@nt.test");
+    let twin = receive(&fx.inst, from("nt.test"), Bytes::from(raw), InboundPath::Smtp).await;
+    let (verdict, reasons, dmarc) = verdict_reasons_dmarc(&fx, &one_id(&twin));
+    assert_eq!(verdict, "accept", "twin p=none: {dmarc}");
+    assert_eq!(dmarc, json!("temperror"), "the twin is a temperror too");
+    assert!(!reasons.contains("dmarc_temperror"), "{reasons}");
+}
+
 /// D6c (fix round 1, I2): the other checks of `receive` hold on the webhook path, each with a passing twin: above
 /// `maxMessageBytes` is `552 5.3.4` (the twin at the limit is stored), no bytes is `554 5.6.0`, and more `Received`
 /// fields than `maxReceivedHeaders` is `554 5.4.6` (the twin at the limit is stored).

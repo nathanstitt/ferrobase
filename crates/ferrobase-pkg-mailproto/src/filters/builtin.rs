@@ -45,8 +45,11 @@ const DMARC_QUARANTINE: &str = "dmarc_quarantine";
 /// The reason of the DMARC action of `p=reject` (also when `dmarcReject = junk`) and of the cause `two_domains`.
 const DMARC_REJECT: &str = "dmarc_reject";
 
+/// The reason of the DMARC action of a `temperror` (security C41): `451 4.7.1` on port 25, `junk` on the webhook path.
+const DMARC_TEMPERROR: &str = "dmarc_temperror";
+
 /// The reasons of the actions of this filter: a later step keeps them when the list is full.
-pub(crate) const ACTION_REASONS: [&str; 2] = [DMARC_QUARANTINE, DMARC_REJECT];
+pub(crate) const ACTION_REASONS: [&str; 3] = [DMARC_QUARANTINE, DMARC_REJECT, DMARC_TEMPERROR];
 
 /// The reply text of the refusal of a message whose `From` fields have more than one domain (ruling 28).
 pub const TWO_DOMAINS_TEXT: &str = "Multiple From domains";
@@ -58,7 +61,9 @@ const MAX_REPLY_DOMAIN: usize = 253;
 /// action verdict of the DMARC action of ruling 15 (with the ARC override). It applies no threshold: the chain applies
 /// them one time, after its last step ([`super::apply_thresholds`]; fix round 1, I1). The DMARC action reads the cause
 /// of ruling 28: `two_domains` is always a refusal, and `from` and `internal` are a fail with the kept policy. A
-/// `temperror` or a `permerror` with no cause has no DMARC action (security C41, pre-flight F12).
+/// `temperror` with no cause and with `p=reject`, `p=quarantine` or a policy that is not known is the action `tempfail`
+/// with the reason `dmarc_temperror` and one `info` line `mail_dmarc_temperror` (security C41, as changed in mail-3).
+/// A `temperror` with `p=none` or no record, and a `permerror` with no cause, have no DMARC action (pre-flight F12).
 #[must_use]
 pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> FilterResult {
     let parsed = input.parsed;
@@ -106,6 +111,17 @@ pub fn score_message(input: &FilterInput<'_>, settings: &MailSettings) -> Filter
             add_action_reason(&mut result, DMARC_REJECT);
             result.reject_action(&text);
         }
+        Action::Tempfail => {
+            tracing::info!(
+                event = "mail_dmarc_temperror",
+                id = input.id,
+                policy = result.auth.dmarc.policy.as_str(),
+                unknown = result.auth.dmarc.policy_unknown,
+                "the DMARC check of the From domain gave temperror"
+            );
+            add_action_reason(&mut result, DMARC_TEMPERROR);
+            result.tempfail_action();
+        }
     }
     result
 }
@@ -134,6 +150,8 @@ enum Action {
     Junk(&'static str),
     /// The verdict `reject` with the code `5.7.1`, with the reply text.
     Reject(String),
+    /// The verdict `tempfail` (`451 4.7.1`; `junk` on the webhook path), with the reason [`DMARC_TEMPERROR`].
+    Tempfail,
 }
 
 /// True when the DMARC result counts as a fail: a `fail`, or a result with a cause of ruling 28 (the DMARC check gave no
@@ -153,6 +171,19 @@ fn dmarc_action(auth: &mut AuthResults, settings: &MailSettings) -> Action {
     // policy, and no ARC override, because no single domain owner allowed the message.
     if auth.dmarc.cause == Some(DmarcCause::TwoDomains) {
         return Action::Reject(TWO_DOMAINS_TEXT.to_string());
+    }
+    // A `temperror` of the From domain with a `p=reject` or `p=quarantine` policy, or with a policy that is not known
+    // (its DMARC lookups failed), is `451 4.7.1`: the sender controls its own DNS and can make any SPF or DKIM lookup
+    // time out, so an accept would bypass the policy (security C41). A trusted ARC pass still clears it.
+    let tempfail = auth.dmarc.result == AuthResult::TempError
+        && auth.dmarc.cause.is_none()
+        && (auth.dmarc.policy != DmarcPolicy::None || auth.dmarc.policy_unknown);
+    if tempfail {
+        if arc_trusted(auth, &settings.arc_trusted_sealers) {
+            auth.dmarc.r#override = Some(DmarcOverride::Arc);
+            return Action::None;
+        }
+        return Action::Tempfail;
     }
     // With `p=none` there is no action, so there is also no override to record (review M4).
     if !counts_as_fail(auth) || auth.dmarc.policy == DmarcPolicy::None {

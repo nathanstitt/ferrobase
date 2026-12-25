@@ -2966,12 +2966,13 @@ bind = ["mailproto.smtp"]
 
 - All checks of one message have one time limit of 30 s and at most 100 DNS lookups. A lookup after the limit fails, and that check gives `temperror`. The DMARC record of the `From` domain and its aligned SPF and DKIM lookups come first, so a slow lookup that the sender chooses cannot stop the DMARC action.
 - A failed lookup gives `temperror`, never `none`, `pass` or `fail`.
-- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
+- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. The budget also covers the A and AAAA lookups of the PTR names. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. A later term that is not PTR-based looks up the same name again, under the 30 s limit. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
 - A message with no `From` field gives DMARC `permerror`.
 - The `From` domains are the domains of the parse of the package and of `mail-auth` together. A message whose two parsers see different `From` domains counts as `From` fields of more than one domain.
 - **Known limit:** the SPF void-lookup limit of RFC 7208 4.6.4 (more than 2 void lookups gives `permerror`, a SHOULD) is not applied. `mail-auth` 0.17.3 does not have it.
 - The ARC check looks up at most 10 key names. A valid chain that needs more gives ARC `permerror`, never `temperror`. Only the first 10 DKIM signatures of a message are checked; each later one is `neutral`.
 - A DMARC fail with `p=reject` gets `550 5.7.1 DMARC policy of <domain> rejects the message`; with `dmarcReject = junk`, or with `p=quarantine`, the message goes to `junk`. An ARC `pass` whose newest sealer is in `arcTrustedSealers` turns this action off.
+- A DMARC `temperror` with `p=reject` or `p=quarantine`, or with a policy that is not known (the `_dmarc` lookup failed), gets `451 4.7.1` on port 25 and goes to `junk` (reason `dmarc_temperror`) on the webhook path. A trusted ARC `pass` turns this action off. A `temperror` with `p=none` or no record has no action.
 - `From` fields of more than one domain always get `550 5.7.1 Multiple From domains`, with each policy.
 
 **The trace block.** The package puts these fields above the received bytes, in this order:
@@ -3081,6 +3082,7 @@ The built-in heuristics and their scores:
 | `mail_after_commit_failed` | `warn` line | A row of after-commit work cannot read its message, or a push row was not parked |
 | `mail_hook_failed` | `warn` line | An after-commit hook failed, or its `wants` check panicked |
 | `mail_auth_failed` | `warn` line | The auth checks of a message did not run. It names the transaction id and a code |
+| `mail_dmarc_temperror` | `info` line | A DMARC `temperror` with a policy that applies, or with no known policy, gave `451 4.7.1` (or `junk` on the webhook path). It names the transaction id and the policy |
 | `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
 | `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
 | `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |

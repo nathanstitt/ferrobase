@@ -96,7 +96,15 @@ fn auth(result: AuthResult, policy: DmarcPolicy) -> AuthResults {
     AuthResults {
         spf: SpfResult { result: AuthResult::Pass, domain: "b.test".to_string() },
         dkim: vec![DkimResult { result: AuthResult::Pass, domain: "b.test".to_string(), selector: "sel".to_string() }],
-        dmarc: DmarcResult { result, policy, domain: "b.test".to_string(), aligned: Aligned::None, cause: None, r#override: None },
+        dmarc: DmarcResult {
+            result,
+            policy,
+            domain: "b.test".to_string(),
+            aligned: Aligned::None,
+            cause: None,
+            r#override: None,
+            policy_unknown: false,
+        },
         arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
         iprev: IprevResult { result: AuthResult::Pass, name: Some("mx.b.test".to_string()) },
     }

@@ -74,7 +74,15 @@ fn auth(domain: &str, result: AuthResult, policy: DmarcPolicy, cause: Option<Dma
     AuthResults {
         spf: SpfResult { result: AuthResult::Pass, domain: "b.test".to_string() },
         dkim: vec![DkimResult { result: AuthResult::Pass, domain: "b.test".to_string(), selector: "sel".to_string() }],
-        dmarc: DmarcResult { result, policy, domain: domain.to_string(), aligned: Aligned::None, cause, r#override: None },
+        dmarc: DmarcResult {
+            result,
+            policy,
+            domain: domain.to_string(),
+            aligned: Aligned::None,
+            cause,
+            r#override: None,
+            policy_unknown: false,
+        },
         arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
         iprev: IprevResult { result: AuthResult::Pass, name: Some("mx.b.test".to_string()) },
     }
@@ -352,11 +360,44 @@ fn the_dmarc_action() {
     junked(&score(&clean, &failing("b.test", DmarcPolicy::Quarantine), &none, &reject), "fail, p=quarantine", "dmarc_quarantine");
     unchanged(&score(&clean, &failing("b.test", DmarcPolicy::None), &none, &reject), "fail, p=none");
 
-    // No action for a pass, a `none`, a `temperror` (C41) and a `permerror` with no cause.
-    for result in [AuthResult::Pass, AuthResult::None, AuthResult::TempError, AuthResult::PermError] {
+    // No action for a pass, a `none` and a `permerror` with no cause.
+    for result in [AuthResult::Pass, AuthResult::None, AuthResult::PermError] {
         let auth = auth("b.test", result, DmarcPolicy::Reject, None);
         unchanged(&score(&clean, &auth, &none, &reject), result.as_str());
     }
+
+    // C41 as changed in mail-3: a `temperror` with p=reject, p=quarantine, or a policy that is not known is `tempfail`
+    // (`451 4.7.1`) with the reason `dmarc_temperror`, with each dmarcReject. Twin: p=none with a known policy (also no
+    // record) has no action. A trusted ARC pass clears it.
+    let tempfailed = |result: &FilterResult, case: &str| {
+        assert_eq!((result.verdict, result.action), (Verdict::Tempfail, Verdict::Tempfail), "{case}: {result:?}");
+        assert_eq!(result.smtp_reply, Some(451), "{case}: {result:?}");
+        assert_eq!(result.smtp_code.as_deref(), Some("4.7.1"), "{case}: {result:?}");
+        assert_eq!(reasons(result), ["dmarc_temperror"], "{case}: {result:?}");
+    };
+    let temperror = |policy: DmarcPolicy, unknown: bool| {
+        let mut auth = auth("b.test", AuthResult::TempError, policy, None);
+        auth.dmarc.policy_unknown = unknown;
+        auth
+    };
+    for settings in [&reject, &junk] {
+        tempfailed(&score(&clean, &temperror(DmarcPolicy::Reject, false), &none, settings), "temperror, p=reject");
+        tempfailed(&score(&clean, &temperror(DmarcPolicy::Quarantine, false), &none, settings), "temperror, p=quarantine");
+        tempfailed(&score(&clean, &temperror(DmarcPolicy::None, true), &none, settings), "temperror, policy not known");
+        unchanged(&score(&clean, &temperror(DmarcPolicy::None, false), &none, settings), "temperror, p=none");
+    }
+    let (log, _) = ferrobase_testlog::capture(|| score(&clean, &temperror(DmarcPolicy::Reject, false), &none, &reject));
+    let lines: Vec<_> = log
+        .events
+        .iter()
+        .filter(|line| line.field("event") == Some("mail_dmarc_temperror"))
+        .map(|line| (line.level, line.field("id")))
+        .collect();
+    assert_eq!(lines, [(tracing::Level::INFO, Some("tx-1"))], "one info line with the message id");
+    let mut arc = temperror(DmarcPolicy::Reject, false);
+    arc.arc = ArcResult { result: AuthResult::Pass, sealers: vec!["list.test".to_string()] };
+    let result = score(&clean, &arc, &none, &settings(&[("arcTrustedSealers", "list.test")]));
+    assert_eq!((result.verdict, result.auth.dmarc.r#override), (Verdict::Accept, Some(DmarcOverride::Arc)), "{result:?}");
 
     // A cause `from` (permerror) or `internal` (temperror) is a fail with the kept policy of the index domain; the twin
     // with the policy `none` has no action.

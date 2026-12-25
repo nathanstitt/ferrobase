@@ -157,6 +157,8 @@ fn the_listener_stops_before_the_tasks() {
         let inst = mail.state_for(h.cx()).expect("the instance");
         let (open, gate) = watch::channel(false);
         inst.set_data_gate(gate);
+        // A grace of one hour: a slow runner cannot end the grace before the gate opens (Minor 5 of the re-review).
+        inst.set_stop_grace(Some(Duration::from_secs(3600)));
         let handle = mail.start(Arc::clone(h.cx())).await.expect("the package starts");
 
         let mut held = SmtpClient::connect(addr).await;

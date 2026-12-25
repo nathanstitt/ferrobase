@@ -451,8 +451,9 @@ fn start_instance(instance: &Arc<MailInstance>, made: &Arc<Mutex<Made>>) -> Resu
         Box::pin(async move {
             // The listeners stop first: no new mail comes in after the stop of the tasks, and a session in DATA ends
             // while the after-commit runner still runs.
+            let grace = instance.stop_grace();
             for listener in listeners {
-                listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
+                listener.stop(grace).await;
             }
             instance.stop();
             for task in tasks {

@@ -199,6 +199,7 @@ mod tests {
             (json!({ "reason": "virus" }), "$.reason"),
             (json!({ "reason": "dmarc_reject" }), "$.reason"),
             (json!({ "reason": "dmarc_quarantine" }), "$.reason"),
+            (json!({ "reason": "dmarc_temperror" }), "$.reason"),
             (json!({ "reason": "clamav_error" }), "$.reason"),
             (json!({ "reason": "rspamd_reject" }), "$.reason"),
             (json!({ "reason": "registry_tempfail" }), "$.reason"),

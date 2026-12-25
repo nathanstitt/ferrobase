@@ -206,17 +206,17 @@ impl Spool {
     /// Reserves `bytes` in the budget, then adds them to the end of the file.
     ///
     /// # Errors
-    /// `ErrorKind::StorageFull` when the bytes do not fit in the budget (nothing is written); the write failed, or the
-    /// spool is finished.
-    pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("the spool is finished"))?;
+    /// [`SpoolError::NoRoom`] when the bytes do not fit in the budget (nothing is written); [`SpoolError::Io`] when the
+    /// write failed (a full disk is `ErrorKind::StorageFull`), or the spool is finished.
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), SpoolError> {
+        let file = self.file.as_mut().ok_or_else(|| SpoolError::Io(std::io::Error::other("the spool is finished")))?;
         let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if !self.budget.reserve(count) {
-            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            return Err(SpoolError::NoRoom);
         }
         // The bytes count from the reserve: a failed write still holds them until the drop gives them back.
         self.len = self.len.saturating_add(count);
-        file.write_all(bytes).await
+        file.write_all(bytes).await.map_err(SpoolError::Io)
     }
 
     /// Flushes and closes the file. A second call does nothing.
@@ -254,6 +254,50 @@ impl Spool {
             temp.discard().await;
         }
     }
+}
+
+/// A failed [`Spool::write`].
+#[derive(Debug)]
+pub enum SpoolError {
+    /// The bytes do not fit in the [`SpoolBudget`]; nothing is written.
+    NoRoom,
+    /// The write of the file failed.
+    Io(std::io::Error),
+}
+
+/// How the end of a body answers after a failed write of its spool.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// `452 4.3.1`.
+    NoRoom,
+    /// `451 4.3.0`.
+    Failed,
+}
+
+/// Writes the log line of `error` and gives the answer of the body. The budget is a `debug` line: it is a normal
+/// load limit. A full disk (`ErrorKind::StorageFull`) is also `452 4.3.1`, but it is a fault of the host, so it is a
+/// `warn` line with a code, as each other failed write is (Minor 3 of the final re-review).
+fn log_spool_error(ids: &LogIds, error: &SpoolError) -> Refusal {
+    let error = match error {
+        SpoolError::NoRoom => {
+            tracing::debug!(
+                event = "mail_smtp_spool_full",
+                id = ids.session.as_str(),
+                transaction = ids.transaction.as_str(),
+                "the spool budget has no room for the data"
+            );
+            return Refusal::NoRoom;
+        }
+        SpoolError::Io(error) => error,
+    };
+    tracing::warn!(
+        event = "mail_smtp_spool_failed",
+        id = ids.session.as_str(),
+        transaction = ids.transaction.as_str(),
+        code = %error.kind(),
+        "a write of the spool failed"
+    );
+    if error.kind() == std::io::ErrorKind::StorageFull { Refusal::NoRoom } else { Refusal::Failed }
 }
 
 /// The body of one transaction while its bytes come: the spool and the count of each byte (ruling 7, M4 of the Task 2
@@ -308,26 +352,11 @@ impl Body {
         if let Some(spool) = self.spool.as_mut()
             && let Err(error) = spool.write(bytes).await
         {
-            if error.kind() == std::io::ErrorKind::StorageFull {
-                tracing::debug!(
-                    event = "mail_smtp_spool_full",
-                    id = self.ids.session.as_str(),
-                    transaction = self.ids.transaction.as_str(),
-                    "the spool budget has no room for the data"
-                );
-                self.discard().await;
-                self.no_room = true;
-                return;
-            }
-            tracing::warn!(
-                event = "mail_smtp_spool_failed",
-                id = self.ids.session.as_str(),
-                transaction = self.ids.transaction.as_str(),
-                code = %error.kind(),
-                "a write of the spool failed"
-            );
             self.discard().await;
-            self.failed = true;
+            match log_spool_error(&self.ids, &error) {
+                Refusal::NoRoom => self.no_room = true,
+                Refusal::Failed => self.failed = true,
+            }
         }
     }
 
@@ -1027,9 +1056,6 @@ impl SmtpSession {
     /// [`SpoolBudget`] is used up or the disk of the spool has less free space than `spoolFreeMargin`, `451 4.3.0` when
     /// the free space cannot be read (one `warn` line).
     async fn storage_refusal(&self, spool: &Spool) -> Option<Reply> {
-        if self.inst.spool_budget.used_up() {
-            return Some(codec::INSUFFICIENT_STORAGE);
-        }
         let dir = spool.path().and_then(Path::parent)?.to_path_buf();
         match self.inst.free_space(dir).await {
             Ok(free) if free < self.inst.settings.spool_free_margin => Some(codec::INSUFFICIENT_STORAGE),
@@ -1050,19 +1076,28 @@ impl SmtpSession {
     /// A new spool for the open transaction that may start, or the reply when it may not: no spool (`451 4.3.0`), or
     /// a [`SmtpSession::storage_refusal`].
     async fn start_spool(&self) -> Result<Spool, Reply> {
+        // A used-up budget refuses before the spool file is made (Minor 6 of the final re-review).
+        if self.inst.spool_budget.used_up() {
+            return Err(self.refuse_spool(codec::INSUFFICIENT_STORAGE));
+        }
         let Some(spool) = self.new_spool().await else { return Err(codec::LOCAL_ERROR) };
         if let Some(reply) = self.storage_refusal(&spool).await {
-            tracing::debug!(
-                event = "mail_smtp_data_refused",
-                id = self.id.as_str(),
-                transaction = self.transaction_id(),
-                code = reply.code,
-                "no storage for a new spool"
-            );
             spool.discard().await;
-            return Err(reply);
+            return Err(self.refuse_spool(reply));
         }
         Ok(spool)
+    }
+
+    /// Writes the log line of a refused spool and gives `reply` back.
+    fn refuse_spool(&self, reply: Reply) -> Reply {
+        tracing::debug!(
+            event = "mail_smtp_data_refused",
+            id = self.id.as_str(),
+            transaction = self.transaction_id(),
+            code = reply.code,
+            "no storage for a new spool"
+        );
+        reply
     }
 
     /// `DATA`: inside a transaction with a recipient and no `BDAT` chunk (ruling 8). The session makes the spool before
@@ -1387,5 +1422,37 @@ fn log_end(inst: &MailInstance, id: &str, reason: &'static str) {
 impl From<&'static str> for Then {
     fn from(reason: &'static str) -> Then {
         Then::Close(reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minor 3 of the final re-review: the budget refusal and a full disk both give `452 4.3.1`, but only the full disk
+    /// writes the `warn` line `mail_smtp_spool_failed` with a code. Another write error is `451 4.3.0` with the line.
+    #[test]
+    fn a_full_disk_is_not_the_budget() {
+        let ids = LogIds { session: "01JSESSION".to_string(), transaction: "01JTX".to_string() };
+        let cases = [
+            (SpoolError::NoRoom, Refusal::NoRoom, ("mail_smtp_spool_full", tracing::Level::DEBUG, false)),
+            (
+                SpoolError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+                Refusal::NoRoom,
+                ("mail_smtp_spool_failed", tracing::Level::WARN, true),
+            ),
+            (
+                SpoolError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                Refusal::Failed,
+                ("mail_smtp_spool_failed", tracing::Level::WARN, true),
+            ),
+        ];
+        for (error, refusal, (event, level, has_code)) in cases {
+            let (log, answer) = ferrobase_testlog::capture(|| log_spool_error(&ids, &error));
+            assert_eq!(answer, refusal, "{error:?}");
+            let lines: Vec<_> =
+                log.events.iter().map(|line| (line.field("event"), line.level, line.field("code").is_some(), line.field("id"))).collect();
+            assert_eq!(lines, [(Some(event), level, has_code, Some("01JSESSION"))], "{error:?}");
+        }
     }
 }

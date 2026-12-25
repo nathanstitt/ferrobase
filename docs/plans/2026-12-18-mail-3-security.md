@@ -73,7 +73,7 @@ Each item names the task that builds it and the test that proves it. A reviewer 
 | Id | Item | Task | Test |
 |----|------|------|------|
 | C40 | A lookup failure of routing or of the admins is `451 4.3.0`, never `550`. | 4 | R5 |
-| C41 | A DNS time-out, a server failure, or a DNSSEC `bogus` gives `temperror` for SPF, DKIM, DMARC and iprev. No DMARC action follows a `temperror`. | 1, 7, 8 | K5, A8, B3 |
+| C41 | A DNS time-out, a server failure, or a DNSSEC `bogus` gives `temperror` for SPF, DKIM, DMARC and iprev. A DMARC `temperror` of the From domain with `p=reject` or `p=quarantine`, or with a policy that is not known (its `_dmarc` lookup failed), gets `451 4.7.1` on port 25 and is stored as `junk` (reason `dmarc_temperror`) on the webhook path. The sender controls its own DNS, so an accept would be a bypass. A trusted ARC pass clears it. A `temperror` with `p=none` or with no record has no DMARC action. (Changed in the mail-3 final fix round.) | 1, 7, 8 | K5, A8, B3 |
 | C42 | DNSBL is fail-open (spec 12.3): a failure is "not listed" with one `debug` line. This is the one fail-open check, and it is by the spec. | 5 | L4, L6 |
 | C43 | `filterFailure` decides for a filter that throws or times out (`accept` or `tempfail`). A `RegistryError` follows the same setting; no pool (an app with no server code) changes nothing (F5). | 10 | G3, `a_registry_error_follows_filter_failure` |
 | C44 | clamd or rspamd down follows `onError`. | 9 | V3, V5 |

@@ -126,6 +126,9 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): the free bytes of the disk of the files root, in place of `statvfs`.
     #[cfg(feature = "test-support")]
     free_space: Mutex<Option<u64>>,
+    /// A test seam (feature `test-support`): the grace of the listeners at the stop, in place of `DEFAULT_GRACE`.
+    #[cfg(feature = "test-support")]
+    stop_grace: Mutex<Option<std::time::Duration>>,
     /// The time (package clock, ms) of the last `mail_dnsbl_refused` line of each zone ([`MailInstance::note_refusal`]).
     dnsbl_refusals: Mutex<BTreeMap<String, i64>>,
     /// The path of each spool file that a session of this instance made, in order (feature `test-support`).
@@ -353,6 +356,8 @@ impl MailInstance {
             spool_budget,
             #[cfg(feature = "test-support")]
             free_space: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            stop_grace: Mutex::default(),
             dnsbl_refusals: Mutex::default(),
             #[cfg(feature = "test-support")]
             spool_paths: watch::Sender::new(Vec::new()),
@@ -449,6 +454,21 @@ impl MailInstance {
     #[cfg(feature = "test-support")]
     pub fn set_free_space(&self, free: Option<u64>) {
         *self.free_space.lock().unwrap_or_else(PoisonError::into_inner) = free;
+    }
+
+    /// Sets the grace of the listeners at the stop of the package (feature `test-support`); `None` is `DEFAULT_GRACE`.
+    #[cfg(feature = "test-support")]
+    pub fn set_stop_grace(&self, grace: Option<std::time::Duration>) {
+        *self.stop_grace.lock().unwrap_or_else(PoisonError::into_inner) = grace;
+    }
+
+    /// The grace of the listeners at the stop of the package: `DEFAULT_GRACE` (5 s), or the value of the test seam.
+    pub(crate) fn stop_grace(&self) -> std::time::Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(grace) = *self.stop_grace.lock().unwrap_or_else(PoisonError::into_inner) {
+            return grace;
+        }
+        ferrobase_listen::DEFAULT_GRACE
     }
 
     /// The free bytes of the disk that holds `dir`, for a user that is not root (`statvfs`, on a blocking thread), or

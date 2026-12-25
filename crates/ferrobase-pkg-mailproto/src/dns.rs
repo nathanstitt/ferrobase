@@ -411,7 +411,7 @@ pub use fake::FakeDns;
 
 #[cfg(feature = "test-support")]
 mod fake {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Mutex, PoisonError};
 
@@ -449,6 +449,8 @@ mod fake {
         fails: BTreeMap<String, DnsError>,
         held: BTreeMap<String, watch::Receiver<Option<Vec<Ipv4Addr>>>>,
         held_ptr: BTreeMap<IpAddr, watch::Receiver<Option<Vec<String>>>>,
+        /// [`FakeDns::hold_first_a`]: the names whose next A lookup does not end.
+        held_first: Mutex<BTreeSet<String>>,
         queries: Mutex<Vec<(String, String)>>,
     }
 
@@ -483,7 +485,14 @@ mod fake {
                     answers.insert((kind, key), answer_of(kind, value).map_err(at)?);
                 }
             }
-            Ok(FakeDns { answers, fails, held: BTreeMap::new(), held_ptr: BTreeMap::new(), queries: Mutex::new(Vec::new()) })
+            Ok(FakeDns {
+                answers,
+                fails,
+                held: BTreeMap::new(),
+                held_ptr: BTreeMap::new(),
+                held_first: Mutex::new(BTreeSet::new()),
+                queries: Mutex::new(Vec::new()),
+            })
         }
 
         /// Holds the PTR lookup of `ip`, as [`FakeDns::hold_a`] holds an A lookup.
@@ -500,6 +509,12 @@ mod fake {
             let (answer, held) = watch::channel(None);
             self.held.insert(normal_name(name), held);
             answer
+        }
+
+        /// Holds only the first A lookup of `name`: it never ends. Each later A lookup of `name` gets the answer of the
+        /// table.
+        pub fn hold_first_a(&mut self, name: &str) {
+            self.held_first.lock().unwrap_or_else(PoisonError::into_inner).insert(normal_name(name));
         }
 
         /// Each query so far, in order: the kind (`mx`) and the name in the normal form (an IP address for `ptr`).
@@ -613,6 +628,10 @@ mod fake {
 
         fn a(&self, name: &str) -> DnsFuture<'_, Vec<Ipv4Addr>> {
             let name = normal_name(name);
+            if self.held_first.lock().unwrap_or_else(PoisonError::into_inner).remove(&name) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("a".to_string(), name));
+                return Box::pin(std::future::pending());
+            }
             if let Some(held) = self.held.get(&name) {
                 self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("a".to_string(), name));
                 let mut held = held.clone();

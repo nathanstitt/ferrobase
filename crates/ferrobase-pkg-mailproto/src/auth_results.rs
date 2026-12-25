@@ -56,7 +56,7 @@ use sha2::{Digest as _, Sha256};
 use crate::dns::{Dns, DnsError, is_lookup_name};
 use crate::instance::MailInstance;
 use crate::smtp::Envelope;
-use crate::store::parse::{ParsedMessage, a_label};
+use crate::store::parse::{MAX_FROM_DOMAINS, ParsedMessage, a_label};
 
 /// The most `_domainkey` names of the ARC sets of one message that the bridge looks up (a chain of 50 sets has 51
 /// names). Each later name is a negative answer with the code `Refused` (no lookup): the ARC check is `permerror`,
@@ -330,6 +330,8 @@ pub struct DnsBridge {
     deadline: Option<tokio::time::Instant>,
     /// [`DnsBridge::from_policy`].
     from_policy: DmarcPolicy,
+    /// [`DnsBridge::from_policy_unknown`].
+    from_policy_unknown: bool,
     /// [`DnsBridge::set_from_domains`].
     from_domains: Vec<String>,
     /// The end of the [`PTR_BUDGET`] of this message, from its first PTR-based lookup.
@@ -366,6 +368,7 @@ impl DnsBridge {
             count: PrepareCount::default(),
             deadline: None,
             from_policy: DmarcPolicy::None,
+            from_policy_unknown: false,
             from_domains: Vec::new(),
             ptr_deadline: None,
             in_ptr: false,
@@ -379,6 +382,16 @@ impl DnsBridge {
             (Some(deadline), Some(ptr)) => Some(deadline.min(ptr)),
             (deadline, ptr) => deadline.or(ptr),
         }
+    }
+
+    /// True when the [`PTR_BUDGET`] cut the lookup that just ended: a PTR-based part of the walk, and the budget ended
+    /// before the deadline of the message. Such a failure does not go into `failed`, so a later term of the same name
+    /// that is not PTR-based sends its own lookup under the deadline of the message (B-I2 of the final re-review).
+    fn ptr_cut(&self) -> bool {
+        self.in_ptr
+            && self
+                .ptr_deadline
+                .is_some_and(|ptr| tokio::time::Instant::now() >= ptr && self.deadline.is_none_or(|deadline| ptr < deadline))
     }
 
     /// Starts a PTR-based part of the SPF walk; the first one starts the [`PTR_BUDGET`].
@@ -611,6 +624,12 @@ impl DnsBridge {
         self.from_policy
     }
 
+    /// True when the DMARC tree walk of the From domain stopped at an error (a failed lookup): its policy is not known.
+    #[must_use]
+    pub fn from_policy_unknown(&self) -> bool {
+        self.from_policy_unknown
+    }
+
     /// The domains of all `From` fields of the one parse ([`ParsedMessage::from_domains`]). [`DnsBridge::prepare`]
     /// looks up the DMARC policy of each one first, with the index domain, for [`DnsBridge::from_policy`].
     pub fn set_from_domains(&mut self, domains: &[String]) {
@@ -618,9 +637,13 @@ impl DnsBridge {
     }
 
     /// Adds the domain of each address of `authors` (the `From` addresses that `mail-auth` read) to the From domains,
-    /// in A-label form, each one time.
+    /// in A-label form, each one time, until there are [`MAX_FROM_DOMAINS`]: so a sender cannot add lookups with more.
+    /// Two domains are already the cause `two_domains`.
     fn add_from_domains(&mut self, authors: &[String]) {
         for address in authors {
+            if self.from_domains.len() >= MAX_FROM_DOMAINS {
+                return;
+            }
             let Some((_, domain)) = address.rsplit_once('@') else { continue };
             let domain = a_label(domain);
             if !domain.is_empty() && !self.from_domains.contains(&domain) {
@@ -648,6 +671,8 @@ impl DnsBridge {
     async fn walk_from(&mut self, from: &str) -> Option<String> {
         let walk = self.walk_dmarc(from, false).await;
         let org = walk.as_deref().and_then(|walk| organizational_domain(walk, from));
+        // A walk that stopped at an error: the policy of the From domain is not known (C41).
+        self.from_policy_unknown = walk.is_none();
         let mut policy = self.domain_policy(from, walk).await;
         for domain in self.from_domains.clone() {
             if domain != from {
@@ -795,6 +820,7 @@ impl DnsBridge {
                 Some(answer) => {
                     self.cache().ipv4.map.insert(key.clone(), answer);
                 }
+                None if self.ptr_cut() => {}
                 None => {
                     self.failed.insert(FailedLookup::A(key.clone()));
                 }
@@ -823,6 +849,7 @@ impl DnsBridge {
                 Some(answer) => {
                     self.cache().ipv6.map.insert(key.clone(), answer);
                 }
+                None if self.ptr_cut() => {}
                 None => {
                     self.failed.insert(FailedLookup::Aaaa(key.clone()));
                 }
@@ -1190,6 +1217,10 @@ pub struct DmarcResult {
     /// The ARC override; [`AuthResults::check`] never sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#override: Option<DmarcOverride>,
+    /// True for a `temperror` when the DMARC lookups of the From domain failed, so its policy is not known. The
+    /// built-in filter then answers `451 4.7.1` (security C41).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub policy_unknown: bool,
 }
 
 /// The ARC result (read only: the package does not seal).
@@ -1332,6 +1363,7 @@ impl AuthResults {
                 aligned: Aligned::None,
                 cause: Some(DmarcCause::Internal),
                 r#override: None,
+                policy_unknown: false,
             },
             arc: ArcResult { result: AuthResult::None, sealers: Vec::new() },
             iprev: IprevResult { result, name: None },
@@ -1489,7 +1521,7 @@ async fn verify(bridge: &DnsBridge, input: &CheckInput) -> (AuthResults, Option<
         dmarc: if input.two_domains {
             two_domains(&input.from_domain, bridge.from_policy())
         } else {
-            dmarc_result(&dmarc, &input.from_domain, bridge.from_policy())
+            dmarc_result(&dmarc, &input.from_domain, bridge.from_policy(), bridge.from_policy_unknown())
         },
         arc: arc_result(&arc),
         iprev: IprevResult {
@@ -1545,8 +1577,9 @@ fn dkim_results(outputs: &[DkimOutput<'_>]) -> Vec<DkimResult> {
 /// The DMARC result of the From domain of the index `from_domain` (ruling 28). When the From domain that `mail-auth`
 /// read from its own parse differs, or `mail-auth` read none ([`DmarcCause::From`]), the result is `permerror` with
 /// no alignment and the policy `from_policy` of the index domain ([`DnsBridge::from_policy`]): the result of
-/// `mail-auth` is of another domain, or of no domain.
-fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolicy) -> DmarcResult {
+/// `mail-auth` is of another domain, or of no domain. A `temperror` keeps the stronger of the policy of `mail-auth` and
+/// `from_policy`, and `policy_unknown` ([`DnsBridge::from_policy_unknown`]): the built-in filter reads both (C41).
+fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolicy, policy_unknown: bool) -> DmarcResult {
     let mut result = DmarcResult {
         result: AuthResult::PermError,
         policy: from_policy,
@@ -1554,6 +1587,7 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolic
         aligned: Aligned::None,
         cause: Some(DmarcCause::From),
         r#override: None,
+        policy_unknown: false,
     };
     // A message with no From domain in the index is `permerror` too (security C17), also when `mail-auth` read none.
     if from_domain.is_empty() || !output.domain().eq_ignore_ascii_case(from_domain) {
@@ -1568,6 +1602,10 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolic
         mail_auth::DmarcResult::None => AuthResult::None,
     };
     result.policy = dmarc_policy(output.policy());
+    if result.result == AuthResult::TempError {
+        result.policy = result.policy.max(from_policy);
+        result.policy_unknown = policy_unknown;
+    }
     let spf = *output.spf_result() == mail_auth::DmarcResult::Pass;
     let dkim = *output.dkim_result() == mail_auth::DmarcResult::Pass;
     result.aligned = match (spf, dkim) {
@@ -1590,6 +1628,7 @@ fn two_domains(from_domain: &str, policy: DmarcPolicy) -> DmarcResult {
         aligned: Aligned::None,
         cause: Some(DmarcCause::TwoDomains),
         r#override: None,
+        policy_unknown: false,
     }
 }
 
@@ -1966,5 +2005,19 @@ mod tests {
         assert!(!can_exist(&format!("_dmarc.{}.", vec!["l".repeat(63); 4].join("."))));
         assert!(can_exist(&format!("{}._domainkey.a.test.", "s".repeat(63))));
         assert!(can_exist("_dmarc.a.test."));
+    }
+
+    /// Minor 2 of the final re-review: the From domains that `mail-auth` read stop at `MAX_FROM_DOMAINS`, so a From
+    /// of many domains adds no more DMARC walks. A domain that is already there is not added again.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_from_domains_of_mail_auth_have_a_cap() {
+        let dns = crate::dns::FakeDns::from_json(&serde_json::json!({})).expect("the table");
+        let mut bridge = DnsBridge::new(Arc::new(dns)).expect("the bridge");
+        bridge.set_from_domains(&["a.test".to_string()]);
+        let authors: Vec<String> = (0..10).map(|n| format!("ann@d{n}.test")).collect();
+        bridge.add_from_domains(&[vec!["bob@a.test".to_string()], authors].concat());
+        assert_eq!(bridge.from_domains, ["a.test", "d0.test", "d1.test", "d2.test"]);
+        assert_eq!(bridge.from_domains.len(), MAX_FROM_DOMAINS);
     }
 }
